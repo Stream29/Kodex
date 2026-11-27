@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.app.session.contract
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.app.agent.contract.AgentSettingsViewModel
 import io.github.stream29.kodex.app.agent.contract.AgentViewModel
 import kotlinx.coroutines.flow.StateFlow
@@ -44,16 +45,13 @@ public interface PersistedSessionViewModel : AgentSettingsViewModel, AgentTabVie
      */
     override fun close(): Unit
 
-    /** Existing RPC address, not a new permanent remote identity or lease. */
-    public val sessionIndex: Int
+    /** Root Agent identity of this persisted Session. */
+    public val rootAgentId: AgentId get() = agentId
 
     /** Borrowed child replaced on reactivation; null means no current renderable Agent. */
     public val rootAgent: StateFlow<AgentViewModel?>
 
     override val agent: StateFlow<AgentViewModel?> get() = rootAgent
-
-    /** Rejects navigation from a cached root whose persisted Session now resolves to another Agent. */
-    public suspend fun requireOriginalRoot(): Unit = Unit
 
     /** Local loading/open/failure/closed rendering; independent of Agent running state. */
     override val lifecycle: StateFlow<PersistedSessionLifecycleState>
@@ -103,5 +101,5 @@ public fun interface PersistedSessionViewModelFactory {
      * @throws Exception if initial activation/reads fail; no successful handle is returned.
      * @throws kotlinx.coroutines.CancellationException if caller waiting or owner is cancelled.
      */
-    public suspend fun open(sessionIndex: Int): PersistedSessionViewModel
+    public suspend fun open(rootAgentId: AgentId): PersistedSessionViewModel
 }

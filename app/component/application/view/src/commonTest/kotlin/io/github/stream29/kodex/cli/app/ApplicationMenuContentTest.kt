@@ -1,6 +1,7 @@
 package io.github.stream29.kodex.cli.app
 
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.app.history.contract.item.MessageHistoryItemState
@@ -12,7 +13,7 @@ val applicationMenuContentTest by testSuite {
     test("tab information is optional and actions retain ordering and exact callbacks") {
         val calls = mutableListOf<String>()
         val entries = applicationTabMenuEntries(
-            42, "created", null, { calls += "rename" }, { calls += "close" },
+            AgentId(42), "created", null, { calls += "rename" }, { calls += "close" },
             { calls += "archive" }, { calls += "delete" },
         )
         assertEquals(listOf("Session #42", "Created at: created"), assertIs<ApplicationMenuEntry.Information>(entries.first()).lines)

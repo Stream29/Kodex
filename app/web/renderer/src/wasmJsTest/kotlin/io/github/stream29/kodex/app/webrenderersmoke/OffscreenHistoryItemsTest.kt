@@ -39,8 +39,12 @@ import kotlin.time.Instant
 
 val offscreenHistoryItemsTest by testSuite {
     test("parent History toggles a named spawn prompt below its title and keeps the completion visible") { offscreenTest {
-        val spawn = StableSubagentCreatedEvent(37, "Reviewer", "First prompt line\nSecond prompt line")
-        val completion = StableSubagentCompletedEvent(37)
+        val spawn = StableSubagentCreatedEvent(
+            io.github.stream29.kodex.agentstorage.cleanmodels.AgentId(37),
+            "Reviewer",
+            "First prompt line\nSecond prompt line",
+        )
+        val completion = StableSubagentCompletedEvent(io.github.stream29.kodex.agentstorage.cleanmodels.AgentId(37))
         val scene = OffscreenScene.create(width = 280) {
             androidx.compose.foundation.layout.Column {
                 listOf(spawn, completion).forEachIndexed { i, event ->

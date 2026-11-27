@@ -8,6 +8,7 @@ import io.github.stream29.kodex.agenteventbus.BackendSignalKeys
 import io.github.stream29.kodex.agenteventbus.SignalDelivery
 import io.github.stream29.kodex.agenteventbus.publishSignal
 import io.github.stream29.kodex.agenteventbus.subscribeSignals
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.sqlite.initializeKodexHomeDatabase
 import io.github.stream29.kodex.utils.mq.DefaultMqTopicBufferCapacity
 import io.github.stream29.kodex.utils.mq.InMemoryMqBroker
@@ -47,11 +48,11 @@ val sqliteScheduleRepositoryTest by testSuite {
                 val advanced = Instant.parse("2026-11-15T10:10:00Z")
 
                 // Insert .500Z first and :00Z second to verify numeric (epochSeconds, nanoseconds) ordering beats ASCII string ordering.
-                val later = repo.create(agentId = 7, triggerAt = plusHalfSecond, cron = "*/5 * * * *", description = "half", createdAt = created)
-                val earlier = repo.create(agentId = 7, triggerAt = exactSecond, cron = null, description = "exact", createdAt = created)
+                val later = repo.create(agentId = AgentId(7), triggerAt = plusHalfSecond, cron = "*/5 * * * *", description = "half", createdAt = created)
+                val earlier = repo.create(agentId = AgentId(7), triggerAt = exactSecond, cron = null, description = "exact", createdAt = created)
 
                 assertEquals(exactSecond, repo.nextTriggerAt.value)
-                assertEquals(listOf(earlier, later), repo.list(agentId = 7))
+                assertEquals(listOf(earlier, later), repo.list(agentId = AgentId(7)))
                 assertEquals(listOf(earlier), repo.listDue(exactSecond))
                 assertEquals(listOf(earlier, later), repo.listDue(plusHalfSecond))
 
@@ -70,12 +71,12 @@ val sqliteScheduleRepositoryTest by testSuite {
                 assertNull(reopened.nextTriggerAt.value)
 
                 // Schedule IDs remain strictly monotonic even after deleting all existing schedules.
-                val afterEmpty = reopened.create(agentId = 7, triggerAt = advanced, cron = null, description = "monotonic", createdAt = created)
+                val afterEmpty = reopened.create(agentId = AgentId(7), triggerAt = advanced, cron = null, description = "monotonic", createdAt = created)
                 assertEquals(3L, afterEmpty.scheduleId)
                 assertTrue(reopened.delete(afterEmpty.scheduleId))
 
                 assertFailsWith<IllegalArgumentException> {
-                    reopened.create(agentId = 7, triggerAt = exactSecond, cron = "bad", description = "x", createdAt = created)
+                    reopened.create(agentId = AgentId(7), triggerAt = exactSecond, cron = "bad", description = "x", createdAt = created)
                 }
             }
         }
@@ -85,9 +86,8 @@ val sqliteScheduleRepositoryTest by testSuite {
         runTest {
             openInMemorySqliteConnection().use { connection ->
                 initializeKodexHomeDatabase(connection)
-                connection.execute("INSERT INTO sessions (session_id) VALUES (10), (20)")
-                connection.execute("INSERT INTO agents (agent_id, session_id) VALUES (20, 10), (10, 20)")
-                connection.execute("INSERT INTO agents (agent_id, session_id, parent_agent_id) VALUES (11, 10, 20)")
+                connection.execute("INSERT INTO agents (agent_id, root_agent_id) VALUES (20, 20), (10, 10)")
+                connection.execute("INSERT INTO agents (agent_id, root_agent_id, parent_agent_id) VALUES (11, 20, 20)")
 
                 val mutex = Mutex()
                 val repo = backgroundScope.SqliteScheduleRepository(connection, mutex, InMemoryMqBroker())
@@ -96,22 +96,21 @@ val sqliteScheduleRepositoryTest by testSuite {
                 val t2 = Instant.parse("2026-11-15T10:02:00Z")
                 val t3 = Instant.parse("2026-11-15T10:03:00Z")
 
-                repo.create(agentId = 20, triggerAt = t1, cron = null, description = "root", createdAt = created)
-                repo.create(agentId = 11, triggerAt = t2, cron = null, description = "child", createdAt = created)
-                val survivor = repo.create(agentId = 10, triggerAt = t3, cron = null, description = "other-session", createdAt = created)
+                repo.create(agentId = AgentId(20), triggerAt = t1, cron = null, description = "root", createdAt = created)
+                repo.create(agentId = AgentId(11), triggerAt = t2, cron = null, description = "child", createdAt = created)
+                val survivor = repo.create(agentId = AgentId(10), triggerAt = t3, cron = null, description = "other-session", createdAt = created)
                 assertEquals(t1, repo.nextTriggerAt.value)
 
                 val afterCommit = connection.transaction {
-                    repo.deleteForSessionInTransaction(10).also {
-                        connection.execute("DELETE FROM agents WHERE session_id = 10")
-                        connection.execute("DELETE FROM sessions WHERE session_id = 10")
+                    repo.deleteForSessionInTransaction(AgentId(20)).also {
+                        connection.execute("DELETE FROM agents WHERE agent_id = 20")
                     }
                 }
                 afterCommit()
 
-                assertTrue(repo.list(20).isEmpty())
-                assertTrue(repo.list(11).isEmpty())
-                assertEquals(listOf(survivor), repo.list(10))
+                assertTrue(repo.list(AgentId(20)).isEmpty())
+                assertTrue(repo.list(AgentId(11)).isEmpty())
+                assertEquals(listOf(survivor), repo.list(AgentId(10)))
                 assertEquals(t3, repo.nextTriggerAt.value)
             }
         }
@@ -134,14 +133,14 @@ val sqliteScheduleRepositoryTest by testSuite {
                 val changed = Instant.fromEpochSeconds(20)
 
                 db.execute("CREATE TRIGGER reject_insert AFTER INSERT ON schedules BEGIN INSERT INTO test_child VALUES (1); END")
-                assertFailsWith<SqliteFailure> { repo.create(7, first, null, "rollback", first) }
+                assertFailsWith<SqliteFailure> { repo.create(AgentId(7), first, null, "rollback", first) }
                 runCurrent()
                 assertNull(repo.nextTriggerAt.value)
                 assertTrue(observed.isEmpty())
-                assertTrue(repo.list(7).isEmpty())
+                assertTrue(repo.list(AgentId(7)).isEmpty())
 
                 db.execute("DROP TRIGGER reject_insert")
-                val saved = repo.create(7, first, null, "saved", first)
+                val saved = repo.create(AgentId(7), first, null, "saved", first)
                 runCurrent()
                 assertEquals(BackendSignalKeys.Schedules, (observed.single() as SignalDelivery.Signal).routingKey)
                 observed.clear()
@@ -156,7 +155,7 @@ val sqliteScheduleRepositoryTest by testSuite {
                 assertFailsWith<SqliteFailure> { repo.delete(saved.scheduleId) }
                 runCurrent()
                 assertEquals(first, repo.nextTriggerAt.value)
-                assertEquals(listOf(saved), repo.list(7))
+                assertEquals(listOf(saved), repo.list(AgentId(7)))
                 assertTrue(observed.isEmpty())
             }
         }
@@ -166,8 +165,7 @@ val sqliteScheduleRepositoryTest by testSuite {
         runTest {
             openInMemorySqliteConnection().use { db ->
                 initializeKodexHomeDatabase(db)
-                db.execute("INSERT INTO sessions(session_id) VALUES (1)")
-                db.execute("INSERT INTO agents(agent_id, session_id) VALUES (7, 1)")
+                db.execute("INSERT INTO agents(agent_id, root_agent_id) VALUES (7, 7)")
                 val broker = InMemoryMqBroker()
                 val mutex = Mutex()
                 val dispatcher = StandardTestDispatcher(testScheduler)
@@ -175,7 +173,7 @@ val sqliteScheduleRepositoryTest by testSuite {
                 val reader = backgroundScope.SqliteScheduleRepository(db, mutex, broker, dispatcher)
                 val first = Instant.fromEpochSeconds(10)
                 val second = Instant.fromEpochSeconds(20)
-                val saved = writer.create(7, first, null, "schedule", first)
+                val saved = writer.create(AgentId(7), first, null, "schedule", first)
                 runCurrent()
                 assertEquals(first, reader.nextTriggerAt.value)
                 assertTrue(writer.advance(saved.scheduleId, second))
@@ -185,11 +183,11 @@ val sqliteScheduleRepositoryTest by testSuite {
                 runCurrent()
                 assertNull(reader.nextTriggerAt.value)
 
-                writer.create(7, first, null, "remove with session", first)
+                writer.create(AgentId(7), first, null, "remove with session", first)
                 runCurrent()
                 assertFailsWith<IllegalStateException> {
                     db.transaction {
-                        writer.deleteForSessionInTransaction(1)
+                        writer.deleteForSessionInTransaction(AgentId(7))
                         error("outer transaction rolls back")
                     }
                 }
@@ -199,14 +197,14 @@ val sqliteScheduleRepositoryTest by testSuite {
                 backgroundScope.launch(start = CoroutineStart.UNDISPATCHED) {
                     broker.subscribeSignals(setOf(BackendSignalKeys.Schedules), DefaultMqTopicBufferCapacity).collect { observed += it }
                 }
-                val afterCommit = db.transaction { writer.deleteForSessionInTransaction(1) }
+                val afterCommit = db.transaction { writer.deleteForSessionInTransaction(AgentId(7)) }
                 assertEquals(first, writer.nextTriggerAt.value, "Do not mutate before after-commit runs")
                 afterCommit()
                 assertNull(writer.nextTriggerAt.value, "Local projection updates synchronously after commit")
                 runCurrent()
                 assertNull(reader.nextTriggerAt.value)
                 assertEquals(1, observed.size)
-                db.transaction { writer.deleteForSessionInTransaction(1) }()
+                db.transaction { writer.deleteForSessionInTransaction(AgentId(7)) }()
                 runCurrent()
                 assertEquals(1, observed.size, "No signal when session has no schedules")
             }
@@ -230,7 +228,7 @@ val sqliteScheduleRepositoryTest by testSuite {
                     }
                 }
                 val first = Instant.fromEpochSeconds(10)
-                repo.create(7, first, null, "schedule", first)
+                repo.create(AgentId(7), first, null, "schedule", first)
                 runCurrent()
                 val self = assertNotNull(observed.single().headers[MqHeaders.OriginId])
                 val originHeaders = mapOf(MqHeaders.OriginId to self)

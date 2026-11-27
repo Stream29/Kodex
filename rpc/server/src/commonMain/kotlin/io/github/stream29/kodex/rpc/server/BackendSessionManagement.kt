@@ -5,6 +5,7 @@ import io.github.stream29.kodex.agentsession.contract.AgentForkSourceChanged
 import io.github.stream29.kodex.agentsession.contract.KodexAgentSession
 import io.github.stream29.kodex.agentsession.contract.KodexSessionRepository
 import io.github.stream29.kodex.agentsession.contract.RunningSubagentsPreventDeletion
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.contract.ext.initialize
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAtOrNull
@@ -61,11 +62,11 @@ internal class BackendSessionManagement(
     suspend fun getSessionCatalog(includeArchived: Boolean): List<SessionCatalogEntry> = inBackend {
         commands.withLock {
             repository.listEntries(includeArchived).map { it.toCatalogEntry() }
-                .sortedWith(compareByDescending<SessionCatalogEntry> { it.updatedAt }.thenByDescending { it.sessionIndex })
+                .sortedWith(compareByDescending<SessionCatalogEntry> { it.updatedAt }.thenByDescending { it.rootAgentId })
         }
     }
 
-    suspend fun createSession(cwd: Path): Int = inBackend {
+    suspend fun createSession(cwd: Path): AgentId = inBackend {
         commands.withLock {
             val defaults = newSessionDefaults()
             val initialSettings = KodexAgentSettings(
@@ -103,41 +104,35 @@ internal class BackendSessionManagement(
                 model = model, reasoning = Reasoning(effort = effort), serviceTier = tier, cwd = cwd,
                 requestUserInputMode = request.requestUserInputMode ?: inherited?.requestUserInputMode ?: defaults.requestUserInputMode,
             )
-            val (id, created) = create(initial, attachAutoTitle = true) { "Session $it" }
-            SessionSpawnResult.Created(id, checkNotNull(created.runtime.agentId), created.runtime.invocationId)
+            val (rootAgentId, created) = create(initial, attachAutoTitle = true) { "Session $it" }
+            SessionSpawnResult.Created(rootAgentId, created.runtime.invocationId)
         }
     }
 
-    suspend fun getRootAgentId(sessionIndex: Int): Int = inBackend {
+    suspend fun isRootAgent(agentId: AgentId): Boolean = inBackend {
+        repository.getAgentRecord(agentId)?.let { it.parentAgentId == null } == true
+    }
+
+    suspend fun archiveSession(rootAgentId: AgentId): Unit = inBackend {
         commands.withLock {
+            requireRootSession(rootAgentId)
+            repository.getEntry(rootAgentId).archive()
+        }
+    }
+
+    suspend fun unarchiveSession(rootAgentId: AgentId): Unit = inBackend {
+        commands.withLock {
+            requireRootSession(rootAgentId)
+            repository.getEntry(rootAgentId).unarchive()
+        }
+    }
+
+    suspend fun deleteSession(rootAgentId: AgentId): Boolean = inBackend {
+        commands.withLock {
+            val record = repository.getAgentRecord(rootAgentId) ?: return@withLock false
+            if (record.parentAgentId != null) throw SessionNotFound()
             try {
-                repository.getRootAgentId(sessionIndex)
-            } catch (error: IllegalArgumentException) {
-                if (sessionIndex !in repository.list()) throw SessionNotFound()
-                throw error
-            }
-        }
-    }
-
-    suspend fun archiveSession(sessionIndex: Int): Unit = inBackend {
-        commands.withLock {
-            requireEntry(sessionIndex)
-            repository.getEntry(sessionIndex).archive()
-        }
-    }
-
-    suspend fun unarchiveSession(sessionIndex: Int): Unit = inBackend {
-        commands.withLock {
-            requireEntry(sessionIndex)
-            repository.getEntry(sessionIndex).unarchive()
-        }
-    }
-
-    suspend fun deleteSession(sessionIndex: Int): Boolean = inBackend {
-        commands.withLock {
-            if (sessionIndex !in repository.list()) return@withLock false
-            try {
-                repository.delete(sessionIndex)
+                repository.delete(rootAgentId)
             } catch (_: RunningSubagentsPreventDeletion) {
                 throw SessionHasRunningSubagents()
             }
@@ -145,16 +140,16 @@ internal class BackendSessionManagement(
         }
     }
 
-    suspend fun forkAgent(agentId: Int): Int = fork(agentId, null, null)
+    suspend fun forkAgent(agentId: AgentId): AgentId = fork(agentId, null, null)
 
     suspend fun forkAgentHistory(
-        agentId: Int,
+        agentId: AgentId,
         untilExclusive: Int,
         expectedCacheNonce: Long,
-    ): Int = fork(agentId, untilExclusive, expectedCacheNonce)
+    ): AgentId = fork(agentId, untilExclusive, expectedCacheNonce)
 
     @OptIn(ExperimentalUuidApi::class)
-    private suspend fun fork(agentId: Int, boundary: Int?, nonce: Long?): Int = inBackend {
+    private suspend fun fork(agentId: AgentId, boundary: Int?, nonce: Long?): AgentId = inBackend {
         commands.withLock {
             if (repository.getAgentRecord(agentId) == null) throw AgentNotFound()
             val source = repository.openSessions.value[agentId]?.takeIf { it.coroutineContext.job.isActive }
@@ -177,8 +172,8 @@ internal class BackendSessionManagement(
                         capture()
                     }
                 }
-                val (targetIndex, settings) = checkNotNull(copy)
-                val target = repository.open(targetIndex)
+                val (targetRootAgentId, settings) = checkNotNull(copy)
+                val target = repository.open(targetRootAgentId)
                 try {
                     target.runtime.modify { storage ->
                         storage.commit(
@@ -186,20 +181,20 @@ internal class BackendSessionManagement(
                                 threadId = Uuid.generateV7().toString(),
                                 turnId = Uuid.generateV7().toString(),
                                 turnState = null,
-                                name = "[fork] ${settings.name.trim().ifEmpty { "Session $targetIndex" }}",
+                                name = "[fork] ${settings.name.trim().ifEmpty { "Session $targetRootAgentId" }}",
                             ),
                         )
                     }
                 } finally {
-                    withContext(NonCancellable) { repository.closeSession(targetIndex) }
+                    withContext(NonCancellable) { repository.closeSession(targetRootAgentId) }
                 }
-                targetIndex
+                targetRootAgentId
             } catch (_: AgentForkSourceChanged) {
                 throw AgentNotActive()
             } catch (failure: Throwable) {
-                copy?.let { (targetIndex, _) ->
+                copy?.let { (targetRootAgentId, _) ->
                     withContext(NonCancellable) {
-                        runCatching { repository.delete(targetIndex) }.onFailure(failure::addSuppressed)
+                        runCatching { repository.delete(targetRootAgentId) }.onFailure(failure::addSuppressed)
                     }
                 }
                 throw failure
@@ -207,7 +202,7 @@ internal class BackendSessionManagement(
         }
     }
 
-    internal suspend fun <T> withPersistedAgent(agentId: Int, action: suspend () -> T): T = inBackend {
+    internal suspend fun <T> withPersistedAgent(agentId: AgentId, action: suspend () -> T): T = inBackend {
         commands.withLock {
             repository.getAgentRecord(agentId) ?: throw AgentNotFound()
             action()
@@ -217,12 +212,12 @@ internal class BackendSessionManagement(
     private suspend fun create(
         initialSettings: KodexAgentSettings,
         attachAutoTitle: Boolean,
-        name: (Int) -> String,
-    ): Pair<Int, KodexAgentSession> {
-        val index = repository.create()
+        name: (AgentId) -> String,
+    ): Pair<AgentId, KodexAgentSession> {
+        val rootAgentId = repository.create()
         try {
-            val session = repository.open(index)
-            session.runtime.modify { it.initialize(initialSettings.copy(name = name(index))) }
+            val session = repository.open(rootAgentId)
+            session.runtime.modify { it.initialize(initialSettings.copy(name = name(rootAgentId))) }
             if (attachAutoTitle) {
                 attachSessionTitleGeneration(
                     scope = session.runtime,
@@ -231,16 +226,17 @@ internal class BackendSessionManagement(
                     generator = titleGenerator,
                 )
             }
-            return index to session
+            return rootAgentId to session
         } catch (failure: Throwable) {
             withContext(NonCancellable) {
-                runCatching { repository.delete(index) }.onFailure(failure::addSuppressed)
+                runCatching { repository.delete(rootAgentId) }.onFailure(failure::addSuppressed)
             }
             throw failure
         }
     }
 
-    private suspend fun requireEntry(index: Int) {
-        if (index !in repository.list()) throw SessionNotFound()
+    private suspend fun requireRootSession(rootAgentId: AgentId) {
+        val record = repository.getAgentRecord(rootAgentId) ?: throw SessionNotFound()
+        if (record.parentAgentId != null) throw SessionNotFound()
     }
 }

@@ -2,6 +2,7 @@ package io.github.stream29.kodex.rpc.server
 
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.sqlite.initializeKodexHomeDatabase
 import io.github.stream29.kodex.agentstorage.sqlite.recomputeSessionCatalog
 import io.github.stream29.kodex.rpc.models.AgentSqlCellBytes
@@ -39,17 +40,16 @@ val backendAgentSqlTest by testSuite(compartment = { TestCompartment.RealTime })
             openSqliteConnection(path).use { db ->
                 initializeKodexHomeDatabase(db)
                 db.query("PRAGMA journal_mode=WAL")
-                db.execute("INSERT INTO sessions VALUES(8)")
-                db.execute("INSERT INTO agents(agent_id, session_id, completed) VALUES(12,8,1)")
+                db.execute("INSERT INTO agents(agent_id, root_agent_id, completed) VALUES(12,12,1)")
                 db.execute("""INSERT INTO agent_commits VALUES(
-                    12,'settings',0,'{"name":"fixture","cwd":"/fixture"}','2026-11-20T00:00:00Z')""")
+                    12,'settings_snapshot',0,'{"name":"fixture","cwd":"/fixture"}','2026-11-20T00:00:00Z')""")
                 db.execute("""INSERT INTO agent_commits VALUES(
                     12,'event_terminal_exited',1,'{"session_id":37,"name":"Fixture command","exit_code":18}','2026-11-20T00:00:01Z')""")
                 db.execute("""INSERT INTO agent_commits VALUES(
                     12,'llm_request_meta_response',2,'{"total_tokens":1598,"latency_ms":25,"elapsed_ns":20000000,"output_tokens":8}',
                     '2026-11-20T00:00:02Z')""")
                 db.execute("INSERT INTO session_catalog_view(root_agent_id) VALUES(12)")
-                db.recomputeSessionCatalog(12)
+                db.recomputeSessionCatalog(AgentId(12))
                 db.execute("CREATE TABLE internal_test_only (private_value TEXT)")
             }
         }
@@ -63,7 +63,7 @@ val backendAgentSqlTest by testSuite(compartment = { TestCompartment.RealTime })
             val service = BackendAgentSql(path)
             val schema = service.schema()
             assertEquals(2, schema.queryModelVersion)
-            assertEquals(listOf("sessions", "agents", "agent_commits", "session_catalog_view"), schema.relations.map { it.name })
+            assertEquals(listOf("agents", "agent_commits", "session_catalog_view"), schema.relations.map { it.name })
             val catalog = schema.relations.last()
             assertFalse(catalog.derived)
             assertEquals(listOf("root_agent_id", "name", "cwd", "created_at", "updated_at"), catalog.columns.map { it.name })
@@ -74,7 +74,9 @@ val backendAgentSqlTest by testSuite(compartment = { TestCompartment.RealTime })
                 assertEquals(1, result.rows?.size)
             }
             assertEquals(AgentSqlError.DENIED, service.query("SELECT cwd_key FROM session_groups").error?.code)
-            val reply = service.query("SELECT count(*) AS same, NULL AS same FROM sessions; /* trailing */")
+            assertNotNull(service.query("SELECT * FROM sessions").error)
+            assertNotNull(service.query("SELECT session_id FROM agents").error)
+            val reply = service.query("SELECT count(*) AS same, NULL AS same FROM agents WHERE parent_agent_id IS NULL; /* trailing */")
             assertNull(reply.error)
             assertEquals(listOf("same", "same"), reply.columns)
             val row = assertNotNull(reply.rows).single()
@@ -110,11 +112,11 @@ val backendAgentSqlTest by testSuite(compartment = { TestCompartment.RealTime })
             assertTrue(timeout.elapsedMillis >= 1000)
             openSqliteConnection(path).use { db ->
                 db.execute("BEGIN IMMEDIATE")
-                db.execute("INSERT INTO sessions VALUES(14)")
-                assertEquals(1, service.query("SELECT * FROM sessions").rows?.size)
+                db.execute("INSERT INTO agents(agent_id, root_agent_id, completed) VALUES(14,14,0)")
+                assertEquals(1, service.query("SELECT * FROM agents").rows?.size)
                 db.execute("COMMIT")
             }
-            assertEquals(2, service.query("SELECT * FROM sessions").rows?.size)
+            assertEquals(2, service.query("SELECT * FROM agents").rows?.size)
         }
         test("the SQL reader rejects legacy schema before preparing a public query") { path ->
             val legacy = Path(checkNotNull(path.parent), "legacy.db")
@@ -137,22 +139,22 @@ val backendAgentSqlTest by testSuite(compartment = { TestCompartment.RealTime })
                 assertEquals(size == 1001, reply.truncated)
             }
             openSqliteConnection(path).use { db ->
-                db.execute("UPDATE agent_commits SET payload_json=? WHERE type='settings'", listOf("\"${"α".repeat(120_000)}\""))
+                db.execute("UPDATE agent_commits SET payload_json=? WHERE type='settings_snapshot'", listOf("\"${"α".repeat(120_000)}\""))
             }
-            val one = service.query("SELECT payload_json FROM agent_commits WHERE type='settings'")
+            val one = service.query("SELECT payload_json FROM agent_commits WHERE type='settings_snapshot'")
             assertFalse(assertNotNull(one.truncated))
-            val many = service.query("SELECT a.payload_json FROM agent_commits a CROSS JOIN agent_commits b CROSS JOIN agent_commits c WHERE a.type='settings'")
+            val many = service.query("SELECT a.payload_json FROM agent_commits a CROSS JOIN agent_commits b CROSS JOIN agent_commits c WHERE a.type='settings_snapshot'")
             assertTrue(assertNotNull(many.truncated))
             assertEquals(4, many.rows?.size)
             assertTrue(AgentSqlResultJson.encodeToString(AgentSqlQueryResult.serializer(), many).encodeToByteArray().size <= AgentSqlResultBytes)
             val wide = List(5) { "payload_json" }.joinToString(",")
             assertEquals(AgentSqlError.VALUE_TOO_LARGE,
-                service.query("SELECT $wide FROM agent_commits WHERE type='settings'").error?.code)
+                service.query("SELECT $wide FROM agent_commits WHERE type='settings_snapshot'").error?.code)
             openSqliteConnection(path).use { db ->
-                db.execute("UPDATE agent_commits SET payload_json=? WHERE type='settings'", listOf("\"${"x".repeat(AgentSqlCellBytes)}\""))
+                db.execute("UPDATE agent_commits SET payload_json=? WHERE type='settings_snapshot'", listOf("\"${"x".repeat(AgentSqlCellBytes)}\""))
             }
             assertEquals(AgentSqlError.VALUE_TOO_LARGE,
-                service.query("SELECT payload_json FROM agent_commits WHERE type='settings'").error?.code)
+                service.query("SELECT payload_json FROM agent_commits WHERE type='settings_snapshot'").error?.code)
         }
     }
 }

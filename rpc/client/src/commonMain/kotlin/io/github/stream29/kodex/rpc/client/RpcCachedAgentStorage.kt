@@ -1,6 +1,7 @@
 package io.github.stream29.kodex.rpc.client
 
 import io.github.reactivecircus.cache4k.Cache
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
 import io.github.stream29.kodex.agentstorage.contract.ObservableKodexAgentStorage
@@ -33,17 +34,17 @@ import kotlin.time.Duration.Companion.seconds
 import kotlin.time.TimeSource
 
 public actual suspend fun CoroutineScope.rpcCachedAgentStorage(
-    sessionIndex: Int,
+    agentId: AgentId,
     rpc: AgentRuntimeRpc,
 ): ObservableKodexAgentStorage = rpcCachedAgentStorage(
-    sessionIndex = sessionIndex,
+    agentId = agentId,
     rpc = rpc,
     valueCacheSize = 1_024,
     timeSource = TimeSource.Monotonic,
 )
 
 internal suspend fun CoroutineScope.rpcCachedAgentStorage(
-    sessionIndex: Int,
+    agentId: AgentId,
     rpc: AgentRuntimeRpc,
     valueCacheSize: Int,
     timeSource: TimeSource,
@@ -55,17 +56,17 @@ internal suspend fun CoroutineScope.rpcCachedAgentStorage(
     val scope = CoroutineScope(coroutineContext + binding)
     try {
         val nonce = scope.rpcStateIn(
-            get = { binding.read { rpc.getCacheNonce(sessionIndex) } },
-            getFlow = { rpc.getCacheNonceFlow(sessionIndex).untilBindingEnds(binding) },
+            get = { binding.read { rpc.getCacheNonce(agentId) } },
+            getFlow = { rpc.getCacheNonceFlow(agentId).untilBindingEnds(binding) },
         )
         val latest = scope.rpcStateIn(
-            get = { binding.read { rpc.getLatestIndex(sessionIndex) } },
-            getFlow = { rpc.getLatestIndexFlow(sessionIndex).untilBindingEnds(binding) },
+            get = { binding.read { rpc.getLatestIndex(agentId) } },
+            getFlow = { rpc.getLatestIndexFlow(agentId).untilBindingEnds(binding) },
         )
         currentCoroutineContext().ensureActive()
         binding.ensureActive()
         return RpcCachedAgentStorage(
-            sessionIndex = sessionIndex,
+            agentId = agentId,
             rpc = rpc,
             binding = binding,
             cacheNonce = nonce,
@@ -123,7 +124,7 @@ private val SingleCommitCategorySets: Set<Set<AgentCommitType>> = setOf(
 )
 
 private class RpcCachedAgentStorage(
-    private val sessionIndex: Int,
+    override val agentId: AgentId,
     private val rpc: AgentRuntimeRpc,
     private val binding: Job,
     override val cacheNonce: StateFlow<Long>,
@@ -131,7 +132,6 @@ private class RpcCachedAgentStorage(
     valueCacheSize: Int,
     timeSource: TimeSource,
 ) : ObservableKodexAgentStorage {
-    override val agentId: Int = sessionIndex
     private val mutex = Mutex()
     private var valuesNonce: Long? = null
     private val values = Cache.Builder<ExactCacheKey, List<IndexedAgentCommit>>()
@@ -165,7 +165,7 @@ private class RpcCachedAgentStorage(
     ): Int {
         val nonce = cached { it }
         val result = remote {
-            rpc.countCommitsIn(sessionIndex, nonce, range.first, range.last, types)
+            rpc.countCommitsIn(agentId, nonce, range.first, range.last, types)
         }
         return cached(nonce) { result }
     }
@@ -179,7 +179,7 @@ private class RpcCachedAgentStorage(
         val (nonce, hit) = cached { it to exactKey?.let(values::get) }
         if (hit != null) return hit.take(limit)
         val result = remote {
-            rpc.getFirstCommitsIn(sessionIndex, nonce, range.first, range.last, types, limit)
+            rpc.getFirstCommitsIn(agentId, nonce, range.first, range.last, types, limit)
         }
         return cached(nonce) {
             cacheResult(result, types, limit)
@@ -196,7 +196,7 @@ private class RpcCachedAgentStorage(
         val (nonce, hit) = cached { it to exactKey?.let(values::get) }
         if (hit != null) return hit.takeLast(limit)
         val result = remote {
-            rpc.getLastCommitsIn(sessionIndex, nonce, range.first, range.last, types, limit)
+            rpc.getLastCommitsIn(agentId, nonce, range.first, range.last, types, limit)
         }
         return cached(nonce) {
             cacheResult(result, types, limit)

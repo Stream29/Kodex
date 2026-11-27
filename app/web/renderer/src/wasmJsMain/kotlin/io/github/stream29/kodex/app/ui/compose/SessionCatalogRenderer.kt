@@ -77,7 +77,7 @@ private class ComposeCatalogRenderer(private val restoration: RowMenuFocusRestor
                         when (rows) {
                             SessionCatalogRows.Loading -> item { UiText("Loading sessions…") }
                             SessionCatalogRows.Empty -> item { UiText("No persisted sessions") }
-                            is SessionCatalogRows.Entries -> items(rows.entries, key = { it.sessionIndex }) { entry ->
+                            is SessionCatalogRows.Entries -> items(rows.entries, key = { it.rootAgentId.value }) { entry ->
                                 CatalogRow(entry, fallback, { onOpen(entry) }) { onContextMenu(entry, it) }
                             }
                         }
@@ -127,8 +127,8 @@ internal fun CatalogContextMenu(
             command()
         }
         CatalogMenuPopup(origin, bounds, graphical.point, onDismiss = { run(onDismiss) }) { first ->
-            UiText(entry.name ?: "Session ${entry.sessionIndex}")
-            UiText("Index: ${entry.sessionIndex}")
+            UiText(entry.name ?: "Session ${entry.rootAgentId}")
+            UiText("Index: ${entry.rootAgentId}")
             val zone = TimeZone.currentSystemDefault()
             entry.createdAt?.let { UiText("Created at: ${formatPopupTimestamp(it, zone)}") }
             entry.updatedAt?.let { UiText("Updated at: ${formatPopupTimestamp(it, zone)}") }
@@ -202,7 +202,7 @@ internal fun CatalogRow(
     selected: Boolean? = null,
     onMenu: (SessionCatalogMenuOrigin) -> Unit,
 ) {
-    val anchor = remember(entry.sessionIndex, entry.rootAgentId, fallback) { CatalogRowAnchor(entry, fallback) }
+    val anchor = remember(entry.rootAgentId, fallback) { CatalogRowAnchor(entry, fallback) }
     SideEffect { anchor.entry = entry }
     val focus = remember(anchor) { FocusRequester() }
     DisposableEffect(anchor) { onDispose { anchor.bounds = null } }
@@ -236,8 +236,8 @@ internal fun CatalogRow(
         CompactTextButton(
             onOpen,
             Modifier.weight(1f).focusRequester(focus).semantics {
-                contentDescription = entry.name ?: "Session ${entry.sessionIndex}"
-                testTag = "session-catalog-row-${entry.sessionIndex}"
+                contentDescription = entry.name ?: "Session ${entry.rootAgentId}"
+                testTag = "session-catalog-row-${entry.rootAgentId}"
                 if (selected != null) this.selected = selected
                 stateDescription = buildList {
                     if (entry.running) add("Running")
@@ -253,7 +253,7 @@ internal fun CatalogRow(
             },
         ) {
             Column(Modifier.fillMaxWidth()) {
-                Text(entry.name ?: "Session ${entry.sessionIndex}", maxLines = 1, overflow = TextOverflow.Ellipsis,
+                Text(entry.name ?: "Session ${entry.rootAgentId}", maxLines = 1, overflow = TextOverflow.Ellipsis,
                     style = MaterialTheme.typography.labelLarge)
                 if (entry.running || selected != null && entry.archived) {
                     Row(
@@ -277,7 +277,7 @@ internal fun CatalogRow(
                 }
             }
         }
-        SemanticRowMenuAction("Open menu for session ${entry.sessionIndex}") {
+        SemanticRowMenuAction("Open menu for session ${entry.rootAgentId}") {
             if (!focusRow()) false else {
                 showMenu()
                 true

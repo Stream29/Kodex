@@ -4,6 +4,7 @@ package io.github.stream29.kodex.cli.rpc
 
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.app.agent.contract.ComposerLifecycle
@@ -277,7 +278,7 @@ val draftAndSettingsBoundaryTest by testSuite(compartment = { TestCompartment.Re
                     assertEquals(capturedCwd, draft.settings.value.cwd)
                     assertNull(draft.submit(revision, views::open))
                     val next = assertNotNull(draft.submit(later, views::open))
-                    assertNotEquals(first.sessionIndex, next.sessionIndex)
+                    assertNotEquals(first.rootAgentId, next.rootAgentId)
                     assertEquals(2, creations)
                     assertEquals("", draft.composer.state.value.text)
                     draft.settings.first { it.cwd == home }
@@ -411,7 +412,7 @@ val draftAndSettingsBoundaryTest by testSuite(compartment = { TestCompartment.Re
     }
 }
 
-private suspend fun readFirstUserMessage(services: RpcServices, agentId: Int): StableUserMessage =
+private suspend fun readFirstUserMessage(services: RpcServices, agentId: AgentId): StableUserMessage =
     withTimeout(5.seconds) {
         while (true) {
             try {

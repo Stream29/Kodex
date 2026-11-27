@@ -14,6 +14,7 @@ import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.text.AnnotatedString
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.app.agent.contract.*
 import io.github.stream29.kodex.app.ui.UiText
@@ -28,7 +29,7 @@ import kotlin.time.Instant
 val offscreenUserInputTest by testSuite {
     test("secret metadata freeform keeps keyboard submission and in-flight disabled guards") { userInputScene { ports, vm, _ ->
         ports.pending.value = AskUserEntry(
-            askId = 9,
+            askId = AskId(9),
             questions = RequestUserInputArgs(listOf(
                 RequestUserInputQuestion("secret", "Secret", "Value", isSecret = true),
             )),
@@ -90,7 +91,7 @@ val offscreenUserInputTest by testSuite {
         val enabled = mutableStateOf(true)
         var calls = 0
         val scene = OffscreenScene.create(width = 400, height = 160) {
-            rememberComposeUserInputRenderer().Frame(1, 0, 1) { controls ->
+            rememberComposeUserInputRenderer().Frame(AskId(1), 0, 1) { controls ->
                 controls.Submit("Go", enabled.value) { calls++ }
                 LaunchedEffect(Unit) { controls.requestFocus(UserInputFocusTarget.Submit) }
             }
@@ -116,7 +117,7 @@ val offscreenUserInputTest by testSuite {
     test("compact option has radio semantics, full description and less height than the original button") { offscreenTest {
         val description = "Only this module"
         val scene = OffscreenScene.create(width = 480) {
-            rememberComposeUserInputRenderer().Frame(2, 0, 1) { controls ->
+            rememberComposeUserInputRenderer().Frame(AskId(2), 0, 1) { controls ->
                 controls.question(0, "density").Option("Compact", description, false, true, false, true) {}
                 OutlinedButton({}, Modifier.fillMaxWidth()) {
                     Column(Modifier.fillMaxWidth()) { Text("Baseline"); Text(description) }
@@ -142,7 +143,7 @@ val offscreenUserInputTest by testSuite {
         val selected = mutableStateOf(false)
         var calls = 0
         val scene = OffscreenScene.create {
-            rememberComposeUserInputRenderer().Frame(3, 0, 1) { controls ->
+            rememberComposeUserInputRenderer().Frame(AskId(3), 0, 1) { controls ->
                 controls.question(0, "keyboard").Option("Choose", "Complete description", selected.value, enabled.value, true, true) {
                     calls++; selected.value = true
                 }
@@ -191,7 +192,7 @@ val offscreenUserInputTest by testSuite {
             assertEquals(listOf("scope", "note"), response.answers.keys.toList())
             assertEquals(listOf("Current module"), response.answers.getValue("scope").answers)
             assertEquals(listOf("user_note: details"), response.answers.getValue("note").answers)
-            assertEquals(1, submittedAskId)
+            assertEquals(AskId(1), submittedAskId)
             assertEquals(listOf("submit"), ports.order)
             scene.frame()
         } finally { scene.close() }
@@ -227,7 +228,7 @@ val offscreenUserInputTest by testSuite {
             val renderer = object : UserInputRenderer {
                 @Composable
                 override fun Frame(
-                    askId: Int, revision: Long, questionCount: Int, content: @Composable (UserInputRenderScope) -> Unit,
+                    askId: AskId, revision: Long, questionCount: Int, content: @Composable (UserInputRenderScope) -> Unit,
                 ) {
                     graphical.Frame(askId, revision, questionCount) { controls ->
                         content(object : UserInputRenderScope by controls {
@@ -239,14 +240,14 @@ val offscreenUserInputTest by testSuite {
                                         label: String, description: String, selected: Boolean, enabled: Boolean,
                                         autoFocus: Boolean, first: Boolean, onClick: () -> Unit,
                                     ) {
-                                        if (askId == 1 && first) option = onClick
+                                        if (askId == AskId(1) && first) option = onClick
                                         original.Option(label, description, selected, enabled, autoFocus, first, onClick)
                                     }
                                     @Composable override fun FreeForm(
                                         text: String, enabled: Boolean, autoFocus: Boolean,
                                         onChange: (String) -> Boolean, onSubmitted: () -> Unit,
                                     ) {
-                                        if (askId == 1) edit = onChange
+                                        if (askId == AskId(1)) edit = onChange
                                         original.FreeForm(text, enabled, autoFocus, onChange, onSubmitted)
                                     }
                                 }
@@ -261,8 +262,8 @@ val offscreenUserInputTest by testSuite {
             scene.settle { option != null && edit != null }
             val oldOption = assertNotNull(option)
             val oldEdit = assertNotNull(edit)
-            ports.pending.value = inputEvent(2, "Replacement prompt")
-            scene.settle { vm.pendingInput().askId == 2 && scene.hasText("Scope: Replacement prompt") }
+            ports.pending.value = inputEvent(AskId(2), "Replacement prompt")
+            scene.settle { vm.pendingInput().askId == AskId(2) && scene.hasText("Scope: Replacement prompt") }
             oldOption()
             assertFalse(oldEdit("late text"))
             scene.settle { true }
@@ -278,7 +279,7 @@ val offscreenUserInputTest by testSuite {
             val graphical = rememberComposeUserInputRenderer()
             val renderer = object : UserInputRenderer {
                 @Composable
-                override fun Frame(askId: Int, revision: Long, questionCount: Int, content: @Composable (UserInputRenderScope) -> Unit) {
+                override fun Frame(askId: AskId, revision: Long, questionCount: Int, content: @Composable (UserInputRenderScope) -> Unit) {
                     graphical.Frame(askId, revision, questionCount) { controls ->
                         content(object : UserInputRenderScope by controls {
                             @Composable override fun Submit(label: String, enabled: Boolean, onClick: () -> Unit) {
@@ -332,8 +333,8 @@ val offscreenUserInputTest by testSuite {
             scene.settle { vm.state.value !is RequestUserInputState.Pending }
             assertEquals(listOf("submit"), ports.order)
             assertEquals(0, ports.cancellations)
-            ports.pending.value = inputEvent(2)
-            scene.settle { vm.pendingInput().askId == 2 }
+            ports.pending.value = inputEvent(AskId(2))
+            scene.settle { vm.pendingInput().askId == AskId(2) }
             assertTrue(owner.coroutineContext.job.isActive)
         } finally { scene.close() }
     } }
@@ -372,7 +373,7 @@ private fun UserInputHost(
     val state = vm.state.collectAsState().value
     if (state is RequestUserInputState.Pending) {
         val tracked = object : UserInputRenderer {
-            @Composable override fun Frame(askId: Int, revision: Long, questionCount: Int, content: @Composable (UserInputRenderScope) -> Unit) {
+            @Composable override fun Frame(askId: AskId, revision: Long, questionCount: Int, content: @Composable (UserInputRenderScope) -> Unit) {
                 renderer.Frame(askId, revision, questionCount) { controls ->
                     content(object : UserInputRenderScope by controls {
                         override fun requestFocus(target: UserInputFocusTarget) { targets?.add(target); controls.requestFocus(target) }
@@ -412,7 +413,7 @@ private suspend fun userInputScene(block: suspend (InputPorts, RequestUserInputV
     try { block(ports, vm, owner) } finally { vm.close(); owner.coroutineContext.job.cancelAndJoin() }
 }
 
-internal fun inputEvent(askId: Int = 1, prompt: String = "Which scope?") = AskUserEntry(
+internal fun inputEvent(askId: AskId = AskId(1), prompt: String = "Which scope?") = AskUserEntry(
     askId = askId,
     questions = RequestUserInputArgs(listOf(
         RequestUserInputQuestion("scope", "Scope", prompt, options = listOf(
@@ -426,12 +427,12 @@ internal fun inputEvent(askId: Int = 1, prompt: String = "Which scope?") = AskUs
 
 internal class InputPorts : RequestUserInputDependencies {
     override val pending = MutableStateFlow<AskUserEntry?>(inputEvent())
-    val submitted = mutableListOf<Pair<Int, RequestUserInputResponse>>()
+    val submitted = mutableListOf<Pair<AskId, RequestUserInputResponse>>()
     val order = mutableListOf<String>()
     var gate: CompletableDeferred<Unit>? = null
     var failure: Throwable? = null
     var cancellations = 0
-    override suspend fun submitAnswer(askId: Int, response: RequestUserInputResponse) {
+    override suspend fun submitAnswer(askId: AskId, response: RequestUserInputResponse) {
         this.submitted += askId to response
         order += "submit"
         try { gate?.await() } catch (failure: CancellationException) { cancellations++; throw failure }

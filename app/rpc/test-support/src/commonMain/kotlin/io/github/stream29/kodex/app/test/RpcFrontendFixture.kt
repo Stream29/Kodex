@@ -7,6 +7,7 @@ import io.github.stream29.kodex.utils.stream.InMemoryStreamService
 
 import io.github.stream29.kodex.agentsession.sqlite.SqliteKodexSessionRepository
 import io.github.stream29.kodex.agentsession.test.testKodexAgentDependencies
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
@@ -164,7 +165,7 @@ public actual suspend fun deleteTestDirectory(path: Path) {
 
 public actual suspend fun CoroutineScope.seedTestHistory(
     home: Path, name: String, events: Map<Int, IndexCommit>,
-): Int {
+): AgentId {
     val repository = SqliteKodexSessionRepository(home, testKodexAgentDependencies(), InMemoryMqBroker())
     try {
         val index = repository.create()

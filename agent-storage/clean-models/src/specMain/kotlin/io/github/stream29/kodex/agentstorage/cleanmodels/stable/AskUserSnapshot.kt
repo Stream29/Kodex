@@ -2,6 +2,7 @@
 
 package io.github.stream29.kodex.agentstorage.cleanmodels.stable
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 import kotlinx.serialization.SerialName
@@ -26,7 +27,7 @@ public data class AskUserAnswer(
 @Serializable
 public data class AskUserEntry(
     @SerialName("ask_id")
-    public val askId: Int,
+    public val askId: AskId,
     public val questions: RequestUserInputArgs,
     public val answer: AskUserAnswer? = null,
     @SerialName("created_at")

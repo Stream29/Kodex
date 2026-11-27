@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.rpc.models
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.ReasoningEffort
 import io.github.stream29.kodex.openai.RequestUserInputMode
@@ -8,7 +9,7 @@ import kotlinx.serialization.Serializable
 
 /** A claimed invocation must match a live Agent owner on the backend accepting the request. */
 @Serializable
-public data class SessionSpawnSource(public val agentId: Int, public val invocationId: String)
+public data class SessionSpawnSource(public val agentId: AgentId, public val invocationId: String)
 
 /** Creation-time overrides only; provider session identities and history are not inputs. */
 @Serializable
@@ -26,7 +27,7 @@ public data class SessionSpawnRequest(
 public sealed interface SessionSpawnResult {
     @Serializable
     public data class Created(
-        public val sessionId: Int, public val rootAgentId: Int, public val invocationId: String,
+        public val rootAgentId: AgentId, public val invocationId: String,
     ) : SessionSpawnResult
 
     @Serializable

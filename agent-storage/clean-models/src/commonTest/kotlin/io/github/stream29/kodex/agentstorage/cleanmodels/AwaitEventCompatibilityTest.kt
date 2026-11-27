@@ -26,7 +26,7 @@ val awaitEventCompatibilityTest by testSuite {
         )
         for (args in legacy) {
             assertFailsWith<IllegalArgumentException> {
-                AgentCommitType.AwaitEventToolEvent.decodePayloadJson(
+                AgentCommitType.ToolAwaitEvent.decodePayloadJson(
                     """{"type":"await_event_tool_event","call_id":"fixture","arguments":$args,"result":{"type":"failure","message":"fixture"}}""",
                 )
             }
@@ -35,7 +35,7 @@ val awaitEventCompatibilityTest by testSuite {
             }
         }
         val compatible = """{"name":"Wait for input","events":[{"type":"user_message"}]}"""
-        val stable = assertIs<StableAwait>(AgentCommitType.AwaitEventToolEvent.decodePayloadJson(
+        val stable = assertIs<StableAwait>(AgentCommitType.ToolAwaitEvent.decodePayloadJson(
             """{"type":"await_event_tool_event","call_id":"fixture","arguments":$compatible,"result":{"type":"failure","message":"fixture"}}""",
         ))
         assertEquals("Wait for input", stable.arguments.name)
@@ -43,16 +43,16 @@ val awaitEventCompatibilityTest by testSuite {
 
     test("persisted deadline and arming round-trip without reaching model arguments") {
         val encoded = """[{"type":"await_event","call_id":"fixture","arguments":{"name":"Wait for deadline","events":[{"type":"timeout","duration_ms":1000}]},"timeout_at":"2026-11-17T00:00:01Z","armed_for_agent_id":4}]"""
-        val snapshot = assertIs<UnstableSnapshot>(AgentCommitType.Unstable.decodePayloadJson(encoded))
+        val snapshot = assertIs<UnstableSnapshot>(AgentCommitType.UnstableSnapshot.decodePayloadJson(encoded))
         val pending = assertIs<PendingAwait>(snapshot.events.single())
         assertEquals(Instant.parse("2026-11-17T00:00:01Z"), pending.timeoutAt)
-        assertEquals(4, pending.armedForAgentId)
+        assertEquals(AgentId(4), pending.armedForAgentId)
         val providerArgs = assertIs<ResponseItem.FunctionCall>(pending.toResponseHistoryItems().single()).arguments
         assertEquals(setOf("name", "events"), OpenAiJsonCodec.parseToJsonElement(providerArgs).jsonObject.keys)
         assertFalse("timeout_at" in providerArgs)
         assertFalse("armed_for_agent_id" in providerArgs)
         assertFailsWith<IllegalArgumentException> {
-            AgentCommitType.Unstable.decodePayloadJson(encoded.replace(""","timeout_at":"2026-11-17T00:00:01Z","armed_for_agent_id":4""", ""))
+            AgentCommitType.UnstableSnapshot.decodePayloadJson(encoded.replace(""","timeout_at":"2026-11-17T00:00:01Z","armed_for_agent_id":4""", ""))
         }
     }
 }

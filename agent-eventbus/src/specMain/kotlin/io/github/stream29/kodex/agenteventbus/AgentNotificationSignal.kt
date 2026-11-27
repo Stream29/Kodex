@@ -1,5 +1,7 @@
 package io.github.stream29.kodex.agenteventbus
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.utils.mq.MqBroker
 import io.github.stream29.kodex.utils.mq.MqResyncReason
 import kotlinx.coroutines.flow.Flow
@@ -12,24 +14,24 @@ public sealed interface AgentNotificationSignal {
     @Serializable
     @SerialName(BackendSignalKeys.NotificationAskUserCreated)
     public data class AskUserCreated(
-        public val sessionIndex: Int,
-        public val agentId: Int,
-        public val askId: Int,
+        public val rootAgentId: AgentId,
+        public val agentId: AgentId,
+        public val askId: AskId,
     ) : AgentNotificationSignal
 
     @Serializable
     @SerialName(BackendSignalKeys.NotificationStopAssistant)
     public data class StopAssistantMessage(
-        public val sessionIndex: Int,
-        public val agentId: Int,
+        public val rootAgentId: AgentId,
+        public val agentId: AgentId,
         public val commitIndex: Int,
     ) : AgentNotificationSignal
 
     @Serializable
     @SerialName(BackendSignalKeys.NotificationStopError)
     public data class StopUnhandledError(
-        public val sessionIndex: Int,
-        public val agentId: Int,
+        public val rootAgentId: AgentId,
+        public val agentId: AgentId,
         public val message: String?,
     ) : AgentNotificationSignal
 }

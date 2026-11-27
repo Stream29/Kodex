@@ -16,6 +16,7 @@ import io.github.stream29.kodex.agentsession.contract.SessionResidencyTable
 import io.github.stream29.kodex.agentsession.contract.StoredAgent
 import io.github.stream29.kodex.agentsession.contract.pendingDeadline
 import io.github.stream29.kodex.agentstate.impl.KodexAgentState
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SteerSnapshot
@@ -65,7 +66,8 @@ public actual class InMemoryKodexSessionRepository internal constructor(
     KodexSessionRepository,
     CoroutineScope by scope {
     private val entriesMutex: Mutex = Mutex()
-    private val sessions: MutableMap<Int, SessionNode> = linkedMapOf()
+    private val sessions: MutableMap<AgentId, SessionNode> = linkedMapOf()
+    private var nextIdValue: Int = 0
     private val residency = SessionResidencyTable(
         scope = this,
         mutex = entriesMutex,
@@ -74,17 +76,17 @@ public actual class InMemoryKodexSessionRepository internal constructor(
         onTurnActiveRenewal = onTurnActiveRenewal,
         turnRenewalInterval = turnRenewalInterval,
     )
-    private val mutableEntries = MutableStateFlow<List<Int>>(emptyList())
-    private val mutableAwaitDeadlines = MutableStateFlow<Map<Int, PendingAwaitDeadline>>(emptyMap())
+    private val mutableEntries = MutableStateFlow<List<AgentId>>(emptyList())
+    private val mutableAwaitDeadlines = MutableStateFlow<Map<AgentId, PendingAwaitDeadline>>(emptyMap())
     private val mutableStopEvents = MutableSharedFlow<IndexedAgentStopEvent>(
         replay = 0,
         extraBufferCapacity = 64,
         onBufferOverflow = BufferOverflow.DROP_OLDEST,
     )
 
-    actual override val entries: StateFlow<List<Int>> = mutableEntries.asStateFlow()
-    actual override val openSessions: StateFlow<Map<Int, KodexAgentSession>> = residency.openSessions
-    actual override val pendingAwaitDeadlines: StateFlow<Map<Int, PendingAwaitDeadline>> = mutableAwaitDeadlines.asStateFlow()
+    actual override val entries: StateFlow<List<AgentId>> = mutableEntries.asStateFlow()
+    actual override val openSessions: StateFlow<Map<AgentId, KodexAgentSession>> = residency.openSessions
+    actual override val pendingAwaitDeadlines: StateFlow<Map<AgentId, PendingAwaitDeadline>> = mutableAwaitDeadlines.asStateFlow()
     actual override val stopEvents: Flow<IndexedAgentStopEvent> = mutableStopEvents.asSharedFlow()
 
     init {
@@ -104,7 +106,7 @@ public actual class InMemoryKodexSessionRepository internal constructor(
         }
     }
 
-    actual override suspend fun list(): List<Int> = entriesMutex.withLock {
+    actual override suspend fun list(): List<AgentId> = entriesMutex.withLock {
         requireOpen()
         entries.value
     }
@@ -113,55 +115,53 @@ public actual class InMemoryKodexSessionRepository internal constructor(
         includeArchived: Boolean,
     ): List<KodexSessionEntry> = entriesMutex.withLock {
         requireOpen()
-        entries.value.mapNotNull { entryIndex ->
-            val session = requireSession(entryIndex)
+        entries.value.mapNotNull { rootAgentId ->
+            val session = requireSession(rootAgentId)
             if (session.archived && !includeArchived) return@mapNotNull null
             session.toEntry(
-                entryIndex = entryIndex,
-                owner = residency.activeSessionOrNullLocked(entryIndex),
-                updateArchived = { updated -> updateArchived(entryIndex, updated) },
+                owner = residency.activeSessionOrNullLocked(rootAgentId),
+                updateArchived = { updated -> updateArchived(rootAgentId, updated) },
             )
         }
     }
 
-    actual override suspend fun getEntry(entryIndex: Int): KodexSessionEntry =
+    actual override suspend fun getEntry(rootAgentId: AgentId): KodexSessionEntry =
         entriesMutex.withLock {
             requireOpen()
-            requireSession(entryIndex).toEntry(
-                entryIndex = entryIndex,
-                owner = residency.activeSessionOrNullLocked(entryIndex),
-                updateArchived = { updated -> updateArchived(entryIndex, updated) },
+            requireSession(rootAgentId).toEntry(
+                owner = residency.activeSessionOrNullLocked(rootAgentId),
+                updateArchived = { updated -> updateArchived(rootAgentId, updated) },
             )
         }
 
     private suspend fun updateArchived(
-        entryIndex: Int,
+        rootAgentId: AgentId,
         archived: Boolean,
     ): Unit = entriesMutex.withLock {
         requireOpen()
-        requireSession(entryIndex).archived = archived
+        requireSession(rootAgentId).archived = archived
     }
 
-    actual override suspend fun create(): Int = entriesMutex.withLock {
+    actual override suspend fun create(): AgentId = entriesMutex.withLock {
         requireOpen()
-        val index = nextSessionIndex()
-        check(sessions.put(index, SessionNode(InMemoryKodexAgentStorage.empty(index))) == null)
-        mutableEntries.value = (entries.value + index).sorted()
-        index
+        val rootAgentId = nextAgentId()
+        check(sessions.put(rootAgentId, SessionNode(InMemoryKodexAgentStorage.empty(rootAgentId))) == null)
+        mutableEntries.value = (entries.value + rootAgentId).sorted()
+        rootAgentId
     }
 
-    actual override suspend fun createFork(sourceEntryIndex: Int): Int = entriesMutex.withLock {
+    actual override suspend fun createFork(sourceRootAgentId: AgentId): AgentId = entriesMutex.withLock {
         requireOpen()
-        val source = requireSession(sourceEntryIndex).storage
-        val index = nextSessionIndex()
+        val source = requireSession(sourceRootAgentId).storage
+        val rootAgentId = nextAgentId()
         val commits = source.getCommitsIn(0..source.latestIndex())
-        sessions[index] = SessionNode(forkStorage(index, commits))
-        mutableEntries.value = (entries.value + index).sorted()
-        index
+        sessions[rootAgentId] = SessionNode(forkStorage(rootAgentId, commits))
+        mutableEntries.value = (entries.value + rootAgentId).sorted()
+        rootAgentId
     }
 
     actual override suspend fun createAgentFork(
-        sourceAgentId: Int,
+        sourceAgentId: AgentId,
         expectedOwner: KodexAgentSession?,
         untilExclusive: Int?,
     ): AgentForkCopy? = entriesMutex.withLock {
@@ -175,13 +175,13 @@ public actual class InMemoryKodexSessionRepository internal constructor(
         require(untilExclusive == null || untilExclusive > 0 && untilExclusive - 1 <= latest) { "Invalid fork boundary." }
         val last = untilExclusive?.minus(1) ?: latest
         val settings = checkNotNull(source.getSettingsAtOrNull(last))
-        val point = source.getCommitAtOrBefore(last, setOf(AgentCommitType.ContextCompaction))
+        val point = source.getCommitAtOrBefore(last, setOf(AgentCommitType.CompactionReplay))
         val from = point?.index ?: 0
         val commits = buildList {
             if (from > 0) addAll(source.getCommitsIn(0..0))
             addAll(source.getCommitsIn(from..last))
             if (from > 0 && point != null) {
-                for (type in listOf(AgentCommitType.Settings, AgentCommitType.AskUser, AgentCommitType.Unstable)) {
+                for (type in listOf(AgentCommitType.SettingsSnapshot, AgentCommitType.AskUserSnapshot, AgentCommitType.UnstableSnapshot)) {
                     if (none { it.index == from && it.commit.commitType == type }) {
                         source.getCommitAtOrBefore(from - 1, setOf(type))
                             ?.let { add(it.copy(index = from, createdAt = point.createdAt)) }
@@ -189,39 +189,38 @@ public actual class InMemoryKodexSessionRepository internal constructor(
                 }
             }
         }
-        val index = nextSessionIndex()
-        sessions[index] = SessionNode(forkStorage(index, commits))
-        mutableEntries.value = (entries.value + index).sorted()
-        AgentForkCopy(index, settings)
+        val rootAgentId = nextAgentId()
+        sessions[rootAgentId] = SessionNode(forkStorage(rootAgentId, commits))
+        mutableEntries.value = (entries.value + rootAgentId).sorted()
+        AgentForkCopy(rootAgentId, settings)
     }
 
-    actual override suspend fun getAgentRecord(agentId: Int): StoredAgent? = entriesMutex.withLock {
+    actual override suspend fun getAgentRecord(agentId: AgentId): StoredAgent? = entriesMutex.withLock {
         requireOpen()
         sessions[agentId]?.let { StoredAgent(agentId, agentId, null, false) }
     }
 
-    actual override suspend fun openAgent(agentId: Int): KodexAgentSession? = entriesMutex.withLock {
+    actual override suspend fun openAgent(agentId: AgentId): KodexAgentSession? = entriesMutex.withLock {
         requireOpen()
         if (agentId in sessions) openRootLocked(agentId) else null
     }
 
     actual override suspend fun openForAwaitDeadline(
-        agentId: Int,
+        agentId: AgentId,
         expected: PendingAwaitDeadline,
     ): KodexAgentSession? = entriesMutex.withLock {
         if (mutableAwaitDeadlines.value[agentId] != expected || agentId !in sessions) return@withLock null
         openRootLocked(agentId)
     }
 
-    actual override suspend fun open(entryIndex: Int): KodexAgentSession = entriesMutex.withLock {
-        openRootLocked(entryIndex)
+    actual override suspend fun open(rootAgentId: AgentId): KodexAgentSession = entriesMutex.withLock {
+        openRootLocked(rootAgentId)
     }
 
-    private suspend fun openRootLocked(entryIndex: Int): KodexAgentSession {
+    private suspend fun openRootLocked(rootAgentId: AgentId): KodexAgentSession {
         requireOpen()
-        require(entryIndex >= 0) { "Session entry index must be non-negative." }
-        val root = requireSession(entryIndex)
-        residency.reuseOrCleanupLocked(entryIndex)?.let { return it }
+        val root = requireSession(rootAgentId)
+        residency.reuseOrCleanupLocked(rootAgentId)?.let { return it }
         val storageScope = CoroutineScope(coroutineContext.minusKey(Job) + SupervisorJob())
         val sessionScope = supervisorChildScope()
         val storage = root.storage.withAccess(
@@ -229,8 +228,8 @@ public actual class InMemoryKodexSessionRepository internal constructor(
                 check(storageScope.isActive && !root.deleted.value) { "AgentSession timeline is closed." }
             },
             onUnstableChanged = { snapshot ->
-                val deadline = snapshot?.let { (it.commit as UnstableSnapshot).pendingDeadline(entryIndex, it.index) }
-                mutableAwaitDeadlines.update { if (deadline == null) it - entryIndex else it + (entryIndex to deadline) }
+                val deadline = snapshot?.let { (it.commit as UnstableSnapshot).pendingDeadline(rootAgentId, it.index) }
+                mutableAwaitDeadlines.update { if (deadline == null) it - rootAgentId else it + (rootAgentId to deadline) }
             },
         )
         return try {
@@ -242,16 +241,16 @@ public actual class InMemoryKodexSessionRepository internal constructor(
             ).buildMasterAgentRuntime(dependencies)
             sessionScope.launch(start = CoroutineStart.UNDISPATCHED) {
                 runtime.stopEvents.collect { event ->
-                    mutableStopEvents.tryEmit(IndexedAgentStopEvent(entryIndex = entryIndex, event = event))
+                    mutableStopEvents.tryEmit(IndexedAgentStopEvent(rootAgentId = rootAgentId, event = event))
                 }
             }
             val session = InMemoryKodexAgentSession(
                 scope = sessionScope,
-                sessionId = entryIndex,
+                rootAgentId = rootAgentId,
                 storage = storage,
                 runtime = runtime,
             )
-            residency.installLocked(entryIndex, session, storageScope)
+            residency.installLocked(rootAgentId, session, storageScope)
         } catch (failure: Throwable) {
             withContext(NonCancellable) {
                 sessionScope.cancelAndJoin()
@@ -261,26 +260,25 @@ public actual class InMemoryKodexSessionRepository internal constructor(
         }
     }
 
-    actual override suspend fun closeSession(entryIndex: Int): Unit = entriesMutex.withLock {
-        residency.closeLocked(entryIndex)
+    actual override suspend fun closeSession(rootAgentId: AgentId): Unit = entriesMutex.withLock {
+        residency.closeLocked(rootAgentId)
     }
 
     actual override suspend fun closeAllSessions(): Unit = entriesMutex.withLock {
         residency.closeAllLocked()
     }
 
-    actual override suspend fun delete(entryIndex: Int) {
+    actual override suspend fun delete(rootAgentId: AgentId) {
         val handle = entriesMutex.withLock {
             requireOpen()
-            require(entryIndex >= 0) { "Session entry index must be non-negative." }
-            val root = requireSession(entryIndex)
+            val root = requireSession(rootAgentId)
             root.deleted.value = true
             // Wait for writes that already passed the access guard before removing the deadline.
             withContext(NonCancellable) { root.storage.latestIndex() }
-            mutableAwaitDeadlines.update { it - entryIndex }
-            sessions.remove(entryIndex)
-            mutableEntries.value = entries.value - entryIndex
-            residency.detachLocked(entryIndex)
+            mutableAwaitDeadlines.update { it - rootAgentId }
+            sessions.remove(rootAgentId)
+            mutableEntries.value = entries.value - rootAgentId
+            residency.detachLocked(rootAgentId)
         }
         if (handle != null) {
             withContext(NonCancellable) {
@@ -289,21 +287,21 @@ public actual class InMemoryKodexSessionRepository internal constructor(
         }
     }
 
-    private fun nextSessionIndex(): Int {
-        var value = 0
-        while (value in sessions) value += 1
-        return value
+    private fun nextAgentId(): AgentId {
+        val id = AgentId(nextIdValue)
+        nextIdValue += 1
+        return id
     }
 
-    private fun requireSession(index: Int): SessionNode =
-        requireNotNull(sessions[index]) { "No session exists at index $index." }
+    private fun requireSession(rootAgentId: AgentId): SessionNode =
+        requireNotNull(sessions[rootAgentId]) { "No session exists for root agent $rootAgentId." }
 
     private fun requireOpen() {
         check(coroutineContext[Job]?.isActive == true) { "Session repository is closed." }
     }
 
     private fun forkStorage(
-        agentId: Int,
+        agentId: AgentId,
         commits: List<IndexedAgentCommit>,
     ): InMemoryKodexAgentStorage {
         val filtered = commits.mapNotNull { row ->
@@ -322,7 +320,7 @@ public actual class InMemoryKodexSessionRepository internal constructor(
 
 private class InMemoryKodexAgentSession(
     scope: CoroutineScope,
-    override val sessionId: Int,
+    override val rootAgentId: AgentId,
     override val storage: MutableObservableKodexAgentStorage,
     override val runtime: AgentRuntime,
 ) : KodexAgentSession, CoroutineScope by scope
@@ -354,7 +352,6 @@ private class SessionNode(
 }
 
 private suspend fun SessionNode.toEntry(
-    entryIndex: Int,
     owner: KodexAgentSession?,
     updateArchived: suspend (Boolean) -> Unit,
 ): KodexSessionEntry {
@@ -364,8 +361,7 @@ private suspend fun SessionNode.toEntry(
     val lastActivityAt = if (latest >= 0) storage.getCommitAtOrBefore(latest)?.createdAt?.takeIf { it != Instant.DISTANT_PAST } else null
     val agentId = checkNotNull(storage.agentId)
     return object : KodexSessionEntry {
-        override val entryIndex: Int = entryIndex
-        override val rootAgentId: Int = agentId
+        override val rootAgentId: AgentId = agentId
         override val name: String? = sessionName
         override val createdAt: Instant? = createdAt
         override val lastActivityAt: Instant? = lastActivityAt

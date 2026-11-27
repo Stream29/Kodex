@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.agentstorage.sqlite
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.utils.sqlite.SqliteConnection
 
 internal const val CreateSessionGroupsTable = """
@@ -40,8 +41,8 @@ internal fun SqliteConnection.requireSessionGroupsSchema() {
     ) { "SQLite session groups require the complete 0.7.4 Kodex Home migration." }
 }
 
-public actual fun SqliteConnection.sessionCatalogGroup(rootAgentId: Int): SessionCatalogGroup? =
-    query("SELECT cwd FROM session_catalog_view WHERE root_agent_id = ?", listOf(rootAgentId.toLong()))
+public actual fun SqliteConnection.sessionCatalogGroup(rootAgentId: AgentId): SessionCatalogGroup? =
+    query("SELECT cwd FROM session_catalog_view WHERE root_agent_id = ?", listOf(rootAgentId.value.toLong()))
         .singleOrNull()?.let { SessionCatalogGroup(it.single() as String?) }
 
 public actual fun SqliteConnection.recordSessionGroupMutation(

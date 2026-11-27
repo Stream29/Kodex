@@ -5,6 +5,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.app.sessiondelete.SessionDeleteContent
 import io.github.stream29.kodex.app.sessiondelete.contract.SessionDeleteDependencies
 import io.github.stream29.kodex.app.sessiondelete.createSessionDeleteViewModel
@@ -75,7 +76,7 @@ internal fun RendererSmoke(
         UiAction("Open fixture delete confirmation", onClick = { confirmation = true }, enabled = !confirmation)
         if (confirmation) {
             val child = remember {
-                createSessionDeleteViewModel(41, "fixture", SessionDeleteDependencies { deletions++; true })
+                createSessionDeleteViewModel(AgentId(41), "fixture", SessionDeleteDependencies { deletions++; true })
             }
             SessionDeleteContent(
                 child,

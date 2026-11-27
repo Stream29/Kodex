@@ -461,7 +461,7 @@ internal class HistoryTurnDurationResolver(
         if (upperInclusive < 0) return null
         val prevFinalIndex = storage.getLastCommitsIn(
             range = 0..upperInclusive,
-            types = setOf(AgentCommitType.AssistantMessage, AgentCommitType.AssistantMessageFinal),
+            types = setOf(AgentCommitType.AssistantMessageFinal),
             limit = 1,
         ).lastOrNull()?.index
         val lowerBound = (prevFinalIndex ?: -1) + 1

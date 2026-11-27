@@ -11,6 +11,7 @@ import io.github.stream29.kodex.agentstate.contract.canCompact
 import io.github.stream29.kodex.agentstate.contract.canRequestResponseApi
 import io.github.stream29.kodex.agentstate.tool.toPendingToolEvent
 import io.github.stream29.kodex.agentstate.tool.visibleToolSpecs
+import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
@@ -546,7 +547,7 @@ private class KodexAgentStateImpl(
     }
 
     override suspend fun answerAskUser(
-        askId: Int,
+        askId: AskId,
         response: RequestUserInputResponse,
     ): AskUserEntry = writeMutex.withLock {
         val answered = storage.answerAskUser(askId, response, now())
@@ -897,13 +898,13 @@ private val StableStateByCommitType: Map<AgentCommitType, KodexAgentStateValue> 
         AgentCommitType.EventSchedule, AgentCommitType.EventSubagentCompleted, AgentCommitType.EventTerminalExited,
     )) put(type, KodexAgentStateValue.UserMessage)
     for (type in listOf(
-        AgentCommitType.AssistantMessage, AgentCommitType.AssistantMessageCommentary, AgentCommitType.AssistantMessageFinal,
+        AgentCommitType.AssistantMessageCommentary, AgentCommitType.AssistantMessageFinal,
     )) put(type, KodexAgentStateValue.AssistantMessage)
     for (type in listOf(
-        AgentCommitType.AwaitEventToolEvent, AgentCommitType.PlanUpdate, AgentCommitType.CommandExecutionToolEvent,
-        AgentCommitType.PatchToolEvent, AgentCommitType.ReadMediaToolEvent, AgentCommitType.InvalidToolCall,
-        AgentCommitType.ServerToolSearch, AgentCommitType.HostedWebSearch, AgentCommitType.HostedImageGeneration,
-        AgentCommitType.JsonToolEvent, AgentCommitType.TextToolEvent, AgentCommitType.CustomToolEvent,
+        AgentCommitType.ToolAwaitEvent, AgentCommitType.PlanUpdate, AgentCommitType.ToolCommandExecution,
+        AgentCommitType.ToolPatch, AgentCommitType.ToolReadMedia, AgentCommitType.ToolInvalidCall,
+        AgentCommitType.ToolServerSearch, AgentCommitType.ToolHostedWebSearch, AgentCommitType.ToolHostedImageGeneration,
+        AgentCommitType.ToolJson, AgentCommitType.ToolText, AgentCommitType.ToolCustom,
     )) put(type, KodexAgentStateValue.ToolCompleted)
 }
 
@@ -952,7 +953,7 @@ private suspend fun KodexAgentStorage.startsNewTurnAfter(index: Int): Boolean {
         .lastOrNull()
         ?.commit
         ?.commitType
-    return last == AgentCommitType.AssistantMessage || last == AgentCommitType.AssistantMessageFinal
+    return last == AgentCommitType.AssistantMessageFinal
 }
 
 private suspend fun KodexAgentStorage.requireNoPendingServerToolSearch() {

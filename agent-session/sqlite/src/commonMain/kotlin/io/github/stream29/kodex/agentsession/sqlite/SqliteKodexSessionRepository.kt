@@ -18,6 +18,7 @@ import io.github.stream29.kodex.agentruntime.contract.PendingAwaitDeadline
 import io.github.stream29.kodex.agentruntime.impl.buildMasterAgentRuntime
 import io.github.stream29.kodex.agentsession.contract.*
 import io.github.stream29.kodex.agentstate.impl.KodexAgentState
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SteerSnapshot
@@ -72,7 +73,7 @@ public actual class SqliteKodexSessionRepository internal constructor(
     origin: TimeMark,
     onTurnActiveRenewal: suspend () -> Unit,
     turnRenewalInterval: () -> Duration,
-    private val onDeleteInTransaction: (sessionId: Int) -> () -> Unit = { {} },
+    private val onDeleteInTransaction: (rootAgentId: AgentId) -> () -> Unit = { {} },
     private val broker: MqBroker,
 ) : KodexSessionRepository, CoroutineCloseable, CoroutineScope by scope {
     private val agents = SqliteAgentRecords(connection)
@@ -95,9 +96,9 @@ public actual class SqliteKodexSessionRepository internal constructor(
         onBufferOverflow = BufferOverflow.DROP_OLDEST,
     )
 
-    public actual override val entries: StateFlow<List<Int>> = mutableEntries.asStateFlow()
-    public actual override val openSessions: StateFlow<Map<Int, KodexAgentSession>> = residency.openSessions
-    public actual override val pendingAwaitDeadlines: StateFlow<Map<Int, PendingAwaitDeadline>> = mutableAwaitDeadlines.asStateFlow()
+    public actual override val entries: StateFlow<List<AgentId>> = mutableEntries.asStateFlow()
+    public actual override val openSessions: StateFlow<Map<AgentId, KodexAgentSession>> = residency.openSessions
+    public actual override val pendingAwaitDeadlines: StateFlow<Map<AgentId, PendingAwaitDeadline>> = mutableAwaitDeadlines.asStateFlow()
     public actual override val stopEvents: Flow<IndexedAgentStopEvent> = mutableStopEvents.asSharedFlow()
 
     private var closed = false
@@ -106,7 +107,7 @@ public actual class SqliteKodexSessionRepository internal constructor(
 
     @OptIn(ExperimentalCoroutinesApi::class)
     private val runningGroupObservation = scope.launch {
-        var previouslyRunning = emptySet<Int>()
+        var previouslyRunning = emptySet<AgentId>()
         openSessions.flatMapLatest { sessions ->
             if (sessions.isEmpty()) flowOf(emptySet())
             else combine(sessions.map { (id, session) ->
@@ -172,26 +173,14 @@ public actual class SqliteKodexSessionRepository internal constructor(
         check(!closed && coroutineContext[Job]?.isActive == true) { "Session repository is closed" }
     }
 
-    private fun inventory(): List<Int> = querySessionInventory(connection)
+    private fun inventory(): List<AgentId> = querySessionInventory(connection)
 
-    private fun requireEntry(index: Int) {
-        require(
-            index >= 0 &&
-                connection.query("SELECT 1 FROM sessions WHERE session_id = ?", listOf(index.toLong())).isNotEmpty(),
-        ) { "Session does not exist" }
-    }
-
-    public actual override suspend fun getRootAgentId(entryIndex: Int): Int = withDbLock {
-        requireOpen()
-        agents.rootId(entryIndex)
-    }
-
-    public actual override suspend fun getAgentRecord(agentId: Int): StoredAgent? = withDbLock {
+    public actual override suspend fun getAgentRecord(agentId: AgentId): StoredAgent? = withDbLock {
         requireOpen()
         agents.get(agentId)
     }
 
-    public actual suspend fun createChild(parentAgentId: Int, expectedOwner: KodexAgentSession?): StoredAgent = lifecycleMutex.withLock {
+    public actual suspend fun createChild(parentAgentId: AgentId, expectedOwner: KodexAgentSession?): StoredAgent = lifecycleMutex.withLock {
         if (expectedOwner != null && residency.activeSessionOrNullLocked(parentAgentId) !== expectedOwner) {
             throw AgentResumeNotAdmittedException()
         }
@@ -205,7 +194,7 @@ public actual class SqliteKodexSessionRepository internal constructor(
         }
     }
 
-    public actual suspend fun discardUninitializedChild(agentId: Int): Boolean = lifecycleMutex.withLock {
+    public actual suspend fun discardUninitializedChild(agentId: AgentId): Boolean = lifecycleMutex.withLock {
         val discarded = withDbLock {
             requireOpen()
             val discarded = broker.publishAfterCommit(originHeaders) { signals ->
@@ -222,12 +211,12 @@ public actual class SqliteKodexSessionRepository internal constructor(
         discarded
     }
 
-    public actual suspend fun markChildCompleted(agentId: Int): Int? = withDbLock {
+    public actual suspend fun markChildCompleted(agentId: AgentId): AgentId? = withDbLock {
         requireOpen()
         connection.transaction { agents.markChildCompleted(agentId) }
     }
 
-    public actual override suspend fun list(): List<Int> = withDbLock {
+    public actual override suspend fun list(): List<AgentId> = withDbLock {
         requireOpen()
         inventory()
     }
@@ -259,7 +248,7 @@ public actual class SqliteKodexSessionRepository internal constructor(
         StoredSessionGroupPage(page.nonce, page.rows.map { entry(it, active) }, page.hiddenCount)
     }
 
-    private fun runningGroupsLocked(): Map<Int, String?> = buildMap {
+    private fun runningGroupsLocked(): Map<AgentId, String?> = buildMap {
         for ((id, owner) in openSessions.value) {
             if (owner.coroutineContext[Job]?.isActive != true || owner.runtime.runningTurn.value == null) continue
             // A child Agent has no physical directory row and does not affect root catalog status.
@@ -287,7 +276,7 @@ public actual class SqliteKodexSessionRepository internal constructor(
         }
         val parts = key.split('.')
         if (parts.size != 3 || parts[0] != "agent") return
-        val agentId = parts[1].toIntOrNull()?.takeIf { it >= 0 } ?: return
+        val agentId = parts[1].toIntOrNull()?.takeIf { it >= 0 }?.let(::AgentId) ?: return
         when (key) {
             BackendSignalKeys.agentRunning(agentId) -> withDbLock { if (!closed) refreshGroupsLocked() }
             BackendSignalKeys.agentTimeline(agentId) -> lifecycleMutex.withLock { refreshTimelineLocked(agentId) }
@@ -309,7 +298,7 @@ public actual class SqliteKodexSessionRepository internal constructor(
     }
 
     // Storage takes the DB mutex itself. Hold the lifecycle lock to keep the handle alive.
-    private suspend fun refreshTimelineLocked(agentId: Int) {
+    private suspend fun refreshTimelineLocked(agentId: AgentId) {
         val session = residency.activeSessionOrNullLocked(agentId) as? SqliteSession ?: return
         try {
             session.storage.refreshObservableState()
@@ -320,17 +309,17 @@ public actual class SqliteKodexSessionRepository internal constructor(
         }
     }
 
-    private suspend fun evictDeletedLocked(agentId: Int) {
+    private suspend fun evictDeletedLocked(agentId: AgentId) {
         residency.closeLocked(agentId)
         withDbLock { mutableAwaitDeadlines.value -= agentId }
     }
 
-    public actual override suspend fun getEntry(entryIndex: Int): KodexSessionEntry = withDbLock {
+    public actual override suspend fun getEntry(rootAgentId: AgentId): KodexSessionEntry = withDbLock {
         requireOpen()
-        requireEntry(entryIndex)
+        agents.requireRoot(rootAgentId)
         val activeSessions = openSessions.value
         entry(
-            connection.query("$RootCatalog AND root.session_id = ?", listOf(entryIndex.toLong())).single(),
+            connection.query("$RootCatalog AND root.agent_id = ?", listOf(rootAgentId.value.toLong())).single(),
             activeSessions,
         )
     }
@@ -339,13 +328,11 @@ public actual class SqliteKodexSessionRepository internal constructor(
 
     private fun entry(
         row: List<Any?>,
-        activeSessions: Map<Int, KodexAgentSession>,
+        activeSessions: Map<AgentId, KodexAgentSession>,
     ): KodexSessionEntry {
-        val index = (row[0] as Long).toInt()
-        val rootId = (row[6] as Long).toInt()
+        val rootId = AgentId((row[0] as Long).toInt())
         val owner = activeSessions[rootId]?.takeIf { it.coroutineContext[Job]?.isActive == true }
         return object : KodexSessionEntry {
-            override val entryIndex = index
             override val rootAgentId = rootId
             override val archived = row[1] == 1L
             override val name = row[2] as String?
@@ -353,18 +340,18 @@ public actual class SqliteKodexSessionRepository internal constructor(
             override val lastActivityAt = instant(row[5])
             override val isActive = owner != null
             override val running = owner?.runtime?.runningTurn?.value != null
-            override suspend fun archive() = archive(index, true)
-            override suspend fun unarchive() = archive(index, false)
+            override suspend fun archive() = archive(rootId, true)
+            override suspend fun unarchive() = archive(rootId, false)
         }
     }
 
-    private suspend fun archive(index: Int, value: Boolean): Unit = withDbLock {
+    private suspend fun archive(rootAgentId: AgentId, value: Boolean): Unit = withDbLock {
         requireOpen()
-        requireEntry(index)
+        agents.requireRoot(rootAgentId)
         val groupChanges = broker.publishAfterCommit(originHeaders) { signals ->
             connection.transaction {
-                if (!agents.archiveRoot(index, value)) return@transaction emptyMap()
-                val group = checkNotNull(connection.sessionCatalogGroup(agents.rootId(index)))
+                if (!agents.archiveRoot(rootAgentId, value)) return@transaction emptyMap()
+                val group = checkNotNull(connection.sessionCatalogGroup(rootAgentId))
                 signals.add(BackendSignalKeys.SessionGroups)
                 connection.recordSessionGroupMutation(group, group)
             }
@@ -372,19 +359,19 @@ public actual class SqliteKodexSessionRepository internal constructor(
         publishGroupsCommitted(groupChanges)
     }
 
-    public actual override suspend fun create(): Int = withDbLock {
+    public actual override suspend fun create(): AgentId = withDbLock {
         requireOpen()
         createCopyLocked(null)
     }
 
-    public actual override suspend fun createFork(sourceEntryIndex: Int): Int = withDbLock {
+    public actual override suspend fun createFork(sourceRootAgentId: AgentId): AgentId = withDbLock {
         requireOpen()
-        val agentId = agents.rootId(sourceEntryIndex)
-        createCopyLocked(agentId)
+        agents.requireRoot(sourceRootAgentId)
+        createCopyLocked(sourceRootAgentId)
     }
 
     public actual override suspend fun createAgentFork(
-        sourceAgentId: Int,
+        sourceAgentId: AgentId,
         expectedOwner: KodexAgentSession?,
         untilExclusive: Int?,
     ): AgentForkCopy? = withDbLock {
@@ -393,14 +380,14 @@ public actual class SqliteKodexSessionRepository internal constructor(
         val activeOwner = openSessions.value[sourceAgentId]?.takeIf { it.coroutineContext.job.isActive }
         if (activeOwner !== expectedOwner) throw AgentForkSourceChanged()
         require(activeOwner?.runtime?.runningTurn?.value == null) { "Cannot fork a running Agent." }
-        val source = sourceAgentId.toLong()
+        val source = sourceAgentId.value.toLong()
         val latest = connection.query(
             """SELECT max("index") FROM agent_commits WHERE agent_id = ?""", listOf(source),
         ).single().single() as Long?
         require(latest != null) { "Cannot fork an uninitialized Agent." }
         val last = if (untilExclusive == null) latest else untilExclusive.toLong() - 1
         require(last in 0..latest) { "Invalid fork boundary." }
-        val settingsType = AgentCommitType.Settings.wireName
+        val settingsType = AgentCommitType.SettingsSnapshot.wireName
         require(connection.query(
             """SELECT 1 FROM agent_commits WHERE agent_id = ? AND type = ? AND "index" = 0""",
             listOf(source, settingsType),
@@ -410,28 +397,24 @@ public actual class SqliteKodexSessionRepository internal constructor(
                 ORDER BY "index" DESC LIMIT 1""",
             listOf(source, settingsType, last),
         ).single().single() as String
-        val settings = AgentCommitType.Settings.decodePayloadJson(payload) as KodexAgentSettings
+        val settings = AgentCommitType.SettingsSnapshot.decodePayloadJson(payload) as KodexAgentSettings
         val checkpoint = connection.query(
             """SELECT max("index") FROM agent_commits WHERE agent_id = ? AND type = ? AND "index" <= ?""",
-            listOf(source, AgentCommitType.ContextCompaction.wireName, last),
+            listOf(source, AgentCommitType.CompactionReplay.wireName, last),
         ).single().single() as Long? ?: 0L
         AgentForkCopy(createCopyLocked(sourceAgentId, checkpoint..last), settings)
     }
 
     private fun createCopyLocked(
-        sourceAgent: Int?,
+        sourceAgent: AgentId?,
         window: LongRange? = null,
-    ): Int {
-        val (index, targetAgent, groups) = broker.publishAfterCommit(originHeaders) { signals ->
+    ): AgentId {
+        val (targetAgent, groups) = broker.publishAfterCommit(originHeaders) { signals ->
             connection.transaction {
-                var candidate = 0L
-                inventory().forEach { if (it.toLong() == candidate) candidate++ }
-                check(candidate <= Int.MAX_VALUE)
-                connection.execute("INSERT INTO sessions(session_id) VALUES (?)", listOf(candidate))
-                val targetAgent = agents.createRoot(candidate.toInt())
+                val targetAgent = agents.createRoot()
                 if (sourceAgent != null) {
-                    val source = sourceAgent.toLong()
-                    val target = targetAgent.toLong()
+                    val source = sourceAgent.value.toLong()
+                    val target = targetAgent.value.toLong()
                     val rangeFilter = if (window == null) "" else """ AND ("index" = 0 OR "index" BETWEEN ? AND ?)"""
                     copyForkRowsLocked(
                         target,
@@ -444,19 +427,19 @@ public actual class SqliteKodexSessionRepository internal constructor(
                 }
                 signals.add(BackendSignalKeys.SessionGroups)
                 val group = checkNotNull(connection.sessionCatalogGroup(targetAgent))
-                Triple(candidate.toInt(), targetAgent, connection.recordSessionGroupMutation(null, group))
+                targetAgent to connection.recordSessionGroupMutation(null, group)
             }
         }
         publishGroupsCommitted(groups)
         if (sourceAgent != null) refreshDeadlineLocked(targetAgent)
         mutableEntries.value = inventory()
-        return index
+        return targetAgent
     }
 
     private fun carryForkSnapshotsLocked(source: Long, target: Long, checkpoint: Long) {
         // A preceding snapshot still governs the start of the new window unless the
         // checkpoint wrote that family itself. Later in-window snapshots still override it.
-        for (type in listOf(AgentCommitType.Settings, AgentCommitType.AskUser, AgentCommitType.Unstable)) {
+        for (type in listOf(AgentCommitType.SettingsSnapshot, AgentCommitType.AskUserSnapshot, AgentCommitType.UnstableSnapshot)) {
             copyForkRowsLocked(
                 target,
                 """SELECT prior.type, ? AS "index", prior.payload_json, checkpoint.created_at
@@ -468,7 +451,7 @@ public actual class SqliteKodexSessionRepository internal constructor(
                             WHERE own.agent_id = prior.agent_id AND own.type = prior.type AND own."index" = ?
                         )
                     ORDER BY prior."index" DESC LIMIT 1""",
-                listOf(checkpoint, AgentCommitType.ContextCompaction.wireName, checkpoint, source, type.wireName, checkpoint, checkpoint),
+                listOf(checkpoint, AgentCommitType.CompactionReplay.wireName, checkpoint, source, type.wireName, checkpoint, checkpoint),
             )
         }
     }
@@ -480,7 +463,7 @@ public actual class SqliteKodexSessionRepository internal constructor(
             """INSERT INTO agent_commits (agent_id, type, "index", payload_json, created_at)
                 SELECT ?, type, "index", CASE
                     WHEN type = ? THEN ?
-                    WHEN type = 'unstable' AND instr(payload_json, '"armed_for_agent_id"') > 0 THEN (
+                    WHEN type = 'unstable_snapshot' AND instr(payload_json, '"armed_for_agent_id"') > 0 THEN (
                         SELECT json_group_array(
                             json(CASE WHEN json_extract(item.value, '$.type') = 'await_event'
                                 THEN json_remove(item.value, '$.armed_for_agent_id') ELSE item.value END)
@@ -489,19 +472,19 @@ public actual class SqliteKodexSessionRepository internal constructor(
                     )
                     ELSE payload_json
                 END, created_at FROM ($selection) WHERE type != ?""",
-            listOf(target, AgentCommitType.Steer.wireName, emptySteerJson) + parameters + AgentCommitType.EventSubagentCreated.wireName,
+            listOf(target, AgentCommitType.SteerSnapshot.wireName, emptySteerJson) + parameters + AgentCommitType.EventSubagentCreated.wireName,
         )
     }
 
-    public actual override suspend fun open(entryIndex: Int): KodexAgentSession = lifecycleMutex.withLock {
+    public actual override suspend fun open(rootAgentId: AgentId): KodexAgentSession = lifecycleMutex.withLock {
         val record = withDbLock {
             requireOpen()
-            checkNotNull(agents.get(agents.rootId(entryIndex)))
+            agents.requireRoot(rootAgentId)
         }
         openLocked(record)
     }
 
-    public actual override suspend fun openAgent(agentId: Int): KodexAgentSession? = lifecycleMutex.withLock {
+    public actual override suspend fun openAgent(agentId: AgentId): KodexAgentSession? = lifecycleMutex.withLock {
         val record = withDbLock {
             requireOpen()
             agents.get(agentId)
@@ -509,7 +492,7 @@ public actual class SqliteKodexSessionRepository internal constructor(
         openLocked(record)
     }
 
-    public actual override suspend fun openForAwaitDeadline(agentId: Int, expected: PendingAwaitDeadline): KodexAgentSession? =
+    public actual override suspend fun openForAwaitDeadline(agentId: AgentId, expected: PendingAwaitDeadline): KodexAgentSession? =
         lifecycleMutex.withLock {
             if (mutableAwaitDeadlines.value[agentId] != expected) return@withLock null
             val record = withDbLock {
@@ -537,7 +520,7 @@ public actual class SqliteKodexSessionRepository internal constructor(
                     requireAccess = { check(storageScope.isActive) { "Session storage is closed" } },
                     onHistoryChanged = { changedTypes ->
                         tryPublishSignal(BackendSignalKeys.agentTimeline(agentId))
-                        if (changedTypes == null || AgentCommitType.Unstable in changedTypes) {
+                        if (changedTypes == null || AgentCommitType.UnstableSnapshot in changedTypes) {
                             refreshDeadlineLocked(agentId)
                             tryPublishSignal(BackendSignalKeys.agentAwaitDeadline(agentId))
                         }
@@ -565,11 +548,11 @@ public actual class SqliteKodexSessionRepository internal constructor(
             }
             sessionScope.launch(start = CoroutineStart.UNDISPATCHED) {
                 runtime.stopEvents.collect { stopEvent ->
-                    mutableStopEvents.tryEmit(IndexedAgentStopEvent(record.sessionId, stopEvent, agentId))
+                    mutableStopEvents.tryEmit(IndexedAgentStopEvent(record.rootAgentId, stopEvent, agentId))
                     publishStopNotification(record, stopEvent)
                 }
             }
-            val session = SqliteSession(sessionScope, record.sessionId, storage, runtime)
+            val session = SqliteSession(sessionScope, record.rootAgentId, storage, runtime)
             withDbLock { requireOpen() }
             residency.installLocked(agentId, session, storageScope)
         } catch (failure: Throwable) {
@@ -593,9 +576,9 @@ public actual class SqliteKodexSessionRepository internal constructor(
         try {
             val notification = when (event) {
                 is AgentStopEvent.AssistantMessage ->
-                    AgentNotificationSignal.StopAssistantMessage(record.sessionId, record.agentId, event.commitIndex)
+                    AgentNotificationSignal.StopAssistantMessage(record.rootAgentId, record.agentId, event.commitIndex)
                 is AgentStopEvent.UnhandledError ->
-                    AgentNotificationSignal.StopUnhandledError(record.sessionId, record.agentId, event.message)
+                    AgentNotificationSignal.StopUnhandledError(record.rootAgentId, record.agentId, event.message)
             }
             broker.publishNotification(notification, originHeaders)
         } catch (error: CancellationException) {
@@ -605,21 +588,23 @@ public actual class SqliteKodexSessionRepository internal constructor(
         }
     }
 
-    public actual override suspend fun closeSession(entryIndex: Int): Unit = lifecycleMutex.withLock {
-        val rootId = withDbLock { agents.findRootId(entryIndex) } ?: return@withLock
-        residency.closeLocked(rootId)
+    public actual override suspend fun closeSession(rootAgentId: AgentId): Unit = lifecycleMutex.withLock {
+        val record = withDbLock { agents.get(rootAgentId) } ?: return@withLock
+        require(record.parentAgentId == null) { "Agent $rootAgentId is a child agent, not a root Session." }
+        residency.closeLocked(rootAgentId)
     }
 
     public actual override suspend fun closeAllSessions(): Unit = lifecycleMutex.withLock {
         residency.closeAllLocked()
     }
 
-    public actual override suspend fun delete(entryIndex: Int): Unit = lifecycleMutex.withLock {
-        val (rootId, agentIds) = withDbLock {
+    public actual override suspend fun delete(rootAgentId: AgentId): Unit = lifecycleMutex.withLock {
+        val agentIds = withDbLock {
             requireOpen()
-            agents.rootId(entryIndex) to agents.idsInSession(entryIndex)
+            agents.requireRoot(rootAgentId)
+            agents.idsInSession(rootAgentId)
         }
-        if (agentIds.any { id -> id != rootId && residency.activeSessionOrNullLocked(id)?.runtime?.runningTurn?.value != null }) {
+        if (agentIds.any { id -> id != rootAgentId && residency.activeSessionOrNullLocked(id)?.runtime?.runningTurn?.value != null }) {
             throw RunningSubagentsPreventDeletion()
         }
         val handles = agentIds.mapNotNull(residency::detachLocked)
@@ -629,10 +614,10 @@ public actual class SqliteKodexSessionRepository internal constructor(
                 requireOpen()
                 val (groupChanges, deletedIds, onSchedulesDeleted) = broker.publishAfterCommit(originHeaders) { signals ->
                     connection.transaction {
-                        val group = checkNotNull(connection.sessionCatalogGroup(rootId))
-                        val deletedIds = agents.idsInSession(entryIndex)
-                        val onSchedulesDeleted = onDeleteInTransaction(entryIndex)
-                        connection.execute("DELETE FROM sessions WHERE session_id = ?", listOf(entryIndex.toLong()))
+                        val group = checkNotNull(connection.sessionCatalogGroup(rootAgentId))
+                        val deletedIds = agents.idsInSession(rootAgentId)
+                        val onSchedulesDeleted = onDeleteInTransaction(rootAgentId)
+                        connection.execute("DELETE FROM agents WHERE agent_id = ?", listOf(rootAgentId.value.toLong()))
                         signals.add(BackendSignalKeys.SessionGroups)
                         for (id in deletedIds) {
                             signals.add(BackendSignalKeys.agentDeleted(id))
@@ -652,12 +637,12 @@ public actual class SqliteKodexSessionRepository internal constructor(
     public actual override suspend fun close(): Unit = closeAndJoin()
 
     /** Called under the same DB lock that serialized the write, after it committed. */
-    private fun refreshDeadlineLocked(agentId: Int) {
+    private fun refreshDeadlineLocked(agentId: AgentId) {
         val deadline = try {
             connection.query(
                 """SELECT "index", payload_json FROM agent_commits
-                    WHERE agent_id = ? AND type = 'unstable' ORDER BY "index" DESC LIMIT 1""",
-                listOf(agentId.toLong()),
+                    WHERE agent_id = ? AND type = 'unstable_snapshot' ORDER BY "index" DESC LIMIT 1""",
+                listOf(agentId.value.toLong()),
             ).singleOrNull()?.let { row ->
                 decodeAwaitDeadline(agentId, (row[0] as Long).toInt(), row[1] as String)
             }
@@ -680,7 +665,7 @@ public actual class SqliteKodexSessionRepository internal constructor(
 
 private class SqliteSession(
     scope: CoroutineScope,
-    override val sessionId: Int,
+    override val rootAgentId: AgentId,
     override val storage: SqliteAgentStorage,
     override val runtime: AgentRuntime,
 ) : KodexAgentSession, CoroutineScope by scope
@@ -796,7 +781,7 @@ public actual suspend fun CoroutineScope.SqliteKodexSessionRepository(
     onTurnActiveRenewal: suspend () -> Unit,
     turnRenewalInterval: () -> Duration,
     dispatcher: CoroutineDispatcher,
-    onDeleteInTransaction: (sessionId: Int) -> () -> Unit,
+    onDeleteInTransaction: (rootAgentId: AgentId) -> () -> Unit,
 ): SqliteKodexSessionRepository {
     require(sessionTtl.isPositive()) { "sessionTtl must be positive: $sessionTtl" }
     val resolvedRoot = fileSystem.resolve(root)
@@ -837,8 +822,8 @@ private val RepositoryBindings = setOf(
 )
 
 internal data class RepositoryInventory(
-    val entries: List<Int>,
-    val deadlines: Map<Int, PendingAwaitDeadline>,
+    val entries: List<AgentId>,
+    val deadlines: Map<AgentId, PendingAwaitDeadline>,
     val groupNonces: Map<String?, Long>,
 )
 
@@ -847,32 +832,33 @@ private fun readInventory(connection: SqliteConnection): RepositoryInventory = R
 )
 
 private const val RootCatalog = """
-    SELECT root.session_id, root.completed, c.name, c.cwd, c.created_at, c.updated_at, c.root_agent_id
+    SELECT root.agent_id, root.completed, c.name, c.cwd, c.created_at, c.updated_at
     FROM agents AS root JOIN session_catalog_view AS c ON c.root_agent_id = root.agent_id
     WHERE root.parent_agent_id IS NULL
 """
 
 internal fun rootCatalogQuery(includeArchived: Boolean): String =
-    "$RootCatalog " + (if (includeArchived) "" else "AND root.completed = 0 ") + "ORDER BY root.session_id"
+    "$RootCatalog " + (if (includeArchived) "" else "AND root.completed = 0 ") + "ORDER BY root.agent_id"
 
-private fun querySessionInventory(connection: SqliteConnection): List<Int> =
-    connection.query("SELECT session_id FROM sessions ORDER BY session_id").map { (it[0] as Long).toInt() }
+private fun querySessionInventory(connection: SqliteConnection): List<AgentId> =
+    connection.query("SELECT agent_id FROM agents WHERE parent_agent_id IS NULL ORDER BY agent_id")
+        .map { AgentId((it[0] as Long).toInt()) }
 
 /** Keyset pages through Agents and reads at most one unstable row per Agent via the primary key. */
-private fun queryAwaitDeadlines(connection: SqliteConnection): Map<Int, PendingAwaitDeadline> = buildMap {
+private fun queryAwaitDeadlines(connection: SqliteConnection): Map<AgentId, PendingAwaitDeadline> = buildMap {
     var after = -1L
     while (true) {
         val rows = connection.query(
             """SELECT a.agent_id, c."index", c.payload_json
                 FROM (SELECT agent_id FROM agents WHERE agent_id > ? ORDER BY agent_id LIMIT 256) AS a
-                LEFT JOIN agent_commits AS c ON c.agent_id = a.agent_id AND c.type = 'unstable'
+                LEFT JOIN agent_commits AS c ON c.agent_id = a.agent_id AND c.type = 'unstable_snapshot'
                     AND c."index" = (SELECT u."index" FROM agent_commits AS u
-                        WHERE u.agent_id = a.agent_id AND u.type = 'unstable' ORDER BY u."index" DESC LIMIT 1)
+                        WHERE u.agent_id = a.agent_id AND u.type = 'unstable_snapshot' ORDER BY u."index" DESC LIMIT 1)
                 ORDER BY a.agent_id""",
             listOf(after),
         )
         for ((rawAgentId, rawIndex, payload) in rows) {
-            val agentId = (rawAgentId as Long).toInt()
+            val agentId = AgentId((rawAgentId as Long).toInt())
             if (rawIndex is Long && payload is String) {
                 decodeAwaitDeadline(agentId, rawIndex.toInt(), payload)?.let { put(agentId, it) }
             }
@@ -882,9 +868,9 @@ private fun queryAwaitDeadlines(connection: SqliteConnection): Map<Int, PendingA
     }
 }
 
-private fun decodeAwaitDeadline(agentId: Int, index: Int, payload: String): PendingAwaitDeadline? =
+private fun decodeAwaitDeadline(agentId: AgentId, index: Int, payload: String): PendingAwaitDeadline? =
     try {
-        (AgentCommitType.Unstable.decodePayloadJson(payload) as UnstableSnapshot).pendingDeadline(agentId, index)
+        (AgentCommitType.UnstableSnapshot.decodePayloadJson(payload) as UnstableSnapshot).pendingDeadline(agentId, index)
     } catch (error: IllegalArgumentException) {
         AwaitProjectionLogger.warn(error) { "Invalid current unstable snapshot for Agent $agentId at index $index." }
         null

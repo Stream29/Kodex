@@ -665,7 +665,7 @@ internal open class SidebarTestAgent(
     override fun forceCompact(): Unit = unused()
     override suspend fun rename(name: String): Unit = unused()
     override fun requestHistoryRevert(untilExclusive: Int, expectedGeneration: Long): Long = unused()
-    override suspend fun forkHistory(untilExclusive: Int, expectedGeneration: Long): Int = unused()
+    override suspend fun forkHistory(untilExclusive: Int, expectedGeneration: Long): io.github.stream29.kodex.agentstorage.cleanmodels.AgentId = unused()
     override suspend fun revertHistory(untilExclusive: Int, expectedGeneration: Long): Unit = unused()
     override fun dismissHistoryRevert(requestId: Long): Unit = unused()
     override fun confirmHistoryRevert(requestId: Long): Unit = unused()

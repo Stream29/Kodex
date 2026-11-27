@@ -214,7 +214,7 @@ val historyIndexComponentTest by testSuite(compartment = { TestCompartment.RealT
                 AgentMessageInputContent.InputText("private"), AgentMessageInputContent.EncryptedContent("cipher"),
             )),
             3 to StableAskUserEvent(
-                askId = 1,
+                askId = io.github.stream29.kodex.agentstorage.cleanmodels.AskId(1),
                 arguments = RequestUserInputArgs(listOf(RequestUserInputQuestion(
                     "secret", "Credential", "Enter token", isSecret = true,
                 ))),

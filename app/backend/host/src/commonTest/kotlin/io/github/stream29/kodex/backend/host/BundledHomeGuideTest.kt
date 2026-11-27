@@ -100,6 +100,7 @@ private suspend fun assertCurrentGuide(target: Path) {
     assertTrue("name: kodex\n" in content)
     assertTrue("kodex agent sql --schema" in content)
     assertTrue("kodex backend status" in content)
+    assertTrue("--agent <ID>" in content)
     assertTrue("no `sessions/` JSON file mirror is written" in content)
 }
 

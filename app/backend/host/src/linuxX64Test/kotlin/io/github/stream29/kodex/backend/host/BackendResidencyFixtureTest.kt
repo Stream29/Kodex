@@ -9,6 +9,7 @@ import de.infix.testBalloon.framework.core.testScope
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentsession.sqlite.SqliteKodexSessionRepository
 import io.github.stream29.kodex.agentsession.test.testKodexAgentDependencies
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
@@ -117,10 +118,8 @@ private suspend fun seed(root: Path, smoke: Boolean, defaultRun: Boolean) = coro
                     sessionId to session
                 }
                 if (defaultRun) {
-                    val (scheduleSession, _) = next("Schedule fixture")
-                    val scheduleAgent = repository.getRootAgentId(scheduleSession)
-                    val (awaitSession, session) = next("Await fixture")
-                    val awaitAgent = repository.getRootAgentId(awaitSession)
+                    val (scheduleAgent, _) = next("Schedule fixture")
+                    val (awaitAgent, session) = next("Await fixture")
                     val deadline = Clock.System.now() + 330.seconds
                     session.runtime.modify {
                         it.commit(UnstableSnapshot(listOf(PendingAwait(
@@ -135,7 +134,7 @@ private suspend fun seed(root: Path, smoke: Boolean, defaultRun: Boolean) = coro
                 } else {
                     val ptyCount = if (smoke) 1 else 12
                     val history = List((if (smoke) 9 else 296) - ptyCount) { ordinal ->
-                        val (sessionId, session) = next("Synthetic history $ordinal")
+                        val (agentId, session) = next("Synthetic history $ordinal")
                         session.runtime.modify { storage ->
                             repeat(if (smoke) 8 else 240) { index ->
                                 val text = "Synthetic session $ordinal, entry $index. " + ("x".repeat(if (smoke) 256 else 2000))
@@ -146,11 +145,11 @@ private suspend fun seed(root: Path, smoke: Boolean, defaultRun: Boolean) = coro
                                 })
                             }
                         }
-                        repository.closeSession(sessionId)
-                        repository.getRootAgentId(sessionId)
+                        repository.closeSession(agentId)
+                        agentId
                     }
                     val terminals = List(ptyCount) { ordinal ->
-                        val (sessionId, session) = next("PTY fixture $ordinal")
+                        val (agentId, session) = next("PTY fixture $ordinal")
                         session.runtime.modify {
                             it.commit(StableUserMessage(listOf(ContentItem.InputText("Run the offline fixture"))))
                             it.commit(UnstableSnapshot(listOf(PendingCommandExecution(
@@ -163,8 +162,8 @@ private suspend fun seed(root: Path, smoke: Boolean, defaultRun: Boolean) = coro
                                 )),
                             ))))
                         }
-                        repository.closeSession(sessionId)
-                        repository.getRootAgentId(sessionId)
+                        repository.closeSession(agentId)
+                        agentId
                     }
                     fs.writeString(Path(root, "history"), history.joinToString("\n"))
                     fs.writeString(Path(root, "terminals"), terminals.joinToString("\n"))
@@ -174,13 +173,13 @@ private suspend fun seed(root: Path, smoke: Boolean, defaultRun: Boolean) = coro
     }
 }
 
-private suspend fun ids(root: Path, file: String): List<Int> =
-    fs.readString(Path(root, file)).lineSequence().filter { it.isNotEmpty() }.map { it.toInt() }.toList()
+private suspend fun ids(root: Path, file: String): List<AgentId> =
+    fs.readString(Path(root, file)).lineSequence().filter { it.isNotEmpty() }.map { AgentId(it.toInt()) }.toList()
 
 private suspend fun loadHistory(
     root: Path,
     endpoint: BackendEndpoint,
-    agentId: Int,
+    agentId: AgentId,
     historySize: Int,
     fork: Boolean = false,
     linger: suspend () -> Unit = {},
@@ -289,7 +288,7 @@ private suspend fun seedPtyCloseDiagnostic(root: Path) = coroutineScope {
                     ))))
                 }
                 repository.closeSession(id)
-                repository.getRootAgentId(id)
+                id
             }
             fs.writeString(Path(root, "terminals"), terminals.joinToString("\n"))
         }

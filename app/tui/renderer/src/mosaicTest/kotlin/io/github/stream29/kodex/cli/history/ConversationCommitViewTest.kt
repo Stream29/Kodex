@@ -11,6 +11,7 @@ import com.jakewharton.mosaic.testing.MosaicSnapshots
 import com.jakewharton.mosaic.testing.TestMosaic
 import com.jakewharton.mosaic.testing.runMosaicTest
 import com.jakewharton.mosaic.ui.Box
+import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableCommandExecutionAction
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableCommandExecutionResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableCommandExecution
@@ -545,7 +546,7 @@ val cleanEventViewTest by testSuite {
             ),
         )
         val event = StableAskUserEvent(
-            askId = 1,
+            askId = AskId(1),
             arguments = arguments,
             response = RequestUserInputResponse(
                 answers = mapOf("password" to RequestUserInputAnswer(listOf("correct horse"))),
@@ -568,7 +569,7 @@ val cleanEventViewTest by testSuite {
 
     test("completedRequestUserInputRendersOtherAsReadOnlyFreeForm") {
         val event = StableAskUserEvent(
-            askId = 1,
+            askId = AskId(1),
             arguments = RequestUserInputArgs(
                 questions = listOf(
                     RequestUserInputQuestion(

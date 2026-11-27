@@ -1,6 +1,7 @@
 package io.github.stream29.kodex.cli.agent
 
 import androidx.compose.runtime.Composable
+import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.app.agent.contract.RequestUserInputDraftAnswer
 import io.github.stream29.kodex.app.agent.contract.RequestUserInputState
 import io.github.stream29.kodex.app.agent.contract.RequestUserInputViewModel
@@ -36,7 +37,7 @@ public interface UserInputRenderScope {
 
 public interface UserInputRenderer {
     @Composable public fun Frame(
-        askId: Int, revision: Long, questionCount: Int,
+        askId: AskId, revision: Long, questionCount: Int,
         content: @Composable (UserInputRenderScope) -> Unit,
     )
 }

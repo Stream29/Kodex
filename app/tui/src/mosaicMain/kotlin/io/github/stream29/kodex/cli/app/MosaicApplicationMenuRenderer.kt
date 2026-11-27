@@ -80,7 +80,7 @@ internal fun BoxScope.SessionTabContextMenuPopup(
     val renderer = remember(this) { MosaicApplicationMenuRenderer(this) }
     renderer.Tab(
         MosaicSessionTabMenuPlacement(anchor, clickPosition),
-        applicationTabMenuEntries(target.sessionIndex, createdAt, updatedAt, onRename, onClose, { onCloseAndArchive(target) }, onDelete),
+        applicationTabMenuEntries(target.rootAgentId, createdAt, updatedAt, onRename, onClose, { onCloseAndArchive(target) }, onDelete),
         onDismiss,
     )
 }

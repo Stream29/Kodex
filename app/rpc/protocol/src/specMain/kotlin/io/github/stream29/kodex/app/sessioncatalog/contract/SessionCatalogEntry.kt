@@ -1,24 +1,24 @@
 package io.github.stream29.kodex.app.sessioncatalog.contract
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import kotlinx.serialization.Serializable
-import kotlinx.serialization.Required
 import kotlin.time.Instant
 
 /**
  * Lightweight persisted Session summary that does not open its runtime.
  *
- * Render identity by [sessionIndex], an optional human label by [name],
+ * Render identity by [rootAgentId], an optional human label by [name],
  * and archive, running and activity flags independently; none implies another.
  * Missing timestamps mean unavailable metadata, not an epoch value.
  *
- * @property sessionIndex Current backend addressing number, not permanent identity across deletion/reuse.
- * @property name Optional non-blank title; null renders as `Session <index>`.
+ * @property rootAgentId Persisted root Agent ID uniquely addressing this Session.
+ * @property name Optional non-blank title; null renders as `Session <rootAgentId>`.
  * @property archived Persisted archive flag; independent of running/owner residency.
- * @throws IllegalArgumentException if the index is negative or the name is blank.
+ * @throws IllegalArgumentException if the name is blank.
  */
 @Serializable
 public data class SessionCatalogEntry(
-    public val sessionIndex: Int,
+    public val rootAgentId: AgentId,
     public val name: String? = null,
     /** Exact timestamp at index zero; null when that record is absent. */
     public val createdAt: Instant? = null,
@@ -38,14 +38,8 @@ public data class SessionCatalogEntry(
      * This snapshot is not a keepalive or permission for later live access.
      */
     public val isActive: Boolean = false,
-    /** Persisted root AgentId; distinct from the directory key [sessionIndex]. */
-    @Required public val rootAgentId: Int = sessionIndex,
 ) {
     init {
-        require(sessionIndex >= 0) {
-            "A Session catalog index must not be negative."
-        }
-        require(rootAgentId >= 0) { "A root Agent ID must not be negative." }
         require(name == null || name.isNotBlank()) {
             "A Session catalog name must be null or non-blank."
         }

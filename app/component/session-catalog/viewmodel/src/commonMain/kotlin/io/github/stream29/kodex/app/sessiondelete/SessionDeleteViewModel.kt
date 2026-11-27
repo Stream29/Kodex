@@ -1,16 +1,17 @@
 package io.github.stream29.kodex.app.sessiondelete
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.app.sessiondelete.contract.SessionDeleteDependencies
 import io.github.stream29.kodex.app.sessiondelete.contract.SessionDeleteViewModel
 
 public actual fun createSessionDeleteViewModel(
-    sessionIndex: Int,
+    rootAgentId: AgentId,
     name: String?,
     dependencies: SessionDeleteDependencies,
-): SessionDeleteViewModel = DefaultSessionDeleteViewModel(sessionIndex, name, dependencies)
+): SessionDeleteViewModel = DefaultSessionDeleteViewModel(rootAgentId, name, dependencies)
 
 private class DefaultSessionDeleteViewModel(
-    override val sessionIndex: Int,
+    override val rootAgentId: AgentId,
     override val name: String?,
     private val dependencies: SessionDeleteDependencies,
 ) : SessionDeleteViewModel {
@@ -19,7 +20,7 @@ private class DefaultSessionDeleteViewModel(
 
     override suspend fun delete(): Boolean {
         check(isActive) { "Delete Session popup is closed." }
-        return dependencies.delete(sessionIndex)
+        return dependencies.delete(rootAgentId)
     }
 
     override fun close() {

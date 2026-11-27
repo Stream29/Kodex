@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.agentstorage.contract.ext
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserAnswer
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSnapshot
@@ -45,7 +46,7 @@ public actual suspend fun MutableKodexAgentStorage.createAskUser(
     val currentLatest = latestIndex()
     require(currentLatest >= 0) { "AskUser updates require an existing state index." }
     val existing = getAskUsersAt(currentLatest)
-    val nextAskId = (existing.maxOfOrNull { it.askId } ?: 0) + 1
+    val nextAskId = AskId((existing.maxOfOrNull { it.askId.value } ?: 0) + 1)
     val created = AskUserEntry(
         askId = nextAskId,
         questions = questions,
@@ -57,7 +58,7 @@ public actual suspend fun MutableKodexAgentStorage.createAskUser(
 }
 
 public actual suspend fun MutableKodexAgentStorage.answerAskUser(
-    askId: Int,
+    askId: AskId,
     response: RequestUserInputResponse,
     timestamp: Instant,
 ): AskUserEntry {

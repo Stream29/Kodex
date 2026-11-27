@@ -5,6 +5,7 @@ package io.github.stream29.kodex.cli.app
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentcontext.contract.ContextPathEvaluation
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.app.migration.prepareKodexHome
 import io.github.stream29.kodex.app.settings.contract.SettingsAuthenticationState
 import io.github.stream29.kodex.backend.*
@@ -483,7 +484,7 @@ private suspend fun runSessionCliProcessRoundTrip(binary: Path) {
             val parentId = parent.getValue("root_agent_id").jsonPrimitive.int
             fixture.rpc { rpc ->
                 withTimeout(20.seconds) {
-                    rpc.runtime.getRunningTurnFlow(parentId).first { !it }
+                    rpc.runtime.getRunningTurnFlow(AgentId(parentId)).first { !it }
                     while (calls.load() < 2) delay(20)
                 }
             }
@@ -501,15 +502,15 @@ private suspend fun runSessionCliProcessRoundTrip(binary: Path) {
             assertEquals("no_question", status.getValue("request_user_input_mode").jsonPrimitive.content)
             assertEquals(0, status.getValue("latest_index").jsonPrimitive.int)
             val catalog = invoke("session", "list").getValue("sessions").jsonArray
-            assertEquals(setOf(parentId, childId), catalog.map { it.jsonObject.getValue("session_id").jsonPrimitive.int }.toSet())
+            assertEquals(setOf(parentId, childId), catalog.map { it.jsonObject.getValue("root_agent_id").jsonPrimitive.int }.toSet())
             val target = arrayOf("--agent", childId.toString())
             assertTrue(invoke("agent", "submit", *target, "--message", "Start test work.").getValue("accepted").jsonPrimitive.boolean)
             withTimeout(10.seconds) { childEntered.await() }
-            fixture.rpc { rpc -> assertTrue(rpc.runtime.getRunningTurn(childId), "CLI exit must not end accepted work.") }
+            fixture.rpc { rpc -> assertTrue(rpc.runtime.getRunningTurn(AgentId(childId)), "CLI exit must not end accepted work.") }
             assertTrue(invoke("agent", "submit", *target, "--message", "Steer the running turn.").getValue("accepted").jsonPrimitive.boolean)
             suspend fun stopAndObserve() {
                 assertEquals(childId, invoke("agent", "stop", *target).getValue("agent_id").jsonPrimitive.int)
-                fixture.rpc { rpc -> withTimeout(10.seconds) { rpc.runtime.getRunningTurnFlow(childId).first { !it } } }
+                fixture.rpc { rpc -> withTimeout(10.seconds) { rpc.runtime.getRunningTurnFlow(AgentId(childId)).first { !it } } }
             }
             stopAndObserve()
             assertTrue(invoke("agent", "resume", *target).getValue("accepted").jsonPrimitive.boolean)

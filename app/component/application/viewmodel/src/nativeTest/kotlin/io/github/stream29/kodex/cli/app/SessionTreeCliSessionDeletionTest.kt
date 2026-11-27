@@ -12,7 +12,7 @@ val sessionTreeCliSessionDeletionTest by testSuite {
         applicationFixture { app, _ ->
             val vm = app.viewModel
             val session = vm.submitTestSession()
-            vm.openDeleteSessionPopup(session.sessionIndex)
+            vm.openDeleteSessionPopup(session.rootAgentId)
             vm.withMountedCatalog { catalog ->
                 val cwd = session.settings.value.cwd.toString()
                 val row = catalog.state.first { it.pages[cwd]?.entries?.size == 1 }.pages.getValue(cwd).entries.single()
@@ -24,7 +24,7 @@ val sessionTreeCliSessionDeletionTest by testSuite {
             assertEquals(ApplicationPopupState.Closed, vm.popup.value)
             assertTrue(vm.navigation.value.tabs.isEmpty())
             assertEquals(ApplicationTabSelection.NewSession, vm.navigation.value.selection)
-            assertFalse(vm.openDeleteSessionPopup(session.sessionIndex).viewModel.delete())
+            assertFalse(vm.openDeleteSessionPopup(session.rootAgentId).viewModel.delete())
         }
     }
     test("delete preserves the selected surviving instance then chooses successor and last item") {
@@ -35,13 +35,13 @@ val sessionTreeCliSessionDeletionTest by testSuite {
             val successor = vm.submitTestSession()
             val last = vm.submitTestSession()
             vm.selectTab(selected)
-            assertTrue(vm.openDeleteSessionPopup(preceding.sessionIndex).viewModel.delete())
+            assertTrue(vm.openDeleteSessionPopup(preceding.rootAgentId).viewModel.delete())
             assertSame(selected, vm.navigation.value.selectedSession)
             assertEquals(ApplicationTabSelection.SelectedTab(0), vm.navigation.value.selection)
-            assertTrue(vm.openDeleteSessionPopup(selected.sessionIndex).viewModel.delete())
+            assertTrue(vm.openDeleteSessionPopup(selected.rootAgentId).viewModel.delete())
             assertSame(successor, vm.navigation.value.selectedSession)
             vm.selectTab(last)
-            assertTrue(vm.openDeleteSessionPopup(last.sessionIndex).viewModel.delete())
+            assertTrue(vm.openDeleteSessionPopup(last.rootAgentId).viewModel.delete())
             assertSame(successor, vm.navigation.value.selectedSession)
         }
     }
@@ -53,7 +53,7 @@ val sessionTreeCliSessionDeletionTest by testSuite {
             vm.selectNewSession()
             vm.newSession.composer.update("keep on plus")
             val input = vm.newSession.composer.state.value
-            assertTrue(vm.openDeleteSessionPopup(deleted.sessionIndex).viewModel.delete())
+            assertTrue(vm.openDeleteSessionPopup(deleted.rootAgentId).viewModel.delete())
             assertEquals(ApplicationTabSelection.NewSession, vm.navigation.value.selection)
             assertTrue(vm.closeAndArchiveSession(archived))
             assertTrue(vm.navigation.value.tabs.isEmpty())

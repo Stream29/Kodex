@@ -189,7 +189,7 @@ private fun contextPrefix(
     availableSkills: List<AvailableSkill> = emptyList(),
     requestUserInputMode: RequestUserInputMode = RequestUserInputMode.AskUser,
     sessionMeta: AgentSessionMeta = AgentSessionMeta(
-        agentId = 7,
+        agentId = io.github.stream29.kodex.agentstorage.cleanmodels.AgentId(7),
         name = "Test session",
     ),
 ): AgentContextPrefix = AgentContextPrefix(

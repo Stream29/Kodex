@@ -8,6 +8,7 @@ import io.github.stream29.kodex.agentsession.contract.RunningSubagentsPreventDel
 import io.github.stream29.kodex.agentruntime.contract.submitUserMessage
 import io.github.stream29.kodex.agentsession.test.testKodexAgentDependencies
 import io.github.stream29.kodex.agentstate.contract.KodexAgentStateValue
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContextCompaction
@@ -71,37 +72,41 @@ val agentIdStorageTest by testSuite(compartment = { TestCompartment.RealTime }) 
             }
             testKodexAgentDependencies(client).use { dependencies ->
                 SqliteKodexSessionRepository(home, dependencies, InMemoryMqBroker()).use { repository ->
-                    val sessionId = repository.create()
-                    val root = repository.open(sessionId)
-                    val rootId = checkNotNull(root.runtime.agentId)
+                    val rootId = repository.create()
+                    val root = repository.open(rootId)
+                    assertEquals(rootId, root.runtime.agentId)
                     val childId = repository.createChild(rootId).agentId
                     val owners = coroutineScope { List(4) { async { repository.openAgent(childId) } }.awaitAll() }
                     val child = checkNotNull(owners.first())
                     owners.forEach { assertSame(child, it) }
-                    assertEquals(sessionId, child.sessionId)
+                    assertEquals(rootId, child.rootAgentId)
                     assertSame(root, repository.openAgent(rootId))
+                    // Session-management operations explicitly reject child AgentId.
+                    assertFailsWith<IllegalArgumentException> { repository.getEntry(childId) }
+                    assertFailsWith<IllegalArgumentException> { repository.open(childId) }
+                    assertFailsWith<IllegalArgumentException> { repository.delete(childId) }
+                    assertFailsWith<IllegalArgumentException> { repository.closeSession(childId) }
                     child.runtime.modify { it.initialize(settings("child")) }
                     child.runtime.submitUserMessage(listOf(ContentItem.InputText("Keep this child running")))
                     withTimeout(5.seconds) { running.await() }
                     val turn = checkNotNull(child.runtime.runningTurn.value)
-                    assertFailsWith<RunningSubagentsPreventDeletion> { repository.delete(sessionId) }
+                    assertFailsWith<RunningSubagentsPreventDeletion> { repository.delete(rootId) }
                     assertEquals(childId, repository.getAgentRecord(childId)?.agentId)
-                    repository.closeSession(sessionId)
+                    repository.closeSession(rootId)
                     assertSame(child, repository.openSessions.value[childId])
                     assertTrue(turn.isActive)
                     turn.cancelAndJoin()
-                    repository.delete(sessionId)
+                    repository.delete(rootId)
                     assertNull(repository.openAgent(childId))
                     assertTrue(repository.openSessions.value.isEmpty())
                 }
             }
         }
-        test("root lookup, fork, archive and child relations are independent of same-numbered Sessions") { home ->
+        test("root lookup, fork, archive and child relations use unified root AgentId") { home ->
             val dbPath = Path(home, "kodex.db")
             openSqliteConnection(dbPath).use { db ->
                 initializeKodexHomeDatabase(db)
-                db.execute("INSERT INTO sessions(session_id) VALUES(12), (90)")
-                db.execute("INSERT INTO agents(agent_id, session_id) VALUES(90, 12), (12, 90)")
+                db.execute("INSERT INTO agents(agent_id, root_agent_id) VALUES(90, 90), (12, 12)")
                 db.execute("INSERT INTO session_catalog_view(root_agent_id) VALUES(12), (90)")
                 for (includeArchived in listOf(false, true)) {
                     val plan = db.query("EXPLAIN QUERY PLAN ${rootCatalogQuery(includeArchived)}").toString()
@@ -110,26 +115,26 @@ val agentIdStorageTest by testSuite(compartment = { TestCompartment.RealTime }) 
             }
             testKodexAgentDependencies().use { dependencies ->
                 SqliteKodexSessionRepository(home, dependencies, InMemoryMqBroker()).use { repository ->
-                    assertEquals(90, repository.getRootAgentId(12))
-                    assertEquals(12, repository.getRootAgentId(90))
+                    assertEquals(StoredAgent(AgentId(90), AgentId(90), null, false), repository.getAgentRecord(AgentId(90)))
+                    assertEquals(StoredAgent(AgentId(12), AgentId(12), null, false), repository.getAgentRecord(AgentId(12)))
                     assertTrue(repository.openSessions.value.isEmpty())
-                    assertFailsWith<IllegalArgumentException> { repository.getRootAgentId(91) }
-                    val root = repository.open(12)
-                    assertEquals(90, root.runtime.agentId)
+                    assertNull(repository.getAgentRecord(AgentId(91)))
+                    val root = repository.open(AgentId(90))
+                    assertEquals(AgentId(90), root.runtime.agentId)
                     root.runtime.modify { it.initialize(settings("real root")) }
-                    repository.open(90).runtime.modify { it.initialize(settings("unrelated root")) }
-                    val child = repository.createChild(90)
+                    repository.open(AgentId(12)).runtime.modify { it.initialize(settings("unrelated root")) }
+                    val child = repository.createChild(AgentId(90))
                     val grandchild = repository.createChild(child.agentId)
-                    assertEquals(StoredAgent(91, 12, 90, false), child)
-                    assertEquals(StoredAgent(92, 12, 91, false), grandchild)
-                    assertNull(repository.markChildCompleted(90))
-                    assertEquals(91, repository.markChildCompleted(92))
-                    assertNull(repository.markChildCompleted(92))
-                    assertEquals(grandchild.copy(completed = true), repository.getAgentRecord(92))
-                    assertFalse(repository.discardUninitializedChild(90))
-                    assertFalse(repository.discardUninitializedChild(91))
-                    assertFalse(repository.discardUninitializedChild(92))
-                    val transient = repository.createChild(90)
+                    assertEquals(StoredAgent(AgentId(91), AgentId(90), AgentId(90), false), child)
+                    assertEquals(StoredAgent(AgentId(92), AgentId(90), AgentId(91), false), grandchild)
+                    assertNull(repository.markChildCompleted(AgentId(90)))
+                    assertEquals(AgentId(91), repository.markChildCompleted(AgentId(92)))
+                    assertNull(repository.markChildCompleted(AgentId(92)))
+                    assertEquals(grandchild.copy(completed = true), repository.getAgentRecord(AgentId(92)))
+                    assertFalse(repository.discardUninitializedChild(AgentId(90)))
+                    assertFalse(repository.discardUninitializedChild(AgentId(91)))
+                    assertFalse(repository.discardUninitializedChild(AgentId(92)))
+                    val transient = repository.createChild(AgentId(90))
                     assertTrue(repository.discardUninitializedChild(transient.agentId))
                     assertNull(repository.getAgentRecord(transient.agentId))
                     assertFailsWith<IllegalArgumentException> { repository.createChild(transient.agentId) }
@@ -146,9 +151,10 @@ val agentIdStorageTest by testSuite(compartment = { TestCompartment.RealTime }) 
                             storage.commit(StableUserMessage(listOf(ContentItem.InputText("after")))),
                         )
                     }
-                    val forkId = repository.createFork(12)
+                    val forkId = repository.createFork(AgentId(90))
                     val fork = repository.open(forkId)
-                    assertEquals(94, fork.runtime.agentId)
+                    assertEquals(AgentId(94), forkId)
+                    assertEquals(AgentId(94), fork.runtime.agentId)
                     assertEquals("real root", fork.storage.getSettingsAt(0).name)
                     assertNull(fork.storage.getCommitExact(spawnAt, AgentCommitType.IndexTypes))
                     assertEquals(creation, root.storage.getCommitExact(spawnAt, AgentCommitType.IndexTypes)?.commit)
@@ -159,29 +165,28 @@ val agentIdStorageTest by testSuite(compartment = { TestCompartment.RealTime }) 
                         assertEquals(source.commit, fork.storage.getCommitExact(retained, allTypes)?.commit)
                     }
                     assertEquals(compaction, fork.storage.getCommitExact(packedAt, AgentCommitType.IndexTypes)?.commit)
-                    assertEquals(listOf(94, 90, 12), repository.listEntries().map { it.rootAgentId })
-                    repository.getEntry(12).archive()
-                    assertTrue(repository.getEntry(12).archived)
-                    assertFalse(repository.getEntry(90).archived)
+                    assertEquals(listOf(AgentId(12), AgentId(90), AgentId(94)), repository.listEntries().map { it.rootAgentId })
+                    repository.getEntry(AgentId(90)).archive()
+                    assertTrue(repository.getEntry(AgentId(90)).archived)
+                    assertFalse(repository.getEntry(AgentId(12)).archived)
                     repository.closeAndJoin()
                     assertFalse(fs.exists(Path(home, "sessions")))
                     openSqliteConnection(dbPath).use { db ->
-                        assertEquals(listOf(listOf(94L)), db.query("SELECT agent_id FROM agents WHERE session_id = ?", listOf(forkId.toLong())))
+                        assertEquals(listOf(listOf(94L)), db.query("SELECT agent_id FROM agents WHERE root_agent_id = ?", listOf(forkId.value.toLong())))
                     }
                 }
                 assertFalse(fs.exists(Path(home, "sessions")))
                 SqliteKodexSessionRepository(home, dependencies, InMemoryMqBroker()).use { repository ->
-                    assertEquals(90, repository.getEntry(12).rootAgentId)
-                    assertEquals("real root", repository.getEntry(12).name)
-                    assertEquals("unrelated root", repository.getEntry(90).name)
-                    repository.delete(12)
-                    assertNull(repository.getAgentRecord(90))
-                    assertNull(repository.getAgentRecord(91))
-                    assertNull(repository.getAgentRecord(92))
-                    assertEquals(12, repository.getRootAgentId(90))
+                    assertEquals(AgentId(90), repository.getEntry(AgentId(90)).rootAgentId)
+                    assertEquals("real root", repository.getEntry(AgentId(90)).name)
+                    assertEquals("unrelated root", repository.getEntry(AgentId(12)).name)
+                    repository.delete(AgentId(90))
+                    assertNull(repository.getAgentRecord(AgentId(90)))
+                    assertNull(repository.getAgentRecord(AgentId(91)))
+                    assertNull(repository.getAgentRecord(AgentId(92)))
+                    assertEquals(AgentId(12), repository.getEntry(AgentId(12)).rootAgentId)
                     val created = repository.create()
-                    assertEquals(1, created)
-                    assertEquals(95, repository.getRootAgentId(created))
+                    assertEquals(AgentId(95), created)
                 }
                 assertFalse(fs.exists(Path(home, "sessions")))
             }
@@ -190,26 +195,25 @@ val agentIdStorageTest by testSuite(compartment = { TestCompartment.RealTime }) 
         test("fork copy accepts a sparse exclusive boundary and rejects a replaced owner") { home ->
             testKodexAgentDependencies().use { dependencies ->
                 SqliteKodexSessionRepository(home, dependencies, InMemoryMqBroker()).use { repository ->
-                    val sessionId = repository.create()
-                    val source = repository.open(sessionId)
-                    val agentId = repository.getRootAgentId(sessionId)
+                    val agentId = repository.create()
+                    val source = repository.open(agentId)
                     source.runtime.modify {
                         it.initialize(settings("initial settings"))
                         it.commit(settings("beyond the boundary"))
                     }
-                    repository.closeSession(sessionId)
+                    repository.closeSession(agentId)
                     openSqliteConnection(Path(home, "kodex.db")).use { db ->
                         db.execute(
                             """UPDATE agent_commits SET "index" = 5 WHERE agent_id = ? AND "index" = 1""",
-                            listOf(agentId.toLong()),
+                            listOf(agentId.value.toLong()),
                         )
                     }
-                    val reopened = repository.open(sessionId)
+                    val reopened = repository.open(agentId)
                     assertFailsWith<AgentForkSourceChanged> { repository.createAgentFork(agentId, source, 4) }
-                    assertEquals(listOf(sessionId), repository.list())
+                    assertEquals(listOf(agentId), repository.list())
                     val fork = reopened.runtime.modify { checkNotNull(repository.createAgentFork(agentId, reopened, 4)) }
                     assertEquals("initial settings", fork.boundarySettings.name)
-                    val target = repository.open(fork.sessionId).storage
+                    val target = repository.open(fork.rootAgentId).storage
                     assertEquals(0, target.latestIndex())
                     assertEquals("initial settings", target.getSettingsAt(0).name)
                     assertEquals("beyond the boundary", reopened.storage.getSettingsAt(5).name)

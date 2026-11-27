@@ -25,7 +25,7 @@ import kotlin.test.assertTrue
 
 val offscreenRunningSpinnerTest by testSuite {
     test("catalog draws an animated running spinner and removes it for idle resident or archived rows") { offscreenTest {
-        var entry by mutableStateOf(SessionCatalogEntry(7, "catalog spinner", isActive = true))
+        var entry by mutableStateOf(SessionCatalogEntry(io.github.stream29.kodex.agentstorage.cleanmodels.AgentId(7), "catalog spinner", isActive = true))
         val scene = OffscreenScene.create(width = 320, height = 240) {
             rememberComposeSessionCatalogRenderer().Dialog(
                 false, SessionCatalogRows.Entries(listOf(entry)), {}, {}, {}, { _, _ -> },

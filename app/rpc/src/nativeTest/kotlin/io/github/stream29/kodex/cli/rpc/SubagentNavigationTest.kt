@@ -2,6 +2,7 @@ package io.github.stream29.kodex.cli.rpc
 
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.app.agent.contract.ComposerLifecycle
 import io.github.stream29.kodex.app.application.contract.AgentPageActionTarget
@@ -32,7 +33,7 @@ val subagentNavigationTest by testSuite(compartment = { TestCompartment.RealTime
         frontend(response = { awaitCancellation() }) {
             SystemCoroutineFileSystem.createDirectories(home)
             val root = assertIs<SessionSpawnResult.Created>(services.global.spawnSession(SessionSpawnRequest(home.toString())))
-            val view = application.openSession(root.sessionId)
+            val view = application.openSession(root.rootAgentId)
             val parent = assertNotNull(view.rootAgent.value)
             val childId = spawn(root, "named child")
             enter(view, childId)
@@ -65,8 +66,7 @@ val subagentNavigationTest by testSuite(compartment = { TestCompartment.RealTime
         frontend(response = { awaitCancellation() }, decorate = { raw = it; it }) {
             SystemCoroutineFileSystem.createDirectories(home)
             val root = assertIs<SessionSpawnResult.Created>(services.global.spawnSession(SessionSpawnRequest(home.toString())))
-            assertNotEquals(root.sessionId, root.rootAgentId)
-            val view = application.openSession(root.sessionId)
+            val view = application.openSession(root.rootAgentId)
             val original = assertNotNull(view.rootAgent.value)
             original.composer.update("unsent at root")
             val a = spawn(root, "running child A")
@@ -107,13 +107,13 @@ val subagentNavigationTest by testSuite(compartment = { TestCompartment.RealTime
             activations = 0
             views.reactivate(replacement) { true }
             assertEquals(1, activations)
-            services.global.archiveSession(root.sessionId)
+            services.global.archiveSession(root.rootAgentId)
             application.returnToParent(selectedTarget(), AgentParentAnchor.Creation)
             val reopened = assertNotNull(application.navigation.value.selectedTab)
             assertEquals(root.rootAgentId, reopened.agentId)
             assertNotSame(view, reopened)
             assertNotNull(reopened.agent.value?.history?.pendingScrollEffect?.first { it != null })
-            assertTrue(services.global.getSessionCatalog(true).single { it.sessionIndex == root.sessionId }.archived)
+            assertTrue(services.global.getSessionCatalog(true).single { it.rootAgentId == root.rootAgentId }.archived)
             assertTrue(application.selectTab(childTab))
             assertEquals("unsent at A", childTab.agent.value?.composer?.state?.value?.text)
             assertTrue(application.closeTab(childTab))
@@ -136,7 +136,7 @@ val subagentNavigationTest by testSuite(compartment = { TestCompartment.RealTime
         test("does not publish a late child after $change changes") {
             val entered = CompletableDeferred<Unit>()
             val proceed = CompletableDeferred<Unit>()
-            var gatedAgentId: Int? = null
+            var gatedAgentId: AgentId? = null
             frontend(response = { awaitCancellation() }, decorate = { raw ->
                 object : RpcClient by raw {
                     override suspend fun <T> call(call: RpcCall): T {
@@ -153,7 +153,7 @@ val subagentNavigationTest by testSuite(compartment = { TestCompartment.RealTime
             }) {
                 SystemCoroutineFileSystem.createDirectories(home)
                 val root = assertIs<SessionSpawnResult.Created>(services.global.spawnSession(SessionSpawnRequest(home.toString())))
-                val view = application.openSession(root.sessionId)
+                val view = application.openSession(root.rootAgentId)
                 val original = assertNotNull(view.rootAgent.value)
                 val child = spawn(root, "fixture child")
                 gatedAgentId = child
@@ -199,33 +199,25 @@ val subagentNavigationTest by testSuite(compartment = { TestCompartment.RealTime
         }
     }
 
-    test("same-numbered replacement is rejected before activating a displayed child") {
-        var replaced = false
-        var keepalives = 0
+    test("direct open of root or child Agent never fetches full session catalog") {
+        var catalogCalls = 0
         frontend(response = { awaitCancellation() }, decorate = { client ->
             object : RpcClient by client {
-                @Suppress("UNCHECKED_CAST")
                 override suspend fun <T> call(call: RpcCall): T {
-                    if (call.callableName == "keepAgentAlive") keepalives++
-                    if (call.callableName == "getRootAgentId" && replaced) return Int.MAX_VALUE as T
+                    if (call.callableName == "getSessionCatalog") catalogCalls++
                     return client.call(call)
                 }
             }
         }) {
             SystemCoroutineFileSystem.createDirectories(home)
             val root = assertIs<SessionSpawnResult.Created>(services.global.spawnSession(SessionSpawnRequest(home.toString())))
-            val view = application.openSession(root.sessionId)
-            val original = assertNotNull(view.rootAgent.value)
-            val child = spawn(root, "fixture child in old Session")
-            val window = original.historyIndex.window.first { it.entries.any { row -> row.createdChildAgentId == child } }
-            val index = window.entries.single { it.createdChildAgentId == child }.index
-            val before = keepalives
-            replaced = true
-            assertFailsWith<IllegalStateException> {
-                application.enterChild(selectedTarget(), index, window.generation, window.revision, child)
-            }
-            assertEquals(before, keepalives)
-            assertSame(view, application.navigation.value.selectedTab)
+            val child = spawn(root, "direct child open")
+            catalogCalls = 0
+            val rootTab = application.openAgent(root.rootAgentId)
+            assertEquals(root.rootAgentId, rootTab.agentId)
+            val childTab = application.openAgent(child)
+            assertEquals(child, childTab.agentId)
+            assertEquals(0, catalogCalls, "openAgent must use O(1) isRootAgent instead of scanning the full session catalog")
         }
     }
 
@@ -234,7 +226,7 @@ val subagentNavigationTest by testSuite(compartment = { TestCompartment.RealTime
         frontend(response = { awaitCancellation() }, connectionAvailable = { available.value }) {
             SystemCoroutineFileSystem.createDirectories(home)
             val root = assertIs<SessionSpawnResult.Created>(services.global.spawnSession(SessionSpawnRequest(home.toString())))
-            val view = assertIs<RpcSessionView>(application.openSession(root.sessionId))
+            val view = assertIs<RpcSessionView>(application.openSession(root.rootAgentId))
             val original = assertNotNull(view.rootAgent.value)
             val child = spawn(root, "recoverable child fixture")
             enter(view, child)
@@ -262,15 +254,14 @@ val subagentNavigationTest by testSuite(compartment = { TestCompartment.RealTime
     test("direct Agent open reuses the root without unarchiving its Session") {
         frontend {
             SystemCoroutineFileSystem.createDirectories(home)
-            val session = services.global.createSession(home)
-            val root = services.global.getRootAgentId(session)
-            services.global.archiveSession(session)
+            val root = services.global.createSession(home)
+            services.global.archiveSession(root)
             val tab = application.openAgent(root)
             assertSame(tab, application.openAgent(root))
             assertEquals(listOf(tab), application.navigation.value.tabs)
-            assertTrue(services.global.getSessionCatalog(true).single { it.sessionIndex == session }.archived)
-            assertSame(tab, application.openSession(session))
-            assertFalse(services.global.getSessionCatalog(true).single { it.sessionIndex == session }.archived)
+            assertTrue(services.global.getSessionCatalog(true).single { it.rootAgentId == root }.archived)
+            assertSame(tab, application.openSession(root))
+            assertFalse(services.global.getSessionCatalog(true).single { it.rootAgentId == root }.archived)
         }
     }
 
@@ -293,7 +284,7 @@ val subagentNavigationTest by testSuite(compartment = { TestCompartment.RealTime
         }) {
             SystemCoroutineFileSystem.createDirectories(home)
             val root = assertIs<SessionSpawnResult.Created>(services.global.spawnSession(SessionSpawnRequest(home.toString())))
-            val parent = application.openSession(root.sessionId)
+            val parent = application.openSession(root.rootAgentId)
             enter(parent, spawn(root, "child with a late return anchor"))
             val child = assertNotNull(application.navigation.value.selectedTab)
             val source = selectedTarget()
@@ -316,7 +307,7 @@ private fun FrontendFixture.selectedTarget(): AgentPageActionTarget {
     return AgentPageActionTarget(selected, assertNotNull(selected.agent.value)) { true }
 }
 
-private suspend fun FrontendFixture.enter(parent: AgentTabViewModel, childId: Int) {
+private suspend fun FrontendFixture.enter(parent: AgentTabViewModel, childId: AgentId) {
     assertSame(parent, application.navigation.value.selectedTab)
     withTimeout(5_000) {
         while (application.navigation.value.selectedTab === parent) {
@@ -335,7 +326,7 @@ private suspend fun FrontendFixture.enter(parent: AgentTabViewModel, childId: In
     assertEquals(childId, application.navigation.value.selectedTab?.agentId)
 }
 
-private suspend fun FrontendFixture.spawn(root: SessionSpawnResult.Created, message: String): Int =
+private suspend fun FrontendFixture.spawn(root: SessionSpawnResult.Created, message: String): AgentId =
     assertIs<SubagentSpawnResult.Created>(services.runtime.spawnSubagent(SubagentSpawnRequest(
         SessionSpawnSource(root.rootAgentId, root.invocationId), message, message,
     ))).agentId

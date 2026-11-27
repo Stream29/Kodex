@@ -6,6 +6,7 @@ import io.github.stream29.kodex.utils.stream.InMemoryStreamService
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstate.contract.KodexAgentStateValue
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.contract.getAskUsersAt
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
 import io.github.stream29.kodex.app.agent.contract.ComposerLifecycle
@@ -103,25 +104,22 @@ val rpcSessionViewsTest by testSuite(compartment = { TestCompartment.RealTime })
                     view.status.first { it == SessionViewStatus.Ready }
                     assertNotSame(oldAgent, view.rootAgent.value)
                     assertEquals(ComposerLifecycle.Closed, oldAgent.composer.state.value.lifecycle)
-                    assertSame(view, views.open(view.sessionIndex))
+                    assertSame(view, views.open(view.rootAgentId))
                     assertEquals(AgentStateValue.AssistantMessage, rebound.state.value)
                 }
                 assertEquals(1, submits)
             }
         }
     }
-    test("root binding uses the persisted AgentId when it matches another Session number") {
+    test("root binding addresses each Session directly by its unique root AgentId") {
         frontend {
             val first = services.global.createSession(home)
             val second = services.global.createSession(home)
-            val firstRoot = services.global.getRootAgentId(first)
-            val secondRoot = services.global.getRootAgentId(second)
-            assertEquals(second, firstRoot)
-            assertNotEquals(second, secondRoot)
+            assertNotEquals(first, second)
             val firstView = views.open(first)
             val secondView = views.open(second)
-            assertEquals(firstRoot, firstView.current().storage.agentId)
-            assertEquals(secondRoot, secondView.current().storage.agentId)
+            assertEquals(first, firstView.current().storage.agentId)
+            assertEquals(second, secondView.current().storage.agentId)
             assertEquals("Session $first", firstView.current().settings.value.name)
             assertEquals("Session $second", secondView.current().settings.value.name)
         }
@@ -199,7 +197,7 @@ val rpcSessionViewsTest by testSuite(compartment = { TestCompartment.RealTime })
 
     test("missing open reports SessionNotFound and never creates a replacement") {
         frontend {
-            assertFailsWith<SessionNotFound> { views.open(999) }
+            assertFailsWith<SessionNotFound> { views.open(AgentId(999)) }
             assertTrue(services.global.getSessionCatalog(true).isEmpty())
         }
     }
@@ -329,7 +327,7 @@ val rpcSessionViewsTest by testSuite(compartment = { TestCompartment.RealTime })
             binding.settings.first { it.instructions == "edited" }
             assertFalse(binding.settings.compareAndSet(initial, initial.copy(name = "stale")))
             assertEquals(
-                "Session ${view.sessionIndex}",
+                "Session ${view.rootAgentId}",
                 checkNotNull(binding.storage.getSettingsAt(binding.latestIndex.value)).name,
             )
         }
@@ -363,7 +361,7 @@ val rpcSessionViewsTest by testSuite(compartment = { TestCompartment.RealTime })
             assertFalse(agent.historyIndex.contains(old.generation, committed))
             assertFalse(agent.historyIndex.checkOut(old.generation, committed))
             assertFailsWith<CacheNonceMismatch> { binding.forkHistory(committed, old.generation) }
-            binding.settings.first { it.name == "Session ${view.sessionIndex}" }
+            binding.settings.first { it.name == "Session ${view.rootAgentId}" }
         }
     }
 
@@ -386,10 +384,10 @@ val rpcSessionViewsTest by testSuite(compartment = { TestCompartment.RealTime })
                 catalog.refresh()
                 assertTrue(
                     requireNotNull(
-                        catalog.requestDelete(catalog.state.value.sessions.single { it.sessionIndex == otherIndex }),
+                        catalog.requestDelete(catalog.state.value.sessions.single { it.rootAgentId == otherIndex }),
                     ).viewModel.delete(),
                 )
-                assertEquals(index, catalog.state.value.sessions.single().sessionIndex)
+                assertEquals(index, catalog.state.value.sessions.single().rootAgentId)
             } finally { catalog.close() }
         }
     }
@@ -583,10 +581,10 @@ val rpcSessionViewsTest by testSuite(compartment = { TestCompartment.RealTime })
             preempted.await()
             binding.pendingSteer.first { it.isNotEmpty() }
             views.release(view)
-            assertTrue(services.runtime.getRunningTurn(view.current().agentId))
+            assertTrue(services.runtime.getRunningTurn(binding.agentId))
             finish.complete(Unit)
-            services.runtime.getRunningTurnFlow(view.current().agentId).first { !it }
-            assertEquals(AgentStateValue.AssistantMessage, services.runtime.getState(view.current().agentId))
+            services.runtime.getRunningTurnFlow(binding.agentId).first { !it }
+            assertEquals(AgentStateValue.AssistantMessage, services.runtime.getState(binding.agentId))
             assertEquals(2, requests)
         }
     }
@@ -604,7 +602,7 @@ val rpcSessionViewsTest by testSuite(compartment = { TestCompartment.RealTime })
                 assertNull(draft.submit(revision, views::open))
                 assertEquals("second", draft.composer.state.value.text)
                 val second = assertNotNull(draft.submit(next, views::open))
-                assertNotEquals(view.sessionIndex, second.sessionIndex)
+                assertNotEquals(view.rootAgentId, second.rootAgentId)
                 assertEquals(2, services.global.getSessionCatalog(true).size)
             } finally { draft.close() }
         }
@@ -632,7 +630,7 @@ val rpcSessionViewsTest by testSuite(compartment = { TestCompartment.RealTime })
             assertEquals(first.await(), second.await())
             views.release(view)
             finish.complete(Unit)
-            services.runtime.getRunningTurnFlow(view.current().agentId).first { !it }
+            services.runtime.getRunningTurnFlow(binding.agentId).first { !it }
             assertEquals(SessionViewStatus.Closed, view.status.value)
         }
     }
@@ -685,7 +683,7 @@ val rpcSessionViewsTest by testSuite(compartment = { TestCompartment.RealTime })
             assertEquals(1, submits)
             assertEquals(AgentStateValue.AssistantMessage, recovered.state.value)
             assertFailsWith<CancellationException> { old.storage.getSettingsAt(0) }
-            assertSame(view, views.open(view.sessionIndex))
+            assertSame(view, views.open(view.rootAgentId))
         }
     }
 
@@ -813,7 +811,7 @@ val rpcSessionViewsTest by testSuite(compartment = { TestCompartment.RealTime })
             val second = MutableSharedFlow<ResponsesStreamEvent>(replay = 10)
             val calls = MutableStateFlow(emptyList<Long>())
             val rpc = object : AgentRuntimeRpc by services.runtime {
-                override fun currentFlow(sessionIndex: Int, nonce: Long): Flow<ResponsesStreamEvent> = flow {
+                override fun currentFlow(agentId: AgentId, nonce: Long): Flow<ResponsesStreamEvent> = flow {
                     calls.value += nonce
                     emitAll(if (nonce == -7L) first else second)
                 }
@@ -821,7 +819,7 @@ val rpcSessionViewsTest by testSuite(compartment = { TestCompartment.RealTime })
             val owner = Job(coroutineContext[Job])
             val local = CoroutineScope(coroutineContext + owner)
             try {
-                val display = local.projectOutput(1, rpc, state)
+                val display = local.projectOutput(AgentId(1), rpc, state)
                 first.subscriptionCount.first { it == 1 }
                 val oldEvent = ResponsesStreamEvent.OutputTextDelta("old", 0, 0, "old")
                 first.emit(oldEvent)
@@ -853,7 +851,7 @@ val rpcSessionViewsTest by testSuite(compartment = { TestCompartment.RealTime })
             val requested = CompletableDeferred<Unit>()
             var calls = 0
             val rpc = object : AgentRuntimeRpc by services.runtime {
-                override fun currentFlow(sessionIndex: Int, nonce: Long): Flow<ResponsesStreamEvent> = flow {
+                override fun currentFlow(agentId: AgentId, nonce: Long): Flow<ResponsesStreamEvent> = flow {
                     calls++
                     requested.complete(Unit)
                     throw NoMatchException()
@@ -861,7 +859,7 @@ val rpcSessionViewsTest by testSuite(compartment = { TestCompartment.RealTime })
             }
             val owner = Job(coroutineContext[Job])
             try {
-                val display = CoroutineScope(coroutineContext + owner).projectOutput(1, rpc, state)
+                val display = CoroutineScope(coroutineContext + owner).projectOutput(AgentId(1), rpc, state)
                 requested.await()
                 state.value = AgentStateValue.ToolCompleted
                 display.first { it == KodexAgentStateValue.ToolCompleted }
@@ -1012,7 +1010,7 @@ val rpcSessionViewsTest by testSuite(compartment = { TestCompartment.RealTime })
             views.release(index)
             released.await()
             assertFailsWith<CancellationException> { opening.await() }
-            assertEquals(index, services.global.getSessionCatalog(true).single().sessionIndex)
+            assertEquals(index, services.global.getSessionCatalog(true).single().rootAgentId)
         }
     }
 

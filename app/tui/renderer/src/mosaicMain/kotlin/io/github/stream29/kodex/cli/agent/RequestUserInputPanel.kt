@@ -8,6 +8,7 @@ import com.jakewharton.mosaic.layout.width
 import com.jakewharton.mosaic.modifier.Modifier
 import com.jakewharton.mosaic.ui.Column
 import com.jakewharton.mosaic.ui.TextStyle
+import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.app.agent.contract.RequestUserInputState
 import io.github.stream29.kodex.app.agent.contract.RequestUserInputViewModel
 import io.github.stream29.kodex.cli.components.*
@@ -23,7 +24,7 @@ internal fun RequestUserInputPanel(
 private class MosaicUserInputRenderer(private val columns: Int, private val rows: Int) : UserInputRenderer {
     @Composable
     override fun Frame(
-        askId: Int, revision: Long, questionCount: Int, content: @Composable (UserInputRenderScope) -> Unit,
+        askId: AskId, revision: Long, questionCount: Int, content: @Composable (UserInputRenderScope) -> Unit,
     ) {
         val scroll = remember(askId) { ScrollState() }
         val focus = remember(askId) { MosaicUserInputFocus(questionCount) }

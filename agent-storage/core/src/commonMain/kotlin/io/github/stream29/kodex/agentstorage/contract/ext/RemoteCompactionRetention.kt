@@ -33,7 +33,7 @@ public actual suspend fun KodexAgentStorage.buildCompactionRetainedItems(
 
     val previousPoint = getLastCommitsIn(
         range = 0..upToIndex,
-        types = setOf(AgentCommitType.ContextCompaction),
+        types = setOf(AgentCommitType.CompactionReplay),
         limit = 1,
     ).lastOrNull()
     val previousCompaction = previousPoint?.commit as? StableContextCompaction
@@ -96,7 +96,7 @@ private fun CompactionRetainedItem.approximateTokenCount(): Int =
         is StableAskUserEvent ->
             (
                 24L +
-                    askId.toLong().decimalDigitCount() +
+                    askId.value.toLong().decimalDigitCount() +
                     arguments.approximateTokenCount() +
                     response.approximateTokenCount()
                 ).toApproximateTokenCount()

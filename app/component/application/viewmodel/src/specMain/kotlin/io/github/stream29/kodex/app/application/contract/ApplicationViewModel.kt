@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.app.application.contract
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.app.agent.contract.AgentSettingsViewModel
 import io.github.stream29.kodex.app.agent.contract.AgentViewModel
 import io.github.stream29.kodex.app.agent.contract.AgentLifecycleState
@@ -64,14 +65,14 @@ public interface ApplicationViewModel : AutoCloseable {
      * @throws Exception if opening/unarchiving fails; navigation remains unchanged.
      * @throws kotlinx.coroutines.CancellationException if the caller is cancelled.
      */
-    public suspend fun openSession(sessionIndex: Int): PersistedSessionViewModel
+    public suspend fun openSession(rootAgentId: AgentId): PersistedSessionViewModel
 
     /** Opens or reuses an exact Agent, with no Session archive/unarchive side effect. */
-    public suspend fun openAgent(agentId: Int): AgentTabViewModel
+    public suspend fun openAgent(agentId: AgentId): AgentTabViewModel
 
     /** Validates the exact creation row both before and after opening its child. */
     public suspend fun enterChild(
-        source: AgentPageActionTarget, index: Int, generation: Long, revision: Long, childAgentId: Int,
+        source: AgentPageActionTarget, index: Int, generation: Long, revision: Long, childAgentId: AgentId,
     ): Unit
 
     /** Selects the direct parent without closing the child, then attempts the requested anchor. */
@@ -184,7 +185,7 @@ public interface ApplicationViewModel : AutoCloseable {
      * @throws kotlinx.coroutines.CancellationException if cancelled during admission.
      */
     public suspend fun openDeleteSessionPopup(
-        sessionIndex: Int,
+        rootAgentId: AgentId,
     ): ApplicationPopupState.DeleteSession
 
     /** Opens Delete only for the captured root tab, not for a same-index replacement. */

@@ -8,6 +8,7 @@ import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agenteventbus.AgentEventBus
 import io.github.stream29.kodex.agentsession.contract.KodexAgentSession
 import io.github.stream29.kodex.agentsession.sqlite.SqliteKodexSessionRepository
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCompletedEvent
@@ -76,11 +77,11 @@ val backendSubagentCompletionTest by testSuite(compartment = { TestCompartment.R
                 assertTrue(repo.getAgentRecord(childId)?.completed == true)
                 assertSame(parentTurn, parent.runtime.runningTurn.value)
                 assertSame(childTurn, child.runtime.runningTurn.value)
-                assertFalse(repo.getEntry(parent.sessionId).archived)
+                assertFalse(repo.getEntry(parent.rootAgentId).archived)
                 rpc.completeAgent(rootId)
                 assertSame(parentTurn, parent.runtime.runningTurn.value)
                 assertSame(childTurn, child.runtime.runningTurn.value)
-                assertTrue(repo.getEntry(parent.sessionId).archived)
+                assertTrue(repo.getEntry(parent.rootAgentId).archived)
                 // The parent is held at releaseParent; observe without entering a state mutation.
                 val storage = parent.storage
                 val queued = storage.getSteerAt(storage.latestIndex()).filterIsInstance<StableSubagentCompletedEvent>()
@@ -153,7 +154,7 @@ val backendSubagentCompletionTest by testSuite(compartment = { TestCompartment.R
             val (childId, _) = repo.initializedChild(rootId)
             var attempts = 0
             val eventBus = object : AgentEventBus by AgentEventBus(repo, InMemoryMqBroker()) {
-                override suspend fun submitSubagentCompletion(parentAgentId: Int, childAgentId: Int) {
+                override suspend fun submitSubagentCompletion(parentAgentId: AgentId, childAgentId: AgentId) {
                     assertEquals(rootId, parentAgentId)
                     assertEquals(childId, childAgentId)
                     attempts++
@@ -174,14 +175,14 @@ val backendSubagentCompletionTest by testSuite(compartment = { TestCompartment.R
 
 private val CompletionTypes = setOf(AgentCommitType.EventSubagentCompleted)
 
-private suspend fun SqliteKodexSessionRepository.initializedChild(parentId: Int): Pair<Int, KodexAgentSession> {
+private suspend fun SqliteKodexSessionRepository.initializedChild(parentId: AgentId): Pair<AgentId, KodexAgentSession> {
     val id = createChild(parentId).agentId
     val owner = checkNotNull(openAgent(id))
     owner.runtime.modify { it.initialize(KodexAgentSettings(model = OpenAiModelId("test-model"))) }
     return id to owner
 }
 
-private suspend fun checkCompletion(owner: KodexAgentSession, childId: Int) {
+private suspend fun checkCompletion(owner: KodexAgentSession, childId: AgentId) {
     val event = owner.storage.getFirstCommitsIn(0..Int.MAX_VALUE, CompletionTypes, 2).single()
     assertEquals(StableSubagentCompletedEvent(childId), event.commit)
     assertTrue(event.index > 0)

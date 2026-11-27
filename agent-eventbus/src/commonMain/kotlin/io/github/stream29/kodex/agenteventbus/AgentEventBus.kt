@@ -7,6 +7,8 @@ import io.github.stream29.kodex.agentruntime.contract.submitUserMessage
 import io.github.stream29.kodex.agentsession.contract.KodexAgentSession
 import io.github.stream29.kodex.agentsession.contract.KodexSessionRepository
 import io.github.stream29.kodex.agentstate.contract.KodexAgentStateValue
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableScheduleEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCompletedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCreatedEvent
@@ -46,7 +48,7 @@ private class RepositoryAgentEventBus(
     }
 
     override suspend fun submitUserMessage(
-        agentId: Int,
+        agentId: AgentId,
         content: List<ContentItem>,
     ) {
         if (content.isEmpty()) return
@@ -61,27 +63,27 @@ private class RepositoryAgentEventBus(
         parent.runtime.modify { it.commit(event) }
     }
 
-    override suspend fun submitSubagentCompletion(parentAgentId: Int, childAgentId: Int) {
+    override suspend fun submitSubagentCompletion(parentAgentId: AgentId, childAgentId: AgentId) {
         inbox.submit(AgentInboxMessage.SubagentCompletion(parentAgentId, childAgentId))
     }
 
     override suspend fun submitAskUserAnswer(
-        agentId: Int,
-        askId: Int,
+        agentId: AgentId,
+        askId: AskId,
         response: RequestUserInputResponse,
     ) {
         inbox.submit(AgentInboxMessage.AskUserAnswer(agentId, askId, response))
     }
 
     override suspend fun submitScheduleTrigger(
-        agentId: Int,
+        agentId: AgentId,
         scheduleId: Long,
         description: String,
     ) {
         inbox.submit(AgentInboxMessage.ScheduleTrigger(agentId, scheduleId, description))
     }
 
-    override suspend fun submitAwaitDeadline(agentId: Int, expected: PendingAwaitDeadline) {
+    override suspend fun submitAwaitDeadline(agentId: AgentId, expected: PendingAwaitDeadline) {
         inbox.submit(AgentInboxMessage.AwaitDeadlineTrigger(
             agentId, expected.snapshotIndex, expected.callId, expected.timeoutAt,
         ))
@@ -106,11 +108,11 @@ private class RepositoryAgentEventBus(
         }
     }
 
-    private suspend fun requireAgent(agentId: Int): KodexAgentSession =
+    private suspend fun requireAgent(agentId: AgentId): KodexAgentSession =
         requireNotNull(repository.openAgent(agentId)) { "Agent $agentId does not exist." }
 
     fun attachWatchedTerminalExitObserver() {
-        val watchers = mutableMapOf<Int, Pair<KodexAgentSession, Job>>()
+        val watchers = mutableMapOf<AgentId, Pair<KodexAgentSession, Job>>()
         repository.launch(start = CoroutineStart.UNDISPATCHED) {
             try {
                 repository.openSessions.collect { openByAgent ->

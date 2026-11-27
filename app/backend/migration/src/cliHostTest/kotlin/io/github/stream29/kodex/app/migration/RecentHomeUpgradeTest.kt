@@ -66,7 +66,7 @@ public val recentHomeUpgradeTest by testSuite {
                 assertEquals(listOf(listOf(90L, 1L)), it.query("SELECT agent_id, completed FROM agents"))
                 assertEquals(listOf(listOf(90L, "WAL data")), it.query("SELECT root_agent_id, name FROM session_catalog_view"))
                 val payload = it.query("SELECT payload_json FROM agent_commits").single().single() as String
-                val settings = assertIs<KodexAgentSettings>(AgentCommitType.Settings.decodePayloadJson(payload))
+                val settings = assertIs<KodexAgentSettings>(AgentCommitType.SettingsSnapshot.decodePayloadJson(payload))
                 assertEquals("offline-fixture", settings.model.value)
                 assertEquals("WAL data", settings.name)
                 assertEquals(instructions, settings.instructions)

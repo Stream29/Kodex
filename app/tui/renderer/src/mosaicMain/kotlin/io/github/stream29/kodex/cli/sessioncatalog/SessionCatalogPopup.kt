@@ -72,7 +72,7 @@ private class MosaicCatalogRenderer(private val box: BoxScope) : SessionCatalogR
                             item { Text("No persisted sessions", color = TuiTheme.colorScheme.onSurface) }
                         }
                         is SessionCatalogRows.Entries -> {
-                            items(rows.entries, key = { it.sessionIndex }) { entry ->
+                            items(rows.entries, key = { it.rootAgentId.value }) { entry ->
                                 SessionCatalogRow(
                                     entry = entry,
                                     maximumLabelColumns = SessionCatalogWidth - 2,
@@ -198,7 +198,7 @@ internal fun BoxScope.SessionCatalogContextMenuPopup(
     ) {
         TuiPopupMenuItem(key = "session-index-information", onClick = {}, enabled = false) {
             Column {
-                Text("Index: ${entry.sessionIndex}")
+                Text("Index: ${entry.rootAgentId}")
                 if (createdAt != null) Text("Created at: $createdAt")
                 if (updatedAt != null) Text("Updated at: $updatedAt")
             }

@@ -24,6 +24,7 @@ import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.state.ToggleableState
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionCatalogEntry
 import io.github.stream29.kodex.app.sessiondelete.contract.SessionDeleteViewModel
 import io.github.stream29.kodex.app.sessiondelete.createSessionDeleteViewModel
@@ -111,7 +112,7 @@ val offscreenSessionGroupsTest by testSuite {
         var archived by mutableStateOf(setOf<String?>())
         var archivedDirectories by mutableStateOf(false)
         val events = mutableListOf<Pair<String, String?>>()
-        val entry = SessionGroupRow.Entry(path, SessionCatalogEntry(7, "Row seven"), selected = true)
+        val entry = SessionGroupRow.Entry(path, SessionCatalogEntry(AgentId(7), "Row seven"), selected = true)
         val scene = OffscreenScene.create(width = 216, height = 310) {
             rememberComposeSessionGroupsRenderer().Panel(
                 buildList {
@@ -201,7 +202,7 @@ val offscreenSessionGroupsTest by testSuite {
             rememberComposeSessionGroupsRenderer().Panel(
                 buildList {
                     add(SessionGroupRow.Header("/running", "running", null, expanded, false, true))
-                    if (expanded) add(SessionGroupRow.Entry("/running", SessionCatalogEntry(3, "Working", running = true), false))
+                    if (expanded) add(SessionGroupRow.Entry("/running", SessionCatalogEntry(AgentId(3), "Working", running = true), false))
                 },
                 false, {}, {}, {}, { expanded = !expanded }, {}, {}, {}, {}, { _, _ -> },
             )
@@ -226,7 +227,7 @@ val offscreenSessionGroupsTest by testSuite {
             val entries = List(1501) { index ->
                 SessionGroupRow.Entry(
                     header.cwd, SessionCatalogEntry(
-                        index, "Bulk row $index",
+                        AgentId(index), "Bulk row $index",
                         createdAt = timestamp.takeIf { index == 1500 },
                         updatedAt = timestamp.takeIf { index == 1500 },
                         archived = index == 1500,
@@ -237,13 +238,13 @@ val offscreenSessionGroupsTest by testSuite {
             var last by mutableStateOf(entries.last())
             var menu by mutableStateOf<Pair<SessionGroupRow.Entry, SessionCatalogMenuOrigin>?>(null)
             var pendingDelete by mutableStateOf<SessionDeleteViewModel?>(null)
-            val commands = mutableListOf<Pair<String, Int>>()
+            val commands = mutableListOf<Pair<String, AgentId>>()
             val scene = OffscreenScene.create(width = 320, height = 270) {
                 val renderer = rememberComposeSessionGroupsRenderer()
                 renderer.Panel(
                     listOf(header) + entries.dropLast(1) + last,
                     false, {}, {}, {}, {}, {}, {}, {},
-                    onOpen = { commands += "open" to it.entry.sessionIndex },
+                    onOpen = { commands += "open" to it.entry.rootAgentId },
                     onContextMenu = { row, origin -> menu = row to origin },
                 )
                 menu?.let { request ->
@@ -251,11 +252,11 @@ val offscreenSessionGroupsTest by testSuite {
                     val (row, origin) = request
                     renderer.ContextMenu(
                         row, origin, ::dismiss,
-                        onRename = { dismiss(); commands += "rename" to row.entry.sessionIndex },
-                        onToggleArchived = { dismiss(); commands += "unarchive" to row.entry.sessionIndex },
+                        onRename = { dismiss(); commands += "rename" to row.entry.rootAgentId },
+                        onToggleArchived = { dismiss(); commands += "unarchive" to row.entry.rootAgentId },
                         onDelete = {
                             dismiss()
-                            pendingDelete = createSessionDeleteViewModel(row.entry.sessionIndex, row.entry.name) {
+                            pendingDelete = createSessionDeleteViewModel(row.entry.rootAgentId, row.entry.name) {
                                 commands += "delete" to it
                                 true
                             }
@@ -283,18 +284,18 @@ val offscreenSessionGroupsTest by testSuite {
                 assertFalse(scene.hasText("Fork"))
                 scene.key(Key.Enter)
                 scene.settle { !scene.hasText("Rename") && scene.isFocused("Bulk row 1500") }
-                assertEquals(listOf("rename" to 1500), commands)
+                assertEquals(listOf("rename" to AgentId(1500)), commands)
 
                 scene.key(Key.F10, shift = true)
                 scene.settle { scene.overlayTextFocused("Rename") }
                 scene.click("Unarchive")
                 scene.settle { !scene.hasText("Rename") && scene.isFocused("Bulk row 1500") }
-                val expected = listOf("rename" to 1500, "unarchive" to 1500)
+                val expected = listOf("rename" to AgentId(1500), "unarchive" to AgentId(1500))
                 assertEquals(expected, commands)
                 scene.key(Key.F10, shift = true)
                 scene.settle { scene.overlayTextFocused("Rename") }
                 val stale = scene.controlText("Unarchive").config[SemanticsActions.OnClick].action!!
-                last = last.copy(entry = last.entry.copy(name = "Replacement", rootAgentId = 9000))
+                last = last.copy(entry = last.entry.copy(name = "Replacement", rootAgentId = AgentId(9000)))
                 scene.settle { !scene.hasText("Rename") && scene.isFocused("Refresh sessions") }
                 stale()
                 assertEquals(expected, commands)
@@ -303,7 +304,7 @@ val offscreenSessionGroupsTest by testSuite {
                 scene.settle { scene.overlayTextFocused("Rename") }
                 scene.click("Delete")
                 scene.settle { scene.hasText("Delete Replacement?") && scene.overlayTextFocused("Cancel") }
-                assertEquals(1500, pendingDelete?.sessionIndex)
+                assertEquals(AgentId(9000), pendingDelete?.rootAgentId)
                 scene.click("Cancel")
                 scene.settle { !scene.hasText("Delete Replacement?") }
                 assertEquals(expected, commands)

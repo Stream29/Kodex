@@ -714,7 +714,7 @@ private class ToolRuntimeTestContext(
             tools = tools,
             logger = baseLogger
                 .global()
-                .session(storage.agentId)
+                .session(storage.agentId?.value)
                 .agent(),
         )
     }

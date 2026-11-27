@@ -5,6 +5,7 @@ package io.github.stream29.kodex.rpc.client
 import de.infix.testBalloon.framework.core.TestConfig
 import de.infix.testBalloon.framework.core.testScope
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
@@ -42,7 +43,7 @@ val tokenCountTimelineRpcTest by testSuite(testConfig = TestConfig.testScope(isE
                 val rpc = RestoringRpcClient(client).withService<AgentRuntimeRpc>()
                 val ownerJob = Job(coroutineContext[Job])
                 try {
-                    val view = CoroutineScope(coroutineContext + ownerJob).rpcCachedAgentStorage(7, rpc)
+                    val view = CoroutineScope(coroutineContext + ownerJob).rpcCachedAgentStorage(AgentId(7), rpc)
                     val last = view.getLastCommitsIn(0..49_999, AgentCommitType.LlmRequestMetaTypes, limit = 1).single()
                     assertEquals(10_000, last.index)
                     assertEquals(1, backend.lastQueries)
@@ -62,18 +63,18 @@ val tokenCountTimelineRpcTest by testSuite(testConfig = TestConfig.testScope(isE
                 registerServices = { registerService(AgentRuntimeRpc::class) { backend } },
             ) { client ->
                 val rpc = RestoringRpcClient(client).withService<AgentRuntimeRpc>()
-                val nonce = rpc.getCacheNonce(7)
-                assertEquals(5, rpc.getLatestIndex(7))
-                assertEquals(emptyList(), rpc.getFirstCommitsIn(7, nonce, 4, 4, AgentCommitType.LlmRequestMetaTypes))
-                assertEquals(3, rpc.countCommitsIn(7, nonce, 0, 5, AgentCommitType.LlmRequestMetaTypes))
+                val nonce = rpc.getCacheNonce(AgentId(7))
+                assertEquals(5, rpc.getLatestIndex(AgentId(7)))
+                assertEquals(emptyList(), rpc.getFirstCommitsIn(AgentId(7), nonce, 4, 4, AgentCommitType.LlmRequestMetaTypes))
+                assertEquals(3, rpc.countCommitsIn(AgentId(7), nonce, 0, 5, AgentCommitType.LlmRequestMetaTypes))
                 assertEquals(
                     backend.entries.map { IndexedAgentCommit(it.key, it.value) },
-                    rpc.getFirstCommitsIn(7, nonce, 0, 5, AgentCommitType.LlmRequestMetaTypes),
+                    rpc.getFirstCommitsIn(AgentId(7), nonce, 0, 5, AgentCommitType.LlmRequestMetaTypes),
                 )
 
                 val ownerJob = Job(coroutineContext[Job])
                 try {
-                    val view = CoroutineScope(coroutineContext + ownerJob).rpcCachedAgentStorage(7, rpc)
+                    val view = CoroutineScope(coroutineContext + ownerJob).rpcCachedAgentStorage(AgentId(7), rpc)
                     assertEquals(null, view.getCommitExact(4, AgentCommitType.LlmRequestMetaTypes)?.commit)
                     val before = backend.exactReads
                     for ((index, snapshot) in backend.entries) {
@@ -91,7 +92,7 @@ val tokenCountTimelineRpcTest by testSuite(testConfig = TestConfig.testScope(isE
                 }
                 assertEquals(
                     listOf(IndexedAgentCommit(5, backend.entries.getValue(5))),
-                    rpc.getFirstCommitsIn(7, nonce, 5, 5, AgentCommitType.LlmRequestMetaTypes),
+                    rpc.getFirstCommitsIn(AgentId(7), nonce, 5, 5, AgentCommitType.LlmRequestMetaTypes),
                 )
             }
         }
@@ -119,13 +120,13 @@ private class TokenCountTestService(
     private val nonce = MutableStateFlow(17L)
     private val latest = MutableStateFlow(entries.keys.maxOrNull() ?: -1)
 
-    override suspend fun getCacheNonce(sessionIndex: Int): Long = nonce.value
-    override fun getCacheNonceFlow(sessionIndex: Int): Flow<Long> = nonce
-    override suspend fun getLatestIndex(sessionIndex: Int): Int = latest.value
-    override fun getLatestIndexFlow(sessionIndex: Int): Flow<Int> = latest
+    override suspend fun getCacheNonce(agentId: AgentId): Long = nonce.value
+    override fun getCacheNonceFlow(agentId: AgentId): Flow<Long> = nonce
+    override suspend fun getLatestIndex(agentId: AgentId): Int = latest.value
+    override fun getLatestIndexFlow(agentId: AgentId): Flow<Int> = latest
 
     override suspend fun countCommitsIn(
-        sessionIndex: Int,
+        agentId: AgentId,
         cacheNonce: Long,
         fromInclusive: Int,
         toInclusive: Int,
@@ -136,7 +137,7 @@ private class TokenCountTestService(
     }
 
     override suspend fun getFirstCommitsIn(
-        sessionIndex: Int,
+        agentId: AgentId,
         cacheNonce: Long,
         fromInclusive: Int,
         toInclusive: Int,
@@ -156,7 +157,7 @@ private class TokenCountTestService(
     }
 
     override suspend fun getLastCommitsIn(
-        sessionIndex: Int,
+        agentId: AgentId,
         cacheNonce: Long,
         fromInclusive: Int,
         toInclusive: Int,
@@ -171,7 +172,7 @@ private class TokenCountTestService(
     }
 
     override suspend fun compareAndSetSettings(
-        sessionIndex: Int,
+        agentId: AgentId,
         expect: KodexAgentSettings,
         update: KodexAgentSettings,
     ): Boolean = false

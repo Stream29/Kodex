@@ -1,6 +1,7 @@
 package io.github.stream29.kodex.agentstorage.cleanmodels.stable
 
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.ResponseItem
 import kotlinx.serialization.json.Json
@@ -18,15 +19,15 @@ val subagentHistoryEventsTest by testSuite {
         assertEquals("", old.childName)
         assertEquals("", old.prompt)
         assertEquals("Subagent #91 created", old.notice)
-        val created = StableSubagentCreatedEvent(91, "Reviewer", "first line\nsecond line")
+        val created = StableSubagentCreatedEvent(AgentId(91), "Reviewer", "first line\nsecond line")
         assertEquals(created, created.commitType.decodePayloadJson(created.encodePayloadJson()))
         assertEquals("Subagent Reviewer created", created.notice)
         assertEquals(old.toResponseHistoryItems(), created.toResponseHistoryItems())
     }
 
     test("both child notices are Index; completion keeps its old payload, turn boundary and steer identity") {
-        val created = StableSubagentCreatedEvent(91)
-        val completed = StableSubagentCompletedEvent(92)
+        val created = StableSubagentCreatedEvent(AgentId(91))
+        val completed = StableSubagentCompletedEvent(AgentId(92))
         for ((event, id) in listOf(created to 91, completed to 92)) {
             val json = event.encodePayloadJson()
             val payload = Json.parseToJsonElement(json).jsonObject

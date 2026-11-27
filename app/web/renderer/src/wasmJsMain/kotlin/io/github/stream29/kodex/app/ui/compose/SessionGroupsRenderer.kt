@@ -254,6 +254,6 @@ private fun SessionGroupRow.lazyKey(): String {
         is SessionGroupRow.Header -> "header:${groupKey(cwd)}"
         is SessionGroupRow.LoadingEntries -> "loadingEntries:${groupKey(cwd)}"
         is SessionGroupRow.Limit -> "limit:${groupKey(cwd)}"
-        is SessionGroupRow.Entry -> "entry:${entry.sessionIndex}:${entry.rootAgentId}:${groupKey(cwd)}"
+        is SessionGroupRow.Entry -> "entry:${entry.rootAgentId}:${groupKey(cwd)}"
     }
 }

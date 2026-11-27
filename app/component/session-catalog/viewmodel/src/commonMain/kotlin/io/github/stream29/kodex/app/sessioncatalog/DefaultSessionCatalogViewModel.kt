@@ -2,6 +2,7 @@
 
 package io.github.stream29.kodex.app.sessioncatalog
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionCatalogDependencies
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionCatalogDeleteHandle
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionCatalogEntry
@@ -43,7 +44,7 @@ public actual class DefaultSessionCatalogViewModel actual constructor(
         val port = operation {
             if (!containsCapturedRow(entry)) return@operation null
             val captured = checkNotNull(interactions) { "Catalog navigation ports were not supplied." }
-            captured.openSession(entry.sessionIndex)
+            captured.openSession(entry.rootAgentId)
             coroutineContext.ensureActive()
             owner.ensureActive()
             captured
@@ -59,12 +60,12 @@ public actual class DefaultSessionCatalogViewModel actual constructor(
         mutableDeleteTarget.value?.let(::dismissDelete)
         lateinit var handle: SessionCatalogDeleteHandle
         val child = createSessionDeleteViewModel(
-            entry.sessionIndex,
+            entry.rootAgentId,
             entry.name,
-            SessionDeleteDependencies { sessionIndex ->
+            SessionDeleteDependencies { rootAgentId ->
                 operation {
                     check(mutableDeleteTarget.value === handle) { "Catalog Delete handle is stale." }
-                    val deleted = dependencies.delete(sessionIndex)
+                    val deleted = dependencies.delete(rootAgentId)
                     reload(state.value.showArchived)
                     if (deleted) dismissDelete(handle)
                     deleted
@@ -91,12 +92,12 @@ public actual class DefaultSessionCatalogViewModel actual constructor(
     actual override suspend fun setShowArchived(showArchived: Boolean): Unit = operation {
         if (state.value.showArchived != showArchived) reload(showArchived)
     }
-    actual override suspend fun archive(sessionIndex: Int): Unit = operation {
-        dependencies.archive(sessionIndex)
+    actual override suspend fun archive(rootAgentId: AgentId): Unit = operation {
+        dependencies.archive(rootAgentId)
         reload(state.value.showArchived)
     }
-    actual override suspend fun unarchive(sessionIndex: Int): Unit = operation {
-        dependencies.unarchive(sessionIndex)
+    actual override suspend fun unarchive(rootAgentId: AgentId): Unit = operation {
+        dependencies.unarchive(rootAgentId)
         reload(state.value.showArchived)
     }
 

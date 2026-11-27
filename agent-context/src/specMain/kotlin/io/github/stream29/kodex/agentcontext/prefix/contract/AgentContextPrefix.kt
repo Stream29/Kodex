@@ -2,13 +2,14 @@ package io.github.stream29.kodex.agentcontext.prefix.contract
 
 import io.github.stream29.kodex.agentcontext.prefix.agentsmd.contract.AgentsMdInstructions
 import io.github.stream29.kodex.agentcontext.prefix.skill.contract.AvailableSkill
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.openai.RequestUserInputMode
 import io.github.stream29.kodex.utils.shellclient.Shell
 import kotlinx.io.files.Path
 
 /** Stable identity metadata for the Agent that owns one context prefix. */
 public data class AgentSessionMeta(
-    public val agentId: Int?,
+    public val agentId: AgentId?,
     public val name: String,
 )
 

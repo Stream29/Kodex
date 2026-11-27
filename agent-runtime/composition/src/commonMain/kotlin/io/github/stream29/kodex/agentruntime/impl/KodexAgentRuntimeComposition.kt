@@ -14,6 +14,7 @@ import io.github.stream29.kodex.agentstate.contract.KodexAgentState
 import io.github.stream29.kodex.agentstate.contract.KodexAgentStateValue
 import io.github.stream29.kodex.agentstate.contract.canAppendUserMessage
 import io.github.stream29.kodex.agentstate.contract.clearPending
+import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAwaitEventResult
@@ -70,7 +71,7 @@ public actual fun KodexAgentState.buildMasterAgentRuntime(
     dependencies: KodexAgentDependencies,
     admitTurn: suspend (() -> Unit) -> Unit,
 ): AgentRuntime {
-    val sessionLogger = RuntimeLogger.session(storage.agentId)
+    val sessionLogger = RuntimeLogger.session(storage.agentId?.value)
     return try {
         val logger = sessionLogger.agent()
         val runtime = try {
@@ -269,7 +270,7 @@ private class AgentRuntimeImpl(
     }
 
     override suspend fun submitAskUserAnswer(
-        askId: Int,
+        askId: AskId,
         response: RequestUserInputResponse,
     ) {
         delegate.answerAskUser(askId, response)
@@ -427,7 +428,6 @@ private class AgentRuntimeImpl(
                         val indexed = delegate.storage.getLastCommitsIn(
                             (before + 1)..latest,
                             setOf(
-                                AgentCommitType.AssistantMessage,
                                 AgentCommitType.AssistantMessageCommentary,
                                 AgentCommitType.AssistantMessageFinal,
                             ),

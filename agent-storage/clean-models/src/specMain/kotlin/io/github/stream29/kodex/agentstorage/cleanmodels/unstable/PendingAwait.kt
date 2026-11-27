@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.agentstorage.cleanmodels.unstable
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.openai.ResponseItem
 import io.github.stream29.kodex.openai.ResponseItemId
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventArguments
@@ -19,13 +20,13 @@ public data class PendingAwait(
     @SerialName("timeout_at")
     public val timeoutAt: Instant? = null,
     @SerialName("armed_for_agent_id")
-    public val armedForAgentId: Int? = null,
+    public val armedForAgentId: AgentId? = null,
 ) : PendingToolCall {
     init {
         require((arguments.timeoutDelay != null) == (timeoutAt != null)) {
             "Pending await_event with timeout must carry its original timeout_at."
         }
-        require(armedForAgentId == null || (armedForAgentId >= 0 && timeoutAt != null)) {
+        require(armedForAgentId == null || timeoutAt != null) {
             "Only pending await_event deadlines can be armed."
         }
     }

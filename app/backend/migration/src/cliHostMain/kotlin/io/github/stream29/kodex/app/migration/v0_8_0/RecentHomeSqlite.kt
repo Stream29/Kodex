@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.app.migration.v0_8_0
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.sqlite.recomputeSessionCatalog
 import io.github.stream29.kodex.app.migration.RecentUpgradeSchemaVersion
 import io.github.stream29.kodex.app.migration.initializeFrozenHomeSchema
@@ -157,7 +158,7 @@ private fun SqliteConnection.buildRecentHomeCatalog() {
             listOf(after),
         )
         if (roots.isEmpty()) break
-        for ((root) in roots) recomputeSessionCatalog((root as Long).toInt())
+        for ((root) in roots) recomputeSessionCatalog(AgentId((root as Long).toInt()))
         after = roots.last().single() as Long
     }
     check(query("SELECT 1 FROM main.session_catalog_view WHERE cwd = '' LIMIT 1").isEmpty()) {

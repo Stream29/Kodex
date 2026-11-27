@@ -3,6 +3,7 @@ package io.github.stream29.kodex.cli.historyindex
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.ProvidableCompositionLocal
 import androidx.compose.runtime.compositionLocalOf
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.app.agent.contract.*
 import io.github.stream29.kodex.cli.history.HistoryPlanModel
 import io.github.stream29.kodex.cli.history.RequestUserInputHistoryRowModel
@@ -28,7 +29,7 @@ public enum class HistoryIndexParentAnchor(public val label: String) {
 /** Optional intent handlers bound to one exact Index VM; they do not resolve or activate Agents. */
 public class HistoryIndexNavigation(
     public val owner: HistoryIndexViewModel,
-    public val enterChild: (HistoryIndexTarget, Int) -> Unit,
+    public val enterChild: (HistoryIndexTarget, AgentId) -> Unit,
     public val returnToParent: ((HistoryIndexParentAnchor) -> Unit)? = null,
     public val hasCompletionAnchor: () -> Boolean = { false },
 )

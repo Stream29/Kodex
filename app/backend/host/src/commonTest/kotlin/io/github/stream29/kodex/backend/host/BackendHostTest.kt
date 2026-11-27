@@ -2,6 +2,7 @@ package io.github.stream29.kodex.backend.host
 
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.app.migration.prepareKodexHome
 import io.github.stream29.kodex.backend.BackendEndpoint
 import io.github.stream29.kodex.backend.BackendInstance
@@ -142,7 +143,7 @@ val backendHostTest by testSuite(compartment = { TestCompartment.RealTime }) {
                 try { awaitCancellation() } finally { cancelled.complete(Unit) }
             }
         }) { home, endpoint, _ ->
-            var agentId = -1
+            var agentId: AgentId? = null
             withLocalRpcClient(home, endpoint) { connection ->
                 val rpc = RpcServices(RestoringRpcClient(connection))
                 val model = withTimeout(10.seconds) { rpc.global.getModelsFlow().first { it.isNotEmpty() }.first().slug }
@@ -150,10 +151,10 @@ val backendHostTest by testSuite(compartment = { TestCompartment.RealTime }) {
                 assertTrue(rpc.global.compareAndSetSettings(
                     defaults, defaults.copy(newSession = defaults.newSession.copy(model = model)),
                 ))
-                val sessionId = rpc.global.createSession(home)
-                agentId = rpc.global.getRootAgentId(sessionId)
-                rpc.runtime.keepAgentAlive(agentId)
-                rpc.runtime.submit(agentId, listOf(ContentItem.InputText("offline fixture")))
+                val created = rpc.global.createSession(home)
+                agentId = created
+                rpc.runtime.keepAgentAlive(created)
+                rpc.runtime.submit(created, listOf(ContentItem.InputText("offline fixture")))
                 withTimeout(10.seconds) { started.await() }
             }
             delay(3_000) // Longer than the daemon TTL, without frontend renewal.
@@ -161,9 +162,10 @@ val backendHostTest by testSuite(compartment = { TestCompartment.RealTime }) {
             assertEquals("ready", backendControlRequest(endpoint, "status")["phase"]?.jsonPrimitive?.content)
             withLocalRpcClient(home, endpoint) { connection ->
                 val rpc = RpcServices(RestoringRpcClient(connection))
-                rpc.runtime.keepAgentAlive(agentId)
-                assertTrue(rpc.runtime.getRunningTurn(agentId))
-                rpc.runtime.cancelRunningTurn(agentId)
+                val targetAgentId = checkNotNull(agentId)
+                rpc.runtime.keepAgentAlive(targetAgentId)
+                assertTrue(rpc.runtime.getRunningTurn(targetAgentId))
+                rpc.runtime.cancelRunningTurn(targetAgentId)
                 withTimeout(10.seconds) { cancelled.await() }
             }
         }
@@ -206,7 +208,7 @@ val backendHostTest by testSuite(compartment = { TestCompartment.RealTime }) {
                 assertTrue(rpc.global.compareAndSetSettings(
                     defaults, defaults.copy(newSession = defaults.newSession.copy(model = model)),
                 ))
-                val agentId = rpc.global.getRootAgentId(rpc.global.createSession(home))
+                val agentId = rpc.global.createSession(home)
                 rpc.runtime.keepAgentAlive(agentId)
                 rpc.runtime.submit(agentId, listOf(ContentItem.InputText("offline fixture")))
                 withTimeout(10.seconds) { entered.await() }
@@ -245,7 +247,7 @@ val backendHostTest by testSuite(compartment = { TestCompartment.RealTime }) {
                 assertTrue(rpc.global.compareAndSetSettings(
                     defaults, defaults.copy(newSession = defaults.newSession.copy(model = model)),
                 ))
-                val agentId = rpc.global.getRootAgentId(rpc.global.createSession(home))
+                val agentId = rpc.global.createSession(home)
                 rpc.runtime.keepAgentAlive(agentId)
                 rpc.runtime.submit(agentId, listOf(ContentItem.InputText("shutdown fixture")))
                 withTimeout(10.seconds) { started.await() }

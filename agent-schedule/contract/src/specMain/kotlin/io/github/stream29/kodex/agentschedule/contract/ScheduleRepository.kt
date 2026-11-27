@@ -2,6 +2,7 @@
 
 package io.github.stream29.kodex.agentschedule.contract
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.datetime.TimeZone
 import kotlin.time.Clock
@@ -26,7 +27,7 @@ public interface ScheduleRepository {
      * @throws IllegalArgumentException if [cron] is non-null and not a valid 5-field cron expression.
      */
     public suspend fun create(
-        agentId: Int,
+        agentId: AgentId,
         triggerAt: Instant,
         cron: String? = null,
         description: String,
@@ -34,7 +35,7 @@ public interface ScheduleRepository {
     ): ScheduleRecord
 
     /** Lists active schedules targeting [agentId], ordered ascending by `(triggerAt, scheduleId)`. */
-    public suspend fun list(agentId: Int): List<ScheduleRecord>
+    public suspend fun list(agentId: AgentId): List<ScheduleRecord>
 
     /** Lists all schedules with `triggerAt <= now`, ordered ascending by `(triggerAt, scheduleId)`. */
     public suspend fun listDue(now: Instant): List<ScheduleRecord>

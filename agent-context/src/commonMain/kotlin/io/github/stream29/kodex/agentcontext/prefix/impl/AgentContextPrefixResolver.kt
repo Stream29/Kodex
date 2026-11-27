@@ -9,6 +9,7 @@ import io.github.stream29.kodex.agentcontext.prefix.agentsmd.filesystem.loadAgen
 import io.github.stream29.kodex.agentcontext.prefix.contract.AgentContextPrefix
 import io.github.stream29.kodex.agentcontext.prefix.contract.AgentSessionMeta
 import io.github.stream29.kodex.agentcontext.skill.filesystem.FileSystemSkillsResolver
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.CoroutineFileSystem
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSystem
@@ -21,7 +22,7 @@ public actual class AgentContextPrefixResolver actual constructor(
 ) {
     private val skillsResolver = FileSystemSkillsResolver()
 
-    public actual suspend fun resolve(settings: KodexAgentSettings, agentId: Int?): AgentContextPrefix {
+    public actual suspend fun resolve(settings: KodexAgentSettings, agentId: AgentId?): AgentContextPrefix {
         val context = contextSettings.value
         val cwd = settings.cwd
         val plan = resolveSourcePlan(context, cwd)

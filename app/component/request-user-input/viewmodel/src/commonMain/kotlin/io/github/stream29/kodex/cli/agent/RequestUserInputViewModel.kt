@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.cli.agent
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.app.agent.contract.RequestUserInputDependencies
 import io.github.stream29.kodex.app.agent.contract.RequestUserInputDraftAnswer
@@ -39,7 +40,7 @@ public actual fun createRequestUserInputViewModel(
 
 /** Revision-bound answer drafts for one Agent's live `AskUserSnapshot` interaction. */
 internal class RequestUserInputViewModelImpl(
-    private val submitAnswer: suspend (Int, RequestUserInputResponse) -> Unit,
+    private val submitAnswer: suspend (AskId, RequestUserInputResponse) -> Unit,
     private val ownerScope: CoroutineScope,
 ) : RequestUserInputViewModel {
     internal var observation: Job? = null
@@ -50,7 +51,7 @@ internal class RequestUserInputViewModelImpl(
     override val state: StateFlow<RequestUserInputState> = mutableState.asStateFlow()
 
     override fun selectOption(
-        askId: Int,
+        askId: AskId,
         questionId: String,
         label: String,
     ): Boolean = edit(askId, questionId) { current, question ->
@@ -63,7 +64,7 @@ internal class RequestUserInputViewModelImpl(
     }
 
     override fun selectOther(
-        askId: Int,
+        askId: AskId,
         questionId: String,
     ): Boolean = edit(askId, questionId) { current, question ->
         if (!question.allowsOtherAnswer) return@edit null
@@ -75,7 +76,7 @@ internal class RequestUserInputViewModelImpl(
     }
 
     override fun updateFreeForm(
-        askId: Int,
+        askId: AskId,
         questionId: String,
         text: String,
     ): Boolean = edit(askId, questionId) { current, question ->
@@ -96,7 +97,7 @@ internal class RequestUserInputViewModelImpl(
     }
 
     override suspend fun submit(
-        askId: Int,
+        askId: AskId,
         expectedRevision: Long,
     ): Unit = ownerScope.async(
         start = CoroutineStart.UNDISPATCHED,
@@ -162,7 +163,7 @@ internal class RequestUserInputViewModelImpl(
     }
 
     private fun edit(
-        askId: Int,
+        askId: AskId,
         questionId: String,
         transform: (
             RequestUserInputState.Pending,

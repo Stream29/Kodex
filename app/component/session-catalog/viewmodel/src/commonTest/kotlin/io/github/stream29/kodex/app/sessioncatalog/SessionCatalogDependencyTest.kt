@@ -3,6 +3,7 @@
 package io.github.stream29.kodex.app.sessioncatalog
 
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.app.sessioncatalog.contract.*
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -31,11 +32,11 @@ val sessionCatalogDependencyTest by testSuite {
                 assertEquals(listOf("load:false"), backend.calls)
                 catalog.setShowArchived(false)
                 assertEquals(1, backend.calls.size)
-                catalog.archive(1)
+                catalog.archive(AgentId(1))
                 assertTrue(catalog.state.value.sessions.isEmpty())
                 catalog.setShowArchived(true)
                 assertTrue(catalog.state.value.sessions.single().archived)
-                catalog.unarchive(1)
+                catalog.unarchive(AgentId(1))
                 assertFalse(catalog.state.value.sessions.single().archived)
                 assertTrue(catalog.requestDelete(catalog.state.value.sessions.single())!!.viewModel.delete())
                 assertEquals(
@@ -62,7 +63,7 @@ val sessionCatalogDependencyTest by testSuite {
                 val refresh = async { catalog.refresh() }
                 runCurrent()
                 assertEquals(previous, assertIs<SessionCatalogState.Loading>(catalog.state.value).sessions)
-                val archive = async { catalog.archive(1) }
+                val archive = async { catalog.archive(AgentId(1)) }
                 runCurrent()
                 assertEquals(listOf("load:false", "load:false"), backend.calls)
                 backend.pending = null
@@ -99,7 +100,7 @@ val sessionCatalogDependencyTest by testSuite {
 
 private class CatalogBackend : SessionCatalogDependencies {
     val calls = mutableListOf<String>()
-    var entry = SessionCatalogEntry(1, createdAt = Instant.parse("2026-01-01T00:00:00Z"))
+    var entry = SessionCatalogEntry(AgentId(1), createdAt = Instant.parse("2026-01-01T00:00:00Z"))
     var pending: CompletableDeferred<List<SessionCatalogEntry>>? = null
     var failLoad = false
 
@@ -109,18 +110,18 @@ private class CatalogBackend : SessionCatalogDependencies {
         return pending?.await() ?: listOf(entry).filter { showArchived || !it.archived }
     }
 
-    override suspend fun archive(sessionIndex: Int) {
-        calls += "archive:$sessionIndex"
+    override suspend fun archive(rootAgentId: AgentId) {
+        calls += "archive:$rootAgentId"
         entry = entry.copy(archived = true)
     }
 
-    override suspend fun unarchive(sessionIndex: Int) {
-        calls += "unarchive:$sessionIndex"
+    override suspend fun unarchive(rootAgentId: AgentId) {
+        calls += "unarchive:$rootAgentId"
         entry = entry.copy(archived = false)
     }
 
-    override suspend fun delete(sessionIndex: Int): Boolean {
-        calls += "delete:$sessionIndex"
+    override suspend fun delete(rootAgentId: AgentId): Boolean {
+        calls += "delete:$rootAgentId"
         return true
     }
 }

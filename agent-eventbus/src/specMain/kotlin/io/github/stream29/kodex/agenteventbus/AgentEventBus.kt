@@ -3,6 +3,8 @@ package io.github.stream29.kodex.agenteventbus
 import io.github.stream29.kodex.agentruntime.contract.PendingAwaitDeadline
 import io.github.stream29.kodex.agentsession.contract.KodexAgentSession
 import io.github.stream29.kodex.agentsession.contract.KodexSessionRepository
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCreatedEvent
 import io.github.stream29.kodex.agentstorage.contract.ext.AskUserAlreadyAnswered
 import io.github.stream29.kodex.agentstorage.contract.ext.AskUserEntryNotFound
@@ -33,7 +35,7 @@ public interface AgentEventBus {
      * Empty [content] is a no-op. Does not include session-title generation.
      */
     public suspend fun submitUserMessage(
-        agentId: Int,
+        agentId: AgentId,
         content: List<ContentItem>,
     )
 
@@ -44,7 +46,7 @@ public interface AgentEventBus {
     public suspend fun recordSubagentCreation(parent: KodexAgentSession, event: StableSubagentCreatedEvent)
 
     /** Queues a completion notification for the child’s direct parent through normal steer. */
-    public suspend fun submitSubagentCompletion(parentAgentId: Int, childAgentId: Int)
+    public suspend fun submitSubagentCompletion(parentAgentId: AgentId, childAgentId: AgentId)
 
     /**
      * Records first-time [response] for [askId] in [agentId]'s `AskUserSnapshot` timeline and
@@ -55,8 +57,8 @@ public interface AgentEventBus {
      * @throws AskUserAlreadyAnswered if [askId] has already been answered.
      */
     public suspend fun submitAskUserAnswer(
-        agentId: Int,
-        askId: Int,
+        agentId: AgentId,
+        askId: AskId,
         response: RequestUserInputResponse,
     )
 
@@ -64,7 +66,7 @@ public interface AgentEventBus {
      * Delivers a fired schedule trigger (`StableScheduleEvent`) to [agentId].
      */
     public suspend fun submitScheduleTrigger(
-        agentId: Int,
+        agentId: AgentId,
         scheduleId: Long,
         description: String,
     )
@@ -73,7 +75,7 @@ public interface AgentEventBus {
      * Waits for the runtime's check of [expected] to finish. A stale deadline is acknowledged
      * without waking the runtime or reopening an evicted Agent.
      */
-    public suspend fun submitAwaitDeadline(agentId: Int, expected: PendingAwaitDeadline)
+    public suspend fun submitAwaitDeadline(agentId: AgentId, expected: PendingAwaitDeadline)
 }
 
 /**

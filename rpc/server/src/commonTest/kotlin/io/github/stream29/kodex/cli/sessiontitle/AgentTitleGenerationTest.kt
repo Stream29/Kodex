@@ -271,7 +271,7 @@ private suspend fun CoroutineScope.initializedTitleSession(
     val index = repository.create()
     val session = repository.open(index)
     session.runtime.modify { storage ->
-        storage.initialize(KodexAgentSettings(model = OpenAiModelId("test-model"), name = name(index)))
+        storage.initialize(KodexAgentSettings(model = OpenAiModelId("test-model"), name = name(index.value)))
     }
     return session
 }

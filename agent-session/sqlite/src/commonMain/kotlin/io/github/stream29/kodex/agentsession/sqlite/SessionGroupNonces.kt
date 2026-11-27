@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.agentsession.sqlite
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -15,7 +16,7 @@ internal class SessionGroupNonces(initialNonces: Map<String?, Long>) {
         val groupsEpoch: Long = 0,
         val pages: Map<String?, PageToken> = emptyMap(),
         val nonces: Map<String?, Long>,
-        val runningRows: Map<Int, String?> = emptyMap(),
+        val runningRows: Map<AgentId, String?> = emptyMap(),
         val runningGroups: Set<String?> = emptySet(),
     )
 
@@ -42,7 +43,7 @@ internal class SessionGroupNonces(initialNonces: Map<String?, Long>) {
     }
 
     /** Called after commit while the new inventory and root-to-cwd mapping are still locked. */
-    fun committed(affected: Map<String?, Long?>, running: Map<Int, String?>) {
+    fun committed(affected: Map<String?, Long?>, running: Map<AgentId, String?>) {
         state.update { before ->
             val nonces = before.nonces.toMutableMap()
             for ((cwd, nonce) in affected) {
@@ -56,12 +57,12 @@ internal class SessionGroupNonces(initialNonces: Map<String?, Long>) {
      * A root turn transition always invalidates its row. The headers only need refreshing if a
      * group's aggregate running state changed. Neither action touches durable nonces.
      */
-    fun runningChanged(running: Map<Int, String?>) {
+    fun runningChanged(running: Map<AgentId, String?>) {
         state.update { it.advance(it.nonces, emptySet(), running, invalidateRows = true) }
     }
 
     /** A remote signal is a hint, not a mutation. Invalidate only differences found in SQLite or the running projection. */
-    fun reconcile(nonces: Map<String?, Long>, running: Map<Int, String?>) {
+    fun reconcile(nonces: Map<String?, Long>, running: Map<AgentId, String?>) {
         state.update { before ->
             val candidates = before.nonces.keys + nonces.keys
             before.advance(nonces, candidates, running, invalidateRows = false)
@@ -71,7 +72,7 @@ internal class SessionGroupNonces(initialNonces: Map<String?, Long>) {
     private fun Snapshot.advance(
         durable: Map<String?, Long>,
         candidates: Set<String?>,
-        running: Map<Int, String?>,
+        running: Map<AgentId, String?>,
         invalidateRows: Boolean,
     ): Snapshot {
         val nextRunningGroups = running.values.toSet()

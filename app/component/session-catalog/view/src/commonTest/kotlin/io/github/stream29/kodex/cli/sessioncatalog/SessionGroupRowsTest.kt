@@ -1,6 +1,7 @@
 package io.github.stream29.kodex.cli.sessioncatalog
 
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionCatalogEntry
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupFocus
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupPage
@@ -32,15 +33,15 @@ val sessionGroupRowsTest by testSuite {
         fun expanded(s: SessionGroupsState, focus: SessionGroupFocus?) = s.rows(focus)
             .filterIsInstance<SessionGroupRow.Header>().filter { it.expanded }.map { it.cwd }
         assertEquals(listOf("/a", "/b"), expanded(state, null))
-        assertEquals(listOf("/a", "/b", null), expanded(state, SessionGroupFocus(null, 9)))
+        assertEquals(listOf("/a", "/b", null), expanded(state, SessionGroupFocus(null, AgentId(9))))
         assertEquals(listOf("/b", "/c"), expanded(
-            state.copy(manualExpansion = mapOf("/a" to false, "/c" to true, null to false)), SessionGroupFocus(null, 9),
+            state.copy(manualExpansion = mapOf("/a" to false, "/c" to true, null to false)), SessionGroupFocus(null, AgentId(9)),
         ))
     }
 
     test("retained unbounded pages are immediately capped again; archived rows and selected ID are exact") {
         val entries = (10 downTo 2).map { id ->
-            SessionCatalogEntry(sessionIndex = id, archived = id == 8, rootAgentId = 100 + id)
+            SessionCatalogEntry(rootAgentId = AgentId(100 + id), archived = id == 8)
         }
         val state = SessionGroupsState(
             groups = listOf(SessionGroupSummary("/a", 1, null, hasRunning = false, hasUnarchived = true)),
@@ -48,10 +49,10 @@ val sessionGroupRowsTest by testSuite {
             expandedLimitGroups = setOf("/a"),
             showArchivedGroups = setOf("/a"),
         )
-        val focused = SessionGroupFocus("/a", 108)
+        val focused = SessionGroupFocus("/a", AgentId(108))
         val all = state.rows(focused)
         assertEquals(entries, all.filterIsInstance<SessionGroupRow.Entry>().map { it.entry })
-        assertEquals(8, all.filterIsInstance<SessionGroupRow.Entry>().single { it.selected }.entry.sessionIndex)
+        assertEquals(AgentId(108), all.filterIsInstance<SessionGroupRow.Entry>().single { it.selected }.entry.rootAgentId)
         assertEquals(SessionGroupRow.Limit("/a", null), all.last())
         val limited = state.copy(
             expandedLimitGroups = emptySet(), showArchivedGroups = emptySet(), showArchivedDirectories = true,
@@ -60,7 +61,7 @@ val sessionGroupRowsTest by testSuite {
         assertTrue(header.canToggleArchived)
         assertFalse(header.showArchived)
         val visible = limited.filterIsInstance<SessionGroupRow.Entry>()
-        assertEquals(listOf(10, 9, 7, 6, 5), visible.map { it.entry.sessionIndex })
+        assertEquals(listOf(110, 109, 107, 106, 105).map(::AgentId), visible.map { it.entry.rootAgentId })
         assertFalse(visible.any { it.selected })
         assertEquals(SessionGroupRow.Limit("/a", 3), limited.last())
     }
@@ -68,12 +69,12 @@ val sessionGroupRowsTest by testSuite {
     test("archive-only empty state differs from no sessions and the panel switch shows archived rows") {
         assertEquals(listOf(SessionGroupRow.Loading), SessionGroupsState().rows(null))
         assertEquals(listOf(SessionGroupRow.Empty), SessionGroupsState(groups = emptyList()).rows(null))
-        val archived = SessionCatalogEntry(7, archived = true)
+        val archived = SessionCatalogEntry(AgentId(7), archived = true)
         val state = SessionGroupsState(
             groups = listOf(SessionGroupSummary(null, 7, null, hasRunning = false, hasUnarchived = false)),
             pages = mapOf(null to SessionGroupPage(null, 7, listOf(archived), 0)),
         )
-        assertEquals(listOf(SessionGroupRow.OnlyArchived), state.rows(SessionGroupFocus(null, 7)))
+        assertEquals(listOf(SessionGroupRow.OnlyArchived), state.rows(SessionGroupFocus(null, AgentId(7))))
         val rows = state.copy(showArchivedDirectories = true).rows(null)
         val header = rows.first() as SessionGroupRow.Header
         assertTrue(header.expanded)

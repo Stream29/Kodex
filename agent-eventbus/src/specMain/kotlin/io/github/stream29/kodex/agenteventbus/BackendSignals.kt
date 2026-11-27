@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.agenteventbus
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.utils.mq.MqBroker
 import io.github.stream29.kodex.utils.mq.MqResyncReason
 import kotlinx.coroutines.flow.Flow
@@ -32,13 +33,13 @@ public object BackendSignalKeys {
     public const val NotificationStopError: String = "notification.stop.error"
     public const val AllNotifications: String = "notification.#"
 
-    public fun agentTimeline(agentId: Int): String = agentSignalKey(agentId, "timeline")
-    public fun agentRunning(agentId: Int): String = agentSignalKey(agentId, "running")
-    public fun agentAwaitDeadline(agentId: Int): String = agentSignalKey(agentId, "await_deadline")
-    public fun agentDeleted(agentId: Int): String = agentSignalKey(agentId, "deleted")
+    public fun agentTimeline(agentId: AgentId): String = agentSignalKey(agentId, "timeline")
+    public fun agentRunning(agentId: AgentId): String = agentSignalKey(agentId, "running")
+    public fun agentAwaitDeadline(agentId: AgentId): String = agentSignalKey(agentId, "await_deadline")
+    public fun agentDeleted(agentId: AgentId): String = agentSignalKey(agentId, "deleted")
 }
 
-internal expect fun agentSignalKey(agentId: Int, suffix: String): String
+internal expect fun agentSignalKey(agentId: AgentId, suffix: String): String
 
 public sealed interface SignalDelivery {
     public data class Signal(

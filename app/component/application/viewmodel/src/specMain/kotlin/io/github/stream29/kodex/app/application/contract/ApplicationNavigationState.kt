@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.app.application.contract
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.app.session.contract.PersistedSessionViewModel
 import io.github.stream29.kodex.app.session.contract.AgentTabViewModel
 
@@ -22,7 +23,7 @@ public sealed interface ApplicationTabSelection {
 public data class ApplicationNavigationState(
     public val tabs: List<AgentTabViewModel>,
     public val selection: ApplicationTabSelection,
-    public val parentAgentIds: Map<Int, Int> = emptyMap(),
+    public val parentAgentIds: Map<AgentId, AgentId> = emptyMap(),
 ) {
     init {
         require(selection !is ApplicationTabSelection.SelectedTab || selection.index in tabs.indices) {

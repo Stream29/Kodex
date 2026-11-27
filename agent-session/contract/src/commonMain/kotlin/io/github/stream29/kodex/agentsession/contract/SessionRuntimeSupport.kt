@@ -2,6 +2,7 @@
 
 package io.github.stream29.kodex.agentsession.contract
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.utils.coroutines.cancelAndJoin
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
@@ -40,28 +41,28 @@ public actual class SessionResidencyTable actual constructor(
     private val onTurnActiveRenewal: suspend () -> Unit,
     private val turnRenewalInterval: () -> Duration,
 ) {
-    private val openRoots = linkedMapOf<Int, DetachedSessionHandle>()
-    private val mutableOpenSessions = MutableStateFlow<Map<Int, KodexAgentSession>>(emptyMap())
+    private val openRoots = linkedMapOf<AgentId, DetachedSessionHandle>()
+    private val mutableOpenSessions = MutableStateFlow<Map<AgentId, KodexAgentSession>>(emptyMap())
 
-    public actual val openSessions: StateFlow<Map<Int, KodexAgentSession>> = mutableOpenSessions.asStateFlow()
+    public actual val openSessions: StateFlow<Map<AgentId, KodexAgentSession>> = mutableOpenSessions.asStateFlow()
 
-    public actual suspend fun reuseOrCleanupLocked(entryIndex: Int): KodexAgentSession? {
-        val existing = openRoots[entryIndex] ?: return null
+    public actual suspend fun reuseOrCleanupLocked(agentId: AgentId): KodexAgentSession? {
+        val existing = openRoots[agentId] ?: return null
         if (existing.session.coroutineContext[Job]?.isActive == true) {
             renewLocked(existing)
             return existing.session
         }
         withContext(NonCancellable) {
-            closeHandleLocked(entryIndex, existing)
+            closeHandleLocked(agentId, existing)
         }
         return null
     }
 
-    public actual fun activeSessionOrNullLocked(entryIndex: Int): KodexAgentSession? =
-        openRoots[entryIndex]?.session?.takeIf { it.coroutineContext[Job]?.isActive == true }
+    public actual fun activeSessionOrNullLocked(agentId: AgentId): KodexAgentSession? =
+        openRoots[agentId]?.session?.takeIf { it.coroutineContext[Job]?.isActive == true }
 
     public actual fun installLocked(
-        entryIndex: Int,
+        agentId: AgentId,
         session: KodexAgentSession,
         storageScope: CoroutineScope,
     ): KodexAgentSession {
@@ -71,7 +72,7 @@ public actual class SessionResidencyTable actual constructor(
             storageScope = storageScope,
             deadline = initialDeadline,
         )
-        openRoots[entryIndex] = handle
+        openRoots[agentId] = handle
         publishOpenSessionsLocked()
 
         handle.renewalJob = scope.launch {
@@ -79,7 +80,7 @@ public actual class SessionResidencyTable actual constructor(
                 if (turn != null) {
                     while (true) {
                         val renewed = mutex.withLock {
-                            if (openRoots[entryIndex] !== handle ||
+                            if (openRoots[agentId] !== handle ||
                                 session.coroutineContext[Job]?.isActive != true ||
                                 session.runtime.runningTurn.value !== turn
                             ) {
@@ -101,21 +102,21 @@ public actual class SessionResidencyTable actual constructor(
             scope.launch {
                 while (true) {
                     val remaining = mutex.withLock {
-                        if (openRoots[entryIndex] !== handle) return@launch
+                        if (openRoots[agentId] !== handle) return@launch
                         handle.deadline - origin.elapsedNow()
                     }
                     if (remaining.isPositive()) {
                         delay(remaining)
                     }
                     val expired = mutex.withLock {
-                        if (openRoots[entryIndex] !== handle) return@launch
+                        if (openRoots[agentId] !== handle) return@launch
                         if (session.runtime.runningTurn.value != null) {
                             renewLocked(handle)
                             false
                         } else if (handle.deadline > origin.elapsedNow()) {
                             false
                         } else {
-                            closeHandleLocked(entryIndex, handle)
+                            closeHandleLocked(agentId, handle)
                             true
                         }
                     }
@@ -129,9 +130,9 @@ public actual class SessionResidencyTable actual constructor(
         handle.completionWatcher = scope.launch {
             session.coroutineContext.job.join()
             mutex.withLock {
-                if (openRoots[entryIndex] === handle) {
+                if (openRoots[agentId] === handle) {
                     withContext(NonCancellable) {
-                        openRoots.remove(entryIndex)
+                        openRoots.remove(agentId)
                         publishOpenSessionsLocked()
                         handle.renewalJob?.cancelJobAndJoin()
                         handle.expiryJob?.cancelJobAndJoin()
@@ -144,10 +145,10 @@ public actual class SessionResidencyTable actual constructor(
         return session
     }
 
-    public actual suspend fun closeLocked(entryIndex: Int) {
-        val handle = openRoots[entryIndex] ?: return
+    public actual suspend fun closeLocked(agentId: AgentId) {
+        val handle = openRoots[agentId] ?: return
         withContext(NonCancellable) {
-            closeHandleLocked(entryIndex, handle)
+            closeHandleLocked(agentId, handle)
         }
     }
 
@@ -160,8 +161,8 @@ public actual class SessionResidencyTable actual constructor(
         }
     }
 
-    public actual fun detachLocked(entryIndex: Int): DetachedSessionHandle? =
-        openRoots.remove(entryIndex)?.also { publishOpenSessionsLocked() }
+    public actual fun detachLocked(agentId: AgentId): DetachedSessionHandle? =
+        openRoots.remove(agentId)?.also { publishOpenSessionsLocked() }
 
     public actual fun detachAllLocked(): List<DetachedSessionHandle> {
         val handles = openRoots.values.toList()
@@ -189,10 +190,10 @@ public actual class SessionResidencyTable actual constructor(
         }
     }
 
-    private suspend fun closeHandleLocked(entryIndex: Int, handle: DetachedSessionHandle) {
+    private suspend fun closeHandleLocked(agentId: AgentId, handle: DetachedSessionHandle) {
         val caller = currentCoroutineContext()[Job]
-        if (openRoots[entryIndex] === handle) {
-            openRoots.remove(entryIndex)
+        if (openRoots[agentId] === handle) {
+            openRoots.remove(agentId)
             publishOpenSessionsLocked()
         }
         drainHandleJobs(handle, caller)

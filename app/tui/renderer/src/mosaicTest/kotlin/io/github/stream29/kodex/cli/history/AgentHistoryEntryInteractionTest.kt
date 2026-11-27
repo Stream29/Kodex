@@ -11,6 +11,8 @@ import com.jakewharton.mosaic.terminal.AnsiLevel
 import com.jakewharton.mosaic.terminal.MouseEvent
 import com.jakewharton.mosaic.testing.SnapshotStrategy
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAskUserEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCreatedEvent
@@ -55,9 +57,9 @@ private val ansiSnapshots = SnapshotStrategy { mosaic ->
 val agentHistoryEntryInteractionTest by testSuite {
     test("spawn in the parent History reveals the full prompt without hiding the completion marker") {
         val spawn = FakeMessage(4, MessageHistoryItemState.Ready(
-            StableSubagentCreatedEvent(37, "Reviewer", "First prompt line\nSecond prompt line"), Duration.ZERO,
+            StableSubagentCreatedEvent(AgentId(37), "Reviewer", "First prompt line\nSecond prompt line"), Duration.ZERO,
         ))
-        val completion = FakeMessage(5, MessageHistoryItemState.Ready(StableSubagentCompletedEvent(37), Duration.ZERO))
+        val completion = FakeMessage(5, MessageHistoryItemState.Ready(StableSubagentCompletedEvent(AgentId(37)), Duration.ZERO))
         runMosaicTest {
             val collapsed = setContentAndSnapshot {
                 io.github.stream29.kodex.app.ui.WithMosaicComponentRenderers {
@@ -137,7 +139,7 @@ val agentHistoryEntryInteractionTest by testSuite {
         val item = FakeRequestUserInput(
             index = 31,
             event = StableAskUserEvent(
-                askId = 1,
+                askId = AskId(1),
                 arguments = RequestUserInputArgs(
                     questions = listOf(
                         RequestUserInputQuestion(id = "q", header = "Scope", question = "Which scope?"),
@@ -315,7 +317,7 @@ val agentHistoryEntryInteractionTest by testSuite {
         val item = FakeRequestUserInput(
             index = 31,
             event = StableAskUserEvent(
-                askId = 1,
+                askId = AskId(1),
                 arguments = RequestUserInputArgs(
                     questions = listOf(
                         RequestUserInputQuestion(

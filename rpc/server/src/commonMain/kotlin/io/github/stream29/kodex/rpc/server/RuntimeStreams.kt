@@ -2,6 +2,7 @@ package io.github.stream29.kodex.rpc.server
 
 import io.github.stream29.kodex.agentsession.contract.KodexAgentSession
 import io.github.stream29.kodex.agentstate.contract.KodexAgentStateValue
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.openai.ResponsesStreamEvent
 import io.github.stream29.kodex.rpc.models.AgentStateValue
 import io.github.stream29.kodex.rpc.models.ShellSessionState
@@ -30,7 +31,7 @@ import kotlin.random.Random
 /** The live Session is the only writer of its three projections. */
 internal class RuntimeStreams(
     private val session: KodexAgentSession,
-    private val agentId: Int,
+    private val agentId: AgentId,
     private val streams: StreamService,
     private val scope: CoroutineScope,
 ) {

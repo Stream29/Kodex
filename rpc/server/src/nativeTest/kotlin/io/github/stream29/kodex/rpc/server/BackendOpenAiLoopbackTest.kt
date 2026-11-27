@@ -82,7 +82,7 @@ val backendOpenAiLoopbackTest by testSuite(compartment = { TestCompartment.RealT
                             assertEquals(OpenAiFailureReason.ContentPolicyViolation, moderation.failureDiagnostic?.reason)
                             assertEquals(requestId, moderation.failureDiagnostic?.requestId)
                             if (automatic) assertEquals(0, moderation.retries)
-                            assertEquals(index, stop.sessionIndex)
+                            assertEquals(index, stop.rootAgentId)
                             assertEquals(stop.message, failure.diagnostic)
                             assertTrue(stop.message.orEmpty().contains("moderation"))
                             for (secret in listOf(token, bodySecret, requestId, prompt)) {

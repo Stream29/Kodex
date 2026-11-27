@@ -1,6 +1,7 @@
 package io.github.stream29.kodex.cli.app
 
 import androidx.compose.runtime.Composable
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.app.agent.contract.AgentViewModel
 import io.github.stream29.kodex.app.history.contract.item.HistoryItemViewModel
 import io.github.stream29.kodex.app.history.contract.item.MessageHistoryItemState
@@ -63,7 +64,7 @@ public interface ApplicationMenuRenderer {
 }
 
 public expect fun applicationTabMenuEntries(
-    sessionIndex: Int, createdAt: String?, updatedAt: String?,
+    rootAgentId: AgentId, createdAt: String?, updatedAt: String?,
     onRename: () -> Unit, onClose: () -> Unit, onCloseAndArchive: () -> Unit, onDelete: () -> Unit,
 ): List<ApplicationMenuEntry>
 

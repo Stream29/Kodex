@@ -1,5 +1,7 @@
 package io.github.stream29.kodex.agenteventbus
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.contract.ext.AskUserAlreadyAnswered
 import io.github.stream29.kodex.agentstorage.contract.ext.AskUserEntryNotFound
 import io.github.stream29.kodex.openai.ContentItem
@@ -22,24 +24,24 @@ import kotlin.time.Instant
 
 @Serializable
 internal sealed interface AgentInboxMessage {
-    val targetAgentId: Int
+    val targetAgentId: AgentId
 
     @Serializable
     @SerialName("user_message")
-    data class UserMessage(override val targetAgentId: Int, val content: List<ContentItem>) : AgentInboxMessage
+    data class UserMessage(override val targetAgentId: AgentId, val content: List<ContentItem>) : AgentInboxMessage
 
     @Serializable
     @SerialName("ask_user_answer")
     data class AskUserAnswer(
-        override val targetAgentId: Int,
-        val askId: Int,
+        override val targetAgentId: AgentId,
+        val askId: AskId,
         val response: RequestUserInputResponse,
     ) : AgentInboxMessage
 
     @Serializable
     @SerialName("schedule_trigger")
     data class ScheduleTrigger(
-        override val targetAgentId: Int,
+        override val targetAgentId: AgentId,
         val scheduleId: Long,
         val description: String,
     ) : AgentInboxMessage
@@ -47,7 +49,7 @@ internal sealed interface AgentInboxMessage {
     @Serializable
     @SerialName("await_deadline_trigger")
     data class AwaitDeadlineTrigger(
-        override val targetAgentId: Int,
+        override val targetAgentId: AgentId,
         val snapshotIndex: Int,
         val callId: String,
         val timeoutAt: Instant,
@@ -55,7 +57,7 @@ internal sealed interface AgentInboxMessage {
 
     @Serializable
     @SerialName("subagent_completion")
-    data class SubagentCompletion(override val targetAgentId: Int, val childAgentId: Int) : AgentInboxMessage
+    data class SubagentCompletion(override val targetAgentId: AgentId, val childAgentId: AgentId) : AgentInboxMessage
 }
 
 internal val EventBusJson: Json = Json {

@@ -12,6 +12,7 @@ import io.github.stream29.kodex.agentsession.contract.KodexAgentSession
 import io.github.stream29.kodex.agentsession.contract.KodexSessionEntry
 import io.github.stream29.kodex.agentsession.contract.KodexSessionRepository
 import io.github.stream29.kodex.agentsession.contract.StoredAgent
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
@@ -22,23 +23,23 @@ import kotlin.time.TimeSource
 /** Process-local root session repository for tests and transient hosts. */
 public expect class InMemoryKodexSessionRepository : KodexSessionRepository {
     override val coroutineContext: CoroutineContext
-    override val entries: StateFlow<List<Int>>
-    override val openSessions: StateFlow<Map<Int, KodexAgentSession>>
-    override val pendingAwaitDeadlines: StateFlow<Map<Int, PendingAwaitDeadline>>
+    override val entries: StateFlow<List<AgentId>>
+    override val openSessions: StateFlow<Map<AgentId, KodexAgentSession>>
+    override val pendingAwaitDeadlines: StateFlow<Map<AgentId, PendingAwaitDeadline>>
     override val stopEvents: Flow<IndexedAgentStopEvent>
-    override suspend fun list(): List<Int>
+    override suspend fun list(): List<AgentId>
     override suspend fun listEntries(includeArchived: Boolean): List<KodexSessionEntry>
-    override suspend fun getEntry(entryIndex: Int): KodexSessionEntry
-    override suspend fun create(): Int
-    override suspend fun createFork(sourceEntryIndex: Int): Int
-    override suspend fun createAgentFork(sourceAgentId: Int, expectedOwner: KodexAgentSession?, untilExclusive: Int?): AgentForkCopy?
-    override suspend fun open(entryIndex: Int): KodexAgentSession
-    override suspend fun openAgent(agentId: Int): KodexAgentSession?
-    override suspend fun openForAwaitDeadline(agentId: Int, expected: PendingAwaitDeadline): KodexAgentSession?
-    override suspend fun getAgentRecord(agentId: Int): StoredAgent?
-    override suspend fun closeSession(entryIndex: Int)
+    override suspend fun getEntry(rootAgentId: AgentId): KodexSessionEntry
+    override suspend fun create(): AgentId
+    override suspend fun createFork(sourceRootAgentId: AgentId): AgentId
+    override suspend fun createAgentFork(sourceAgentId: AgentId, expectedOwner: KodexAgentSession?, untilExclusive: Int?): AgentForkCopy?
+    override suspend fun open(rootAgentId: AgentId): KodexAgentSession
+    override suspend fun openAgent(agentId: AgentId): KodexAgentSession?
+    override suspend fun openForAwaitDeadline(agentId: AgentId, expected: PendingAwaitDeadline): KodexAgentSession?
+    override suspend fun getAgentRecord(agentId: AgentId): StoredAgent?
+    override suspend fun closeSession(rootAgentId: AgentId)
     override suspend fun closeAllSessions()
-    override suspend fun delete(entryIndex: Int)
+    override suspend fun delete(rootAgentId: AgentId)
 }
 
 /** Creates an in-memory session repository owned by this scope. */

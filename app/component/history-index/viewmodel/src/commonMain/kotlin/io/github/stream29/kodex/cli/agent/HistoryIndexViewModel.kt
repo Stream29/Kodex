@@ -282,8 +282,7 @@ private fun IndexCommit.toHistoryIndexEntryKind(): HistoryIndexEntryKind = when 
         -> HistoryIndexEntryKind.UserMessage
     is StableAssistantMessage -> when (phase) {
         MessagePhase.Commentary -> HistoryIndexEntryKind.AssistantCommentary
-        MessagePhase.FinalAnswer -> HistoryIndexEntryKind.AssistantFinal
-        null -> HistoryIndexEntryKind.AssistantMessage
+        MessagePhase.FinalAnswer, null -> HistoryIndexEntryKind.AssistantFinal
     }
     is StableDeveloperMessage -> HistoryIndexEntryKind.DeveloperMessage
     is StableAgentMessage, is StableSubagentCreatedEvent, is StableSubagentCompletedEvent -> HistoryIndexEntryKind.AgentMessage

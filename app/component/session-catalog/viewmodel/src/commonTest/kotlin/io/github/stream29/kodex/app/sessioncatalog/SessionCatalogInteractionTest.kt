@@ -3,6 +3,7 @@
 package io.github.stream29.kodex.app.sessioncatalog
 
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionCatalogDependencies
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionCatalogEntry
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionCatalogInteractions
@@ -131,7 +132,7 @@ val sessionCatalogInteractionTest by testSuite {
                     val target = catalog.state.value.sessions.first()
                     val handle = catalog.requestDelete(target)!!
                     assertSame(target, handle.target)
-                    assertEquals(7, handle.viewModel.sessionIndex)
+                    assertEquals(AgentId(7), handle.viewModel.rootAgentId)
                     assertEquals("first", handle.viewModel.name)
                     assertEquals(listOf("load:false"), backend.calls)
                     assertEquals(deleted, handle.viewModel.delete())
@@ -164,12 +165,12 @@ val sessionCatalogInteractionTest by testSuite {
                 assertSame(previous, catalog.state.value)
                 assertSame(handle, catalog.deleteTarget.value)
                 assertTrue(handle.viewModel.isActive)
-                assertEquals(listOf(7), backend.deleted)
+                assertEquals(listOf(AgentId(7)), backend.deleted)
                 assertEquals(listOf("load:false", "delete:7", "load:false"), backend.calls)
                 backend.loadFailure = null
                 catalog.refresh()
-                assertEquals(listOf(2), catalog.state.value.sessions.map { it.sessionIndex })
-                assertEquals(listOf(7), backend.deleted)
+                assertEquals(listOf(AgentId(2)), catalog.state.value.sessions.map { it.rootAgentId })
+                assertEquals(listOf(AgentId(7)), backend.deleted)
             } finally {
                 catalog.close()
             }
@@ -187,7 +188,7 @@ val sessionCatalogInteractionTest by testSuite {
                 backend.loadGate = CompletableDeferred()
                 val deletion = async { handle.viewModel.delete() }
                 runCurrent()
-                assertEquals(listOf(7), backend.deleted)
+                assertEquals(listOf(AgentId(7)), backend.deleted)
                 assertIs<SessionCatalogState.Loading>(catalog.state.value)
                 deletion.cancelAndJoin()
                 assertSame(previous, catalog.state.value)
@@ -195,8 +196,8 @@ val sessionCatalogInteractionTest by testSuite {
                 assertTrue(handle.viewModel.isActive)
                 backend.loadGate = null
                 catalog.refresh()
-                assertEquals(listOf(2), catalog.state.value.sessions.map { it.sessionIndex })
-                assertEquals(listOf(7), backend.deleted)
+                assertEquals(listOf(AgentId(2)), catalog.state.value.sessions.map { it.rootAgentId })
+                assertEquals(listOf(AgentId(7)), backend.deleted)
                 assertEquals(listOf("load:false", "delete:7", "load:false", "load:false"), backend.calls)
             } finally {
                 catalog.close()
@@ -218,8 +219,8 @@ val sessionCatalogInteractionTest by testSuite {
                     backend.loadFailure = failure
                     assertSame(failure, assertFailsWith<IllegalArgumentException> {
                         when (command) {
-                            "archive" -> catalog.archive(7)
-                            "unarchive" -> catalog.unarchive(7)
+                            "archive" -> catalog.archive(AgentId(7))
+                            "unarchive" -> catalog.unarchive(AgentId(7))
                             else -> error("Unknown test command: $command")
                         }
                     }.originalFailure())
@@ -270,7 +271,7 @@ val sessionCatalogInteractionTest by testSuite {
                 assertTrue(next.viewModel.isActive)
                 catalog.dismissDelete(old) // delayed dismissal callback from the old renderer
                 assertSame(next, catalog.deleteTarget.value)
-                assertEquals(listOf(7), backend.deleted)
+                assertEquals(listOf(AgentId(7)), backend.deleted)
             } finally {
                 catalog.close()
             }
@@ -361,11 +362,11 @@ val sessionCatalogInteractionTest by testSuite {
             val catalog = DefaultSessionCatalogViewModel(this, backend, host)
             try {
                 catalog.refresh()
-                assertEquals(listOf(7, 2), catalog.state.value.sessions.map { it.sessionIndex })
+                assertEquals(listOf(AgentId(7), AgentId(2)), catalog.state.value.sessions.map { it.rootAgentId })
                 catalog.setShowArchived(true)
                 catalog.setShowArchived(true)
-                catalog.archive(7)
-                assertEquals(listOf(7, 2), catalog.state.value.sessions.map { it.sessionIndex })
+                catalog.archive(AgentId(7))
+                assertEquals(listOf(AgentId(7), AgentId(2)), catalog.state.value.sessions.map { it.rootAgentId })
                 assertTrue(catalog.state.value.sessions.first().archived)
                 assertEquals(emptyList(), host.calls)
                 assertEquals(listOf("load:false", "load:true", "archive:7", "load:true"), backend.calls)
@@ -384,8 +385,8 @@ private class InteractionHost : SessionCatalogInteractions {
     var currentPopup: String? = "catalog"
     var openGate: CompletableDeferred<Unit>? = null
     var openFailure: Exception? = null
-    override suspend fun openSession(sessionIndex: Int) {
-        calls += "open:$sessionIndex"
+    override suspend fun openSession(rootAgentId: AgentId) {
+        calls += "open:$rootAgentId"
         openFailure?.let { throw it }
         openGate?.await()
     }
@@ -400,8 +401,8 @@ private class InteractionHost : SessionCatalogInteractions {
 
 private class InteractionBackend : SessionCatalogDependencies {
     val calls = mutableListOf<String>()
-    val deleted = mutableListOf<Int>()
-    var entries = listOf(SessionCatalogEntry(7, "first"), SessionCatalogEntry(2, "second"))
+    val deleted = mutableListOf<AgentId>()
+    var entries = listOf(SessionCatalogEntry(AgentId(7), "first"), SessionCatalogEntry(AgentId(2), "second"))
     var deleteResult = true
     var loadFailure: Exception? = null
     var loadGate: CompletableDeferred<List<SessionCatalogEntry>>? = null
@@ -411,20 +412,20 @@ private class InteractionBackend : SessionCatalogDependencies {
         loadFailure?.let { throw it }
         return loadGate?.await() ?: entries.filter { showArchived || !it.archived }
     }
-    override suspend fun archive(sessionIndex: Int) {
-        calls += "archive:$sessionIndex"
-        entries = entries.map { if (it.sessionIndex == sessionIndex) it.copy(archived = true) else it }
+    override suspend fun archive(rootAgentId: AgentId) {
+        calls += "archive:$rootAgentId"
+        entries = entries.map { if (it.rootAgentId == rootAgentId) it.copy(archived = true) else it }
     }
-    override suspend fun unarchive(sessionIndex: Int) {
-        calls += "unarchive:$sessionIndex"
-        entries = entries.map { if (it.sessionIndex == sessionIndex) it.copy(archived = false) else it }
+    override suspend fun unarchive(rootAgentId: AgentId) {
+        calls += "unarchive:$rootAgentId"
+        entries = entries.map { if (it.rootAgentId == rootAgentId) it.copy(archived = false) else it }
     }
-    override suspend fun delete(sessionIndex: Int): Boolean {
-        calls += "delete:$sessionIndex"
+    override suspend fun delete(rootAgentId: AgentId): Boolean {
+        calls += "delete:$rootAgentId"
         deleteGate?.await()
         if (deleteResult) {
-            deleted += sessionIndex
-            entries = entries.filterNot { it.sessionIndex == sessionIndex }
+            deleted += rootAgentId
+            entries = entries.filterNot { it.rootAgentId == rootAgentId }
         }
         return deleteResult
     }

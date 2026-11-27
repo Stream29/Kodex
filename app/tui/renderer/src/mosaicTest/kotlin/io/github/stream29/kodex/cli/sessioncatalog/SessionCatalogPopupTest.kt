@@ -19,6 +19,7 @@ import com.jakewharton.mosaic.testing.TestMosaic
 import com.jakewharton.mosaic.testing.runMosaicTest
 import com.jakewharton.mosaic.ui.Text
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.app.sessioncatalog.DefaultSessionCatalogViewModel
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionCatalogDependencies
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionCatalogEntry
@@ -115,8 +116,8 @@ val sessionCatalogPopupTest by testSuite {
                 }
                 }
                 clickCatalogText(catalogSnapshot("[first]"), "[first]")
-                awaitCatalogCondition { ports.opened == listOf(7) }
-                assertEquals(listOf(7), ports.opened)
+                awaitCatalogCondition { ports.opened == listOf(AgentId(7)) }
+                assertEquals(listOf(AgentId(7)), ports.opened)
                 assertEquals(emptyList(), ports.dismissed)
                 ports.openGate!!.complete(Unit)
                 catalogSnapshot("dismissed")
@@ -141,7 +142,7 @@ val sessionCatalogPopupTest by testSuite {
                 clickCatalogText(catalogSnapshot("[first]"), "[first]")
                 val remaining = catalogSnapshot("[first]")
                 assertFalse("No persisted sessions" in remaining, remaining)
-                assertEquals(listOf(7), ports.opened)
+                assertEquals(listOf(AgentId(7)), ports.opened)
                 assertEquals(emptyList(), ports.dismissed)
                 assertEquals(1, failures.size)
                 assertSame<Throwable>(
@@ -170,7 +171,7 @@ val sessionCatalogPopupTest by testSuite {
                     val confirmation = catalogSnapshot("Delete first?")
                     assertTrue("[Cancel]" in confirmation, confirmation)
                     val old = vm.deleteTarget.value!!
-                    assertEquals(7, old.viewModel.sessionIndex)
+                    assertEquals(AgentId(7), old.viewModel.rootAgentId)
                     clickCatalogText(confirmation, "[Delete]")
                     awaitCatalogCondition { ports.calls == listOf("load:false", "delete:7", "load:false") }
                     if (deleted) {
@@ -326,7 +327,7 @@ val sessionCatalogPopupTest by testSuite {
 
     test("replacing the renderer cancels old row callers and refreshes the new VM once") {
         val oldPorts = RenderCatalogPorts().apply { openGate = CompletableDeferred() }
-        val nextPorts = RenderCatalogPorts().apply { entries = listOf(SessionCatalogEntry(42, "next popup")) }
+        val nextPorts = RenderCatalogPorts().apply { entries = listOf(SessionCatalogEntry(AgentId(42), "next popup")) }
         withCatalog(oldPorts) { old ->
             withCatalog(nextPorts) { next ->
                 var current by mutableStateOf(old)
@@ -337,8 +338,8 @@ val sessionCatalogPopupTest by testSuite {
                     }
                     }
                     clickCatalogText(catalogSnapshot("[first]"), "[first]")
-                    awaitCatalogCondition { oldPorts.opened == listOf(7) }
-                    assertEquals(listOf(7), oldPorts.opened)
+                    awaitCatalogCondition { oldPorts.opened == listOf(AgentId(7)) }
+                    assertEquals(listOf(AgentId(7)), oldPorts.opened)
                     current = next
                     catalogSnapshot("[next popup]")
                     oldPorts.openGate!!.complete(Unit)
@@ -354,8 +355,8 @@ val sessionCatalogPopupTest by testSuite {
     test("running animation in the full popup uses backend running, not owner residency") {
         val ports = RenderCatalogPorts().apply {
             entries = listOf(
-                SessionCatalogEntry(7, "running", running = true),
-                SessionCatalogEntry(2, "idle", isActive = true),
+                SessionCatalogEntry(AgentId(7), "running", running = true),
+                SessionCatalogEntry(AgentId(2), "idle", isActive = true),
             )
         }
         withCatalog(ports) { vm ->
@@ -394,7 +395,7 @@ val sessionCatalogPopupTest by testSuite {
                 clickCatalogText(catalogSnapshot("[Close]"), "[Close]")
                 assertTrue(ports.dismissed.isEmpty())
                 assertEquals("replacement", ports.currentPopup)
-                assertEquals(listOf(7), ports.opened)
+                assertEquals(listOf(AgentId(7)), ports.opened)
             }
         }
     }
@@ -461,14 +462,14 @@ private suspend fun TestMosaic<String>.secondaryCatalogText(snapshot: String, te
 
 private class RenderCatalogPorts : SessionCatalogDependencies, SessionCatalogInteractions {
     val calls = mutableListOf<String>()
-    val opened = mutableListOf<Int>()
+    val opened = mutableListOf<AgentId>()
     val dismissed = mutableListOf<String>()
     var currentPopup: String? = "catalog"
     var onDismiss: () -> Unit = {}
     var entries = listOf(
-        SessionCatalogEntry(7, "first", createdAt = Instant.parse("2026-01-01T00:00:00Z")),
-        SessionCatalogEntry(2, "second"),
-        SessionCatalogEntry(4, "archived", archived = true),
+        SessionCatalogEntry(AgentId(7), "first", createdAt = Instant.parse("2026-01-01T00:00:00Z")),
+        SessionCatalogEntry(AgentId(2), "second"),
+        SessionCatalogEntry(AgentId(4), "archived", archived = true),
     )
     var deleteResult = true
     var loadGate: CompletableDeferred<List<SessionCatalogEntry>>? = null
@@ -481,22 +482,22 @@ private class RenderCatalogPorts : SessionCatalogDependencies, SessionCatalogInt
         loadFailure?.let { throw it }
         return loadGate?.await() ?: entries.filter { showArchived || !it.archived }
     }
-    override suspend fun archive(sessionIndex: Int) {
-        calls += "archive:$sessionIndex"
-        entries = entries.map { if (it.sessionIndex == sessionIndex) it.copy(archived = true) else it }
+    override suspend fun archive(rootAgentId: AgentId) {
+        calls += "archive:$rootAgentId"
+        entries = entries.map { if (it.rootAgentId == rootAgentId) it.copy(archived = true) else it }
     }
-    override suspend fun unarchive(sessionIndex: Int) {
-        calls += "unarchive:$sessionIndex"
-        entries = entries.map { if (it.sessionIndex == sessionIndex) it.copy(archived = false) else it }
+    override suspend fun unarchive(rootAgentId: AgentId) {
+        calls += "unarchive:$rootAgentId"
+        entries = entries.map { if (it.rootAgentId == rootAgentId) it.copy(archived = false) else it }
     }
-    override suspend fun delete(sessionIndex: Int): Boolean {
-        calls += "delete:$sessionIndex"
+    override suspend fun delete(rootAgentId: AgentId): Boolean {
+        calls += "delete:$rootAgentId"
         deleteGate?.await()
-        if (deleteResult) entries = entries.filterNot { it.sessionIndex == sessionIndex }
+        if (deleteResult) entries = entries.filterNot { it.rootAgentId == rootAgentId }
         return deleteResult
     }
-    override suspend fun openSession(sessionIndex: Int) {
-        opened += sessionIndex
+    override suspend fun openSession(rootAgentId: AgentId) {
+        opened += rootAgentId
         openFailure?.let { throw it }
         openGate?.await()
     }

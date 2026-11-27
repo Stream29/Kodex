@@ -10,6 +10,7 @@ import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.unit.dp
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.app.agent.contract.AgentShellSession
 import io.github.stream29.kodex.app.agent.contract.AgentViewModel
 import io.github.stream29.kodex.app.application.contract.ApplicationPopupState
@@ -40,9 +41,9 @@ val offscreenApplicationOverlaysTest by testSuite {
         val first = object : SidebarTestAgent(historyIndex = firstIndex) {
             override val state = MutableStateFlow<AgentStateValue>(AgentStateValue.Empty)
             override val running = MutableStateFlow(false)
-            override suspend fun forkHistory(untilExclusive: Int, expectedGeneration: Long): Int {
+            override suspend fun forkHistory(untilExclusive: Int, expectedGeneration: Long): AgentId {
                 requests += untilExclusive to expectedGeneration
-                return 81
+                return AgentId(81)
             }
         }
         val other = object : SidebarTestAgent(historyIndex = otherIndex) {
@@ -51,11 +52,11 @@ val offscreenApplicationOverlaysTest by testSuite {
         }
         val firstTab = NavigationSession(13, "source", first)
         val otherTab = NavigationSession(25, "other", other)
-        val opened = mutableListOf<Int>()
+        val opened = mutableListOf<AgentId>()
         val app = object : NavigationApplication(listOf(firstTab, otherTab)) {
             override val popup = MutableStateFlow<ApplicationPopupState>(ApplicationPopupState.Closed)
-            override suspend fun openSession(sessionIndex: Int): PersistedSessionViewModel {
-                opened += sessionIndex
+            override suspend fun openSession(rootAgentId: AgentId): PersistedSessionViewModel {
+                opened += rootAgentId
                 return firstTab
             }
         }
@@ -91,7 +92,7 @@ val offscreenApplicationOverlaysTest by testSuite {
             scene.contextDescription("History index 3")
             scene.settle { scene.hasText("Fork from here") }
             scene.click("Fork from here")
-            scene.settle { opened == listOf(81) }
+            scene.settle { opened == listOf(AgentId(81)) }
             assertEquals(listOf(4 to 7L), requests)
             assertEquals(ApplicationTabSelection.SelectedTab(0), app.navigation.value.selection)
         } finally { scene.close(); firstIndex.close(); otherIndex.close() }

@@ -5,6 +5,7 @@ package io.github.stream29.kodex.cli.history
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentsession.inmemory.InMemoryKodexSessionRepository
 import io.github.stream29.kodex.agentsession.test.testKodexAgentDependencies
+import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
@@ -134,7 +135,7 @@ val agentHistoryModelsTest by testSuite {
             try {
                 val runtime = repository.open(repository.create()).runtime
                 val event = StableAskUserEvent(
-                    askId = 1,
+                    askId = AskId(1),
                     arguments = RequestUserInputArgs(
                         listOf(RequestUserInputQuestion("q1", "Scope", "Choose target")),
                     ),

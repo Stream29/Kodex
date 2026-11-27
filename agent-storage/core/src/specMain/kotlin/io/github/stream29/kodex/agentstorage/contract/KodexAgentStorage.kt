@@ -1,6 +1,8 @@
 package io.github.stream29.kodex.agentstorage.contract
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitFamily
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSnapshot
@@ -35,7 +37,7 @@ public interface KodexAgentStorage {
      * Owning session/agent identifier when backed by a session repository, or `null`
      * for standalone storage instances not registered in a session repository.
      */
-    public val agentId: Int?
+    public val agentId: AgentId?
         get() = null
 
     /** Returns the greatest state index stored in this storage, or `-1` when empty. */
@@ -177,9 +179,9 @@ private suspend fun KodexAgentStorage.startsNewTurnBefore(index: Int): Boolean {
 /** Validates that [commits] is non-empty and contains at most one commit per timeline family. */
 public fun validateCommitBatch(commits: List<AgentCommit>) {
     require(commits.isNotEmpty()) { "Commit batch must not be empty." }
-    val seenFamilies = HashSet<String>(commits.size)
+    val seenFamilies = HashSet<AgentCommitFamily>(commits.size)
     for (commit in commits) {
-        val family = commit.commitType.legacyTimelineName
+        val family = commit.commitType.family
         require(seenFamilies.add(family)) {
             "Duplicate commit family '$family' in single commit batch: ${commits.map { it.commitType.wireName }}"
         }

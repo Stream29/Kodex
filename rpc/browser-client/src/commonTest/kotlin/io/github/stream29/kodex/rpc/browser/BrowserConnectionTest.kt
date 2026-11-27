@@ -3,6 +3,7 @@
 package io.github.stream29.kodex.rpc.browser
 
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.backend.BackendBusinessProtocol
 import io.github.stream29.kodex.backend.LocalBrowserEndpoint
 import io.github.stream29.kodex.cli.rpc.RpcServices
@@ -96,7 +97,7 @@ internal val browserConnectionTest by testSuite {
         assertEquals(BackendConnectionState.Failed, connection.state.value)
     }
     test("offline command is never submitted") {
-        assertFailsWith<BackendConnectionLost> { RpcServices(ManagedFrontendRpcConnection()).runtime.resume(41) }
+        assertFailsWith<BackendConnectionLost> { RpcServices(ManagedFrontendRpcConnection()).runtime.resume(AgentId(41)) }
     }
     test("unknown write result is not replayed on replacement") {
         val connection = ManagedFrontendRpcConnection()
@@ -111,7 +112,7 @@ internal val browserConnectionTest by testSuite {
         }
         val first = ActiveRpcPeer(client) { alive }
         connection.install(first)
-        assertFailsWith<BackendConnectionLost> { RpcServices(connection).runtime.resume(41) }
+        assertFailsWith<BackendConnectionLost> { RpcServices(connection).runtime.resume(AgentId(41)) }
         connection.detach(first)
         connection.install(ActiveRpcPeer(unusedClient) { true })
         assertEquals(1, writes)
@@ -122,7 +123,7 @@ internal val browserConnectionTest by testSuite {
             var failure: Throwable? = null
             launch {
                 currentCoroutineContext().job.cancel()
-                try { RpcServices(connection).runtime.resume(41) }
+                try { RpcServices(connection).runtime.resume(AgentId(41)) }
                 catch (caught: Throwable) { failure = caught }
             }.join()
             assertIs<CancellationException>(failure)
@@ -137,8 +138,8 @@ internal val browserConnectionTest by testSuite {
             override fun <T> callServerStreaming(call: RpcCall): Flow<T> = flow { throw original }
         }
         connection.install(ActiveRpcPeer(client) { true })
-        assertSame(original, assertFailsWith<IllegalArgumentException> { RpcServices(connection).runtime.getLatestIndex(41) })
-        assertSame(original, assertFailsWith<IllegalArgumentException> { RpcServices(connection).runtime.getLatestIndexFlow(41).toList() })
+        assertSame(original, assertFailsWith<IllegalArgumentException> { RpcServices(connection).runtime.getLatestIndex(AgentId(41)) })
+        assertSame(original, assertFailsWith<IllegalArgumentException> { RpcServices(connection).runtime.getLatestIndexFlow(AgentId(41)).toList() })
         assertEquals(1, calls)
         assertTrue(connection.available)
     }
@@ -154,7 +155,7 @@ internal val browserConnectionTest by testSuite {
             val first = peer(1)
             connection.install(first)
             val values = mutableListOf<Int>()
-            val observing = async { RpcServices(connection).runtime.getLatestIndexFlow(41).take(2).toList(values) }
+            val observing = async { RpcServices(connection).runtime.getLatestIndexFlow(AgentId(41)).take(2).toList(values) }
             runCurrent()
             assertEquals(listOf(1), values)
             connection.detach(first)

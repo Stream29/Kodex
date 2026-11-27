@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.cli.app
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.app.agent.contract.AgentLifecycleState
 import io.github.stream29.kodex.app.agent.contract.AgentSettingsViewModel
 import io.github.stream29.kodex.app.application.contract.AgentPageActionTarget
@@ -110,12 +111,12 @@ internal class ApplicationViewModelImpl(
                 override suspend fun setArchived(entry: SessionCatalogEntry, archived: Boolean) = commandMutex.withLock {
                     ensureOpen()
                     check(reads.isCurrentRoot(entry)) { "The original Session no longer exists." }
-                    if (archived) sessions.archive(entry.sessionIndex) else sessions.unarchive(entry.sessionIndex)
+                    if (archived) sessions.archive(entry.rootAgentId) else sessions.unarchive(entry.rootAgentId)
                 }
 
                 override suspend fun delete(entry: SessionCatalogEntry): Boolean = commandMutex.withLock {
                     ensureOpen()
-                    reads.isCurrentRoot(entry) && deleteSessionLocked(entry.sessionIndex)
+                    reads.isCurrentRoot(entry) && deleteSessionLocked(entry.rootAgentId)
                 }
             })
         }
@@ -140,16 +141,16 @@ internal class ApplicationViewModelImpl(
         commandOwner.invokeOnCompletion { closeOwnedResources() }
     }
 
-    override suspend fun openSession(sessionIndex: Int): PersistedSessionViewModel =
+    override suspend fun openSession(rootAgentId: AgentId): PersistedSessionViewModel =
         commandMutex.withLock {
             ensureOpen()
-            val opened = sessions.open(sessionIndex)
+            val opened = sessions.open(rootAgentId)
             ensureOpen()
             selectOpened(opened)
             opened
         }
 
-    override suspend fun openAgent(agentId: Int): AgentTabViewModel {
+    override suspend fun openAgent(agentId: AgentId): AgentTabViewModel {
         val waiter = currentCoroutineContext()
         waiter.ensureActive()
         // Keep ownership of the in-flight local handle even if the renderer cancels
@@ -173,7 +174,7 @@ internal class ApplicationViewModelImpl(
         }.await()
     }
 
-    private fun selectOpened(opened: AgentTabViewModel, parentAgentId: Int? = null): ApplicationNavigationState {
+    private fun selectOpened(opened: AgentTabViewModel, parentAgentId: AgentId? = null): ApplicationNavigationState {
         val current = mutableNavigation.value
         val index = current.tabs.indexOfFirst { it.agentId == opened.agentId }
         check(index < 0 || current.tabs[index] === opened) { "Registry changed the open handle for Agent ${opened.agentId}." }
@@ -188,7 +189,7 @@ internal class ApplicationViewModelImpl(
     }
 
     override suspend fun enterChild(
-        source: AgentPageActionTarget, index: Int, generation: Long, revision: Long, childAgentId: Int,
+        source: AgentPageActionTarget, index: Int, generation: Long, revision: Long, childAgentId: AgentId,
     ) {
         if (source.tab.agentId == childAgentId) return
         fun matchesRow(): Boolean {
@@ -196,7 +197,7 @@ internal class ApplicationViewModelImpl(
             val knownParent = parents[childAgentId]
             if (knownParent != null && knownParent != source.tab.agentId) return false
             var ancestor = parents[source.tab.agentId]
-            val visited = mutableSetOf<Int>()
+            val visited = mutableSetOf<AgentId>()
             while (ancestor != null && visited.add(ancestor)) {
                 if (ancestor == childAgentId) return false
                 ancestor = parents[ancestor]
@@ -206,9 +207,7 @@ internal class ApplicationViewModelImpl(
             return window.revision == revision && history.contains(generation, index) &&
                 window.entryAtOrNull(index)?.createdChildAgentId == childAgentId
         }
-        navigateFromHistory(source, childAgentId, parentAgentId = source.tab.agentId, beforePublish = {
-            (source.tab as? PersistedSessionViewModel)?.requireOriginalRoot()
-        }, valid = ::matchesRow)
+        navigateFromHistory(source, childAgentId, parentAgentId = source.tab.agentId, valid = ::matchesRow)
     }
 
     override suspend fun returnToParent(source: AgentPageActionTarget, anchor: AgentParentAnchor) {
@@ -230,8 +229,8 @@ internal class ApplicationViewModelImpl(
      */
     private suspend fun navigateFromHistory(
         source: AgentPageActionTarget,
-        agentId: Int,
-        parentAgentId: Int?,
+        agentId: AgentId,
+        parentAgentId: AgentId?,
         beforePublish: suspend () -> Unit = {},
         valid: () -> Boolean,
     ): ApplicationNavigationState? {
@@ -301,17 +300,16 @@ internal class ApplicationViewModelImpl(
         if (mutableNavigation.value.tabs.none { child -> child === target }) {
             return@withLock false
         }
-        target.requireOriginalRoot()
-        sessions.archive(target.sessionIndex)
+        sessions.archive(target.rootAgentId)
         check(closeTabLocked(target)) {
             "Persisted Session tab disappeared during a serialized close-and-archive command."
         }
         true
     }
 
-    private suspend fun deleteSession(sessionIndex: Int): Boolean = commandMutex.withLock {
+    private suspend fun deleteSession(rootAgentId: AgentId): Boolean = commandMutex.withLock {
         ensureOpen()
-        deleteSessionLocked(sessionIndex)
+        deleteSessionLocked(rootAgentId)
     }
 
     override suspend fun submitNewSession(expectedRevision: Long): PersistedSessionViewModel? {
@@ -403,13 +401,13 @@ internal class ApplicationViewModelImpl(
     }
 
     override suspend fun openDeleteSessionPopup(
-        sessionIndex: Int,
+        rootAgentId: AgentId,
     ): ApplicationPopupState.DeleteSession = commandMutex.withLock {
         ensureOpen()
         val target = mutableNavigation.value.tabs
             .filterIsInstance<PersistedSessionViewModel>()
-            .firstOrNull { child -> child.sessionIndex == sessionIndex }
-        installDeleteSessionPopup(sessionIndex, target?.name?.value, ::deleteSession)
+            .firstOrNull { child -> child.rootAgentId == rootAgentId }
+        installDeleteSessionPopup(rootAgentId, target?.name?.value, ::deleteSession)
     }
 
     override suspend fun openDeleteSessionPopup(
@@ -417,23 +415,22 @@ internal class ApplicationViewModelImpl(
     ): ApplicationPopupState.DeleteSession? = commandMutex.withLock {
         ensureOpen()
         if (navigation.value.tabs.none { it === target }) return@withLock null
-        installDeleteSessionPopup(target.sessionIndex, target.name.value) { sessionIndex ->
+        installDeleteSessionPopup(target.rootAgentId, target.name.value) { rootAgentId ->
             commandMutex.withLock confirm@{
                 ensureOpen()
                 if (navigation.value.tabs.none { it === target }) return@confirm false
-                target.requireOriginalRoot()
-                deleteSessionLocked(sessionIndex)
+                deleteSessionLocked(rootAgentId)
             }
         }
     }
 
     private fun installDeleteSessionPopup(
-        sessionIndex: Int, name: String?, delete: suspend (Int) -> Boolean,
+        rootAgentId: AgentId, name: String?, delete: suspend (AgentId) -> Boolean,
     ): ApplicationPopupState.DeleteSession =
         installPopup(
             ApplicationPopupState.DeleteSession(
                 createSessionDeleteViewModel(
-                    sessionIndex = sessionIndex,
+                    rootAgentId = rootAgentId,
                     name = name,
                     dependencies = SessionDeleteDependencies(delete),
                 ),
@@ -531,23 +528,23 @@ internal class ApplicationViewModelImpl(
         }
     }
 
-    private fun closeDeletePopupFor(sessionIndex: Int) {
+    private fun closeDeletePopupFor(rootAgentId: AgentId) {
         val current = mutablePopup.value as? ApplicationPopupState.DeleteSession ?: return
-        if (current.viewModel.sessionIndex == sessionIndex) {
+        if (current.viewModel.rootAgentId == rootAgentId) {
             mutablePopup.value = ApplicationPopupState.Closed
             closePopupChild(current)
         }
     }
 
-    private suspend fun deleteSessionLocked(sessionIndex: Int): Boolean {
+    private suspend fun deleteSessionLocked(rootAgentId: AgentId): Boolean {
         val current = mutableNavigation.value
-        val removed = current.tabs.filter { child -> (child as? PersistedSessionViewModel)?.sessionIndex == sessionIndex }
+        val removed = current.tabs.filter { child -> (child as? PersistedSessionViewModel)?.rootAgentId == rootAgentId }
         removed.forEach(::closePopupOwnedBy)
-        val deleted = sessions.delete(sessionIndex)
+        val deleted = sessions.delete(rootAgentId)
         if (!deleted) return false
         val remaining = current.tabs.filterNot { child -> removed.any { it === child } }
         mutableNavigation.value = current.afterRemoval(remaining)
-        closeDeletePopupFor(sessionIndex)
+        closeDeletePopupFor(rootAgentId)
         return true
     }
 
@@ -567,9 +564,9 @@ internal class ApplicationViewModelImpl(
         }
         // A closed parent may be reopened from a surviving child. Keep only the
         // observed return links reachable from surviving tabs, never a binding.
-        val reachable = mutableSetOf<Int>()
+        val reachable = mutableSetOf<AgentId>()
         for (tab in remaining) {
-            var id: Int? = tab.agentId
+            var id: AgentId? = tab.agentId
             while (id != null && reachable.add(id)) id = parentAgentIds[id]
         }
         return ApplicationNavigationState(remaining, next, parentAgentIds.filterKeys { it in reachable })

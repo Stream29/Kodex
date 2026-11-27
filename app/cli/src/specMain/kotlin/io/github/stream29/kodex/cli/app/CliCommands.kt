@@ -15,6 +15,7 @@ import com.github.ajalt.clikt.parameters.options.multiple
 import com.github.ajalt.clikt.parameters.options.option
 import com.github.ajalt.clikt.parameters.options.required
 import com.github.ajalt.clikt.parameters.types.int
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.mcp.contract.ReservedMcpServerNames
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.ReasoningEffort
@@ -60,7 +61,7 @@ public enum class BackendControlCommand(
 @Serializable
 public data class CliAgentStatusOutput(
     @SerialName("agent_id")
-    public val agentId: Int,
+    public val agentId: AgentId,
     public val name: String,
     public val cwd: String,
     public val model: OpenAiModelId,
@@ -209,12 +210,12 @@ public class ToolBackendOptions : OptionGroup() {
 
 /** Agent session selection option (`--agent` / `-a`, defaulting to `KODEX_AGENT_ID` at runtime). */
 public class AgentTargetOptions : OptionGroup() {
-    public val agentId: Int? by option(
+    public val agentId: AgentId? by option(
         "--agent",
         "-a",
         metavar = "AGENT_ID",
-        help = "Target Agent session ID (defaults to KODEX_AGENT_ID).",
-    ).int().check("Agent ID must be non-negative.") { it >= 0 }
+        help = "Target Agent ID (defaults to KODEX_AGENT_ID).",
+    ).int().convert { if (it < 0) fail("Agent ID must be non-negative.") else AgentId(it) }
 }
 
 /**

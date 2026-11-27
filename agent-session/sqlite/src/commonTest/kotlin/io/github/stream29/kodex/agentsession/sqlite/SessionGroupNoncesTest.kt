@@ -3,6 +3,7 @@
 package io.github.stream29.kodex.agentsession.sqlite
 
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
@@ -46,11 +47,11 @@ val sessionGroupNoncesTest by testSuite {
             val listWatch = launch { notifier.groups.collect { groups += it } }
             val pageWatch = launch { notifier.group(null).collect { page += it } }
             runCurrent()
-            notifier.runningChanged(mapOf(1 to null))
+            notifier.runningChanged(mapOf(AgentId(1) to null))
             runCurrent()
-            notifier.runningChanged(mapOf(1 to null, 2 to null))
+            notifier.runningChanged(mapOf(AgentId(1) to null, AgentId(2) to null))
             runCurrent()
-            notifier.runningChanged(mapOf(2 to null))
+            notifier.runningChanged(mapOf(AgentId(2) to null))
             runCurrent()
             notifier.runningChanged(emptyMap())
             runCurrent()
@@ -64,13 +65,13 @@ val sessionGroupNoncesTest by testSuite {
     test("remote reconciliation invalidates only groups with a changed nonce or aggregate running state") {
         runTest {
             val notifier = SessionGroupNonces(mapOf(null to 1L, "/a" to 2L, "/b" to 3L))
-            notifier.reconcile(mapOf(null to 1L, "/a" to 4L, "/b" to 3L), mapOf(1 to "/b"))
+            notifier.reconcile(mapOf(null to 1L, "/a" to 4L, "/b" to 3L), mapOf(AgentId(1) to "/b"))
             assertEquals(1L, notifier.groups.first())
             assertEquals(0L, notifier.group(null).first())
             assertEquals(1L, notifier.group("/a").first())
             assertEquals(1L, notifier.group("/b").first())
 
-            notifier.reconcile(mapOf(null to 1L, "/a" to 4L, "/b" to 3L), mapOf(2 to "/b"))
+            notifier.reconcile(mapOf(null to 1L, "/a" to 4L, "/b" to 3L), mapOf(AgentId(2) to "/b"))
             assertEquals(1L, notifier.groups.first())
             assertEquals(1L, notifier.group("/b").first())
 

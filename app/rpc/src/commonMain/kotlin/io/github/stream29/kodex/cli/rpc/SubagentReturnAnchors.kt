@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.cli.rpc
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCompletedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCreatedEvent
@@ -24,16 +25,15 @@ internal sealed interface SubagentReturnAnchorResult {
 
 /** Resolves a record on the supplied parent only. A caller must revalidate this binding and nonce before scrolling. */
 internal suspend fun RpcSessionBinding.findSubagentReturnAnchor(
-    childAgentId: Int, type: AgentCommitType,
+    childAgentId: AgentId, type: AgentCommitType,
 ): SubagentReturnAnchorResult =
     findSubagentReturnAnchor(storage, childAgentId, type) { runCatching { ensureActive() }.isSuccess }
 
 internal suspend fun findSubagentReturnAnchor(
-    storage: ObservableKodexAgentStorage, childAgentId: Int, type: AgentCommitType,
+    storage: ObservableKodexAgentStorage, childAgentId: AgentId, type: AgentCommitType,
     range: IntRange = 0..Int.MAX_VALUE,
     isBound: () -> Boolean,
 ): SubagentReturnAnchorResult {
-    require(childAgentId >= 0)
     require(type == AgentCommitType.EventSubagentCreated || type == AgentCommitType.EventSubagentCompleted)
     val nonce = storage.cacheNonce.value
     suspend fun isCurrent(): Boolean {
@@ -80,7 +80,7 @@ internal suspend fun findSubagentReturnAnchor(
 }
 
 internal fun ObservableKodexAgentStorage.observeSubagentCompletionAnchor(
-    childAgentId: Int, isBound: () -> Boolean,
+    childAgentId: AgentId, isBound: () -> Boolean,
 ): Flow<Boolean> = flow {
     var observedNonce: Long? = null
     var checkedThrough = -1

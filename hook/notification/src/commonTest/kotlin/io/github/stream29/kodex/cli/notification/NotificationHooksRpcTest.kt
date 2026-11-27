@@ -5,6 +5,7 @@ import io.github.stream29.kodex.utils.stream.InMemoryStreamService
 
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
 import io.github.stream29.kodex.cli.settings.SessionTitleSettings
 import io.github.stream29.kodex.openai.*
@@ -57,7 +58,7 @@ val notificationHooksRpcTest by testSuite(compartment = { TestCompartment.RealTi
                     SystemCoroutineFileSystem.readString(Path(root, "received.json")),
                 )
                 val stop = assertIs<Notification.Stop.AssistantMessage>(received)
-                assertEquals(index, stop.sessionIndex)
+                assertEquals(index, stop.rootAgentId)
                 assertEquals(listOf(ContentItem.OutputText("literal answer")), stop.message.content)
                 // The capture command writes old "continue" output; it must not inject a turn,
                 // change history, make another provider request or modify runtime completion.
@@ -92,7 +93,7 @@ val notificationHooksRpcTest by testSuite(compartment = { TestCompartment.RealTi
                 val stop = Json.decodeFromString<Notification>(
                     SystemCoroutineFileSystem.readString(Path(root, "received.json")),
                 )
-                assertEquals(index, assertIs<Notification.Stop.AssistantMessage>(stop).sessionIndex)
+                assertEquals(index, assertIs<Notification.Stop.AssistantMessage>(stop).rootAgentId)
                 assertEquals(AgentStateValue.AssistantMessage, runtime.getState(index))
             } finally {
                 collected.cancelAndJoin()
@@ -123,8 +124,8 @@ val notificationHooksRpcTest by testSuite(compartment = { TestCompartment.RealTi
                 assertEquals(2, received.size)
                 val ask1 = assertIs<Notification.AskUserCreated>(received[0])
                 val ask2 = assertIs<Notification.AskUserCreated>(received[1])
-                assertEquals(index, ask1.sessionIndex)
-                assertEquals(index, ask2.sessionIndex)
+                assertEquals(index, ask1.rootAgentId)
+                assertEquals(index, ask2.rootAgentId)
                 assertEquals(created1, ask1.entry)
                 assertEquals(created2, ask2.entry)
                 assertFalse(runtime.getRunningTurn(index))
@@ -138,7 +139,7 @@ val notificationHooksRpcTest by testSuite(compartment = { TestCompartment.RealTi
 private suspend fun withNotificationRpc(
     calls: List<ResponseItem.ToolCall> = emptyList(),
     expectedRequests: Int = 1,
-    block: suspend CoroutineScope.(Path, GlobalRpc, AgentRuntimeRpc, Int, Flow<Notification>, suspend () -> Unit) -> Unit,
+    block: suspend CoroutineScope.(Path, GlobalRpc, AgentRuntimeRpc, AgentId, Flow<Notification>, suspend () -> Unit) -> Unit,
 ) = withTimeout(45.seconds) {
     val root = Path(SystemTemporaryDirectory, "kodex-hook-rpc-${Random.nextLong()}")
     var actualRequests = 0
@@ -184,14 +185,14 @@ private suspend fun withNotificationRpc(
                 global.getModelsFlow().first()
                 val index = global.createSession(root)
                 val probeIndex = global.createSession(root)
-                runtime.keepAgentAlive(global.getRootAgentId(index))
-                runtime.keepAgentAlive(global.getRootAgentId(probeIndex))
+                runtime.keepAgentAlive(index)
+                runtime.keepAgentAlive(probeIndex)
                 val ready = CompletableDeferred<Unit>()
                 val selected = backend.notifications
                     .onEach { notification ->
-                        if (notification.targetSessionIndex == probeIndex) ready.complete(Unit)
+                        if (notification.rootAgentId == probeIndex) ready.complete(Unit)
                     }
-                    .filter { it.targetSessionIndex == index }
+                    .filter { it.rootAgentId == index }
                 val awaitSubscription: suspend () -> Unit = {
                     withTimeout(10.seconds) {
                         while (!ready.isCompleted) {
@@ -210,12 +211,6 @@ private suspend fun withNotificationRpc(
         withContext(NonCancellable) { removeNotificationFixture(root) }
     }
 }
-
-private val Notification.targetSessionIndex: Int
-    get() = when (this) {
-        is Notification.AskUserCreated -> sessionIndex
-        is Notification.Stop -> sessionIndex
-    }
 
 private const val SubscriptionProbe = "isolated subscription probe"
 

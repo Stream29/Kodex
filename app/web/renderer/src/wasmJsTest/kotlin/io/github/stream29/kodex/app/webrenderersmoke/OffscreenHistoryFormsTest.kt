@@ -12,6 +12,7 @@ import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.*
 import io.github.stream29.kodex.app.ui.compose.rememberComposeHistoryFormRenderer
 import io.github.stream29.kodex.app.ui.compose.rememberComposeHistoryContentRenderer
+import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.cli.history.*
 import io.github.stream29.kodex.tool.requestuserinput.*
 import kotlin.test.*
@@ -23,7 +24,7 @@ val offscreenHistoryFormsTest by testSuite {
         test("History answer marks preserve structured values without changing generic forms width=$width scale=$scale") { offscreenTest {
             val longAnswer = "Long answer with Unicode 路径 " + "continued ".repeat(12)
             val event = StableAskUserEvent(
-                askId = 1,
+                askId = AskId(1),
                 arguments = RequestUserInputArgs(listOf(
                     RequestUserInputQuestion("q", "Layout", "Choose layout", options = listOf(
                         RequestUserInputQuestionOption("[Visible]", "Keep this description"),
@@ -81,7 +82,7 @@ val offscreenHistoryFormsTest by testSuite {
     }
     test("visible History answer mark is measured in a short viewport") { offscreenTest {
         val event = StableAskUserEvent(
-            askId = 2,
+            askId = AskId(2),
             arguments = RequestUserInputArgs(listOf(RequestUserInputQuestion(
                 "q", "Layout", "Choose", options = listOf(RequestUserInputQuestionOption("Compact", "Small")),
             ))),
@@ -107,7 +108,7 @@ val offscreenHistoryFormsTest by testSuite {
     } }
     test("completed answers preserve question order, selected descriptions and one Other with multiline feedback") { offscreenTest {
         val event = StableAskUserEvent(
-            askId = 3,
+            askId = AskId(3),
             arguments = RequestUserInputArgs(listOf(
                 RequestUserInputQuestion("q", "Layout", "Choose layout", options = listOf(
                     RequestUserInputQuestionOption("Compact", "Use less space"),
@@ -147,7 +148,7 @@ val offscreenHistoryFormsTest by testSuite {
     test("secret answer is redacted before even the renderer port sees a row") { offscreenTest {
         val secret = "do-not-leak\nsecret"
         val event = StableAskUserEvent(
-            askId = 4,
+            askId = AskId(4),
             arguments = RequestUserInputArgs(listOf(
                 RequestUserInputQuestion("secret", "Password", "Enter password", isSecret = true),
             )),
@@ -175,7 +176,7 @@ val offscreenHistoryFormsTest by testSuite {
 
     test("empty question list keeps its heading") { offscreenTest {
         val event = StableAskUserEvent(
-            askId = 5,
+            askId = AskId(5),
             arguments = RequestUserInputArgs(emptyList()),
             response = RequestUserInputResponse(emptyMap()),
         )

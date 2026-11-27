@@ -3,6 +3,7 @@
 package io.github.stream29.kodex.app.webrenderersmoke
 
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.cli.rpc.RpcServices
 import io.github.stream29.kodex.rpc.local.BackendConnectionState
 import io.github.stream29.kodex.rpc.local.BackendConnectionLost
@@ -23,7 +24,7 @@ import kotlin.test.*
 val fixtureConnectionTest by testSuite {
     test("disconnected command is rejected without submitting") {
         val connection = FixtureConnection()
-        assertFailsWith<BackendConnectionLost> { RpcServices(connection).runtime.resume(41) }
+        assertFailsWith<BackendConnectionLost> { RpcServices(connection).runtime.resume(AgentId(41)) }
         assertFalse(connection.available)
     }
     test("caller cancellation is not reclassified as a lost transport") {
@@ -32,7 +33,7 @@ val fixtureConnectionTest by testSuite {
             var caught: Throwable? = null
             launch {
                 currentCoroutineContext().job.cancel()
-                try { RpcServices(connection).runtime.resume(41) }
+                try { RpcServices(connection).runtime.resume(AgentId(41)) }
                 catch (failure: Throwable) { caught = failure }
             }.join()
             assertIs<CancellationException>(caught)
@@ -45,7 +46,7 @@ val fixtureConnectionTest by testSuite {
         connection.install(first.peer)
         connection.discardNextSubmitReply = true
         assertFailsWith<BackendConnectionLost> {
-            RpcServices(connection).runtime.submit(41, emptyList())
+            RpcServices(connection).runtime.submit(AgentId(41), emptyList())
         }
         assertEquals(listOf("submit"), first.calls)
         assertFalse(first.alive)
@@ -64,7 +65,7 @@ val fixtureConnectionTest by testSuite {
             connection.install(first.peer)
             val values = mutableListOf<Int>()
             val collecting = async {
-                RpcServices(connection).runtime.getLatestIndexFlow(41).take(2).toList(values)
+                RpcServices(connection).runtime.getLatestIndexFlow(AgentId(41)).take(2).toList(values)
             }
             runCurrent()
             assertEquals(listOf(1), values)
@@ -95,7 +96,7 @@ val fixtureConnectionTest by testSuite {
         val second = TestPeer(connection)
         connection.install(second.peer)
         connection.discardNextSubmitReply = true
-        assertFailsWith<IllegalStateException> { RpcServices(bound).runtime.submit(41, emptyList()) }
+        assertFailsWith<IllegalStateException> { RpcServices(bound).runtime.submit(AgentId(41), emptyList()) }
         assertEquals(listOf("submit"), second.calls)
         assertEquals(FixtureWriteAttempts(submits = 1), connection.writeAttempts.value)
         assertEquals(1, connection.discardedReplies.value)
@@ -107,8 +108,8 @@ val fixtureConnectionTest by testSuite {
         val first = TestPeer(connection, fail = true)
         connection.install(first.peer)
         val service = RpcServices(connection).runtime
-        assertFailsWith<FixtureBusinessFailure> { service.getLatestIndex(41) }
-        assertFailsWith<FixtureBusinessFailure> { service.getLatestIndexFlow(41).toList() }
+        assertFailsWith<FixtureBusinessFailure> { service.getLatestIndex(AgentId(41)) }
+        assertFailsWith<FixtureBusinessFailure> { service.getLatestIndexFlow(AgentId(41)).toList() }
         assertEquals(listOf("getLatestIndex"), first.calls)
         assertEquals(1, first.subscriptions)
         connection.detach(first.peer)

@@ -89,7 +89,7 @@ internal fun RpcFixture(token: String, onBack: () -> Unit) {
             val newLineKey by app.newLineKey.collectAsState()
             UiText("Open fixture tabs: ${navigation.tabs.size}")
             for (tab in navigation.tabs.filterIsInstance<PersistedSessionViewModel>()) key(tab) {
-                UiAction("Select retained Session ${tab.sessionIndex}", onClick = {
+                UiAction("Select retained Session ${tab.rootAgentId}", onClick = {
                     scope.launch { app.viewModel.selectTab(tab) }
                 })
             }
@@ -136,7 +136,7 @@ private fun GraphicalInputDiagnostic(app: KodexApplication) {
         val agent = selected.rootAgent.collectAsState().value
         val state = agent?.composer?.state?.collectAsState()?.value
         UiText(
-            "Graphical projection: session=${selected.sessionIndex}; running=${state?.running}; " +
+            "Graphical projection: session=${selected.rootAgentId}; running=${state?.running}; " +
                 "submitting=${state?.submission is ComposerSubmissionState.Submitting}; " +
                 "cursor=${state?.cursorOffset}; text=${state?.text}",
             maximumLines = 2,

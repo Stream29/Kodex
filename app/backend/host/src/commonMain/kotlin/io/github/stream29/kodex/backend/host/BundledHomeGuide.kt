@@ -21,7 +21,7 @@ internal val currentKodexGuideText = """
 
     ## Sessions & Agents
 
-    - `kodex session (list | spawn | rename | archive | unarchive | delete)`: manage independent root Sessions. `session_id` and `root_agent_id` are distinct integers.
+    - `kodex session (list | spawn | rename | archive | unarchive | delete)`: manage independent root Sessions addressed by root `--agent <ID>` (root Agents are Sessions; no separate `session_id`).
     - `kodex agent spawn`: delegate a subtask as a child of the calling Agent. Use `kodex session spawn` only for an independent Session.
     - `kodex agent (status | submit | resume | stop | complete | fork | compact | clear-pending)`:
       - `status`: current UTC time, Agent state, and remaining context-window budget.

@@ -14,6 +14,7 @@ import com.jakewharton.mosaic.testing.runMosaicTest
 import com.jakewharton.mosaic.ui.Column
 import com.jakewharton.mosaic.ui.Text
 import com.jakewharton.mosaic.ui.unit.IntOffset
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionCatalogEntry
 import io.github.stream29.kodex.cli.components.TuiPopupAnchor
 import io.github.stream29.kodex.cli.components.TuiPopupHost
@@ -25,7 +26,7 @@ import kotlin.test.assertTrue
 val sessionCatalogContextMenuTest by testSuite {
     test("secondaryClickOpensArchiveMenuAndRoutesArchive") {
         val result = selectSessionCatalogMenu(
-            entry = SessionCatalogEntry(sessionIndex = 4, name = "Active"),
+            entry = SessionCatalogEntry(rootAgentId = AgentId(4), name = "Active"),
             moveDown = false,
         ) {
             sendMouseEvent(MouseEvent(4, 0, MouseEvent.Type.Press, MouseEvent.Button.Right))
@@ -41,7 +42,7 @@ val sessionCatalogContextMenuTest by testSuite {
     test("shiftF10OpensUnarchiveMenuAndRoutesUnarchive") {
         val result = selectSessionCatalogMenu(
             entry = SessionCatalogEntry(
-                sessionIndex = 5,
+                rootAgentId = AgentId(5),
                 name = "Archived",
                 archived = true,
             ),
@@ -63,7 +64,7 @@ val sessionCatalogContextMenuTest by testSuite {
 
     test("menuKeyRoutesDeleteThroughContextMenu") {
         val result = selectSessionCatalogMenu(
-            entry = SessionCatalogEntry(sessionIndex = 6, name = "Delete target"),
+            entry = SessionCatalogEntry(rootAgentId = AgentId(6), name = "Delete target"),
             moveDown = true,
         ) {
             sendKeyEvent(KeyboardEvent(codepoint = KeyboardEvent.Menu))
@@ -130,7 +131,7 @@ private suspend fun selectSessionCatalogMenu(
 
         openMenu()
         menuSnapshot = awaitSnapshotContaining(if (entry.archived) "Unarchive" else "Archive")
-        assertTrue("Index: ${entry.sessionIndex}" in menuSnapshot, menuSnapshot)
+        assertTrue("Index: ${entry.rootAgentId}" in menuSnapshot, menuSnapshot)
         assertTrue("Created at:" in menuSnapshot, menuSnapshot)
         assertTrue("Updated at:" in menuSnapshot, menuSnapshot)
         if (moveDown) {

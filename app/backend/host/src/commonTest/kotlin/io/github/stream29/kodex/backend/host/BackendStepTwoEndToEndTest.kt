@@ -2,6 +2,7 @@ package io.github.stream29.kodex.backend.host
 
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
 import io.github.stream29.kodex.backend.BackendEndpoint
 import io.github.stream29.kodex.backend.BackendInstance
@@ -165,9 +166,7 @@ val backendStepTwoEndToEndTest by testSuite(compartment = { TestCompartment.Real
         ) { home, endpoint ->
             withLocalRpcClient(home, endpoint) { connection ->
                 val rpc = RpcServices(RestoringRpcClient(connection))
-                val sessionId = rpc.global.createSession(home)
-                val agentId = rpc.global.getRootAgentId(sessionId)
-                assertNotEquals(sessionId, agentId)
+                val agentId = rpc.global.createSession(home)
                 rpc.runtime.keepAgentAlive(agentId)
 
                 rpc.runtime.submit(
@@ -193,7 +192,7 @@ val backendStepTwoEndToEndTest by testSuite(compartment = { TestCompartment.Real
                 val parkedAwait = assertIs<PendingAwait>(parkedState.events.single())
                 assertEquals(setOf(shellId), parkedAwait.arguments.terminalIds)
                 assertTrue(
-                    readStopNotifications(home, sessionId, agentId).isEmpty(),
+                    readStopNotifications(home, agentId, agentId).isEmpty(),
                     "Parking on await_event must not emit Stop notifications",
                 )
 
@@ -220,7 +219,7 @@ val backendStepTwoEndToEndTest by testSuite(compartment = { TestCompartment.Real
                 assertTrue(firstSlice.nextOffset > 0uL)
 
                 rpc.runtime.writeShellSessionStdin(
-                    sessionIndex = agentId,
+                    agentId = agentId,
                     shellSessionId = shellId,
                     chars = "WORLD\n",
                     closeInput = true,
@@ -229,7 +228,7 @@ val backendStepTwoEndToEndTest by testSuite(compartment = { TestCompartment.Real
                 step("awaiting terminal exit wakeup and AssistantMessage") {
                     rpc.runtime.getStateFlow(agentId).first { it == AgentStateValue.AssistantMessage }
                     rpc.runtime.getRunningTurnFlow(agentId).first { !it }
-                    while (readStopNotifications(home, sessionId, agentId).isEmpty()) {
+                    while (readStopNotifications(home, agentId, agentId).isEmpty()) {
                         delay(25)
                     }
                 }
@@ -246,7 +245,7 @@ val backendStepTwoEndToEndTest by testSuite(compartment = { TestCompartment.Real
                 assertTrue(completedShell.completed)
 
                 val deltaSlice = rpc.runtime.readShellSessionOutput(
-                    sessionIndex = agentId,
+                    agentId = agentId,
                     shellSessionId = shellId,
                     offset = firstSlice.nextOffset,
                     limit = 4096u,
@@ -256,7 +255,7 @@ val backendStepTwoEndToEndTest by testSuite(compartment = { TestCompartment.Real
                 assertFalse(deltaText.contains("READY"), "Incremental cursor read must not repeat READY: $deltaText")
 
                 val fullSlice = rpc.runtime.readShellSessionOutput(
-                    sessionIndex = agentId,
+                    agentId = agentId,
                     shellSessionId = shellId,
                     offset = 0uL,
                     limit = 4096u,
@@ -278,7 +277,7 @@ val backendStepTwoEndToEndTest by testSuite(compartment = { TestCompartment.Real
                 step("awaiting user-message wakeup") {
                     rpc.runtime.getStateFlow(agentId).first { it == AgentStateValue.AssistantMessage }
                     rpc.runtime.getRunningTurnFlow(agentId).first { !it }
-                    while (readStopNotifications(home, sessionId, agentId).size < 2) {
+                    while (readStopNotifications(home, agentId, agentId).size < 2) {
                         delay(25)
                     }
                 }
@@ -385,7 +384,7 @@ private suspend fun withStepTwoHost(
     }
 }
 
-private suspend fun readStopNotifications(home: Path, sessionId: Int, agentId: Int): List<Notification.Stop.AssistantMessage> {
+private suspend fun readStopNotifications(home: Path, rootAgentId: AgentId, agentId: AgentId): List<Notification.Stop.AssistantMessage> {
     val path = Path(home, "notifications.jsonl")
     if (!SystemCoroutineFileSystem.exists(path)) return emptyList()
     return SystemCoroutineFileSystem.readString(path)
@@ -393,7 +392,7 @@ private suspend fun readStopNotifications(home: Path, sessionId: Int, agentId: I
         .filter(String::isNotBlank)
         .mapNotNull { line -> runCatching { Json.decodeFromString<Notification>(line) }.getOrNull() }
         .filterIsInstance<Notification.Stop.AssistantMessage>()
-        .filter { it.sessionIndex == sessionId && it.agentId == agentId }
+        .filter { it.rootAgentId == rootAgentId && it.agentId == agentId }
         .toList()
 }
 

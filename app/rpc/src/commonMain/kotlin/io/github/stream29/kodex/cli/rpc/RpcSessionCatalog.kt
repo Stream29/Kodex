@@ -2,29 +2,29 @@
 
 package io.github.stream29.kodex.cli.rpc
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionCatalogDependencies
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionCatalogEntry
 import io.github.stream29.kodex.app.application.contract.ApplicationSessionCatalog
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.rpc.contract.GlobalRpc
-import io.github.stream29.kodex.utils.rpcexception.SessionNotFound
 
 public actual class RpcSessionCatalogDependencies actual constructor(
     private val global: GlobalRpc,
-    private val deleteSession: suspend (Int) -> Boolean,
+    private val deleteSession: suspend (AgentId) -> Boolean,
 ) : SessionCatalogDependencies {
     actual override suspend fun load(showArchived: Boolean): List<SessionCatalogEntry> =
         global.getSessionCatalog(showArchived)
 
-    actual override suspend fun archive(sessionIndex: Int): Unit =
-        global.archiveSession(sessionIndex)
+    actual override suspend fun archive(rootAgentId: AgentId): Unit =
+        global.archiveSession(rootAgentId)
 
-    actual override suspend fun unarchive(sessionIndex: Int): Unit =
-        global.unarchiveSession(sessionIndex)
+    actual override suspend fun unarchive(rootAgentId: AgentId): Unit =
+        global.unarchiveSession(rootAgentId)
 
-    actual override suspend fun delete(sessionIndex: Int): Boolean =
-        deleteSession(sessionIndex)
+    actual override suspend fun delete(rootAgentId: AgentId): Boolean =
+        deleteSession(rootAgentId)
 }
 
 internal class RpcApplicationSessionCatalog(
@@ -36,14 +36,11 @@ internal class RpcApplicationSessionCatalog(
     override suspend fun listSessionsInGroup(cwd: String?, includeArchived: Boolean, limit: Int?) =
         services.global.listSessionsInGroup(cwd, includeArchived, limit)
 
-    override suspend fun isCurrentRoot(entry: SessionCatalogEntry): Boolean = try {
-        services.global.getRootAgentId(entry.sessionIndex) == entry.rootAgentId
-    } catch (_: SessionNotFound) {
-        false
-    }
+    override suspend fun isCurrentRoot(entry: SessionCatalogEntry): Boolean =
+        services.global.isRootAgent(entry.rootAgentId)
 
     override suspend fun open(entry: SessionCatalogEntry) =
-        views.openCatalogEntry(entry.sessionIndex, entry.rootAgentId)
+        views.openCatalogEntry(entry.rootAgentId)
 
     override suspend fun rename(entry: SessionCatalogEntry, name: String) {
         check(isCurrentRoot(entry)) { "The original Session no longer exists." }
@@ -51,7 +48,7 @@ internal class RpcApplicationSessionCatalog(
         val runtime = services.runtime
         runtime.keepAgentAlive(id)
         val settings = runtime.getLastCommitsIn(
-            id, runtime.getCacheNonce(id), 0, Int.MAX_VALUE, setOf(AgentCommitType.Settings), 1,
+            id, runtime.getCacheNonce(id), 0, Int.MAX_VALUE, setOf(AgentCommitType.SettingsSnapshot), 1,
         ).single().commit as KodexAgentSettings
         check(runtime.compareAndSetSettings(id, settings, settings.copy(name = name))) {
             "Session settings changed while renaming. Try again."

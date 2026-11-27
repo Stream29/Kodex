@@ -5,6 +5,7 @@ import io.github.stream29.kodex.utils.stream.InMemoryStreamService
 
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.cli.rpc.RpcServices
@@ -53,13 +54,13 @@ val cliAgentTargetingTest by testSuite(compartment = { TestCompartment.RealTime 
                 val child = assertIs<SubagentSpawnResult.Created>(backend.runtime.spawnSubagent(SubagentSpawnRequest(
                     SessionSpawnSource(parent.rootAgentId, parent.invocationId), "initial child task", "Target fixture",
                 )))
-                val unrelated = List(3) { newSession() }.single { it.sessionId == child.agentId }
+                val unrelated = newSession()
                 assertNotEquals(unrelated.rootAgentId, child.agentId)
                 val parentTail = backend.runtime.getLatestIndex(parent.rootAgentId)
 
                 withInMemoryRpc(backend::register) { raw ->
                     val services = RpcServices(RestoringRpcClient(raw))
-                    suspend fun issue(operation: String, id: Int, vararg arguments: String, expectedExit: Int = 0): CliOperationEnvelope {
+                    suspend fun issue(operation: String, id: AgentId, vararg arguments: String, expectedExit: Int = 0): CliOperationEnvelope {
                         val lines = mutableListOf<String>()
                         val exit = dispatchCli(listOf("agent", operation, "--agent", id.toString()) + arguments,
                             { diagnostic, _ -> error(diagnostic) },
@@ -75,10 +76,20 @@ val cliAgentTargetingTest by testSuite(compartment = { TestCompartment.RealTime 
                         assertEquals(expectedExit, exit, lines.toString())
                         return CliToolJson.decodeFromString(CliOperationEnvelope.serializer(), lines.single())
                     }
+                    suspend fun issueSession(operation: String, id: AgentId, vararg arguments: String, expectedExit: Int = 0): CliOperationEnvelope {
+                        val lines = mutableListOf<String>()
+                        val exit = dispatchCli(listOf("session", operation, "--agent", id.toString()) + arguments,
+                            { diagnostic, _ -> error(diagnostic) },
+                        ) {
+                            executeCliToolCommand(assertIs<KodexToolLeafCommand>(it), services, env = { null }, writeStdout = lines::add)
+                        }
+                        assertEquals(expectedExit, exit, lines.toString())
+                        return CliToolJson.decodeFromString(CliOperationEnvelope.serializer(), lines.single())
+                    }
                     suspend fun running(expected: Boolean) = withTimeout(10_000) {
                         backend.runtime.getRunningTurnFlow(child.agentId).first { it == expected }
                     }
-                    suspend fun userMessages(id: Int): List<String> {
+                    suspend fun userMessages(id: AgentId): List<String> {
                         val latest = backend.runtime.getLatestIndex(id)
                         return backend.runtime.getFirstCommitsIn(
                             id, backend.runtime.getCacheNonce(id), 0, latest, setOf(AgentCommitType.UserMessage), 5,
@@ -88,26 +99,31 @@ val cliAgentTargetingTest by testSuite(compartment = { TestCompartment.RealTime 
                     withTimeout(10_000) {
                         backend.runtime.getLatestIndexFlow(child.agentId).first { userMessages(child.agentId) == listOf("initial child task") }
                     }
+                    // Session management commands must reject child AgentIds.
+                    assertEquals("target_not_found", issueSession("archive", child.agentId, expectedExit = 1).error?.code)
+                    assertEquals("target_not_found", issueSession("unarchive", child.agentId, expectedExit = 1).error?.code)
+                    assertEquals("target_not_found", issueSession("delete", child.agentId, expectedExit = 1).error?.code)
+                    assertEquals("target_not_found", issueSession("rename", child.agentId, "--name", "Nope", expectedExit = 1).error?.code)
+
                     val status = checkNotNull(issue("status", child.agentId).result).jsonObject
-                    assertEquals(child.agentId, status.getValue("agent_id").jsonPrimitive.int)
+                    assertEquals(child.agentId.value, status.getValue("agent_id").jsonPrimitive.int)
                     assertTrue(status.getValue("running").jsonPrimitive.boolean)
                     assertTrue(issue("stop", child.agentId).ok)
                     running(false)
                     val beforeResume = userMessages(child.agentId)
                     assertEquals(listOf("initial child task"), beforeResume)
                     val forked = checkNotNull(issue("fork", child.agentId).result).jsonObject
-                    val forkSessionId = forked.getValue("session_id").jsonPrimitive.int
-                    val forkRootAgentId = forked.getValue("root_agent_id").jsonPrimitive.int
-                    assertFalse(forkSessionId in listOf(parent.sessionId, unrelated.sessionId))
-                    assertEquals(forkRootAgentId, backend.global.getRootAgentId(forkSessionId))
+                    val forkRootAgentId = AgentId(forked.getValue("root_agent_id").jsonPrimitive.int)
+                    assertFalse("session_id" in forked)
+                    assertFalse(forkRootAgentId in listOf(parent.rootAgentId, unrelated.rootAgentId))
                     assertNotEquals(child.agentId, forkRootAgentId)
                     backend.runtime.keepAgentAlive(forkRootAgentId)
                     assertEquals(beforeResume, userMessages(forkRootAgentId))
-                    val missing = checkNotNull(issue("fork", Int.MAX_VALUE, expectedExit = 1).error)
+                    val missing = checkNotNull(issue("fork", AgentId(Int.MAX_VALUE), expectedExit = 1).error)
                     assertEquals("target_not_found", missing.code)
                     assertEquals("fork", missing.phase)
-                    assertEquals(Int.MAX_VALUE, missing.agentId)
-                    assertNull(missing.sessionId)
+                    assertEquals(AgentId(Int.MAX_VALUE), missing.agentId)
+                    assertNull(missing.rootAgentId)
                     assertTrue(issue("resume", child.agentId).ok)
                     running(true)
                     assertEquals(beforeResume, userMessages(child.agentId))
@@ -119,7 +135,7 @@ val cliAgentTargetingTest by testSuite(compartment = { TestCompartment.RealTime 
                     }
                     assertEquals(parentTail, backend.runtime.getLatestIndex(parent.rootAgentId))
                     assertEquals(0, backend.runtime.getLatestIndex(unrelated.rootAgentId))
-                    assertEquals("target_not_found", issue("status", Int.MAX_VALUE, expectedExit = 1).error?.code)
+                    assertEquals("target_not_found", issue("status", AgentId(Int.MAX_VALUE), expectedExit = 1).error?.code)
                     assertTrue(issue("complete", child.agentId).ok)
                     assertEquals("agent_completed", issue("submit", child.agentId, "--message", "reject", expectedExit = 1).error?.code)
                     assertEquals("agent_completed", issue("resume", child.agentId, expectedExit = 1).error?.code)

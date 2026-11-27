@@ -349,30 +349,30 @@ val settingsLoginLifetimeTest by testSuite(compartment = { TestCompartment.RealT
                     io.github.stream29.kodex.app.ui.WithMosaicComponentRenderers {
                     val current = collectApplicationFrame(root).tabs
                     projection = current
-                    Text(current.tabs.joinToString(prefix = "Tabs:[", postfix = "]") { (it.target as PersistedSessionViewModel).sessionIndex.toString() })
+                    Text(current.tabs.joinToString(prefix = "Tabs:[", postfix = "]") { (it.target as PersistedSessionViewModel).rootAgentId.toString() })
                 }
                 }
                 val survivorIdentity = requireNotNull(projection).state.tabs.single().identity
                 repeat(40) { index ->
                     val departed = root.submitRendererSession("departed-$index")
-                    awaitRootText("Tabs:[${survivor.sessionIndex}, ${departed.sessionIndex}]")
+                    awaitRootText("Tabs:[${survivor.rootAgentId}, ${departed.rootAgentId}]")
                     val departedIdentity = requireNotNull(projection).state.tabs.last().identity
                     // Retain the original exact target, not the later slot or label.
                     val staleClose: suspend () -> Boolean = { root.closeTab(departed) }
                     assertTrue(root.closeTab(departed))
-                    awaitRootText("Tabs:[${survivor.sessionIndex}]")
+                    awaitRootText("Tabs:[${survivor.rootAgentId}]")
                     val current = requireNotNull(projection)
                     assertSame(survivor, current.targetFor(survivorIdentity))
                     assertEquals(survivorIdentity, current.state.tabs.single().identity)
                     assertNull(current.targetFor(departedIdentity))
                     val replacement = root.submitRendererSession("replacement-$index")
-                    awaitRootText("Tabs:[${survivor.sessionIndex}, ${replacement.sessionIndex}]")
+                    awaitRootText("Tabs:[${survivor.rootAgentId}, ${replacement.rootAgentId}]")
                     val before = root.navigation.value
                     assertFalse(staleClose())
                     assertSame(before, root.navigation.value)
                     assertSame(replacement, root.navigation.value.selectedSession)
                     assertTrue(root.closeTab(replacement))
-                    awaitRootText("Tabs:[${survivor.sessionIndex}]")
+                    awaitRootText("Tabs:[${survivor.rootAgentId}]")
                 }
             }
         }

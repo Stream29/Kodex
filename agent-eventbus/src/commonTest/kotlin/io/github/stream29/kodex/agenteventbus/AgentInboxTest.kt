@@ -8,6 +8,8 @@ import io.github.stream29.kodex.agentsession.contract.KodexSessionRepository
 import io.github.stream29.kodex.agentsession.inmemory.InMemoryKodexSessionRepository
 import io.github.stream29.kodex.agentsession.test.testKodexAgentDependencies
 import io.github.stream29.kodex.agentstate.contract.KodexAgentStateValue
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAskUserEvent
@@ -78,16 +80,16 @@ val agentInboxTest by testSuite(testConfig = TestConfig.testScope(isEnabled = fa
                 val response = RequestUserInputResponse(mapOf("which" to RequestUserInputAnswer(listOf("one"))))
                 val content = listOf(ContentItem.InputText("queued"), ContentItem.InputImage("https://example.invalid/image"))
                 val directContent = listOf(ContentItem.InputText("captured session"))
-                val creation = StableSubagentCreatedEvent(childAgentId = 91)
+                val creation = StableSubagentCreatedEvent(childAgentId = AgentId(91))
 
-                bus.submitUserMessage(-1, emptyList())
+                bus.submitUserMessage(AgentId(9999), emptyList())
                 bus.submitUserMessage(session, directContent)
                 session.runtime.runningTurn.value?.join()
                 bus.recordSubagentCreation(session, creation)
                 bus.submitUserMessage(agentId, content)
                 session.runtime.runningTurn.value?.join()
-                val missingAsk = assertFailsWith<AskUserEntryNotFound> { bus.submitAskUserAnswer(agentId, 99, response) }
-                assertEquals(AskUserEntryNotFound(99).message, missingAsk.message)
+                val missingAsk = assertFailsWith<AskUserEntryNotFound> { bus.submitAskUserAnswer(agentId, AskId(99), response) }
+                assertEquals(AskUserEntryNotFound(AskId(99)).message, missingAsk.message)
                 bus.submitAskUserAnswer(agentId, entry.askId, response)
                 assertEquals(response, session.storage.getAskUsersAt(session.storage.latestIndex()).single().answer?.response)
                 session.runtime.runningTurn.value?.join()
@@ -101,7 +103,7 @@ val agentInboxTest by testSuite(testConfig = TestConfig.testScope(isEnabled = fa
                 assertEquals(listOf("kodex.agent.inbox"), broker.declaredQueues)
                 assertEquals(listOf(
                     AgentInboxMessage.UserMessage(agentId, content),
-                    AgentInboxMessage.AskUserAnswer(agentId, 99, response),
+                    AgentInboxMessage.AskUserAnswer(agentId, AskId(99), response),
                     AgentInboxMessage.AskUserAnswer(agentId, entry.askId, response),
                     AgentInboxMessage.AskUserAnswer(agentId, entry.askId, response),
                     AgentInboxMessage.ScheduleTrigger(agentId, Long.MAX_VALUE, "nightly"),
@@ -176,14 +178,14 @@ val agentInboxTest by testSuite(testConfig = TestConfig.testScope(isEnabled = fa
                 checking.await()
                 assertFalse(submission.isCompleted)
                 val reopened = assertNotNull(repository.openSessions.value[agentId])
-                val missing = assertFailsWith<IllegalArgumentException> { bus.submitScheduleTrigger(-1, 0L, "missing") }
-                assertEquals("Agent -1 does not exist.", missing.message)
+                val missing = assertFailsWith<IllegalArgumentException> { bus.submitScheduleTrigger(AgentId(9999), 0L, "missing") }
+                assertEquals("Agent 9999 does not exist.", missing.message)
                 finish.complete(Unit)
                 submission.await()
                 assertEquals(KodexAgentStateValue.AssistantMessage, reopened.runtime.state.value)
                 assertNull(repository.pendingAwaitDeadlines.value[agentId])
                 val completed = reopened.storage.getCommitsIn(
-                    0..reopened.storage.latestIndex(), setOf(AgentCommitType.AwaitEventToolEvent),
+                    0..reopened.storage.latestIndex(), setOf(AgentCommitType.ToolAwaitEvent),
                 ).single().commit
                 assertIs<StableAwaitEventResult.Output>(assertIs<StableAwait>(completed).result)
 
@@ -210,9 +212,9 @@ val agentInboxTest by testSuite(testConfig = TestConfig.testScope(isEnabled = fa
                 timeSource = testScheduler.timeSource,
             )
             try {
-                val working = CompletableDeferred<Int>()
+                val working = CompletableDeferred<AgentId>()
                 val blocked = object : KodexSessionRepository by first {
-                    override suspend fun openAgent(agentId: Int): KodexAgentSession? {
+                    override suspend fun openAgent(agentId: AgentId): KodexAgentSession? {
                         working.complete(agentId)
                         awaitCancellation()
                     }
@@ -255,7 +257,7 @@ val agentInboxTest by testSuite(testConfig = TestConfig.testScope(isEnabled = fa
                 val bus = AgentEventBus(repository, broker)
                 broker.requestQueue("kodex.agent.inbox", """{"type":"unrecognized"}""".encodeToByteArray())
                 broker.requestQueue("kodex.agent.inbox", byteArrayOf(-1))
-                assertFailsWith<IllegalArgumentException> { bus.submitUserMessage(-1, listOf(ContentItem.InputText("missing"))) }
+                assertFailsWith<IllegalArgumentException> { bus.submitUserMessage(AgentId(9999), listOf(ContentItem.InputText("missing"))) }
                 assertEquals(listOf(false, false, false), broker.settled)
             } finally {
                 repository.cancelAndJoin()

@@ -1,11 +1,12 @@
 package io.github.stream29.kodex.agenteventbus
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.utils.mq.MqBroker
 import io.github.stream29.kodex.utils.mq.MqTopicSignal
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.mapNotNull
 
-internal actual fun agentSignalKey(agentId: Int, suffix: String): String = "agent.$agentId.$suffix"
+internal actual fun agentSignalKey(agentId: AgentId, suffix: String): String = "agent.$agentId.$suffix"
 
 public actual suspend fun MqBroker.publishSignal(routingKey: String, headers: Map<String, String>) {
     publish(BackendMqExchanges.Broadcast, routingKey, byteArrayOf(), headers)

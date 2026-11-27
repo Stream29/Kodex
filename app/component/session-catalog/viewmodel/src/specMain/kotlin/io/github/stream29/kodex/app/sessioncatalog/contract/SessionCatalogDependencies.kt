@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.app.sessioncatalog.contract
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import kotlinx.coroutines.CancellationException
 
 /**
@@ -35,14 +36,14 @@ public interface SessionCatalogDependencies {
      * @throws CancellationException when the operation is cancelled.
      * @throws Exception when the owner rejects the target or persistence/transport fails.
      */
-    public suspend fun archive(sessionIndex: Int): Unit
+    public suspend fun archive(rootAgentId: AgentId): Unit
 
     /**
      * Unarchives one persisted root Session.
      * @throws CancellationException when the operation is cancelled.
      * @throws Exception when the owner rejects the target or persistence/transport fails.
      */
-    public suspend fun unarchive(sessionIndex: Int): Unit
+    public suspend fun unarchive(rootAgentId: AgentId): Unit
 
     /**
      * Deletes one persisted root Session through the owner.
@@ -51,5 +52,5 @@ public interface SessionCatalogDependencies {
      * @throws CancellationException when the operation is cancelled.
      * @throws Exception when deletion fails; failure is not equivalent to a false result.
      */
-    public suspend fun delete(sessionIndex: Int): Boolean
+    public suspend fun delete(rootAgentId: AgentId): Boolean
 }

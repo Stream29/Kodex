@@ -1,5 +1,7 @@
 package io.github.stream29.kodex.app.session.contract
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+
 /**
  * Application-facing registry for persisted Session ViewModels.
  *
@@ -20,10 +22,10 @@ public interface PersistedSessionViewModelRegistry : PersistedSessionViewModelFa
      * @throws Exception if unarchive/initial activation/reads fail.
      * @throws kotlinx.coroutines.CancellationException if caller waiting or owner is cancelled.
      */
-    override suspend fun open(sessionIndex: Int): PersistedSessionViewModel
+    override suspend fun open(rootAgentId: AgentId): PersistedSessionViewModel
 
     /** Opens one exact Agent without changing persisted Session state. */
-    public suspend fun openAgent(agentId: Int): AgentTabViewModel
+    public suspend fun openAgent(agentId: AgentId): AgentTabViewModel
 
     /** Releases only the captured local Agent page. */
     public suspend fun releaseAgent(target: AgentTabViewModel): Unit
@@ -33,21 +35,21 @@ public interface PersistedSessionViewModelRegistry : PersistedSessionViewModelFa
      * A late release must not close a different view opened after that child was removed.
      * @throws kotlinx.coroutines.CancellationException if caller cleanup waiting is cancelled.
      */
-    public suspend fun release(sessionIndex: Int): Unit
+    public suspend fun release(rootAgentId: AgentId): Unit
 
     /**
      * Archives persisted data without releasing a local child.
      * @throws Exception if persisted admission/storage/transport fails.
      * @throws kotlinx.coroutines.CancellationException if caller waiting is cancelled.
      */
-    public suspend fun archive(sessionIndex: Int): Unit
+    public suspend fun archive(rootAgentId: AgentId): Unit
 
     /**
      * Idempotently unarchives a persisted root Session.
      * @throws Exception if persisted admission/storage/transport fails.
      * @throws kotlinx.coroutines.CancellationException if caller waiting is cancelled.
      */
-    public suspend fun unarchive(sessionIndex: Int): Unit
+    public suspend fun unarchive(rootAgentId: AgentId): Unit
 
     /**
      * Forks root storage without changing source navigation or archived state.
@@ -62,7 +64,7 @@ public interface PersistedSessionViewModelRegistry : PersistedSessionViewModelFa
      * @throws kotlinx.coroutines.CancellationException if caller waiting is cancelled;
      * accepted backend deletion is not undone.
      */
-    public suspend fun delete(sessionIndex: Int): Boolean
+    public suspend fun delete(rootAgentId: AgentId): Boolean
 
     /**
      * Idempotently closes every local child and rejects further opens.

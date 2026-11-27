@@ -25,7 +25,7 @@ val settingsViewModelTest by testSuite {
             }
             val global = RpcGlobalSettings.open(rpc, this, 120)
             val editor = RpcGlobalEditor(global, rpc, this, root.toString())
-            val view = views.open(create("initial OpenAI").sessionIndex)
+            val view = views.open(create("initial OpenAI").rootAgentId)
             val session = createSessionSettingsViewModel(SessionSettingsDependencies(RpcSessionSettingsSource(view, this), models), this)
             val defaults = RpcNewSessionSettings(global, this)
             val vm = createSettingsViewModel(SettingsPage.OpenAi, editor, session, defaults)
@@ -50,7 +50,7 @@ val settingsViewModelTest by testSuite {
         withRpcFrontend {
             val global = RpcGlobalSettings.open(services.global, this, 120)
             val editor = RpcGlobalEditor(global, services.global, this, root.toString())
-            val view = views.open(create("close order").sessionIndex)
+            val view = views.open(create("close order").rootAgentId)
             val session = createSessionSettingsViewModel(SessionSettingsDependencies(RpcSessionSettingsSource(view, this), models), this)
             val defaults = RpcNewSessionSettings(global, this)
             val order = mutableListOf<String>()
@@ -85,7 +85,7 @@ val settingsViewModelTest by testSuite {
     test("settings root observes independent authorities and closes only its children") {
         withRpcFrontend {
             val global = RpcGlobalSettings.open(services.global, this, 120)
-            val view = views.open(create("target").sessionIndex)
+            val view = views.open(create("target").rootAgentId)
             val editor = RpcGlobalEditor(global, services.global, this, root.toString())
             val session = createSessionSettingsViewModel(SessionSettingsDependencies(RpcSessionSettingsSource(view, this), models), this)
             val vm = createSettingsViewModel(SettingsPage.General, editor, session, RpcNewSessionSettings(global, this))
@@ -115,7 +115,7 @@ val settingsViewModelTest by testSuite {
             }
             val global = RpcGlobalSettings.open(rpc, this, 120)
             val editor = RpcGlobalEditor(global, rpc, this, root.toString())
-            val view = views.open(create("navigation").sessionIndex)
+            val view = views.open(create("navigation").rootAgentId)
             val session = createSessionSettingsViewModel(SessionSettingsDependencies(RpcSessionSettingsSource(view, this), models), this)
             val vm = createSettingsViewModel(SettingsPage.General, editor, session, RpcNewSessionSettings(global, this))
             try {
@@ -163,7 +163,7 @@ val settingsViewModelTest by testSuite {
         withRpcFrontend {
             val a = create("A")
             val b = create("B")
-            val view = views.open(a.sessionIndex)
+            val view = views.open(a.rootAgentId)
             val editor = createSessionSettingsViewModel(SessionSettingsDependencies(RpcSessionSettingsSource(view, this), models), this)
             try {
                 val revision = assertIs<SessionSettingsState.Available>(editor.state.value).snapshot.revision
@@ -177,7 +177,7 @@ val settingsViewModelTest by testSuite {
                 assertNull(editor.rename.value)
                 assertEquals("B", b.settings.value.name)
                 assertEquals("renamed", view.current().settings.value.name)
-                sessions.release(a.sessionIndex)
+                sessions.release(a.rootAgentId)
                 editor.state.first { it == SessionSettingsState.Unavailable }
                 editor.requestRename(revision)
                 assertNull(editor.rename.value)

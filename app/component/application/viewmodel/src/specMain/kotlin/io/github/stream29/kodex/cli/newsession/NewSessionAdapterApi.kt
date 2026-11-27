@@ -2,6 +2,7 @@
 
 package io.github.stream29.kodex.cli.newsession
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.app.agent.contract.AgentSettingsViewModel
 import io.github.stream29.kodex.app.agent.contract.ComposerViewModel
@@ -38,6 +39,6 @@ public interface NewSessionDraftPort : AutoCloseable {
         replace: (KodexNewSessionSettings) -> KodexNewSessionSettings,
     )
     public fun updateWorkingDirectory(path: Path)
-    public suspend fun <T> submit(expectedRevision: Long, open: suspend (Int) -> T): T?
+    public suspend fun <T> submit(expectedRevision: Long, open: suspend (AgentId) -> T): T?
     override fun close()
 }

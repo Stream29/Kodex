@@ -43,12 +43,11 @@ val backendTitleRpcTest by testSuite(compartment = { TestCompartment.RealTime })
             )
             val popup = RpcGlobalEditor(globalSettings, services.global, this, home.toString())
             try {
-                val index = services.global.createSession(home)
-                val agentId = services.global.getRootAgentId(index)
-                val origin = views.open(index)
-                val other = otherViews.open(index)
+                val agentId = services.global.createSession(home)
+                val origin = views.open(agentId)
+                val other = otherViews.open(agentId)
                 val nonce = services.runtime.getCacheNonce(agentId)
-                assertEquals("Session $index", other.current().settings.value.name)
+                assertEquals("Session $agentId", other.current().settings.value.name)
                 origin.current().submit(listOf(ContentItem.InputText("Name this accepted message")))
                 entered.await()
                 services.runtime.getRunningTurnFlow(agentId).first { !it }
@@ -111,9 +110,8 @@ val backendTitleRpcTest by testSuite(compartment = { TestCompartment.RealTime })
         }) { services, _ ->
             val views = RpcSessionViews(this, services, MutableStateFlow(services.global.getModels()), { throw it })
             try {
-                val index = services.global.createSession(Path("."))
-                val agentId = services.global.getRootAgentId(index)
-                val view = views.open(index)
+                val agentId = services.global.createSession(Path("."))
+                val view = views.open(agentId)
                 view.current().submit(listOf(ContentItem.InputText("First text")))
                 entered.await()
                 services.runtime.getRunningTurnFlow(agentId).first { !it }
@@ -156,9 +154,8 @@ val backendTitleRpcTest by testSuite(compartment = { TestCompartment.RealTime })
         }) { services, _ ->
             val views = RpcSessionViews(this, services, MutableStateFlow(services.global.getModels()), { throw it })
             try {
-                val index = services.global.createSession(Path("."))
-                val agentId = services.global.getRootAgentId(index)
-                val view = views.open(index)
+                val agentId = services.global.createSession(Path("."))
+                val view = views.open(agentId)
                 view.current().submit(listOf(ContentItem.InputText("Obsolete text")))
                 entered.await()
                 services.runtime.getRunningTurnFlow(agentId).first { !it }
@@ -168,8 +165,8 @@ val backendTitleRpcTest by testSuite(compartment = { TestCompartment.RealTime })
                 release.complete(Unit)
                 oldJob.await().join()
                 assertEquals(0, services.runtime.getLatestIndex(agentId))
-                assertEquals("Session $index", checkNotNull(view.current().storage.getSettingsAt(0)).name)
-                assertEquals("Session $index", services.global.getSessionCatalog(false).single().name)
+                assertEquals("Session $agentId", checkNotNull(view.current().storage.getSettingsAt(0)).name)
+                assertEquals("Session $agentId", services.global.getSessionCatalog(false).single().name)
                 view.current().submit(listOf(ContentItem.InputText("Replacement text")))
                 view.current().settings.first { it.name == "Name replacement history" }
                 services.runtime.getRunningTurnFlow(agentId).first { !it }

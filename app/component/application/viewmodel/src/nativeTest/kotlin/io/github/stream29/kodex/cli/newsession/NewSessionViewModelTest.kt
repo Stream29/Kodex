@@ -51,7 +51,7 @@ val newSessionViewModelTest by testSuite {
             try {
                 sibling.composer.update("still usable")
                 val persisted = assertNotNull(sibling.submit(sibling.composer.state.value.revision))
-                assertSame(persisted, sessions.open(persisted.sessionIndex))
+                assertSame(persisted, sessions.open(persisted.rootAgentId))
             } finally { sibling.close() }
         }
     }
@@ -125,8 +125,8 @@ val newSessionViewModelTest by testSuite {
                 global.settings.first { it.newSession.model == OpenAiModelId("shared-model") }
                 val revision = draft.composer.update("first message")
                 val first = assertNotNull(draft.submit(revision))
-                assertSame(first, sessions.open(first.sessionIndex))
-                assertEquals("Session ${first.sessionIndex}", first.settings.value.name)
+                assertSame(first, sessions.open(first.rootAgentId))
+                assertEquals("Session ${first.rootAgentId}", first.settings.value.name)
                 assertEquals(OpenAiModelId("shared-model"), first.settings.value.model)
                 assertEquals(SystemTemporaryDirectory, first.settings.value.cwd)
                 assertEquals("", draft.composer.state.value.text)
@@ -137,7 +137,7 @@ val newSessionViewModelTest by testSuite {
                 assertNull(draft.submit(revision))
                 assertEquals("second message", draft.composer.state.value.text)
                 val second = assertNotNull(draft.submit(next))
-                assertNotEquals(first.sessionIndex, second.sessionIndex)
+                assertNotEquals(first.rootAgentId, second.rootAgentId)
                 assertEquals(root, second.settings.value.cwd)
                 assertEquals(2, services.global.getSessionCatalog(true).size)
             } finally { draft.close() }

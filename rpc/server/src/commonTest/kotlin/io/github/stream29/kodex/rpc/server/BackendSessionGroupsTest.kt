@@ -2,6 +2,7 @@ package io.github.stream29.kodex.rpc.server
 
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.rpc.client.RestoringRpcClient
@@ -54,37 +55,36 @@ val backendSessionGroupsTest by testSuite(compartment = { TestCompartment.RealTi
                     }
 
                     assertTrue(observer.listSessionGroups().isEmpty())
-                    var index = -1
-                    change(observer.getSessionGroupsNonceFlow()) { index = mutator.createSession(oldCwd) }
-                    val root = mutator.getRootAgentId(index)
+                    var root: AgentId? = null
+                    change(observer.getSessionGroupsNonceFlow()) { root = mutator.createSession(oldCwd) }
+                    val sessionId = checkNotNull(root)
                     val page = observer.listSessionsInGroup(oldPath, false, 5)
-                    assertEquals(index, page.entries.single().sessionIndex)
-                    assertEquals(root, page.entries.single().rootAgentId)
+                    assertEquals(sessionId, page.entries.single().rootAgentId)
                     assertEquals(0, page.hiddenCount)
 
-                    runtime.keepAgentAlive(root)
-                    val settings = runtime.getLastCommitsIn(root, runtime.getCacheNonce(root), 0, Int.MAX_VALUE,
-                        setOf(AgentCommitType.Settings), 1).single().commit as KodexAgentSettings
+                    runtime.keepAgentAlive(sessionId)
+                    val settings = runtime.getLastCommitsIn(sessionId, runtime.getCacheNonce(sessionId), 0, Int.MAX_VALUE,
+                        setOf(AgentCommitType.SettingsSnapshot), 1).single().commit as KodexAgentSettings
                     val renamed = settings.copy(name = "Grouped fixture")
                     change(observer.getSessionGroupNonceFlow(oldPath)) {
-                        assertTrue(runtime.compareAndSetSettings(root, settings, renamed))
+                        assertTrue(runtime.compareAndSetSettings(sessionId, settings, renamed))
                     }
                     assertEquals("Grouped fixture", observer.listSessionsInGroup(oldPath, false).entries.single().name)
                     change(observer.getSessionGroupsNonceFlow()) {
-                        assertTrue(runtime.compareAndSetSettings(root, renamed, renamed.copy(cwd = newCwd)))
+                        assertTrue(runtime.compareAndSetSettings(sessionId, renamed, renamed.copy(cwd = newCwd)))
                     }
                     assertEquals(listOf(newPath), observer.listSessionGroups().map { it.cwd })
                     assertTrue(observer.listSessionGroups().single().hasUnarchived)
                     assertTrue(observer.listSessionsInGroup(oldPath, true).entries.isEmpty())
-                    change(observer.getSessionGroupsNonceFlow()) { mutator.archiveSession(index) }
+                    change(observer.getSessionGroupsNonceFlow()) { mutator.archiveSession(sessionId) }
                     assertEquals(newPath, observer.listSessionGroups().single().cwd)
                     assertFalse(observer.listSessionGroups().single().hasUnarchived)
                     assertTrue(observer.listSessionsInGroup(newPath, false, 5).entries.isEmpty())
                     assertTrue(observer.listSessionsInGroup(newPath, true, 5).entries.single().archived)
-                    change(observer.getSessionGroupsNonceFlow()) { mutator.unarchiveSession(index) }
+                    change(observer.getSessionGroupsNonceFlow()) { mutator.unarchiveSession(sessionId) }
                     assertTrue(observer.listSessionGroups().single().hasUnarchived)
-                    assertEquals(index, observer.getSessionCatalog(false).single().sessionIndex)
-                    change(observer.getSessionGroupNonceFlow(newPath)) { assertTrue(mutator.deleteSession(index)) }
+                    assertEquals(sessionId, observer.getSessionCatalog(false).single().rootAgentId)
+                    change(observer.getSessionGroupNonceFlow(newPath)) { assertTrue(mutator.deleteSession(sessionId)) }
                     assertTrue(observer.listSessionGroups().isEmpty())
                 }
             }

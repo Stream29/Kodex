@@ -15,6 +15,7 @@ import com.jakewharton.mosaic.testing.runMosaicTest
 import com.jakewharton.mosaic.ui.Column
 import com.jakewharton.mosaic.ui.Text
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionCatalogEntry
 import io.github.stream29.kodex.cli.components.TuiPopupAnchor
 import io.github.stream29.kodex.cli.components.TuiPopupHost
@@ -27,10 +28,10 @@ import kotlin.time.Instant
 val sessionCatalogVisualTest by testSuite {
     test("labels retain fallback, Unicode cell width, dim suffix, and independent running") {
         val now = Instant.parse("2026-09-28T10:30:00Z")
-        assertEquals("Session 7", SessionCatalogEntry(7).sessionBrowserLabel(80, now).text)
-        assertEquals("idle", SessionCatalogEntry(7, "idle", isActive = true).sessionBrowserLabel(80, now).text)
+        assertEquals("Session 7", SessionCatalogEntry(AgentId(7)).sessionBrowserLabel(80, now).text)
+        assertEquals("idle", SessionCatalogEntry(AgentId(7), "idle", isActive = true).sessionBrowserLabel(80, now).text)
         val running = SessionCatalogEntry(
-            7, "中🙂abcdefghijklmnop",
+            AgentId(7), "中🙂abcdefghijklmnop",
             updatedAt = Instant.parse("2026-09-28T10:25:00Z"), running = true,
         )
         val label = running.sessionBrowserLabel(18, now, "⠹")
@@ -39,7 +40,7 @@ val sessionCatalogVisualTest by testSuite {
         assertEquals(18, label.text.terminalCellWidth())
         assertTrue(label.spanStyles.isNotEmpty())
         assertTrue(running.sessionBrowserLabel(3, now).text.terminalCellWidth() <= 3)
-        assertEquals("title now", SessionCatalogEntry(0, "title", updatedAt = now).sessionBrowserLabel(80, now).text)
+        assertEquals("title now", SessionCatalogEntry(AgentId(0), "title", updatedAt = now).sessionBrowserLabel(80, now).text)
     }
 
     test("menu dates retain second resolution, system-offset syntax and null omission") {
@@ -61,7 +62,7 @@ val sessionCatalogVisualTest by testSuite {
         test("keyboard menu ${key.codepoint} renders captured dates and routes unarchive") {
             var anchor by mutableStateOf<TuiPopupAnchor?>(null)
             var result by mutableStateOf("none")
-            val entry = SessionCatalogEntry(9, "archived", archived = true)
+            val entry = SessionCatalogEntry(AgentId(9), "archived", archived = true)
             runMosaicTest {
                 setContentAndSnapshot {
                     io.github.stream29.kodex.app.ui.WithMosaicComponentRenderers {

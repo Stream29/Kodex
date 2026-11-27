@@ -3,6 +3,7 @@
 package io.github.stream29.kodex.app.sessioncatalog
 
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionCatalogEntry
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupFocus
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupPage
@@ -27,7 +28,7 @@ val sessionGroupFeedTest by testSuite {
         runTest {
             val reads = GroupReads()
             val feed = SessionGroupFeed(reads)
-            val focused = MutableStateFlow<SessionGroupFocus?>(SessionGroupFocus("/old", 42))
+            val focused = MutableStateFlow<SessionGroupFocus?>(SessionGroupFocus("/old", AgentId(42)))
             assertEquals(0, reads.summaryCalls)
             val mount = launch { feed.observe(focused) { throw it } }
             runCurrent()
@@ -138,14 +139,14 @@ val sessionGroupFeedTest by testSuite {
             val mount = launch { feed.observe(focus) { throw it } }
             runCurrent()
             assertTrue(null !in reads.activeGroups)
-            focus.value = SessionGroupFocus(null, 4)
+            focus.value = SessionGroupFocus(null, AgentId(4))
             runCurrent()
             assertTrue(null in reads.activeGroups)
             focus.value = null
             runCurrent()
             assertTrue(null !in reads.activeGroups)
 
-            focus.value = SessionGroupFocus(null, 4)
+            focus.value = SessionGroupFocus(null, AgentId(4))
             runCurrent()
             mount.cancelAndJoin()
             assertTrue(null in feed.state.value.pages)
@@ -163,7 +164,7 @@ val sessionGroupFeedTest by testSuite {
             reads.archiveOnly += "/recent"
             val feed = SessionGroupFeed(reads)
             // Even a focused group must not be subscribed while hidden.
-            val focus = MutableStateFlow<SessionGroupFocus?>(SessionGroupFocus("/recent", 42))
+            val focus = MutableStateFlow<SessionGroupFocus?>(SessionGroupFocus("/recent", AgentId(42)))
             val mount = launch { feed.observe(focus) { throw it } }
             runCurrent()
             assertEquals(listOf("/previous", "/old", null), feed.state.value.visibleGroups!!.map { it.cwd })
@@ -240,7 +241,7 @@ private class GroupReads : SessionGroupReads {
         val nonce = nonces.getValue(cwd).value
         val archived = cwd in archiveOnly
         val entries = if (archived && !includeArchived) emptyList()
-        else listOf(SessionCatalogEntry(1, "revision $nonce", archived = archived))
+        else listOf(SessionCatalogEntry(AgentId(1), "revision $nonce", archived = archived))
         return SessionGroupPage(cwd, nonce, entries, 0)
     }
 }

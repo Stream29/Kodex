@@ -3,6 +3,7 @@
 package io.github.stream29.kodex.cli.rpc
 
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.toList
@@ -37,11 +38,11 @@ val rpcServicesDescriptorTest by testSuite {
         }
         val services = RpcServices(client)
         assertEquals(0, calls.size)
-        assertEquals(17L, services.runtime.getCacheNonce(41))
-        assertEquals(listOf(17L), services.runtime.getCacheNonceFlow(41).toList())
+        assertEquals(17L, services.runtime.getCacheNonce(AgentId(41)))
+        assertEquals(listOf(17L), services.runtime.getCacheNonceFlow(AgentId(41)).toList())
         assertEquals(calls[0].serviceId, calls[1].serviceId)
         assertEquals(listOf("getCacheNonce", "getCacheNonceFlow"), calls.map { it.callableName })
-        calls.forEach { assertEquals(listOf(41), it.parameters.toList()) }
+        calls.forEach { assertEquals(listOf(AgentId(41)), it.parameters.toList()) }
         assertEquals(
             "AgentRuntimeRpc",
             calls[0].descriptor.fqName.removePrefix("io.github.stream29.kodex.rpc.contract."),

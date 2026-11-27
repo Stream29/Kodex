@@ -2,6 +2,7 @@
 
 package io.github.stream29.kodex.agentstorage.sqlite
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
@@ -26,14 +27,14 @@ import kotlin.time.Instant
  */
 public expect class SqliteAgentStorage(
     connection: SqliteConnection,
-    agentId: Int,
+    agentId: AgentId,
     mutex: Mutex = Mutex(),
     dispatcher: CoroutineDispatcher = Dispatchers.IO,
     requireAccess: () -> Unit = {},
     onHistoryChanged: ((Set<AgentCommitType>?) -> Unit)? = null,
     onSessionGroupsChanged: ((Map<String?, Boolean>) -> Unit)? = null,
 ) : MutableObservableKodexAgentStorage {
-    override val agentId: Int
+    override val agentId: AgentId
     override val cacheNonce: StateFlow<Long>
     override val latestIndexFlow: StateFlow<Int>
 

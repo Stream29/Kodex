@@ -3,6 +3,7 @@
 package io.github.stream29.kodex.agentstorage.cleanmodels.stable
 
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingPlanUpdate
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventArguments
@@ -37,26 +38,77 @@ import kotlin.test.assertTrue
 import kotlin.time.Instant
 
 val agentCommitSerializationTest by testSuite {
+    test("all 32 commit types round-trip wireName, SerialName, and AgentCommitFamily") {
+        assertEquals(32, AgentCommitType.entries.size)
+        val expected = mapOf(
+            AgentCommitType.UserMessage to ("user_message" to AgentCommitFamily.Index),
+            AgentCommitType.AssistantMessageCommentary to ("assistant_message_commentary" to AgentCommitFamily.Index),
+            AgentCommitType.AssistantMessageFinal to ("assistant_message_final" to AgentCommitFamily.Index),
+            AgentCommitType.DeveloperMessage to ("developer_message" to AgentCommitFamily.Index),
+            AgentCommitType.AgentMessage to ("agent_message" to AgentCommitFamily.Index),
+            AgentCommitType.EventAskUser to ("event_ask_user" to AgentCommitFamily.Index),
+            AgentCommitType.EventSchedule to ("event_schedule" to AgentCommitFamily.Index),
+            AgentCommitType.EventTerminalExited to ("event_terminal_exited" to AgentCommitFamily.Work),
+            AgentCommitType.EventSubagentCreated to ("event_subagent_created" to AgentCommitFamily.Index),
+            AgentCommitType.EventSubagentCompleted to ("event_subagent_completed" to AgentCommitFamily.Index),
+            AgentCommitType.ToolCommandExecution to ("tool_command_execution" to AgentCommitFamily.Work),
+            AgentCommitType.ToolAwaitEvent to ("tool_await_event" to AgentCommitFamily.Work),
+            AgentCommitType.ToolPatch to ("tool_patch" to AgentCommitFamily.Work),
+            AgentCommitType.ToolReadMedia to ("tool_read_media" to AgentCommitFamily.Work),
+            AgentCommitType.ToolJson to ("tool_json" to AgentCommitFamily.Work),
+            AgentCommitType.ToolText to ("tool_text" to AgentCommitFamily.Work),
+            AgentCommitType.ToolCustom to ("tool_custom" to AgentCommitFamily.Work),
+            AgentCommitType.ToolInvalidCall to ("tool_invalid_call" to AgentCommitFamily.Work),
+            AgentCommitType.ToolServerSearch to ("tool_server_search" to AgentCommitFamily.Work),
+            AgentCommitType.ToolHostedWebSearch to ("tool_hosted_web_search" to AgentCommitFamily.Work),
+            AgentCommitType.ToolHostedImageGeneration to ("tool_hosted_image_generation" to AgentCommitFamily.Work),
+            AgentCommitType.Reasoning to ("reasoning" to AgentCommitFamily.Work),
+            AgentCommitType.PlanUpdate to ("plan_update" to AgentCommitFamily.Index),
+            AgentCommitType.CompactionReplay to ("compaction_replay" to AgentCommitFamily.Index),
+            AgentCommitType.LlmRequestMetaLegacy to ("llm_request_meta_legacy" to AgentCommitFamily.LlmRequestMeta),
+            AgentCommitType.LlmRequestMetaInitialization to ("llm_request_meta_initialization" to AgentCommitFamily.LlmRequestMeta),
+            AgentCommitType.LlmRequestMetaCompaction to ("llm_request_meta_compaction" to AgentCommitFamily.LlmRequestMeta),
+            AgentCommitType.LlmRequestMetaResponse to ("llm_request_meta_response" to AgentCommitFamily.LlmRequestMeta),
+            AgentCommitType.SettingsSnapshot to ("settings_snapshot" to AgentCommitFamily.Settings),
+            AgentCommitType.UnstableSnapshot to ("unstable_snapshot" to AgentCommitFamily.Unstable),
+            AgentCommitType.SteerSnapshot to ("steer_snapshot" to AgentCommitFamily.Steer),
+            AgentCommitType.AskUserSnapshot to ("ask_user_snapshot" to AgentCommitFamily.AskUser),
+        )
+        assertEquals(AgentCommitType.entries.toSet(), expected.keys)
+        for ((type, spec) in expected) {
+            val (wireName, family) = spec
+            assertEquals(wireName, type.wireName)
+            assertEquals(family, type.family)
+            assertEquals(type, AgentCommitType.fromWireName(wireName))
+            assertEquals("\"$wireName\"", OpenAiJsonCodec.encodeToString(AgentCommitType.serializer(), type))
+            assertEquals(type, OpenAiJsonCodec.decodeFromString(AgentCommitType.serializer(), "\"$wireName\""))
+        }
+        assertFailsWith<IllegalArgumentException> { AgentCommitType.fromWireName("assistant_message") }
+        val unphasedAssistant = StableAssistantMessage(listOf(ContentItem.OutputText("done")), phase = null)
+        assertEquals(AgentCommitType.AssistantMessageFinal, unphasedAssistant.commitType)
+        assertEquals(null, (AgentCommitType.AssistantMessageFinal.decodePayloadJson(unphasedAssistant.encodePayloadJson()) as StableAssistantMessage).phase)
+    }
+
     test("terminal work and steer payloads require a nonblank single-line name") {
         val type = AgentCommitType.EventTerminalExited
         val old = """{"type":"event_terminal_exited","session_id":37,"command":"fixture","exit_code":0"""
         for (suffix in listOf("}", ""","name":null}""")) {
             assertFailsWith<SerializationException> { type.decodePayloadJson(old + suffix) }
-            assertFailsWith<SerializationException> { AgentCommitType.Steer.decodePayloadJson("[${old + suffix}]") }
+            assertFailsWith<SerializationException> { AgentCommitType.SteerSnapshot.decodePayloadJson("[${old + suffix}]") }
         }
         for (name in listOf("", "  ", "Run\nfixture")) {
             val invalid = old + ""","name":${JsonPrimitive(name)}}"""
             assertFailsWith<IllegalArgumentException> { type.decodePayloadJson(invalid) }
-            assertFailsWith<IllegalArgumentException> { AgentCommitType.Steer.decodePayloadJson("[$invalid]") }
+            assertFailsWith<IllegalArgumentException> { AgentCommitType.SteerSnapshot.decodePayloadJson("[$invalid]") }
         }
         val input = old + ""","name":"Run fixture"}"""
         val terminal = StableTerminalExitedEvent(37, name = "Run fixture", command = "fixture", exitCode = 0)
         val queued = SteerSnapshot(listOf(terminal))
         assertEquals(terminal, type.decodePayloadJson(input))
-        assertEquals(queued, AgentCommitType.Steer.decodePayloadJson("[$input]"))
+        assertEquals(queued, AgentCommitType.SteerSnapshot.decodePayloadJson("[$input]"))
         assertEquals(terminal, type.decodePayloadJson(terminal.encodePayloadJson()))
-        assertEquals(queued, AgentCommitType.Steer.decodePayloadJson(queued.encodePayloadJson()))
-        assertEquals("work", type.legacyTimelineName)
+        assertEquals(queued, AgentCommitType.SteerSnapshot.decodePayloadJson(queued.encodePayloadJson()))
+        assertEquals(AgentCommitFamily.Work, type.family)
         assertEquals(false, type in AgentCommitType.IndexTypes)
         assertEquals(true, type in AgentCommitType.WorkTypes)
         assertEquals(emptySet(), AgentCommitType.IndexTypes.intersect(AgentCommitType.WorkTypes))
@@ -125,11 +177,11 @@ val agentCommitSerializationTest by testSuite {
 
     test("stored settings use only the canonical name") {
         val oldJson = """{"model":"test-model","threadName":"old"}"""
-        val legacy = AgentCommitType.Settings.decodePayloadJson(oldJson) as KodexAgentSettings
+        val legacy = AgentCommitType.SettingsSnapshot.decodePayloadJson(oldJson) as KodexAgentSettings
         assertEquals("", legacy.name)
         assertEquals(
             "new",
-            (AgentCommitType.Settings.decodePayloadJson(
+            (AgentCommitType.SettingsSnapshot.decodePayloadJson(
                 """{"model":"test-model","name":"new","threadName":"old"}""",
             ) as KodexAgentSettings).name,
         )
@@ -210,7 +262,7 @@ val agentCommitSerializationTest by testSuite {
         )
         val commits: List<AgentCommit> = listOf(
             StableUserMessage(listOf(ContentItem.InputText("hi"))),
-            StableAskUserEvent(askId = 1, arguments = sampleArgs, response = sampleResponse),
+            StableAskUserEvent(askId = AskId(1), arguments = sampleArgs, response = sampleResponse),
             StableScheduleEvent(scheduleId = 9L, description = "nightly check"),
             StableTerminalExitedEvent(sessionId = 4, name = "server", command = "./run.sh", exitCode = 0),
             StableAssistantMessage(listOf(ContentItem.OutputText("plan")), phase = MessagePhase.Commentary),
@@ -235,7 +287,7 @@ val agentCommitSerializationTest by testSuite {
             AskUserSnapshot(
                 listOf(
                     AskUserEntry(
-                        askId = 1,
+                        askId = AskId(1),
                         questions = sampleArgs,
                         answer = AskUserAnswer(sampleResponse, Instant.parse("2026-11-15T10:01:00Z")),
                         createdAt = Instant.parse("2026-11-15T10:00:00Z"),

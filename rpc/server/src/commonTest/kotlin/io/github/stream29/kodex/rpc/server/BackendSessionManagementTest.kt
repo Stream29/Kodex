@@ -12,6 +12,7 @@ import io.github.stream29.kodex.agentsession.sqlite.SqliteKodexSessionRepository
 import io.github.stream29.kodex.agentsession.test.testKodexAgentDependencies
 import io.github.stream29.kodex.agentstate.contract.KodexAgentStateValue
 import io.github.stream29.kodex.agentstate.contract.forcedCompact
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContextCompaction
@@ -68,7 +69,7 @@ val backendSessionManagementTest by testSuite(compartment = { TestCompartment.Re
             assertEquals(previous.requestUserInputMode, fresh.requestUserInputMode)
             assertEquals(directory, fresh.cwd)
             assertEquals(ServiceTier.Default, fresh.serviceTier)
-            assertEquals("Session ${copied.sessionId}", fresh.name)
+            assertEquals("Session ${copied.rootAgentId}", fresh.name)
             assertNotEquals(previous.windowId, fresh.windowId)
             assertNotEquals(previous.turnId, fresh.turnId)
             assertEquals(0, runtime.getLatestIndex(copied.rootAgentId))
@@ -79,8 +80,8 @@ val backendSessionManagementTest by testSuite(compartment = { TestCompartment.Re
             val unchanged = repository.list()
             val request = SessionSpawnRequest(directory.toString(), source = SessionSpawnSource(source.rootAgentId, "other-backend"))
             assertEquals(SessionSpawnResult.Rejected(SessionSpawnRejection.InvalidSource), management.spawnSession(request) { emptyList() })
-            repository.closeSession(source.sessionId)
-            repository.open(source.sessionId)
+            repository.closeSession(source.rootAgentId)
+            repository.open(source.rootAgentId)
             assertEquals(SessionSpawnResult.Rejected(SessionSpawnRejection.InvalidSource),
                 management.spawnSession(request.copy(source = SessionSpawnSource(source.rootAgentId, source.invocationId))) { emptyList() })
             assertEquals(unchanged, repository.list())
@@ -100,7 +101,7 @@ val backendSessionManagementTest by testSuite(compartment = { TestCompartment.Re
             assertEquals(emptyList(), management.getSessionCatalog(false))
             val index = repository.create()
             val row = management.getSessionCatalog(false).single()
-            assertEquals(index, row.sessionIndex)
+            assertEquals(index, row.rootAgentId)
             assertNull(row.name)
             assertNull(row.createdAt)
             assertNull(row.updatedAt)
@@ -145,7 +146,7 @@ val backendSessionManagementTest by testSuite(compartment = { TestCompartment.Re
                 repository.openSessions.value.getValue(first).storage
                     .getCommitAtOrBefore(Int.MAX_VALUE, AgentCommitType.IndexTypes),
             )
-            val row = management.getSessionCatalog(false).single { it.sessionIndex == first }
+            val row = management.getSessionCatalog(false).single { it.rootAgentId == first }
             assertNotNull(row.createdAt)
             assertEquals(row.createdAt, row.updatedAt)
             assertTrue(row.isActive)
@@ -174,7 +175,7 @@ val backendSessionManagementTest by testSuite(compartment = { TestCompartment.Re
                 }
             }
             val entries = management.getSessionCatalog(false)
-            assertEquals(listOf(b, a), entries.take(2).map { it.sessionIndex })
+            assertEquals(listOf(b, a), entries.take(2).map { it.rootAgentId })
             entries.take(2).forEach {
                 assertNotNull(it.createdAt)
                 assertNotEquals(timestamp, it.createdAt)
@@ -198,15 +199,27 @@ val backendSessionManagementTest by testSuite(compartment = { TestCompartment.Re
             management.unarchiveSession(index)
             management.unarchiveSession(index)
             assertFalse(management.getSessionCatalog(false).single().archived)
-            assertFailsWith<SessionNotFound> { management.archiveSession(index + 999) }
-            assertFailsWith<SessionNotFound> { management.unarchiveSession(index + 999) }
+            assertFailsWith<SessionNotFound> { management.archiveSession(AgentId(index.value + 999)) }
+            assertFailsWith<SessionNotFound> { management.unarchiveSession(AgentId(index.value + 999)) }
+        }
+    }
+
+    test("session management operations reject child AgentId without mutating root or child") {
+        runtimeFixture { repository, rootId, _ ->
+            val sqlite = repository as SqliteKodexSessionRepository
+            val management = testSessionManagement(repository)
+            val child = sqlite.createChild(rootId)
+            assertFailsWith<SessionNotFound> { management.archiveSession(child.agentId) }
+            assertFailsWith<SessionNotFound> { management.unarchiveSession(child.agentId) }
+            assertFailsWith<SessionNotFound> { management.deleteSession(child.agentId) }
+            assertFalse(management.getSessionCatalog(false).single().archived)
+            assertEquals(child, sqlite.getAgentRecord(child.agentId))
         }
     }
 
     test("history fork preserves source and inherited identity but appends a fresh current turn") {
-        runtimeFixture { repository, index, runtime ->
+        runtimeFixture { repository, agentId, runtime ->
             val management = testSessionManagement(repository, { error("Fork must not read global defaults") })
-            val agentId = repository.getRootAgentId(index)
             val session = repository.openSessions.value.getValue(agentId)
             session.runtime.appendUserMessage(listOf(ContentItem.InputText("keep")))
             val boundarySettings = session.storage.getSettingsAt(1)
@@ -214,7 +227,7 @@ val backendSessionManagementTest by testSuite(compartment = { TestCompartment.Re
             val source = session.storage as ObservableKodexAgentStorage
             val nonce = source.cacheNonce.value
             val fork = management.forkAgentHistory(agentId, 2, nonce)
-            assertFalse(management.getSessionCatalog(false).single { it.sessionIndex == fork }.isActive)
+            assertFalse(management.getSessionCatalog(false).single { it.rootAgentId == fork }.isActive)
             val target = repository.open(fork).storage
             assertEquals(
                 source.getCommitExact(1, AgentCommitType.IndexTypes)?.commit,
@@ -234,11 +247,10 @@ val backendSessionManagementTest by testSuite(compartment = { TestCompartment.Re
     }
 
     test("both Agent fork paths drop child creation rows including a source tail") {
-        runtimeFixture { repository, index, _ ->
+        runtimeFixture { repository, agentId, _ ->
             val sqlite = repository as SqliteKodexSessionRepository
             val management = testSessionManagement(repository)
-            val session = sqlite.open(index)
-            val agentId = sqlite.getRootAgentId(index)
+            val session = sqlite.open(agentId)
             val child = sqlite.createChild(agentId)
             val notice = StableSubagentCreatedEvent(child.agentId)
             session.runtime.appendUserMessage(listOf(ContentItem.InputText("before")))
@@ -280,10 +292,9 @@ val backendSessionManagementTest by testSuite(compartment = { TestCompartment.Re
                 RemoteCompactionV2Response(ResponseItem.Compaction(encryptedContent = "recompacted"), null)
             }
         }
-        runtimeFixture(client) { repository, index, _ ->
+        runtimeFixture(client) { repository, agentId, _ ->
             val management = testSessionManagement(repository)
-            val source = repository.open(index)
-            val agentId = repository.getRootAgentId(index)
+            val source = repository.open(agentId)
             val dropped = source.runtime.appendUserMessage(listOf(ContentItem.InputText("old raw message")))
             val ask = source.runtime.createAskUser(
                 RequestUserInputArgs(listOf(RequestUserInputQuestion(id = "question", header = "H", question = "Continue?"))),
@@ -316,8 +327,7 @@ val backendSessionManagementTest by testSuite(compartment = { TestCompartment.Re
             assertEquals("window-1", target.storage.getSettingsAt(target.storage.latestIndex()).windowId)
             assertEquals(KodexAgentStateValue.Empty, target.runtime.state.value)
             assertEquals(listOf(ask), target.storage.getAskUsersAt(one))
-            val forkId = repository.getRootAgentId(fork)
-            val refork = repository.open(management.forkAgent(forkId))
+            val refork = repository.open(management.forkAgent(fork))
             assertEquals(KodexAgentStateValue.Empty, refork.runtime.state.value)
             assertEquals(listOf(ask), refork.storage.getAskUsersAt(one))
 
@@ -325,7 +335,7 @@ val backendSessionManagementTest by testSuite(compartment = { TestCompartment.Re
             target.runtime.resume()
             assertEquals(KodexAgentStateValue.AssistantMessage, target.runtime.state.value)
             val compactedAgain = target.runtime.forcedCompact()
-            val recompactedFork = repository.open(management.forkAgent(forkId))
+            val recompactedFork = repository.open(management.forkAgent(fork))
             assertEquals(KodexAgentStateValue.Empty, recompactedFork.runtime.state.value)
             assertNull(recompactedFork.storage.getCommitExact(one, AgentCommitType.IndexTypes))
             assertEquals("recompacted", (recompactedFork.storage.getCommitExact(compactedAgain, AgentCommitType.IndexTypes)?.commit as StableContextCompaction).encryptedContent)
@@ -348,32 +358,29 @@ val backendSessionManagementTest by testSuite(compartment = { TestCompartment.Re
     }
 
     test("history admission rejects stale or invalid boundaries without creating targets") {
-        runtimeFixture { repository, index, runtime ->
+        runtimeFixture { repository, agentId, runtime ->
             val management = testSessionManagement(repository)
-            val agentId = repository.getRootAgentId(index)
             val nonce = runtime.getCacheNonce(agentId)
             assertFailsWith<CacheNonceMismatch> { management.forkAgentHistory(agentId, 1, nonce xor 1) }
             assertFailsWith<IllegalArgumentException> { management.forkAgentHistory(agentId, 0, nonce) }
             assertFailsWith<IllegalArgumentException> { management.forkAgentHistory(agentId, 2, nonce) }
-            assertEquals(listOf(index), repository.entries.value)
-            repository.closeSession(index)
+            assertEquals(listOf(agentId), repository.entries.value)
+            repository.closeSession(agentId)
             assertFailsWith<AgentNotActive> { management.forkAgentHistory(agentId, 1, nonce) }
-            assertFailsWith<AgentNotFound> { management.forkAgent(agentId + 999) }
-            assertFailsWith<AgentNotFound> { management.forkAgentHistory(agentId + 999, 1, nonce) }
-            assertEquals(nonce, repository.open(index).storage.cacheNonce())
-            assertEquals(listOf(index), repository.entries.value)
+            assertFailsWith<AgentNotFound> { management.forkAgent(AgentId(agentId.value + 999)) }
+            assertFailsWith<AgentNotFound> { management.forkAgentHistory(AgentId(agentId.value + 999), 1, nonce) }
+            assertEquals(nonce, repository.open(agentId).storage.cacheNonce())
+            assertEquals(listOf(agentId), repository.entries.value)
         }
     }
 
-    test("exact child fork ignores a same-numbered Session and does not clone any descendants") {
-        runtimeFixture { repository, index, _ ->
+    test("exact child fork allocates a distinct root Session and does not clone any descendants") {
+        runtimeFixture { repository, root, _ ->
             val sqlite = repository as SqliteKodexSessionRepository
             val management = testSessionManagement(repository)
-            val root = repository.getRootAgentId(index)
             val child = sqlite.createChild(root)
-            val sameNumberedSession = management.createSession(Path("."))
-            assertEquals(child.agentId, sameNumberedSession)
-            assertNotEquals(child.agentId, repository.getRootAgentId(sameNumberedSession))
+            val unrelatedSession = management.createSession(Path("."))
+            assertNotEquals(child.agentId, unrelatedSession)
             val grandchild = sqlite.createChild(child.agentId)
             val source = checkNotNull(sqlite.openAgent(child.agentId))
             val initial = KodexAgentSettings(model = OpenAiModelId("child-model"), name = "Child title", cwd = Path("/child"))
@@ -384,10 +391,9 @@ val backendSessionManagementTest by testSuite(compartment = { TestCompartment.Re
             val nonce = source.storage.cacheNonce.value
 
             for (fork in listOf(management.forkAgent(child.agentId), management.forkAgentHistory(child.agentId, childSpawn, nonce))) {
-                val targetId = repository.getRootAgentId(fork)
                 val target = repository.open(fork).storage
-                val record = assertNotNull(repository.getAgentRecord(targetId))
-                assertEquals(fork, record.sessionId)
+                val record = assertNotNull(repository.getAgentRecord(fork))
+                assertEquals(fork, record.rootAgentId)
                 assertNull(record.parentAgentId)
                 assertFalse(record.completed)
                 assertEquals(initial.model, target.getSettingsAt(0).model)
@@ -404,43 +410,41 @@ val backendSessionManagementTest by testSuite(compartment = { TestCompartment.Re
     }
 
     test("fork rejects an uninitialized exact child before allocating a Session") {
-        runtimeFixture { repository, index, _ ->
+        runtimeFixture { repository, root, _ ->
             val management = testSessionManagement(repository)
-            val child = (repository as SqliteKodexSessionRepository).createChild(repository.getRootAgentId(index))
+            val child = (repository as SqliteKodexSessionRepository).createChild(root)
             assertFailsWith<IllegalArgumentException> { management.forkAgent(child.agentId) }
             val active = checkNotNull(repository.openAgent(child.agentId))
             assertFailsWith<IllegalArgumentException> {
                 management.forkAgentHistory(child.agentId, 1, active.storage.cacheNonce.value)
             }
-            assertEquals(listOf(index), repository.list())
+            assertEquals(listOf(root), repository.list())
             assertEquals(-1, active.storage.latestIndex())
         }
     }
 
     test("fork cleans its target when opening it to update the title fails") {
-        runtimeFixture { original, index, _ ->
-            val agentId = original.getRootAgentId(index)
+        runtimeFixture { original, agentId, _ ->
             val source = original.openSessions.value.getValue(agentId)
             val before = source.storage.getCommitsIn(0..source.storage.latestIndex())
             val failingRepository = object : KodexSessionRepository by original {
-                override suspend fun open(entryIndex: Int): KodexAgentSession = error("Injected fork target open failure.")
+                override suspend fun open(rootAgentId: AgentId): KodexAgentSession = error("Injected fork target open failure.")
             }
             val failure = assertFailsWith<IllegalStateException> { testSessionManagement(failingRepository).forkAgent(agentId) }
             assertEquals("Injected fork target open failure.", failure.message)
-            assertEquals(listOf(index), original.list())
+            assertEquals(listOf(agentId), original.list())
             assertSame(source, original.openSessions.value[agentId])
             assertEquals(before, source.storage.getCommitsIn(0..source.storage.latestIndex()))
         }
     }
 
     test("cancelling the fork waiter does not revoke accepted work") {
-        runtimeFixture { original, index, _ ->
-            val agentId = original.getRootAgentId(index)
+        runtimeFixture { original, agentId, _ ->
             val copied = CompletableDeferred<Unit>()
             val release = CompletableDeferred<Unit>()
             val delayingRepository = object : KodexSessionRepository by original {
                 override suspend fun createAgentFork(
-                    sourceAgentId: Int,
+                    sourceAgentId: AgentId,
                     expectedOwner: KodexAgentSession?,
                     untilExclusive: Int?,
                 ): AgentForkCopy? {
@@ -456,8 +460,8 @@ val backendSessionManagementTest by testSuite(compartment = { TestCompartment.Re
                 copied.await()
                 caller.cancelAndJoin()
                 release.complete(Unit)
-                val target = management.getSessionCatalog(false).single { it.sessionIndex != index }
-                assertEquals("[fork] Session $index", target.name)
+                val target = management.getSessionCatalog(false).single { it.rootAgentId != agentId }
+                assertEquals("[fork] Session $agentId", target.name)
                 assertFalse(target.isActive)
             } finally {
                 release.complete(Unit)
@@ -466,18 +470,17 @@ val backendSessionManagementTest by testSuite(compartment = { TestCompartment.Re
     }
 
     test("current fork leaves an inactive archived source and its new Session closed") {
-        runtimeFixture { repository, index, _ ->
+        runtimeFixture { repository, agentId, _ ->
             val management = testSessionManagement(repository, { error("Fork must not read global defaults") })
-            val agentId = repository.getRootAgentId(index)
             repository.openSessions.value.getValue(agentId).runtime.appendUserMessage(listOf(ContentItem.InputText("history")))
-            management.archiveSession(index)
-            repository.closeSession(index)
+            management.archiveSession(agentId)
+            repository.closeSession(agentId)
             val fork = management.forkAgent(agentId)
             val entries = management.getSessionCatalog(true)
             assertEquals(2, entries.size)
             assertTrue(entries.none { it.isActive })
-            assertTrue(entries.single { it.sessionIndex == index }.archived)
-            assertFalse(entries.single { it.sessionIndex == fork }.archived)
+            assertTrue(entries.single { it.rootAgentId == agentId }.archived)
+            assertFalse(entries.single { it.rootAgentId == fork }.archived)
             assertNotNull(repository.open(fork).storage.getCommitExact(1, AgentCommitType.IndexTypes))
         }
     }
@@ -493,9 +496,8 @@ val backendSessionManagementTest by testSuite(compartment = { TestCompartment.Re
                     }
                 }
             },
-        ) { repository, index, runtime ->
+        ) { repository, agentId, runtime ->
             val management = testSessionManagement(repository)
-            val agentId = repository.getRootAgentId(index)
             repository.openSessions.value.getValue(agentId).runtime.appendUserMessage(listOf(ContentItem.InputText("run")))
             val waiter = async { runtime.resume(agentId) }
             entered.await()
@@ -503,10 +505,10 @@ val backendSessionManagementTest by testSuite(compartment = { TestCompartment.Re
             assertTrue(management.getSessionCatalog(false).single().running)
             assertFailsWith<IllegalArgumentException> { management.forkAgent(agentId) }
             assertFailsWith<IllegalArgumentException> { management.forkAgentHistory(agentId, 1, runtime.getCacheNonce(agentId)) }
-            assertTrue(management.deleteSession(index))
+            assertTrue(management.deleteSession(agentId))
             assertEquals(emptyList(), management.getSessionCatalog(false))
-            assertFalse(management.deleteSession(index))
-            assertEquals(index, management.createSession(Path(".")))
+            assertFalse(management.deleteSession(agentId))
+            assertNotEquals(agentId, management.createSession(Path(".")))
         }
     }
 
@@ -517,7 +519,7 @@ val backendSessionManagementTest by testSuite(compartment = { TestCompartment.Re
             assertFailsWith<IllegalStateException> {
                 error("separate submission failed")
             }
-            assertTrue(management.getSessionCatalog(false).any { it.sessionIndex == created })
+            assertTrue(management.getSessionCatalog(false).any { it.rootAgentId == created })
             assertEquals(1, repository.openSessions.value.getValue(created).runtime.appendUserMessage(listOf(ContentItem.InputText("retry draft"))))
         }
     }
@@ -527,7 +529,7 @@ val backendSessionManagementTest by testSuite(compartment = { TestCompartment.Re
             val original = InMemoryKodexSessionRepository(testKodexAgentDependencies())
             try {
                 val failingRepository = object : KodexSessionRepository by original {
-                    override suspend fun open(entryIndex: Int): KodexAgentSession = error("load failed")
+                    override suspend fun open(rootAgentId: AgentId): KodexAgentSession = error("load failed")
                 }
                 val management = testSessionManagement(failingRepository)
                 val failure = assertFailsWith<IllegalStateException> {
@@ -548,8 +550,8 @@ val backendSessionManagementTest by testSuite(compartment = { TestCompartment.Re
             val original = InMemoryKodexSessionRepository(testKodexAgentDependencies())
             try {
                 val delayedRepository = object : KodexSessionRepository by original {
-                    override suspend fun open(entryIndex: Int): KodexAgentSession {
-                        val session = original.open(entryIndex)
+                    override suspend fun open(rootAgentId: AgentId): KodexAgentSession {
+                        val session = original.open(rootAgentId)
                         opened.complete(session)
                         release.await()
                         return session

@@ -2,6 +2,7 @@
 
 package io.github.stream29.kodex.agentstorage.inmemory
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
@@ -15,9 +16,9 @@ import kotlin.time.Instant
  */
 public expect class InMemoryKodexAgentStorage(
     initialSettings: KodexAgentSettings,
-    agentId: Int? = null,
+    agentId: AgentId? = null,
 ) : MutableObservableKodexAgentStorage {
-    override val agentId: Int?
+    override val agentId: AgentId?
     override val cacheNonce: StateFlow<Long>
     override val latestIndexFlow: StateFlow<Int>
 
@@ -42,9 +43,9 @@ public expect class InMemoryKodexAgentStorage(
 
     public companion object {
         /** Creates the uninitialized storage backing a freshly spawned AgentSession. */
-        public fun empty(agentId: Int? = null): InMemoryKodexAgentStorage
+        public fun empty(agentId: AgentId? = null): InMemoryKodexAgentStorage
 
         /** Creates storage from existing batches, preserving their original sparse indices. */
-        public fun importCommits(agentId: Int?, commits: List<IndexedAgentCommit>): InMemoryKodexAgentStorage
+        public fun importCommits(agentId: AgentId?, commits: List<IndexedAgentCommit>): InMemoryKodexAgentStorage
     }
 }

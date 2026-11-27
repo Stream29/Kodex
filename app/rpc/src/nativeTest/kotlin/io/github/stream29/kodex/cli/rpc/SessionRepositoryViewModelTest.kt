@@ -26,11 +26,11 @@ val sessionRepositoryViewModelTest by testSuite {
                 val otherIndex = services.global.createSession(home)
                 catalog.refresh()
                 assertEquals(2, assertIs<SessionCatalogState.Loaded>(catalog.state.value).sessions.size)
-                val otherEntry = catalog.state.value.sessions.single { it.sessionIndex == otherIndex }
+                val otherEntry = catalog.state.value.sessions.single { it.rootAgentId == otherIndex }
                 assertTrue(requireNotNull(catalog.requestDelete(otherEntry)).viewModel.delete())
             } finally { catalog.close() }
             // Disposal never closes the backend repository.
-            assertEquals(listOf(index), services.global.getSessionCatalog(true).map { it.sessionIndex })
+            assertEquals(listOf(index), services.global.getSessionCatalog(true).map { it.rootAgentId })
         }
     }
     test("catalog delegates delete confirmation exactly once to the application callback") {
@@ -43,7 +43,7 @@ val sessionRepositoryViewModelTest by testSuite {
             }))
             try {
                 catalog.refresh()
-                val entry = catalog.state.value.sessions.single { it.sessionIndex == index }
+                val entry = catalog.state.value.sessions.single { it.rootAgentId == index }
                 assertTrue(requireNotNull(catalog.requestDelete(entry)).viewModel.delete())
                 assertEquals(1, calls)
                 assertTrue(assertIs<SessionCatalogState.Loaded>(catalog.state.value).sessions.isEmpty())

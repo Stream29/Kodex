@@ -1,6 +1,7 @@
 package io.github.stream29.kodex.cli.app
 
 import androidx.compose.runtime.*
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
 import io.github.stream29.kodex.app.agent.contract.AgentHistoryActionState
@@ -19,11 +20,11 @@ import kotlin.coroutines.coroutineContext
 import kotlin.time.Instant
 
 public actual fun applicationTabMenuEntries(
-    sessionIndex: Int, createdAt: String?, updatedAt: String?,
+    rootAgentId: AgentId, createdAt: String?, updatedAt: String?,
     onRename: () -> Unit, onClose: () -> Unit, onCloseAndArchive: () -> Unit, onDelete: () -> Unit,
 ): List<ApplicationMenuEntry> = listOf(
     ApplicationMenuEntry.Information("session-index-information", buildList {
-        add("Session #$sessionIndex")
+        add("Session #$rootAgentId")
         createdAt?.let { add("Created at: $it") }
         updatedAt?.let { add("Updated at: $it") }
     }),
@@ -82,7 +83,7 @@ public actual fun ApplicationTabMenuContent(
             val created = rememberApplicationMenuTimestamp(current) { root.readCreatedAt() }
             val updated = rememberApplicationMenuTimestamp(current) { root.readUpdatedAt() }
             applicationTabMenuEntries(
-                root.sessionIndex, created, updated,
+                root.rootAgentId, created, updated,
                 onRename = { onRename(current) }, onClose = { onClose(current) },
                 onCloseAndArchive = { onCloseAndArchive(current) }, onDelete = { onDelete(current) },
             )

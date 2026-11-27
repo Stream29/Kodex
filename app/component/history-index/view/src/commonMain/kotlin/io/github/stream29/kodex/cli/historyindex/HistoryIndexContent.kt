@@ -189,7 +189,6 @@ private val HistoryIndexEntryKind.displayName: String
     get() = when (this) {
         HistoryIndexEntryKind.CompactionPoint -> "Compaction point"
         HistoryIndexEntryKind.UserMessage -> "User message"
-        HistoryIndexEntryKind.AssistantMessage -> "Assistant message"
         HistoryIndexEntryKind.AssistantCommentary -> "Assistant commentary"
         HistoryIndexEntryKind.AssistantFinal -> "Assistant final"
         HistoryIndexEntryKind.DeveloperMessage -> "Developer message"

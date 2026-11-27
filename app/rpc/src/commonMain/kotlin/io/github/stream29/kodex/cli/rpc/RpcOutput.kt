@@ -1,6 +1,7 @@
 package io.github.stream29.kodex.cli.rpc
 
 import io.github.stream29.kodex.agentstate.contract.KodexAgentStateValue
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.openai.ResponsesStreamEvent
 import io.github.stream29.kodex.rpc.contract.AgentRuntimeRpc
 import io.github.stream29.kodex.rpc.models.AgentStateValue
@@ -19,7 +20,7 @@ import kotlinx.coroutines.launch
 
 /** One remote collector and one complete replay per active output, independent of history reads. */
 internal fun CoroutineScope.projectOutput(
-    index: Int,
+    agentId: AgentId,
     runtime: AgentRuntimeRpc,
     state: StateFlow<AgentStateValue>,
 ): StateFlow<KodexAgentStateValue> {
@@ -41,7 +42,7 @@ internal fun CoroutineScope.projectOutput(
                         val capturedEvents = events
                         launch {
                             try {
-                                runtime.currentFlow(index, capturedNonce).collect(capturedEvents::emit)
+                                runtime.currentFlow(agentId, capturedNonce).collect(capturedEvents::emit)
                             } catch (_: NoMatchException) {
                                 // Only a new state can supersede this expired reference.
                             }

@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.agentstorage.cleanmodels.stable
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.MessageRole
 import io.github.stream29.kodex.openai.ResponseItem
@@ -21,7 +22,7 @@ import kotlinx.serialization.Serializable
 @SerialName("event_ask_user")
 public data class StableAskUserEvent(
     @SerialName("ask_id")
-    public val askId: Int,
+    public val askId: AskId,
     public val arguments: RequestUserInputArgs,
     public val response: RequestUserInputResponse,
 ) : CompactionRetainedItem, AgentCommit.Steerable {

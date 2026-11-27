@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.agentstorage.contract.ext
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionRetainedItem
@@ -59,13 +60,13 @@ public expect suspend fun MutableKodexAgentStorage.createAskUser(
  * @throws IllegalStateException if [askId] has already been answered.
  */
 public expect suspend fun MutableKodexAgentStorage.answerAskUser(
-    askId: Int,
+    askId: AskId,
     response: RequestUserInputResponse,
     timestamp: Instant = Clock.System.now(),
 ): AskUserEntry
 
 /** Thrown before modifying either ask or steer history. */
-public class AskUserEntryNotFound(askId: Int) : IllegalArgumentException("Unknown ask_user askId: $askId")
+public class AskUserEntryNotFound(askId: AskId) : IllegalArgumentException("Unknown ask_user askId: $askId")
 
 /** Thrown before modifying either ask or steer history. */
-public class AskUserAlreadyAnswered(askId: Int) : IllegalStateException("ask_user #$askId has already been answered.")
+public class AskUserAlreadyAnswered(askId: AskId) : IllegalStateException("ask_user #$askId has already been answered.")

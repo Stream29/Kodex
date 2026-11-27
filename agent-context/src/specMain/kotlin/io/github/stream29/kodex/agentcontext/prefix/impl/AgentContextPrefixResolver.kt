@@ -4,6 +4,7 @@ package io.github.stream29.kodex.agentcontext.prefix.impl
 
 import io.github.stream29.kodex.agentcontext.contract.AgentContextSettings
 import io.github.stream29.kodex.agentcontext.prefix.contract.AgentContextPrefix
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import kotlinx.coroutines.flow.StateFlow
 
@@ -18,5 +19,5 @@ public expect class AgentContextPrefixResolver(
     contextSettings: StateFlow<AgentContextSettings>,
 ) {
     /** Captures global state and resolves Agent-specific context for [settings]. */
-    public suspend fun resolve(settings: KodexAgentSettings, agentId: Int?): AgentContextPrefix
+    public suspend fun resolve(settings: KodexAgentSettings, agentId: AgentId?): AgentContextPrefix
 }

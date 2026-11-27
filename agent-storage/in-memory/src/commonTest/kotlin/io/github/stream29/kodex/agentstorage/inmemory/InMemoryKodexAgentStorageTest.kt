@@ -1,6 +1,7 @@
 package io.github.stream29.kodex.agentstorage.inmemory
 
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
@@ -243,7 +244,7 @@ val inMemoryKodexAgentStorageTest by testSuite {
             ),
         )
         val created = storage.createAskUser(questions, timestamp(1))
-        assertEquals(1, created.askId)
+        assertEquals(AskId(1), created.askId)
         assertNull(created.answer)
         assertEquals(listOf(created), storage.getAskUsersAt(storage.latestIndex()))
 
@@ -257,7 +258,7 @@ val inMemoryKodexAgentStorageTest by testSuite {
         assertEquals(
             listOf(
                 StableAskUserEvent(
-                    askId = 1,
+                    askId = AskId(1),
                     arguments = questions,
                     response = response,
                 ),
@@ -269,7 +270,7 @@ val inMemoryKodexAgentStorageTest by testSuite {
             storage.answerAskUser(created.askId, response, timestamp(3))
         }
         assertFailsWith<IllegalArgumentException> {
-            storage.answerAskUser(999, response, timestamp(3))
+            storage.answerAskUser(AskId(999), response, timestamp(3))
         }
 
         val consumed = storage.consumeSteer()

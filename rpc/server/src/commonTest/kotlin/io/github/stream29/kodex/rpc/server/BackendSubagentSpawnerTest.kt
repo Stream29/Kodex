@@ -60,7 +60,7 @@ val backendSubagentSpawnerTest by testSuite(compartment = { TestCompartment.Real
             )))
             assertEquals(rootId, child.parentAgentId)
             assertEquals(child.agentId, grandchild.parentAgentId)
-            assertEquals(child.sessionId, grandchild.sessionId)
+            assertEquals(child.rootAgentId, grandchild.rootAgentId)
             assertNotEquals(root.runtime.invocationId, childOwner.runtime.invocationId)
             for ((id, task) in listOf(child.agentId to "first-task", grandchild.agentId to "second-task")) {
                 rpc.getRunningTurnFlow(id).first { it }
@@ -108,7 +108,7 @@ val backendSubagentSpawnerTest by testSuite(compartment = { TestCompartment.Real
                 assertEquals(stage, result.stage)
                 assertEquals(rootId, result.parentAgentId)
                 val stored = assertNotNull(repo.getAgentRecord(result.agentId))
-                assertEquals(result.sessionId, stored.sessionId)
+                assertEquals(result.rootAgentId, stored.rootAgentId)
                 assertEquals(rootId, stored.parentAgentId)
                 assertEquals(stage == SubagentSpawnStage.Submit, submitCalled)
             }

@@ -5,6 +5,7 @@ package io.github.stream29.kodex.agentschedule.sqlite
 
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRecord
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRepository
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.utils.mq.MqBroker
 import io.github.stream29.kodex.utils.sqlite.SqliteConnection
 import kotlinx.coroutines.CoroutineDispatcher
@@ -21,29 +22,29 @@ import kotlin.time.Instant
 public expect class SqliteScheduleRepository : ScheduleRepository {
     override val nextTriggerAt: StateFlow<Instant?>
     override suspend fun create(
-        agentId: Int,
+        agentId: AgentId,
         triggerAt: Instant,
         cron: String?,
         description: String,
         createdAt: Instant,
     ): ScheduleRecord
 
-    override suspend fun list(agentId: Int): List<ScheduleRecord>
+    override suspend fun list(agentId: AgentId): List<ScheduleRecord>
     override suspend fun listDue(now: Instant): List<ScheduleRecord>
     override suspend fun advance(scheduleId: Long, nextTriggerAt: Instant): Boolean
     override suspend fun delete(scheduleId: Long): Boolean
 
     /**
-     * Deletes schedules targeting [sessionId] or any child `agents` row belonging to [sessionId]
+     * Deletes schedules targeting [rootAgentId] or any child `agents` row belonging to [rootAgentId]
      * inside an already-open transaction on the shared `kodex.db` connection while holding the
-     * shared database [Mutex] on the connection's dispatcher (before `DELETE FROM sessions`
-     * cascades `agents`).
+     * shared database [Mutex] on the connection's dispatcher (before `DELETE FROM agents`
+     * cascades the subtree).
      *
      * Returns an after-commit callback that updates local [nextTriggerAt] and publishes
      * `schedules` when at least one schedule was deleted (or a no-op otherwise). Call it only
      * after the enclosing transaction commits, never on rollback.
      */
-    public fun deleteForSessionInTransaction(sessionId: Int): () -> Unit
+    public fun deleteForSessionInTransaction(rootAgentId: AgentId): () -> Unit
 }
 
 /**

@@ -406,7 +406,7 @@ val kodexAgentCompactionRuntimeTest by testSuite {
                     encryptedContent = compaction.encryptedContent,
                     retainedItems = listOf(StableUserMessage(user.content)),
                 ),
-                storage.getCommitAtOrBefore(storage.latestIndex(), setOf(AgentCommitType.ContextCompaction))?.commit,
+                storage.getCommitAtOrBefore(storage.latestIndex(), setOf(AgentCommitType.CompactionReplay))?.commit,
             )
             assertEquals(StableAssistantMessage(final.content), storage.getCommitAtOrBefore(storage.latestIndex(), AgentCommitType.IndexTypes)?.commit)
             assertEquals(initialWindowNumber + 1, storage.getSettingsAt(storage.latestIndex()).windowNumber)

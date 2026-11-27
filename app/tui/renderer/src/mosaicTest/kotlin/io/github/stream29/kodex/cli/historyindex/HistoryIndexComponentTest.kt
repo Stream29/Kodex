@@ -22,6 +22,8 @@ import com.jakewharton.mosaic.ui.Row
 import com.jakewharton.mosaic.ui.Text
 import com.jakewharton.mosaic.ui.unit.IntOffset
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAskUserEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePlanUpdate
 import io.github.stream29.kodex.app.agent.contract.HistoryIndexEntry
@@ -79,8 +81,8 @@ val historyIndexRendererTest by testSuite {
     }
 
     test("creation-row hover stays outside the right-aligned Enter and Enter does not scroll the parent") {
-        val vm = RenderIndex(listOf(entry(7, "Created #91").copy(createdChildAgentId = 91)))
-        val opened = mutableListOf<Pair<HistoryIndexTarget, Int>>()
+        val vm = RenderIndex(listOf(entry(7, "Created #91").copy(createdChildAgentId = AgentId(91))))
+        val opened = mutableListOf<Pair<HistoryIndexTarget, AgentId>>()
         val navigation = HistoryIndexNavigation(vm, { target, child -> opened.add(target to child) })
         var hovering by mutableStateOf<HistoryIndexInteractionRequest?>(null)
         runMosaicTest {
@@ -122,7 +124,7 @@ val historyIndexRendererTest by testSuite {
             snapshotNow()
             assertEquals(7, opened.single().first.index)
             assertSame(vm, opened.single().first.viewModel)
-            assertEquals(91, opened.single().second)
+            assertEquals(AgentId(91), opened.single().second)
             assertTrue(vm.scrolled.isEmpty())
         }
     }
@@ -394,7 +396,7 @@ val historyIndexRendererTest by testSuite {
     }
     test("hover uses shared read-only questions projection and never reveals secret answers") {
         val event = StableAskUserEvent(
-            askId = 1,
+            askId = AskId(1),
             arguments = RequestUserInputArgs(listOf(
                 RequestUserInputQuestion("layout", "Layout", "Which layout?", options = listOf(
                     RequestUserInputQuestionOption("Compact", "Use less space"),
@@ -595,7 +597,6 @@ private suspend fun TestMosaic<String>.awaitContaining(text: String, stage: Stri
 private fun expectedIndexKindName(kind: HistoryIndexEntryKind): String = when (kind) {
     HistoryIndexEntryKind.CompactionPoint -> "Compaction point"
     HistoryIndexEntryKind.UserMessage -> "User message"
-    HistoryIndexEntryKind.AssistantMessage -> "Assistant message"
     HistoryIndexEntryKind.AssistantCommentary -> "Assistant commentary"
     HistoryIndexEntryKind.AssistantFinal -> "Assistant final"
     HistoryIndexEntryKind.DeveloperMessage -> "Developer message"

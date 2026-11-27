@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.agentstorage.sqlite
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.utils.sqlite.SqliteConnection
 import kotlin.time.Instant
 
@@ -13,8 +14,8 @@ internal fun catalogActivityTimestamp(raw: String): String {
 }
 
 /** Recompute can copy an older history timestamp, including a parseable non-UTC offset. */
-internal fun SqliteConnection.normalizeCatalogActivity(rootAgentId: Int) {
-    val key = rootAgentId.toLong()
+internal fun SqliteConnection.normalizeCatalogActivity(rootAgentId: AgentId) {
+    val key = rootAgentId.value.toLong()
     val raw = query("SELECT updated_at FROM session_catalog_view WHERE root_agent_id = ?", listOf(key))
         .singleOrNull()?.single() as String? ?: return
     val utc = catalogActivityTimestamp(raw)

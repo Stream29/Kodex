@@ -1,6 +1,7 @@
 package io.github.stream29.kodex.cli.rpc
 
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCompletedEvent
@@ -27,7 +28,7 @@ val subagentReturnAnchorsTest by testSuite {
             store.rows = listOf(created(3, 91))
             store.latestIndexFlow.value = 3
             backgroundScope.launch(start = CoroutineStart.UNDISPATCHED) {
-                store.observeSubagentCompletionAnchor(91) { store.active }.collect { updates.send(it) }
+                store.observeSubagentCompletionAnchor(AgentId(91)) { store.active }.collect { updates.send(it) }
             }
             runCurrent()
             assertFalse(updates.tryReceive().getOrThrow())
@@ -93,10 +94,10 @@ val subagentReturnAnchorsTest by testSuite {
 }
 
 private fun created(index: Int, child: Int) =
-    IndexedAgentCommit(index, StableSubagentCreatedEvent(child), Instant.DISTANT_PAST)
+    IndexedAgentCommit(index, StableSubagentCreatedEvent(AgentId(child)), Instant.DISTANT_PAST)
 
 private fun completed(index: Int, child: Int) =
-    IndexedAgentCommit(index, StableSubagentCompletedEvent(child), Instant.DISTANT_PAST)
+    IndexedAgentCommit(index, StableSubagentCompletedEvent(AgentId(child)), Instant.DISTANT_PAST)
 
 private class ParentHistoryFixture : ObservableKodexAgentStorage {
     override val cacheNonce = MutableStateFlow(41L)
@@ -122,5 +123,5 @@ private class ParentHistoryFixture : ObservableKodexAgentStorage {
     }
 
     suspend fun find(child: Int, type: AgentCommitType): SubagentReturnAnchorResult =
-        findSubagentReturnAnchor(this, child, type) { active }
+        findSubagentReturnAnchor(this, AgentId(child), type) { active }
 }

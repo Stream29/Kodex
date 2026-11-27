@@ -1,6 +1,7 @@
 package io.github.stream29.kodex.cli.app
 
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.app.application.contract.ApplicationPopupState
 import kotlinx.coroutines.flow.first
 import kotlin.test.*
@@ -43,7 +44,7 @@ val sessionActionComponentOwnershipTest by testSuite {
         applicationFixture { app, _ ->
             val application = app.viewModel
             val target = application.submitTestSession()
-            val popup = application.openDeleteSessionPopup(target.sessionIndex + 1000)
+            val popup = application.openDeleteSessionPopup(AgentId(target.rootAgentId.value + 1000))
             assertFalse(popup.viewModel.delete())
             assertTrue(application.navigation.value.tabs.any { it === target })
             assertSame(popup, application.popup.value)

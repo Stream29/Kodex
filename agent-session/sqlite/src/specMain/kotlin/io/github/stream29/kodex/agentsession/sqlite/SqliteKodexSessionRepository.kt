@@ -4,6 +4,7 @@ package io.github.stream29.kodex.agentsession.sqlite
 
 import io.github.stream29.kodex.agentruntime.contract.PendingAwaitDeadline
 import io.github.stream29.kodex.agentsession.contract.*
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.utils.coroutines.CoroutineCloseable
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.CoroutineFileSystem
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSystem
@@ -38,36 +39,35 @@ public data class StoredSessionGroupPage(
 
 public expect class SqliteKodexSessionRepository : KodexSessionRepository, CoroutineCloseable {
     /** Opens an existing Agent only if it still has the expected armed deadline. */
-    override suspend fun openForAwaitDeadline(agentId: Int, expected: PendingAwaitDeadline): KodexAgentSession?
+    override suspend fun openForAwaitDeadline(agentId: AgentId, expected: PendingAwaitDeadline): KodexAgentSession?
     /** Exact persisted Agent lookup; does not start or renew an owner. */
-    override suspend fun getAgentRecord(agentId: Int): StoredAgent?
-    override suspend fun openAgent(agentId: Int): KodexAgentSession?
+    override suspend fun getAgentRecord(agentId: AgentId): StoredAgent?
+    override suspend fun openAgent(agentId: AgentId): KodexAgentSession?
     /** Allocates an empty child in the persisted parent's Session without opening it. */
-    public suspend fun createChild(parentAgentId: Int, expectedOwner: KodexAgentSession? = null): StoredAgent
+    public suspend fun createChild(parentAgentId: AgentId, expectedOwner: KodexAgentSession? = null): StoredAgent
     /** Deletes only an uninitialized child with no commits or children, after failed creation. */
-    public suspend fun discardUninitializedChild(agentId: Int): Boolean
+    public suspend fun discardUninitializedChild(agentId: AgentId): Boolean
     /** Marks an existing child completed; returns its direct parent only if the marker changed. */
-    public suspend fun markChildCompleted(agentId: Int): Int?
+    public suspend fun markChildCompleted(agentId: AgentId): AgentId?
     override val coroutineContext: CoroutineContext
-    override val entries: StateFlow<List<Int>>
-    override val openSessions: StateFlow<Map<Int, KodexAgentSession>>
-    override val pendingAwaitDeadlines: StateFlow<Map<Int, PendingAwaitDeadline>>
+    override val entries: StateFlow<List<AgentId>>
+    override val openSessions: StateFlow<Map<AgentId, KodexAgentSession>>
+    override val pendingAwaitDeadlines: StateFlow<Map<AgentId, PendingAwaitDeadline>>
     override val stopEvents: Flow<IndexedAgentStopEvent>
-    override suspend fun list(): List<Int>
+    override suspend fun list(): List<AgentId>
     override suspend fun listEntries(includeArchived: Boolean): List<KodexSessionEntry>
     public val sessionGroupsNonce: Flow<Long>
     public fun sessionGroupNonce(cwd: String?): Flow<Long>
     public suspend fun listSessionGroups(): List<StoredSessionGroup>
     public suspend fun listSessionsInGroup(cwd: String?, includeArchived: Boolean, limit: Int?): StoredSessionGroupPage
-    override suspend fun getEntry(entryIndex: Int): KodexSessionEntry
-    override suspend fun getRootAgentId(entryIndex: Int): Int
-    override suspend fun create(): Int
-    override suspend fun createFork(sourceEntryIndex: Int): Int
-    override suspend fun createAgentFork(sourceAgentId: Int, expectedOwner: KodexAgentSession?, untilExclusive: Int?): AgentForkCopy?
-    override suspend fun open(entryIndex: Int): KodexAgentSession
-    override suspend fun closeSession(entryIndex: Int)
+    override suspend fun getEntry(rootAgentId: AgentId): KodexSessionEntry
+    override suspend fun create(): AgentId
+    override suspend fun createFork(sourceRootAgentId: AgentId): AgentId
+    override suspend fun createAgentFork(sourceAgentId: AgentId, expectedOwner: KodexAgentSession?, untilExclusive: Int?): AgentForkCopy?
+    override suspend fun open(rootAgentId: AgentId): KodexAgentSession
+    override suspend fun closeSession(rootAgentId: AgentId)
     override suspend fun closeAllSessions()
-    override suspend fun delete(entryIndex: Int)
+    override suspend fun delete(rootAgentId: AgentId)
     override suspend fun close()
     public suspend fun closeAndJoin()
 }
@@ -114,5 +114,5 @@ public expect suspend fun CoroutineScope.SqliteKodexSessionRepository(
     onTurnActiveRenewal: suspend () -> Unit = {},
     turnRenewalInterval: () -> Duration = { DefaultKodexSessionRenewalInterval },
     dispatcher: CoroutineDispatcher = Dispatchers.IO,
-    onDeleteInTransaction: (sessionId: Int) -> () -> Unit = { {} },
+    onDeleteInTransaction: (rootAgentId: AgentId) -> () -> Unit = { {} },
 ): SqliteKodexSessionRepository

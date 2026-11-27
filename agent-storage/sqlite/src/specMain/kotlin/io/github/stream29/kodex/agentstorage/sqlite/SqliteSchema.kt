@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.agentstorage.sqlite
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.utils.sqlite.SqliteConnection
 
 /** Physical schema required by current repositories and the independent SQL reader. */
@@ -12,55 +13,55 @@ public const val KodexHomeDatabaseApplicationId: Int = 0x4B445830
 public const val KodexHomeDatabasePageSize: Int = 16384
 
 // language=SQL
-// The agents DDL uses SQLite's exact ADD COLUMN spelling so existing databases can migrate in place.
 private const val AgentHistorySchema: String = """
 
 CREATE TABLE agents (
     agent_id INTEGER PRIMARY KEY AUTOINCREMENT CHECK (agent_id BETWEEN 0 AND 2147483647),
-    session_id INTEGER NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
+    root_agent_id INTEGER NOT NULL REFERENCES agents(agent_id) ON DELETE CASCADE,
     parent_agent_id INTEGER REFERENCES agents(agent_id) ON DELETE CASCADE,
-    completed INTEGER NOT NULL DEFAULT 0 CHECK (completed IN (0, 1))
-, cache_nonce INTEGER NOT NULL DEFAULT 1 CHECK (cache_nonce >= 1)) STRICT;
+    completed INTEGER NOT NULL DEFAULT 0 CHECK (completed IN (0, 1)),
+    cache_nonce INTEGER NOT NULL DEFAULT 1 CHECK (cache_nonce >= 1),
+    CHECK (parent_agent_id IS NOT NULL OR root_agent_id = agent_id)
+) STRICT;
 
-CREATE UNIQUE INDEX idx_agents_root_session ON agents(session_id) WHERE parent_agent_id IS NULL;
+CREATE INDEX idx_agents_root_agent ON agents(root_agent_id);
 
 CREATE TABLE agent_commits (
     agent_id INTEGER NOT NULL REFERENCES agents(agent_id) ON DELETE CASCADE,
     type TEXT NOT NULL CHECK (
         type IN (
             'user_message',
+            'assistant_message_commentary',
+            'assistant_message_final',
+            'developer_message',
+            'agent_message',
             'event_ask_user',
             'event_schedule',
             'event_terminal_exited',
             'event_subagent_created',
             'event_subagent_completed',
-            'assistant_message',
-            'assistant_message_commentary',
-            'assistant_message_final',
-            'developer_message',
-            'agent_message',
-            'await_event_tool_event',
-            'plan_update',
+            'tool_command_execution',
+            'tool_await_event',
+            'tool_patch',
+            'tool_read_media',
+            'tool_json',
+            'tool_text',
+            'tool_custom',
+            'tool_invalid_call',
+            'tool_server_search',
+            'tool_hosted_web_search',
+            'tool_hosted_image_generation',
             'reasoning',
-            'context_compaction',
-            'command_execution_tool_event',
-            'patch_tool_event',
-            'read_media_tool_event',
-            'invalid_tool_call',
-            'server_tool_search',
-            'hosted_web_search',
-            'hosted_image_generation',
-            'json_tool_event',
-            'text_tool_event',
-            'custom_tool_event',
-            'settings',
+            'plan_update',
+            'compaction_replay',
             'llm_request_meta_legacy',
             'llm_request_meta_initialization',
             'llm_request_meta_compaction',
             'llm_request_meta_response',
-            'unstable',
-            'steer',
-            'ask_user'
+            'settings_snapshot',
+            'unstable_snapshot',
+            'steer_snapshot',
+            'ask_user_snapshot'
         )
     ),
     "index" INTEGER NOT NULL CHECK ("index" BETWEEN 0 AND 2147483647),
@@ -72,15 +73,11 @@ CREATE TABLE agent_commits (
 CREATE INDEX commits_global_index ON agent_commits(agent_id, "index", type);
 CREATE INDEX commits_settings_cwd ON agent_commits(
     json_extract(payload_json, '$.cwd'), agent_id, "index" DESC
-) WHERE type = 'settings';
+) WHERE type = 'settings_snapshot';
 """
 
 // language=SQL
-internal const val SqliteSchema: String = """
-CREATE TABLE sessions (
-    session_id INTEGER PRIMARY KEY CHECK (session_id BETWEEN 0 AND 2147483647)
-) STRICT;
-""" + AgentHistorySchema + """
+internal const val SqliteSchema: String = AgentHistorySchema + """
 CREATE TABLE session_catalog_view (
     root_agent_id INTEGER PRIMARY KEY REFERENCES agents(agent_id) ON DELETE CASCADE,
     name TEXT,
@@ -130,4 +127,4 @@ public expect fun requireKodexHomeDatabase(connection: SqliteConnection)
 public expect fun requireEmptyKodexHomeDatabase(connection: SqliteConnection)
 
 /** Rebuilds one existing root's projection after history was copied or reverted in this transaction. */
-public expect fun SqliteConnection.recomputeSessionCatalog(rootAgentId: Int)
+public expect fun SqliteConnection.recomputeSessionCatalog(rootAgentId: AgentId)

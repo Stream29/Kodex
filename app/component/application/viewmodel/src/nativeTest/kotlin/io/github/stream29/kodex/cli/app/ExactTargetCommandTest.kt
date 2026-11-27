@@ -2,6 +2,7 @@ package io.github.stream29.kodex.cli.app
 
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.app.agent.contract.ComposerLifecycle
@@ -171,7 +172,7 @@ val exactTargetCommandTest by testSuite(compartment = { TestCompartment.RealTime
     }
     test("opening failure after allocation propagates unchanged without retry reset or navigation") {
         withCommandApplication {
-            val popup = application.openDeleteSessionPopup(999)
+            val popup = application.openDeleteSessionPopup(AgentId(999))
             val snapshot = application.navigation.value
             val failure = ChildOpeningFailure()
             failOpening = failure
@@ -405,14 +406,14 @@ private class CommandApplicationFixture(
     var afterOpen: suspend (PersistedSessionViewModel) -> Unit = {}
     private var openingGate: CommandGate? = null
     private val registry = object : PersistedSessionViewModelRegistry by backend.sessions {
-        override suspend fun open(sessionIndex: Int): PersistedSessionViewModel {
-            if (sessionIndex == Int.MAX_VALUE) {
+        override suspend fun open(rootAgentId: AgentId): PersistedSessionViewModel {
+            if (rootAgentId == AgentId(Int.MAX_VALUE)) {
                 checkNotNull(openingGate).wait()
                 throw ChildOpeningFailure()
             }
             beforeOpen()
             failOpening?.let { throw it }
-            return backend.sessions.open(sessionIndex).also { afterOpen(it) }
+            return backend.sessions.open(rootAgentId).also { afterOpen(it) }
         }
     }
     private val actualDrafts = DefaultNewSessionViewModelFactory(
@@ -437,7 +438,7 @@ private class CommandApplicationFixture(
     suspend fun openPersisted(): PersistedSessionViewModel =
         application.openSession(backend.services.global.createSession(backend.root))
 
-    suspend fun readFirstUserMessage(agentId: Int): StableUserMessage = withTimeout(5.seconds) {
+    suspend fun readFirstUserMessage(agentId: AgentId): StableUserMessage = withTimeout(5.seconds) {
         while (true) {
             try {
                 val nonce = backend.services.runtime.getCacheNonce(agentId)
@@ -464,7 +465,7 @@ private class CommandApplicationFixture(
     suspend fun blockCommands(): CommandBlocker {
         val gate = commandGate().also { openingGate = it }
         val operation = async(start = CoroutineStart.UNDISPATCHED) {
-            assertFailsWith<ChildOpeningFailure> { application.openSession(Int.MAX_VALUE) }
+            assertFailsWith<ChildOpeningFailure> { application.openSession(AgentId(Int.MAX_VALUE)) }
         }
         gate.entered.await()
         return CommandBlocker(gate, operation) { openingGate = null }

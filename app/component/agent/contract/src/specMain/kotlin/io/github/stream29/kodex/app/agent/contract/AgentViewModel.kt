@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.app.agent.contract
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.app.history.contract.AgentHistoryViewModel
@@ -205,7 +206,7 @@ public interface AgentViewModel :
      * [expectedGeneration] is the backend cache nonce captured with the boundary.
      * A stale binding or nonce is rejected, never refreshed and retried.
      */
-    public suspend fun forkHistory(untilExclusive: Int, expectedGeneration: Long): Int
+    public suspend fun forkHistory(untilExclusive: Int, expectedGeneration: Long): AgentId
 
     /**
      * Removes records at or after [untilExclusive], without requesting confirmation.

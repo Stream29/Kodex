@@ -17,7 +17,7 @@ internal fun SessionCatalogEntry.sessionBrowserLabel(
     now: Instant = Clock.System.now(),
     runningFrame: String = RunningIndicatorFrames.first(),
 ): AnnotatedString {
-    val label = name ?: "Session $sessionIndex"
+    val label = name ?: "Session $rootAgentId"
     val title = if (running) runningFrame + label else label
     val lastActivity = updatedAt?.relativeTimeFrom(now)
         ?: return buildAnnotatedString { append(title.ellipsizeToTerminalWidth(maximumColumns)) }

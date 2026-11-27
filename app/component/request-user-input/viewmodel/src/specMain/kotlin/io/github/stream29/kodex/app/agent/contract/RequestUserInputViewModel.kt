@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.app.agent.contract
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputQuestion
@@ -62,7 +63,7 @@ public sealed interface RequestUserInputState {
      * @throws IllegalArgumentException for negative askId, negative revision or unknown answer keys.
      */
     public data class Pending(
-        public val askId: Int,
+        public val askId: AskId,
         public val arguments: RequestUserInputArgs,
         public val answers: Map<String, RequestUserInputDraftAnswer> = emptyMap(),
         public val revision: Long = 0,
@@ -70,7 +71,6 @@ public sealed interface RequestUserInputState {
             RequestUserInputSubmissionState.Editing,
     ) : RequestUserInputState {
         init {
-            require(askId >= 0) { "An ask-user id must not be negative." }
             require(revision >= 0) { "A request-user-input revision must not be negative." }
             val questionIds = arguments.questions.mapTo(mutableSetOf(), RequestUserInputQuestion::id)
             require(answers.keys.all { questionId -> questionId in questionIds }) {
@@ -112,7 +112,7 @@ public interface RequestUserInputViewModel : AutoCloseable {
      * @throws IllegalArgumentException if the pending arguments declare a blank option label.
      */
     public fun selectOption(
-        askId: Int,
+        askId: AskId,
         questionId: String,
         label: String,
     ): Boolean
@@ -124,7 +124,7 @@ public interface RequestUserInputViewModel : AutoCloseable {
      * @throws IllegalStateException if an admitted edit exhausts the revision counter.
      */
     public fun selectOther(
-        askId: Int,
+        askId: AskId,
         questionId: String,
     ): Boolean
 
@@ -135,7 +135,7 @@ public interface RequestUserInputViewModel : AutoCloseable {
      * @throws IllegalStateException if an admitted change exhausts the revision counter.
      */
     public fun updateFreeForm(
-        askId: Int,
+        askId: AskId,
         questionId: String,
         text: String,
     ): Boolean
@@ -157,7 +157,7 @@ public interface RequestUserInputViewModel : AutoCloseable {
      * that cannot be represented by Failed.
      */
     public suspend fun submit(
-        askId: Int,
+        askId: AskId,
         expectedRevision: Long,
     ): Unit
 
@@ -183,7 +183,7 @@ public interface RequestUserInputDependencies {
      * @throws CancellationException if the bound wait/operation is cancelled.
      * @throws Exception if submission fails.
      */
-    public suspend fun submitAnswer(askId: Int, response: RequestUserInputResponse): Unit
+    public suspend fun submitAnswer(askId: AskId, response: RequestUserInputResponse): Unit
 }
 
 /** Whether the host must offer a free-form answer for this question. */

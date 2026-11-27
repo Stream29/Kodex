@@ -46,7 +46,7 @@ internal fun SqliteConnection.readSessionGroupPage(
     val from = "FROM session_catalog_view AS c JOIN agents AS root ON root.agent_id = c.root_agent_id"
     val rows = query(
         """
-        SELECT root.session_id, root.completed, c.name, c.cwd, c.created_at, c.updated_at, c.root_agent_id
+        SELECT root.agent_id, root.completed, c.name, c.cwd, c.created_at, c.updated_at
         $from WHERE $filter ORDER BY c.updated_at DESC, c.root_agent_id DESC
         ${if (limit == null) "" else "LIMIT ?"}
         """,

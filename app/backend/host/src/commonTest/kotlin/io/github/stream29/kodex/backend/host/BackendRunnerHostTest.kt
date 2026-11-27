@@ -115,7 +115,7 @@ internal val backendRunnerHostTest by testSuite(compartment = { TestCompartment.
                         assertTrue(rpc.global.compareAndSetSettings(
                             defaults, defaults.copy(newSession = defaults.newSession.copy(model = model)),
                         ))
-                        val agentId = rpc.global.getRootAgentId(rpc.global.createSession(home))
+                        val agentId = rpc.global.createSession(home)
                         rpc.runtime.keepAgentAlive(agentId)
                         rpc.runtime.submit(agentId, listOf(ContentItem.InputText("leave cleanup running")))
                         withTimeout(8.seconds) { started.await() }

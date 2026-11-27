@@ -95,8 +95,7 @@ val awaitDeadlineRunnerTest by testSuite(
                     val agentId = try {
                         val repository = first.acquire().first
                         first.startAwaitDeadlineRunner(AgentEventBus(first.sessionRepository, InMemoryMqBroker()))
-                        val sessionId = repository.create()
-                        val rootId = repository.getRootAgentId(sessionId)
+                        val rootId = repository.create()
                         val id = repository.createChild(rootId).agentId
                         val runtime = checkNotNull(repository.openAgent(id)).runtime
                         runtime.modify { it.initialize(KodexAgentSettings(OpenAiModelId("test-model"))) }
@@ -128,7 +127,7 @@ val awaitDeadlineRunnerTest by testSuite(
                         session.runtime.state.first { it == KodexAgentStateValue.AssistantMessage }
                         assertNull(repository.pendingAwaitDeadlines.value[agentId])
                         val commits = session.storage.getCommitsIn(0..session.storage.latestIndex())
-                        val completed = assertIs<StableAwait>(commits.single { it.commit.commitType == AgentCommitType.AwaitEventToolEvent }.commit)
+                        val completed = assertIs<StableAwait>(commits.single { it.commit.commitType == AgentCommitType.ToolAwaitEvent }.commit)
                         assertEquals("deadline", completed.callId)
                         assertIs<StableAwaitEventResult.Output>(completed.result)
                         assertFalse(commits.any { it.commit.commitType == AgentCommitType.EventSchedule })
@@ -178,9 +177,8 @@ val awaitDeadlineRunnerTest by testSuite(
                     try {
                         val (repository) = backend.acquire()
                         backend.startAwaitDeadlineRunner(AgentEventBus(backend.sessionRepository, InMemoryMqBroker()))
-                        val sessionIds = List(2) { repository.create() }
-                        val ids = sessionIds.map { repository.getRootAgentId(it) }
-                        val sessions = sessionIds.map { id ->
+                        val ids = List(2) { repository.create() }
+                        val sessions = ids.map { id ->
                             repository.open(id).also { session ->
                                 session.runtime.modify { it.initialize(KodexAgentSettings(OpenAiModelId("test-model"))) }
                                 session.runtime.appendUserMessage(listOf(ContentItem.InputText("wait")))
@@ -188,9 +186,9 @@ val awaitDeadlineRunnerTest by testSuite(
                             }
                         }
                         val original = repository.pendingAwaitDeadlines.value
-                        val fork = repository.createFork(sessionIds[1])
-                        assertNull(repository.pendingAwaitDeadlines.value[repository.getRootAgentId(fork)])
-                        repository.getEntry(sessionIds[1]).archive()
+                        val fork = repository.createFork(ids[1])
+                        assertNull(repository.pendingAwaitDeadlines.value[fork])
+                        repository.getEntry(ids[1]).archive()
                         assertEquals(original.getValue(ids[1]), repository.pendingAwaitDeadlines.value[ids[1]])
                         val steered = sessions[0].runtime
                         steered.submitUserMessage(listOf(ContentItem.InputText("wake before timeout")))
@@ -212,13 +210,11 @@ val awaitDeadlineRunnerTest by testSuite(
                         }
                         assertEquals(before, requests)
                         assertEquals(afterClear, cleared.latestIndex.value)
-                        repository.delete(sessionIds[1])
+                        repository.delete(ids[1])
                         val nestedFork = repository.createFork(fork)
-                        assertEquals(sessionIds[1], nestedFork)
-                        val nestedRoot = repository.getRootAgentId(nestedFork)
-                        assertNotEquals(ids[1], nestedRoot)
-                        assertNull(repository.pendingAwaitDeadlines.value[nestedRoot])
-                        assertNull(repository.openForAwaitDeadline(nestedRoot, original.getValue(ids[1])))
+                        assertNotEquals(ids[1], nestedFork)
+                        assertNull(repository.pendingAwaitDeadlines.value[nestedFork])
+                        assertNull(repository.openForAwaitDeadline(nestedFork, original.getValue(ids[1])))
                     } finally {
                         backend.closeAndDrain()
                     }

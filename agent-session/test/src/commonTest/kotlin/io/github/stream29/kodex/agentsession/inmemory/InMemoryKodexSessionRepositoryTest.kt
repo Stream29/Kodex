@@ -5,6 +5,7 @@ import io.github.stream29.kodex.agentsession.contract.KodexSessionRepository
 import io.github.stream29.kodex.agentsession.test.testKodexAgentDependencies
 import io.github.stream29.kodex.agentruntime.contract.ConcurrentAgentRuntimeResumeException
 import io.github.stream29.kodex.agentstate.contract.KodexAgentStateValue
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
@@ -68,12 +69,12 @@ private fun userMessage(): StableUserMessage =
 
 private suspend fun KodexSessionRepository.createInitialized(
     settings: KodexAgentSettings,
-): Int {
-    val index = create()
-    open(index).runtime.modify { storage ->
-        storage.initialize(settings.copy(name = settings.name.ifEmpty { "Session $index" }))
+): AgentId {
+    val rootAgentId = create()
+    open(rootAgentId).runtime.modify { storage ->
+        storage.initialize(settings.copy(name = settings.name.ifEmpty { "Session $rootAgentId" }))
     }
-    return index
+    return rootAgentId
 }
 
 val inMemoryKodexSessionRepositoryTest by testSuite {
@@ -120,7 +121,7 @@ val inMemoryKodexSessionRepositoryTest by testSuite {
             }
             val fork = source.runtime.modify { checkNotNull(repository.createAgentFork(sourceId, source, null)) }
             assertEquals("source", fork.boundarySettings.name)
-            val target = repository.open(fork.sessionId)
+            val target = repository.open(fork.rootAgentId)
             assertEquals(packedAt, target.storage.latestIndex())
             assertNull(target.storage.getCommitExact(old))
             assertEquals(checkpoint, target.storage.getCommitExact(packedAt, AgentCommitType.IndexTypes)?.commit)
@@ -130,8 +131,8 @@ val inMemoryKodexSessionRepositoryTest by testSuite {
             assertEquals(packedAt + 1, next)
             assertEquals(KodexAgentStateValue.UserMessage, target.runtime.state.value)
             target.runtime.modify { it.revert(packedAt + 1) }
-            repository.closeSession(fork.sessionId)
-            val reopened = repository.open(fork.sessionId)
+            repository.closeSession(fork.rootAgentId)
+            val reopened = repository.open(fork.rootAgentId)
             assertEquals(KodexAgentStateValue.Empty, reopened.runtime.state.value)
             reopened.runtime.modify { it.revert(packedAt) }
             assertEquals(KodexAgentStateValue.Empty, reopened.runtime.state.value)
@@ -223,8 +224,8 @@ val inMemoryKodexSessionRepositoryTest by testSuite {
             repository.open(first).storage.commit(listOf(LlmRequestMeta.Initialization(0L)), firstLastActivityAt)
             repository.open(second).storage.commit(listOf(LlmRequestMeta.Initialization(0L)), secondLastActivityAt)
 
-            assertEquals(0, first)
-            assertEquals(1, second)
+            assertEquals(AgentId(0), first)
+            assertEquals(AgentId(1), second)
             assertEquals("Session 0", repository.open(first).storage.getSettingsAt(0).name)
             assertEquals(listOf(first, second), repository.list())
             assertEquals(
@@ -233,7 +234,7 @@ val inMemoryKodexSessionRepositoryTest by testSuite {
                     Triple(second, "Named", secondLastActivityAt),
                 ),
                 repository.listEntries().map { entry ->
-                    Triple(entry.entryIndex, entry.name, entry.lastActivityAt)
+                    Triple(entry.rootAgentId, entry.name, entry.lastActivityAt)
                 },
             )
         }
@@ -247,9 +248,9 @@ val inMemoryKodexSessionRepositoryTest by testSuite {
             archivedEntry.archive()
             archivedEntry.archive()
 
-            assertEquals(listOf(activeIndex), repository.listEntries(includeArchived = false).map { it.entryIndex })
+            assertEquals(listOf(activeIndex), repository.listEntries(includeArchived = false).map { it.rootAgentId })
             val allEntries = repository.listEntries(includeArchived = true)
-            assertEquals(listOf(archivedIndex, activeIndex), allEntries.map { it.entryIndex })
+            assertEquals(listOf(archivedIndex, activeIndex), allEntries.map { it.rootAgentId })
             assertEquals(listOf("archived", "active"), allEntries.map { it.name })
             assertEquals(listOf(true, false), allEntries.map { it.archived })
             assertEquals(listOf(archivedIndex, activeIndex), repository.list())
@@ -259,16 +260,16 @@ val inMemoryKodexSessionRepositoryTest by testSuite {
 
             assertEquals(
                 listOf(archivedIndex, activeIndex),
-                repository.listEntries(includeArchived = false).map { it.entryIndex },
+                repository.listEntries(includeArchived = false).map { it.rootAgentId },
             )
         }
 
-        test("archived roots remain openable, forkable, deletable, and reusable") {
+        test("archived roots remain openable, forkable, and deletable with monotonic agent IDs") {
             val repository = InMemoryKodexSessionRepository(testKodexAgentDependencies())
             val sourceIndex = repository.createInitialized(settings("source"))
             val source = repository.open(sourceIndex)
             repository.listEntries()
-                .single { entry -> entry.entryIndex == sourceIndex }
+                .single { entry -> entry.rootAgentId == sourceIndex }
                 .archive()
 
             assertSame(source, repository.open(sourceIndex))
@@ -277,21 +278,22 @@ val inMemoryKodexSessionRepositoryTest by testSuite {
             assertEquals(
                 false,
                 repository.listEntries(includeArchived = true)
-                    .single { entry -> entry.entryIndex == forkIndex }
+                    .single { entry -> entry.rootAgentId == forkIndex }
                     .archived,
             )
 
             repository.delete(sourceIndex)
-            assertEquals(sourceIndex, repository.create())
+            val createdAfterDelete = repository.create()
+            assertEquals(AgentId(2), createdAfterDelete)
             assertEquals(
                 false,
                 repository.listEntries(includeArchived = true)
-                    .single { entry -> entry.entryIndex == sourceIndex }
+                    .single { entry -> entry.rootAgentId == createdAfterDelete }
                     .archived,
             )
         }
 
-        test("delete invalidates cached nodes and releases the numeric slot") {
+        test("delete invalidates cached nodes without reusing deleted agent IDs") {
             val repository = InMemoryKodexSessionRepository(testKodexAgentDependencies())
             val index = repository.createInitialized(settings())
             val root = repository.open(index)
@@ -299,7 +301,7 @@ val inMemoryKodexSessionRepositoryTest by testSuite {
             repository.delete(index)
 
             assertFailsWith<IllegalStateException> { root.storage.latestIndex() }
-            assertEquals(0, repository.createInitialized(settings()))
+            assertEquals(AgentId(1), repository.createInitialized(settings()))
         }
 
         test("fork is a downstream operation and does not copy descendants") {

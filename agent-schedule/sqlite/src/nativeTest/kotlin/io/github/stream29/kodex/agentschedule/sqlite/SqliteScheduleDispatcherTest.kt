@@ -8,6 +8,7 @@
 package io.github.stream29.kodex.agentschedule.sqlite
 
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.sqlite.initializeKodexHomeDatabase
 import io.github.stream29.kodex.utils.mq.InMemoryMqBroker
 import io.github.stream29.kodex.utils.sqlite.openInMemorySqliteConnection
@@ -36,8 +37,8 @@ val sqliteScheduleDispatcherTest by testSuite {
                     checkedAccesses++
                 }
                 val now = Instant.fromEpochSeconds(100)
-                val scheduled = repository.create(7, now, null, "synthetic deadline", now)
-                assertEquals(listOf(scheduled), repository.list(7))
+                val scheduled = repository.create(AgentId(7), now, null, "synthetic deadline", now)
+                assertEquals(listOf(scheduled), repository.list(AgentId(7)))
                 assertEquals(3, checkedAccesses)
             } finally {
                 scope.cancel()

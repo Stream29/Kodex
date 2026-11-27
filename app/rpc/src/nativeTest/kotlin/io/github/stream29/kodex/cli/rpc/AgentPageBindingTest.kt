@@ -33,7 +33,7 @@ val agentPageBindingTest by testSuite(compartment = { TestCompartment.RealTime }
                 home.toString(), requestUserInputMode = RequestUserInputMode.AskUser,
             ))
             val root = assertIs<SessionSpawnResult.Created>(spawned, spawned.toString())
-            val rootView = application.openSession(root.sessionId)
+            val rootView = application.openSession(root.rootAgentId)
             val owner = CoroutineScope(coroutineContext + Job(coroutineContext[Job]))
             suspend fun child(task: String): AgentTabViewModel {
                 val result = assertIs<SubagentSpawnResult.Created>(services.runtime.spawnSubagent(SubagentSpawnRequest(

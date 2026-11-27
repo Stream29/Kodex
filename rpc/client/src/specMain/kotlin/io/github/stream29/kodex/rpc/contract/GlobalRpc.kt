@@ -3,6 +3,7 @@
 package io.github.stream29.kodex.rpc.contract
 
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRecord
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionCatalogEntry
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupPage
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupSummary
@@ -290,6 +291,12 @@ public interface GlobalRpc {
     public suspend fun listSessionsInGroup(cwd: String?, includeArchived: Boolean, limit: Int? = null): SessionGroupPage
 
     /**
+     * Checks in O(1) whether [agentId] exists and is a root Session Agent (as opposed to a child
+     * subagent or absent ID) without activating any runtime or scanning the session catalog.
+     */
+    public suspend fun isRootAgent(agentId: AgentId): Boolean
+
+    /**
      * Allocates and initializes a persisted Session, returning its index without submitting content.
      *
      * The backend captures its current [BackendSettings.newSession] once at actual creation,
@@ -303,7 +310,7 @@ public interface GlobalRpc {
      * Session was created, so the frontend must not blindly replay creation.
      * Does not select tabs, consume the frontend composer or establish a keepalive lease.
      */
-    public suspend fun createSession(cwd: @Serializable(with = PathAsStringSerializer::class) Path): Int
+    public suspend fun createSession(cwd: @Serializable(with = PathAsStringSerializer::class) Path): AgentId
 
     /** Creates an independent root with verified source settings and/or explicit overrides. Never submits work. */
     public suspend fun spawnSession(request: SessionSpawnRequest): SessionSpawnResult
@@ -319,14 +326,14 @@ public interface GlobalRpc {
      * targeting [agentId] (`kodex schedule create`).
      */
     public suspend fun createSchedule(
-        agentId: Int,
+        agentId: AgentId,
         triggerAt: Instant,
         cron: String? = null,
         description: String,
     ): ScheduleRecord
 
     /** Lists active persisted schedules targeting [agentId] (`kodex schedule list`). */
-    public suspend fun listSchedules(agentId: Int): List<ScheduleRecord>
+    public suspend fun listSchedules(agentId: AgentId): List<ScheduleRecord>
 
     /** Deletes schedule [scheduleId], returning `true` if it existed (`kodex schedule delete`). */
     public suspend fun deleteSchedule(scheduleId: Long): Boolean
@@ -350,40 +357,37 @@ public interface GlobalRpc {
         arguments: JsonObject = JsonObject(emptyMap()),
     ): CallToolResult
 
-    /** Finds the Session's persisted root AgentId without activating it; a missing Session fails with SessionNotFound. */
-    public suspend fun getRootAgentId(sessionIndex: Int): Int
-
     /**
-     * Archives an existing persisted Session without stopping work or closing its shared owner.
-     * Repeating the same operation is idempotent; a missing Session fails with SessionNotFound
-     * rather than being created.
+     * Archives an existing persisted root Session without stopping work or closing its shared owner.
+     * Repeating the same operation is idempotent; a missing Session fails with SessionNotFound,
+     * and passing a child [AgentId] is explicitly rejected.
      * Does not close or select frontend tabs. Catalog snapshots change only when queried again.
      * A transport failure does not establish whether the marker was written.
      */
-    public suspend fun archiveSession(sessionIndex: Int): Unit
+    public suspend fun archiveSession(rootAgentId: AgentId): Unit
 
     /**
-     * Idempotently removes an existing Session's archive marker without opening its runtime.
-     * A missing Session fails with SessionNotFound. Does not open/select frontend tabs or create
-     * a catalog subscription.
+     * Idempotently removes an existing root Session's archive marker without opening its runtime.
+     * A missing Session fails with SessionNotFound, and passing a child [AgentId] is explicitly rejected.
+     * Does not open/select frontend tabs or create a catalog subscription.
      * A transport failure does not establish whether the marker was removed.
      */
-    public suspend fun unarchiveSession(sessionIndex: Int): Unit
+    public suspend fun unarchiveSession(rootAgentId: AgentId): Unit
 
     /**
      * Forks the latest effective context of the exact initialized [agentId] (root or child).
      *
-     * Returns the new Session ID. The new Session has one root Agent, with no copied children
+     * Returns the new root [AgentId]. The new Session has one root Agent, with no copied children
      * or navigable child-creation rows. The source need not be active but cannot be running.
      * A missing source fails with AgentNotFound. The source history and archive state do not change.
      *
      * A lost response may mean a new Session was created; do not blindly replay this command.
      */
-    public suspend fun forkAgent(agentId: Int): Int
+    public suspend fun forkAgent(agentId: AgentId): AgentId
 
     /**
      * Forks the effective context before [untilExclusive] of the exact [agentId] and returns
-     * the new Session ID. Compactions at or after the boundary do not affect the copy.
+     * the new root [AgentId]. Compactions at or after the boundary do not affect the copy.
      *
      * The source must have an active owner and be idle. [expectedCacheNonce] belongs to that
      * owner's backend storage, not a frontend window counter. The nonce and the admission are
@@ -399,20 +403,20 @@ public interface GlobalRpc {
      * cancellation of that work. A lost reply may hide successful creation; do not blindly retry.
      */
     public suspend fun forkAgentHistory(
-        agentId: Int,
+        agentId: AgentId,
         untilExclusive: Int,
         expectedCacheNonce: Long,
-    ): Int
+    ): AgentId
 
     /**
-     * Deletes persisted Session data after shutting down its matching shared backend owner.
+     * Deletes persisted root Session data after shutting down its matching shared backend owner.
      *
-     * Returns true when deleted, false when absent; operational failures throw instead of returning
-     * false. Absence here does not throw SessionNotFound. This affects every frontend using that
+     * Returns true when deleted, false when absent; passing a child [AgentId] is explicitly rejected.
+     * Absence here does not throw SessionNotFound. This affects every frontend using that
      * Session, not just the caller's local tab.
      * User confirmation and navigation changes remain frontend responsibilities.
      * Does not push a new catalog snapshot; clients query [getSessionCatalog] when needed.
      * A transport failure does not establish whether deletion occurred.
      */
-    public suspend fun deleteSession(sessionIndex: Int): Boolean
+    public suspend fun deleteSession(rootAgentId: AgentId): Boolean
 }

@@ -17,7 +17,7 @@ public actual suspend fun KodexAgentStorage.activeMessageWindowAt(
     index: Int,
 ): List<AgentCommit> {
     require(index >= 0) { "Index $index must be non-negative." }
-    val contextStart = getLastCommitsIn(0..index, setOf(AgentCommitType.ContextCompaction), limit = 1)
+    val contextStart = getLastCommitsIn(0..index, setOf(AgentCommitType.CompactionReplay), limit = 1)
         .lastOrNull()
         ?.index ?: 0
     return getCommitsIn(contextStart..index, AgentCommitType.CleanEventTypes)

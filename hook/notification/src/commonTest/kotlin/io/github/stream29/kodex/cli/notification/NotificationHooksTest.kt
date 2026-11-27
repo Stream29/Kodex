@@ -9,6 +9,8 @@ import de.infix.testBalloon.framework.core.TestConfig
 import de.infix.testBalloon.framework.core.testScope
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.rpc.models.*
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
 import io.github.stream29.kodex.openai.ContentItem
@@ -27,7 +29,7 @@ import kotlin.random.Random
 import kotlin.test.*
 import kotlin.time.Instant
 
-private val event = Notification.Stop.UnhandledError(4, "literal $(touch unwanted)\n\"JSON\"")
+private val event = Notification.Stop.UnhandledError(AgentId(4), "literal $(touch unwanted)\n\"JSON\"")
 private fun hook(name: String, command: String = name) = NotificationHook(
     name, setOf(NotificationHookType.StopUnhandledError, NotificationHookType.StopAssistantMessage), command,
 )
@@ -52,11 +54,11 @@ val notificationHookControlTest by testSuite(testConfig = TestConfig.testScope(i
     test("each concrete notification branch selects exactly its explicit type without interpreting payload text") {
         runTest {
             val events = listOf(
-                Notification.Stop.AssistantMessage(4, StableAssistantMessage(listOf(ContentItem.OutputText("stop_unhandled_error")))),
+                Notification.Stop.AssistantMessage(AgentId(4), StableAssistantMessage(listOf(ContentItem.OutputText("stop_unhandled_error")))),
                 Notification.AskUserCreated(
-                    4,
+                    AgentId(4),
                     AskUserEntry(
-                        askId = 1,
+                        askId = AskId(1),
                         questions = RequestUserInputArgs(
                             questions = listOf(
                                 RequestUserInputQuestion("scope", "Scope", "stop_assistant_message"),

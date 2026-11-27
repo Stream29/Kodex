@@ -58,7 +58,7 @@ private class GroupedSessionCatalogViewModel(
         pendingDelete.value?.let(::dismissDelete)
         lateinit var handle: SessionCatalogDeleteHandle
         val child = createSessionDeleteViewModel(
-            target.entry.sessionIndex,
+            target.entry.rootAgentId,
             target.entry.name,
             SessionDeleteDependencies {
                 command {

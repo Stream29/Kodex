@@ -46,7 +46,7 @@ function storage(home) {
         try { return block(db); } finally { db.close(); }
     };
     const agents = () => read(db => db.prepare(
-        "SELECT agent_id AS id, session_id AS session, parent_agent_id AS parent FROM agents ORDER BY agent_id",
+        "SELECT agent_id AS id, root_agent_id AS session, parent_agent_id AS parent FROM agents ORDER BY agent_id",
     ).all());
     const rows = id => read(db => db.prepare(
         'SELECT "index" AS idx, type, payload_json AS payload FROM agent_commits WHERE agent_id = ? ORDER BY "index"',

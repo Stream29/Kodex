@@ -5,6 +5,7 @@ package io.github.stream29.kodex.cli.app
 import io.github.stream29.kodex.app.migration.KodexHomeVersionException
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRecord
 import io.github.stream29.kodex.agentschedule.contract.nextCronTriggerAt
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSnapshot
@@ -246,7 +247,7 @@ internal suspend fun dispatchCliWithToolRpc(
                         writeOperationFailure("connection_failed", reason,
                             "connect", CliOperationOutcome.Failed,
                             (toolLeaf as? ExplicitAgentOperation)?.agentId ?: (toolLeaf as? AgentCompleteCommand)?.agentId,
-                            (toolLeaf as? ExplicitSessionOperation)?.sessionId, write = { output(it, false) })
+                            (toolLeaf as? ExplicitSessionOperation)?.rootAgentId, write = { output(it, false) })
                     }
                 }
             }
@@ -359,14 +360,14 @@ private fun McpAuthenticationState.describeForCli(): String = when (this) {
 internal fun resolveTargetAgentId(
     options: AgentTargetOptions,
     env: (String) -> String? = ::environmentVariable,
-): Int {
+): AgentId {
     options.agentId?.let { return it }
     val raw = env(KodexAgentIdEnvironmentVariable)?.trim()?.takeIf { it.isNotEmpty() }
         ?: error("Missing target Agent ID: pass --agent <id> or set $KodexAgentIdEnvironmentVariable.")
     val parsed = raw.toIntOrNull()
         ?: error("Invalid $KodexAgentIdEnvironmentVariable '$raw': expected a non-negative integer.")
     require(parsed >= 0) { "Invalid $KodexAgentIdEnvironmentVariable '$raw': Agent ID must be non-negative." }
-    return parsed
+    return AgentId(parsed)
 }
 
 internal suspend fun loadDynamicMcpDomains(services: RpcServices): List<McpServerDomainCommand> {
@@ -416,7 +417,7 @@ internal suspend fun executeCliToolCommand(
             services.runtime.keepAgentAlive(agentId)
             val slice = withTerminalRegistration {
                 services.runtime.readShellSessionOutput(
-                    sessionIndex = agentId,
+                    agentId = agentId,
                     shellSessionId = command.sessionId,
                     offset = command.offset,
                     limit = command.limit,
@@ -433,7 +434,7 @@ internal suspend fun executeCliToolCommand(
             }
             services.runtime.keepAgentAlive(agentId)
             services.runtime.writeShellSessionStdin(
-                sessionIndex = agentId,
+                agentId = agentId,
                 shellSessionId = command.sessionId,
                 chars = text,
                 closeInput = command.closeInput,
@@ -580,13 +581,13 @@ internal suspend fun executeCliToolCommand(
 }
 
 private fun writeOperationFailure(
-    code: String, message: String, phase: String, outcome: CliOperationOutcome, agentId: Int? = null,
-    sessionId: Int? = null,
+    code: String, message: String, phase: String, outcome: CliOperationOutcome, agentId: AgentId? = null,
+    rootAgentId: AgentId? = null,
     write: (String) -> Unit,
-    parentAgentId: Int? = null,
+    parentAgentId: AgentId? = null,
 ): Int {
     val failure = CliOperationFailure(
-        code, message, phase, outcome, sessionId = sessionId, agentId = agentId, parentAgentId = parentAgentId,
+        code, message, phase, outcome, rootAgentId = rootAgentId, agentId = agentId, parentAgentId = parentAgentId,
     )
     write(CliToolJson.encodeToString(CliOperationEnvelope.serializer(), CliOperationEnvelope(ok = false, error = failure)))
     return 1
@@ -599,33 +600,33 @@ private suspend fun executeSessionAgentOperation(
     env: (String) -> String?, readStdin: () -> String,
 ): Int {
     var agentId = (command as? ExplicitAgentOperation)?.agentId ?: (command as? AgentCompleteCommand)?.agentId
-    var sessionId = (command as? ExplicitSessionOperation)?.sessionId
-    var parentAgentId: Int? = null
+    var rootAgentId = (command as? ExplicitSessionOperation)?.rootAgentId
+    var parentAgentId: AgentId? = null
     var phase = "input"
     var mutationStarted = false
-    suspend fun activate(id: Int) {
+    suspend fun activate(id: AgentId) {
         phase = "activate"
         services.runtime.keepAgentAlive(id)
     }
-    suspend fun submit(id: Int, text: String, invocationId: String? = null) {
+    suspend fun submit(id: AgentId, text: String, invocationId: String? = null) {
         if (invocationId == null) activate(id)
         phase = "submit"
         mutationStarted = true
         services.runtime.submit(id, listOf(ContentItem.InputText(text)), invocationId)
     }
-    fun agentReceipt(id: Int, accepted: Boolean = false): JsonObject = buildJsonObject {
-        put("agent_id", id)
+    fun agentReceipt(id: AgentId, accepted: Boolean = false): JsonObject = buildJsonObject {
+        put("agent_id", id.value)
         if (accepted) put("accepted", true)
     }
     fun fail(code: String, message: String, outcome: CliOperationOutcome): Int =
-        writeOperationFailure(code, message, phase, outcome, agentId, sessionId, write, parentAgentId)
+        writeOperationFailure(code, message, phase, outcome, agentId, rootAgentId, write, parentAgentId)
     val result: JsonElement = try {
         when (command) {
             is SessionListCommand -> {
                 phase = "list"
                 val rows = services.global.getSessionCatalog(command.includeArchived).map { entry ->
                     CliSessionCatalogRow(
-                        entry.sessionIndex, entry.rootAgentId, entry.name, entry.archived, entry.running,
+                        entry.rootAgentId, entry.name, entry.archived, entry.running,
                         entry.isActive, entry.createdAt?.toString(), entry.updatedAt?.toString(),
                     )
                 }
@@ -651,9 +652,9 @@ private suspend fun executeSessionAgentOperation(
                     SubagentSpawnRequest(source, text, command.name, command.model, command.reasoningEffort, directory?.toString()),
                 )) {
                     is SubagentSpawnResult.Created -> buildJsonObject {
-                        put("session_id", reply.sessionId)
-                        put("parent_agent_id", reply.parentAgentId)
-                        put("agent_id", reply.agentId)
+                        put("root_agent_id", reply.rootAgentId.value)
+                        put("parent_agent_id", reply.parentAgentId.value)
+                        put("agent_id", reply.agentId.value)
                         put("submitted", true)
                     }
                     is SubagentSpawnResult.Rejected -> throw when (reply.reason) {
@@ -669,7 +670,7 @@ private suspend fun executeSessionAgentOperation(
                             OperationRejected("invalid_message", "A nonblank task is required.")
                     }
                     is SubagentSpawnResult.Partial -> {
-                        sessionId = reply.sessionId
+                        rootAgentId = reply.rootAgentId
                         parentAgentId = reply.parentAgentId
                         agentId = reply.agentId
                         phase = when (reply.stage) {
@@ -703,13 +704,12 @@ private suspend fun executeSessionAgentOperation(
                         SessionSpawnRejection.InvalidConfiguration -> throw OperationRejected("invalid_configuration", "The selected model does not support the requested configuration.")
                     }
                 }
-                sessionId = created.sessionId
+                rootAgentId = created.rootAgentId
                 agentId = created.rootAgentId
                 mutationStarted = false
                 if (message != null) submit(created.rootAgentId, message, created.invocationId)
                 buildJsonObject {
-                    put("session_id", created.sessionId)
-                    put("root_agent_id", created.rootAgentId)
+                    put("root_agent_id", created.rootAgentId.value)
                     put("submitted", message != null)
                 }
             }
@@ -756,17 +756,18 @@ private suspend fun executeSessionAgentOperation(
                     throw OperationRejected("invalid_source", "The calling Agent is not live on the selected backend.")
                 }
                 buildJsonObject {
-                    put("agent_id", target)
+                    put("agent_id", target.value)
                     put("completed", true)
                 }
             }
             is SessionRenameCommand -> {
-                val rootId = services.global.getRootAgentId(command.sessionId)
-                activate(rootId)
+                phase = "activate"
+                if (!services.global.isRootAgent(command.rootAgentId)) throw SessionNotFound()
+                activate(command.rootAgentId)
                 phase = "rename"
-                renameSessionTitle(services.runtime, rootId, command.name) { mutationStarted = true }
+                renameSessionTitle(services.runtime, command.rootAgentId, command.name) { mutationStarted = true }
                 buildJsonObject {
-                    put("session_id", command.sessionId)
+                    put("root_agent_id", command.rootAgentId.value)
                     put("name", command.name)
                 }
             }
@@ -774,30 +775,28 @@ private suspend fun executeSessionAgentOperation(
                 phase = "fork"
                 mutationStarted = true
                 val forked = services.global.forkAgent(command.agentId)
-                sessionId = forked
-                val rootId = services.global.getRootAgentId(forked)
+                rootAgentId = forked
                 buildJsonObject {
-                    put("session_id", forked)
-                    put("root_agent_id", rootId)
+                    put("root_agent_id", forked.value)
                 }
             }
             is SessionArchiveCommand, is SessionUnarchiveCommand -> {
-                val target = checkNotNull(sessionId)
+                val target = checkNotNull(rootAgentId)
                 val archive = command is SessionArchiveCommand
                 phase = if (archive) "archive" else "unarchive"
                 mutationStarted = true
                 if (archive) services.global.archiveSession(target) else services.global.unarchiveSession(target)
                 buildJsonObject {
-                    put("session_id", target)
+                    put("root_agent_id", target.value)
                     put("archived", archive)
                 }
             }
             is SessionDeleteCommand -> {
                 phase = "delete"
                 mutationStarted = true
-                val deleted = services.global.deleteSession(command.sessionId)
+                val deleted = services.global.deleteSession(command.rootAgentId)
                 buildJsonObject {
-                    put("session_id", command.sessionId)
+                    put("root_agent_id", command.rootAgentId.value)
                     put("deleted", deleted)
                 }
             }
@@ -809,7 +808,7 @@ private suspend fun executeSessionAgentOperation(
                 mutationStarted = true
                 val latest = if (compact) services.runtime.forcedCompact(target) else services.runtime.clearPending(target)
                 buildJsonObject {
-                    put("agent_id", target)
+                    put("agent_id", target.value)
                     put("latest_index", latest)
                 }
             }
@@ -820,8 +819,8 @@ private suspend fun executeSessionAgentOperation(
                 mutationStarted = true
                 services.runtime.submitAskUserAnswer(command.agentId, command.askId, response)
                 buildJsonObject {
-                    put("agent_id", command.agentId)
-                    put("ask_id", command.askId)
+                    put("agent_id", command.agentId.value)
+                    put("ask_id", command.askId.value)
                     put("accepted", true)
                 }
             }
@@ -866,7 +865,7 @@ private suspend fun executeSessionAgentOperation(
 }
 
 private suspend fun renameSessionTitle(
-    runtime: AgentRuntimeRpc, id: Int, name: String, onCompareAndSet: (Boolean) -> Unit,
+    runtime: AgentRuntimeRpc, id: AgentId, name: String, onCompareAndSet: (Boolean) -> Unit,
 ) {
     fun conflict(): Nothing = throw OperationRejected("rename_conflict", "The Session title or history changed concurrently.")
     val nonce = runtime.getCacheNonce(id)
@@ -908,10 +907,10 @@ private fun readInvocationSource(env: (String) -> String?): SessionSpawnSource? 
     if (index == null || index < 0 || owner.isNullOrBlank()) {
         throw OperationRejected("invalid_source", "The calling Agent context could not be verified.")
     }
-    return SessionSpawnSource(index, owner)
+    return SessionSpawnSource(AgentId(index), owner)
 }
 
-private suspend fun readAgentStatus(services: RpcServices, agentId: Int, now: () -> Instant): CliAgentStatusOutput {
+private suspend fun readAgentStatus(services: RpcServices, agentId: AgentId, now: () -> Instant): CliAgentStatusOutput {
     services.runtime.keepAgentAlive(agentId)
     val (latestIndex, settings, tokenMeta) = readAgentStatusSnapshot(services.runtime, agentId)
     val running = services.runtime.getRunningTurn(agentId)
@@ -975,12 +974,12 @@ private suspend fun setMcpServerEnabled(
 
 private suspend fun <T> withConsistentStorageSnapshot(
     runtime: AgentRuntimeRpc,
-    sessionIndex: Int,
+    agentId: AgentId,
     block: suspend (cacheNonce: Long, latestIndex: Int) -> T,
 ): T {
     while (true) {
-        val nonce = runtime.getCacheNonce(sessionIndex)
-        val latestIndex = runtime.getLatestIndex(sessionIndex)
+        val nonce = runtime.getCacheNonce(agentId)
+        val latestIndex = runtime.getLatestIndex(agentId)
         try {
             return block(nonce, latestIndex)
         } catch (_: CacheNonceMismatch) {
@@ -997,29 +996,29 @@ internal suspend fun <R> withTerminalRegistration(action: suspend () -> R): R = 
 
 private suspend fun readAskUsers(
     runtime: AgentRuntimeRpc,
-    sessionIndex: Int,
+    agentId: AgentId,
 ): List<AskUserEntry> {
-    val commit = readLatestCommitOrNull(runtime, sessionIndex, AgentCommitType.AskUserTypes)?.commit as? AskUserSnapshot
+    val commit = readLatestCommitOrNull(runtime, agentId, AgentCommitType.AskUserTypes)?.commit as? AskUserSnapshot
     return commit?.entries ?: emptyList()
 }
 
 private suspend fun readAgentStatusSnapshot(
     runtime: AgentRuntimeRpc,
-    sessionIndex: Int,
+    agentId: AgentId,
 ): Triple<Int, KodexAgentSettings, LlmRequestMeta?> =
-    withConsistentStorageSnapshot(runtime, sessionIndex) { nonce, latestIndex ->
-        if (latestIndex < 0) error("Agent $sessionIndex storage is not initialized.")
+    withConsistentStorageSnapshot(runtime, agentId) { nonce, latestIndex ->
+        if (latestIndex < 0) error("Agent $agentId storage is not initialized.")
         val settingsCommit = runtime.getLastCommitsIn(
-            sessionIndex = sessionIndex,
+            agentId = agentId,
             cacheNonce = nonce,
             fromInclusive = 0,
             toInclusive = latestIndex,
             types = AgentCommitType.SettingsTypes,
             limit = 1,
         ).lastOrNull()?.commit as? KodexAgentSettings
-            ?: error("Agent $sessionIndex has no committed settings.")
+            ?: error("Agent $agentId has no committed settings.")
         val tokenMeta = runtime.getLastCommitsIn(
-            sessionIndex = sessionIndex,
+            agentId = agentId,
             cacheNonce = nonce,
             fromInclusive = 0,
             toInclusive = latestIndex,
@@ -1031,13 +1030,13 @@ private suspend fun readAgentStatusSnapshot(
 
 private suspend fun readLatestCommitOrNull(
     runtime: AgentRuntimeRpc,
-    sessionIndex: Int,
+    agentId: AgentId,
     types: Set<AgentCommitType>,
 ): IndexedAgentCommit? =
-    withConsistentStorageSnapshot(runtime, sessionIndex) { nonce, latestIndex ->
+    withConsistentStorageSnapshot(runtime, agentId) { nonce, latestIndex ->
         if (latestIndex < 0) null
         else runtime.getLastCommitsIn(
-            sessionIndex = sessionIndex,
+            agentId = agentId,
             cacheNonce = nonce,
             fromInclusive = 0,
             toInclusive = latestIndex,

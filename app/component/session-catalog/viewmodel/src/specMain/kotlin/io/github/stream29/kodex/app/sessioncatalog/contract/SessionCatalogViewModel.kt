@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.app.sessioncatalog.contract
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.StateFlow
 import kotlin.time.Instant
@@ -147,14 +148,14 @@ public interface SessionCatalogViewModel : AutoCloseable {
      * @throws CancellationException when the caller or component is cancelled.
      * @throws Exception when archive or subsequent reload fails, without rollback/replay.
      */
-    public suspend fun archive(sessionIndex: Int): Unit
+    public suspend fun archive(rootAgentId: AgentId): Unit
 
     /**
      * Unarchives one root Session, then reloads the current snapshot.
      * @throws CancellationException when the caller or component is cancelled.
      * @throws Exception when unarchive or subsequent reload fails, without rollback/replay.
      */
-    public suspend fun unarchive(sessionIndex: Int): Unit
+    public suspend fun unarchive(rootAgentId: AgentId): Unit
 
     /**
      * Cancels owned work. Subsequent commands throw [CancellationException].

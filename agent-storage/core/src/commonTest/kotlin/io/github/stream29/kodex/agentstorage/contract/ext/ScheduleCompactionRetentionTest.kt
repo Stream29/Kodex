@@ -1,6 +1,7 @@
 package io.github.stream29.kodex.agentstorage.contract.ext
 
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionRetainedItem
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAwait
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAwaitEventResult
@@ -17,16 +18,16 @@ import kotlin.test.assertEquals
 val scheduleCompactionRetentionTest by testSuite {
     test("creation and not completion survives across the first and successive checkpoints") {
         val storage = InMemoryKodexAgentStorage.empty()
-        val first = StableSubagentCreatedEvent(71, "Review", "First task")
-        val second = StableSubagentCreatedEvent(72, "Verify", "Second task")
+        val first = StableSubagentCreatedEvent(AgentId(71), "Review", "First task")
+        val second = StableSubagentCreatedEvent(AgentId(72), "Verify", "Second task")
         val firstIndex = storage.commit(first)
-        val i0 = storage.commit(StableSubagentCompletedEvent(71))
+        val i0 = storage.commit(StableSubagentCompletedEvent(AgentId(71)))
         val firstCheckpoint = storage.buildCompactionRetainedItems(i0)
         assertEquals(listOf<CompactionRetainedItem>(first.copy(prompt = "")), firstCheckpoint)
         assertEquals(first, storage.getFirstCommitsIn(firstIndex..firstIndex, setOf(first.commitType), 1).single().commit)
         storage.commit(StableContextCompaction(encryptedContent = "first", retainedItems = firstCheckpoint))
         storage.commit(second)
-        val i1 = storage.commit(StableSubagentCompletedEvent(72))
+        val i1 = storage.commit(StableSubagentCompletedEvent(AgentId(72)))
         val retained = storage.buildCompactionRetainedItems(i1)
         assertEquals(listOf<CompactionRetainedItem>(first.copy(prompt = ""), second.copy(prompt = "")), retained)
         val i2 = storage.commit(StableContextCompaction(encryptedContent = "second", retainedItems = retained))
@@ -35,7 +36,7 @@ val scheduleCompactionRetentionTest by testSuite {
 
     test("a creation notice is charged against the same retention budget") {
         val storage = InMemoryKodexAgentStorage.empty()
-        val spawn = StableSubagentCreatedEvent(73)
+        val spawn = StableSubagentCreatedEvent(AgentId(73))
         storage.commit(spawn)
         val prefix = "schedule #2 fired: "
         val fillsBudget = StableScheduleEvent(2, "x".repeat(256_000 - prefix.length))

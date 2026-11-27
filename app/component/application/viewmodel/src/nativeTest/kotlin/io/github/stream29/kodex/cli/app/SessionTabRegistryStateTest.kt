@@ -1,6 +1,7 @@
 package io.github.stream29.kodex.cli.app
 
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.app.application.contract.ApplicationNavigationState
 import io.github.stream29.kodex.app.application.contract.ApplicationTabSelection
 import io.github.stream29.kodex.app.session.contract.PersistedSessionViewModel
@@ -20,7 +21,7 @@ val sessionTabRegistryStateTest by testSuite {
         applicationFixture { app, _ ->
             val real = app.viewModel.submitTestSession()
             val first = EqualityEqualSession(real, real.agentId)
-            val second = EqualityEqualSession(real, real.agentId + 1)
+            val second = EqualityEqualSession(real, AgentId(real.agentId.value + 1))
             assertEquals(first, second)
             val state = ApplicationNavigationState(listOf(first, second), ApplicationTabSelection.SelectedTab(1))
             assertSame(second, state.selectedSession)
@@ -75,7 +76,7 @@ val sessionTabRegistryStateTest by testSuite {
 
 private class EqualityEqualSession(
     delegate: PersistedSessionViewModel,
-    override val agentId: Int,
+    override val agentId: AgentId,
 ) : PersistedSessionViewModel by delegate {
     override fun equals(other: Any?): Boolean = other is EqualityEqualSession
     override fun hashCode(): Int = 0

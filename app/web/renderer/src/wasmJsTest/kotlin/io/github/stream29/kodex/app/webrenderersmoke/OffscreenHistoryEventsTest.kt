@@ -439,7 +439,7 @@ val offscreenHistoryEventsTest by testSuite {
             "Wait for fixture exit", "timestamp: 1970-01-01T00:00:00Z",
         ),
         Triple(
-            AgentCommitType.AwaitEventToolEvent.decodePayloadJson(
+            AgentCommitType.ToolAwaitEvent.decodePayloadJson(
                 """{"type":"await_event_tool_event","call_id":"migrated","arguments":{"name":"Wait for events","events":[{"type":"user_message"},{"type":"ask_user_answered"},{"type":"schedule_triggered"}]},"result":{"type":"output","value":{"timestamp":"1970-01-01T00:00:00Z"}}}""",
             ),
             "Wait for events", "events: User message\nAsk user answered\nSchedule triggered",

@@ -1,6 +1,7 @@
 package io.github.stream29.kodex.cli.app
 
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.app.application.contract.ApplicationPopupState
 import io.github.stream29.kodex.app.application.contract.ApplicationTabSelection
 import io.github.stream29.kodex.app.session.contract.*
@@ -64,8 +65,8 @@ val sessionTreeCliViewModelTest by testSuite {
     }
     test("popup dismissal compares the exact handle") {
         applicationFixture { app, _ ->
-            val first = app.viewModel.openDeleteSessionPopup(91)
-            val next = app.viewModel.openDeleteSessionPopup(92)
+            val first = app.viewModel.openDeleteSessionPopup(AgentId(91))
+            val next = app.viewModel.openDeleteSessionPopup(AgentId(92))
             assertFalse(app.viewModel.dismissPopup(first))
             assertSame(next, app.viewModel.popup.value)
             assertTrue(app.viewModel.dismissPopup(next))
@@ -77,7 +78,7 @@ val sessionTreeCliViewModelTest by testSuite {
             val vm = app.viewModel
             val session = vm.submitTestSession()
             vm.selectNewSession()
-            val popup = vm.openDeleteSessionPopup(92)
+            val popup = vm.openDeleteSessionPopup(AgentId(92))
             vm.withMountedCatalog { catalog ->
                 val cwd = session.settings.value.cwd.toString()
                 val row = catalog.state.first { it.pages[cwd]?.entries?.size == 1 }.pages.getValue(cwd).entries.single()

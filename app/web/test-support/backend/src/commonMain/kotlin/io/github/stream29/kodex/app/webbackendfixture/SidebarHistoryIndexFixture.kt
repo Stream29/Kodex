@@ -2,6 +2,7 @@ package io.github.stream29.kodex.app.webbackendfixture
 
 import io.github.stream29.kodex.utils.mq.InMemoryMqBroker
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.*
 import io.github.stream29.kodex.agentstorage.contract.ext.initialize
 import io.github.stream29.kodex.agentsession.sqlite.SqliteKodexSessionRepository
@@ -21,9 +22,8 @@ internal suspend fun CoroutineScope.seedSidebarHistoryIndexFixture(home: Path) {
     prepareKodexHome(home).closeAndJoin()
     val repository = SqliteKodexSessionRepository(home, testKodexAgentDependencies(), InMemoryMqBroker())
     try {
-        val sessionId = repository.create()
-        val rootId = repository.getRootAgentId(sessionId)
-        val root = repository.open(sessionId)
+        val rootId = repository.create()
+        val root = repository.open(rootId)
         root.runtime.modify { it.initialize(testSettings("IdxSource", home)) }
         val childId = repository.createChild(rootId).agentId
         checkNotNull(repository.openAgent(childId)).runtime.modify { storage ->
@@ -45,7 +45,7 @@ internal suspend fun CoroutineScope.seedSidebarHistoryIndexFixture(home: Path) {
                 listOf(PlanItemArg("PreviewPlanStep", StepStatus.Completed)),
             )))
             storage.commit(StableAskUserEvent(
-                askId = 1,
+                askId = AskId(1),
                 arguments = RequestUserInputArgs(listOf(
                     RequestUserInputQuestion("credential", "FixtureQuestion", "Enter the fixture credential", isSecret = true),
                 )),

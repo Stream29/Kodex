@@ -3,6 +3,7 @@ package io.github.stream29.kodex.agentsession.contract
 import io.github.stream29.kodex.agentruntime.contract.AgentRuntime
 import io.github.stream29.kodex.agentruntime.contract.AgentStopEvent
 import io.github.stream29.kodex.agentruntime.contract.PendingAwaitDeadline
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.contract.MutableObservableKodexAgentStorage
 import kotlinx.coroutines.CoroutineScope
@@ -18,21 +19,21 @@ public val DefaultKodexSessionTtl: Duration = 60.seconds
 /** Default interval for automatic TTL renewal while [AgentRuntime.runningTurn] is non-null. */
 public val DefaultKodexSessionRenewalInterval: Duration = 20.seconds
 
-/** [AgentStopEvent] paired with its owning root Session [entryIndex]. */
+/** [AgentStopEvent] paired with its owning root Session [rootAgentId] and concrete [agentId]. */
 public data class IndexedAgentStopEvent(
-    public val entryIndex: Int,
+    public val rootAgentId: AgentId,
     public val event: AgentStopEvent,
-    public val agentId: Int = entryIndex,
+    public val agentId: AgentId = rootAgentId,
 )
 
 /**
- * One exclusively owned root Agent in a Codex session.
+ * One exclusively owned Agent (root or child) in a Kodex session.
  *
  * This interface combines one Agent's observable mutable storage with the
  * runtime created when this session is opened.
  */
 public interface KodexAgentSession : CoroutineScope {
-    public val sessionId: Int
+    public val rootAgentId: AgentId
     public val storage: MutableObservableKodexAgentStorage
 
     /** The AgentRuntime owned by this open session. */
@@ -41,11 +42,8 @@ public interface KodexAgentSession : CoroutineScope {
 
 /** Persisted metadata and commands for one root Session entry. */
 public interface KodexSessionEntry {
-    /** Root Session entry index within the owning repository. */
-    public val entryIndex: Int
-
-    /** The persisted Agent ID of this Session's root. It is not the Session ID. */
-    public val rootAgentId: Int
+    /** The persisted root Agent ID identifying this Session. */
+    public val rootAgentId: AgentId
 
     /** The latest root Agent name, or `null` while the entry is uninitialized. */
     public val name: String?
@@ -74,15 +72,15 @@ public interface KodexSessionEntry {
 
 /** Persisted identity and direct parent relation, independent of runtime residency. */
 public data class StoredAgent(
-    public val agentId: Int,
-    public val sessionId: Int,
-    public val parentAgentId: Int?,
+    public val agentId: AgentId,
+    public val rootAgentId: AgentId,
+    public val parentAgentId: AgentId?,
     public val completed: Boolean,
 )
 
 /** An unopened, independent Session and its source settings at the captured fork boundary. */
 public data class AgentForkCopy(
-    public val sessionId: Int,
+    public val rootAgentId: AgentId,
     public val boundarySettings: KodexAgentSettings,
 )
 
@@ -93,35 +91,32 @@ public class AgentForkSourceChanged : IllegalStateException("The fork source's a
  * One collection of root Session entries owning in-memory [KodexAgentSession] residency and TTL.
  */
 public interface KodexSessionRepository : CoroutineScope {
-    /** Ordered snapshot of this repository's root Session entry indices. */
-    public val entries: StateFlow<List<Int>>
+    /** Ordered snapshot of this repository's root Session Agent IDs. */
+    public val entries: StateFlow<List<AgentId>>
 
     /** Snapshot of current runtime owners keyed by AgentId (root or child). */
-    public val openSessions: StateFlow<Map<Int, KodexAgentSession>>
+    public val openSessions: StateFlow<Map<AgentId, KodexAgentSession>>
 
     /** The earliest armed timeout for each Agent, including nonresident Sessions. */
-    public val pendingAwaitDeadlines: StateFlow<Map<Int, PendingAwaitDeadline>>
+    public val pendingAwaitDeadlines: StateFlow<Map<AgentId, PendingAwaitDeadline>>
 
     /** Aggregated [AgentRuntime.stopEvents] from all open Sessions in this repository. */
     public val stopEvents: Flow<IndexedAgentStopEvent>
 
     /** Returns the current [entries] snapshot in stable repository order. */
-    public suspend fun list(): List<Int>
+    public suspend fun list(): List<AgentId>
 
     /** Reads one exact root Session as an actionable entry without scanning other metadata. */
-    public suspend fun getEntry(entryIndex: Int): KodexSessionEntry
-
-    /** Looks up the exact root without opening or renewing the Agent. */
-    public suspend fun getRootAgentId(entryIndex: Int): Int = getEntry(entryIndex).rootAgentId
+    public suspend fun getEntry(rootAgentId: AgentId): KodexSessionEntry
 
     /** Persisted identity lookup; never opens or renews an owner. */
-    public suspend fun getAgentRecord(agentId: Int): StoredAgent?
+    public suspend fun getAgentRecord(agentId: AgentId): StoredAgent?
 
     /** Opens or renews an exact Agent; returns null if it does not exist. */
-    public suspend fun openAgent(agentId: Int): KodexAgentSession?
+    public suspend fun openAgent(agentId: AgentId): KodexAgentSession?
 
     /** Opens or renews the Agent only if [expected] is still its armed await deadline. */
-    public suspend fun openForAwaitDeadline(agentId: Int, expected: PendingAwaitDeadline): KodexAgentSession?
+    public suspend fun openForAwaitDeadline(agentId: AgentId, expected: PendingAwaitDeadline): KodexAgentSession?
 
     /**
      * Lists root Session catalog metadata.
@@ -131,11 +126,11 @@ public interface KodexSessionRepository : CoroutineScope {
      */
     public suspend fun listEntries(includeArchived: Boolean = true): List<KodexSessionEntry>
 
-    /** Creates one uninitialized direct Agent, then returns its entry index. */
-    public suspend fun create(): Int
+    /** Creates one uninitialized root Agent, then returns its root [AgentId]. */
+    public suspend fun create(): AgentId
 
     /** Internal full-entry copy used by storage operations; not the Agent fork command. */
-    public suspend fun createFork(sourceEntryIndex: Int): Int
+    public suspend fun createFork(sourceRootAgentId: AgentId): AgentId
 
     /**
      * Copies the effective history of the exact source Agent to a new root. A null boundary
@@ -144,22 +139,22 @@ public interface KodexSessionRepository : CoroutineScope {
      * nonresident source. A changed owner rejects the capture rather than rebinding it.
      */
     public suspend fun createAgentFork(
-        sourceAgentId: Int,
+        sourceAgentId: AgentId,
         expectedOwner: KodexAgentSession?,
         untilExclusive: Int?,
     ): AgentForkCopy?
 
     /** Opens (or reuses) one root Session entry and grants/renews its residency TTL. */
-    public suspend fun open(entryIndex: Int): KodexAgentSession
+    public suspend fun open(rootAgentId: AgentId): KodexAgentSession
 
-    /** Closes the in-memory [KodexAgentSession] for [entryIndex] if currently open. */
-    public suspend fun closeSession(entryIndex: Int)
+    /** Closes the in-memory [KodexAgentSession] for [rootAgentId] if currently open. */
+    public suspend fun closeSession(rootAgentId: AgentId)
 
     /** Closes all currently open in-memory [KodexAgentSession]s without deleting persisted data. */
     public suspend fun closeAllSessions()
 
-    /** Removes one root Session entry and its complete storage. */
-    public suspend fun delete(entryIndex: Int)
+    /** Removes one root Session entry and its complete subtree and storage. */
+    public suspend fun delete(rootAgentId: AgentId)
 }
 
 /** Explicit deletion did not start because a child of the Session is running. */

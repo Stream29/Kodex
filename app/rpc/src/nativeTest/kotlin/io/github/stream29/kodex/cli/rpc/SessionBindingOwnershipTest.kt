@@ -170,7 +170,7 @@ val sessionBindingOwnershipTest by testSuite(compartment = { TestCompartment.Rea
                 shutdown.join()
                 assertEquals(PersistedSessionLifecycleState.Closed, session.lifecycle.value)
                 assertTrue(services.global.getSessionCatalog(true).single().isActive)
-                assertFailsWith<IllegalStateException> { views.open(session.sessionIndex) }
+                assertFailsWith<IllegalStateException> { views.open(session.rootAgentId) }
             } finally { finish.complete(Unit) }
         }
     }
@@ -195,19 +195,19 @@ val sessionBindingOwnershipTest by testSuite(compartment = { TestCompartment.Rea
                     views.release(first)
                 }
                 val opening = async(Dispatchers.Unconfined, start = CoroutineStart.UNDISPATCHED) {
-                    runCatching { views.open(first.sessionIndex) }
+                    runCatching { views.open(first.rootAgentId) }
                 }
                 tasks.complete(rawRelease to opening)
             }
             try {
-                views.release(first.sessionIndex)
+                views.release(first.rootAgentId)
                 val (rawRelease, opening) = tasks.await()
                 rawRelease.await()
                 val reopened = opening.await().getOrThrow() as RpcSessionView
                 assertNotSame(first, reopened)
                 assertEquals(SessionViewStatus.Ready, reopened.status.value)
                 assertNotNull(reopened.rootAgent.value)
-                assertSame(reopened, views.open(first.sessionIndex))
+                assertSame(reopened, views.open(first.rootAgentId))
                 assertTrue(services.global.getSessionCatalog(true).single().isActive)
             } finally {
                 inlineUnarchive = false

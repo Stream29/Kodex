@@ -2,6 +2,7 @@ package io.github.stream29.kodex.app.webrenderersmoke
 
 import androidx.compose.runtime.*
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.app.agent.contract.*
 import io.github.stream29.kodex.app.application.contract.*
 import io.github.stream29.kodex.app.history.contract.AgentHistoryViewModel
@@ -137,20 +138,20 @@ val offscreenApplicationRootCommandsTest by testSuite {
                 confirms += untilExclusive to expectedGeneration
                 return 1
             }
-            override suspend fun forkHistory(untilExclusive: Int, expectedGeneration: Long): Int {
+            override suspend fun forkHistory(untilExclusive: Int, expectedGeneration: Long): AgentId {
                 forks += Triple(this, untilExclusive, expectedGeneration)
-                return 99
+                return AgentId(99)
             }
         }
         val session = NavigationSession(23, "captured", agent)
-        val opened = mutableListOf<Int>()
+        val opened = mutableListOf<AgentId>()
         val rename = createSessionRenameViewModel("captured") { error("No rename command in focus fixture") }
         val popup = ApplicationPopupState.RenameSession(object : RenameSessionPopupViewModel, SessionRenameViewModel by rename {
             override val target = session
         })
         val app = object : NavigationApplication(listOf(session)) {
             override val popup = MutableStateFlow<ApplicationPopupState>(ApplicationPopupState.Closed)
-            override suspend fun openSession(sessionIndex: Int): PersistedSessionViewModel { opened += sessionIndex; return session }
+            override suspend fun openSession(rootAgentId: AgentId): PersistedSessionViewModel { opened += rootAgentId; return session }
         }
         app.navigation.value = ApplicationNavigationState(listOf(session), ApplicationTabSelection.SelectedTab(0))
         var opening by mutableStateOf<ApplicationHistoryMenuOpening?>(null)
@@ -182,7 +183,7 @@ val offscreenApplicationRootCommandsTest by testSuite {
             scene.settle { confirms == listOf(2 to window.generation) && opening == null }
             open()
             renderer.history.action("fork-from-here").onClick()
-            scene.settle { opened == listOf(99) }
+            scene.settle { opened == listOf(AgentId(99)) }
             assertSame(agent, forks.single().first)
             assertEquals(Triple(agent, 2, window.generation), forks.single())
             open()

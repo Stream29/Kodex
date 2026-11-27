@@ -7,6 +7,7 @@ import io.github.stream29.kodex.agentschedule.contract.ScheduleRecord
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRepository
 import io.github.stream29.kodex.agentsession.contract.KodexSessionEntry
 import io.github.stream29.kodex.agentsession.sqlite.SqliteKodexSessionRepository
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionCatalogEntry
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupPage
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupSummary
@@ -174,7 +175,7 @@ internal class BackendGlobalRpc(
         return SessionGroupPage(cwd, page.groupNonce, page.entries.map { it.toCatalogEntry() }, page.hiddenCount)
     }
 
-    override suspend fun createSession(cwd: Path): Int = sessions.createSession(cwd)
+    override suspend fun createSession(cwd: Path): AgentId = sessions.createSession(cwd)
 
     override suspend fun spawnSession(request: SessionSpawnRequest): SessionSpawnResult =
         sessions.spawnSession(request) { settings.models.value }
@@ -191,7 +192,7 @@ internal class BackendGlobalRpc(
     }
 
     override suspend fun createSchedule(
-        agentId: Int,
+        agentId: AgentId,
         triggerAt: Instant,
         cron: String?,
         description: String,
@@ -208,7 +209,7 @@ internal class BackendGlobalRpc(
         }
     }
 
-    override suspend fun listSchedules(agentId: Int): List<ScheduleRecord> = inBackend {
+    override suspend fun listSchedules(agentId: AgentId): List<ScheduleRecord> = inBackend {
         val repository = checkNotNull(schedules) { "ScheduleRepository is not configured on BackendGlobalRpc." }
         repository.list(agentId)
     }
@@ -250,28 +251,27 @@ internal class BackendGlobalRpc(
         raw.materializeImageBlocks(mediaRoot = mediaRoot, serverName = serverName)
     }
 
-    override suspend fun getRootAgentId(sessionIndex: Int): Int = sessions.getRootAgentId(sessionIndex)
-    override suspend fun archiveSession(sessionIndex: Int): Unit = sessions.archiveSession(sessionIndex)
-    override suspend fun unarchiveSession(sessionIndex: Int): Unit = sessions.unarchiveSession(sessionIndex)
-    override suspend fun forkAgent(agentId: Int): Int = sessions.forkAgent(agentId)
+    override suspend fun isRootAgent(agentId: AgentId): Boolean = sessions.isRootAgent(agentId)
+    override suspend fun archiveSession(rootAgentId: AgentId): Unit = sessions.archiveSession(rootAgentId)
+    override suspend fun unarchiveSession(rootAgentId: AgentId): Unit = sessions.unarchiveSession(rootAgentId)
+    override suspend fun forkAgent(agentId: AgentId): AgentId = sessions.forkAgent(agentId)
     override suspend fun forkAgentHistory(
-        agentId: Int,
+        agentId: AgentId,
         untilExclusive: Int,
         expectedCacheNonce: Long,
-    ): Int = sessions.forkAgentHistory(agentId, untilExclusive, expectedCacheNonce)
+    ): AgentId = sessions.forkAgentHistory(agentId, untilExclusive, expectedCacheNonce)
 
-    override suspend fun deleteSession(sessionIndex: Int): Boolean = sessions.deleteSession(sessionIndex)
+    override suspend fun deleteSession(rootAgentId: AgentId): Boolean = sessions.deleteSession(rootAgentId)
 }
 
 internal fun KodexSessionEntry.toCatalogEntry(): SessionCatalogEntry = SessionCatalogEntry(
-    sessionIndex = entryIndex,
+    rootAgentId = rootAgentId,
     name = name,
     createdAt = createdAt,
     updatedAt = lastActivityAt,
     archived = archived,
     running = running,
     isActive = isActive,
-    rootAgentId = rootAgentId,
 )
 
 private suspend fun CallToolResult.materializeImageBlocks(

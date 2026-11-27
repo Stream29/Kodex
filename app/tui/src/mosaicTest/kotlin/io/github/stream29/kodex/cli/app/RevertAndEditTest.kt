@@ -3,6 +3,7 @@ package io.github.stream29.kodex.cli.app
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentsession.inmemory.InMemoryKodexSessionRepository
 import io.github.stream29.kodex.agentsession.test.testKodexAgentDependencies
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
@@ -63,11 +64,11 @@ val revertAndEditTest by testSuite {
 
     test("first user message reverts to empty history and replaces only its owner's draft") {
         val text = "  修改这条消息\n保留换行  "
-        var seededSessionIndex = -1
+        var seededRootAgentId: AgentId? = null
         val fixture = SessionViewModelTestFixture.create(
             this,
             seed = { home ->
-                seededSessionIndex = seedTestHistory(
+                seededRootAgentId = seedTestHistory(
                     home,
                     "owner",
                     mapOf(1 to StableUserMessage(listOf(ContentItem.InputText(text)))),
@@ -75,9 +76,9 @@ val revertAndEditTest by testSuite {
             },
         )
         try {
-            val session = fixture.rpc.sessions.open(seededSessionIndex)
+            val session = fixture.rpc.sessions.open(checkNotNull(seededRootAgentId))
             val other = fixture.persistedSession("other")
-            val binding = fixture.rpc.views.open(session.sessionIndex).current()
+            val binding = fixture.rpc.views.open(session.rootAgentId).current()
             val userIndex = fixture.rpc.services.runtime.getLatestIndex(session.agentId)
             assertEquals(1, userIndex)
             binding.latestIndex.first { it >= userIndex }

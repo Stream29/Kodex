@@ -13,111 +13,122 @@ import kotlinx.serialization.json.Json
 import kotlin.time.Instant
 
 /**
+ * Storage commit family grouping fine-grained [AgentCommitType] entries.
+ */
+@Serializable
+public enum class AgentCommitFamily {
+    Index,
+    Work,
+    Settings,
+    LlmRequestMeta,
+    Unstable,
+    Steer,
+    AskUser,
+}
+
+/**
  * Fine-grained persisted commit discriminator matching `agent_commits.type`.
  */
 @Serializable
 public enum class AgentCommitType(
     public val wireName: String,
-    public val legacyTimelineName: String,
+    public val family: AgentCommitFamily,
 ) {
     @SerialName("user_message")
-    UserMessage("user_message", "index"),
-
-    @SerialName("event_ask_user")
-    EventAskUser("event_ask_user", "index"),
-
-    @SerialName("event_schedule")
-    EventSchedule("event_schedule", "index"),
-
-    @SerialName("event_terminal_exited")
-    EventTerminalExited("event_terminal_exited", "work"),
-
-    @SerialName("assistant_message")
-    AssistantMessage("assistant_message", "index"),
+    UserMessage("user_message", AgentCommitFamily.Index),
 
     @SerialName("assistant_message_commentary")
-    AssistantMessageCommentary("assistant_message_commentary", "index"),
+    AssistantMessageCommentary("assistant_message_commentary", AgentCommitFamily.Index),
 
     @SerialName("assistant_message_final")
-    AssistantMessageFinal("assistant_message_final", "index"),
+    AssistantMessageFinal("assistant_message_final", AgentCommitFamily.Index),
 
     @SerialName("developer_message")
-    DeveloperMessage("developer_message", "index"),
+    DeveloperMessage("developer_message", AgentCommitFamily.Index),
 
     @SerialName("agent_message")
-    AgentMessage("agent_message", "index"),
+    AgentMessage("agent_message", AgentCommitFamily.Index),
 
-    @SerialName("plan_update")
-    PlanUpdate("plan_update", "index"),
+    @SerialName("event_ask_user")
+    EventAskUser("event_ask_user", AgentCommitFamily.Index),
 
-    @SerialName("context_compaction")
-    ContextCompaction("context_compaction", "index"),
+    @SerialName("event_schedule")
+    EventSchedule("event_schedule", AgentCommitFamily.Index),
 
-    @SerialName("reasoning")
-    Reasoning("reasoning", "work"),
-
-    @SerialName("command_execution_tool_event")
-    CommandExecutionToolEvent("command_execution_tool_event", "work"),
-
-    @SerialName("await_event_tool_event")
-    AwaitEventToolEvent("await_event_tool_event", "work"),
-
-    @SerialName("patch_tool_event")
-    PatchToolEvent("patch_tool_event", "work"),
-
-    @SerialName("read_media_tool_event")
-    ReadMediaToolEvent("read_media_tool_event", "work"),
-
-    @SerialName("invalid_tool_call")
-    InvalidToolCall("invalid_tool_call", "work"),
-
-    @SerialName("server_tool_search")
-    ServerToolSearch("server_tool_search", "work"),
-
-    @SerialName("hosted_web_search")
-    HostedWebSearch("hosted_web_search", "work"),
-
-    @SerialName("hosted_image_generation")
-    HostedImageGeneration("hosted_image_generation", "work"),
-
-    @SerialName("json_tool_event")
-    JsonToolEvent("json_tool_event", "work"),
-
-    @SerialName("text_tool_event")
-    TextToolEvent("text_tool_event", "work"),
-
-    @SerialName("custom_tool_event")
-    CustomToolEvent("custom_tool_event", "work"),
-
-    @SerialName("settings")
-    Settings("settings", "settings"),
-
-    @SerialName("llm_request_meta_legacy")
-    LlmRequestMetaLegacy("llm_request_meta_legacy", "llm-request-meta"),
-
-    @SerialName("llm_request_meta_initialization")
-    LlmRequestMetaInitialization("llm_request_meta_initialization", "llm-request-meta"),
-
-    @SerialName("llm_request_meta_compaction")
-    LlmRequestMetaCompaction("llm_request_meta_compaction", "llm-request-meta"),
-
-    @SerialName("llm_request_meta_response")
-    LlmRequestMetaResponse("llm_request_meta_response", "llm-request-meta"),
-
-    @SerialName("unstable")
-    Unstable("unstable", "unstable"),
-
-    @SerialName("steer")
-    Steer("steer", "steer"),
-
-    @SerialName("ask_user")
-    AskUser("ask_user", "ask-user"),
+    @SerialName("event_terminal_exited")
+    EventTerminalExited("event_terminal_exited", AgentCommitFamily.Work),
 
     @SerialName("event_subagent_created")
-    EventSubagentCreated("event_subagent_created", "index"),
+    EventSubagentCreated("event_subagent_created", AgentCommitFamily.Index),
 
     @SerialName("event_subagent_completed")
-    EventSubagentCompleted("event_subagent_completed", "index");
+    EventSubagentCompleted("event_subagent_completed", AgentCommitFamily.Index),
+
+    @SerialName("tool_command_execution")
+    ToolCommandExecution("tool_command_execution", AgentCommitFamily.Work),
+
+    @SerialName("tool_await_event")
+    ToolAwaitEvent("tool_await_event", AgentCommitFamily.Work),
+
+    @SerialName("tool_patch")
+    ToolPatch("tool_patch", AgentCommitFamily.Work),
+
+    @SerialName("tool_read_media")
+    ToolReadMedia("tool_read_media", AgentCommitFamily.Work),
+
+    @SerialName("tool_json")
+    ToolJson("tool_json", AgentCommitFamily.Work),
+
+    @SerialName("tool_text")
+    ToolText("tool_text", AgentCommitFamily.Work),
+
+    @SerialName("tool_custom")
+    ToolCustom("tool_custom", AgentCommitFamily.Work),
+
+    @SerialName("tool_invalid_call")
+    ToolInvalidCall("tool_invalid_call", AgentCommitFamily.Work),
+
+    @SerialName("tool_server_search")
+    ToolServerSearch("tool_server_search", AgentCommitFamily.Work),
+
+    @SerialName("tool_hosted_web_search")
+    ToolHostedWebSearch("tool_hosted_web_search", AgentCommitFamily.Work),
+
+    @SerialName("tool_hosted_image_generation")
+    ToolHostedImageGeneration("tool_hosted_image_generation", AgentCommitFamily.Work),
+
+    @SerialName("reasoning")
+    Reasoning("reasoning", AgentCommitFamily.Work),
+
+    @SerialName("plan_update")
+    PlanUpdate("plan_update", AgentCommitFamily.Index),
+
+    @SerialName("compaction_replay")
+    CompactionReplay("compaction_replay", AgentCommitFamily.Index),
+
+    @SerialName("llm_request_meta_legacy")
+    LlmRequestMetaLegacy("llm_request_meta_legacy", AgentCommitFamily.LlmRequestMeta),
+
+    @SerialName("llm_request_meta_initialization")
+    LlmRequestMetaInitialization("llm_request_meta_initialization", AgentCommitFamily.LlmRequestMeta),
+
+    @SerialName("llm_request_meta_compaction")
+    LlmRequestMetaCompaction("llm_request_meta_compaction", AgentCommitFamily.LlmRequestMeta),
+
+    @SerialName("llm_request_meta_response")
+    LlmRequestMetaResponse("llm_request_meta_response", AgentCommitFamily.LlmRequestMeta),
+
+    @SerialName("settings_snapshot")
+    SettingsSnapshot("settings_snapshot", AgentCommitFamily.Settings),
+
+    @SerialName("unstable_snapshot")
+    UnstableSnapshot("unstable_snapshot", AgentCommitFamily.Unstable),
+
+    @SerialName("steer_snapshot")
+    SteerSnapshot("steer_snapshot", AgentCommitFamily.Steer),
+
+    @SerialName("ask_user_snapshot")
+    AskUserSnapshot("ask_user_snapshot", AgentCommitFamily.AskUser);
 
     public companion object {
         private val byWireName: Map<String, AgentCommitType> =
@@ -125,20 +136,7 @@ public enum class AgentCommitType(
 
         public val All: Set<AgentCommitType> = entries.toSet()
 
-        public val IndexTypes: Set<AgentCommitType> = setOf(
-            UserMessage,
-            EventAskUser,
-            EventSchedule,
-            EventSubagentCreated,
-            EventSubagentCompleted,
-            AssistantMessage,
-            AssistantMessageCommentary,
-            AssistantMessageFinal,
-            DeveloperMessage,
-            AgentMessage,
-            PlanUpdate,
-            ContextCompaction,
-        )
+        public val IndexTypes: Set<AgentCommitType> = entries.filter { it.family == AgentCommitFamily.Index }.toSet()
 
         public val TurnStartBoundaryTypes: Set<AgentCommitType> = setOf(
             UserMessage,
@@ -146,7 +144,6 @@ public enum class AgentCommitType(
             EventSchedule,
             EventSubagentCompleted,
             EventTerminalExited,
-            AssistantMessage,
             AssistantMessageCommentary,
             AssistantMessageFinal,
         )
@@ -159,35 +156,17 @@ public enum class AgentCommitType(
             EventSubagentCreated,
         )
 
-        public val WorkTypes: Set<AgentCommitType> = setOf(
-            EventTerminalExited,
-            Reasoning,
-            CommandExecutionToolEvent,
-            AwaitEventToolEvent,
-            PatchToolEvent,
-            ReadMediaToolEvent,
-            InvalidToolCall,
-            ServerToolSearch,
-            HostedWebSearch,
-            HostedImageGeneration,
-            JsonToolEvent,
-            TextToolEvent,
-            CustomToolEvent,
-        )
+        public val WorkTypes: Set<AgentCommitType> = entries.filter { it.family == AgentCommitFamily.Work }.toSet()
 
         public val CleanEventTypes: Set<AgentCommitType> = IndexTypes + WorkTypes
 
-        public val LlmRequestMetaTypes: Set<AgentCommitType> = setOf(
-            LlmRequestMetaLegacy,
-            LlmRequestMetaInitialization,
-            LlmRequestMetaCompaction,
-            LlmRequestMetaResponse,
-        )
+        public val LlmRequestMetaTypes: Set<AgentCommitType> =
+            entries.filter { it.family == AgentCommitFamily.LlmRequestMeta }.toSet()
 
-        public val SettingsTypes: Set<AgentCommitType> = setOf(Settings)
-        public val UnstableTypes: Set<AgentCommitType> = setOf(Unstable)
-        public val SteerTypes: Set<AgentCommitType> = setOf(Steer)
-        public val AskUserTypes: Set<AgentCommitType> = setOf(AskUser)
+        public val SettingsTypes: Set<AgentCommitType> = setOf(SettingsSnapshot)
+        public val UnstableTypes: Set<AgentCommitType> = setOf(UnstableSnapshot)
+        public val SteerTypes: Set<AgentCommitType> = setOf(SteerSnapshot)
+        public val AskUserTypes: Set<AgentCommitType> = setOf(AskUserSnapshot)
 
         public fun fromWireName(wireName: String): AgentCommitType =
             byWireName[wireName] ?: throw IllegalArgumentException("Unknown AgentCommitType wireName: $wireName")
@@ -221,33 +200,32 @@ public sealed interface AgentCommit {
             is StableSubagentCompletedEvent -> AgentCommitType.EventSubagentCompleted
             is StableAssistantMessage -> when (phase) {
                 MessagePhase.Commentary -> AgentCommitType.AssistantMessageCommentary
-                MessagePhase.FinalAnswer -> AgentCommitType.AssistantMessageFinal
-                null -> AgentCommitType.AssistantMessage
+                MessagePhase.FinalAnswer, null -> AgentCommitType.AssistantMessageFinal
             }
             is StableDeveloperMessage -> AgentCommitType.DeveloperMessage
             is StableAgentMessage -> AgentCommitType.AgentMessage
             is StablePlanUpdate -> AgentCommitType.PlanUpdate
-            is StableContextCompaction -> AgentCommitType.ContextCompaction
+            is StableContextCompaction -> AgentCommitType.CompactionReplay
             is StableReasoning -> AgentCommitType.Reasoning
-            is StableCommandExecution -> AgentCommitType.CommandExecutionToolEvent
-            is StableAwait -> AgentCommitType.AwaitEventToolEvent
-            is StablePatch -> AgentCommitType.PatchToolEvent
-            is StableReadMedia -> AgentCommitType.ReadMediaToolEvent
-            is StableInvalidToolCall -> AgentCommitType.InvalidToolCall
-            is StableServerToolSearch -> AgentCommitType.ServerToolSearch
-            is StableWebSearchCall -> AgentCommitType.HostedWebSearch
-            is StableImageGenerationCall -> AgentCommitType.HostedImageGeneration
-            is StableJsonTool -> AgentCommitType.JsonToolEvent
-            is StableTextTool -> AgentCommitType.TextToolEvent
-            is StableCustomTool -> AgentCommitType.CustomToolEvent
-            is KodexAgentSettings -> AgentCommitType.Settings
+            is StableCommandExecution -> AgentCommitType.ToolCommandExecution
+            is StableAwait -> AgentCommitType.ToolAwaitEvent
+            is StablePatch -> AgentCommitType.ToolPatch
+            is StableReadMedia -> AgentCommitType.ToolReadMedia
+            is StableInvalidToolCall -> AgentCommitType.ToolInvalidCall
+            is StableServerToolSearch -> AgentCommitType.ToolServerSearch
+            is StableWebSearchCall -> AgentCommitType.ToolHostedWebSearch
+            is StableImageGenerationCall -> AgentCommitType.ToolHostedImageGeneration
+            is StableJsonTool -> AgentCommitType.ToolJson
+            is StableTextTool -> AgentCommitType.ToolText
+            is StableCustomTool -> AgentCommitType.ToolCustom
+            is KodexAgentSettings -> AgentCommitType.SettingsSnapshot
             is LlmRequestMeta.Legacy -> AgentCommitType.LlmRequestMetaLegacy
             is LlmRequestMeta.Initialization -> AgentCommitType.LlmRequestMetaInitialization
             is LlmRequestMeta.Compaction -> AgentCommitType.LlmRequestMetaCompaction
             is LlmRequestMeta.Response -> AgentCommitType.LlmRequestMetaResponse
-            is UnstableSnapshot -> AgentCommitType.Unstable
-            is SteerSnapshot -> AgentCommitType.Steer
-            is AskUserSnapshot -> AgentCommitType.AskUser
+            is UnstableSnapshot -> AgentCommitType.UnstableSnapshot
+            is SteerSnapshot -> AgentCommitType.SteerSnapshot
+            is AskUserSnapshot -> AgentCommitType.AskUserSnapshot
         }
 }
 
@@ -329,7 +307,7 @@ public fun AgentCommitType.decodePayloadJson(
     val decoded: AgentCommit = when (this) {
         in AgentCommitType.IndexTypes -> json.decodeFromString(IndexCommit.serializer(), payloadJson)
         in AgentCommitType.WorkTypes -> json.decodeFromString(WorkCommit.serializer(), payloadJson)
-        AgentCommitType.Settings -> json.decodeFromString(KodexAgentSettings.serializer(), payloadJson)
+        AgentCommitType.SettingsSnapshot -> json.decodeFromString(KodexAgentSettings.serializer(), payloadJson)
         AgentCommitType.LlmRequestMetaLegacy ->
             json.decodeFromString(LlmRequestMeta.Legacy.serializer(), payloadJson)
         AgentCommitType.LlmRequestMetaInitialization ->
@@ -338,9 +316,9 @@ public fun AgentCommitType.decodePayloadJson(
             json.decodeFromString(LlmRequestMeta.Compaction.serializer(), payloadJson)
         AgentCommitType.LlmRequestMetaResponse ->
             json.decodeFromString(LlmRequestMeta.Response.serializer(), payloadJson)
-        AgentCommitType.Unstable -> UnstableSnapshot(json.decodeFromString(UnstableEventListSerializer, payloadJson))
-        AgentCommitType.Steer -> SteerSnapshot(json.decodeFromString(SteerableEventListSerializer, payloadJson))
-        AgentCommitType.AskUser -> AskUserSnapshot(json.decodeFromString(AskUserEntryListSerializer, payloadJson))
+        AgentCommitType.UnstableSnapshot -> UnstableSnapshot(json.decodeFromString(UnstableEventListSerializer, payloadJson))
+        AgentCommitType.SteerSnapshot -> SteerSnapshot(json.decodeFromString(SteerableEventListSerializer, payloadJson))
+        AgentCommitType.AskUserSnapshot -> AskUserSnapshot(json.decodeFromString(AskUserEntryListSerializer, payloadJson))
         else -> error("Unhandled AgentCommitType: $this")
     }
     require(decoded.commitType == this) {

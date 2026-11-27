@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.app.sessioncatalog.contract
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.app.sessiondelete.contract.SessionDeleteViewModel
 import kotlinx.coroutines.CancellationException
 
@@ -18,7 +19,7 @@ public interface SessionCatalogInteractions {
      * @throws CancellationException when the caller or catalog is cancelled.
      * @throws Exception when registry initialization/navigation fails; the host reports it.
      */
-    public suspend fun openSession(sessionIndex: Int): Unit
+    public suspend fun openSession(rootAgentId: AgentId): Unit
 
     /**
      * Dismisses only the opening captured by this port. A replaced opening is a no-op.

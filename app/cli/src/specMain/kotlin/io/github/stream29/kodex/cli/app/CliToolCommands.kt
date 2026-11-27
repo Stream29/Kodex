@@ -7,6 +7,7 @@ import com.github.ajalt.clikt.core.ParameterHolder
 import com.github.ajalt.clikt.core.UsageError
 import com.github.ajalt.clikt.parameters.arguments.argument
 import com.github.ajalt.clikt.parameters.arguments.check
+import com.github.ajalt.clikt.parameters.arguments.convert
 import com.github.ajalt.clikt.parameters.arguments.optional
 import com.github.ajalt.clikt.parameters.groups.MutuallyExclusiveOptions
 import com.github.ajalt.clikt.parameters.groups.default
@@ -26,6 +27,7 @@ import com.github.ajalt.clikt.parameters.types.int
 import com.github.ajalt.clikt.parameters.types.long
 import com.github.ajalt.clikt.parameters.types.uint
 import com.github.ajalt.clikt.parameters.types.ulong
+import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.mcp.contract.McpCatalogTool
 import io.github.stream29.kodex.openai.SearchCommands
 import io.github.stream29.kodex.openai.SearchQuery
@@ -145,7 +147,8 @@ public class AskGetCommand : KodexAgentToolCommand(
     "get",
     "Get one AskUserSnapshot entry by its local ask-id.",
 ) {
-    public val askId: Int by argument("ask-id", help = "1-based local ask_id.").int().check("ask-id must be positive.") { it >= 1 }
+    public val askId: AskId by argument("ask-id", help = "1-based local ask_id.")
+        .int().convert { if (it < 1) fail("ask-id must be positive.") else AskId(it) }
 }
 
 public class ScheduleCommand : KodexGroupCommand(

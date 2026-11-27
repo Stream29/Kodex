@@ -8,6 +8,7 @@ import com.jakewharton.mosaic.layout.width
 import com.jakewharton.mosaic.modifier.Modifier
 import com.jakewharton.mosaic.testing.runMosaicTest
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionCatalogEntry
 import io.github.stream29.kodex.cli.components.TuiPopupHost
 import io.github.stream29.kodex.utils.terminaltext.terminalCellWidth
@@ -21,12 +22,12 @@ val sessionCatalogRunningIndicatorTest by testSuite {
         val now = Instant.parse("2026-09-28T10:30:00Z")
         val updatedAt = Instant.parse("2026-09-28T10:25:00Z")
         val activeIdle = SessionCatalogEntry(
-            sessionIndex = 1,
+            rootAgentId = AgentId(1),
             name = "Idle",
             isActive = true,
         )
         val running = SessionCatalogEntry(
-            sessionIndex = 2,
+            rootAgentId = AgentId(2),
             name = "abcdefghijklmnop",
             updatedAt = updatedAt,
             running = true,
@@ -46,7 +47,7 @@ val sessionCatalogRunningIndicatorTest by testSuite {
                 io.github.stream29.kodex.app.ui.WithMosaicComponentRenderers {
                 TuiPopupHost(modifier = Modifier.width(40).height(4)) {
                     SessionCatalogRow(
-                        entry = SessionCatalogEntry(2, name = "Running", running = true),
+                        entry = SessionCatalogEntry(AgentId(2), name = "Running", running = true),
                         maximumLabelColumns = 38,
                         runningIndicatorFrame = frame,
                         onClick = {},

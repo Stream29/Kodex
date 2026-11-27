@@ -10,6 +10,7 @@ import io.github.stream29.kodex.agenteventbus.BackendMqExchanges
 import io.github.stream29.kodex.agenteventbus.BackendSignalKeys
 import io.github.stream29.kodex.agenteventbus.publishNotification
 import io.github.stream29.kodex.agenteventbus.publishSignal
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.encodePayloadJson
@@ -123,10 +124,9 @@ val backendServicesTest by testSuite(compartment = { TestCompartment.RealTime })
                     val groupChanged = async(start = CoroutineStart.UNDISPATCHED) {
                         reader.global.getSessionGroupsNonceFlow().first { it != groupNonce }
                     }
-                    val sessionId = writer.global.createSession(home)
-                    val agentId = writer.global.getRootAgentId(sessionId)
+                    val agentId = writer.global.createSession(home)
                     groupChanged.await()
-                    assertEquals(sessionId, reader.global.getSessionCatalog(false).single().sessionIndex)
+                    assertEquals(agentId, reader.global.getSessionCatalog(false).single().rootAgentId)
 
                     val stop = async(start = CoroutineStart.UNDISPATCHED) {
                         reader.notifications.filterIsInstance<Notification.Stop.AssistantMessage>().first()
@@ -138,8 +138,8 @@ val backendServicesTest by testSuite(compartment = { TestCompartment.RealTime })
                     assertFailsWith<AgentNotActive> { reader.runtime.getState(agentId) }
 
                     val error = async(start = CoroutineStart.UNDISPATCHED) { reader.notifications.first() }
-                    broker.publishNotification(AgentNotificationSignal.StopUnhandledError(sessionId, agentId, "fixture"))
-                    assertEquals(Notification.Stop.UnhandledError(sessionId, "fixture", agentId), error.await())
+                    broker.publishNotification(AgentNotificationSignal.StopUnhandledError(agentId, agentId, "fixture"))
+                    assertEquals(Notification.Stop.UnhandledError(agentId, "fixture", agentId), error.await())
                 } finally {
                     subscription.cancelAndJoin()
                 }
@@ -147,17 +147,16 @@ val backendServicesTest by testSuite(compartment = { TestCompartment.RealTime })
         }
     }
 
-    test("AgentId RPC resolves actual owners and preserves unrelated same-numbered Sessions") {
+    test("AgentId RPC resolves root and child owners and rejects child AgentId on session operations") {
         withServices { services, _ ->
             val home = services.settings.contextSettings.value.kodexHome
             SystemCoroutineFileSystem.createDirectories(home)
             openSqliteConnection(Path(home, "kodex.db")).use { db ->
                 initializeKodexHomeDatabase(db)
-                db.execute("INSERT INTO sessions(session_id) VALUES(12), (90)")
-                db.execute("INSERT INTO agents(agent_id, session_id, parent_agent_id) VALUES(90, 12, NULL), (12, 90, NULL), (91, 12, 90)")
-                for ((id, title) in listOf(90L to "Owner of Session 12", 12L to "Unrelated owner", 91L to "The child")) {
+                db.execute("INSERT INTO agents(agent_id, root_agent_id, parent_agent_id) VALUES(90, 90, NULL), (12, 12, NULL), (91, 90, 90)")
+                for ((id, title) in listOf(90L to "Root 90", 12L to "Unrelated root", 91L to "The child")) {
                     db.execute(
-                        """INSERT INTO agent_commits VALUES(?, 'settings', 0, ?, '2026-11-18T00:00:00Z')""",
+                        """INSERT INTO agent_commits VALUES(?, 'settings_snapshot', 0, ?, '2026-11-18T00:00:00Z')""",
                         listOf(id, KodexAgentSettings(
                             model = OpenAiModelId("test-model"), name = title,
                             requestUserInputMode = RequestUserInputMode.AskUser,
@@ -165,56 +164,55 @@ val backendServicesTest by testSuite(compartment = { TestCompartment.RealTime })
                     )
                 }
                 db.execute("INSERT INTO session_catalog_view(root_agent_id) VALUES(90), (12)")
-                db.recomputeSessionCatalog(90)
-                db.recomputeSessionCatalog(12)
+                db.recomputeSessionCatalog(AgentId(90))
+                db.recomputeSessionCatalog(AgentId(12))
             }
             withInMemoryRpc(services::register) { raw ->
                 val client = RestoringRpcClient(raw)
                 val global = client.withService<GlobalRpc>()
                 val runtime = client.withService<AgentRuntimeRpc>()
-                assertEquals(90, global.getRootAgentId(12))
-                assertEquals(12, global.getRootAgentId(90))
-                assertFailsWith<SessionNotFound> { global.getRootAgentId(91) }
-                assertFailsWith<AgentNotFound> { runtime.keepAgentAlive(999) }
-                assertFailsWith<AgentNotActive> { runtime.getLatestIndex(90) }
+                assertFailsWith<AgentNotFound> { runtime.keepAgentAlive(AgentId(999)) }
+                assertFailsWith<AgentNotActive> { runtime.getLatestIndex(AgentId(90)) }
                 assertEquals(
-                    mapOf(12 to "Owner of Session 12", 90 to "Unrelated owner"),
-                    global.getSessionCatalog(true).associate { it.sessionIndex to it.name },
+                    mapOf(AgentId(90) to "Root 90", AgentId(12) to "Unrelated root"),
+                    global.getSessionCatalog(true).associate { it.rootAgentId to it.name },
                 )
                 assertFalse(global.getSessionCatalog(true).any { it.isActive })
-                runtime.keepAgentAlive(91)
+                runtime.keepAgentAlive(AgentId(91))
                 assertFalse(global.getSessionCatalog(true).any { it.isActive })
-                runtime.keepAgentAlive(90)
-                assertEquals(12, global.getSessionCatalog(true).single { it.isActive }.sessionIndex)
-                assertEquals(90, global.getSessionCatalog(true).single { it.isActive }.rootAgentId)
-                assertFailsWith<AgentNotActive> { runtime.getLatestIndex(12) }
-                runtime.completeAgent(90)
-                assertEquals(listOf(12), global.getSessionCatalog(true).filter { it.archived }.map { it.sessionIndex })
-                assertEquals(listOf(90), global.getSessionCatalog(false).map { it.sessionIndex })
-                global.unarchiveSession(12)
-                global.archiveSession(12)
-                assertEquals(listOf(12), global.getSessionCatalog(true).filter { it.archived }.map { it.sessionIndex })
-                global.unarchiveSession(12)
+                runtime.keepAgentAlive(AgentId(90))
+                assertEquals(AgentId(90), global.getSessionCatalog(true).single { it.isActive }.rootAgentId)
+                assertFailsWith<AgentNotActive> { runtime.getLatestIndex(AgentId(12)) }
+                assertFailsWith<SessionNotFound> { global.archiveSession(AgentId(91)) }
+                assertFailsWith<SessionNotFound> { global.unarchiveSession(AgentId(91)) }
+                assertFailsWith<SessionNotFound> { global.deleteSession(AgentId(91)) }
+                runtime.completeAgent(AgentId(90))
+                assertEquals(listOf(AgentId(90)), global.getSessionCatalog(true).filter { it.archived }.map { it.rootAgentId })
+                assertEquals(listOf(AgentId(12)), global.getSessionCatalog(false).map { it.rootAgentId })
+                global.unarchiveSession(AgentId(90))
+                global.archiveSession(AgentId(90))
+                assertEquals(listOf(AgentId(90)), global.getSessionCatalog(true).filter { it.archived }.map { it.rootAgentId })
+                global.unarchiveSession(AgentId(90))
                 openSqliteConnection(Path(home, "kodex.db")).use { db ->
                     assertEquals(listOf(listOf(0L)), db.query("SELECT completed FROM agents WHERE agent_id = 90"))
                 }
                 val delivered = async(start = CoroutineStart.UNDISPATCHED) {
                     services.notifications.filterIsInstance<Notification.AskUserCreated>().first()
                 }
-                runtime.createAskUser(91, RequestUserInputArgs(listOf(RequestUserInputQuestion(
+                runtime.createAskUser(AgentId(91), RequestUserInputArgs(listOf(RequestUserInputQuestion(
                     id = "choice", header = "Choice", question = "Choose a value",
                 ))))
                 val ask = withTimeout(5.seconds) { delivered.await() }
-                assertEquals(12, ask.sessionIndex)
-                assertEquals(91, ask.agentId)
+                assertEquals(AgentId(90), ask.rootAgentId)
+                assertEquals(AgentId(91), ask.agentId)
                 val trigger = Instant.parse("2031-01-01T00:00:00Z")
-                global.createSchedule(91, trigger, null, "child schedule")
-                val unrelated = global.createSchedule(12, trigger, null, "unrelated schedule")
-                assertTrue(global.deleteSession(12))
-                assertTrue(global.listSchedules(91).isEmpty())
-                assertEquals(listOf(unrelated), global.listSchedules(12))
-                assertFailsWith<AgentNotFound> { runtime.getLatestIndex(91) }
-                assertEquals(12, global.getRootAgentId(90))
+                global.createSchedule(AgentId(91), trigger, null, "child schedule")
+                val unrelated = global.createSchedule(AgentId(12), trigger, null, "unrelated schedule")
+                assertTrue(global.deleteSession(AgentId(90)))
+                assertTrue(global.listSchedules(AgentId(91)).isEmpty())
+                assertEquals(listOf(unrelated), global.listSchedules(AgentId(12)))
+                assertFailsWith<AgentNotFound> { runtime.getLatestIndex(AgentId(91)) }
+                assertEquals(listOf(AgentId(12)), global.getSessionCatalog(true).map { it.rootAgentId })
             }
         }
     }
@@ -275,7 +273,7 @@ val backendServicesTest by testSuite(compartment = { TestCompartment.RealTime })
                 val runtime = client.withService<AgentRuntimeRpc>()
                 val staleFrontend = global.getSettings()
                 val firstCwd = Path("/fixture/旧目录 with spaces")
-                val first = global.getRootAgentId(global.createSession(firstCwd))
+                val first = global.createSession(firstCwd)
                 val firstNonce = runtime.getCacheNonce(first)
                 val original = runtime.getLastCommitsIn(first, firstNonce, 0, 0, AgentCommitType.SettingsTypes, 1).single().commit as KodexAgentSettings
                 val defaults = KodexNewSessionSettings(
@@ -291,15 +289,14 @@ val backendServicesTest by testSuite(compartment = { TestCompartment.RealTime })
                 ))
                 assertNotEquals(defaults, staleFrontend.newSession)
                 val cwd = Path("/fixture/新目录 with spaces")
-                val secondSession = global.createSession(cwd)
-                val second = global.getRootAgentId(secondSession)
+                val second = global.createSession(cwd)
                 val current = runtime.getLastCommitsIn(second, runtime.getCacheNonce(second), 0, 0, AgentCommitType.SettingsTypes, 1).single().commit as KodexAgentSettings
                 assertEquals(defaults.model, current.model)
                 assertEquals(defaults.reasoningEffort, current.reasoning.effort)
                 assertEquals(defaults.serviceTier, current.serviceTier)
                 assertEquals(defaults.requestUserInputMode, current.requestUserInputMode)
                 assertEquals(cwd, current.cwd)
-                assertEquals("Session $secondSession", current.name)
+                assertEquals("Session $second", current.name)
                 assertNotEquals(original.turnId, current.turnId)
                 assertNotEquals(original.windowId, current.windowId)
                 assertEquals(0, services.runtime.getLatestIndex(second))
@@ -326,7 +323,7 @@ val backendServicesTest by testSuite(compartment = { TestCompartment.RealTime })
                 assertTrue(coroutineContext[Job]!!.isActive)
                 // Unknown RPC failures do not promise a concrete Exception type on Native.
                 assertTrue(runCatching { global.createSession(Path(".")) }.isFailure)
-                assertTrue(runCatching { global.getRootAgentId(index) }.isFailure)
+                assertTrue(runCatching { global.archiveSession(index) }.isFailure)
                 assertTrue(runCatching { global.compareAndSetSettings(before, before.copy(daemonTtlSeconds = 120)) }.isFailure)
                 assertTrue(runCatching { global.compareAndSetFrontendSettings(front, front.copy(newLineKey = io.github.stream29.kodex.cli.settings.NewLineKey.Enter)) }.isFailure)
                 assertTrue(runCatching { global.validateDirectory(DirectoryQuery(".", ".")) }.isFailure)
@@ -350,8 +347,7 @@ val backendServicesTest by testSuite(compartment = { TestCompartment.RealTime })
                 assertTrue(global.compareAndSetSettings(settings, settings.copy(sessionTitle = SessionTitleSettings(true))))
                 assertFalse(global.compareAndSetSettings(settings, settings))
                 assertEquals(emptyList(), global.getSessionCatalog(false))
-                val index = global.createSession(Path("."))
-                val agentId = global.getRootAgentId(index)
+                val agentId = global.createSession(Path("."))
                 runtime.keepAgentAlive(agentId)
                 assertEquals(0, runtime.getLatestIndex(agentId))
                 assertTrue(global.getSessionCatalog(false).single().isActive)
@@ -366,16 +362,16 @@ val backendServicesTest by testSuite(compartment = { TestCompartment.RealTime })
                 )) {
                     runtime.getFirstCommitsIn(agentId, nonce, 0, 1, types)
                 }
-                global.archiveSession(index)
+                global.archiveSession(agentId)
                 assertTrue(global.getSessionCatalog(false).isEmpty())
                 assertTrue(global.getSessionCatalog(true).single().archived)
-                global.unarchiveSession(index)
+                global.unarchiveSession(agentId)
                 val copy = global.forkAgent(agentId)
-                assertNotEquals(index, copy)
+                assertNotEquals(agentId, copy)
                 assertTrue(global.deleteSession(copy))
-                assertTrue(global.deleteSession(index))
-                assertFalse(global.deleteSession(index))
-                assertFailsWith<SessionNotFound> { global.getRootAgentId(index) }
+                assertTrue(global.deleteSession(agentId))
+                assertFalse(global.deleteSession(agentId))
+                assertFailsWith<SessionNotFound> { global.archiveSession(agentId) }
                 assertFailsWith<AgentNotFound> { runtime.getLatestIndex(agentId) }
             }
         }
@@ -393,42 +389,40 @@ val backendServicesTest by testSuite(compartment = { TestCompartment.RealTime })
                 assertTrue(global.compareAndSetSettings(before, before.copy(daemonTtlSeconds = 123)))
                 val settingsFile = Path(home, "settings.yml")
                 assertTrue(fs.readString(settingsFile).contains("123"))
-                val index = global.createSession(Path("."))
-                val agentId = global.getRootAgentId(index)
+                val agentId = global.createSession(Path("."))
                 openSqliteConnection(Path(home, "kodex.db"), readOnly = true).use { db ->
-                    assertEquals(listOf(listOf(index.toLong())), db.query("SELECT session_id FROM sessions"))
+                    assertEquals(listOf(listOf(agentId.value.toLong())), db.query("SELECT agent_id FROM agents WHERE parent_agent_id IS NULL"))
                     runtime.submit(agentId, listOf(ContentItem.InputText("SQLite mutation")))
                     runtime.getRunningTurnFlow(agentId).first { !it }
                     val committedRow = db.query(
                         """SELECT "index", payload_json FROM agent_commits WHERE agent_id = ? AND type = 'user_message'""",
-                        listOf(agentId.toLong()),
+                        listOf(agentId.value.toLong()),
                     ).single()
                     val state = committedRow[0] as Long
                     val payload = committedRow[1] as String
                     assertTrue(payload.contains("SQLite mutation"))
                     assertNull(fs.metadataOrNull(Path(home, "sessions")))
-                    global.archiveSession(index)
+                    global.archiveSession(agentId)
                     assertEquals(
                         listOf(listOf(1L)),
-                        db.query("SELECT completed FROM agents WHERE agent_id = ?", listOf(agentId.toLong())),
+                        db.query("SELECT completed FROM agents WHERE agent_id = ?", listOf(agentId.value.toLong())),
                     )
-                    global.unarchiveSession(index)
+                    global.unarchiveSession(agentId)
                     assertEquals(
                         listOf(listOf(0L)),
-                        db.query("SELECT completed FROM agents WHERE agent_id = ?", listOf(agentId.toLong())),
+                        db.query("SELECT completed FROM agents WHERE agent_id = ?", listOf(agentId.value.toLong())),
                     )
-                    val fork = global.forkAgent(agentId)
-                    val forkAgentId = global.getRootAgentId(fork)
-                    assertEquals(listOf(listOf(2L)), db.query("SELECT count(*) FROM sessions"))
+                    val forkAgentId = global.forkAgent(agentId)
+                    assertEquals(listOf(listOf(2L)), db.query("SELECT count(*) FROM agents WHERE parent_agent_id IS NULL"))
                     val forkPayload = db.query(
                         """SELECT payload_json FROM agent_commits WHERE agent_id = ? AND type = 'user_message' AND "index" = ?""",
-                        listOf(forkAgentId.toLong(), state),
+                        listOf(forkAgentId.value.toLong(), state),
                     ).single().single() as String
                     assertTrue(forkPayload.contains("SQLite mutation"))
                     assertNull(fs.metadataOrNull(Path(home, "sessions")))
-                    assertTrue(global.deleteSession(fork))
-                    assertTrue(global.deleteSession(index))
-                    assertEquals(listOf(listOf(0L)), db.query("SELECT count(*) FROM sessions"))
+                    assertTrue(global.deleteSession(forkAgentId))
+                    assertTrue(global.deleteSession(agentId))
+                    assertEquals(listOf(listOf(0L)), db.query("SELECT count(*) FROM agents"))
                     assertEquals(listOf(listOf(0L)), db.query("SELECT count(*) FROM agent_commits"))
                     assertNull(fs.metadataOrNull(Path(home, "sessions")))
                     assertEquals(123, global.getSettings().daemonTtlSeconds.toInt())
@@ -464,13 +458,12 @@ val backendServicesTest by testSuite(compartment = { TestCompartment.RealTime })
                 val client = RestoringRpcClient(raw)
                 val global = client.withService<GlobalRpc>()
                 val runtime = client.withService<AgentRuntimeRpc>()
-                val index = global.createSession(Path("."))
-                val agentId = global.getRootAgentId(index)
+                val agentId = global.createSession(Path("."))
                 val event = async(start = CoroutineStart.UNDISPATCHED) { services.notifications.first() }
                 services.notificationSubscriptionCount.first { it > 0 }
                 runtime.submit(agentId, listOf(ContentItem.InputText("question")))
                 val stop = assertIs<Notification.Stop.AssistantMessage>(event.await())
-                assertEquals(index, stop.sessionIndex)
+                assertEquals(agentId, stop.rootAgentId)
                 assertEquals(agentId, stop.agentId)
                 assertEquals("answer", stop.message.content.filterIsInstance<ContentItem.OutputText>().single().text)
                 runtime.getRunningTurnFlow(agentId).first { !it }
@@ -484,8 +477,7 @@ val backendServicesTest by testSuite(compartment = { TestCompartment.RealTime })
                 val client = RestoringRpcClient(raw)
                 val global = client.withService<GlobalRpc>()
                 val runtime = client.withService<AgentRuntimeRpc>()
-                val sessionId = global.createSession(Path("."))
-                val index = global.getRootAgentId(sessionId)
+                val index = global.createSession(Path("."))
                 val event = async(start = CoroutineStart.UNDISPATCHED) { services.notifications.first() }
                 services.notificationSubscriptionCount.first { it > 0 }
 
@@ -498,7 +490,7 @@ val backendServicesTest by testSuite(compartment = { TestCompartment.RealTime })
                     createdAt = now,
                 )
                 val stop = assertIs<Notification.Stop.AssistantMessage>(event.await())
-                assertEquals(sessionId, stop.sessionIndex)
+                assertEquals(index, stop.rootAgentId)
                 assertEquals(index, stop.agentId)
                 runtime.getRunningTurnFlow(index).first { !it }
                 withTimeout(5.seconds) {
@@ -544,22 +536,21 @@ val backendServicesTest by testSuite(compartment = { TestCompartment.RealTime })
                 val client = RestoringRpcClient(raw)
                 val global = client.withService<GlobalRpc>()
                 val runtime = client.withService<AgentRuntimeRpc>()
-                val sessionId = global.createSession(Path("."))
-                val index = global.getRootAgentId(sessionId)
+                val index = global.createSession(Path("."))
                 val event = async(start = CoroutineStart.UNDISPATCHED) { services.notifications.first() }
                 services.notificationSubscriptionCount.first { it > 0 }
 
                 val now = kotlin.time.Clock.System.now()
                 // Orphan schedule for nonexistent agent should be cleaned up instead of spinning forever.
                 services.schedules.create(
-                    agentId = index + 9999,
+                    agentId = AgentId(index.value + 9999),
                     triggerAt = now,
                     cron = null,
                     description = "orphan",
                     createdAt = now,
                 )
                 withTimeout(5.seconds) {
-                    while (services.schedules.list(index + 9999).isNotEmpty()) delay(10)
+                    while (services.schedules.list(AgentId(index.value + 9999)).isNotEmpty()) delay(10)
                 }
 
                 // Arm transient failure for the first delivery attempt of a valid due schedule,
@@ -585,7 +576,7 @@ val backendServicesTest by testSuite(compartment = { TestCompartment.RealTime })
                 gateArmed = true
 
                 val stop = assertIs<Notification.Stop.AssistantMessage>(event.await())
-                assertEquals(sessionId, stop.sessionIndex)
+                assertEquals(index, stop.rootAgentId)
                 assertEquals(index, stop.agentId)
                 assertEquals(1, injectedFailures)
                 withTimeout(5.seconds) {

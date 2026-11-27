@@ -58,8 +58,8 @@ public actual fun SessionCatalogContent(
                 renderer.ContextMenu(
                     request.entry, request.origin,
                     onDismiss = { if (menu === request) menu = null },
-                    onArchive = { consume { scope.launch { viewModel.archive(request.entry.sessionIndex) } } },
-                    onUnarchive = { consume { scope.launch { viewModel.unarchive(request.entry.sessionIndex) } } },
+                    onArchive = { consume { scope.launch { viewModel.archive(request.entry.rootAgentId) } } },
+                    onUnarchive = { consume { scope.launch { viewModel.unarchive(request.entry.rootAgentId) } } },
                     onDelete = { consume { viewModel.requestDelete(request.entry) } },
                 )
             }

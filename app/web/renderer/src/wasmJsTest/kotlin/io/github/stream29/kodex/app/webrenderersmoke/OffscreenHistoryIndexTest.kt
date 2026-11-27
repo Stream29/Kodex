@@ -16,6 +16,8 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.*
 import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
 import io.github.stream29.kodex.app.agent.contract.*
@@ -79,9 +81,9 @@ val offscreenHistoryIndexTest by testSuite {
     test("only the creation row has a right-aligned Enter button and stale callbacks cannot retarget") { offscreenTest {
         val model = IndexRenderFixture(listOf(1, 2))
         model.window.value = model.window.value.copy(entries = model.window.value.entries.map {
-            if (it.index == 1) it.copy(createdChildAgentId = 91) else it.copy(summary = "Subagent #91 created")
+            if (it.index == 1) it.copy(createdChildAgentId = AgentId(91)) else it.copy(summary = "Subagent #91 created")
         })
-        val entries = mutableListOf<Pair<HistoryIndexTarget, Int>>()
+        val entries = mutableListOf<Pair<HistoryIndexTarget, AgentId>>()
         val navigation = HistoryIndexNavigation(model, { target, child -> entries.add(target to child) })
         var opening by mutableStateOf<HistoryIndexMenuOpening?>(null)
         var callback: (() -> Unit)? = null
@@ -115,7 +117,7 @@ val offscreenHistoryIndexTest by testSuite {
             val (target, child) = entries.single()
             assertSame(model, target.viewModel)
             assertEquals(1, target.index)
-            assertEquals(91, child)
+            assertEquals(AgentId(91), child)
             assertTrue(model.scrolled.isEmpty())
             model.window.value = model.window.value.copy(revision = 1)
             old()
@@ -125,10 +127,10 @@ val offscreenHistoryIndexTest by testSuite {
 
     test("child-row hover is stable outside Enter; mouse and keyboard menus retain separate origins") { offscreenTest {
         val model = IndexRenderFixture(listOf(1))
-        val entry = model.window.value.entries.single().copy(createdChildAgentId = 91)
+        val entry = model.window.value.entries.single().copy(createdChildAgentId = AgentId(91))
         model.window.value = model.window.value.copy(entries = listOf(entry))
         model.setDetail(1, HistoryIndexEntryDetail(HistoryIndexEntryKind.UserMessage, "Opening preview"))
-        val entered = mutableListOf<Int>()
+        val entered = mutableListOf<AgentId>()
         val navigation = HistoryIndexNavigation(model, { _, child -> entered.add(child) })
         var hovering by mutableStateOf<HistoryIndexInteraction?>(null)
         var opening by mutableStateOf<HistoryIndexMenuOpening?>(null)
@@ -160,7 +162,7 @@ val offscreenHistoryIndexTest by testSuite {
             scene.settle { scene.hasText("Opening preview") }
             assertEquals(first, scene.text("Opening preview").boundsInWindow)
             scene.click("Enter")
-            assertEquals(listOf(91), entered)
+            assertEquals(listOf(AgentId(91)), entered)
 
             val mousePoint = scene.indexPosition(1)
             scene.secondaryIndex(1)
@@ -417,7 +419,7 @@ val offscreenHistoryIndexTest by testSuite {
     test("hover delays display, redacts before drawing and dismisses cleanly") { offscreenTest {
         val model = IndexRenderFixture(listOf(1))
         val question = StableAskUserEvent(
-            askId = 1,
+            askId = AskId(1),
             arguments = RequestUserInputArgs(listOf(
                 RequestUserInputQuestion("secret", "Password", "Enter password", isSecret = true),
             )),

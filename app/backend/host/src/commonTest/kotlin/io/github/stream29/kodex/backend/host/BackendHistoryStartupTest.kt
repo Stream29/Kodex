@@ -2,6 +2,7 @@ package io.github.stream29.kodex.backend.host
 
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
@@ -48,16 +49,15 @@ val backendHistoryStartupTest by testSuite(compartment = { TestCompartment.RealT
         withHost { home, endpoint, _ ->
             openSqliteConnection(Path(home, "kodex.db")).use { db ->
                 db.transaction {
-                    db.execute("INSERT INTO sessions(session_id) VALUES (0)")
-                    db.execute("INSERT INTO agents(agent_id, session_id) VALUES (0, 0)")
+                    db.execute("INSERT INTO agents(agent_id, root_agent_id) VALUES (0, 0)")
                     db.execute("INSERT INTO session_catalog_view(root_agent_id) VALUES (0)")
-                    db.execute("INSERT INTO agent_commits VALUES (0, 'settings', 0, ?, '2026-01-01T00:00:00Z')",
+                    db.execute("INSERT INTO agent_commits VALUES (0, 'settings_snapshot', 0, ?, '2026-01-01T00:00:00Z')",
                         listOf("""{"model":"fixture","name":"Synthetic history"}"""))
                     repeat(240) { index ->
                         db.execute("INSERT INTO agent_commits VALUES (0, 'user_message', ?, ?, '2026-01-01T00:00:00Z')", listOf(index.toLong(),
                             """{"type":"user_message","content":[{"type":"input_text","text":"Fixture $index"}]}"""))
                     }
-                    db.recomputeSessionCatalog(0)
+                    db.recomputeSessionCatalog(AgentId(0))
                 }
             }
             withLocalRpcClient(home, endpoint) { connection ->
@@ -68,7 +68,7 @@ val backendHistoryStartupTest by testSuite(compartment = { TestCompartment.RealT
                 try {
                     // Native Debug executes this full 192-item window more slowly than Release.
                     withTimeout(10.seconds) {
-                        val view = views.open(0)
+                        val view = views.open(AgentId(0))
                         val agent = requireNotNull(view.rootAgent.value)
                         val state = agent.history.loadState.first { it != AgentHistoryLoadState.Initializing }
                         assertEquals(AgentHistoryLoadState.Ready, state)
@@ -94,18 +94,17 @@ val backendHistoryStartupTest by testSuite(compartment = { TestCompartment.RealT
             }
             openSqliteConnection(Path(home, "kodex.db")).use { db ->
                 db.transaction {
-                    db.execute("INSERT INTO sessions(session_id) VALUES (0)")
-                    db.execute("INSERT INTO agents(agent_id, session_id, parent_agent_id) VALUES (0, 0, NULL)")
+                    db.execute("INSERT INTO agents(agent_id, root_agent_id, parent_agent_id) VALUES (0, 0, NULL)")
                     db.execute("INSERT INTO session_catalog_view(root_agent_id) VALUES (0)")
                     db.execute(
-                        "INSERT INTO agent_commits VALUES (0, 'settings', 0, ?, '2026-01-01T00:00:00Z')",
+                        "INSERT INTO agent_commits VALUES (0, 'settings_snapshot', 0, ?, '2026-01-01T00:00:00Z')",
                         listOf("""{"model":"fixture","name":"Current session"}"""),
                     )
                     db.execute(
                         "INSERT INTO agent_commits VALUES (0, 'user_message', 0, ?, '2026-01-01T00:00:00Z')",
                         listOf("""{"type":"user_message","content":[{"type":"input_text","text":"Stored history"}]}"""),
                     )
-                    db.recomputeSessionCatalog(0)
+                    db.recomputeSessionCatalog(AgentId(0))
                 }
             }
             // Startup and RPC history reads must not use the retained mirror.
@@ -117,29 +116,30 @@ val backendHistoryStartupTest by testSuite(compartment = { TestCompartment.RealT
                 val client = RestoringRpcClient(connection)
                 val global = client.withService<GlobalRpc>()
                 val runtime = client.withService<AgentRuntimeRpc>()
+                val rootId = AgentId(0)
                 assertEquals("Current session", global.getSessionCatalog(false).single().name)
                 assertEquals("Current session", global.queryAgentSql("SELECT name FROM session_catalog_view")
                     .rows?.single()?.single()?.let { (it as kotlinx.serialization.json.JsonPrimitive).content })
-                runtime.keepAgentAlive(global.getRootAgentId(0))
-                val nonce = runtime.getCacheNonce(0)
+                runtime.keepAgentAlive(rootId)
+                val nonce = runtime.getCacheNonce(rootId)
                 assertEquals(
                     "Current session",
-                    (runtime.getLastCommitsIn(0, nonce, 0, 0, AgentCommitType.SettingsTypes, 1).single().commit as KodexAgentSettings).name,
+                    (runtime.getLastCommitsIn(rootId, nonce, 0, 0, AgentCommitType.SettingsTypes, 1).single().commit as KodexAgentSettings).name,
                 )
                 assertEquals(
                     listOf(ContentItem.InputText("Stored history")),
-                    assertIs<StableUserMessage>(runtime.getLastCommitsIn(0, nonce, 0, 0, AgentCommitType.IndexTypes, 1).single().commit).content,
+                    assertIs<StableUserMessage>(runtime.getLastCommitsIn(rootId, nonce, 0, 0, AgentCommitType.IndexTypes, 1).single().commit).content,
                 )
-                runtime.submit(0, listOf(ContentItem.InputText("New message")))
+                runtime.submit(rootId, listOf(ContentItem.InputText("New message")))
                 val sent = withTimeout(10.seconds) { request.await() }
-                withTimeout(10.seconds) { runtime.getRunningTurnFlow(0).first { !it } }
+                withTimeout(10.seconds) { runtime.getRunningTurnFlow(rootId).first { !it } }
                 assertNotNull(sent.clientMetadata?.threadId)
                 assertEquals(sent.clientMetadata?.threadId, sent.promptCacheKey)
                 val next = runtime.getLastCommitsIn(
-                    0,
-                    runtime.getCacheNonce(0),
+                    rootId,
+                    runtime.getCacheNonce(rootId),
                     1,
-                    runtime.getLatestIndex(0),
+                    runtime.getLatestIndex(rootId),
                     setOf(AgentCommitType.UserMessage),
                     1,
                 ).single().index

@@ -1,6 +1,7 @@
 package io.github.stream29.kodex.agentruntime.contract
 
 import io.github.stream29.kodex.agentstate.contract.KodexAgentState
+import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
@@ -146,7 +147,7 @@ public interface AgentRuntime : KodexAgentState {
      * under the same [runningTurn] handoff guarantee as [submit].
      */
     public suspend fun submitAskUserAnswer(
-        askId: Int,
+        askId: AskId,
         response: RequestUserInputResponse,
     )
 

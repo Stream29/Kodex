@@ -11,6 +11,7 @@ import io.github.stream29.kodex.agenteventbus.subscribeSignals
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRecord
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRepository
 import io.github.stream29.kodex.agentschedule.contract.nextCronTriggerAt
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.utils.mq.DefaultMqTopicBufferCapacity
 import io.github.stream29.kodex.utils.mq.MqBroker
 import io.github.stream29.kodex.utils.mq.MqHeaders
@@ -88,13 +89,12 @@ public actual class SqliteScheduleRepository internal constructor(
     }
 
     public actual override suspend fun create(
-        agentId: Int,
+        agentId: AgentId,
         triggerAt: Instant,
         cron: String?,
         description: String,
         createdAt: Instant,
     ): ScheduleRecord {
-        require(agentId >= 0) { "Invalid agentId: $agentId" }
         val normalizedCron = cron?.trim()?.also { expr ->
             nextCronTriggerAt(expr, createdAt)
         }
@@ -111,7 +111,7 @@ public actual class SqliteScheduleRepository internal constructor(
                 ) VALUES (?, ?, ?, ?, ?, ?)
                 """.trimIndent(),
                 listOf(
-                    agentId.toLong(),
+                    agentId.value.toLong(),
                     triggerAt.epochSeconds,
                     triggerAt.nanosecondsOfSecond.toLong(),
                     normalizedCron,
@@ -131,7 +131,7 @@ public actual class SqliteScheduleRepository internal constructor(
         })
     }
 
-    public actual override suspend fun list(agentId: Int): List<ScheduleRecord> = read {
+    public actual override suspend fun list(agentId: AgentId): List<ScheduleRecord> = read {
         val rows = connection.query(
             """
             SELECT schedule_id, agent_id, trigger_at_epoch_seconds, trigger_at_nanoseconds, cron, description, created_at
@@ -139,7 +139,7 @@ public actual class SqliteScheduleRepository internal constructor(
             WHERE agent_id = ?
             ORDER BY trigger_at_epoch_seconds ASC, trigger_at_nanoseconds ASC, schedule_id ASC
             """.trimIndent(),
-            listOf(agentId.toLong()),
+            listOf(agentId.value.toLong()),
         )
         rows.map(::decodeScheduleRow)
     }
@@ -186,10 +186,10 @@ public actual class SqliteScheduleRepository internal constructor(
         Unit.takeIf { connection.changes() != 0 }
     } != null
 
-    public actual fun deleteForSessionInTransaction(sessionId: Int): () -> Unit {
+    public actual fun deleteForSessionInTransaction(rootAgentId: AgentId): () -> Unit {
         connection.execute(
-            "DELETE FROM schedules WHERE agent_id IN (SELECT agent_id FROM agents WHERE session_id = ?)",
-            listOf(sessionId.toLong()),
+            "DELETE FROM schedules WHERE agent_id IN (SELECT agent_id FROM agents WHERE root_agent_id = ?)",
+            listOf(rootAgentId.value.toLong()),
         )
         if (connection.changes() == 0) return {}
         val earliest = queryEarliestTriggerUnsafe(connection)
@@ -243,7 +243,7 @@ private fun queryEarliestTriggerUnsafe(connection: SqliteConnection): Instant? =
 private fun decodeScheduleRow(row: List<Any?>): ScheduleRecord =
     ScheduleRecord(
         scheduleId = row[0] as Long,
-        agentId = (row[1] as Long).toInt(),
+        agentId = AgentId((row[1] as Long).toInt()),
         triggerAt = Instant.fromEpochSeconds(row[2] as Long, (row[3] as Long).toInt()),
         cron = row[4] as? String,
         description = row[5] as String,

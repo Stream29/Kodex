@@ -13,6 +13,7 @@ import com.jakewharton.mosaic.terminal.KeyboardEvent
 import com.jakewharton.mosaic.testing.TestMosaic
 import com.jakewharton.mosaic.testing.runMosaicTest
 import com.jakewharton.mosaic.ui.Column
+import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.app.agent.contract.RequestUserInputDraftAnswer
 import io.github.stream29.kodex.app.agent.contract.RequestUserInputState
 import io.github.stream29.kodex.app.agent.contract.RequestUserInputSubmissionState
@@ -70,7 +71,7 @@ val requestUserInputOptionsTest by testSuite {
 
     test("panelStartsWithTheQuestionWithoutARedundantTitle") {
         val state = RequestUserInputState.Pending(
-            askId = 1,
+            askId = AskId(1),
             arguments = RequestUserInputArgs(
                 questions = listOf(
                     RequestUserInputQuestion(
@@ -130,7 +131,7 @@ val requestUserInputOptionsTest by testSuite {
             val initial = setContentAndSnapshot {
                 io.github.stream29.kodex.app.ui.WithMosaicComponentRenderers {
                 val state = RequestUserInputState.Pending(
-                    askId = 1,
+                    askId = AskId(1),
                     arguments = RequestUserInputArgs(listOf(question)),
                     answers = answer?.let { mapOf(question.id to it) }.orEmpty(),
                 )
@@ -277,7 +278,7 @@ val requestUserInputOptionsTest by testSuite {
 private fun pendingState(
     questions: List<RequestUserInputQuestion>,
 ): RequestUserInputState.Pending = RequestUserInputState.Pending(
-    askId = 1,
+    askId = AskId(1),
     arguments = RequestUserInputArgs(questions),
 )
 
@@ -315,7 +316,7 @@ private class MutableRequestUserInputViewModel(
         private set
 
     override fun selectOption(
-        askId: Int,
+        askId: AskId,
         questionId: String,
         label: String,
     ): Boolean = edit { current ->
@@ -327,7 +328,7 @@ private class MutableRequestUserInputViewModel(
     }
 
     override fun selectOther(
-        askId: Int,
+        askId: AskId,
         questionId: String,
     ): Boolean = edit { current ->
         current.copy(
@@ -338,7 +339,7 @@ private class MutableRequestUserInputViewModel(
     }
 
     override fun updateFreeForm(
-        askId: Int,
+        askId: AskId,
         questionId: String,
         text: String,
     ): Boolean = edit { current ->
@@ -350,7 +351,7 @@ private class MutableRequestUserInputViewModel(
     }
 
     override suspend fun submit(
-        askId: Int,
+        askId: AskId,
         expectedRevision: Long,
     ) {
         submitted = true
@@ -374,24 +375,24 @@ private class FakeRequestUserInputViewModel(
     override val state: StateFlow<RequestUserInputState> = MutableStateFlow(state)
 
     override fun selectOption(
-        askId: Int,
+        askId: AskId,
         questionId: String,
         label: String,
     ): Boolean = false
 
     override fun selectOther(
-        askId: Int,
+        askId: AskId,
         questionId: String,
     ): Boolean = false
 
     override fun updateFreeForm(
-        askId: Int,
+        askId: AskId,
         questionId: String,
         text: String,
     ): Boolean = false
 
     override suspend fun submit(
-        askId: Int,
+        askId: AskId,
         expectedRevision: Long,
     ) = Unit
 

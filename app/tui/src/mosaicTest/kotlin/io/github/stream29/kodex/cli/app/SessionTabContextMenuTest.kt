@@ -74,7 +74,7 @@ val sessionTabContextMenuTest by testSuite {
             }
 
             assertEquals("close-and-archive", selection)
-            assertTrue("Session #${target.sessionIndex}" in menuSnapshot, menuSnapshot)
+            assertTrue("Session #${target.rootAgentId}" in menuSnapshot, menuSnapshot)
             assertTrue("Created at: 2026-09-08 09:02:03 UTC+08:00" in menuSnapshot, menuSnapshot)
             assertTrue("Updated at: 2026-09-08 10:02:03 UTC+08:00" in menuSnapshot, menuSnapshot)
             assertTrue("Rename" in menuSnapshot, menuSnapshot)

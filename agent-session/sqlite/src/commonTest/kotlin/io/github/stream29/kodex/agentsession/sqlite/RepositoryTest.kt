@@ -4,6 +4,7 @@ package io.github.stream29.kodex.agentsession.sqlite
 
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentsession.test.testKodexAgentDependencies
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTerminalExitedEvent
@@ -45,10 +46,9 @@ val sqliteRepositoryTest by testSuite {
             testKodexAgentDependencies().use { dependencies ->
                 SqliteKodexSessionRepository(root, dependencies, InMemoryMqBroker()).use { repo ->
                     assertEquals(0L, repo.sessionGroupsNonce.first())
-                    val session = repo.create()
-                    val id = repo.getRootAgentId(session)
+                    val id = repo.create()
                     assertEquals(listOf(null), repo.listSessionGroups().map { it.cwd })
-                    val storage = repo.open(session).storage
+                    val storage = repo.open(id).storage
                     val first = settings("original").copy(cwd = Path("/first"))
                     storage.commit(listOf(first), Instant.fromEpochSeconds(1))
                     assertEquals(listOf("/first"), repo.listSessionGroups().map { it.cwd })
@@ -58,7 +58,6 @@ val sqliteRepositoryTest by testSuite {
                     assertTrue(repo.sessionGroupsNonce.first() > firstNonce)
                     assertEquals(listOf("/second"), repo.listSessionGroups().map { it.cwd })
                     val page = repo.listSessionsInGroup("/second", false, 5)
-                    assertEquals(listOf(session), page.entries.map { it.entryIndex })
                     assertEquals(listOf(id), page.entries.map { it.rootAgentId })
 
                     val beforeChild = repo.sessionGroupsNonce.first()
@@ -74,20 +73,20 @@ val sqliteRepositoryTest by testSuite {
                     storage.revert(1)
                     assertEquals(listOf("/first"), repo.listSessionGroups().map { it.cwd })
                     val sourceBeforeFork = repo.listSessionGroups().single().groupNonce
-                    val fork = repo.createFork(session)
+                    val fork = repo.createFork(id)
                     assertTrue(repo.listSessionGroups().single().groupNonce > sourceBeforeFork)
                     assertEquals(2, repo.listSessionsInGroup("/first", false, 5).entries.size)
                     repo.getEntry(fork).archive()
-                    repo.getEntry(session).archive()
+                    repo.getEntry(id).archive()
                     val archived = repo.sessionGroupsNonce.first()
-                    repo.getEntry(session).archive()
+                    repo.getEntry(id).archive()
                     assertEquals(archived, repo.sessionGroupsNonce.first(), "No-op archive must not invalidate groups.")
                     assertTrue(repo.listSessionsInGroup("/first", false, 5).entries.isEmpty())
                     assertEquals(2, repo.listSessionsInGroup("/first", true, 5).entries.size)
-                    repo.getEntry(session).unarchive()
-                    assertEquals(listOf(session), repo.listSessionsInGroup("/first", false, 5).entries.map { it.entryIndex })
+                    repo.getEntry(id).unarchive()
+                    assertEquals(listOf(id), repo.listSessionsInGroup("/first", false, 5).entries.map { it.rootAgentId })
                     repo.delete(fork)
-                    repo.delete(session)
+                    repo.delete(id)
                     assertTrue(repo.listSessionGroups().isEmpty())
                     assertEquals(0L, repo.listSessionsInGroup("/first", true, 5).groupNonce)
                 }
@@ -100,10 +99,10 @@ val sqliteRepositoryTest by testSuite {
                 SqliteKodexSessionRepository(root, dependencies, InMemoryMqBroker()).use { repository ->
                     assertTrue(repository.entries.value.isEmpty())
                     val first = repository.create()
-                    assertEquals(0, first)
+                    assertEquals(AgentId(1), first)
                     val firstEntry = repository.getEntry(first)
                     assertNull(firstEntry.name)
-                    assertNotEquals(first, firstEntry.rootAgentId)
+                    assertEquals(first, firstEntry.rootAgentId)
                     val session = repository.open(first)
                     assertEquals(firstEntry.rootAgentId, session.storage.agentId)
                     assertEquals(firstEntry.rootAgentId, session.runtime.agentId)
@@ -122,7 +121,7 @@ val sqliteRepositoryTest by testSuite {
                     assertEquals(1, observable.latestIndexFlow.value)
                     val nonce = observable.cacheNonce.value
                     val second = repository.createFork(first)
-                    assertEquals(1, second)
+                    assertEquals(AgentId(2), second)
                     val fork = repository.open(second)
                     assertNotEquals(session.storage.agentId, fork.storage.agentId)
                     assertEquals("new", repository.getEntry(second).name)
@@ -138,20 +137,21 @@ val sqliteRepositoryTest by testSuite {
                         session.storage.consumeSteer(),
                     )
                     repository.getEntry(first).archive()
-                    assertEquals(listOf(second), repository.listEntries(false).map { it.entryIndex })
+                    assertEquals(listOf(second), repository.listEntries(false).map { it.rootAgentId })
                     assertEquals(listOf(first, second), repository.list())
                     repository.getEntry(first).unarchive()
                     repository.closeAndJoin()
                     assertFalse(fs.exists(Path(root, "sessions")))
                     SqliteKodexSessionRepository(root, dependencies, InMemoryMqBroker()).use { reopened ->
-                        assertEquals(listOf(0, 1), reopened.list())
-                        assertEquals("original", reopened.getEntry(0).name)
-                        assertEquals(created, reopened.getEntry(1).createdAt)
-                        assertEquals("original", reopened.open(1).storage.getSettingsAt(0).name)
-                        reopened.delete(0)
-                        assertEquals(listOf(1), reopened.entries.value)
-                        assertEquals(0, reopened.create())
-                        assertEquals(-1, reopened.open(0).storage.latestIndex())
+                        assertEquals(listOf(first, second), reopened.list())
+                        assertEquals("original", reopened.getEntry(first).name)
+                        assertEquals(created, reopened.getEntry(second).createdAt)
+                        assertEquals("original", reopened.open(second).storage.getSettingsAt(0).name)
+                        reopened.delete(first)
+                        assertEquals(listOf(second), reopened.entries.value)
+                        val third = reopened.create()
+                        assertEquals(AgentId(3), third)
+                        assertEquals(-1, reopened.open(third).storage.latestIndex())
                     }
                     assertFalse(fs.exists(Path(root, "sessions")))
                 }
@@ -170,26 +170,25 @@ val sqliteRepositoryTest by testSuite {
             fs.writeString(Path(oldIndex, "latest.json"), "0")
             openSqliteConnection(Path(root, "kodex.db")).use { db ->
                 initializeKodexHomeDatabase(db)
-                db.execute("INSERT INTO sessions VALUES(0)")
-                db.execute("INSERT INTO agents(agent_id, session_id) VALUES(0,0)")
+                db.execute("INSERT INTO agents(agent_id, root_agent_id) VALUES(0, 0)")
                 db.execute("INSERT INTO session_catalog_view(root_agent_id) VALUES(0)")
                 db.execute(
                     """INSERT INTO agent_commits VALUES
-                       (0,'settings',0,'{"model":"test","name":"older"}','2026-11-17T00:00:00Z'),
-                       (0,'steer',0,'[$namedJson]','2026-11-17T00:00:00Z'),
+                       (0,'settings_snapshot',0,'{"model":"test","name":"older"}','2026-11-17T00:00:00Z'),
+                       (0,'steer_snapshot',0,'[$namedJson]','2026-11-17T00:00:00Z'),
                        (0,'event_terminal_exited',0,'$namedJson','2026-11-17T00:00:00Z')""",
                 )
-                db.recomputeSessionCatalog(0)
+                db.recomputeSessionCatalog(AgentId(0))
                 testKodexAgentDependencies().use { dependencies ->
                     SqliteKodexSessionRepository(root, dependencies, InMemoryMqBroker()).use { repository ->
-                        val storage = repository.open(0).storage
+                        val storage = repository.open(AgentId(0)).storage
                         assertEquals(OpenAiModelId("test"), storage.getSettingsAt(0).model)
                         assertEquals("older", storage.getSettingsAt(0).name)
                         assertEquals(terminal, storage.getCommitExact(0, AgentCommitType.WorkTypes)?.commit)
                         assertNull(storage.getCommitExact(0, AgentCommitType.IndexTypes))
                         assertEquals(listOf(terminal), storage.consumeSteer())
                         assertEquals(emptyList(), storage.getSteerAt(1))
-                        val fork = repository.createFork(0)
+                        val fork = repository.createFork(AgentId(0))
                         assertEquals("older", repository.getEntry(fork).name)
                         assertEquals(terminal, repository.open(fork).storage.getCommitExact(0, AgentCommitType.WorkTypes)?.commit)
                         repository.closeAndJoin()
@@ -211,12 +210,11 @@ val sqliteRepositoryTest by testSuite {
             fs.createDirectories(root)
             openSqliteConnection(Path(root, "kodex.db")).use { db ->
                 initializeKodexHomeDatabase(db)
-                db.execute("INSERT INTO sessions VALUES(0)")
-                db.execute("INSERT INTO agents(agent_id, session_id) VALUES(0,0)")
+                db.execute("INSERT INTO agents(agent_id, root_agent_id) VALUES(0, 0)")
                 db.execute("INSERT INTO session_catalog_view(root_agent_id) VALUES(0)")
                 testKodexAgentDependencies().use { dependencies ->
                     SqliteKodexSessionRepository(root, dependencies, InMemoryMqBroker()).use { repository ->
-                        val session = repository.open(0)
+                        val session = repository.open(AgentId(0))
                         val observable = session.storage
                         val nonce = observable.cacheNonce.value
                         db.execute("""CREATE TRIGGER reject_init BEFORE INSERT ON agent_commits WHEN NEW.type = 'llm_request_meta_initialization' AND NEW."index" = 0 BEGIN SELECT RAISE(ABORT, 'injected'); END""")
@@ -224,13 +222,13 @@ val sqliteRepositoryTest by testSuite {
                         assertEquals(-1, observable.latestIndexFlow.value)
                         assertEquals(nonce, observable.cacheNonce.value)
                         assertEquals(-1, session.storage.latestIndex())
-                        assertNull(repository.getEntry(0).name)
+                        assertNull(repository.getEntry(AgentId(0)).name)
                         db.execute("DROP TRIGGER reject_init")
                         session.runtime.modify { it.initialize(settings("committed")) }
                         assertEquals(0, observable.latestIndexFlow.value)
-                        db.execute("""CREATE TRIGGER reject_settings_update BEFORE INSERT ON agent_commits WHEN NEW.type = 'settings' AND NEW."index" > 0 BEGIN SELECT RAISE(ABORT, 'injected'); END""")
+                        db.execute("""CREATE TRIGGER reject_settings_update BEFORE INSERT ON agent_commits WHEN NEW.type = 'settings_snapshot' AND NEW."index" > 0 BEGIN SELECT RAISE(ABORT, 'injected'); END""")
                         assertFailsWith<SqliteFailure> { session.runtime.updateSettings(settings("uncommitted")) }
-                        assertEquals("committed", repository.getEntry(0).name)
+                        assertEquals("committed", repository.getEntry(AgentId(0)).name)
                         assertEquals(0, observable.latestIndexFlow.value)
                         db.execute("DROP TRIGGER reject_settings_update")
                         db.execute("CREATE TRIGGER reject_index_insert BEFORE INSERT ON agent_commits WHEN NEW.type = 'user_message' BEGIN SELECT RAISE(ABORT, 'injected'); END")
@@ -266,20 +264,20 @@ val sqliteRepositoryTest by testSuite {
                         db.execute("DROP TRIGGER reject_catalog")
                         session.storage.revert(1)
                         assertEquals(originalCatalog, db.query("SELECT * FROM session_catalog_view"))
-                        db.execute("CREATE TRIGGER reject_session BEFORE INSERT ON sessions BEGIN SELECT RAISE(ABORT, 'injected'); END")
-                        assertFailsWith<SqliteFailure> { repository.createFork(0) }
-                        assertEquals(listOf(0), repository.entries.value)
+                        db.execute("CREATE TRIGGER reject_session BEFORE INSERT ON agents BEGIN SELECT RAISE(ABORT, 'injected'); END")
+                        assertFailsWith<SqliteFailure> { repository.createFork(AgentId(0)) }
+                        assertEquals(listOf(AgentId(0)), repository.entries.value)
                         assertFailsWith<SqliteFailure> { repository.create() }
                         db.execute("DROP TRIGGER reject_session")
                         db.execute("CREATE TRIGGER reject_archive BEFORE UPDATE OF completed ON agents BEGIN SELECT RAISE(ABORT, 'injected'); END")
-                        assertFailsWith<SqliteFailure> { repository.getEntry(0).archive() }
-                        assertFalse(repository.getEntry(0).archived)
+                        assertFailsWith<SqliteFailure> { repository.getEntry(AgentId(0)).archive() }
+                        assertFalse(repository.getEntry(AgentId(0)).archived)
                         db.execute("DROP TRIGGER reject_archive")
-                        db.execute("CREATE TRIGGER reject_delete BEFORE DELETE ON sessions BEGIN SELECT RAISE(ABORT, 'injected'); END")
-                        assertFailsWith<SqliteFailure> { repository.delete(0) }
-                        assertEquals(listOf(0), repository.entries.value)
+                        db.execute("CREATE TRIGGER reject_delete BEFORE DELETE ON agents BEGIN SELECT RAISE(ABORT, 'injected'); END")
+                        assertFailsWith<SqliteFailure> { repository.delete(AgentId(0)) }
+                        assertEquals(listOf(AgentId(0)), repository.entries.value)
                         db.execute("DROP TRIGGER reject_delete")
-                        assertEquals("committed", repository.open(0).storage.getSettingsAt(0).name)
+                        assertEquals("committed", repository.open(AgentId(0)).storage.getSettingsAt(0).name)
                     }
                 }
             }
@@ -290,26 +288,28 @@ val sqliteRepositoryTest by testSuite {
         fixture { root ->
             testKodexAgentDependencies().use { dependencies ->
                 SqliteKodexSessionRepository(root, dependencies, InMemoryMqBroker()).use { repository ->
-                    val sourceIndex = repository.create()
-                    val source = repository.open(sourceIndex)
+                    val sourceId = repository.create()
+                    val source = repository.open(sourceId)
                     source.runtime.modify { it.initialize(settings("source")) }
-                    var targetIndex = -1
+                    var targetId: AgentId? = null
                     source.runtime.modify {
-                        targetIndex = repository.createFork(sourceIndex)
-                        repository.open(targetIndex).runtime.modify { target -> target.revert(1) }
+                        val forked = repository.createFork(sourceId)
+                        targetId = forked
+                        repository.open(forked).runtime.modify { target -> target.revert(1) }
                     }
-                    assertEquals("source", repository.getEntry(targetIndex).name)
-                    val indexes = coroutineScope { (0 until 8).map { async { repository.create() } }.awaitAll() }
-                    assertEquals(8, indexes.distinct().size)
+                    val resolvedTargetId = checkNotNull(targetId)
+                    assertEquals("source", repository.getEntry(resolvedTargetId).name)
+                    val ids = coroutineScope { (0 until 8).map { async { repository.create() } }.awaitAll() }
+                    assertEquals(8, ids.distinct().size)
                     coroutineScope {
-                        indexes.map { index -> async {
-                            repository.open(index).runtime.modify { it.initialize(settings("session-$index")) }
+                        ids.map { id -> async {
+                            repository.open(id).runtime.modify { it.initialize(settings("session-$id")) }
                         } }.awaitAll()
                     }
                     assertEquals(10, repository.listEntries().size)
-                    repository.delete(targetIndex)
+                    repository.delete(resolvedTargetId)
                     repository.closeAndJoin()
-                    assertFalse(fs.exists(Path(root, "sessions", targetIndex.toString())))
+                    assertFalse(fs.exists(Path(root, "sessions", resolvedTargetId.toString())))
                 }
             }
         }
@@ -363,10 +363,9 @@ val sqliteRepositoryTest by testSuite {
                         sessionTtl = 40.milliseconds,
                     )
                     try {
-                        val index = repository.create()
-                        val first = repository.open(index)
+                        val agentId = repository.create()
+                        val first = repository.open(agentId)
                         first.runtime.modify { it.initialize(settings("ttl-sqlite")) }
-                        val agentId = repository.getRootAgentId(index)
                         assertTrue(agentId in repository.openSessions.value)
                         withTimeout(5000.milliseconds) {
                             while (agentId in repository.openSessions.value) {
@@ -375,7 +374,7 @@ val sqliteRepositoryTest by testSuite {
                             first.coroutineContext[Job]?.join()
                         }
                         assertFalse(first.coroutineContext[Job]?.isActive ?: true)
-                        val reopened = repository.open(index)
+                        val reopened = repository.open(agentId)
                         assertNotSame(first, reopened)
                         assertEquals("ttl-sqlite", reopened.storage.getSettingsAt(0).name)
                     } finally {

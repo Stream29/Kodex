@@ -2,6 +2,7 @@
 
 package io.github.stream29.kodex.cli.rpc
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.app.agent.contract.AgentViewModel
@@ -59,22 +60,22 @@ public actual class RpcSessionViews actual constructor(
     private val owner = SupervisorJob(scope.coroutineContext[Job])
     private val localScope = CoroutineScope(scope.coroutineContext + owner)
     private val mutex = Mutex()
-    private val views = mutableMapOf<Int, RpcSessionView>()
-    private val standalone = mutableMapOf<Int, RpcAgentTab>()
+    private val views = mutableMapOf<AgentId, RpcSessionView>()
+    private val standalone = mutableMapOf<AgentId, RpcAgentTab>()
     private var closed = false
 
-    actual override suspend fun open(sessionIndex: Int): RpcSessionView =
-        openRoot(sessionIndex, expectedAgentId = null, unarchive = true)
+    actual override suspend fun open(rootAgentId: AgentId): RpcSessionView =
+        openRoot(rootAgentId, unarchive = true)
 
-    internal suspend fun openCatalogEntry(sessionIndex: Int, rootAgentId: Int): RpcSessionView =
-        openRoot(sessionIndex, expectedAgentId = rootAgentId, unarchive = true)
+    internal suspend fun openCatalogEntry(rootAgentId: AgentId): RpcSessionView =
+        openRoot(rootAgentId, unarchive = true)
 
-    private suspend fun openRoot(sessionIndex: Int, expectedAgentId: Int?, unarchive: Boolean): RpcSessionView {
+    private suspend fun openRoot(rootAgentId: AgentId, unarchive: Boolean): RpcSessionView {
         val (view, alreadyReady) = mutex.withLock {
             check(!closed)
             owner.ensureActive()
-            val current = views.getOrPut(sessionIndex) {
-                RpcSessionView(sessionIndex, models, newTab(sessionIndex, expectedAgentId, unarchive))
+            val current = views.getOrPut(rootAgentId) {
+                RpcSessionView(rootAgentId, models, newTab(isRoot = true, agentId = rootAgentId, unarchive = unarchive))
             }
             current to current.isInitiallyReady
         }
@@ -86,38 +87,35 @@ public actual class RpcSessionViews actual constructor(
             if (view.status.value is SessionViewStatus.Missing || view.status.value is SessionViewStatus.Failed) {
                 withContext(NonCancellable) {
                     mutex.withLock {
-                        if (views[sessionIndex] === view &&
+                        if (views[rootAgentId] === view &&
                             (view.status.value is SessionViewStatus.Missing || view.status.value is SessionViewStatus.Failed)
                         ) {
                             view.close()
                             view.join()
-                            views.remove(sessionIndex)
+                            views.remove(rootAgentId)
                         }
                     }
                 }
             }
             throw error
         }
-        if (expectedAgentId != null) check(view.agentId == expectedAgentId) { "The original Session no longer exists." }
         // A direct Agent open may have created a root handle without unarchiving it.
-        if (unarchive && (alreadyReady || !view.tab.unarchivesOnFirstOpen)) services.global.unarchiveSession(sessionIndex)
+        if (unarchive && (alreadyReady || !view.tab.unarchivesOnFirstOpen)) services.global.unarchiveSession(rootAgentId)
         return view
     }
 
-    override suspend fun openAgent(agentId: Int): AgentTabViewModel {
+    actual override suspend fun openAgent(agentId: AgentId): AgentTabViewModel {
         mutex.withLock {
             check(!closed)
             owner.ensureActive()
-            views.values.firstOrNull { it.tab.resolvedAgentId == agentId }
+            views[agentId]
         }?.let { it.awaitReady(); return it }
-        // Existing read-only catalog supplies root capability. Child ids are never
-        // inferred from a Session number, and no extra delegation lookup is needed.
-        val root = services.global.getSessionCatalog(includeArchived = true).firstOrNull { it.rootAgentId == agentId }
-        if (root != null) return openRoot(root.sessionIndex, expectedAgentId = agentId, unarchive = false)
+        // O(1) root check without pulling the full session catalog or activating runtimes.
+        if (services.global.isRootAgent(agentId)) return openRoot(agentId, unarchive = false)
         val tab = mutex.withLock {
             check(!closed)
             owner.ensureActive()
-            standalone.getOrPut(agentId) { newTab(null, agentId, false) }
+            standalone.getOrPut(agentId) { newTab(isRoot = false, agentId = agentId, unarchive = false) }
         }
         try {
             tab.awaitReady()
@@ -130,10 +128,10 @@ public actual class RpcSessionViews actual constructor(
         }
     }
 
-    private fun newTab(sessionIndex: Int?, agentId: Int?, unarchive: Boolean) =
-        RpcAgentTab(sessionIndex, agentId, unarchive, services, localScope, models, reportUnhandledError, connectionAvailable)
+    private fun newTab(isRoot: Boolean, agentId: AgentId, unarchive: Boolean) =
+        RpcAgentTab(isRoot, agentId, unarchive, services, localScope, models, reportUnhandledError, connectionAvailable)
 
-    override suspend fun releaseAgent(target: AgentTabViewModel) {
+    actual override suspend fun releaseAgent(target: AgentTabViewModel) {
         when (target) {
             is RpcSessionView -> release(target)
             is RpcAgentTab -> {
@@ -149,22 +147,22 @@ public actual class RpcSessionViews actual constructor(
 
     public actual suspend fun release(view: RpcSessionView): Unit {
         mutex.withLock {
-            if (views[view.sessionIndex] === view) views.remove(view.sessionIndex)
+            if (views[view.rootAgentId] === view) views.remove(view.rootAgentId)
             view.close()
         }
         view.join()
     }
 
     /** Also cancels a tab that is still initializing and has not returned a view to its caller. */
-    actual override suspend fun release(sessionIndex: Int): Unit {
-        val view = mutex.withLock { views.remove(sessionIndex)?.also { it.close() } }
+    actual override suspend fun release(rootAgentId: AgentId): Unit {
+        val view = mutex.withLock { views.remove(rootAgentId)?.also { it.close() } }
         view?.join()
     }
 
-    actual override suspend fun archive(sessionIndex: Int): Unit = services.global.archiveSession(sessionIndex)
-    actual override suspend fun unarchive(sessionIndex: Int): Unit = services.global.unarchiveSession(sessionIndex)
-    actual override suspend fun delete(sessionIndex: Int): Boolean =
-        services.global.deleteSession(sessionIndex).also { if (it) release(sessionIndex) }
+    actual override suspend fun archive(rootAgentId: AgentId): Unit = services.global.archiveSession(rootAgentId)
+    actual override suspend fun unarchive(rootAgentId: AgentId): Unit = services.global.unarchiveSession(rootAgentId)
+    actual override suspend fun delete(rootAgentId: AgentId): Boolean =
+        services.global.deleteSession(rootAgentId).also { if (it) release(rootAgentId) }
 
     actual override suspend fun shutdown(): Unit {
         currentCoroutineContext().ensureActive()
@@ -209,8 +207,8 @@ public actual class RpcSessionViews actual constructor(
 
 /** Exactly one Agent binding lifecycle. Only a root tab has Session management capability. */
 internal class RpcAgentTab(
-    private val sessionIndex: Int?,
-    expectedAgentId: Int?,
+    private val isRoot: Boolean,
+    override val agentId: AgentId,
     val unarchivesOnFirstOpen: Boolean,
     private val services: RpcServices,
     scope: CoroutineScope,
@@ -227,18 +225,15 @@ internal class RpcAgentTab(
     val status: StateFlow<SessionViewStatus> = mutableStatus.asStateFlow()
     private val mutableAgent = MutableStateFlow<AgentViewModel?>(null)
     override val agent: StateFlow<AgentViewModel?> = mutableAgent.asStateFlow()
-    private val identity = MutableStateFlow(expectedAgentId)
-    val resolvedAgentId: Int? get() = identity.value
-    override val agentId: Int get() = checkNotNull(resolvedAgentId)
     // Last-known read cache: recovery can withdraw the Agent/binding before publishing
     // the replacement. It must not blank the tab name or become a writable second truth.
     private val mutableSettings = MutableStateFlow(KodexAgentSettings(model = OpenAiModelId("placeholder")))
     val settings: StateFlow<KodexAgentSettings> = mutableSettings.asStateFlow()
     override val name: StateFlow<String> = settings.projectState {
-        it.name.ifBlank { resolvedAgentId?.let { id -> "Agent #$id" } ?: "Session #$sessionIndex" }
+        it.name.ifBlank { "Agent #$agentId" }
     }
     override val lifecycle: StateFlow<PersistedSessionLifecycleState> =
-        status.projectState { lifecycleStatus(it, isRoot = sessionIndex != null) }
+        status.projectState { lifecycleStatus(it, isRoot = isRoot) }
 
     init {
         owner.invokeOnCompletion {
@@ -279,15 +274,9 @@ internal class RpcAgentTab(
             var failure: Throwable? = null
             try {
                 val next = withContext(bindingScope.coroutineContext) {
-                    val agentId = if (sessionIndex != null) {
-                        services.global.getRootAgentId(sessionIndex).also { root ->
-                            check(resolvedAgentId == null || resolvedAgentId == root) { "The original Session no longer exists." }
-                            identity.value = root
-                        }
-                    } else this@RpcAgentTab.agentId
                     openBinding(agentId, bindingScope, failed) {
-                        if (sessionIndex != null && unarchivesOnFirstOpen && !initial.isCompleted) {
-                            services.global.unarchiveSession(sessionIndex)
+                        if (isRoot && unarchivesOnFirstOpen && !initial.isCompleted) {
+                            services.global.unarchiveSession(agentId)
                         }
                     }
                 }
@@ -328,7 +317,7 @@ internal class RpcAgentTab(
                 }
                 is AgentNotFound, is SessionNotFound -> {
                     mutableStatus.value = SessionViewStatus.Missing
-                    initial.completeExceptionally(reason)
+                    initial.completeExceptionally(if (isRoot && reason is AgentNotFound) SessionNotFound() else reason)
                     awaitCancellation()
                 }
                 else -> {
@@ -342,7 +331,7 @@ internal class RpcAgentTab(
 
     /** Root and child use the same binding, renewal cadence, and connection admission. */
     private suspend fun openBinding(
-        agentId: Int, scope: CoroutineScope, failed: CompletableDeferred<Throwable>,
+        agentId: AgentId, scope: CoroutineScope, failed: CompletableDeferred<Throwable>,
         afterActivation: suspend () -> Unit = {},
     ): RpcSessionBinding {
         services.runtime.keepAgentAlive(agentId)
@@ -359,13 +348,13 @@ internal class RpcAgentTab(
                 }
             }
         }
-        return RpcSessionBinding.create(sessionIndex, services, scope, agentId = agentId) { failed.complete(it) }
+        return RpcSessionBinding.create(services, scope, agentId = agentId) { failed.complete(it) }
     }
 
     fun isOpenBinding(target: RpcSessionBinding): Boolean = owner.isActive && binding.value === target
 
     @OptIn(ExperimentalCoroutinesApi::class)
-    override fun observeCompletionAnchor(childAgentId: Int): Flow<Boolean> =
+    override fun observeCompletionAnchor(childAgentId: AgentId): Flow<Boolean> =
         binding.flatMapLatest { captured -> flow {
             emit(false)
             if (captured != null) {
@@ -374,7 +363,7 @@ internal class RpcAgentTab(
         } }
 
     override suspend fun locateChildEvent(
-        source: AgentViewModel, childAgentId: Int, anchor: AgentParentAnchor, isCurrent: () -> Boolean,
+        source: AgentViewModel, childAgentId: AgentId, anchor: AgentParentAnchor, isCurrent: () -> Boolean,
     ) {
         val captured = (source as? RpcAgentViewModel)?.binding ?: return
         fun stillCurrent() = isCurrent() && isOpenBinding(captured) && agent.value === source
@@ -397,13 +386,6 @@ internal class RpcAgentTab(
         return requireNotNull(binding.value).also { it.ensureActive() }
     }
 
-    suspend fun requireOriginalRoot() {
-        if (sessionIndex == null) return
-        val captured = current()
-        check(services.global.getRootAgentId(sessionIndex) == captured.agentId) { "The original Session no longer exists." }
-        captured.ensureActive()
-    }
-
     override fun close() {
         owner.cancel()
         mutableStatus.value = SessionViewStatus.Closed
@@ -416,7 +398,7 @@ internal class RpcAgentTab(
 }
 
 public actual class RpcSessionView internal constructor(
-    actual override val sessionIndex: Int,
+    actual override val agentId: AgentId,
     actual override val models: StateFlow<List<ModelInfo>>,
     internal val tab: RpcAgentTab,
 ) : PersistedSessionViewModel, AgentTabViewModel by tab {
@@ -426,9 +408,7 @@ public actual class RpcSessionView internal constructor(
     actual override val settings: StateFlow<KodexAgentSettings> = tab.settings
     actual override val name: StateFlow<String> = tab.name
     actual override val lifecycle: StateFlow<PersistedSessionLifecycleState> = tab.lifecycle
-    override val agent: StateFlow<AgentViewModel?> get() = rootAgent
-    override val agentId: Int get() = tab.agentId
-    override suspend fun requireOriginalRoot(): Unit = tab.requireOriginalRoot()
+    actual override val agent: StateFlow<AgentViewModel?> get() = rootAgent
 
     internal val isInitiallyReady: Boolean get() = tab.isInitiallyReady
     internal suspend fun awaitReady(): Unit = tab.awaitReady()

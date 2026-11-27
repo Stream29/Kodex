@@ -18,6 +18,7 @@ import io.github.stream29.kodex.agentschedule.sqlite.SqliteScheduleRepository
 import io.github.stream29.kodex.agentsession.contract.*
 import io.github.stream29.kodex.agentsession.sqlite.SqliteKodexSessionRepository
 import io.github.stream29.kodex.agentsession.sqlite.openVerifiedKodexDatabase
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
@@ -366,9 +367,9 @@ internal class LazySqliteBackendPersistence(
     private var awaitDeadlineRunnerJob: Job? = null
     val runnerFailure = CompletableDeferred<Throwable>()
 
-    private val lazyEntries = MutableStateFlow<List<Int>>(emptyList())
-    private val lazyOpenSessions = MutableStateFlow<Map<Int, KodexAgentSession>>(emptyMap())
-    private val lazyAwaitDeadlines = MutableStateFlow<Map<Int, PendingAwaitDeadline>>(emptyMap())
+    private val lazyEntries = MutableStateFlow<List<AgentId>>(emptyList())
+    private val lazyOpenSessions = MutableStateFlow<Map<AgentId, KodexAgentSession>>(emptyMap())
+    private val lazyAwaitDeadlines = MutableStateFlow<Map<AgentId, PendingAwaitDeadline>>(emptyMap())
     private val lazyNextTriggerAt = MutableStateFlow<Instant?>(null)
 
     suspend fun projectNotification(signal: AgentNotificationSignal): Notification? = when (signal) {
@@ -377,13 +378,13 @@ internal class LazySqliteBackendPersistence(
                 val payload = connection.query(
                     """SELECT c.payload_json FROM agent_commits AS c
                         JOIN agents AS a ON a.agent_id = c.agent_id
-                        WHERE a.agent_id = ? AND a.session_id = ? AND c.type = ?
+                        WHERE a.agent_id = ? AND a.root_agent_id = ? AND c.type = ?
                         ORDER BY c."index" DESC LIMIT 1""",
-                    listOf(signal.agentId.toLong(), signal.sessionIndex.toLong(), AgentCommitType.AskUser.wireName),
+                    listOf(signal.agentId.value.toLong(), signal.rootAgentId.value.toLong(), AgentCommitType.AskUserSnapshot.wireName),
                 ).singleOrNull()?.single() as? String ?: return@readNotificationDb null
-                val snapshot = AgentCommitType.AskUser.decodePayloadJson(payload) as AskUserSnapshot
+                val snapshot = AgentCommitType.AskUserSnapshot.decodePayloadJson(payload) as AskUserSnapshot
                 snapshot.entries.firstOrNull { it.askId == signal.askId }
-                    ?.let { Notification.AskUserCreated(signal.sessionIndex, it, signal.agentId) }
+                    ?.let { Notification.AskUserCreated(signal.rootAgentId, it, signal.agentId) }
             }
         is AgentNotificationSignal.StopAssistantMessage ->
             if (signal.commitIndex < 0) null
@@ -391,23 +392,22 @@ internal class LazySqliteBackendPersistence(
                 val row = connection.query(
                     """SELECT c.type, c.payload_json FROM agent_commits AS c
                         JOIN agents AS a ON a.agent_id = c.agent_id
-                        WHERE a.agent_id = ? AND a.session_id = ? AND c."index" = ? AND c.type IN (?, ?, ?)
+                        WHERE a.agent_id = ? AND a.root_agent_id = ? AND c."index" = ? AND c.type IN (?, ?)
                         LIMIT 1""",
                     listOf(
-                        signal.agentId.toLong(),
-                        signal.sessionIndex.toLong(),
+                        signal.agentId.value.toLong(),
+                        signal.rootAgentId.value.toLong(),
                         signal.commitIndex.toLong(),
-                        AgentCommitType.AssistantMessage.wireName,
                         AgentCommitType.AssistantMessageCommentary.wireName,
                         AgentCommitType.AssistantMessageFinal.wireName,
                     ),
                 ).singleOrNull() ?: return@readNotificationDb null
                 val message = AgentCommitType.fromWireName(row[0] as String).decodePayloadJson(row[1] as String)
                     as? StableAssistantMessage
-                message?.let { Notification.Stop.AssistantMessage(signal.sessionIndex, it, signal.agentId) }
+                message?.let { Notification.Stop.AssistantMessage(signal.rootAgentId, it, signal.agentId) }
             }
         is AgentNotificationSignal.StopUnhandledError ->
-            Notification.Stop.UnhandledError(signal.sessionIndex, signal.message, signal.agentId)
+            Notification.Stop.UnhandledError(signal.rootAgentId, signal.message, signal.agentId)
     }
 
     /** Look up durable payloads directly in one DB critical section without activating or renewing an Agent. */
@@ -428,44 +428,42 @@ internal class LazySqliteBackendPersistence(
     val sessionRepository: KodexSessionRepository = object : KodexSessionRepository {
         override val coroutineContext: CoroutineContext
             get() = persistenceScope.coroutineContext
-        override val entries: StateFlow<List<Int>> = lazyEntries.asStateFlow()
-        override val openSessions: StateFlow<Map<Int, KodexAgentSession>> = lazyOpenSessions.asStateFlow()
-        override val pendingAwaitDeadlines: StateFlow<Map<Int, PendingAwaitDeadline>> = lazyAwaitDeadlines.asStateFlow()
+        override val entries: StateFlow<List<AgentId>> = lazyEntries.asStateFlow()
+        override val openSessions: StateFlow<Map<AgentId, KodexAgentSession>> = lazyOpenSessions.asStateFlow()
+        override val pendingAwaitDeadlines: StateFlow<Map<AgentId, PendingAwaitDeadline>> = lazyAwaitDeadlines.asStateFlow()
         override val stopEvents: Flow<IndexedAgentStopEvent> = emptyFlow()
 
-        override suspend fun list(): List<Int> = acquire().first.list()
+        override suspend fun list(): List<AgentId> = acquire().first.list()
         override suspend fun listEntries(includeArchived: Boolean): List<KodexSessionEntry> =
             acquire().first.listEntries(includeArchived)
 
-        override suspend fun getEntry(entryIndex: Int): KodexSessionEntry =
-            acquire().first.getEntry(entryIndex)
+        override suspend fun getEntry(rootAgentId: AgentId): KodexSessionEntry =
+            acquire().first.getEntry(rootAgentId)
 
-        override suspend fun getRootAgentId(entryIndex: Int): Int = acquire().first.getRootAgentId(entryIndex)
+        override suspend fun getAgentRecord(agentId: AgentId): StoredAgent? = acquire().first.getAgentRecord(agentId)
 
-        override suspend fun getAgentRecord(agentId: Int): StoredAgent? = acquire().first.getAgentRecord(agentId)
-
-        override suspend fun openAgent(agentId: Int): KodexAgentSession? {
+        override suspend fun openAgent(agentId: AgentId): KodexAgentSession? {
             val sessions = acquire().first
             return sessions.openAgent(agentId).also { lazyOpenSessions.value = sessions.openSessions.value }
         }
 
-        override suspend fun openForAwaitDeadline(agentId: Int, expected: PendingAwaitDeadline): KodexAgentSession? {
+        override suspend fun openForAwaitDeadline(agentId: AgentId, expected: PendingAwaitDeadline): KodexAgentSession? {
             val sessions = acquire().first
             return sessions.openForAwaitDeadline(agentId, expected).also { lazyOpenSessions.value = sessions.openSessions.value }
         }
 
-        override suspend fun create(): Int {
+        override suspend fun create(): AgentId {
             val sessions = acquire().first
             return sessions.create().also { lazyEntries.value = sessions.entries.value }
         }
 
-        override suspend fun createFork(sourceEntryIndex: Int): Int {
+        override suspend fun createFork(sourceRootAgentId: AgentId): AgentId {
             val sessions = acquire().first
-            return sessions.createFork(sourceEntryIndex).also { lazyEntries.value = sessions.entries.value }
+            return sessions.createFork(sourceRootAgentId).also { lazyEntries.value = sessions.entries.value }
         }
 
         override suspend fun createAgentFork(
-            sourceAgentId: Int,
+            sourceAgentId: AgentId,
             expectedOwner: KodexAgentSession?,
             untilExclusive: Int?,
         ) = acquire().first.let { sessions ->
@@ -474,14 +472,14 @@ internal class LazySqliteBackendPersistence(
             }
         }
 
-        override suspend fun open(entryIndex: Int): KodexAgentSession {
+        override suspend fun open(rootAgentId: AgentId): KodexAgentSession {
             val sessions = acquire().first
-            return sessions.open(entryIndex).also { lazyOpenSessions.value = sessions.openSessions.value }
+            return sessions.open(rootAgentId).also { lazyOpenSessions.value = sessions.openSessions.value }
         }
 
-        override suspend fun closeSession(entryIndex: Int) {
+        override suspend fun closeSession(rootAgentId: AgentId) {
             val sessions = acquisitionMutex.withLock { acquiredSessions } ?: return
-            sessions.closeSession(entryIndex)
+            sessions.closeSession(rootAgentId)
             lazyOpenSessions.value = sessions.openSessions.value
         }
 
@@ -491,9 +489,9 @@ internal class LazySqliteBackendPersistence(
             lazyOpenSessions.value = sessions.openSessions.value
         }
 
-        override suspend fun delete(entryIndex: Int) {
+        override suspend fun delete(rootAgentId: AgentId) {
             val (sessions, schedules) = acquire()
-            sessions.delete(entryIndex)
+            sessions.delete(rootAgentId)
             withContext(NonCancellable) {
                 lazyEntries.value = sessions.entries.value
                 lazyOpenSessions.value = sessions.openSessions.value
@@ -506,7 +504,7 @@ internal class LazySqliteBackendPersistence(
         override val nextTriggerAt: StateFlow<Instant?> = lazyNextTriggerAt.asStateFlow()
 
         override suspend fun create(
-            agentId: Int,
+            agentId: AgentId,
             triggerAt: Instant,
             cron: String?,
             description: String,
@@ -518,7 +516,7 @@ internal class LazySqliteBackendPersistence(
             }
         }
 
-        override suspend fun list(agentId: Int): List<ScheduleRecord> =
+        override suspend fun list(agentId: AgentId): List<ScheduleRecord> =
             acquire().second.list(agentId)
 
         override suspend fun listDue(now: Instant): List<ScheduleRecord> =
@@ -747,7 +745,7 @@ internal class LazySqliteBackendPersistence(
     fun startAwaitDeadlineRunner(eventBus: AgentEventBus) {
         awaitDeadlineRunnerJob = persistenceScope.launchBackendRunner("await_event", { stopping }, runnerFailure) {
             val runnerScope = this
-            val inFlight = MutableStateFlow(emptySet<Int>())
+            val inFlight = MutableStateFlow(emptySet<AgentId>())
             val clock = dependencies.clock
             runBackendRunnerLoop({ stopping }, { error ->
                 BackendLogger.error(error) { "Await deadline runner failed; will retry." }

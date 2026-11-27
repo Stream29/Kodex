@@ -68,7 +68,7 @@ val offscreenAgentPageTest by testSuite {
       for (scale in listOf(1f, 1.5f)) {
         test("short Agent page can reveal Settings after all auxiliary content height=$height font=$scale") { runtimeScene { _, runtime, owner ->
             val agent = pageAgent("short", runtime, owner)
-            agent.inputPorts.pending.value = inputEvent(10)
+            agent.inputPorts.pending.value = inputEvent(io.github.stream29.kodex.agentstorage.cleanmodels.AskId(10))
             agent.pendingSteer.value = List(6) { StableUserMessage(listOf(ContentItem.InputText("Queued $it"))) }
             val scene = OffscreenScene.create(width = 320, height = height) {
                 CompositionLocalProvider(LocalDensity provides Density(1f, scale)) {
@@ -153,7 +153,7 @@ val offscreenAgentPageTest by testSuite {
         val scene = OffscreenScene.create { ProbedAgentPage(agent, probe) }
         try {
             scene.settle { probe.autoFocus == true }
-            agent.inputPorts.pending.value = inputEvent(20)
+            agent.inputPorts.pending.value = inputEvent(io.github.stream29.kodex.agentstorage.cleanmodels.AskId(20))
             scene.settle { probe.input != null && probe.autoFocus == false && scene.hasText("Scope: Which scope?") }
             assertSame(agent.composer, probe.composer)
             assertSame(agent.requestUserInput, probe.input)

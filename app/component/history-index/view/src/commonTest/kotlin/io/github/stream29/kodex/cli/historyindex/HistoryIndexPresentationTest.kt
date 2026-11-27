@@ -65,7 +65,7 @@ val historyIndexPresentationTest by testSuite {
 
     test("read-only question projection redacts before any popup renderer and drops the raw fallback") {
         val event = StableAskUserEvent(
-            askId = 1,
+            askId = io.github.stream29.kodex.agentstorage.cleanmodels.AskId(1),
             arguments = RequestUserInputArgs(listOf(
                 RequestUserInputQuestion("secret", "Password", "Enter password", isSecret = true),
             )),

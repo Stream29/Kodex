@@ -1,5 +1,7 @@
 package io.github.stream29.kodex.agentstate.contract
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.openai.ContentItem
@@ -167,7 +169,7 @@ public interface KodexAgentState : CoroutineScope {
      * Owning session/agent identifier delegated from [storage], or `null` when
      * backed by standalone storage outside a session repository.
      */
-    public val agentId: Int?
+    public val agentId: AgentId?
         get() = storage.agentId
 
     /**
@@ -379,7 +381,7 @@ public interface KodexAgentState : CoroutineScope {
      * @throws IllegalStateException if [askId] has already been answered.
      */
     public suspend fun answerAskUser(
-        askId: Int,
+        askId: AskId,
         response: RequestUserInputResponse,
     ): AskUserEntry
 }

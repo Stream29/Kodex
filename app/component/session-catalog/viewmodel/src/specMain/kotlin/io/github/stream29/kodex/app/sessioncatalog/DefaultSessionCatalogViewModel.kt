@@ -2,6 +2,7 @@
 
 package io.github.stream29.kodex.app.sessioncatalog
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionCatalogDeleteHandle
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionCatalogDependencies
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionCatalogEntry
@@ -25,7 +26,7 @@ public expect class DefaultSessionCatalogViewModel(
     override fun dismiss(): Unit
     override suspend fun refresh(): Unit
     override suspend fun setShowArchived(showArchived: Boolean): Unit
-    override suspend fun archive(sessionIndex: Int): Unit
-    override suspend fun unarchive(sessionIndex: Int): Unit
+    override suspend fun archive(rootAgentId: AgentId): Unit
+    override suspend fun unarchive(rootAgentId: AgentId): Unit
     override fun close(): Unit
 }

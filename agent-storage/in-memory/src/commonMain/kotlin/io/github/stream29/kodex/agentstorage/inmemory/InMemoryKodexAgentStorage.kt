@@ -2,6 +2,7 @@
 
 package io.github.stream29.kodex.agentstorage.inmemory
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
@@ -41,7 +42,7 @@ private class InMemoryTimeline(val rows: MutableList<InMemoryRow>) {
 @OptIn(ExperimentalUuidApi::class)
 public actual class InMemoryKodexAgentStorage private constructor(
     private val timeline: InMemoryTimeline,
-    public actual override val agentId: Int?,
+    public actual override val agentId: AgentId?,
     private val requireAccess: () -> Unit,
     private val onUnstableChanged: (IndexedAgentCommit?) -> Unit,
 ) : MutableObservableKodexAgentStorage {
@@ -51,7 +52,7 @@ public actual class InMemoryKodexAgentStorage private constructor(
 
     public actual constructor(
         initialSettings: KodexAgentSettings,
-        agentId: Int?,
+        agentId: AgentId?,
     ) : this(
         InMemoryTimeline(initialRows(initialSettings)),
         agentId,
@@ -204,10 +205,10 @@ public actual class InMemoryKodexAgentStorage private constructor(
 
     public actual companion object {
         /** Creates the uninitialized storage backing a freshly spawned AgentSession. */
-        public actual fun empty(agentId: Int?): InMemoryKodexAgentStorage =
+        public actual fun empty(agentId: AgentId?): InMemoryKodexAgentStorage =
             InMemoryKodexAgentStorage(InMemoryTimeline(mutableListOf()), agentId, {}, {})
 
-        public actual fun importCommits(agentId: Int?, commits: List<IndexedAgentCommit>): InMemoryKodexAgentStorage {
+        public actual fun importCommits(agentId: AgentId?, commits: List<IndexedAgentCommit>): InMemoryKodexAgentStorage {
             val rows = commits.groupBy { it.index }.entries.sortedBy { it.key }.mapTo(mutableListOf()) { (index, group) ->
                 require(index >= 0 && group.all { it.createdAt == group.first().createdAt })
                 val values = group.map { it.commit }.sortedBy { it.commitType.ordinal }

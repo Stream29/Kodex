@@ -3,6 +3,8 @@ package io.github.stream29.kodex.agenteventbus
 import de.infix.testBalloon.framework.core.TestConfig
 import de.infix.testBalloon.framework.core.testScope
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.utils.mq.DefaultMqTopicBufferCapacity
 import io.github.stream29.kodex.utils.mq.InMemoryMqBroker
 import io.github.stream29.kodex.utils.mq.MqBroker
@@ -24,7 +26,7 @@ val backendSignalsTest by testSuite(testConfig = TestConfig.testScope(isEnabled 
         runTest {
             val broker = InMemoryMqBroker()
             val headers = mapOf(MqHeaders.OriginId to "fixture")
-            val routingKey = BackendSignalKeys.agentTimeline(42)
+            val routingKey = BackendSignalKeys.agentTimeline(AgentId(42))
             val exact = async(start = CoroutineStart.UNDISPATCHED) {
                 broker.subscribeSignals(setOf(routingKey), DefaultMqTopicBufferCapacity).take(1).toList()
             }
@@ -36,9 +38,9 @@ val backendSignalsTest by testSuite(testConfig = TestConfig.testScope(isEnabled 
             }
 
             broker.publish("kodex.broadcast", routingKey, byteArrayOf(1))
-            broker.publishSignal(BackendSignalKeys.agentRunning(42))
+            broker.publishSignal(BackendSignalKeys.agentRunning(AgentId(42)))
             broker.publishSignal(routingKey, headers)
-            broker.publishSignal(BackendSignalKeys.agentTimeline(7))
+            broker.publishSignal(BackendSignalKeys.agentTimeline(AgentId(7)))
 
             val matched = SignalDelivery.Signal("agent.42.timeline", headers)
             assertEquals(listOf(matched), exact.await())
@@ -114,9 +116,9 @@ val backendSignalsTest by testSuite(testConfig = TestConfig.testScope(isEnabled 
             val broker = InMemoryMqBroker()
             val headers = mapOf(MqHeaders.OriginId to "fixture")
             val signals = listOf(
-                AgentNotificationSignal.AskUserCreated(1, 2, 3),
-                AgentNotificationSignal.StopAssistantMessage(1, 2, 4),
-                AgentNotificationSignal.StopUnhandledError(1, 2, null),
+                AgentNotificationSignal.AskUserCreated(AgentId(1), AgentId(2), AskId(3)),
+                AgentNotificationSignal.StopAssistantMessage(AgentId(1), AgentId(2), 4),
+                AgentNotificationSignal.StopUnhandledError(AgentId(1), AgentId(2), null),
             )
             val subscribed = async(start = CoroutineStart.UNDISPATCHED) {
                 broker.subscribeNotifications(DefaultMqTopicBufferCapacity).take(3).toList()
@@ -147,8 +149,8 @@ val backendSignalsTest by testSuite(testConfig = TestConfig.testScope(isEnabled 
             val subscribed = async(start = CoroutineStart.UNDISPATCHED) {
                 broker.subscribeNotifications(bufferCapacity = 1).take(2).toList()
             }
-            val error = AgentNotificationSignal.StopUnhandledError(1, 2, "failure")
-            broker.publishNotification(AgentNotificationSignal.AskUserCreated(1, 2, 3))
+            val error = AgentNotificationSignal.StopUnhandledError(AgentId(1), AgentId(2), "failure")
+            broker.publishNotification(AgentNotificationSignal.AskUserCreated(AgentId(1), AgentId(2), AskId(3)))
             broker.publishNotification(error)
 
             assertEquals(

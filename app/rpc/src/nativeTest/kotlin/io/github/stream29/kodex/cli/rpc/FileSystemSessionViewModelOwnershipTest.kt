@@ -12,7 +12,7 @@ val fileSystemSessionViewModelOwnershipTest by testSuite {
     test("release disposes only the frontend and reopens a fresh view of the same backend") {
         frontend {
             val session = create("retained")
-            val index = session.sessionIndex
+            val index = session.rootAgentId
             val first = requireNotNull(session.rootAgent.value)
             assertSame(session, views.open(index))
             views.release(index)
@@ -32,26 +32,26 @@ val fileSystemSessionViewModelOwnershipTest by testSuite {
             val session = create()
             session.current().submit(listOf(ContentItem.InputText("run")))
             entered.await()
-            views.release(session.sessionIndex)
+            views.release(session.rootAgentId)
             assertTrue(services.global.getSessionCatalog(true).single().running)
             finish.complete(Unit)
-            val fresh = views.open(session.sessionIndex)
+            val fresh = views.open(session.rootAgentId)
             requireNotNull(fresh.rootAgent.value).state.first { it == AgentStateValue.AssistantMessage }
         }
     }
     test("archive opening fork and delete retain their repository semantics over RPC") {
         frontend {
             val session = create("source")
-            views.archive(session.sessionIndex)
+            views.archive(session.rootAgentId)
             assertTrue(services.global.getSessionCatalog(true).single().archived)
-            assertSame(session, views.open(session.sessionIndex))
+            assertSame(session, views.open(session.rootAgentId))
             assertFalse(services.global.getSessionCatalog(true).single().archived)
             val fork = services.global.forkAgent(session.agentId)
             assertEquals("[fork] source", views.open(fork).settings.value.name)
-            assertTrue(views.delete(session.sessionIndex))
+            assertTrue(views.delete(session.rootAgentId))
             assertEquals(PersistedSessionLifecycleState.Closed, session.lifecycle.value)
-            assertFalse(views.delete(session.sessionIndex))
-            assertEquals(listOf(fork), services.global.getSessionCatalog(true).map { it.sessionIndex })
+            assertFalse(views.delete(session.rootAgentId))
+            assertEquals(listOf(fork), services.global.getSessionCatalog(true).map { it.rootAgentId })
         }
     }
     test("settings commands observe subscriptions rather than writing a reply into the tab") {

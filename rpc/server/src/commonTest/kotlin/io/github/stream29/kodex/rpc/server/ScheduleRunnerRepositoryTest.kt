@@ -67,9 +67,8 @@ internal val scheduleRunnerRepositoryTest by testSuite(compartment = { TestCompa
                     val backend = LazySqliteBackendPersistence(this, home, dependencies, {}, { 20.seconds }, {}, broker = broker)
                     try {
                         val (sessions, schedules) = backend.acquire()
-                        val sessionId = sessions.create()
-                        val agentId = sessions.getRootAgentId(sessionId)
-                        val session = sessions.open(sessionId)
+                        val agentId = sessions.create()
+                        val session = sessions.open(agentId)
                         session.runtime.modify { it.initialize(KodexAgentSettings(OpenAiModelId("test-model"))) }
                         val schedule = schedules.create(agentId, due, null, "retry fixture", due)
                         val db = Path(home, "kodex.db")
@@ -93,7 +92,7 @@ internal val scheduleRunnerRepositoryTest by testSuite(compartment = { TestCompa
                         val persisted = withContext(Dispatchers.IO) {
                             openExistingSqliteConnection(db).use {
                                 it.query("SELECT COUNT(*) FROM agent_commits WHERE agent_id = ? AND type = 'event_schedule'",
-                                    listOf(agentId.toLong())).single().single()
+                                    listOf(agentId.value.toLong())).single().single()
                             }
                         }
                         assertEquals(1L, persisted)

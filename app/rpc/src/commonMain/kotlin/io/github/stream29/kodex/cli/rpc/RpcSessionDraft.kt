@@ -2,6 +2,7 @@
 
 package io.github.stream29.kodex.cli.rpc
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.app.agent.contract.ComposerDependencies
 import io.github.stream29.kodex.app.agent.contract.ComposerFailureReporter
@@ -107,7 +108,7 @@ public actual class RpcSessionDraft actual constructor(
         }
     }
 
-    actual override suspend fun <T> submit(expectedRevision: Long, open: suspend (Int) -> T): T? {
+    actual override suspend fun <T> submit(expectedRevision: Long, open: suspend (AgentId) -> T): T? {
         checkOpen()
         // tryLock is admission, not a queue: a duplicate cannot wait and consume a later draft.
         if (!submission.tryLock()) return null

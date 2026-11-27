@@ -11,6 +11,7 @@ import io.github.stream29.kodex.agenteventbus.publishSignal
 import io.github.stream29.kodex.agenteventbus.subscribeNotifications
 import io.github.stream29.kodex.agentruntime.contract.AgentStopEvent
 import io.github.stream29.kodex.agentsession.test.testKodexAgentDependencies
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
@@ -50,7 +51,7 @@ import kotlin.time.Instant
 private val settings = KodexAgentSettings(OpenAiModelId("test-model"))
 private val deadlineTime = Instant.fromEpochSeconds(100)
 
-private fun armedAwait(agentId: Int) = UnstableSnapshot(listOf(PendingAwait(
+private fun armedAwait(agentId: AgentId) = UnstableSnapshot(listOf(PendingAwait(
     callId = "wait",
     arguments = AwaitEventArguments(listOf(AwaitEventInput.Timeout(1000)), name = "Wait for timeout"),
     timeoutAt = deadlineTime,
@@ -67,13 +68,12 @@ val sqliteRepositorySignalsTest by testSuite {
                 initializeKodexHomeDatabase(db)
                 testKodexAgentDependencies().use { deps ->
                     SqliteKodexSessionRepository(SystemTemporaryDirectory, db, mutex, deps, dispatcher = dispatcher, broker = broker).use { writer ->
-                        val sessionId = writer.create()
-                        val id = writer.getRootAgentId(sessionId)
-                        val writerStorage = writer.open(sessionId).storage
+                        val id = writer.create()
+                        val writerStorage = writer.open(id).storage
                         writerStorage.commit(listOf(settings.copy(cwd = Path("/target"))))
                         writer.create()
                         SqliteKodexSessionRepository(SystemTemporaryDirectory, db, mutex, deps, dispatcher = dispatcher, broker = broker).use { reader ->
-                            val handle = reader.open(sessionId)
+                            val handle = reader.open(id)
                             val changes = mutableListOf<MqMessage>()
                             backgroundScope.launch(start = CoroutineStart.UNDISPATCHED) {
                                 broker.subscribeTopic(BackendMqExchanges.Broadcast, setOf("#"), DefaultMqTopicBufferCapacity).collect {
@@ -117,7 +117,7 @@ val sqliteRepositorySignalsTest by testSuite {
                             writerStorage.commit(listOf(armedAwait(id)))
                             runCurrent()
                             assertTrue(id in reader.pendingAwaitDeadlines.value)
-                            writer.delete(sessionId)
+                            writer.delete(id)
                             runCurrent()
                             assertFalse(id in reader.openSessions.value)
                             assertTrue(handle.coroutineContext.job.isCompleted)
@@ -190,24 +190,22 @@ val sqliteRepositorySignalsTest by testSuite {
                 val mutex = Mutex()
                 testKodexAgentDependencies().use { deps ->
                     SqliteKodexSessionRepository(SystemTemporaryDirectory, db, mutex, deps, InMemoryMqBroker(), dispatcher = dispatcher).use { writer ->
-                        val keptSession = writer.create()
-                        val removedSession = writer.create()
-                        val kept = writer.getRootAgentId(keptSession)
-                        val removed = writer.getRootAgentId(removedSession)
+                        val kept = writer.create()
+                        val removed = writer.create()
                         SqliteKodexSessionRepository(SystemTemporaryDirectory, db, mutex, deps, dispatcher = dispatcher, broker = limited).use { reader ->
-                            val keptHandle = reader.open(keptSession)
-                            val removedHandle = reader.open(removedSession)
-                            writer.open(keptSession).storage.commit(listOf(armedAwait(kept)))
-                            writer.delete(removedSession)
+                            val keptHandle = reader.open(kept)
+                            val removedHandle = reader.open(removed)
+                            writer.open(kept).storage.commit(listOf(armedAwait(kept)))
+                            writer.delete(removed)
                             assertEquals(-1, keptHandle.storage.latestIndexFlow.value)
                             assertTrue(reader.pendingAwaitDeadlines.value.isEmpty())
-                            assertEquals(listOf(keptSession, removedSession), reader.entries.value)
+                            assertEquals(listOf(kept, removed), reader.entries.value)
 
                             // Lose the only specific hint; the surviving hint targets a nonexistent Agent.
                             transport.publishSignal(BackendSignalKeys.agentDeleted(removed))
-                            transport.publishSignal(BackendSignalKeys.agentTimeline(Int.MAX_VALUE))
+                            transport.publishSignal(BackendSignalKeys.agentTimeline(AgentId(Int.MAX_VALUE)))
                             runCurrent()
-                            assertEquals(listOf(keptSession), reader.entries.value)
+                            assertEquals(listOf(kept), reader.entries.value)
                             assertEquals(1L, reader.sessionGroupsNonce.first())
                             assertEquals(0, keptHandle.storage.latestIndexFlow.value)
                             assertEquals(deadlineTime, reader.pendingAwaitDeadlines.value.getValue(kept).timeoutAt)
@@ -247,9 +245,8 @@ val sqliteRepositorySignalsTest by testSuite {
                         SystemTemporaryDirectory, db, Mutex(), deps,
                         dispatcher = StandardTestDispatcher(testScheduler), broker = broker,
                     ).use { repo ->
-                        val sessionId = repo.create()
-                        val session = repo.open(sessionId)
-                        val id = repo.getRootAgentId(sessionId)
+                        val id = repo.create()
+                        val session = repo.open(id)
                         session.runtime.modify { it.initialize(settings) }
                         val runningSignals = mutableListOf<MqMessage>()
                         backgroundScope.launch(start = CoroutineStart.UNDISPATCHED) {
@@ -269,7 +266,7 @@ val sqliteRepositorySignalsTest by testSuite {
                         turn.await()
                         val stop = assertIs<AgentStopEvent.AssistantMessage>(direct.await().event)
                         val notification = assertIs<NotificationDelivery.Signal>(mq.await())
-                        assertEquals(AgentNotificationSignal.StopAssistantMessage(sessionId, id, stop.commitIndex), notification.signal)
+                        assertEquals(AgentNotificationSignal.StopAssistantMessage(id, id, stop.commitIndex), notification.signal)
                         assertEquals(origin, notification.headers[MqHeaders.OriginId])
                         runCurrent()
                         assertEquals(2, runningSignals.size)
@@ -283,7 +280,7 @@ val sqliteRepositorySignalsTest by testSuite {
                         assertFailsWith<Exception> { session.runtime.resume() }
                         val stopError = assertIs<AgentStopEvent.UnhandledError>(directError.await().event)
                         assertEquals(
-                            AgentNotificationSignal.StopUnhandledError(sessionId, id, stopError.message),
+                            AgentNotificationSignal.StopUnhandledError(id, id, stopError.message),
                             assertIs<NotificationDelivery.Signal>(mqError.await()).signal,
                         )
                     }

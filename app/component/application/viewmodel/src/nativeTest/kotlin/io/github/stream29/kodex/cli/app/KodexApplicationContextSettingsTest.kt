@@ -97,7 +97,7 @@ val kodexApplicationContextSettingsTest by testSuite(compartment = { TestCompart
                     it.viewModel.newSession.updateModel(OpenAiModelId("test-model"))
                     it.viewModel.newSession.settings.first { value -> value.model == OpenAiModelId("test-model") }
                     val session = it.viewModel.submitTestSession()
-                    assertTrue(session.sessionIndex >= 0)
+                    assertTrue(session.rootAgentId.value >= 0)
                     assertTrue(Fs.exists(Path(home, "sessions")))
                 }
                 assertHomeReleased(home)

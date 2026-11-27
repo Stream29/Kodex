@@ -906,7 +906,7 @@ val kodexAgentStateImplTest by testSuite {
                 ),
             )
             val askUserEvent = StableAskUserEvent(
-                askId = 1,
+                askId = io.github.stream29.kodex.agentstorage.cleanmodels.AskId(1),
                 arguments = RequestUserInputArgs(
                     questions = listOf(
                         RequestUserInputQuestion(

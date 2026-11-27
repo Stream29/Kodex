@@ -1,5 +1,7 @@
 package io.github.stream29.kodex.rpc.client
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
@@ -35,66 +37,66 @@ import kotlin.test.assertEquals
 import kotlin.time.Duration.Companion.seconds
 
 internal abstract class StubAgentRuntimeRpc : AgentRuntimeRpc {
-    override suspend fun keepAgentAlive(agentId: Int): Unit = error("Unexpected activation in timeline probe")
+    override suspend fun keepAgentAlive(agentId: AgentId): Unit = error("Unexpected activation in timeline probe")
     override suspend fun spawnSubagent(
         request: io.github.stream29.kodex.rpc.models.SubagentSpawnRequest,
     ): io.github.stream29.kodex.rpc.models.SubagentSpawnResult = error("Unexpected spawn in timeline probe")
-    override suspend fun completeAgent(agentId: Int, expectedInvocationId: String?): Unit =
+    override suspend fun completeAgent(agentId: AgentId, expectedInvocationId: String?): Unit =
         error("Unexpected completion in timeline probe")
-    override suspend fun getState(sessionIndex: Int): AgentStateValue = throw UnsupportedOperationException()
-    override fun getStateFlow(sessionIndex: Int): Flow<AgentStateValue> = throw UnsupportedOperationException()
-    override fun currentFlow(sessionIndex: Int, nonce: Long): Flow<ResponsesStreamEvent> =
+    override suspend fun getState(agentId: AgentId): AgentStateValue = throw UnsupportedOperationException()
+    override fun getStateFlow(agentId: AgentId): Flow<AgentStateValue> = throw UnsupportedOperationException()
+    override fun currentFlow(agentId: AgentId, nonce: Long): Flow<ResponsesStreamEvent> =
         throw UnsupportedOperationException()
-    override suspend fun submit(sessionIndex: Int, content: List<ContentItem>, expectedInvocationId: String?) =
+    override suspend fun submit(agentId: AgentId, content: List<ContentItem>, expectedInvocationId: String?) =
         throw UnsupportedOperationException()
     override suspend fun submitAskUserAnswer(
-        sessionIndex: Int,
-        askId: Int,
+        agentId: AgentId,
+        askId: AskId,
         response: RequestUserInputResponse,
     ) = throw UnsupportedOperationException()
     override suspend fun createAskUser(
-        sessionIndex: Int,
+        agentId: AgentId,
         arguments: RequestUserInputArgs,
     ): AskUserEntry = throw UnsupportedOperationException()
     override suspend fun runWebSearch(
-        sessionIndex: Int,
+        agentId: AgentId,
         commands: SearchCommands,
     ): SearchResponse = throw UnsupportedOperationException()
     override suspend fun generateImage(
-        sessionIndex: Int,
+        agentId: AgentId,
         arguments: ImageGenToolArguments,
     ): GeneratedImageArtifact = throw UnsupportedOperationException()
-    override suspend fun resume(sessionIndex: Int) = throw UnsupportedOperationException()
-    override suspend fun requestResume(sessionIndex: Int): Boolean = throw UnsupportedOperationException()
-    override suspend fun forcedCompact(sessionIndex: Int): Int = throw UnsupportedOperationException()
-    override suspend fun clearPending(sessionIndex: Int): Int = throw UnsupportedOperationException()
+    override suspend fun resume(agentId: AgentId) = throw UnsupportedOperationException()
+    override suspend fun requestResume(agentId: AgentId): Boolean = throw UnsupportedOperationException()
+    override suspend fun forcedCompact(agentId: AgentId): Int = throw UnsupportedOperationException()
+    override suspend fun clearPending(agentId: AgentId): Int = throw UnsupportedOperationException()
     override suspend fun revertHistory(
-        sessionIndex: Int,
+        agentId: AgentId,
         untilExclusive: Int,
         expectedCacheNonce: Long,
     ) = throw UnsupportedOperationException()
-    override suspend fun getShellSessions(sessionIndex: Int): Map<Int, ShellSessionState> =
+    override suspend fun getShellSessions(agentId: AgentId): Map<Int, ShellSessionState> =
         throw UnsupportedOperationException()
-    override fun getShellSessionsFlow(sessionIndex: Int): Flow<Map<Int, ShellSessionState>> =
+    override fun getShellSessionsFlow(agentId: AgentId): Flow<Map<Int, ShellSessionState>> =
         throw UnsupportedOperationException()
     override suspend fun readShellSessionOutput(
-        sessionIndex: Int,
+        agentId: AgentId,
         shellSessionId: Int,
         offset: ULong,
         limit: UInt,
         expectedRegistrationNonce: String?,
     ): StdoutSlice = throw UnsupportedOperationException()
     override suspend fun writeShellSessionStdin(
-        sessionIndex: Int,
+        agentId: AgentId,
         shellSessionId: Int,
         chars: String,
         closeInput: Boolean,
     ) = throw UnsupportedOperationException()
-    override suspend fun closeShellSession(sessionIndex: Int, shellSessionId: Int, expectedRegistrationNonce: String?) =
+    override suspend fun closeShellSession(agentId: AgentId, shellSessionId: Int, expectedRegistrationNonce: String?) =
         throw UnsupportedOperationException()
-    override suspend fun getRunningTurn(sessionIndex: Int): Boolean = throw UnsupportedOperationException()
-    override fun getRunningTurnFlow(sessionIndex: Int): Flow<Boolean> = throw UnsupportedOperationException()
-    override suspend fun cancelRunningTurn(sessionIndex: Int) = throw UnsupportedOperationException()
+    override suspend fun getRunningTurn(agentId: AgentId): Boolean = throw UnsupportedOperationException()
+    override fun getRunningTurnFlow(agentId: AgentId): Flow<Boolean> = throw UnsupportedOperationException()
+    override suspend fun cancelRunningTurn(agentId: AgentId) = throw UnsupportedOperationException()
 }
 
 internal fun probeCommit(text: String): IndexCommit =
@@ -119,32 +121,32 @@ internal class TimelineProbeImpl : StubAgentRuntimeRpc() {
 
     fun count(method: String): Int = calls.value[method] ?: 0
 
-    private fun called(method: String, sessionIndex: Int) {
-        assertEquals(7, sessionIndex)
+    private fun called(method: String, agentId: AgentId) {
+        assertEquals(AgentId(7), agentId)
         calls.update { it + (method to ((it[method] ?: 0) + 1)) }
     }
 
-    override suspend fun getCacheNonce(sessionIndex: Int): Long {
-        called("nonce", sessionIndex)
+    override suspend fun getCacheNonce(agentId: AgentId): Long {
+        called("nonce", agentId)
         beforeGet("nonce")
         if (!active.value) throw SessionNotActive()
         return nonce.value
     }
 
-    override suspend fun getLatestIndex(sessionIndex: Int): Int {
-        called("latest", sessionIndex)
+    override suspend fun getLatestIndex(agentId: AgentId): Int {
+        called("latest", agentId)
         beforeGet("latest")
         if (!active.value) throw SessionNotActive()
         return latest.value
     }
 
-    override fun getCacheNonceFlow(sessionIndex: Int): Flow<Long> {
-        assertEquals(7, sessionIndex)
+    override fun getCacheNonceFlow(agentId: AgentId): Flow<Long> {
+        assertEquals(AgentId(7), agentId)
         return observe(nonce)
     }
 
-    override fun getLatestIndexFlow(sessionIndex: Int): Flow<Int> {
-        assertEquals(7, sessionIndex)
+    override fun getLatestIndexFlow(agentId: AgentId): Flow<Int> {
+        assertEquals(AgentId(7), agentId)
         return observe(latest)
     }
 
@@ -163,11 +165,11 @@ internal class TimelineProbeImpl : StubAgentRuntimeRpc() {
 
     private suspend fun <T> read(
         method: String,
-        sessionIndex: Int,
+        agentId: AgentId,
         nonce: Long,
         block: (Map<Int, List<AgentCommit>>) -> T,
     ): T {
-        called(method, sessionIndex)
+        called(method, agentId)
         if (!active.value) throw SessionNotActive()
         if (nonce != this.nonce.value) throw CacheNonceMismatch()
         val result = block(entries.value)
@@ -176,12 +178,12 @@ internal class TimelineProbeImpl : StubAgentRuntimeRpc() {
     }
 
     override suspend fun countCommitsIn(
-        sessionIndex: Int,
+        agentId: AgentId,
         cacheNonce: Long,
         fromInclusive: Int,
         toInclusive: Int,
         types: Set<AgentCommitType>,
-    ): Int = read("count", sessionIndex, cacheNonce) { snapshot ->
+    ): Int = read("count", agentId, cacheNonce) { snapshot ->
         if (fromInclusive > toInclusive || types.isEmpty()) return@read 0
         snapshot.entries
             .filter { it.key in fromInclusive..toInclusive }
@@ -189,7 +191,7 @@ internal class TimelineProbeImpl : StubAgentRuntimeRpc() {
     }
 
     override suspend fun getFirstCommitsIn(
-        sessionIndex: Int,
+        agentId: AgentId,
         cacheNonce: Long,
         fromInclusive: Int,
         toInclusive: Int,
@@ -201,7 +203,7 @@ internal class TimelineProbeImpl : StubAgentRuntimeRpc() {
             limit == Int.MAX_VALUE -> "values"
             else -> "first"
         }
-        return read(method, sessionIndex, cacheNonce) { snapshot ->
+        return read(method, agentId, cacheNonce) { snapshot ->
             if (fromInclusive > toInclusive || types.isEmpty() || limit <= 0) return@read emptyList()
             snapshot.entries
                 .filter { it.key in fromInclusive..toInclusive }
@@ -214,13 +216,13 @@ internal class TimelineProbeImpl : StubAgentRuntimeRpc() {
     }
 
     override suspend fun getLastCommitsIn(
-        sessionIndex: Int,
+        agentId: AgentId,
         cacheNonce: Long,
         fromInclusive: Int,
         toInclusive: Int,
         types: Set<AgentCommitType>,
         limit: Int,
-    ): List<IndexedAgentCommit> = read("last", sessionIndex, cacheNonce) { snapshot ->
+    ): List<IndexedAgentCommit> = read("last", agentId, cacheNonce) { snapshot ->
         if (fromInclusive > toInclusive || types.isEmpty() || limit <= 0) return@read emptyList()
         snapshot.entries
             .filter { it.key in fromInclusive..toInclusive }
@@ -232,7 +234,7 @@ internal class TimelineProbeImpl : StubAgentRuntimeRpc() {
     }
 
     override suspend fun compareAndSetSettings(
-        sessionIndex: Int,
+        agentId: AgentId,
         expect: KodexAgentSettings,
         update: KodexAgentSettings,
     ): Boolean = false

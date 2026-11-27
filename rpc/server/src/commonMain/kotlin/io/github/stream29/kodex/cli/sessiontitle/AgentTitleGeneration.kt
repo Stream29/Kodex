@@ -236,7 +236,7 @@ private class SessionTitleGenerationController(
         if (bounded.isEmpty()) return null
         val commits = agentState.storage.getCommitsIn(
             bounded,
-            setOf(AgentCommitType.UserMessage, AgentCommitType.Steer),
+            setOf(AgentCommitType.UserMessage, AgentCommitType.SteerSnapshot),
         )
         for (indexed in commits) {
             when (val commit = indexed.commit) {

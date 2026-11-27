@@ -16,6 +16,7 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
+import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.app.ui.*
 import io.github.stream29.kodex.cli.agent.*
 
@@ -25,7 +26,7 @@ internal fun rememberComposeUserInputRenderer(): UserInputRenderer = remember { 
 private class ComposeUserInputRenderer : UserInputRenderer {
     @Composable
     override fun Frame(
-        askId: Int, revision: Long, questionCount: Int, content: @Composable (UserInputRenderScope) -> Unit,
+        askId: AskId, revision: Long, questionCount: Int, content: @Composable (UserInputRenderScope) -> Unit,
     ) {
         key(askId) {
             val freeForms = List(questionCount) { rememberUiEditorFocusHandle() }

@@ -8,6 +8,8 @@ import io.github.stream29.kodex.utils.stream.InMemoryStreamService
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRecord
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
@@ -102,7 +104,7 @@ val cliToolExecutionTest by testSuite(compartment = { TestCompartment.RealTime }
                         val answer = backend.runtime.spawnSubagent(request)
                         // Simulate a known partial reply at the transport boundary, on a real allocated ID.
                         if (request.message != "partial fixture" || answer !is SubagentSpawnResult.Created) return answer
-                        return SubagentSpawnResult.Partial(answer.sessionId, answer.parentAgentId, answer.agentId, SubagentSpawnStage.Submit)
+                        return SubagentSpawnResult.Partial(answer.rootAgentId, answer.parentAgentId, answer.agentId, SubagentSpawnStage.Submit)
                     }
                 }
                 withInMemoryRpc(registerServices = { registerService(AgentRuntimeRpc::class) { runtime } }) { raw ->
@@ -124,15 +126,15 @@ val cliToolExecutionTest by testSuite(compartment = { TestCompartment.RealTime }
                     assertEquals("invalid_source", spawn("task", null, 1).error?.code)
                     assertEquals("invalid_source", spawn("task", "stale", 1).error?.code)
                     val receipt = checkNotNull(spawn("valid fixture", created.invocationId, 0).result).jsonObject
-                    assertEquals(created.sessionId, receipt.getValue("session_id").jsonPrimitive.int)
-                    assertEquals(created.rootAgentId, receipt.getValue("parent_agent_id").jsonPrimitive.int)
-                    val id = receipt.getValue("agent_id").jsonPrimitive.int
+                    assertEquals(created.rootAgentId.value, receipt.getValue("root_agent_id").jsonPrimitive.int)
+                    assertEquals(created.rootAgentId.value, receipt.getValue("parent_agent_id").jsonPrimitive.int)
+                    val id = AgentId(receipt.getValue("agent_id").jsonPrimitive.int)
                     assertTrue(id != created.rootAgentId)
                     withTimeout(10_000) { backend.runtime.getRunningTurnFlow(id).first { it } }
                     val partial = checkNotNull(spawn("partial fixture", created.invocationId, 1).error)
                     assertEquals("subagent_partial", partial.code)
                     assertEquals("submit", partial.phase)
-                    assertEquals(created.sessionId, partial.sessionId)
+                    assertEquals(created.rootAgentId, partial.rootAgentId)
                     assertEquals(created.rootAgentId, partial.parentAgentId)
                     assertTrue(checkNotNull(partial.agentId) > id)
                 }
@@ -166,7 +168,7 @@ val cliToolExecutionTest by testSuite(compartment = { TestCompartment.RealTime }
                 val other = newSession()
                 withInMemoryRpc(registerServices = { registerService(AgentRuntimeRpc::class) { backend.runtime } }) { raw ->
                     val services = RpcServices(RestoringRpcClient(raw))
-                    suspend fun complete(invocation: String?, expectedExit: Int, explicit: Int? = null): CliOperationEnvelope {
+                    suspend fun complete(invocation: String?, expectedExit: Int, explicit: AgentId? = null): CliOperationEnvelope {
                         val args = listOf("agent", "complete") + (explicit?.let { listOf("--agent", it.toString()) } ?: emptyList())
                         val lines = mutableListOf<String>()
                         val exit = dispatchCli(args, { diagnostic, _ -> error(diagnostic) }) {
@@ -184,9 +186,9 @@ val cliToolExecutionTest by testSuite(compartment = { TestCompartment.RealTime }
                     assertEquals("invalid_source", complete(null, 1).error?.code)
                     assertEquals("invalid_source", complete("stale", 1).error?.code)
                     assertEquals(2, backend.global.getSessionCatalog(false).size)
-                    assertEquals(other.rootAgentId, checkNotNull(complete("stale", 0, other.rootAgentId).result)
+                    assertEquals(other.rootAgentId.value, checkNotNull(complete("stale", 0, other.rootAgentId).result)
                         .jsonObject.getValue("agent_id").jsonPrimitive.int)
-                    assertEquals(listOf(caller.sessionId), backend.global.getSessionCatalog(false).map { it.sessionIndex })
+                    assertEquals(listOf(caller.rootAgentId), backend.global.getSessionCatalog(false).map { it.rootAgentId })
                     assertEquals("true", checkNotNull(complete(caller.invocationId, 0).result)
                         .jsonObject.getValue("completed").jsonPrimitive.content)
                     assertTrue(backend.global.getSessionCatalog(false).isEmpty())
@@ -219,18 +221,18 @@ val cliToolExecutionTest by testSuite(compartment = { TestCompartment.RealTime }
             ) { backend ->
                 fs.createDirectories(unrelatedDirectory)
                 val runtime = object : AgentRuntimeRpc by backend.runtime {
-                    override suspend fun submit(sessionIndex: Int, content: List<ContentItem>, expectedInvocationId: String?) {
+                    override suspend fun submit(agentId: AgentId, content: List<ContentItem>, expectedInvocationId: String?) {
                         submits++
-                        backend.runtime.submit(sessionIndex, content, expectedInvocationId)
+                        backend.runtime.submit(agentId, content, expectedInvocationId)
                         if (loseSubmitReply) error("Fixture reply lost")
                     }
-                    override suspend fun compareAndSetSettings(sessionIndex: Int, expect: KodexAgentSettings, update: KodexAgentSettings): Boolean {
+                    override suspend fun compareAndSetSettings(agentId: AgentId, expect: KodexAgentSettings, update: KodexAgentSettings): Boolean {
                         if (concurrentSettingsUpdate) {
                             concurrentSettingsUpdate = false
-                            assertTrue(backend.runtime.compareAndSetSettings(sessionIndex, expect,
+                            assertTrue(backend.runtime.compareAndSetSettings(agentId, expect,
                                 expect.copy(cwd = unrelatedDirectory, name = concurrentTitle ?: expect.name)))
                         }
-                        return backend.runtime.compareAndSetSettings(sessionIndex, expect, update)
+                        return backend.runtime.compareAndSetSettings(agentId, expect, update)
                     }
                 }
                 suspend fun cli(args: List<String>, stdin: String, expectedExit: Int): CliOperationEnvelope {
@@ -250,7 +252,7 @@ val cliToolExecutionTest by testSuite(compartment = { TestCompartment.RealTime }
                     return CliToolJson.decodeFromString(CliOperationEnvelope.serializer(), lines.single())
                 }
                 val created = cli(listOf("session", "spawn", "--cwd", root.toString()), "", 0)
-                val id = checkNotNull(created.result).jsonObject.getValue("root_agent_id").jsonPrimitive.int
+                val id = AgentId(checkNotNull(created.result).jsonObject.getValue("root_agent_id").jsonPrimitive.int)
                 assertEquals("false", created.result.jsonObject.getValue("submitted").jsonPrimitive.content)
                 assertEquals(0, backend.runtime.getLatestIndex(id))
                 assertFalse(cli(listOf("agent", "submit", "--agent", "$id", "--stdin"), "", 1).ok)
@@ -270,8 +272,8 @@ val cliToolExecutionTest by testSuite(compartment = { TestCompartment.RealTime }
                 val error = checkNotNull(unknown.error)
                 assertEquals(CliOperationOutcome.Unknown, error.outcome)
                 assertEquals("submit", error.phase)
-                assertEquals(backend.global.getRootAgentId(checkNotNull(error.sessionId)), error.agentId)
-                assertTrue(backend.global.getSessionCatalog(true).any { it.sessionIndex == error.sessionId })
+                assertEquals(checkNotNull(error.rootAgentId), error.agentId)
+                assertTrue(backend.global.getSessionCatalog(true).any { it.rootAgentId == error.rootAgentId })
                 assertEquals(2, submits, "Do not retry an unknown mutation.")
 
                 val ask = backend.runtime.createAskUser(id, RequestUserInputArgs(
@@ -285,9 +287,8 @@ val cliToolExecutionTest by testSuite(compartment = { TestCompartment.RealTime }
                 assertEquals("ask_not_found", cli(listOf("ask", "answer", "--agent", "$id", "999", "--stdin"), answer, 1).error?.code)
 
                 val target = checkNotNull(error.agentId)
-                val targetSession = checkNotNull(error.sessionId)
                 concurrentSettingsUpdate = true
-                val rename = cli(listOf("session", "rename", "--session", "$targetSession", "--name", " first title "), "", 0)
+                val rename = cli(listOf("session", "rename", "--agent", "$target", "--name", " first title "), "", 0)
                 assertTrue(rename.ok)
                 val renameResult = checkNotNull(rename.result).jsonObject
                 assertEquals("first title", renameResult.getValue("name").jsonPrimitive.content)
@@ -298,25 +299,24 @@ val cliToolExecutionTest by testSuite(compartment = { TestCompartment.RealTime }
                 concurrentTitle = "frontend title"
                 concurrentSettingsUpdate = true
                 assertEquals("rename_conflict",
-                    cli(listOf("session", "rename", "--session", "$targetSession", "--name", "CLI overwrite"), "", 1).error?.code)
+                    cli(listOf("session", "rename", "--agent", "$target", "--name", "CLI overwrite"), "", 1).error?.code)
                 fun CliOperationEnvelope.result(key: String): String? = result?.jsonObject?.get(key)?.jsonPrimitive?.content
-                assertTrue(cli(listOf("session", "archive", "--session", "$targetSession"), "", 0).ok)
-                val archived = backend.global.getSessionCatalog(true).single { it.sessionIndex == targetSession }
+                assertTrue(cli(listOf("session", "archive", "--agent", "$target"), "", 0).ok)
+                val archived = backend.global.getSessionCatalog(true).single { it.rootAgentId == target }
                 assertTrue(archived.archived)
                 assertEquals("frontend title", archived.name)
-                assertTrue(cli(listOf("session", "unarchive", "--session", "$targetSession"), "", 0).ok)
-                assertFalse(backend.global.getSessionCatalog(true).single { it.sessionIndex == targetSession }.archived)
+                assertTrue(cli(listOf("session", "unarchive", "--agent", "$target"), "", 0).ok)
+                assertFalse(backend.global.getSessionCatalog(true).single { it.rootAgentId == target }.archived)
                 assertTrue(cli(listOf("agent", "stop", "--agent", "$target"), "", 0).ok)
                 backend.runtime.getRunningTurnFlow(target).first { !it }
                 val index = backend.runtime.getLatestIndex(target)
                 assertEquals(index.toString(), cli(listOf("agent", "clear-pending", "--agent", "$target"), "", 0).result("latest_index"))
                 val forked = cli(listOf("agent", "fork", "--agent", "$target"), "", 0)
-                val fork = forked.result("session_id")!!.toInt()
-                assertEquals(backend.global.getRootAgentId(fork).toString(), forked.result("root_agent_id"))
-                assertTrue(fork != targetSession && backend.global.getSessionCatalog(true).any { it.sessionIndex == fork })
-                assertEquals("true", cli(listOf("session", "delete", "--session", "$fork"), "", 0).result("deleted"))
-                assertEquals("false", cli(listOf("session", "delete", "--session", "$fork"), "", 0).result("deleted"))
-                assertTrue(backend.global.getSessionCatalog(true).any { it.sessionIndex == targetSession })
+                val fork = AgentId(forked.result("root_agent_id")!!.toInt())
+                assertTrue(fork != target && backend.global.getSessionCatalog(true).any { it.rootAgentId == fork })
+                assertEquals("true", cli(listOf("session", "delete", "--agent", "$fork"), "", 0).result("deleted"))
+                assertEquals("false", cli(listOf("session", "delete", "--agent", "$fork"), "", 0).result("deleted"))
+                assertTrue(backend.global.getSessionCatalog(true).any { it.rootAgentId == target })
                 val sqlOutput = mutableListOf<String>()
                 withInMemoryRpc(registerServices = {
                     registerService(GlobalRpc::class) {
@@ -360,7 +360,7 @@ val cliToolExecutionTest by testSuite(compartment = { TestCompartment.RealTime }
         val envelope = CliToolJson.decodeFromString(CliOperationEnvelope.serializer(), output)
         assertFalse(envelope.ok)
         assertEquals("connect", envelope.error?.phase)
-        assertEquals(7, envelope.error?.agentId)
+        assertEquals(AgentId(7), envelope.error?.agentId)
     }
     test("resolveToolBackend ensures a backend unless --backend-url is explicit") {
         val home = Path(SystemTemporaryDirectory, "kodex-cli-ensure-backend-${Random.nextLong()}")
@@ -747,8 +747,7 @@ val cliToolExecutionTest by testSuite(compartment = { TestCompartment.RealTime }
                 withInMemoryRpc(backend::register) { raw ->
                     val services = RpcServices(RestoringRpcClient(raw))
                     services.global.getModelsFlow().first { it.isNotEmpty() }
-                    val sessionId = services.global.createSession(root)
-                    val rootId = services.global.getRootAgentId(sessionId)
+                    val rootId = services.global.createSession(root)
                     val envMap = mapOf(
                         KodexAgentIdEnvironmentVariable to rootId.toString(),
                         KodexHomeEnvironmentVariable to root.toString(),
@@ -785,23 +784,23 @@ val cliToolExecutionTest by testSuite(compartment = { TestCompartment.RealTime }
                     val catalogResult = checkNotNull(query(listOf("session", "list")).result)
                     val list = CliToolJson.decodeFromJsonElement(CliSessionCatalogOutput.serializer(), catalogResult).sessions
                     val row = catalogResult.jsonObject.getValue("sessions").jsonArray.single().jsonObject
-                    assertEquals(listOf(sessionId), list.map { it.sessionId })
-                    assertEquals("Session $sessionId", row.getValue("name").jsonPrimitive.content)
+                    assertEquals(listOf(rootId), list.map { it.rootAgentId })
+                    assertEquals("Session $rootId", row.getValue("name").jsonPrimitive.content)
+                    assertFalse("session_id" in row)
                     assertFalse("thread_name" in row)
                     assertFalse("threadName" in row)
                     val fullList = CliToolJson.decodeFromJsonElement(
                         CliSessionCatalogOutput.serializer(),
                         checkNotNull(query(listOf("session", "list", "--include-archived")).result),
                     ).sessions
-                    assertEquals(expectedCatalog.map { it.sessionIndex }, fullList.map { it.sessionId })
                     assertEquals(expectedCatalog.map { it.isActive to it.running }, fullList.map { it.isActive to it.running })
                     assertEquals(expectedCatalog.map { it.rootAgentId }, fullList.map { it.rootAgentId })
-                    assertTrue(fullList.single { it.sessionId == archived }.archived)
+                    assertTrue(fullList.single { it.rootAgentId == archived }.archived)
 
                     val statusResult = checkNotNull(query(listOf("agent", "status", "--agent", rootId.toString())).result).jsonObject
                     val status = CliToolJson.decodeFromJsonElement(CliAgentStatusOutput.serializer(), statusResult)
                     assertEquals(rootId, status.agentId)
-                    assertEquals("Session $sessionId", statusResult.getValue("name").jsonPrimitive.content)
+                    assertEquals("Session $rootId", statusResult.getValue("name").jsonPrimitive.content)
                     assertFalse("thread_name" in statusResult)
                     assertFalse("threadName" in statusResult)
                     assertEquals(OpenAiModelId("gpt-6-astra"), status.model)
@@ -815,7 +814,7 @@ val cliToolExecutionTest by testSuite(compartment = { TestCompartment.RealTime }
                         stdinText = """{"questions":[{"id":"q1","header":"Env","question":"Pick target?"}]}""",
                     ).single()
                     val createdAsk = CliToolJson.decodeFromString(AskUserEntry.serializer(), createdAskJson)
-                    assertEquals(1, createdAsk.askId)
+                    assertEquals(AskId(1), createdAsk.askId)
                     val askList = CliToolJson.decodeFromString(
                         ListSerializer(AskUserEntry.serializer()),
                         runCli(listOf("ask", "list")).single(),

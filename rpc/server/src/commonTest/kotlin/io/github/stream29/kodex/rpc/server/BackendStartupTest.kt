@@ -5,6 +5,7 @@ import io.github.stream29.kodex.utils.stream.InMemoryStreamService
 
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
 import io.github.stream29.kodex.openai.*
 import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
@@ -46,10 +47,12 @@ val backendStartupTest by testSuite(compartment = { TestCompartment.RealTime }) 
                         services.global.getMcpServers()
                         assertNull(SystemCoroutineFileSystem.metadataOrNull(database))
                         assertNull(SystemCoroutineFileSystem.metadataOrNull(sessions))
+                        var createdId: AgentId? = null
                         if (firstAccess == "catalog") {
                             assertEquals(emptyList(), services.global.getSessionCatalog(false))
                         } else {
-                            assertEquals(0, services.global.createSession(home))
+                            createdId = services.global.createSession(home)
+                            assertEquals(AgentId(1), createdId)
                         }
                         assertTrue(SystemCoroutineFileSystem.metadataOrNull(database)?.isRegularFile == true)
                     }
@@ -68,7 +71,7 @@ val backendStartupTest by testSuite(compartment = { TestCompartment.RealTime }) 
                             broker = InMemoryMqBroker(),
                             streamService = InMemoryStreamService(),
                         ) { services ->
-                            val agentId = services.global.getRootAgentId(0)
+                            val agentId = AgentId(1)
                             services.runtime.keepAgentAlive(agentId)
                             assertEquals(0, services.runtime.getLatestIndex(agentId))
                             assertTrue(services.global.getSessionCatalog(false).single().isActive)

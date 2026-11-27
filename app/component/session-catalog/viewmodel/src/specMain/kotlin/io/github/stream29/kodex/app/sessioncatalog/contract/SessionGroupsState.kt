@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.app.sessioncatalog.contract
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import kotlinx.coroutines.flow.Flow
 
 /** Only catalog reads; no Agent runtime is acquired to populate the panel. */
@@ -11,7 +12,7 @@ public interface SessionGroupReads {
 }
 
 /** Null focus (no Agent) is distinct from a focused Agent whose cwd is unset. */
-public data class SessionGroupFocus(public val cwd: String?, public val agentId: Int)
+public data class SessionGroupFocus(public val cwd: String?, public val agentId: AgentId)
 
 /** Local choices and loaded snapshots survive panel unmount; subscriptions do not. */
 public data class SessionGroupsState(

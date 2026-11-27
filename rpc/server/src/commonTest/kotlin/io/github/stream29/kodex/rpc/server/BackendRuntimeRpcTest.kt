@@ -12,6 +12,7 @@ import io.github.stream29.kodex.agentstorage.sqlite.recomputeSessionCatalog
 import io.github.stream29.kodex.utils.sqlite.openSqliteConnection
 import io.github.stream29.kodex.agentsession.test.testKodexAgentDependencies
 import io.github.stream29.kodex.agentstate.contract.KodexAgentStateValue
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.*
 import io.github.stream29.kodex.agentstorage.contract.*
 import io.github.stream29.kodex.agentstorage.contract.ext.initialize
@@ -189,7 +190,7 @@ val backendRuntimeRpcTest by testSuite(compartment = { TestCompartment.RealTime 
                 assertFailsWith<AgentNotFound> { rpc.getLatestIndex(index) }
                 val replacement = repository.create()
                 repository.open(replacement)
-                assertEquals(-1, rpc.getLatestIndex(repository.getRootAgentId(replacement)))
+                assertEquals(-1, rpc.getLatestIndex(replacement))
             }
         }
     }
@@ -744,7 +745,7 @@ val backendRuntimeRpcTest by testSuite(compartment = { TestCompartment.RealTime 
 }
 
 private suspend fun <T : Any> CoroutineScope.checkTimeline(
-    index: Int,
+    index: AgentId,
     rpc: AgentRuntimeRpc,
     storage: ObservableKodexAgentStorage,
     types: Set<AgentCommitType>,
@@ -779,7 +780,7 @@ internal suspend fun runtimeFixture(
     generator: SessionTitleGenerator = SessionTitleGenerator { _, _, _ -> error("Titles disabled in fixture") },
     settings: SessionTitleSettings = SessionTitleSettings(enabled = false),
     streamService: StreamService = InMemoryStreamService(),
-    block: suspend CoroutineScope.(KodexSessionRepository, Int, BackendAgentRuntimeRpc) -> Unit,
+    block: suspend CoroutineScope.(KodexSessionRepository, AgentId, BackendAgentRuntimeRpc) -> Unit,
 ) = withTimeout(30.seconds) {
     val root = Path(SystemTemporaryDirectory, "kodex-rpc-runtime-${Random.nextLong()}")
     val repoOwner = CoroutineScope(coroutineContext + SupervisorJob())
@@ -788,16 +789,15 @@ internal suspend fun runtimeFixture(
         SystemCoroutineFileSystem.createDirectories(root)
         openSqliteConnection(Path(root, "kodex.db")).use { db ->
             initializeKodexHomeDatabase(db)
-            db.execute("INSERT INTO sessions(session_id) VALUES(0)")
-            db.execute("INSERT INTO agents(agent_id, session_id) VALUES(0, 0)")
+            db.execute("INSERT INTO agents(agent_id, root_agent_id) VALUES(0, 0)")
             db.execute("INSERT INTO session_catalog_view(root_agent_id) VALUES(0)")
-            db.recomputeSessionCatalog(0)
+            db.recomputeSessionCatalog(AgentId(0))
         }
         val broker = InMemoryMqBroker()
         val repository = repoOwner.SqliteKodexSessionRepository(root, testKodexAgentDependencies(client), broker)
         try {
             val eventBus = AgentEventBus(repository, broker)
-            val index = 0
+            val index = AgentId(0)
             val session = repository.open(index)
             session.runtime.modify {
                 it.initialize(KodexAgentSettings(model = OpenAiModelId("test-model"), name = "Session $index"))

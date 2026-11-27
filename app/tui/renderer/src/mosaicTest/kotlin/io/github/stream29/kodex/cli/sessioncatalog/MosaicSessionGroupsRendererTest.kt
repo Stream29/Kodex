@@ -15,6 +15,7 @@ import com.jakewharton.mosaic.ui.Row
 import com.jakewharton.mosaic.ui.Text
 import com.jakewharton.mosaic.ui.unit.IntOffset
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionCatalogEntry
 import io.github.stream29.kodex.cli.components.TuiPopupHost
 import kotlinx.coroutines.TimeoutCancellationException
@@ -94,8 +95,8 @@ val mosaicSessionGroupsRendererTest by testSuite {
 
     test("session rows indent twice; pointer and keyboard menus retain the exact target") {
         var context by mutableStateOf<Pair<SessionGroupRow.Entry, SessionCatalogMenuOrigin>?>(null)
-        val opened = mutableListOf<Int>()
-        val renamed = mutableListOf<Int>()
+        val opened = mutableListOf<AgentId>()
+        val renamed = mutableListOf<AgentId>()
         val firstRow = sessionRow(4, "First", selected = true)
         val secondRow = sessionRow(5, "Second", archived = true)
         runMosaicTest {
@@ -113,14 +114,14 @@ val mosaicSessionGroupsRendererTest by testSuite {
                             onNewInGroup = {},
                             onToggleArchived = {},
                             onToggleLimit = {},
-                            onOpen = { opened += it.entry.sessionIndex },
+                            onOpen = { opened += it.entry.rootAgentId },
                             onContextMenu = { row, origin -> context = row to origin },
                         )
                         context?.let { (row, origin) ->
                             renderer.ContextMenu(
                                 row, origin,
                                 onDismiss = { context = null },
-                                onRename = { renamed += row.entry.sessionIndex; context = null },
+                                onRename = { renamed += row.entry.rootAgentId; context = null },
                                 onToggleArchived = { context = null },
                                 onDelete = { context = null },
                             )
@@ -144,13 +145,13 @@ val mosaicSessionGroupsRendererTest by testSuite {
             // Rename is first actionable item; its callback closes this exact opening.
             sendKeyEvent(KeyboardEvent(codepoint = 13))
             awaitText("Show more (7)", absent = "Unarchive")
-            assertEquals(listOf(5), renamed)
+            assertEquals(listOf(AgentId(5)), renamed)
 
             click(5, 2)
             sendKeyEvent(KeyboardEvent(codepoint = KeyboardEvent.F10, modifiers = KeyboardEvent.ModifierShift))
             val keyboardMenu = awaitText("Index: 4")
             assertFalse("Unarchive" in keyboardMenu, keyboardMenu)
-            assertEquals(listOf(4), opened)
+            assertEquals(listOf(AgentId(4)), opened)
             assertEquals(firstRow, context?.first)
             assertNull((context?.second as MosaicCatalogOrigin).clickPosition)
         }
@@ -203,7 +204,7 @@ private fun groupHeader(showArchived: Boolean = false) = SessionGroupRow.Header(
 )
 
 private fun sessionRow(index: Int, name: String, selected: Boolean = false, archived: Boolean = false) =
-    SessionGroupRow.Entry(null, SessionCatalogEntry(index, name = name, archived = archived), selected)
+    SessionGroupRow.Entry(null, SessionCatalogEntry(AgentId(index), name = name, archived = archived), selected)
 
 private fun TestMosaic<String>.click(x: Int, y: Int, button: MouseEvent.Button = MouseEvent.Button.Left) {
     sendMouseEvent(MouseEvent(x, y, MouseEvent.Type.Press, button))

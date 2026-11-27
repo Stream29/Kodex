@@ -3,6 +3,8 @@
 package io.github.stream29.kodex.cli.rpc
 
 import io.github.stream29.kodex.agentstate.contract.KodexAgentStateValue
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
@@ -15,6 +17,7 @@ import io.github.stream29.kodex.app.authenticationsettings.AuthenticationSetting
 import io.github.stream29.kodex.app.contextsourcesettings.ContextSourceSettingsViewModel
 import io.github.stream29.kodex.app.hooksettings.HookSettingsViewModel
 import io.github.stream29.kodex.app.mcpsettings.McpSettingsViewModel
+import io.github.stream29.kodex.app.session.contract.AgentTabViewModel
 import io.github.stream29.kodex.app.session.contract.PersistedSessionLifecycleState
 import io.github.stream29.kodex.app.session.contract.PersistedSessionViewModel
 import io.github.stream29.kodex.app.session.contract.PersistedSessionViewModelRegistry
@@ -120,17 +123,17 @@ public expect fun RpcNewSessionSettings(
 /** Adapts Global RPC to the component's backend port without opening Session runtimes. */
 public expect class RpcSessionCatalogDependencies(
     global: GlobalRpc,
-    deleteSession: suspend (Int) -> Boolean = global::deleteSession,
+    deleteSession: suspend (AgentId) -> Boolean = global::deleteSession,
 ) : SessionCatalogDependencies {
     override suspend fun load(showArchived: Boolean): List<SessionCatalogEntry>
-    override suspend fun archive(sessionIndex: Int): Unit
-    override suspend fun unarchive(sessionIndex: Int): Unit
-    override suspend fun delete(sessionIndex: Int): Boolean
+    override suspend fun archive(rootAgentId: AgentId): Unit
+    override suspend fun unarchive(rootAgentId: AgentId): Unit
+    override suspend fun delete(rootAgentId: AgentId): Boolean
 }
 
 /** A disposable frontend read/command binding. It is neither AgentRuntime nor AgentState. */
 public expect class RpcSessionBinding {
-    public val sessionIndex: Int?
+    public val agentId: AgentId
     public val storage: ObservableKodexAgentStorage
     public val latestIndex: StateFlow<Int>
     public val state: StateFlow<AgentStateValue>
@@ -146,11 +149,11 @@ public expect class RpcSessionBinding {
     public suspend fun stop(): Unit
     public suspend fun forcedCompact(): Int
     public suspend fun clearPending(): Int
-    public suspend fun submitAskUserAnswer(askId: Int, response: RequestUserInputResponse): Unit
+    public suspend fun submitAskUserAnswer(askId: AskId, response: RequestUserInputResponse): Unit
     public suspend fun readShellSessionOutput(id: Int, offset: ULong, limit: UInt, registrationNonce: String): StdoutSlice
     public suspend fun closeShellSession(id: Int, registrationNonce: String): Unit
     public suspend fun revertHistory(untilExclusive: Int, selectedCacheNonce: Long): Unit
-    public suspend fun forkHistory(untilExclusive: Int, selectedCacheNonce: Long): Int
+    public suspend fun forkHistory(untilExclusive: Int, selectedCacheNonce: Long): AgentId
     public suspend fun readCreatedAt(): Instant?
     public suspend fun readUpdatedAt(): Instant?
 }
@@ -177,14 +180,16 @@ public expect class RpcSessionViews(
     connectionAvailable: () -> Boolean = { true },
 ) : PersistedSessionViewModelRegistry, AutoCloseable {
     public val services: RpcServices
-    override suspend fun open(sessionIndex: Int): RpcSessionView
+    override suspend fun open(rootAgentId: AgentId): RpcSessionView
+    override suspend fun openAgent(agentId: AgentId): AgentTabViewModel
+    override suspend fun releaseAgent(target: AgentTabViewModel): Unit
     public suspend fun release(view: RpcSessionView): Unit
 
     /** Also cancels a tab that is still initializing and has not returned a view to its caller. */
-    override suspend fun release(sessionIndex: Int): Unit
-    override suspend fun archive(sessionIndex: Int): Unit
-    override suspend fun unarchive(sessionIndex: Int): Unit
-    override suspend fun delete(sessionIndex: Int): Boolean
+    override suspend fun release(rootAgentId: AgentId): Unit
+    override suspend fun archive(rootAgentId: AgentId): Unit
+    override suspend fun unarchive(rootAgentId: AgentId): Unit
+    override suspend fun delete(rootAgentId: AgentId): Boolean
     override suspend fun shutdown(): Unit
 
     /** Reconnect activates still-open frontend tabs before publishing the new connection. */
@@ -199,11 +204,12 @@ public expect class RpcSessionViews(
  * Recovery only repeats activation/reads; no failed or unacknowledged command is replayed.
  */
 public expect class RpcSessionView : PersistedSessionViewModel {
-    override val sessionIndex: Int
+    override val agentId: AgentId
     public val binding: StateFlow<RpcSessionBinding?>
     public val status: StateFlow<SessionViewStatus>
     /** Sole binding-owned Agent; recovery replaces it rather than wrapping the previous owner. */
     override val rootAgent: StateFlow<AgentViewModel?>
+    override val agent: StateFlow<AgentViewModel?>
     override val settings: StateFlow<KodexAgentSettings>
     override val models: StateFlow<List<ModelInfo>>
     override val name: StateFlow<String>
@@ -258,7 +264,7 @@ public expect class RpcSessionDraft(
      * supply [RpcSessionViews.open]. Creation and submit remain distinct commits. The caller
      * owns accepted work and errors, so this suspends directly rather than launching hidden work.
      */
-    override suspend fun <T> submit(expectedRevision: Long, open: suspend (Int) -> T): T?
+    override suspend fun <T> submit(expectedRevision: Long, open: suspend (AgentId) -> T): T?
 
     override fun close(): Unit
 }

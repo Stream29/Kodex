@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.rpc.models
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.ReasoningEffort
 import kotlinx.serialization.SerialName
@@ -20,9 +21,9 @@ public sealed interface SubagentSpawnResult {
     /** The child was initialized, recorded on the parent, and its first input was accepted. */
     @Serializable
     public data class Created(
-        public val sessionId: Int,
-        public val parentAgentId: Int,
-        public val agentId: Int,
+        public val rootAgentId: AgentId,
+        public val parentAgentId: AgentId,
+        public val agentId: AgentId,
     ) : SubagentSpawnResult
 
     @Serializable
@@ -31,9 +32,9 @@ public sealed interface SubagentSpawnResult {
     /** The child exists; retrying spawn could create another child. */
     @Serializable
     public data class Partial(
-        public val sessionId: Int,
-        public val parentAgentId: Int,
-        public val agentId: Int,
+        public val rootAgentId: AgentId,
+        public val parentAgentId: AgentId,
+        public val agentId: AgentId,
         public val stage: SubagentSpawnStage,
     ) : SubagentSpawnResult
 }

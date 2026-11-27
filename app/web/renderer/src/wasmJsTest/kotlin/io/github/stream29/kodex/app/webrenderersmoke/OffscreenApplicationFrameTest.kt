@@ -71,7 +71,7 @@ val offscreenApplicationFrameTest by testSuite {
         var disposals = 0
         val child = NavigationAgentTab(42, "Child", NavigationAgent())
         val parent = object : NavigationSession(1, "Parent", NavigationAgent()) {
-            override fun observeCompletionAnchor(childAgentId: Int) = flow {
+            override fun observeCompletionAnchor(childAgentId: io.github.stream29.kodex.agentstorage.cleanmodels.AgentId) = flow {
                 assertEquals(child.agentId, childAgentId)
                 observations++
                 try { emitAll(completion) } finally { disposals++ }

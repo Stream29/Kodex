@@ -53,7 +53,7 @@ val backendNotificationsTest by testSuite(compartment = { TestCompartment.RealTi
             val first = async(start = CoroutineStart.UNDISPATCHED) { notifications.first() }
             session.runtime.appendUserMessage(listOf(ContentItem.InputText("observed-1")))
             rpc.resume(index)
-            assertEquals(index, (first.await() as Notification.Stop).sessionIndex)
+            assertEquals(index, (first.await() as Notification.Stop).rootAgentId)
 
             session.runtime.appendUserMessage(listOf(ContentItem.InputText("between")))
             rpc.resume(index)
@@ -61,7 +61,7 @@ val backendNotificationsTest by testSuite(compartment = { TestCompartment.RealTi
             val second = async(start = CoroutineStart.UNDISPATCHED) { notifications.first() }
             session.runtime.appendUserMessage(listOf(ContentItem.InputText("observed-2")))
             rpc.resume(index)
-            assertEquals(index, (second.await() as Notification.Stop).sessionIndex)
+            assertEquals(index, (second.await() as Notification.Stop).rootAgentId)
         }
     }
 
@@ -151,7 +151,7 @@ val backendNotificationsTest by testSuite(compartment = { TestCompartment.RealTi
             fail.complete(Unit)
             val failure = assertIs<AgentRunFailureReported>(run.await().exceptionOrNull())
             val stop = assertIs<Notification.Stop.UnhandledError>(event.await())
-            assertEquals(index, stop.sessionIndex)
+            assertEquals(index, stop.rootAgentId)
             assertNotNull(stop.message)
             assertEquals(stop.message, failure.diagnostic)
         }

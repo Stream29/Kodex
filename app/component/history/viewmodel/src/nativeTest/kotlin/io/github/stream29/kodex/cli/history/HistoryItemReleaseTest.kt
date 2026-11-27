@@ -3,6 +3,7 @@ package io.github.stream29.kodex.cli.history
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentsession.inmemory.InMemoryKodexSessionRepository
 import io.github.stream29.kodex.agentsession.test.testKodexAgentDependencies
+import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAskUserEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePlanUpdate
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
@@ -41,7 +42,7 @@ val historyItemReleaseTest by testSuite {
                             arguments = UpdatePlanArgs(plan = emptyList()),
                         )
                         HistoryItemKind.RequestUserInput -> StableAskUserEvent(
-                            askId = 1,
+                            askId = AskId(1),
                             arguments = RequestUserInputArgs(questions = emptyList()),
                             response = RequestUserInputResponse(emptyMap()),
                         )

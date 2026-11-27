@@ -6,6 +6,7 @@ import de.infix.testBalloon.framework.core.TestConfig
 import de.infix.testBalloon.framework.core.testScope
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.reactivecircus.cache4k.FakeTimeSource
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
@@ -44,7 +45,7 @@ val rpcCachedIndexVersionedTest by testSuite(testConfig = TestConfig.testScope(i
     test("metadata is shared and latestIndex reads never poll the initial Get") {
         runTest {
             val backend = TimelineProbeImpl()
-            val view = backgroundScope.rpcCachedAgentStorage(7, backend)
+            val view = backgroundScope.rpcCachedAgentStorage(AgentId(7), backend)
             assertEquals(17L, view.cacheNonce.value)
             assertEquals(5, view.latestIndex())
             runCurrent()
@@ -66,7 +67,7 @@ val rpcCachedIndexVersionedTest by testSuite(testConfig = TestConfig.testScope(i
     test("all six sparse queries preserve their meanings and inclusive ranges") {
         runTest {
             val backend = TimelineProbeImpl()
-            val view = backgroundScope.rpcCachedAgentStorage(7, backend)
+            val view = backgroundScope.rpcCachedAgentStorage(AgentId(7), backend)
             assertEquals(probeCommit("two"), view.getIndexEntryAt(4))
             assertEquals(null, view.getIndexEntryExact(4))
             assertEquals(2, view.getCommitAtOrBefore(4, AgentCommitType.IndexTypes)?.index)
@@ -88,7 +89,7 @@ val rpcCachedIndexVersionedTest by testSuite(testConfig = TestConfig.testScope(i
     test("existing exact values are cached but absent entries remain queryable after an append") {
         runTest {
             val backend = TimelineProbeImpl()
-            val view = backgroundScope.rpcCachedAgentStorage(7, backend)
+            val view = backgroundScope.rpcCachedAgentStorage(AgentId(7), backend)
             assertEquals(probeCommit("five"), view.getIndexEntryExact(5))
             assertEquals(probeCommit("five"), view.getIndexEntryExact(5))
             assertEquals(1, backend.count("exact"))
@@ -108,7 +109,7 @@ val rpcCachedIndexVersionedTest by testSuite(testConfig = TestConfig.testScope(i
     test("visible values are not cached under the requested index and future queries see appends") {
         runTest {
             val backend = TimelineProbeImpl()
-            val view = backgroundScope.rpcCachedAgentStorage(7, backend)
+            val view = backgroundScope.rpcCachedAgentStorage(AgentId(7), backend)
             assertEquals(probeCommit("five"), view.getIndexEntryAt(10))
             assertEquals(null, view.getIndexEntryExact(10))
             assertEquals(5, view.getCommitAtOrBefore(10, AgentCommitType.IndexTypes)?.index)
@@ -134,7 +135,7 @@ val rpcCachedIndexVersionedTest by testSuite(testConfig = TestConfig.testScope(i
     test("new nonce invalidates populated values even when the tail stays the same") {
         runTest {
             val backend = TimelineProbeImpl()
-            val view = backgroundScope.rpcCachedAgentStorage(7, backend)
+            val view = backgroundScope.rpcCachedAgentStorage(AgentId(7), backend)
             assertEquals(probeCommit("zero"), view.getIndexEntryExact(0))
             backend.entries.value += 0 to listOf(probeCommit("replacement"))
             backend.nonce.value = 18
@@ -150,7 +151,7 @@ val rpcCachedIndexVersionedTest by testSuite(testConfig = TestConfig.testScope(i
         test("late $method result is rejected without repopulating the new nonce cache") {
             runTest {
                 val backend = TimelineProbeImpl()
-                val view = backgroundScope.rpcCachedAgentStorage(7, backend)
+                val view = backgroundScope.rpcCachedAgentStorage(AgentId(7), backend)
                 val started = CompletableDeferred<Unit>()
                 val finish = CompletableDeferred<Unit>()
                 backend.beforeReturn = {
@@ -180,7 +181,7 @@ val rpcCachedIndexVersionedTest by testSuite(testConfig = TestConfig.testScope(i
     test("a nonce mismatch is not retried or used to refetch metadata") {
         runTest {
             val backend = TimelineProbeImpl()
-            val view = backgroundScope.rpcCachedAgentStorage(7, backend)
+            val view = backgroundScope.rpcCachedAgentStorage(AgentId(7), backend)
             runCurrent()
             backend.nonce.value = 18
             assertFailsWith<CacheNonceMismatch> { view.getIndexEntryExact(0) }
@@ -196,7 +197,7 @@ val rpcCachedIndexVersionedTest by testSuite(testConfig = TestConfig.testScope(i
         runTest {
             val backend = TimelineProbeImpl()
             val clock = FakeTimeSource()
-            val view = backgroundScope.rpcCachedAgentStorage(7, backend, 1, clock)
+            val view = backgroundScope.rpcCachedAgentStorage(AgentId(7), backend, 1, clock)
             assertEquals(probeCommit("zero"), view.getIndexEntryExact(0))
             clock += 50.seconds
             assertEquals(probeCommit("zero"), view.getIndexEntryExact(0))
@@ -219,7 +220,7 @@ val rpcCachedIndexVersionedTest by testSuite(testConfig = TestConfig.testScope(i
                 val backend = TimelineProbeImpl()
                 backend.beforeGet = { if (it == method) throw IllegalArgumentException("failed Get") }
                 assertFailsWith<IllegalArgumentException> {
-                    backgroundScope.rpcCachedAgentStorage(7, backend)
+                    backgroundScope.rpcCachedAgentStorage(AgentId(7), backend)
                 }
                 runCurrent()
                 assertEquals(0, backend.subscriptions.value)
@@ -243,7 +244,7 @@ val rpcCachedIndexVersionedTest by testSuite(testConfig = TestConfig.testScope(i
                     }
                 }
             }
-            val initialization = launch { backgroundScope.rpcCachedAgentStorage(7, backend) }
+            val initialization = launch { backgroundScope.rpcCachedAgentStorage(AgentId(7), backend) }
             started.await()
             runCurrent()
             initialization.cancelAndJoin()
@@ -256,11 +257,11 @@ val rpcCachedIndexVersionedTest by testSuite(testConfig = TestConfig.testScope(i
         runTest {
             val backend = TimelineProbeImpl()
             val rpc = object : AgentRuntimeRpc by backend {
-                override fun getLatestIndexFlow(sessionIndex: Int): Flow<Int> =
+                override fun getLatestIndexFlow(agentId: AgentId): Flow<Int> =
                     throw IllegalArgumentException("cannot create Flow")
             }
             assertFailsWith<IllegalArgumentException> {
-                backgroundScope.rpcCachedAgentStorage(7, rpc)
+                backgroundScope.rpcCachedAgentStorage(AgentId(7), rpc)
             }
             runCurrent()
             assertEquals(0, backend.subscriptions.value)
@@ -284,7 +285,7 @@ val rpcCachedIndexVersionedTest by testSuite(testConfig = TestConfig.testScope(i
                     }
                 }
             }
-            val initialization = async { owner.rpcCachedAgentStorage(7, backend) }
+            val initialization = async { owner.rpcCachedAgentStorage(AgentId(7), backend) }
             started.await()
             ownerJob.cancelAndJoin()
             assertFailsWith<CancellationException> { initialization.await() }
@@ -296,7 +297,7 @@ val rpcCachedIndexVersionedTest by testSuite(testConfig = TestConfig.testScope(i
     test("ordinary query failure preserves the binding and does not replace cached entries") {
         runTest {
             val backend = TimelineProbeImpl()
-            val view = backgroundScope.rpcCachedAgentStorage(7, backend)
+            val view = backgroundScope.rpcCachedAgentStorage(AgentId(7), backend)
             assertEquals(probeCommit("zero"), view.getIndexEntryExact(0))
             backend.beforeReturn = { throw IllegalArgumentException("query failed") }
             assertFailsWith<IllegalArgumentException> { view.getIndexEntryExact(2) }
@@ -315,7 +316,7 @@ val rpcCachedIndexVersionedTest by testSuite(testConfig = TestConfig.testScope(i
             val ownerJob = SupervisorJob(backgroundScope.coroutineContext[Job])
             try {
                 val owner = CoroutineScope(backgroundScope.coroutineContext + ownerJob)
-                val view = owner.rpcCachedAgentStorage(7, backend)
+                val view = owner.rpcCachedAgentStorage(AgentId(7), backend)
                 assertEquals(probeCommit("zero"), view.getIndexEntryExact(0))
                 backend.metadataFailure.value = CancellationException("remote collection cancelled")
                 runCurrent()
@@ -332,9 +333,9 @@ val rpcCachedIndexVersionedTest by testSuite(testConfig = TestConfig.testScope(i
         runTest {
             val backend = TimelineProbeImpl()
             val rpc = object : AgentRuntimeRpc by backend {
-                override fun getCacheNonceFlow(sessionIndex: Int): Flow<Long> = flowOf(17L)
+                override fun getCacheNonceFlow(agentId: AgentId): Flow<Long> = flowOf(17L)
             }
-            val view = backgroundScope.rpcCachedAgentStorage(7, rpc)
+            val view = backgroundScope.rpcCachedAgentStorage(AgentId(7), rpc)
             runCurrent()
             assertFailsWith<CancellationException> { view.latestIndex() }
             assertEquals(0, backend.subscriptions.value)
@@ -344,7 +345,7 @@ val rpcCachedIndexVersionedTest by testSuite(testConfig = TestConfig.testScope(i
     test("query cancellation does not close the view or retry the query") {
         runTest {
             val backend = TimelineProbeImpl()
-            val view = backgroundScope.rpcCachedAgentStorage(7, backend)
+            val view = backgroundScope.rpcCachedAgentStorage(AgentId(7), backend)
             val started = CompletableDeferred<Unit>()
             val released = CompletableDeferred<Unit>()
             backend.beforeReturn = {
@@ -370,7 +371,7 @@ val rpcCachedIndexVersionedTest by testSuite(testConfig = TestConfig.testScope(i
             val backend = TimelineProbeImpl()
             val ownerJob = Job(backgroundScope.coroutineContext[Job])
             val owner = CoroutineScope(backgroundScope.coroutineContext + ownerJob)
-            val view = owner.rpcCachedAgentStorage(7, backend)
+            val view = owner.rpcCachedAgentStorage(AgentId(7), backend)
             assertEquals(probeCommit("zero"), view.getIndexEntryExact(0))
             val started = CompletableDeferred<Unit>()
             val released = CompletableDeferred<Unit>()
@@ -399,7 +400,7 @@ val rpcCachedIndexVersionedTest by testSuite(testConfig = TestConfig.testScope(i
             val ownerJob = SupervisorJob(backgroundScope.coroutineContext[Job])
             try {
                 val owner = CoroutineScope(backgroundScope.coroutineContext + ownerJob)
-                val view = owner.rpcCachedAgentStorage(7, backend)
+                val view = owner.rpcCachedAgentStorage(AgentId(7), backend)
                 assertEquals(probeCommit("zero"), view.getIndexEntryExact(0))
                 backend.beforeReturn = { throw SessionNotActive() }
                 assertFailsWith<SessionNotActive> { view.getIndexEntryExact(2) }
@@ -421,7 +422,7 @@ val rpcCachedIndexVersionedTest by testSuite(testConfig = TestConfig.testScope(i
                     val ready = CompletableDeferred<ObservableKodexAgentStorage>()
                     val owner = async {
                         coroutineScope {
-                            ready.complete(rpcCachedAgentStorage(7, backend))
+                            ready.complete(rpcCachedAgentStorage(AgentId(7), backend))
                             awaitCancellation()
                         }
                     }
@@ -442,7 +443,7 @@ val rpcCachedIndexVersionedTest by testSuite(testConfig = TestConfig.testScope(i
             val ownerJob = Job(coroutineContext[Job])
             val owner = CoroutineScope(coroutineContext + ownerJob)
             try {
-                val view = owner.rpcCachedAgentStorage(7, rpc)
+                val view = owner.rpcCachedAgentStorage(AgentId(7), rpc)
                 backend.subscriptions.first { it == 2 }
                 assertEquals(probeCommit("zero"), view.getIndexEntryExact(0))
                 assertEquals(probeCommit("zero"), view.getIndexEntryExact(0))
@@ -468,7 +469,7 @@ val rpcCachedIndexVersionedTest by testSuite(testConfig = TestConfig.testScope(i
                 assertFailsWith<CancellationException> { view.getIndexEntryExact(0) }
                 assertEquals(
                     listOf(probeCommit("new")),
-                    rpc.getFirstCommitsIn(7, 18, 2, 2, AgentCommitType.IndexTypes).map { it.commit },
+                    rpc.getFirstCommitsIn(AgentId(7), 18, 2, 2, AgentCommitType.IndexTypes).map { it.commit },
                 )
             } finally {
                 ownerJob.cancelAndJoin()
@@ -482,7 +483,7 @@ val rpcCachedIndexVersionedTest by testSuite(testConfig = TestConfig.testScope(i
                 val ready = CompletableDeferred<ObservableKodexAgentStorage>()
                 val owner = async {
                     coroutineScope {
-                        ready.complete(rpcCachedAgentStorage(7, rpc))
+                        ready.complete(rpcCachedAgentStorage(AgentId(7), rpc))
                         awaitCancellation()
                     }
                 }
@@ -494,7 +495,7 @@ val rpcCachedIndexVersionedTest by testSuite(testConfig = TestConfig.testScope(i
                 backend.subscriptions.first { it == 0 }
                 assertFailsWith<CancellationException> { view.getIndexEntryExact(0) }
                 backend.active.value = true
-                assertEquals(17L, rpc.getCacheNonce(7))
+                assertEquals(17L, rpc.getCacheNonce(AgentId(7)))
                 assertEquals(0, backend.subscriptions.value)
             }
         }

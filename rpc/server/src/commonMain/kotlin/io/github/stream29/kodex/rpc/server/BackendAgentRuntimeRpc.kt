@@ -13,6 +13,8 @@ import io.github.stream29.kodex.agentsession.contract.StoredAgent
 import io.github.stream29.kodex.agentstate.contract.KodexAgentStateValue
 import io.github.stream29.kodex.agentstate.contract.clearPending
 import io.github.stream29.kodex.agentstate.contract.forcedCompact
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
@@ -81,8 +83,8 @@ internal class BackendAgentRuntimeRpc(
     private val home: Path? = null,
     private val checkAdmission: () -> Unit = {},
     private val subagentSpawner: BackendSubagentSpawner? = null,
-    private val archiveSession: suspend (Int) -> Unit = { repository.getEntry(it).archive() },
-    private val markChildCompleted: suspend (Int) -> Int? = { error("Subagent persistence is not configured.") },
+    private val archiveSession: suspend (AgentId) -> Unit = { repository.getEntry(it).archive() },
+    private val markChildCompleted: suspend (AgentId) -> AgentId? = { error("Subagent persistence is not configured.") },
 ) : AgentRuntimeRpc {
     private val viewsMutex = Mutex()
     private val views = mutableMapOf<KodexAgentSession, RuntimeView>()
@@ -90,7 +92,7 @@ internal class BackendAgentRuntimeRpc(
     init {
         repository.launch(start = CoroutineStart.UNDISPATCHED) {
             repository.openSessions.collect { sessions ->
-                for ((index, session) in sessions) getOrCreateView(index, session)
+                for ((agentId, session) in sessions) getOrCreateView(agentId, session)
             }
         }
     }
@@ -105,12 +107,12 @@ internal class BackendAgentRuntimeRpc(
         SubagentSpawnResult.Rejected(SubagentSpawnRejection.InvalidSource)
     }
 
-    override suspend fun completeAgent(agentId: Int, expectedInvocationId: String?): Unit = command(agentId) {
+    override suspend fun completeAgent(agentId: AgentId, expectedInvocationId: String?): Unit = command(agentId) {
         if (expectedInvocationId != null && runtime.invocationId != expectedInvocationId) throw AgentNotActive()
         val parent = newWorkAdmission.withLock {
             val record = repository.getAgentRecord(agentId) ?: throw AgentNotFound()
             if (record.parentAgentId == null) {
-                archiveSession(record.sessionId)
+                archiveSession(record.rootAgentId)
                 null
             } else {
                 markChildCompleted(agentId)
@@ -126,40 +128,40 @@ internal class BackendAgentRuntimeRpc(
         }
     }
 
-    private suspend fun requireIncompleteAgent(agentId: Int): StoredAgent {
+    private suspend fun requireIncompleteAgent(agentId: AgentId): StoredAgent {
         val record = repository.getAgentRecord(agentId) ?: throw AgentNotFound()
         if (record.parentAgentId != null && record.completed) throw AgentCompleted()
         return record
     }
 
-    override suspend fun keepAgentAlive(agentId: Int) {
+    override suspend fun keepAgentAlive(agentId: AgentId) {
         checkAdmission()
         repository.openAgent(agentId) ?: throw AgentNotFound()
     }
 
-    private suspend fun openSession(index: Int): KodexAgentSession {
+    private suspend fun openSession(agentId: AgentId): KodexAgentSession {
         checkAdmission()
-        val session = repository.openSessions.value[index]
+        val session = repository.openSessions.value[agentId]
         if (session == null) {
-            if (repository.getAgentRecord(index) == null) throw AgentNotFound()
+            if (repository.getAgentRecord(agentId) == null) throw AgentNotFound()
             throw AgentNotActive()
         }
         if (!session.coroutineContext.job.isActive) throw AgentNotActive()
         return session
     }
 
-    private suspend fun view(index: Int): RuntimeView {
-        val session = openSession(index)
-        return getOrCreateView(index, session) ?: throw AgentNotActive()
+    private suspend fun view(agentId: AgentId): RuntimeView {
+        val session = openSession(agentId)
+        return getOrCreateView(agentId, session) ?: throw AgentNotActive()
     }
 
-    private suspend fun getOrCreateView(index: Int, session: KodexAgentSession): RuntimeView? =
+    private suspend fun getOrCreateView(agentId: AgentId, session: KodexAgentSession): RuntimeView? =
         viewsMutex.withLock {
-            if (repository.openSessions.value[index] !== session || !session.coroutineContext.job.isActive) {
+            if (repository.openSessions.value[agentId] !== session || !session.coroutineContext.job.isActive) {
                 return@withLock null
             }
             views.getOrPut(session) {
-                RuntimeView(session, index, streamService).also { created ->
+                RuntimeView(session, agentId, streamService).also { created ->
                     session.launch(start = CoroutineStart.UNDISPATCHED) {
                         try {
                             created.streams.observeRuntime()
@@ -177,19 +179,19 @@ internal class BackendAgentRuntimeRpc(
             }
         }
 
-    private suspend fun <T> command(index: Int, block: suspend RuntimeView.() -> T): T =
-        startCommand(index, block = block).await()
+    private suspend fun <T> command(agentId: AgentId, block: suspend RuntimeView.() -> T): T =
+        startCommand(agentId, block = block).await()
 
     private suspend fun <T> startCommand(
-        index: Int, start: CoroutineStart = CoroutineStart.UNDISPATCHED, block: suspend RuntimeView.() -> T,
+        agentId: AgentId, start: CoroutineStart = CoroutineStart.UNDISPATCHED, block: suspend RuntimeView.() -> T,
     ): Deferred<T> {
         currentCoroutineContext().ensureActive()
-        val view = view(index)
-        val currentSession = openSession(index)
+        val view = view(agentId)
+        val currentSession = openSession(agentId)
         if (currentSession !== view.session) throw AgentNotActive()
         return view.operations.async(start = start) {
             checkAdmission()
-            if (repository.openSessions.value[index] !== view.session || !view.session.coroutineContext.job.isActive) {
+            if (repository.openSessions.value[agentId] !== view.session || !view.session.coroutineContext.job.isActive) {
                 throw AgentNotActive()
             }
             view.block()
@@ -197,11 +199,11 @@ internal class BackendAgentRuntimeRpc(
     }
 
     private suspend fun <R> checkedStorage(
-        sessionIndex: Int,
+        agentId: AgentId,
         nonce: Long,
         block: suspend ObservableKodexAgentStorage.() -> R,
     ): R {
-        val session = openSession(sessionIndex)
+        val session = openSession(agentId)
         val storage = session.storage
         if (storage.cacheNonce.value != nonce) throw CacheNonceMismatch()
         return try {
@@ -214,70 +216,70 @@ internal class BackendAgentRuntimeRpc(
         }
     }
 
-    override suspend fun getCacheNonce(sessionIndex: Int): Long =
-        openSession(sessionIndex).storage.cacheNonce.value
+    override suspend fun getCacheNonce(agentId: AgentId): Long =
+        openSession(agentId).storage.cacheNonce.value
 
-    override fun getCacheNonceFlow(sessionIndex: Int): Flow<Long> = flow {
-        val session = openSession(sessionIndex)
+    override fun getCacheNonceFlow(agentId: AgentId): Flow<Long> = flow {
+        val session = openSession(agentId)
         emitAll(session.observeActive(checkAdmission, session.storage.cacheNonce))
     }
 
-    override suspend fun getLatestIndex(sessionIndex: Int): Int =
-        openSession(sessionIndex).storage.latestIndexFlow.value
+    override suspend fun getLatestIndex(agentId: AgentId): Int =
+        openSession(agentId).storage.latestIndexFlow.value
 
-    override fun getLatestIndexFlow(sessionIndex: Int): Flow<Int> = flow {
-        val session = openSession(sessionIndex)
+    override fun getLatestIndexFlow(agentId: AgentId): Flow<Int> = flow {
+        val session = openSession(agentId)
         emitAll(session.observeActive(checkAdmission, session.storage.latestIndexFlow))
     }
 
     override suspend fun countCommitsIn(
-        sessionIndex: Int,
+        agentId: AgentId,
         cacheNonce: Long,
         fromInclusive: Int,
         toInclusive: Int,
         types: Set<AgentCommitType>,
     ): Int =
-        checkedStorage(sessionIndex, cacheNonce) { countCommitsIn(fromInclusive..toInclusive, types) }
+        checkedStorage(agentId, cacheNonce) { countCommitsIn(fromInclusive..toInclusive, types) }
 
     override suspend fun getFirstCommitsIn(
-        sessionIndex: Int,
+        agentId: AgentId,
         cacheNonce: Long,
         fromInclusive: Int,
         toInclusive: Int,
         types: Set<AgentCommitType>,
         limit: Int,
     ): List<IndexedAgentCommit> =
-        checkedStorage(sessionIndex, cacheNonce) { getFirstCommitsIn(fromInclusive..toInclusive, types, limit) }
+        checkedStorage(agentId, cacheNonce) { getFirstCommitsIn(fromInclusive..toInclusive, types, limit) }
 
     override suspend fun getLastCommitsIn(
-        sessionIndex: Int,
+        agentId: AgentId,
         cacheNonce: Long,
         fromInclusive: Int,
         toInclusive: Int,
         types: Set<AgentCommitType>,
         limit: Int,
     ): List<IndexedAgentCommit> =
-        checkedStorage(sessionIndex, cacheNonce) { getLastCommitsIn(fromInclusive..toInclusive, types, limit) }
+        checkedStorage(agentId, cacheNonce) { getLastCommitsIn(fromInclusive..toInclusive, types, limit) }
 
     override suspend fun compareAndSetSettings(
-        sessionIndex: Int,
+        agentId: AgentId,
         expect: KodexAgentSettings,
         update: KodexAgentSettings,
     ): Boolean =
-        command(sessionIndex) {
+        command(agentId) {
             runtime.compareAndSetSettings(expect, update)
         }
 
-    override suspend fun getState(sessionIndex: Int): AgentStateValue =
-        view(sessionIndex).streams.getState()
+    override suspend fun getState(agentId: AgentId): AgentStateValue =
+        view(agentId).streams.getState()
 
-    override fun getStateFlow(sessionIndex: Int): Flow<AgentStateValue> = flow {
-        val view = view(sessionIndex)
+    override fun getStateFlow(agentId: AgentId): Flow<AgentStateValue> = flow {
+        val view = view(agentId)
         emitAll(view.session.observeActive(checkAdmission, view.streams.stateFlow()))
     }
 
-    override fun currentFlow(sessionIndex: Int, nonce: Long): Flow<ResponsesStreamEvent> = flow {
-        val view = view(sessionIndex)
+    override fun currentFlow(agentId: AgentId, nonce: Long): Flow<ResponsesStreamEvent> = flow {
+        val view = view(agentId)
         if (view.streams.currentOutput() != nonce) throw NoMatchException()
         val source = view.streams.outputFlow(nonce).catch { failure ->
             if (failure !is StreamNotFoundException) throw failure
@@ -287,26 +289,26 @@ internal class BackendAgentRuntimeRpc(
         emitAll(view.session.observeActive(checkAdmission, source))
     }
 
-    override suspend fun submit(sessionIndex: Int, content: List<ContentItem>, expectedInvocationId: String?): Unit =
-        command(sessionIndex) {
+    override suspend fun submit(agentId: AgentId, content: List<ContentItem>, expectedInvocationId: String?): Unit =
+        command(agentId) {
             if (content.isEmpty()) return@command
             if (expectedInvocationId != null && runtime.invocationId != expectedInvocationId) {
                 throw AgentNotActive()
             }
             newWorkAdmission.withLock {
-                requireIncompleteAgent(sessionIndex)
+                requireIncompleteAgent(agentId)
                 eventBus.submitUserMessage(session, content)
             }
         }
 
     override suspend fun submitAskUserAnswer(
-        sessionIndex: Int,
-        askId: Int,
+        agentId: AgentId,
+        askId: AskId,
         response: RequestUserInputResponse,
     ): Unit =
-        command(sessionIndex) {
+        command(agentId) {
             try {
-                eventBus.submitAskUserAnswer(sessionIndex, askId, response)
+                eventBus.submitAskUserAnswer(agentId, askId, response)
             } catch (_: AskUserEntryNotFound) {
                 throw AskAnswerRejected(alreadyAnswered = false)
             } catch (_: AskUserAlreadyAnswered) {
@@ -315,10 +317,10 @@ internal class BackendAgentRuntimeRpc(
         }
 
     override suspend fun createAskUser(
-        sessionIndex: Int,
+        agentId: AgentId,
         arguments: RequestUserInputArgs,
     ): AskUserEntry =
-        command(sessionIndex) {
+        command(agentId) {
             val currentSettings = runtime.storage.getSettingsAt(runtime.storage.latestIndex())
             check(currentSettings.requestUserInputMode == RequestUserInputMode.AskUser) {
                 "Asking the user is disabled when RequestUserInputMode is NoQuestion."
@@ -326,35 +328,35 @@ internal class BackendAgentRuntimeRpc(
             val entry = runtime.createAskUser(arguments)
             try {
                 eventBus.broker.publishNotification(
-                    AgentNotificationSignal.AskUserCreated(session.sessionId, sessionIndex, entry.askId),
+                    AgentNotificationSignal.AskUserCreated(session.rootAgentId, agentId, entry.askId),
                 )
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
-                RuntimeRpcLogger.warn(error) { "Cannot publish AskUser notification for Agent $sessionIndex." }
+                RuntimeRpcLogger.warn(error) { "Cannot publish AskUser notification for Agent $agentId." }
             }
             entry
         }
 
     override suspend fun runWebSearch(
-        sessionIndex: Int,
+        agentId: AgentId,
         commands: SearchCommands,
     ): SearchResponse =
-        command(sessionIndex) {
+        command(agentId) {
             val openAi = checkNotNull(client) { "OpenAiClient is not configured on BackendAgentRuntimeRpc." }
             val currentSettings = runtime.storage.getSettingsAt(runtime.storage.latestIndex())
             WebRunToolClient(
                 client = openAi,
-                sessionId = currentSettings.threadId.ifEmpty { currentSettings.firstWindowId.ifEmpty { "agent:${session.sessionId}" } },
+                sessionId = currentSettings.threadId.ifEmpty { currentSettings.firstWindowId.ifEmpty { "agent:${session.rootAgentId}" } },
                 modelProvider = { currentSettings.model },
             ).run(commands).getOrThrow().copy(encryptedOutput = null)
         }
 
     override suspend fun generateImage(
-        sessionIndex: Int,
+        agentId: AgentId,
         arguments: ImageGenToolArguments,
     ): GeneratedImageArtifact =
-        command(sessionIndex) {
+        command(agentId) {
             val openAi = checkNotNull(client) { "OpenAiClient is not configured on BackendAgentRuntimeRpc." }
             val kodexHome = checkNotNull(home) { "Kodex Home is not configured on BackendAgentRuntimeRpc." }
             ImageGenerationToolClient(
@@ -362,17 +364,17 @@ internal class BackendAgentRuntimeRpc(
                 workingDirectoryProvider = { runtime.storage.getSettingsAt(runtime.storage.latestIndex()).cwd },
             ).generateToFile(
                 arguments = arguments,
-                outputDirectory = imageArtifactDirectory(kodexHome, session.sessionId.toString()),
+                outputDirectory = imageArtifactDirectory(kodexHome, session.rootAgentId.toString()),
             )
         }
 
-    override suspend fun resume(sessionIndex: Int): Unit = command(sessionIndex) {
-        requireIncompleteAgent(sessionIndex)
+    override suspend fun resume(agentId: AgentId): Unit = command(agentId) {
+        requireIncompleteAgent(agentId)
         exclusive {
             val before = runtime.latestIndex.value
             val acceptedState = runtime.isAcceptedResumeStart(before)
             try {
-                resumeBeforeCompletion(sessionIndex)
+                resumeBeforeCompletion(agentId)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (rejected: ConcurrentAgentRuntimeResumeException) {
@@ -390,19 +392,19 @@ internal class BackendAgentRuntimeRpc(
         }
     }
 
-    override suspend fun forcedCompact(sessionIndex: Int): Int = command(sessionIndex) {
+    override suspend fun forcedCompact(agentId: AgentId): Int = command(agentId) {
         exclusive { runtime.forcedCompact() }
     }
 
-    override suspend fun requestResume(sessionIndex: Int): Boolean {
+    override suspend fun requestResume(agentId: AgentId): Boolean {
         val accepted = CompletableDeferred<Boolean>()
-        val run = startCommand(sessionIndex, CoroutineStart.DEFAULT) {
+        val run = startCommand(agentId, CoroutineStart.DEFAULT) {
             val completed = tryExclusive {
-                resumeBeforeCompletion(sessionIndex) { accepted.complete(true) }
+                resumeBeforeCompletion(agentId) { accepted.complete(true) }
                 true
             }
             if (completed == null) {
-                requireIncompleteAgent(sessionIndex)
+                requireIncompleteAgent(agentId)
                 accepted.complete(false)
             }
         }
@@ -416,7 +418,7 @@ internal class BackendAgentRuntimeRpc(
         return accepted.await()
     }
 
-    private suspend fun RuntimeView.resumeBeforeCompletion(agentId: Int, onAccepted: (() -> Unit)? = null) {
+    private suspend fun RuntimeView.resumeBeforeCompletion(agentId: AgentId, onAccepted: (() -> Unit)? = null) {
         newWorkAdmission.lock()
         var locked = true
         fun release() {
@@ -441,14 +443,14 @@ internal class BackendAgentRuntimeRpc(
         }
     }
 
-    override suspend fun clearPending(sessionIndex: Int): Int =
-        command(sessionIndex) { runtime.clearPending() }
+    override suspend fun clearPending(agentId: AgentId): Int =
+        command(agentId) { runtime.clearPending() }
 
     override suspend fun revertHistory(
-        sessionIndex: Int,
+        agentId: AgentId,
         untilExclusive: Int,
         expectedCacheNonce: Long,
-    ): Unit = command(sessionIndex) {
+    ): Unit = command(agentId) {
         exclusive {
             require(runtime.runningTurn.value == null) { "Cannot replace running Agent history." }
             runtime.modify { storage ->
@@ -463,40 +465,40 @@ internal class BackendAgentRuntimeRpc(
         }
     }
 
-    override suspend fun getShellSessions(sessionIndex: Int): Map<Int, ShellSessionState> =
-        view(sessionIndex).streams.getShells()
+    override suspend fun getShellSessions(agentId: AgentId): Map<Int, ShellSessionState> =
+        view(agentId).streams.getShells()
 
-    override fun getShellSessionsFlow(sessionIndex: Int): Flow<Map<Int, ShellSessionState>> = flow {
-        val view = view(sessionIndex)
+    override fun getShellSessionsFlow(agentId: AgentId): Flow<Map<Int, ShellSessionState>> = flow {
+        val view = view(agentId)
         emitAll(view.session.observeActive(checkAdmission, view.streams.shellsFlow()))
     }
 
     override suspend fun readShellSessionOutput(
-        sessionIndex: Int,
+        agentId: AgentId,
         shellSessionId: Int,
         offset: ULong,
         limit: UInt,
         expectedRegistrationNonce: String?,
     ): StdoutSlice {
         currentCoroutineContext().ensureActive()
-        val session = openSession(sessionIndex)
+        val session = openSession(agentId)
         val shell = session.runtime.unifiedExecToolClient.activeSessions.value
             .registeredShell(shellSessionId, expectedRegistrationNonce)
         val output = shell.readOutput(offset = offset, limit = limit)
         currentCoroutineContext().ensureActive()
-        if (repository.openSessions.value[sessionIndex] !== session || !session.coroutineContext.job.isActive) {
+        if (repository.openSessions.value[agentId] !== session || !session.coroutineContext.job.isActive) {
             throw AgentNotActive()
         }
         return output
     }
 
     override suspend fun writeShellSessionStdin(
-        sessionIndex: Int,
+        agentId: AgentId,
         shellSessionId: Int,
         chars: String,
         closeInput: Boolean,
     ): Unit =
-        command(sessionIndex) {
+        command(agentId) {
             val shellSession = requireNotNull(runtime.unifiedExecToolClient.activeSessions.value[shellSessionId]) {
                 "Shell session is no longer registered."
             }
@@ -504,27 +506,27 @@ internal class BackendAgentRuntimeRpc(
         }
 
     override suspend fun closeShellSession(
-        sessionIndex: Int,
+        agentId: AgentId,
         shellSessionId: Int,
         expectedRegistrationNonce: String?,
     ): Unit =
-        command(sessionIndex) {
+        command(agentId) {
             runtime.unifiedExecToolClient.activeSessions.value
                 .registeredShell(shellSessionId, expectedRegistrationNonce).close()
         }
 
-    override suspend fun getRunningTurn(sessionIndex: Int): Boolean =
-        openSession(sessionIndex).runtime.runningTurn.value != null
+    override suspend fun getRunningTurn(agentId: AgentId): Boolean =
+        openSession(agentId).runtime.runningTurn.value != null
 
-    override fun getRunningTurnFlow(sessionIndex: Int): Flow<Boolean> =
-        observe(sessionIndex) { runningTurn.map { it != null }.distinctUntilChanged() }
+    override fun getRunningTurnFlow(agentId: AgentId): Flow<Boolean> =
+        observe(agentId) { runningTurn.map { it != null }.distinctUntilChanged() }
 
-    override suspend fun cancelRunningTurn(sessionIndex: Int): Unit = command(sessionIndex) {
+    override suspend fun cancelRunningTurn(agentId: AgentId): Unit = command(agentId) {
         runtime.runningTurn.value?.cancel()
     }
 
-    private fun <T> observe(index: Int, source: AgentRuntime.() -> Flow<T>): Flow<T> = flow {
-        val session = openSession(index)
+    private fun <T> observe(agentId: AgentId, source: AgentRuntime.() -> Flow<T>): Flow<T> = flow {
+        val session = openSession(agentId)
         emitAll(session.observeActive(checkAdmission, session.runtime.source()))
     }
 }
@@ -571,7 +573,7 @@ internal fun Map<Int, UnifiedExecProcessSession>.registeredShell(
 private val CompletionLogger = KotlinLogging.logger("SubagentCompletion")
 private val RuntimeRpcLogger = KotlinLogging.logger {}
 
-private class RuntimeView(val session: KodexAgentSession, agentId: Int, streamService: StreamService) {
+private class RuntimeView(val session: KodexAgentSession, agentId: AgentId, streamService: StreamService) {
     val operations: CoroutineScope = session.supervisorChildScope()
     val runtime: AgentRuntime get() = session.runtime
     val newWorkAdmission = Mutex()

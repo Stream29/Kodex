@@ -101,10 +101,14 @@ val offscreenComponentsTest by testSuite {
         } finally { output.close() }
     } }
     test("shared Delete content cancels without writing and deletes only its captured target") { offscreenTest {
-        val targets = mutableListOf<Int>()
+        val targets = mutableListOf<io.github.stream29.kodex.agentstorage.cleanmodels.AgentId>()
         var cancels = 0
         var result: Boolean? = null
-        val child = createSessionDeleteViewModel(41, "captured", SessionDeleteDependencies { targets += it; true })
+        val child = createSessionDeleteViewModel(
+            io.github.stream29.kodex.agentstorage.cleanmodels.AgentId(41),
+            "captured",
+            SessionDeleteDependencies { targets += it; true },
+        )
         val output = OffscreenScene.create {
             SessionDeleteContent(child, onCancel = { cancels++ }, onResult = { result = it })
         }
@@ -115,7 +119,7 @@ val offscreenComponentsTest by testSuite {
             assertEquals(emptyList(), targets)
             output.click("Delete")
             output.settle { result != null }
-            assertEquals(listOf(41), targets)
+            assertEquals(listOf(io.github.stream29.kodex.agentstorage.cleanmodels.AgentId(41)), targets)
             assertEquals(true, result)
         } finally { output.close() }
         assertFalse(child.isActive)

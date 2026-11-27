@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.app.agent.contract
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAskUserEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePlanUpdate
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
@@ -36,7 +37,7 @@ public data class HistoryIndexWindow(
 
 /** Exact entry classification; renderer uses the corresponding message/tool title in hover. */
 public enum class HistoryIndexEntryKind {
-    CompactionPoint, UserMessage, AssistantMessage, AssistantCommentary, AssistantFinal,
+    CompactionPoint, UserMessage, AssistantCommentary, AssistantFinal,
     DeveloperMessage, AgentMessage, RequestUserInput, PlanUpdate,
 }
 
@@ -68,7 +69,7 @@ public data class HistoryIndexEntry(
     public val detail: HistoryIndexEntryDetail = HistoryIndexEntryDetail(kind, summary),
     public val timestamp: Instant? = null,
     /** Present only on a committed subagent creation row; not derived from the summary. */
-    public val createdChildAgentId: Int? = null,
+    public val createdChildAgentId: AgentId? = null,
     public val editableUserText: String? = null,
 )
 

@@ -3,6 +3,8 @@
 package io.github.stream29.kodex.cli.agent
 
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAgentMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAskUserEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
@@ -56,9 +58,9 @@ import kotlin.time.Duration.Companion.seconds
 val historyIndexViewModelTest by testSuite {
     test("completion is independently locatable in the parent index without making other Work a boundary") {
         val storage = InMemoryKodexAgentStorage(KodexAgentSettings(OpenAiModelId("fixture")))
-        val entered = storage.commit(StableSubagentCreatedEvent(90, "Reviewer", "inspect the output"))
+        val entered = storage.commit(StableSubagentCreatedEvent(AgentId(90), "Reviewer", "inspect the output"))
         storage.commit(StableTerminalExitedEvent(18, name = "Run index fixture", command = "./fixture", exitCode = 0))
-        val completed = storage.commit(StableSubagentCompletedEvent(90))
+        val completed = storage.commit(StableSubagentCompletedEvent(AgentId(90)))
         val scrolled = mutableListOf<Int>()
         val scope = CoroutineScope(Dispatchers.Unconfined + SupervisorJob())
         val model = storageIndex(
@@ -68,7 +70,7 @@ val historyIndexViewModelTest by testSuite {
         try {
             val window = model.awaitIndexes(listOf(entered, completed))
             val spawn = assertNotNull(window.entryAtOrNull(entered))
-            assertEquals(90, spawn.createdChildAgentId)
+            assertEquals(AgentId(90), spawn.createdChildAgentId)
             assertEquals("Reviewer · Spawned", spawn.summary)
             assertFalse("inspect the output" in spawn.detail.content)
             val notice = assertNotNull(window.entryAtOrNull(completed))
@@ -250,7 +252,7 @@ val historyIndexViewModelTest by testSuite {
             )
             storage.commit(
                 StableAskUserEvent(
-                    askId = 1,
+                    askId = AskId(1),
                     arguments = RequestUserInputArgs(
                         questions = listOf(
                             RequestUserInputQuestion(
@@ -325,7 +327,7 @@ val historyIndexViewModelTest by testSuite {
                 assertEquals("first", assertNotNull(window.entryAtOrNull(6)).summary)
                 assertEquals("[empty]", assertNotNull(window.entryAtOrNull(7)).summary)
                 assertEquals(
-                    HistoryIndexEntryKind.AssistantMessage,
+                    HistoryIndexEntryKind.AssistantFinal,
                     assertNotNull(window.entryAtOrNull(8)).kind,
                 )
 

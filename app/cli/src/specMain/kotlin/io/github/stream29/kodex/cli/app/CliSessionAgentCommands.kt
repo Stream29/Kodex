@@ -4,6 +4,7 @@ import com.github.ajalt.clikt.core.ParameterHolder
 import com.github.ajalt.clikt.core.UsageError
 import com.github.ajalt.clikt.parameters.arguments.argument
 import com.github.ajalt.clikt.parameters.arguments.check
+import com.github.ajalt.clikt.parameters.arguments.convert
 import com.github.ajalt.clikt.parameters.groups.MutuallyExclusiveOptions
 import com.github.ajalt.clikt.parameters.groups.mutuallyExclusiveOptions
 import com.github.ajalt.clikt.parameters.groups.provideDelegate
@@ -16,6 +17,8 @@ import com.github.ajalt.clikt.parameters.options.option
 import com.github.ajalt.clikt.parameters.options.required
 import com.github.ajalt.clikt.parameters.options.switch
 import com.github.ajalt.clikt.parameters.types.int
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.ReasoningEffort
 import io.github.stream29.kodex.openai.ReasoningEffortSerializer
@@ -51,8 +54,8 @@ public class SessionListCommand : SessionAgentOperation("list", "List the backen
 }
 
 public sealed class ExplicitAgentOperation(name: String, summary: String) : SessionAgentOperation(name, summary) {
-    public val agentId: Int by option("--agent", metavar = "ID", help = "Required target Agent ID.")
-        .int().required().check("Agent ID must be non-negative.") { it >= 0 }
+    public val agentId: AgentId by option("--agent", "-a", metavar = "ID", help = "Required target Agent ID.")
+        .int().convert { if (it < 0) fail("Agent ID must be non-negative.") else AgentId(it) }.required()
 }
 
 public class AgentStatusCommand : ExplicitAgentOperation(
@@ -114,8 +117,8 @@ public class AgentStopCommand : ExplicitAgentOperation("stop", "Request cancella
 public class AgentForkCommand : ExplicitAgentOperation("fork", "Copy the Agent's current effective history into a new independent Session.")
 
 public class AgentCompleteCommand : SessionAgentOperation("complete", "Complete a child or archive a root Session without stopping it.") {
-    public val agentId: Int? by option("--agent", metavar = "ID", help = "Target Agent ID; omit to complete the calling Agent.")
-        .int().check("Agent ID must be non-negative.") { it >= 0 }
+    public val agentId: AgentId? by option("--agent", "-a", metavar = "ID", help = "Target Agent ID; omit to complete the calling Agent.")
+        .int().convert { if (it < 0) fail("Agent ID must be non-negative.") else AgentId(it) }
 }
 
 public class AgentCompactCommand : ExplicitAgentOperation("compact", "Compact the Agent's context and return its committed index.")
@@ -124,9 +127,17 @@ public class AgentClearPendingCommand : ExplicitAgentOperation(
     "clear-pending", "Resolve pending tool calls as interrupted without clearing messages or resuming.",
 )
 
+internal const val LegacySessionOptionError: String =
+    "Option --session has been removed; Session ID is now unified with root Agent ID. Use --agent <root-agent-id> instead."
+
 public sealed class ExplicitSessionOperation(name: String, summary: String) : SessionAgentOperation(name, summary) {
-    public val sessionId: Int by option("--session", metavar = "ID", help = "Required target Session ID.")
-        .int().required().check("Session ID must be non-negative.") { it >= 0 }
+    @Suppress("unused")
+    private val legacySessionId: Unit? by option("--session", hidden = true).convert {
+        throw UsageError(LegacySessionOptionError, paramName = "--session")
+    }
+
+    public val rootAgentId: AgentId by option("--agent", "-a", metavar = "ID", help = "Required target root Agent ID.")
+        .int().convert { if (it < 0) fail("Agent ID must be non-negative.") else AgentId(it) }.required()
 }
 
 public class SessionRenameCommand : ExplicitSessionOperation("rename", "Update only the Session's title.") {
@@ -141,7 +152,8 @@ public class SessionUnarchiveCommand : ExplicitSessionOperation("unarchive", "Re
 public class SessionDeleteCommand : ExplicitSessionOperation("delete", "Close and permanently delete the specified Session.")
 
 public class AskAnswerCommand : ExplicitAgentOperation("answer", "Submit a user-provided structured answer to an existing question.") {
-    public val askId: Int by argument("ask-id", help = "1-based local ask ID.").int().check("Ask ID must be positive.") { it > 0 }
+    public val askId: AskId by argument("ask-id", help = "1-based local ask ID.")
+        .int().convert { if (it <= 0) fail("Ask ID must be positive.") else AskId(it) }
     public val response: CliPayloadInput<String> by textOperationInput("--json", "RequestUserInputResponse JSON object.").required()
 }
 
@@ -160,8 +172,7 @@ public data class CliSessionCatalogOutput(public val sessions: List<CliSessionCa
 
 @Serializable
 public data class CliSessionCatalogRow(
-    @SerialName("session_id") public val sessionId: Int,
-    @SerialName("root_agent_id") public val rootAgentId: Int,
+    @SerialName("root_agent_id") public val rootAgentId: AgentId,
     public val name: String?,
     public val archived: Boolean,
     public val running: Boolean,
@@ -183,9 +194,9 @@ public data class CliOperationFailure(
     public val message: String,
     public val phase: String,
     public val outcome: CliOperationOutcome,
-    @SerialName("session_id") public val sessionId: Int? = null,
-    @SerialName("agent_id") public val agentId: Int? = null,
-    @SerialName("parent_agent_id") public val parentAgentId: Int? = null,
+    @SerialName("root_agent_id") public val rootAgentId: AgentId? = null,
+    @SerialName("agent_id") public val agentId: AgentId? = null,
+    @SerialName("parent_agent_id") public val parentAgentId: AgentId? = null,
 )
 
 @Serializable

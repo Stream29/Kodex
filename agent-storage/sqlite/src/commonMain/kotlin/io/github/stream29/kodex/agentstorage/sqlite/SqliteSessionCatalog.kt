@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.agentstorage.sqlite
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.utils.sqlite.SqliteConnection
 
@@ -23,7 +24,7 @@ internal fun SqliteConnection.appendSessionCatalog(
     }
 }
 
-public actual fun SqliteConnection.recomputeSessionCatalog(rootAgentId: Int) {
+public actual fun SqliteConnection.recomputeSessionCatalog(rootAgentId: AgentId) {
     execute(
         """UPDATE session_catalog_view AS target
            SET (name, cwd, created_at, updated_at) = (
@@ -36,12 +37,12 @@ public actual fun SqliteConnection.recomputeSessionCatalog(rootAgentId: Int) {
                    (SELECT c.created_at FROM agent_commits AS c INDEXED BY commits_global_index
                        WHERE c.agent_id = target.root_agent_id ORDER BY c."index" DESC, c.type DESC LIMIT 1)
                FROM (SELECT 1)
-               LEFT JOIN agent_commits AS st ON st.agent_id = target.root_agent_id AND st.type = 'settings'
+               LEFT JOIN agent_commits AS st ON st.agent_id = target.root_agent_id AND st.type = 'settings_snapshot'
                    AND st."index" = (SELECT s."index" FROM agent_commits AS s
-                       WHERE s.agent_id = target.root_agent_id AND s.type = 'settings' ORDER BY s."index" DESC LIMIT 1)
+                       WHERE s.agent_id = target.root_agent_id AND s.type = 'settings_snapshot' ORDER BY s."index" DESC LIMIT 1)
            )
            WHERE target.root_agent_id = ?""",
-        listOf(rootAgentId.toLong()),
+        listOf(rootAgentId.value.toLong()),
     )
     if (changes() != 0) normalizeCatalogActivity(rootAgentId)
 }

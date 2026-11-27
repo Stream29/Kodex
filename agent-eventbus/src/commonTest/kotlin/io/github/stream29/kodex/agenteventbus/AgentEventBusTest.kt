@@ -254,7 +254,7 @@ val agentEventBusTest by testSuite(
                 assertEquals(KodexAgentStateValue.AssistantMessage, session.runtime.state.value)
                 val completed = session.storage.getCommitsIn(
                     0..session.runtime.latestIndex.value,
-                    setOf(AgentCommitType.AwaitEventToolEvent),
+                    setOf(AgentCommitType.ToolAwaitEvent),
                 ).single().commit as StableAwait
                 assertIs<StableAwaitEventResult.Failure>(completed.result)
             } finally {

@@ -3,6 +3,8 @@
 package io.github.stream29.kodex.cli.rpc
 
 import io.github.stream29.kodex.agentstate.contract.KodexAgentStateValue
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
@@ -41,8 +43,7 @@ import kotlinx.coroutines.launch
 import kotlin.time.Instant
 
 public actual class RpcSessionBinding private constructor(
-    public actual val sessionIndex: Int?,
-    internal val agentId: Int,
+    public actual val agentId: AgentId,
     public actual val storage: ObservableKodexAgentStorage,
     public actual val latestIndex: StateFlow<Int>,
     public actual val state: StateFlow<AgentStateValue>,
@@ -70,7 +71,7 @@ public actual class RpcSessionBinding private constructor(
     public actual suspend fun stop(): Unit = command { services.runtime.cancelRunningTurn(agentId) }
     public actual suspend fun forcedCompact(): Int = command { services.runtime.forcedCompact(agentId) }
     public actual suspend fun clearPending(): Int = command { services.runtime.clearPending(agentId) }
-    public actual suspend fun submitAskUserAnswer(askId: Int, response: RequestUserInputResponse): Unit =
+    public actual suspend fun submitAskUserAnswer(askId: AskId, response: RequestUserInputResponse): Unit =
         command { services.runtime.submitAskUserAnswer(agentId, askId, response) }
     public actual suspend fun readShellSessionOutput(id: Int, offset: ULong, limit: UInt, registrationNonce: String): StdoutSlice =
         command { services.runtime.readShellSessionOutput(agentId, id, offset, limit, registrationNonce) }
@@ -78,7 +79,7 @@ public actual class RpcSessionBinding private constructor(
         command { services.runtime.closeShellSession(agentId, id, registrationNonce) }
     public actual suspend fun revertHistory(untilExclusive: Int, selectedCacheNonce: Long): Unit =
         command { services.runtime.revertHistory(agentId, untilExclusive, selectedCacheNonce) }
-    public actual suspend fun forkHistory(untilExclusive: Int, selectedCacheNonce: Long): Int =
+    public actual suspend fun forkHistory(untilExclusive: Int, selectedCacheNonce: Long): AgentId =
         command { services.global.forkAgentHistory(agentId, untilExclusive, selectedCacheNonce) }
     public actual suspend fun readCreatedAt(): Instant? =
         storage.getCommitAtOrBefore(0)?.createdAt?.takeIf { it != Instant.DISTANT_PAST }
@@ -89,16 +90,15 @@ public actual class RpcSessionBinding private constructor(
 
     internal companion object {
         suspend fun create(
-            index: Int?,
             services: RpcServices,
             scope: CoroutineScope,
-            agentId: Int,
+            agentId: AgentId,
             invalidate: (Throwable) -> Unit,
         ): RpcSessionBinding {
             val owner = requireNotNull(scope.coroutineContext[Job])
             val runtime = services.runtime
             val storage = scope.rpcCachedAgentStorage(
-                sessionIndex = agentId,
+                agentId = agentId,
                 rpc = runtime,
             )
             val latest = storage.latestIndexFlow
@@ -128,7 +128,7 @@ public actual class RpcSessionBinding private constructor(
                 if (position >= 0) storage.getLlmRequestMetaAtOrNull(position) else null
             }
             return RpcSessionBinding(
-                index, agentId, storage, latest, state, scope.projectOutput(agentId, runtime, state), running, shell,
+                agentId, storage, latest, state, scope.projectOutput(agentId, runtime, state), running, shell,
                 settings.asSuspendMutableStateFlow { expect, update ->
                     runSessionCommand(owner, invalidate) { runtime.compareAndSetSettings(agentId, expect, update) }
                 },

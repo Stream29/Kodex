@@ -13,6 +13,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.app.sessioncatalog.DefaultSessionCatalogViewModel
 import io.github.stream29.kodex.app.sessioncatalog.contract.*
 import io.github.stream29.kodex.app.ui.UiText
@@ -30,7 +31,7 @@ val offscreenSessionCatalogTest by testSuite {
     test("sidebar row formats the updated timestamp without raw ISO nanoseconds") { offscreenTest {
         val timestamp = Instant.parse("2026-10-20T01:02:03.123456789Z")
         val zone = TimeZone.currentSystemDefault()
-        val entry = SessionCatalogEntry(7, "Sidebar session", updatedAt = timestamp)
+        val entry = SessionCatalogEntry(AgentId(7), "Sidebar session", updatedAt = timestamp)
         val scene = OffscreenScene.create(width = 480, height = 240) {
             rememberComposeSessionGroupsRenderer().Panel(
                 listOf(SessionGroupRow.Entry(cwd = null, entry = entry, selected = false)),
@@ -46,7 +47,7 @@ val offscreenSessionCatalogTest by testSuite {
     } }
 
     test("catalog directions naturally reach lazy rows and open their exact keyboard menu") { offscreenTest {
-        val ports = CatalogPorts().apply { entries = List(40) { SessionCatalogEntry(it, "Natural row $it") } }
+        val ports = CatalogPorts().apply { entries = List(40) { SessionCatalogEntry(AgentId(it), "Natural row $it") } }
         withCatalogFixture(ports) { vm ->
             val scene = OffscreenScene.create(width = 480, height = 360) {
                 SessionCatalogContent(vm, rememberComposeSessionCatalogRenderer(), { throw it })
@@ -76,7 +77,7 @@ val offscreenSessionCatalogTest by testSuite {
     test("compact short catalog keeps full names status close and keyboard actions reachable") { offscreenTest {
         val name = "完整长会话 " + "narrow ".repeat(24)
         val ports = CatalogPorts().apply {
-            entries = listOf(SessionCatalogEntry(7, name, running = true,
+            entries = listOf(SessionCatalogEntry(AgentId(7), name, running = true,
                 updatedAt = Instant.parse("2026-10-20T01:02:03Z")))
         }
         withCatalogFixture(ports) { vm ->
@@ -125,7 +126,7 @@ val offscreenSessionCatalogTest by testSuite {
                 scene.key(Key.Tab)
                 scene.settle { scene.overlayTextFocused("Delete") }
                 scene.key(Key.Enter)
-                scene.settle { vm.deleteTarget.value?.viewModel?.sessionIndex == 7 && scene.overlayTextFocused("Cancel") }
+                scene.settle { vm.deleteTarget.value?.viewModel?.rootAgentId == AgentId(7) && scene.overlayTextFocused("Cancel") }
                 assertFalse(ports.calls.contains("delete:7"))
                 assertTrue(ports.opened.isEmpty())
                 scene.frame()
@@ -135,7 +136,7 @@ val offscreenSessionCatalogTest by testSuite {
 
     test("catalog mounts once and renders a bounded lazy viewport rather than an empty loading result") { offscreenTest {
         val ports = CatalogPorts().apply {
-            entries = List(1_000) { SessionCatalogEntry(it, "row${it.toString().padStart(4, '0')}") }
+            entries = List(1_000) { SessionCatalogEntry(AgentId(it), "row${it.toString().padStart(4, '0')}") }
             loadGate = CompletableDeferred()
         }
         withCatalogFixture(ports) { vm ->
@@ -196,7 +197,7 @@ val offscreenSessionCatalogTest by testSuite {
                 assertFalse(scene.hasText("Fork"))
                 scene.click("Archive")
                 scene.settle {
-                    vm.state.value.sessions.any { it.sessionIndex == 7 && it.archived } &&
+                    vm.state.value.sessions.any { it.rootAgentId == AgentId(7) && it.archived } &&
                         scene.hasText("first") && !scene.hasText("Index: 7")
                 }
                 assertTrue(ports.opened.isEmpty())
@@ -207,11 +208,11 @@ val offscreenSessionCatalogTest by testSuite {
                 assertFalse(scene.hasText("Fork"))
                 scene.click("Unarchive")
                 scene.settle {
-                    vm.state.value.sessions.any { it.sessionIndex == 8 && !it.archived } && !scene.hasText("Unarchive")
+                    vm.state.value.sessions.any { it.rootAgentId == AgentId(8) && !it.archived } && !scene.hasText("Unarchive")
                 }
                 ports.openGate = CompletableDeferred()
                 scene.click("archived")
-                scene.settle { ports.opened == listOf(8) }
+                scene.settle { ports.opened == listOf(AgentId(8)) }
                 assertEquals(0, ports.dismissals)
                 ports.openGate!!.complete(Unit)
                 scene.settle { scene.hasText("closed") }
@@ -256,7 +257,7 @@ val offscreenSessionCatalogTest by testSuite {
                 } }
                 assertEquals(listOf("load:false"), ports.calls)
                 assertNull(vm.deleteTarget.value)
-                ports.entries = ports.entries.map { if (it.sessionIndex == 8) it.copy(name = "replacement") else it }
+                ports.entries = ports.entries.map { if (it.rootAgentId == AgentId(8)) it.copy(name = "replacement") else it }
                 vm.refresh()
                 scene.settle { scene.hasText("replacement") && !scene.hasText("Index: 8") && scene.nodes().any {
                     it.config.getOrNull(SemanticsProperties.Focused) == true &&
@@ -334,7 +335,7 @@ val offscreenSessionCatalogTest by testSuite {
                         scene.settle { scene.hasText("Archive") }
                         scene.click("Archive")
                     } else scene.click("first")
-                    scene.settle { if (archive) ports.calls.contains("archive:7") else ports.opened == listOf(7) }
+                    scene.settle { if (archive) ports.calls.contains("archive:7") else ports.opened == listOf(AgentId(7)) }
                     visible.value = false
                     scene.settle { scene.hasText("closed") && ports.cancellations == 1 }
                     ports.archiveGate?.complete(Unit); ports.openGate?.complete(Unit)
@@ -342,7 +343,7 @@ val offscreenSessionCatalogTest by testSuite {
                     assertTrue(failures.isEmpty())
                     assertEquals(0, ports.dismissals)
                     assertEquals(if (archive) 1 else 0, ports.calls.count { it == "archive:7" })
-                    assertEquals(if (archive) emptyList() else listOf(7), ports.opened)
+                    assertEquals(if (archive) emptyList() else listOf(AgentId(7)), ports.opened)
                     assertFalse(vm.state.value.sessions.single().archived)
                 } finally { scene.close() }
             }
@@ -405,11 +406,11 @@ private fun OffscreenScene.openCatalogMenuAccessible(index: Int) {
 
 private class CatalogPorts : SessionCatalogDependencies, SessionCatalogInteractions {
     var entries = listOf(
-        SessionCatalogEntry(7, "first", createdAt = Instant.parse("2026-10-20T01:02:03Z")),
-        SessionCatalogEntry(8, "archived", archived = true),
+        SessionCatalogEntry(AgentId(7), "first", createdAt = Instant.parse("2026-10-20T01:02:03Z")),
+        SessionCatalogEntry(AgentId(8), "archived", archived = true),
     )
     val calls = mutableListOf<String>()
-    val opened = mutableListOf<Int>()
+    val opened = mutableListOf<AgentId>()
     var dismissals = 0
     var cancellations = 0
     var onDismiss: () -> Unit = {}
@@ -423,22 +424,22 @@ private class CatalogPorts : SessionCatalogDependencies, SessionCatalogInteracti
         loadGate?.await()
         return entries.filter { showArchived || !it.archived }
     }
-    override suspend fun archive(sessionIndex: Int) {
-        calls += "archive:$sessionIndex"
+    override suspend fun archive(rootAgentId: AgentId) {
+        calls += "archive:$rootAgentId"
         try { archiveGate?.await() } catch (failure: CancellationException) { cancellations++; throw failure }
-        entries = entries.map { if (it.sessionIndex == sessionIndex) it.copy(archived = true) else it }
+        entries = entries.map { if (it.rootAgentId == rootAgentId) it.copy(archived = true) else it }
     }
-    override suspend fun unarchive(sessionIndex: Int) {
-        calls += "unarchive:$sessionIndex"
-        entries = entries.map { if (it.sessionIndex == sessionIndex) it.copy(archived = false) else it }
+    override suspend fun unarchive(rootAgentId: AgentId) {
+        calls += "unarchive:$rootAgentId"
+        entries = entries.map { if (it.rootAgentId == rootAgentId) it.copy(archived = false) else it }
     }
-    override suspend fun delete(sessionIndex: Int): Boolean {
-        calls += "delete:$sessionIndex"
-        if (deleteResult) entries = entries.filterNot { it.sessionIndex == sessionIndex }
+    override suspend fun delete(rootAgentId: AgentId): Boolean {
+        calls += "delete:$rootAgentId"
+        if (deleteResult) entries = entries.filterNot { it.rootAgentId == rootAgentId }
         return deleteResult
     }
-    override suspend fun openSession(sessionIndex: Int) {
-        opened += sessionIndex
+    override suspend fun openSession(rootAgentId: AgentId) {
+        opened += rootAgentId
         openFailure?.let { throw it }
         try { openGate?.await() } catch (failure: CancellationException) { cancellations++; throw failure }
     }

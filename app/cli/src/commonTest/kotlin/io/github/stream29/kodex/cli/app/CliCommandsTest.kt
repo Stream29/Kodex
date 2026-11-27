@@ -1,6 +1,7 @@
 package io.github.stream29.kodex.cli.app
 
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.mcp.contract.McpCatalogTool
 import kotlinx.schema.json.ObjectPropertyDefinition
 import kotlinx.schema.json.StringPropertyDefinition
@@ -139,7 +140,41 @@ val cliCommandsTest by testSuite {
         assertFalse(sessionHelp.lineSequence().any { it.trimStart().startsWith("fork ") })
         assertContains(help("agent", "fork", "--help"), "--agent")
         assertEquals(0, dispatchCli(listOf("agent", "fork", "--agent", "42"), { message, _ -> fail(message) }) {
-            assertEquals(42, assertIs<AgentForkCommand>(it).agentId)
+            assertEquals(AgentId(42), assertIs<AgentForkCommand>(it).agentId)
+            0
+        })
+    }
+
+    test("legacy --session option on session commands is rejected statically without touching backend") {
+        val legacyCases = listOf(
+            listOf("session", "rename", "--session", "1", "--name", "Renamed"),
+            listOf("session", "rename", "--session=1", "--name", "Renamed"),
+            listOf("session", "archive", "--session", "1"),
+            listOf("session", "archive", "--session=1"),
+            listOf("session", "unarchive", "--session", "1"),
+            listOf("session", "delete", "--session", "1"),
+            listOf("session", "delete", "--session=1"),
+        )
+        for (arguments in legacyCases) {
+            val messages = mutableListOf<String>()
+            val code = dispatchCli(
+                arguments = arguments,
+                output = { message, error ->
+                    assertTrue(error, arguments.toString())
+                    messages += message
+                },
+                withMcpDomains = { _, _ -> fail("Legacy --session rejection must not query backend: $arguments") },
+                execute = { fail("Legacy --session rejection must not enter runtime: $arguments") },
+            )
+            assertNotEquals(0, code, arguments.toString())
+            assertContains(messages.single(), "--session", ignoreCase = true)
+            assertContains(messages.single(), "--agent", ignoreCase = true)
+        }
+        // `--session` as a literal option value (e.g. session name) must not be falsely rejected.
+        assertEquals(0, dispatchCli(listOf("session", "rename", "--agent", "7", "--name", "--session"), { msg, _ -> fail(msg) }) { leaf ->
+            val rename = assertIs<SessionRenameCommand>(leaf)
+            assertEquals(AgentId(7), rename.rootAgentId)
+            assertEquals("--session", rename.name)
             0
         })
     }
@@ -199,8 +234,8 @@ val cliCommandsTest by testSuite {
             listOf("agent", "complete", "--agent", "-1"),
             listOf("ask", "answer", "1", "--json", "{}"),
             listOf("ask", "answer", "1", "--agent", "0", "--json", "{}", "--stdin"),
-            listOf("session", "rename", "--session", "0", "--name", "  "),
-            listOf("session", "delete", "--session", "0", "--yes"),
+            listOf("session", "rename", "--agent", "0", "--name", "  "),
+            listOf("session", "delete", "--agent", "0", "--yes"),
             listOf("session", "archive"), listOf("session", "delete"), listOf("session", "unarchive"),
             listOf("session", "fork"), listOf("session", "fork", "--session", "0"),
             listOf("agent", "fork"), listOf("agent", "fork", "0"),

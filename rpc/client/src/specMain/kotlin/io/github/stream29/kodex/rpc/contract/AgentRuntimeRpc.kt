@@ -1,5 +1,7 @@
 package io.github.stream29.kodex.rpc.contract
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
@@ -37,22 +39,22 @@ public interface AgentRuntimeRpc {
     public suspend fun spawnSubagent(request: SubagentSpawnRequest): SubagentSpawnResult
 
     /** Archives a root's Session or completes a child without stopping its current turn. */
-    public suspend fun completeAgent(agentId: Int, expectedInvocationId: String? = null)
+    public suspend fun completeAgent(agentId: AgentId, expectedInvocationId: String? = null)
 
     /**
      * Activates or renews only the exact Agent, without unarchiving its Session.
      * Running turns renew their own deadline; ordinary reads and subscriptions do not.
      */
-    public suspend fun keepAgentAlive(agentId: Int)
+    public suspend fun keepAgentAlive(agentId: AgentId)
 
     /** Reads the initial random cache-validity nonce for this storage owner. */
-    public suspend fun getCacheNonce(sessionIndex: Int): Long
+    public suspend fun getCacheNonce(agentId: AgentId): Long
 
     /** Includes the current cache nonce when collection begins, followed by replacements. */
-    public fun getCacheNonceFlow(sessionIndex: Int): Flow<Long>
+    public fun getCacheNonceFlow(agentId: AgentId): Flow<Long>
 
     /** Reads the initial greatest stored index, or -1 for an empty storage. */
-    public suspend fun getLatestIndex(sessionIndex: Int): Int
+    public suspend fun getLatestIndex(agentId: AgentId): Int
 
     /**
      * Includes the current greatest stored index when collection begins, followed by changes.
@@ -63,11 +65,11 @@ public interface AgentRuntimeRpc {
      *
      * Cancelling collection does not close the Session; neither reads nor collection renew TTL.
      */
-    public fun getLatestIndexFlow(sessionIndex: Int): Flow<Int>
+    public fun getLatestIndexFlow(agentId: AgentId): Flow<Int>
 
     /** Counts all commits in [fromInclusive..toInclusive] whose type is in [types]. */
     public suspend fun countCommitsIn(
-        sessionIndex: Int,
+        agentId: AgentId,
         cacheNonce: Long,
         fromInclusive: Int,
         toInclusive: Int,
@@ -76,7 +78,7 @@ public interface AgentRuntimeRpc {
 
     /** Reads up to [limit] earliest commits in [fromInclusive..toInclusive] whose type is in [types]. */
     public suspend fun getFirstCommitsIn(
-        sessionIndex: Int,
+        agentId: AgentId,
         cacheNonce: Long,
         fromInclusive: Int,
         toInclusive: Int,
@@ -86,7 +88,7 @@ public interface AgentRuntimeRpc {
 
     /** Reads up to [limit] latest commits in [fromInclusive..toInclusive] whose type is in [types] in ascending order. */
     public suspend fun getLastCommitsIn(
-        sessionIndex: Int,
+        agentId: AgentId,
         cacheNonce: Long,
         fromInclusive: Int,
         toInclusive: Int,
@@ -99,20 +101,20 @@ public interface AgentRuntimeRpc {
      * commits [update] through the backend's existing settings-write boundary.
      */
     public suspend fun compareAndSetSettings(
-        sessionIndex: Int,
+        agentId: AgentId,
         expect: KodexAgentSettings,
         update: KodexAgentSettings,
     ): Boolean
 
     /** Reads initial atomic state; subsequent state and active output changes use the flow. */
-    public suspend fun getState(sessionIndex: Int): AgentStateValue
+    public suspend fun getState(agentId: AgentId): AgentStateValue
 
     /**
      * Includes current atomic state and subsequent updates, with random markers instead of
      * SharedFlow objects. Observe this independently of stored-history latestIndex updates.
      * Intermediate states may be conflated; this is not a log of every request or output.
      */
-    public fun getStateFlow(sessionIndex: Int): Flow<AgentStateValue>
+    public fun getStateFlow(agentId: AgentId): Flow<AgentStateValue>
 
     /**
      * Binds to the currently active output only if its marker matches [nonce].
@@ -132,12 +134,12 @@ public interface AgentRuntimeRpc {
      * Original SharedFlow does not finish by itself. Cancellation releases this subscription,
      * not the Agent; it neither requests a model retry nor renews the Session TTL.
      */
-    public fun currentFlow(sessionIndex: Int, nonce: Long): Flow<ResponsesStreamEvent>
+    public fun currentFlow(agentId: AgentId, nonce: Long): Flow<ResponsesStreamEvent>
 
     /**
      * Submits one user message through the global `AgentEventBus.submitUserMessage` channel.
      *
-     * Requires an active Session (`SessionNotActive` otherwise). Persists the message into
+     * Requires an active Agent (`AgentNotActive` otherwise). Persists the message into
      * `SteerSnapshot` and either lets the currently active turn consume the queued steer at its
      * next safe point (`runningTurn` occupied) or starts a new backend-owned `resume` turn
      * (`runningTurn` idle). Automatic session-title generation is a standalone capability
@@ -146,54 +148,54 @@ public interface AgentRuntimeRpc {
      * Accepted work belongs to the backend Agent lifetime; cancelling the caller's wait does
      * not undo the persisted steer or cancel an accepted turn.
      */
-    public suspend fun submit(sessionIndex: Int, content: List<ContentItem>, expectedInvocationId: String? = null): Unit
+    public suspend fun submit(agentId: AgentId, content: List<ContentItem>, expectedInvocationId: String? = null): Unit
 
     /**
-     * Submits a first-time user answer for `ask_user` entry [askId] on [sessionIndex] through
+     * Submits a first-time user answer for `ask_user` entry [askId] on [agentId] through
      * the global `AgentEventBus.submitAskUserAnswer` channel.
      *
-     * Requires an active Session (`SessionNotActive` otherwise). Atomically records [response]
+     * Requires an active Agent (`AgentNotActive` otherwise). Atomically records [response]
      * in `AskUserSnapshot` and appends `StableAskUserEvent` to `SteerSnapshot`, starting a
      * backend-owned `resume` turn when `runningTurn` is idle.
      */
     public suspend fun submitAskUserAnswer(
-        sessionIndex: Int,
-        askId: Int,
+        agentId: AgentId,
+        askId: AskId,
         response: RequestUserInputResponse,
     ): Unit
 
     /**
-     * Creates a new unanswered [AskUserEntry] in [sessionIndex]'s `AskUserSnapshot` (`kodex ask create`).
+     * Creates a new unanswered [AskUserEntry] in [agentId]'s `AskUserSnapshot` (`kodex ask create`).
      *
-     * Requires an active Session (`SessionNotActive` otherwise) and
+     * Requires an active Agent (`AgentNotActive` otherwise) and
      * `settings.requestUserInputMode == RequestUserInputMode.AskUser` (fails explicitly when `NoQuestion`).
-     * Immediately emits `Notification.AskUserCreated(sessionIndex, entry)` onto `BackendServices.notifications`.
+     * Immediately emits `Notification.AskUserCreated` onto `BackendServices.notifications`.
      */
     public suspend fun createAskUser(
-        sessionIndex: Int,
+        agentId: AgentId,
         arguments: RequestUserInputArgs,
     ): AskUserEntry
 
     /**
      * Executes a Codex web-search query batch using the backend's authenticated OpenAI client and
-     * [sessionIndex]'s current model (`kodex search`).
+     * [agentId]'s current model (`kodex search`).
      *
-     * Requires an active Session (`SessionNotActive` otherwise) without renewing TTL.
+     * Requires an active Agent (`AgentNotActive` otherwise) without renewing TTL.
      */
     public suspend fun runWebSearch(
-        sessionIndex: Int,
+        agentId: AgentId,
         commands: SearchCommands,
     ): SearchResponse
 
     /**
      * Generates or edits a PNG image using the backend's authenticated OpenAI client and
-     * [sessionIndex]'s current working directory, persisting the PNG under `<KodexHome>/media/generated/<sessionIndex>/`
+     * [agentId]'s current working directory, persisting the PNG under `<KodexHome>/media/generated/<rootAgentId>/`
      * and returning its file artifact metadata (`kodex image`).
      *
-     * Requires an active Session (`SessionNotActive` otherwise) without renewing TTL.
+     * Requires an active Agent (`AgentNotActive` otherwise) without renewing TTL.
      */
     public suspend fun generateImage(
-        sessionIndex: Int,
+        agentId: AgentId,
         arguments: ImageGenToolArguments,
     ): GeneratedImageArtifact
 
@@ -214,10 +216,10 @@ public interface AgentRuntimeRpc {
      * A failed accepted run that offered an UnhandledError Stop throws
      * AgentRunFailureReported; clients must not also send a local error notification.
      */
-    public suspend fun resume(sessionIndex: Int): Unit
+    public suspend fun resume(agentId: AgentId): Unit
 
     /** Starts the same backend-owned operation; returns when this invocation is admitted, not completed. */
-    public suspend fun requestResume(sessionIndex: Int): Boolean
+    public suspend fun requestResume(agentId: AgentId): Boolean
 
     /**
      * Performs the existing forcedCompact operation and returns its committed checkpoint index.
@@ -234,7 +236,7 @@ public interface AgentRuntimeRpc {
      * Manual and automatic compaction publish only the Compacting state, without an output
      * flow or nonce. SSE collection, retries and checkpoint validation remain backend-owned.
      */
-    public suspend fun forcedCompact(sessionIndex: Int): Int
+    public suspend fun forcedCompact(agentId: AgentId): Int
 
     /**
      * Completes current pending tool calls as user-interrupt failures using the existing helper.
@@ -244,11 +246,11 @@ public interface AgentRuntimeRpc {
      * atomic history/pending-snapshot update. The loop is not one all-or-nothing transaction;
      * already committed results are not rolled back if a later completion fails.
      *
-     * Does not clear pendingSteer, cancel the Agent, resume it or renew TTL. Missing Sessions
+     * Does not clear pendingSteer, cancel the Agent, resume it or renew TTL. Missing Agents
      * and operational failures are errors, not successful empty cleanup. Accepted work is
      * backend-owned; cancelling the caller's wait does not cancel accepted cleanup.
      */
-    public suspend fun clearPending(sessionIndex: Int): Int
+    public suspend fun clearPending(agentId: AgentId): Int
 
     /**
      * Removes history at and after [untilExclusive], preserving initialization.
@@ -268,13 +270,13 @@ public interface AgentRuntimeRpc {
      * wait does not cancel accepted work; returning does not synchronize frontend history caches.
      */
     public suspend fun revertHistory(
-        sessionIndex: Int,
+        agentId: AgentId,
         untilExclusive: Int,
         expectedCacheNonce: Long,
     ): Unit
 
     /** Reads the initial shell registry snapshot; subsequent changes use [getShellSessionsFlow]. */
-    public suspend fun getShellSessions(sessionIndex: Int): Map<Int, ShellSessionState>
+    public suspend fun getShellSessions(agentId: AgentId): Map<Int, ShellSessionState>
 
     /**
      * Includes the current registry and subsequent membership and process-completion changes.
@@ -291,21 +293,21 @@ public interface AgentRuntimeRpc {
      * Non-destructive output cursor reads and standard-input writes use [readShellSessionOutput]
      * and [writeShellSessionStdin].
      */
-    public fun getShellSessionsFlow(sessionIndex: Int): Flow<Map<Int, ShellSessionState>>
+    public fun getShellSessionsFlow(agentId: AgentId): Flow<Map<Int, ShellSessionState>>
 
     /**
      * Non-destructively reads buffered output from [shellSessionId] starting at byte [offset]
      * up to [limit] retained bytes.
      *
-     * Captures the currently registered process instance in the active backend Session without
-     * implicitly activating an inactive Session (`SessionNotActive`) or renewing Session TTL;
+     * Captures the currently registered process instance in the active backend Agent without
+     * implicitly activating an inactive Agent (`AgentNotActive`) or renewing Session TTL;
      * unknown or evicted [shellSessionId], or a mismatch with [expectedRegistrationNonce],
      * fails with `ShellSessionNotRegistered`. A null nonce denotes numeric addressing.
      * Returns immediately from the captured buffer
      * snapshot without waiting for future output or consuming buffered bytes.
      */
     public suspend fun readShellSessionOutput(
-        sessionIndex: Int,
+        agentId: AgentId,
         shellSessionId: Int,
         offset: ULong = 0uL,
         limit: UInt = UInt.MAX_VALUE,
@@ -316,13 +318,13 @@ public interface AgentRuntimeRpc {
      * Writes [chars] to [shellSessionId]'s standard input, optionally closing stdin afterwards
      * when [closeInput] is `true`.
      *
-     * Captures the currently registered running process instance in the active backend Session
-     * without implicitly activating an inactive Session (`SessionNotActive`) or renewing Session
+     * Captures the currently registered running process instance in the active backend Agent
+     * without implicitly activating an inactive Agent (`AgentNotActive`) or renewing Session
      * TTL; unknown/evicted [shellSessionId], completed process, or closed input fails. Accepted
-     * writes belong to the backend Session owner and complete when flushed to the process pipe.
+     * writes belong to the backend Agent owner and complete when flushed to the process pipe.
      */
     public suspend fun writeShellSessionStdin(
-        sessionIndex: Int,
+        agentId: AgentId,
         shellSessionId: Int,
         chars: String,
         closeInput: Boolean = false,
@@ -331,7 +333,7 @@ public interface AgentRuntimeRpc {
     /**
      * Requests process-tree termination for the currently registered [shellSessionId].
      *
-     * Resolve the process in the specified Agent and capture that instance; missing Session or
+     * Resolve the process in the specified Agent and capture that instance; missing Agent or
      * process, or a mismatch with [expectedRegistrationNonce], fails. A null nonce denotes
      * numeric addressing. IDs identify current registry entries, not permanent identities across
      * removal or owner reconstruction. Does not redirect an accepted operation to another entry.
@@ -342,13 +344,13 @@ public interface AgentRuntimeRpc {
      * Does not close the Kodex Session, stop the Agent or renew TTL.
      */
     public suspend fun closeShellSession(
-        sessionIndex: Int,
+        agentId: AgentId,
         shellSessionId: Int,
         expectedRegistrationNonce: String? = null,
     ): Unit
 
     /** Reads whether ordinary execution or manual compaction owns the running-turn slot. */
-    public suspend fun getRunningTurn(sessionIndex: Int): Boolean
+    public suspend fun getRunningTurn(agentId: AgentId): Boolean
 
     /**
      * Includes current task presence and subsequent changes without transferring a Job.
@@ -356,12 +358,12 @@ public interface AgentRuntimeRpc {
      * A cancellation request may leave this true until the turn exits and clears its slot.
      * Cancelling collection does not cancel the turn or close its Session.
      */
-    public fun getRunningTurnFlow(sessionIndex: Int): Flow<Boolean>
+    public fun getRunningTurnFlow(agentId: AgentId): Flow<Boolean>
 
     /**
      * Requests cancellation of ordinary execution or manual compaction current when handled.
      *
-     * An existing Session with no current turn is a no-op; a missing Session is an error.
+     * An existing Agent with no current turn is a no-op; a missing Agent is an error.
      * Does not identify a particular previously observed turn or queue cancellation for a future
      * turn. Returns after requesting cancellation, not after the turn's cleanup completes.
      * Completion is observed through [getRunningTurnFlow], not inferred from this reply.
@@ -370,5 +372,5 @@ public interface AgentRuntimeRpc {
      * Serves as the frontend Stop command for both kinds of work. Does not explicitly clear
      * pendingSteer, cancel history operations, close the owner or renew TTL.
      */
-    public suspend fun cancelRunningTurn(sessionIndex: Int): Unit
+    public suspend fun cancelRunningTurn(agentId: AgentId): Unit
 }

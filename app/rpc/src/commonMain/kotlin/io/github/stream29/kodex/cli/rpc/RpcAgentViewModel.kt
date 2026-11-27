@@ -1,5 +1,7 @@
 package io.github.stream29.kodex.cli.rpc
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.app.agent.contract.AgentHistoryActionState
 import io.github.stream29.kodex.app.agent.contract.AgentLifecycleState
@@ -105,7 +107,7 @@ internal class RpcAgentViewModel(
     override val requestUserInput: RequestUserInputViewModel = createRequestUserInputViewModel(
         dependencies = object : RequestUserInputDependencies {
             override val pending = binding.pendingAskUser
-            override suspend fun submitAnswer(askId: Int, response: RequestUserInputResponse) {
+            override suspend fun submitAnswer(askId: AskId, response: RequestUserInputResponse) {
                 binding.submitAskUserAnswer(askId, response)
             }
         },
@@ -155,7 +157,7 @@ internal class RpcAgentViewModel(
         return request
     }
 
-    override suspend fun forkHistory(untilExclusive: Int, expectedGeneration: Long): Int {
+    override suspend fun forkHistory(untilExclusive: Int, expectedGeneration: Long): AgentId {
         validateHistory(untilExclusive, expectedGeneration)
         return binding.forkHistory(untilExclusive, expectedGeneration)
     }

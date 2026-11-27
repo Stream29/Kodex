@@ -44,7 +44,7 @@ val ultrafastRpcIntegrationTest by testSuite(compartment = { TestCompartment.Rea
                 val fork = views.open(forked)
                 assertEquals(ServiceTier.Ultrafast, fork.current().settings.value.serviceTier)
                 views.release(view)
-                val reopened = views.open(view.sessionIndex)
+                val reopened = views.open(view.rootAgentId)
                 assertEquals(ServiceTier.Ultrafast, reopened.current().settings.value.serviceTier)
             } finally {
                 draft.close()
@@ -84,7 +84,7 @@ val ultrafastRpcIntegrationTest by testSuite(compartment = { TestCompartment.Rea
                 assertEquals(ServiceTier.Default, binding.settings.value.serviceTier)
                 assertTrue(failures.value.isEmpty())
                 views.release(view)
-                val reopened = views.open(view.sessionIndex)
+                val reopened = views.open(view.rootAgentId)
                 yield(); yield()
                 requireNotNull(reopened.rootAgent.value)
                 assertTrue(failures.value.isEmpty())

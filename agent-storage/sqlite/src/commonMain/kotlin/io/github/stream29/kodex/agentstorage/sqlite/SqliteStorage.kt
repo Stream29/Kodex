@@ -2,6 +2,7 @@
 
 package io.github.stream29.kodex.agentstorage.sqlite
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
@@ -31,14 +32,14 @@ private data class HistoryChange(val timeline: Boolean, val catalog: Boolean)
 
 public actual class SqliteAgentStorage actual constructor(
     internal val connection: SqliteConnection,
-    public actual override val agentId: Int,
+    public actual override val agentId: AgentId,
     private val mutex: Mutex,
     private val dispatcher: CoroutineDispatcher,
     private val requireAccess: () -> Unit,
     private val onHistoryChanged: ((Set<AgentCommitType>?) -> Unit)?,
     private val onSessionGroupsChanged: ((Map<String?, Boolean>) -> Unit)?,
 ) : MutableObservableKodexAgentStorage {
-    internal val sqlAgentId: Long = agentId.also { require(it >= 0) { "Invalid agent id: $it" } }.toLong()
+    internal val sqlAgentId: Long = agentId.value.toLong()
     private val initialState = readTimelineState()
     private val observableTail = MutableStateFlow(initialState.latestIndex)
     private val observableNonce = MutableStateFlow(initialState.nonce)
@@ -187,7 +188,7 @@ public actual class SqliteAgentStorage actual constructor(
             connection.execute(
                 """UPDATE agent_commits SET payload_json = ?
                     WHERE agent_id = ? AND type = ? AND json_array_length(payload_json) > 0""",
-                listOf(emptySteerJson, sqlAgentId, AgentCommitType.Steer.wireName),
+                listOf(emptySteerJson, sqlAgentId, AgentCommitType.SteerSnapshot.wireName),
             )
             val clearedSteer = connection.changes() != 0
             if (changed || clearedSteer) {
@@ -210,7 +211,7 @@ private fun typeFilterClause(types: Set<AgentCommitType>): Pair<String, List<Str
 }
 
 private fun boundedIndexScanLimit(limit: Int, types: Set<AgentCommitType>): Long {
-    val categoryCount = types.mapTo(mutableSetOf()) { it.legacyTimelineName }.size.coerceAtLeast(1)
+    val categoryCount = types.mapTo(mutableSetOf()) { it.family }.size.coerceAtLeast(1)
     return limit.toLong() + (categoryCount - 1).toLong()
 }
 

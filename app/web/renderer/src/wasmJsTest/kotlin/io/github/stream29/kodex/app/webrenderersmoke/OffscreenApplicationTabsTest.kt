@@ -2,6 +2,7 @@ package io.github.stream29.kodex.app.webrenderersmoke
 
 import androidx.compose.runtime.*
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.app.agent.contract.*
 import io.github.stream29.kodex.app.application.contract.*
 import io.github.stream29.kodex.app.session.contract.*
@@ -142,8 +143,9 @@ internal class NavigationAgent : SidebarTestAgent() {
 }
 
 internal class NavigationAgentTab(
-    override val agentId: Int, name: String, agent: AgentViewModel,
+    override val agentId: AgentId, name: String, agent: AgentViewModel,
 ) : AgentTabViewModel {
+    constructor(agentId: Int, name: String, agent: AgentViewModel) : this(AgentId(agentId), name, agent)
     override val name = MutableStateFlow(name)
     override val agent = MutableStateFlow<AgentViewModel?>(agent)
     override val lifecycle = MutableStateFlow<PersistedSessionLifecycleState>(PersistedSessionLifecycleState.Open)
@@ -152,9 +154,9 @@ internal class NavigationAgentTab(
 
 /** Only observations used by tab projection are supplied; unexpected Session work fails. */
 internal open class NavigationSession(
-    override val sessionIndex: Int, name: String, agent: AgentViewModel,
+    override val agentId: AgentId, name: String, agent: AgentViewModel,
 ) : PersistedSessionViewModel, AgentSettingsViewModel by agent {
-    override val agentId: Int = sessionIndex
+    constructor(rootAgentId: Int, name: String, agent: AgentViewModel) : this(AgentId(rootAgentId), name, agent)
     override val name = MutableStateFlow(name)
     override val rootAgent = MutableStateFlow<AgentViewModel?>(agent)
     override val lifecycle: StateFlow<PersistedSessionLifecycleState> get() = unused()
@@ -191,10 +193,10 @@ internal open class NavigationApplication(tabs: List<AgentTabViewModel>) : Appli
     }
     override suspend fun selectNewSessionInDirectory(cwd: Path): Unit = unused()
     override fun close() { closeCount++ }
-    override suspend fun openSession(sessionIndex: Int): PersistedSessionViewModel = unused()
-    override suspend fun openAgent(agentId: Int): AgentTabViewModel = unused()
+    override suspend fun openSession(rootAgentId: AgentId): PersistedSessionViewModel = unused()
+    override suspend fun openAgent(agentId: AgentId): AgentTabViewModel = unused()
     override suspend fun enterChild(
-        source: AgentPageActionTarget, index: Int, generation: Long, revision: Long, childAgentId: Int,
+        source: AgentPageActionTarget, index: Int, generation: Long, revision: Long, childAgentId: AgentId,
     ): Unit = unused()
     override suspend fun returnToParent(source: AgentPageActionTarget, anchor: AgentParentAnchor): Unit = unused()
     override suspend fun closeTab(target: AgentTabViewModel): Boolean = unused()
@@ -202,7 +204,7 @@ internal open class NavigationApplication(tabs: List<AgentTabViewModel>) : Appli
     override suspend fun submitNewSession(expectedRevision: Long): PersistedSessionViewModel? = unused()
     override suspend fun openSettingsPopup(target: PersistedSessionViewModel?, initialPage: SettingsPage): ApplicationPopupState.Settings = unused()
     override suspend fun openRenameSessionPopup(target: PersistedSessionViewModel): ApplicationPopupState.RenameSession = unused()
-    override suspend fun openDeleteSessionPopup(sessionIndex: Int): ApplicationPopupState.DeleteSession = unused()
+    override suspend fun openDeleteSessionPopup(rootAgentId: AgentId): ApplicationPopupState.DeleteSession = unused()
     override suspend fun openDeleteSessionPopup(target: PersistedSessionViewModel): ApplicationPopupState.DeleteSession? = unused()
     override suspend fun openLoginPopup(returnTo: ApplicationPopupState.Settings): ApplicationPopupState.Login = unused()
     override suspend fun openWorkingDirectoryPopup(target: AgentSettingsViewModel): ApplicationPopupState.WorkingDirectory = unused()

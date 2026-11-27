@@ -2,6 +2,7 @@
 
 package io.github.stream29.kodex.agentsession.contract
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.sync.Mutex
@@ -20,26 +21,26 @@ public expect class SessionResidencyTable(
     onTurnActiveRenewal: suspend () -> Unit,
     turnRenewalInterval: () -> Duration,
 ) {
-    public val openSessions: StateFlow<Map<Int, KodexAgentSession>>
+    public val openSessions: StateFlow<Map<AgentId, KodexAgentSession>>
 
     /** Returns an active session under [mutex] and renews its TTL, or closes stale handles and returns `null`. */
-    public suspend fun reuseOrCleanupLocked(entryIndex: Int): KodexAgentSession?
+    public suspend fun reuseOrCleanupLocked(agentId: AgentId): KodexAgentSession?
 
     /** Registers [session] and its [storageScope] under [mutex] and starts renewal/expiry/completion watchers. */
     public fun installLocked(
-        entryIndex: Int,
+        agentId: AgentId,
         session: KodexAgentSession,
         storageScope: CoroutineScope,
     ): KodexAgentSession
 
-    public fun activeSessionOrNullLocked(entryIndex: Int): KodexAgentSession?
+    public fun activeSessionOrNullLocked(agentId: AgentId): KodexAgentSession?
 
-    public suspend fun closeLocked(entryIndex: Int)
+    public suspend fun closeLocked(agentId: AgentId)
 
     public suspend fun closeAllLocked()
 
-    /** Removes [entryIndex] from [openSessions] under [mutex], returning a handle to drain via [drainDetached]. */
-    public fun detachLocked(entryIndex: Int): DetachedSessionHandle?
+    /** Removes [agentId] from [openSessions] under [mutex], returning a handle to drain via [drainDetached]. */
+    public fun detachLocked(agentId: AgentId): DetachedSessionHandle?
 
     /** Removes all open handles under [mutex], returning them for [drainDetached]. */
     public fun detachAllLocked(): List<DetachedSessionHandle>

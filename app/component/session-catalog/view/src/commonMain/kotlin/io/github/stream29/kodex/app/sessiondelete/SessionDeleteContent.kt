@@ -23,7 +23,7 @@ public actual fun SessionDeleteContent(
 ) {
     val scope = rememberCoroutineScope()
     val currentOnResult by rememberUpdatedState(onResult)
-    val title = viewModel.name ?: "Session ${viewModel.sessionIndex}"
+    val title = viewModel.name ?: "Session ${viewModel.rootAgentId}"
     DisposableEffect(viewModel) { onDispose(viewModel::close) }
     frame {
         UiColumn {

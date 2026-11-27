@@ -425,8 +425,8 @@ try {
     const a = (await spawnResult("a")).result, c = (await spawnResult("c")).result;
     assert.ok(a.submitted && c.submitted && c.parent_agent_id === a.agent_id);
     const rootId = a.parent_agent_id;
-    assert.notEqual(rootId, a.session_id);
-    assert.equal(c.session_id, a.session_id);
+    assert.equal(rootId, a.root_agent_id);
+    assert.equal(c.root_agent_id, a.root_agent_id);
     assert.equal((await command("session", "list")).sessions.length, 1);
     const rootTab = (await wait("one root Agent tab", async () => {
         const tabs = await ui.tabs();
@@ -617,7 +617,7 @@ try {
     assert.equal(db.prepare("SELECT count(*) AS n FROM agent_commits WHERE type='user_message' AND payload_json LIKE ?")
         .get("%NAV_DRAFT_%").n, 0);
     await ui.close();
-    console.log(JSON.stringify({ mode, session: a.session_id, path: [rootId, a.agent_id, c.agent_id],
+    console.log(JSON.stringify({ mode, session: a.root_agent_id, path: [rootId, a.agent_id, c.agent_id],
         oneSession: true, independentAgentTabs: true, draftRetained: true, parentReopened: true,
         returnedWhileRunning: true, completedAtParent: true, anchorsInvalidated: true }));
 } catch (error) {
