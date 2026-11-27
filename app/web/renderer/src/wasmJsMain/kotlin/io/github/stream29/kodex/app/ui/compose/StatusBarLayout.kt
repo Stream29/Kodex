@@ -16,6 +16,7 @@ import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.layout.SubcomposeLayout
+import androidx.compose.ui.layout.layoutId
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.constrainHeight
 import androidx.compose.ui.unit.dp
@@ -23,17 +24,24 @@ import kotlinx.coroutines.launch
 
 internal data class StatusItemPosition(val x: Int, val row: Int)
 
+internal object StatusBarRuntimePairStart
+
 internal fun statusItemPositions(
     widths: List<Int>, canvasWidth: Int, settingsWidth: Int, gap: Int,
+    runtimePairStart: Int = -1,
 ): List<StatusItemPosition> {
     var row = 0
     var x = 0
-    return widths.map { width ->
+    return widths.mapIndexed { index, width ->
         val limit = if (row == 0 && settingsWidth > 0) {
             (canvasWidth - settingsWidth - gap).coerceAtLeast(0)
         } else canvasWidth
+        // Keep Model and Questions together when they fit on a fresh row.
+        val required = if (index == runtimePairStart && x > 0 && index + 1 < widths.size) {
+            (width + gap + widths[index + 1]).takeIf { it <= canvasWidth } ?: width
+        } else width
         val next = if (x == 0) 0 else x + gap
-        if (next + width > limit && (row == 0 || x > 0)) {
+        if (next + required > limit && (row == 0 || x > 0)) {
             row++
             x = 0
         } else {
@@ -71,8 +79,10 @@ internal fun StatusBarLayout(regular: @Composable () -> Unit, settings: @Composa
             val rowGap = 4.dp.roundToPx()
             val settingsItems = subcompose("settings", settings).map { it.measure(childConstraints) }
             val settingsWidth = settingsItems.sumOf { it.width } + gap * (settingsItems.size - 1).coerceAtLeast(0)
-            val items = subcompose("regular", regular).map { it.measure(childConstraints) }
-            val positions = statusItemPositions(items.map { it.width }, width, settingsWidth, gap)
+            val regularItems = subcompose("regular", regular)
+            val runtimePairStart = regularItems.indexOfFirst { it.layoutId == StatusBarRuntimePairStart }
+            val items = regularItems.map { it.measure(childConstraints) }
+            val positions = statusItemPositions(items.map { it.width }, width, settingsWidth, gap, runtimePairStart)
             val rowCount = maxOf(1, (positions.maxOfOrNull { it.row } ?: 0) + 1)
             val heights = IntArray(rowCount)
             settingsItems.forEach { heights[0] = maxOf(heights[0], it.height) }
@@ -86,11 +96,12 @@ internal fun StatusBarLayout(regular: @Composable () -> Unit, settings: @Composa
             layout(width, constraints.constrainHeight(height)) {
                 items.forEachIndexed { index, item ->
                     val position = positions[index]
-                    item.placeRelative(position.x, y[position.row])
+                    val row = position.row
+                    item.placeRelative(position.x, y[row] + (heights[row] - item.height) / 2)
                 }
                 var settingsX = (width - settingsWidth).coerceAtLeast(0)
                 settingsItems.forEach { item ->
-                    item.placeRelative(settingsX, 0)
+                    item.placeRelative(settingsX, (heights[0] - item.height) / 2)
                     settingsX += item.width + gap
                 }
             }

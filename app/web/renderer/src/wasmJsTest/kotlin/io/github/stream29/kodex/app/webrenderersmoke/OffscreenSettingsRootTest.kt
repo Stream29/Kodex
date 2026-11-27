@@ -48,6 +48,72 @@ import kotlinx.coroutines.flow.receiveAsFlow
 import kotlin.test.*
 
 val offscreenSettingsRootTest by testSuite {
+    for ((width, height) in listOf(1200 to 1000, 900 to 240, 320 to 240)) {
+        test("Settings surface and tab positions stay stable across page and status changes ${width}x$height") { offscreenTest {
+            var page by mutableStateOf(SettingsPage.General)
+            var failed by mutableStateOf(false)
+            var refreshing by mutableStateOf(false)
+            val navigation = SettingsPage.entries.map { SettingsNavigationEntry(it, it.settingsLabel()) }
+            val scene = OffscreenScene.create(width = width, height = height) {
+                val renderer = rememberComposeSettingsRootRenderer()
+                renderer.Frame(
+                    page, navigation,
+                    onSelect = { page = it }, onDismiss = {},
+                    banner = { if (failed) renderer.FailureBanner { failed = false } },
+                ) {
+                    UiText("Page body")
+                    if (page == SettingsPage.OpenAi && refreshing) UiText("Refreshing usage…")
+                    if (page == SettingsPage.Mcp) Spacer(Modifier.height(1200.dp))
+                }
+            }
+            fun surfaceBounds() = scene.nodes().single {
+                it.config.getOrNull(SemanticsProperties.PaneTitle) == "Settings"
+            }.boundsInWindow
+            fun tabTops() = scene.nodes().filter {
+                it.config.getOrNull(SemanticsProperties.Role) == Role.Tab
+            }.associate {
+                // The narrow tab strip can scroll horizontally and clip unselected tabs.
+                it.config[SemanticsProperties.ContentDescription].single() to it.positionInWindow.y
+            }
+            fun contentScrolls(target: SettingsPage): Boolean = scene.nodes().single {
+                it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains("Settings content ${target.name}") == true
+            }.config[SemanticsProperties.VerticalScrollAxisRange].maxValue() > 0f
+            try {
+                scene.settle { scene.hasText("Page body") }
+                val surface = surfaceBounds()
+                val tabs = tabTops()
+                assertTrue(surface.left > 0f && surface.right < width)
+                assertTrue(surface.top > 0f && surface.bottom < height && surface.height in 1f..780f)
+                assertEquals(SettingsPage.entries.size, tabs.size)
+
+                fun assertStable(state: String) {
+                    assertEquals(surface, surfaceBounds(), "Settings surface after $state")
+                    assertEquals(tabs, tabTops(), "Settings tab top positions after $state")
+                }
+
+                for (visible in listOf(true, false)) {
+                    failed = visible
+                    scene.settle { scene.hasText(SettingsOperationFailureMessage) == visible }
+                    assertStable("failure banner visible=$visible")
+                }
+                assertFalse(contentScrolls(SettingsPage.General))
+                for (next in SettingsPage.entries.drop(1) + SettingsPage.General) {
+                    scene.selectSettingsPage(next)
+                    scene.settle { scene.hasDescription("Settings content ${next.name}") }
+                    assertStable("selecting $next")
+                    if (next == SettingsPage.Mcp) assertTrue(contentScrolls(next))
+                    if (next == SettingsPage.OpenAi) {
+                        for (loading in listOf(true, false)) {
+                            refreshing = loading
+                            scene.settle { scene.hasText("Refreshing usage…") == loading }
+                            assertStable("usage refreshing=$loading")
+                        }
+                    }
+                }
+            } finally { scene.close() }
+        } }
+    }
+
     test("nested Settings modal pages its body and Escape restores only its trigger") { offscreenTest {
         var modal by mutableStateOf(false)
         var dismissals = 0

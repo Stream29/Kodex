@@ -43,7 +43,6 @@ import io.github.stream29.kodex.app.ui.*
 import io.github.stream29.kodex.cli.components.formatPopupTimestamp
 import io.github.stream29.kodex.cli.sessioncatalog.*
 import kotlinx.datetime.TimeZone
-import kotlinx.datetime.toLocalDateTime
 import kotlin.math.roundToInt
 
 @Composable
@@ -270,7 +269,7 @@ internal fun CatalogRow(
                 }
                 entry.updatedAt?.let {
                     Text(
-                        "Updated: ${it.toLocalDateTime(TimeZone.currentSystemDefault())}",
+                        "Updated: ${formatPopupTimestamp(it, TimeZone.currentSystemDefault())}",
                         style = MaterialTheme.typography.bodySmall,
                         maxLines = if (selected == null) Int.MAX_VALUE else 1,
                         overflow = if (selected == null) TextOverflow.Clip else TextOverflow.Ellipsis,

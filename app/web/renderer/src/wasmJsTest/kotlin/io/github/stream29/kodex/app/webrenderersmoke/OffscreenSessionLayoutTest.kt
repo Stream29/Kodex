@@ -2,15 +2,34 @@
 
 package io.github.stream29.kodex.app.webrenderersmoke
 
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.width
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
 import androidx.compose.runtime.*
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.input.pointer.PointerButton
+import androidx.compose.ui.input.pointer.PointerButtons
+import androidx.compose.ui.input.pointer.PointerEventType
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.semantics.getOrNull
+import androidx.compose.ui.text.TextLayoutResult
+import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.ComposeViewport
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.app.agent.contract.AgentSettingsViewModel
 import io.github.stream29.kodex.app.application.contract.*
 import io.github.stream29.kodex.app.session.contract.*
+import io.github.stream29.kodex.app.sessioncatalog.contract.*
+import io.github.stream29.kodex.app.ui.BrowserUiRenderer
+import io.github.stream29.kodex.app.ui.UiRenderer
 import io.github.stream29.kodex.app.ui.WithBrowserComponentRenderers
+import io.github.stream29.kodex.app.ui.WithUiRenderer
 import io.github.stream29.kodex.app.ui.compose.ComposeApplicationScreen
+import io.github.stream29.kodex.app.ui.compose.StatusItemPosition
+import io.github.stream29.kodex.app.ui.compose.statusItemPositions
 import io.github.stream29.kodex.cli.settings.*
 import kotlinx.browser.document
 import kotlinx.coroutines.delay
@@ -21,6 +40,130 @@ import org.w3c.dom.HTMLTextAreaElement
 import kotlin.test.*
 
 val offscreenSessionLayoutTest by testSuite {
+    test("Composer keeps Model and Questions together when only Model fits beside the actions") {
+        assertEquals(
+            listOf(StatusItemPosition(0, 0), StatusItemPosition(0, 1), StatusItemPosition(92, 1)),
+            statusItemPositions(listOf(120, 84, 80), canvasWidth = 304, settingsWidth = 80, gap = 8, runtimePairStart = 1),
+        )
+    }
+
+    test("600dp drawers, 900dp Composer rows and 1440dp docked splitters keep content readable") { runtimeScene { _, runtime, owner ->
+        val agent = pageAgent("project", runtime, owner)
+        agent.tokenCount.value = 123L
+        val tab = NavigationAgentTab(1, "Layout test", agent)
+        val catalog = createSessionGroupsViewModel(owner, LayoutCatalog, LayoutCatalog)
+        val app = object : NavigationApplication(listOf(tab)) {
+            override val popup = MutableStateFlow<ApplicationPopupState>(ApplicationPopupState.Closed)
+            override val sessionCatalog = catalog
+        }
+        app.selectTab(tab)
+        val initial = SidebarSettings(
+            activeLeft = ToolWindowId.Sessions, activeRight = ToolWindowId.HistoryIndex,
+            leftWidth = MinimumSidebarWidthColumns, rightWidth = MinimumSidebarWidthColumns,
+        )
+        val preferences = LayoutSidebarPreferences(initial)
+        val newLineKey = MutableStateFlow(NewLineKey.ShiftEnter)
+        val failures = mutableListOf<Throwable>()
+        var viewport by mutableStateOf(600.dp)
+        val scene = OffscreenScene.create(width = 1440, height = 800) {
+            Box(Modifier.width(viewport)) {
+                WithUiRenderer(LayoutRasterRenderer) {
+                    ComposeApplicationScreen(app, newLineKey, preferences, failures::add, { false })
+                }
+            }
+        }
+        fun assertDocked() {
+            val left = scene.layoutDescription("Left sidebar").boundsInWindow
+            val body = scene.layoutDescription("Session surface").boundsInWindow
+            val right = scene.layoutDescription("Right sidebar").boundsInWindow
+            assertTrue(left.width >= 220f && body.width >= 320f && right.width >= 220f)
+            assertTrue(left.right < body.left && body.right < right.left)
+            assertFalse(scene.hasDescription("Dismiss sidebar"))
+        }
+        try {
+            scene.settle { scene.hasText("project") && scene.hasDescription("Dismiss sidebar") }
+            val narrowBody = scene.layoutDescription("Session surface").boundsInWindow
+            val leftDrawer = scene.layoutDescription("Left sidebar").boundsInWindow
+            assertEquals(520f, narrowBody.width)
+            assertEquals(narrowBody.left, leftDrawer.left)
+            assertEquals(220f, leftDrawer.width)
+            assertTrue(leftDrawer.right < narrowBody.right)
+            assertFalse(scene.hasDescription("Resize left sidebar"))
+            assertFalse(scene.hasDescription("Right sidebar"))
+            scene.assertReadable("Sessions")
+            scene.assertReadable("project")
+
+            scene.clickDescription("History Index")
+            scene.settle { !scene.hasDescription("Left sidebar") && scene.hasDescription("Right sidebar") }
+            val rightDrawer = scene.layoutDescription("Right sidebar").boundsInWindow
+            assertEquals(narrowBody, scene.layoutDescription("Session surface").boundsInWindow)
+            assertEquals(narrowBody.right, rightDrawer.right)
+            assertEquals(220f, rightDrawer.width)
+            assertTrue(rightDrawer.left > narrowBody.left)
+            assertFalse(scene.hasDescription("Resize right sidebar"))
+            scene.assertReadable("History Index")
+            assertEquals(initial, preferences.state.value, "Switching drawers does not rewrite sidebar preferences")
+
+            scene.clickDescription("Collapse right sidebar")
+            scene.settle { !scene.hasDescription("Dismiss sidebar") }
+            assertFalse(scene.hasDescription("Left sidebar"), "Closing the drawer must uncover the session")
+            scene.clickDescription("History Index")
+            scene.settle { scene.hasDescription("Right sidebar") }
+            assertEquals(initial, preferences.state.value)
+
+            viewport = 800.dp
+            scene.settle { scene.hasDescription("Resize right sidebar") }
+            assertFalse(scene.hasDescription("Left sidebar"))
+            val singleBody = scene.layoutDescription("Session surface").boundsInWindow
+            assertTrue(singleBody.width >= 320f && singleBody.right < scene.layoutDescription("Right sidebar").boundsInWindow.left)
+
+            viewport = 900.dp
+            val docked = initial.copy(leftWidth = 40, rightWidth = 40)
+            preferences.state.value = docked
+            scene.settle { scene.hasDescription("Resize left sidebar") && scene.hasDescription("Resize right sidebar") }
+            assertDocked()
+            val body = scene.layoutDescription("Session surface").boundsInWindow
+            val tokens = scene.text("123t").boundsInWindow
+            val resume = scene.text("Resume").boundsInWindow
+            val settings = scene.text("Settings").boundsInWindow
+            val model = scene.layoutDescription("Runtime model: test-model max fast").boundsInWindow
+            val questions = scene.layoutDescription("Questions: ask user").boundsInWindow
+            val directory = scene.layoutDescription("Working directory: /opaque/project").boundsInWindow
+            assertEquals(resume.center.y, tokens.center.y, 1f)
+            assertEquals(resume.center.y, settings.center.y, 1f)
+            assertTrue(resume.right < settings.left && resume.bottom < model.top)
+            assertEquals(model.center.y, questions.center.y, 1f)
+            assertEquals(tokens.left, model.left)
+            assertTrue(model.right < questions.left)
+            assertTrue(directory.top >= questions.bottom || directory.left >= questions.right)
+            assertTrue(listOf(tokens, resume, settings, model, questions, directory).all {
+                it.width > 0f && it.height > 0f && it.left >= body.left && it.right <= body.right
+            })
+
+            viewport = 1440.dp
+            scene.settle { scene.layoutDescription("Session surface").boundsInWindow.width > body.width }
+            assertDocked()
+            val dockedWidth = scene.layoutDescription("Left sidebar").boundsInWindow.width
+            val start = scene.layoutDescription("Resize left sidebar").boundsInWindow.center
+            val end = start + Offset(48f, 0f)
+            scene.scene.sendPointerEvent(PointerEventType.Press, start,
+                buttons = PointerButtons(isPrimaryPressed = true), button = PointerButton.Primary)
+            scene.advance()
+            scene.scene.sendPointerEvent(PointerEventType.Move, end, buttons = PointerButtons(isPrimaryPressed = true))
+            scene.settle { scene.layoutDescription("Left sidebar").boundsInWindow.width > dockedWidth }
+            assertEquals(docked, preferences.state.value, "Drag preview must not commit")
+            scene.scene.sendPointerEvent(PointerEventType.Release, end, buttons = PointerButtons(), button = PointerButton.Primary)
+            scene.settle { preferences.state.value.leftWidth > docked.leftWidth }
+            assertEquals(docked.rightWidth, preferences.state.value.rightWidth)
+            assertDocked()
+            assertTrue(failures.isEmpty(), failures.toString())
+        } finally {
+            scene.close()
+            catalog.close()
+            agent.closeFixture()
+        }
+    } }
+
     test("NewSessionDraft grows from one to six lines and shrinks in the actual browser page") { runtimeScene { _, runtime, owner ->
         val agent = pageAgent("soft-wrap-draft", runtime, owner)
         val draft = object : NewSessionViewModel, AgentSettingsViewModel by agent {
@@ -83,6 +226,66 @@ val offscreenSessionLayoutTest by testSuite {
             finally { host.remove(); agent.closeFixture() }
         }
     } }
+}
+
+private fun OffscreenScene.layoutDescription(value: String) = nodes().first {
+    it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains(value) == true
+}
+
+private fun OffscreenScene.assertReadable(value: String) {
+    val node = text(value)
+    assertTrue(node.boundsInWindow.width > 0f)
+    val layouts = mutableListOf<TextLayoutResult>()
+    assertTrue(assertNotNull(node.config.getOrNull(SemanticsActions.GetTextLayoutResult)?.action)(layouts))
+    val layout = layouts.single()
+    assertFalse(
+        layout.hasVisualOverflow || layout.isLineEllipsized(0),
+        "$value must fit without truncation (bounds=${node.boundsInWindow}, size=${layout.size}, " +
+            "overflowW=${layout.didOverflowWidth}, overflowH=${layout.didOverflowHeight}, ellipsized=${layout.isLineEllipsized(0)})",
+    )
+}
+
+// Only the DOM editor leaf is replaced; the shell, groups and status bar use their production renderers.
+private object LayoutRasterRenderer : UiRenderer by BrowserUiRenderer {
+    @Composable
+    override fun UiEditor(
+        text: String, cursorOffset: Int, onChange: (String, Int) -> Long?,
+        onSubmit: (String, Int) -> Unit, label: String, enabled: Boolean, readOnly: Boolean,
+        autoFocus: Boolean, multiline: Boolean, maximumLines: Int, submitKey: SubmitKey, revision: Long?,
+    ) { Text(label) }
+}
+
+private object LayoutCatalog : SessionGroupReads, SessionGroupActions {
+    private val nonce = MutableStateFlow(1L)
+    override fun getSessionGroupsNonceFlow() = nonce
+    override fun getSessionGroupNonceFlow(cwd: String?) = nonce
+    override suspend fun listSessionGroups() = listOf(SessionGroupSummary("/opaque/project", 1L, null, false, true))
+    override suspend fun listSessionsInGroup(cwd: String?, includeArchived: Boolean, limit: Int?) =
+        SessionGroupPage(cwd, 1L, listOf(SessionCatalogEntry(1, "Saved session")), 0)
+    override suspend fun open(entry: SessionCatalogEntry): Unit = error("Unexpected open")
+    override suspend fun rename(entry: SessionCatalogEntry): Unit = error("Unexpected rename")
+    override suspend fun setArchived(entry: SessionCatalogEntry, archived: Boolean): Unit = error("Unexpected archive")
+    override suspend fun delete(entry: SessionCatalogEntry): Boolean = error("Unexpected delete")
+}
+
+private class LayoutSidebarPreferences(initial: SidebarSettings) : SidebarSettingsViewModel {
+    override val state = MutableStateFlow(initial)
+    override fun initializeViewport(columns: Int) = Unit
+    override suspend fun toggle(id: ToolWindowId) {
+        val current = state.value
+        state.value = when (id.side) {
+            ToolWindowSide.Left -> current.copy(activeLeft = id.takeUnless { it == current.activeLeft })
+            ToolWindowSide.Right -> current.copy(activeRight = id.takeUnless { it == current.activeRight })
+        }
+    }
+    override suspend fun collapse(side: ToolWindowSide) {
+        state.value = when (side) {
+            ToolWindowSide.Left -> state.value.copy(activeLeft = null)
+            ToolWindowSide.Right -> state.value.copy(activeRight = null)
+        }
+    }
+    override suspend fun resizeLeft(columns: Int) { state.value = state.value.copy(leftWidth = columns) }
+    override suspend fun resizeRight(columns: Int) { state.value = state.value.copy(rightWidth = columns) }
 }
 
 private fun sessionLayoutInput(host: HTMLElement): HTMLTextAreaElement? = js("""{

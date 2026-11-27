@@ -171,11 +171,11 @@ val offscreenGraphicalRootTest by testSuite {
             override val popup = MutableStateFlow<ApplicationPopupState>(ApplicationPopupState.Closed)
         }
         app.navigation.value = app.navigation.value.copy(selection = ApplicationTabSelection.SelectedTab(0))
-        val sidebars = RootSidebarPreferences()
-        var viewport by mutableStateOf(800)
+        val sidebars = RootSidebarPreferences(SidebarSettings(leftWidth = 30, rightWidth = 30))
+        var viewport by mutableStateOf(1400)
         val failures = mutableListOf<Throwable>()
         val newLineKey = MutableStateFlow(NewLineKey.Enter)
-        val scene = OffscreenScene.create {
+        val scene = OffscreenScene.create(width = 1400, height = 600) {
             Box(Modifier.width(viewport.dp).height(600.dp)) {
                 ComposeApplicationScreen(app, newLineKey, sidebars, failures::add, { false })
             }
@@ -190,15 +190,15 @@ val offscreenGraphicalRootTest by testSuite {
             }
             assertTrue(assertNotNull(resizeNode("left").config.getOrNull(SemanticsActions.RequestFocus)?.action).invoke())
             scene.key(Key.DirectionRight)
-            scene.settle { sidebars.state.value.leftWidth == 13 }
-            assertEquals(SessionSidebarSide.Left to 13, sidebars.resized.last())
+            scene.settle { sidebars.state.value.leftWidth == 31 }
+            assertEquals(SessionSidebarSide.Left to 31, sidebars.resized.last())
             assertTrue(assertNotNull(resizeNode("right").config.getOrNull(SemanticsActions.RequestFocus)?.action).invoke())
             scene.key(Key.DirectionLeft)
-            scene.settle { sidebars.state.value.rightWidth == 13 }
-            assertEquals(SessionSidebarSide.Right to 13, sidebars.resized.last())
+            scene.settle { sidebars.state.value.rightWidth == 31 }
+            assertEquals(SessionSidebarSide.Right to 31, sidebars.resized.last())
             val retainedResize = assertNotNull(resizeNode("left").config.getOrNull(SemanticsActions.SetProgress)?.action)
-            assertTrue(retainedResize(15f))
-            scene.settle { sidebars.state.value.leftWidth == 15 }
+            assertTrue(retainedResize(33f))
+            scene.settle { sidebars.state.value.leftWidth == 33 }
             assertFalse(retainedResize(Float.NaN))
             val before = sidebars.resized.toList()
             val beforeDrag = scene.descriptionBounds("Left sidebar").width
@@ -214,7 +214,7 @@ val offscreenGraphicalRootTest by testSuite {
             scene.settle { scene.hasText("Input") && resizeNode("left").config.getOrNull(SemanticsProperties.Disabled) != null }
             scene.scene.sendPointerEvent(PointerEventType.Release, start + Offset(48f, 0f),
                 buttons = PointerButtons(), button = PointerButton.Primary)
-            assertFalse(retainedResize(20f))
+            assertFalse(retainedResize(38f))
             assertEquals(before, sidebars.resized)
             assertEquals(beforeDrag, scene.descriptionBounds("Left sidebar").width, "Modal cancellation clears preview without committing.")
             app.popup.value = ApplicationPopupState.Closed
@@ -225,7 +225,7 @@ val offscreenGraphicalRootTest by testSuite {
             scene.settle { !scene.hasDescription("Left sidebar") && !scene.hasDescription("Right sidebar") }
             assertTrue(scene.railSelected("Sessions") && scene.railSelected("History Index"))
             assertEquals(original, sidebars.state.value)
-            viewport = 800
+            viewport = 1400
             scene.settle { scene.hasDescription("Left sidebar") && scene.descriptionBounds("Left sidebar").width == width }
             assertEquals(before, sidebars.resized)
             for ((side, rail, collapseLabel) in listOf(
@@ -265,15 +265,15 @@ val offscreenGraphicalRootTest by testSuite {
             }
         }
         app.navigation.value = app.navigation.value.copy(selection = ApplicationTabSelection.SelectedTab(0))
-        val sidebars = RootSidebarPreferences()
+        val sidebars = RootSidebarPreferences(SidebarSettings(leftWidth = 30, rightWidth = 30))
         val failures = mutableListOf<Throwable>()
         val newLineKey = MutableStateFlow(NewLineKey.ShiftEnter)
-        val scene = OffscreenScene.create {
+        val scene = OffscreenScene.create(width = 1400, height = 600) {
             ComposeApplicationScreen(app, newLineKey, sidebars, failures::add, { false })
         }
         try {
             scene.settle { scene.hasText("Loading Agent…") && sidebars.initialViewport != null }
-            assertTrue(assertNotNull(sidebars.initialViewport) in 20..400) // scene width is 800 physical pixels
+            assertTrue(assertNotNull(sidebars.initialViewport) in 20..400) // scene width is 1400 physical pixels
             scene.click("second")
             scene.settle { app.selected.singleOrNull() === second }
             scene.contextTabText("second")
@@ -290,9 +290,9 @@ val offscreenGraphicalRootTest by testSuite {
             scene.settle { sidebars.resized.isNotEmpty() }
             val columns = sidebars.resized.single().second
             assertEquals(SessionSidebarSide.Left, sidebars.resized.single().first)
-            assertTrue(columns in 13..24, "Expected columns near the original 12, not a raw pixel value: $columns")
+            assertTrue(columns in 31..42, "Expected columns near the original 30, not a raw pixel value: $columns")
             assertTrue(scene.descriptionBounds("Left sidebar").width > initial)
-            sidebars.state.value = sidebars.state.value.copy(leftWidth = 20)
+            sidebars.state.value = sidebars.state.value.copy(leftWidth = 46)
             scene.settle { scene.descriptionBounds("Left sidebar").width > initial * 1.4f }
             assertFalse(scene.hasDescription("Sidebar content right"))
             val rightWidth = scene.descriptionBounds("Right sidebar").width
@@ -328,16 +328,22 @@ val offscreenGraphicalRootTest by testSuite {
         }
         try {
             scene.settle { scene.hasText("Loading Agent…") }
-            scene.settle { scene.hasDescription("Left sidebar") && scene.hasDescription("Right sidebar") }
+            scene.settle { scene.hasDescription("Left sidebar") && scene.hasDescription("Dismiss sidebar") }
+            assertFalse(scene.hasDescription("Right sidebar"))
             val main = scene.descriptionBounds("Session surface")
             val left = scene.descriptionBounds("Left sidebar")
-            val right = scene.descriptionBounds("Right sidebar")
             assertTrue(main.width >= 150f && main.height > 0f)
-            assertTrue(left.width > 0 && right.width > 0)
-            assertTrue(left.right <= main.left && main.right <= right.left)
-            assertTrue(scene.descriptionBounds("Sessions").right <= left.left)
-            assertTrue(right.right <= scene.descriptionBounds("History Index").left)
+            assertTrue(left.width >= 220f)
+            assertEquals(main.left, left.left)
+            assertTrue(left.right <= main.right)
+            assertTrue(scene.descriptionBounds("Sessions").right <= main.left)
+            assertTrue(main.right <= scene.descriptionBounds("History Index").left)
             assertTrue(scene.descriptionBounds("History Index").right <= 320f)
+            scene.clickDescription("History Index")
+            scene.settle { scene.hasDescription("Right sidebar") && !scene.hasDescription("Left sidebar") }
+            val right = scene.descriptionBounds("Right sidebar")
+            assertTrue(right.width >= 220f)
+            assertEquals(main.right, right.right)
             assertTrue(failures.isEmpty())
             scene.frame()
         } finally { scene.close() }

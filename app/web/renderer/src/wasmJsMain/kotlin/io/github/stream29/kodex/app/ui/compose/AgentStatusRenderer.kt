@@ -11,6 +11,7 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.layoutId
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -36,7 +37,7 @@ internal fun rememberComposeAgentHistorySeparatorRenderer(): AgentHistorySeparat
 
 @Composable
 internal fun RuntimeConfigurationFields(menu: RuntimeConfigurationMenu, enabled: Boolean = true) {
-    RuntimeMenuButton("Runtime model", menu.modelLabel, menu.models, enabled, Modifier)
+    RuntimeMenuButton("Runtime model", menu.modelLabel, menu.models, enabled, Modifier.layoutId(StatusBarRuntimePairStart))
     RuntimeMenuButton("Questions", menu.modeLabel, menu.modes, enabled, Modifier)
 }
 

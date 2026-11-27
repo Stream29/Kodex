@@ -17,12 +17,34 @@ import io.github.stream29.kodex.app.sessioncatalog.DefaultSessionCatalogViewMode
 import io.github.stream29.kodex.app.sessioncatalog.contract.*
 import io.github.stream29.kodex.app.ui.UiText
 import io.github.stream29.kodex.app.ui.compose.rememberComposeSessionCatalogRenderer
+import io.github.stream29.kodex.app.ui.compose.rememberComposeSessionGroupsRenderer
+import io.github.stream29.kodex.cli.components.formatPopupTimestamp
 import io.github.stream29.kodex.cli.sessioncatalog.*
 import kotlinx.coroutines.*
+import kotlinx.datetime.TimeZone
+import kotlinx.datetime.toLocalDateTime
 import kotlin.test.*
 import kotlin.time.Instant
 
 val offscreenSessionCatalogTest by testSuite {
+    test("sidebar row formats the updated timestamp without raw ISO nanoseconds") { offscreenTest {
+        val timestamp = Instant.parse("2026-10-20T01:02:03.123456789Z")
+        val zone = TimeZone.currentSystemDefault()
+        val entry = SessionCatalogEntry(7, "Sidebar session", updatedAt = timestamp)
+        val scene = OffscreenScene.create(width = 480, height = 240) {
+            rememberComposeSessionGroupsRenderer().Panel(
+                listOf(SessionGroupRow.Entry(cwd = null, entry = entry, selected = false)),
+                false, {},
+                {}, {}, {}, {}, {}, {}, onOpen = {}, onContextMenu = { _, _ -> },
+            )
+        }
+        try {
+            scene.settle { scene.hasText("Sidebar session") }
+            assertTrue(scene.hasText("Updated: ${formatPopupTimestamp(timestamp, zone)}"))
+            assertFalse(scene.hasText("Updated: ${timestamp.toLocalDateTime(zone)}"))
+        } finally { scene.close() }
+    } }
+
     test("catalog directions naturally reach lazy rows and open their exact keyboard menu") { offscreenTest {
         val ports = CatalogPorts().apply { entries = List(40) { SessionCatalogEntry(it, "Natural row $it") } }
         withCatalogFixture(ports) { vm ->

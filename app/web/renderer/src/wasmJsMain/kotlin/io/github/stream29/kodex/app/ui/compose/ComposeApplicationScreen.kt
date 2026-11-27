@@ -1,6 +1,7 @@
 package io.github.stream29.kodex.app.ui.compose
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.rememberScrollState
@@ -30,6 +31,7 @@ import io.github.stream29.kodex.app.application.contract.*
 import io.github.stream29.kodex.app.history.contract.AgentHistoryViewModel
 import io.github.stream29.kodex.app.history.contract.HistoryStreamingItem
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupFocus
+import io.github.stream29.kodex.app.ui.UiEditorOverlay
 import io.github.stream29.kodex.app.ui.rememberUiEditorFocusHandle
 import io.github.stream29.kodex.cli.app.*
 import io.github.stream29.kodex.cli.historyindex.LocalHistoryIndexNavigation
@@ -122,10 +124,6 @@ private fun GraphicalApplication(
             focusRail(side)
         }
     }
-    fun toggle(id: ToolWindowId) {
-        clearToolWindowOverlay(id.side)
-        command { sidebarSettings.toggle(id) }
-    }
     val rightSide = SessionSidebarSide.Right
     val rightRenderer = rememberComposeSessionSidebarRenderer(
         showContentMenu = false,
@@ -159,54 +157,112 @@ private fun GraphicalApplication(
                     val viewportPixels = with(density) { maxWidth.toPx() }
                     val viewportColumns = (viewportPixels / columnPixels).toInt().coerceAtLeast(1)
                     LaunchedEffect(sidebarSettings, viewportColumns) { sidebarSettings.initializeViewport(viewportColumns) }
-                    val count = (if (leftExpanded) 1 else 0) + (if (rightExpanded) 1 else 0)
-                    val splitterPixels = with(density) { GraphicalSidebarSplitterWidth.toPx() }
-                    val minimumBody = minOf(with(density) { 320.dp.toPx() }, viewportPixels / 2f)
-                    val railsPixels = with(density) { (railWidth * 2f).toPx() }
-                    val sideBudget = (viewportPixels - railsPixels - minimumBody - count * splitterPixels).coerceAtLeast(0f)
-                    val sideLimit = if (count == 0) 0f else sideBudget / count
-                    val leftPixels = if (leftExpanded) {
-                        (leftPreview.value ?: configuration.leftWidth * columnPixels).coerceIn(0f, sideLimit)
+                    val panelSpace = with(density) { maxWidth.roundToPx() - 2 * railWidth.roundToPx() }
+                    val dockBudget = panelSpace - with(density) { MinimumGraphicalBodyWidth.roundToPx() }
+                    val splitterPixels = with(density) { GraphicalSidebarSplitterWidth.roundToPx() }
+                    val minimumSidebar = with(density) { MinimumGraphicalSidebarWidth.roundToPx() }
+                    val dockBoth = dockBudget >= 2 * (minimumSidebar + splitterPixels)
+                    val dockSingle = dockBudget >= minimumSidebar + splitterPixels
+                    val canShowPanel = panelSpace >= minimumSidebar
+                    var preferredNarrowSide by remember(dockBoth) { mutableStateOf<ToolWindowSide?>(null) }
+                    val narrowSide = when (preferredNarrowSide) {
+                        ToolWindowSide.Left -> ToolWindowSide.Left.takeIf { leftExpanded }
+                        ToolWindowSide.Right -> ToolWindowSide.Right.takeIf { rightExpanded }
+                        null -> when {
+                            leftExpanded -> ToolWindowSide.Left
+                            rightExpanded -> ToolWindowSide.Right
+                            else -> null
+                        }
+                    }
+                    val leftShown = canShowPanel && leftExpanded && (dockBoth || narrowSide == ToolWindowSide.Left)
+                    val rightShown = canShowPanel && rightExpanded && (dockBoth || narrowSide == ToolWindowSide.Right)
+                    val drawerSide = narrowSide.takeIf { canShowPanel && !dockSingle }
+                    val dockCount = (if (leftShown) 1 else 0) + (if (rightShown) 1 else 0)
+                    val sideLimit = if (dockCount > 0 && drawerSide == null) {
+                        ((dockBudget - dockCount * splitterPixels) / dockCount).toFloat()
                     } else 0f
-                    val rightPixels = if (rightExpanded) {
-                        (rightPreview.value ?: configuration.rightWidth * columnPixels).coerceIn(0f, sideLimit)
-                    } else 0f
-                    Row(Modifier.fillMaxSize()) {
-                        ComposeToolWindowRail(
-                            ToolWindowSide.Left, configuration.activeLeft, ::toggle,
-                            Modifier.width(railWidth).focusRequester(leftRailFocus),
-                        )
-                        if (leftPixels > 0f) {
-                            Box(Modifier.width(with(density) { leftPixels.toDp() }).fillMaxHeight()
-                                .semantics { contentDescription = "Left sidebar" }) {
-                                val catalog = viewModel.sessionCatalog
-                                if (catalog != null) {
-                                    val focus = frame.selectedAgent?.let { agent ->
-                                        val cwd = agent.settings.collectAsState().value.cwd.toString()
-                                        frame.navigation.selectedTab?.let { SessionGroupFocus(cwd, it.agentId) }
-                                    }
-                                    SessionGroupsContent(
-                                        catalog, focus, rememberComposeSessionGroupsRenderer(),
-                                        onNewInGroup = { group ->
-                                            overlays.clear()
-                                            if (group == null) viewModel.selectNewSession()
-                                            else viewModel.selectNewSessionInDirectory(Path(group))
-                                        },
-                                        onCollapse = { collapse(ToolWindowSide.Left) },
-                                        onFailure = onOperationFailure,
-                                    )
-                                } else {
-                                    Row(
-                                        Modifier.fillMaxWidth().padding(horizontal = 4.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                    ) {
-                                        Text("Sessions unavailable", Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
-                                        ToolWindowIconButton("Collapse Sessions", ToolWindowIcon.Collapse, { collapse(ToolWindowSide.Left) })
-                                    }
+                    fun dockWidth(columns: Int, preview: Float?): Float =
+                        (preview ?: columns * columnPixels).coerceIn(minimumSidebar.toFloat(), sideLimit)
+
+                    fun toggle(id: ToolWindowId) {
+                        val configured = if (id.side == ToolWindowSide.Left) configuration.activeLeft else configuration.activeRight
+                        val shown = if (id.side == ToolWindowSide.Left) leftShown else rightShown
+                        if (!dockBoth) {
+                            preferredNarrowSide = id.side
+                            if (id.side == ToolWindowSide.Left && !shown) clearToolWindowOverlay(ToolWindowSide.Right)
+                        }
+                        // Selecting the suppressed side reveals it without changing either saved selection.
+                        if (canShowPanel && !shown && id == configured) return
+                        clearToolWindowOverlay(id.side)
+                        command { sidebarSettings.toggle(id) }
+                    }
+                    fun collapsePanel(side: ToolWindowSide) {
+                        if (!dockBoth) preferredNarrowSide = side
+                        collapse(side)
+                    }
+                    val leftPanel: @Composable (Modifier) -> Unit = { modifier ->
+                        Box(modifier.semantics { contentDescription = "Left sidebar" }) {
+                            val catalog = viewModel.sessionCatalog
+                            if (catalog != null) {
+                                val focus = frame.selectedAgent?.let { agent ->
+                                    val cwd = agent.settings.collectAsState().value.cwd.toString()
+                                    frame.navigation.selectedTab?.let { SessionGroupFocus(cwd, it.agentId) }
+                                }
+                                SessionGroupsContent(
+                                    catalog, focus, rememberComposeSessionGroupsRenderer(),
+                                    onNewInGroup = { group ->
+                                        overlays.clear()
+                                        if (group == null) viewModel.selectNewSession()
+                                        else viewModel.selectNewSessionInDirectory(Path(group))
+                                    },
+                                    onCollapse = { collapsePanel(ToolWindowSide.Left) },
+                                    onFailure = onOperationFailure,
+                                )
+                            } else {
+                                Row(
+                                    Modifier.fillMaxWidth().padding(horizontal = 4.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Text("Sessions unavailable", Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
+                                    ToolWindowIconButton("Collapse Sessions", ToolWindowIcon.Collapse, { collapsePanel(ToolWindowSide.Left) })
                                 }
                             }
+                        }
+                    }
+                    val rightPanel: @Composable (Modifier) -> Unit = { modifier ->
+                        DisposableEffect(Unit) { rightMounted = true; onDispose { rightMounted = false } }
+                        Box(modifier.semantics { contentDescription = "Right sidebar" }) {
+                            val onCollapse = { collapsePanel(ToolWindowSide.Right) }
+                            if (frame.selectedAgent == null) {
+                                val label = if (rightContent == SidebarContent.HistoryIndex) "History Index" else "Terminal sessions"
+                                rightRenderer.Frame(rightSide, { rightRenderer.Header(rightSide, rightContent, label, onCollapse) }) {
+                                    Text(
+                                        "Select an Agent to use this tool window.", Modifier.padding(8.dp),
+                                        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                            } else {
+                                SessionSidebarContent(rightSide, rightContent, frame.selectedAgent, rightRenderer, onCollapse)
+                            }
+                        }
+                    }
+                    Row(Modifier.fillMaxSize().onKeyEvent { event ->
+                        if (drawerSide != null && frame.popup == ApplicationPopupState.Closed && overlays.menu == null &&
+                            event.type == KeyEventType.KeyDown && event.key == Key.Escape
+                        ) {
+                            collapsePanel(drawerSide)
+                            true
+                        } else false
+                    }) {
+                        ComposeToolWindowRail(
+                            ToolWindowSide.Left, configuration.activeLeft.takeIf { leftShown || !canShowPanel }, ::toggle,
+                            Modifier.width(railWidth).focusRequester(leftRailFocus),
+                        )
+                        if (leftShown && drawerSide == null) {
+                            val leftPixels = dockWidth(configuration.leftWidth, leftPreview.value)
+                            leftPanel(Modifier.width(with(density) { leftPixels.toDp() }).fillMaxHeight())
                             GraphicalSidebarSplitter(
-                                SessionSidebarSide.Left, leftPixels, sideLimit, columnPixels, leftPreview,
+                                SessionSidebarSide.Left, leftPixels, minimumSidebar.toFloat(), sideLimit, columnPixels, leftPreview,
                                 enabled = frame.popup == ApplicationPopupState.Closed,
                             ) { columns -> command { sidebarSettings.resizeLeft(columns) } }
                         }
@@ -286,31 +342,39 @@ private fun GraphicalApplication(
                                     }, status = { Text(it, Modifier.padding(16.dp)) })
                                 },
                             )
-                        }
-                        if (rightPixels > 0f) {
-                            DisposableEffect(Unit) { rightMounted = true; onDispose { rightMounted = false } }
-                            GraphicalSidebarSplitter(
-                                SessionSidebarSide.Right, rightPixels, sideLimit, columnPixels, rightPreview,
-                                enabled = frame.popup == ApplicationPopupState.Closed,
-                            ) { columns -> command { sidebarSettings.resizeRight(columns) } }
-                            Box(Modifier.width(with(density) { rightPixels.toDp() }).fillMaxHeight()
-                                .semantics { contentDescription = "Right sidebar" }) {
-                                val onCollapse = { collapse(ToolWindowSide.Right) }
-                                if (frame.selectedAgent == null) {
-                                    val label = if (rightContent == SidebarContent.HistoryIndex) "History Index" else "Terminal sessions"
-                                    rightRenderer.Frame(rightSide, { rightRenderer.Header(rightSide, rightContent, label, onCollapse) }) {
-                                        Text(
-                                            "Select an Agent to use this tool window.", Modifier.padding(8.dp),
-                                            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        )
+                            if (drawerSide != null) {
+                                val isLeft = drawerSide == ToolWindowSide.Left
+                                val columns = if (isLeft) configuration.leftWidth else configuration.rightWidth
+                                val maxDrawerWidth = with(density) { MaximumGraphicalDrawerWidth.roundToPx() }
+                                val drawerWidth = (columns * columnPixels)
+                                    .coerceIn(minimumSidebar.toFloat(), minOf(panelSpace, maxDrawerWidth).toFloat())
+                                UiEditorOverlay {
+                                    Box(
+                                        Modifier.matchParentSize().background(MaterialTheme.colorScheme.scrim.copy(alpha = 0.25f))
+                                            .clickable(onClickLabel = "Dismiss sidebar") { collapsePanel(drawerSide) }
+                                            .semantics { contentDescription = "Dismiss sidebar" },
+                                    )
+                                    Surface(
+                                        Modifier.align(if (isLeft) Alignment.CenterStart else Alignment.CenterEnd)
+                                            .width(with(density) { drawerWidth.toDp() }).fillMaxHeight(),
+                                        color = MaterialTheme.colorScheme.surfaceContainer,
+                                    ) {
+                                        val panel = if (isLeft) leftPanel else rightPanel
+                                        panel(Modifier.fillMaxSize())
                                     }
-                                } else {
-                                    SessionSidebarContent(rightSide, rightContent, frame.selectedAgent, rightRenderer, onCollapse)
                                 }
                             }
                         }
+                        if (rightShown && drawerSide == null) {
+                            val rightPixels = dockWidth(configuration.rightWidth, rightPreview.value)
+                            GraphicalSidebarSplitter(
+                                SessionSidebarSide.Right, rightPixels, minimumSidebar.toFloat(), sideLimit, columnPixels, rightPreview,
+                                enabled = frame.popup == ApplicationPopupState.Closed,
+                            ) { columns -> command { sidebarSettings.resizeRight(columns) } }
+                            rightPanel(Modifier.width(with(density) { rightPixels.toDp() }).fillMaxHeight())
+                        }
                         ComposeToolWindowRail(
-                            ToolWindowSide.Right, configuration.activeRight, ::toggle,
+                            ToolWindowSide.Right, configuration.activeRight.takeIf { rightShown || !canShowPanel }, ::toggle,
                             Modifier.width(railWidth).focusRequester(rightRailFocus),
                         )
                     }
@@ -379,10 +443,11 @@ private fun GraphicalApplication(
 
 @Composable
 private fun GraphicalSidebarSplitter(
-    side: SessionSidebarSide, widthPixels: Float, maximumPixels: Float, columnPixels: Float,
+    side: SessionSidebarSide, widthPixels: Float, minimumPixels: Float, maximumPixels: Float, columnPixels: Float,
     preview: MutableState<Float?>, enabled: Boolean, onCommit: (Int) -> Unit,
 ) {
     val width by rememberUpdatedState(widthPixels)
+    val minimum by rememberUpdatedState(minimumPixels)
     val maximum by rememberUpdatedState(maximumPixels)
     val unit by rememberUpdatedState(columnPixels)
     val commit by rememberUpdatedState(onCommit)
@@ -390,13 +455,15 @@ private fun GraphicalSidebarSplitter(
     var focused by remember { mutableStateOf(false) }
     fun resize(columns: Int): Boolean {
         if (!admitted || unit <= 0f || maximum <= 0f) return false
-        val limit = (maximum / unit).toInt().coerceAtLeast(MinimumSidebarWidthColumns)
+        val lower = (minimum / unit).roundToInt().coerceAtLeast(MinimumSidebarWidthColumns)
+        val limit = (maximum / unit).toInt().coerceAtLeast(lower)
         preview.value = null
-        commit(columns.coerceIn(MinimumSidebarWidthColumns, limit))
+        commit(columns.coerceIn(lower, limit))
         return true
     }
     val columns = (widthPixels / columnPixels).roundToInt()
-    val maximumColumns = (maximumPixels / columnPixels).toInt().coerceAtLeast(MinimumSidebarWidthColumns)
+    val minimumColumns = (minimumPixels / columnPixels).roundToInt().coerceAtLeast(MinimumSidebarWidthColumns)
+    val maximumColumns = (maximumPixels / columnPixels).toInt().coerceAtLeast(minimumColumns)
     LaunchedEffect(enabled) { if (!enabled) preview.value = null }
     DisposableEffect(preview) { onDispose { preview.value = null } }
     Box(
@@ -406,8 +473,8 @@ private fun GraphicalSidebarSplitter(
                 contentDescription = "Resize ${side.name.lowercase()} sidebar"
                 stateDescription = "$columns columns"
                 progressBarRangeInfo = ProgressBarRangeInfo(
-                    columns.coerceIn(MinimumSidebarWidthColumns, maximumColumns).toFloat(),
-                    MinimumSidebarWidthColumns.toFloat()..maximumColumns.toFloat(),
+                    columns.coerceIn(minimumColumns, maximumColumns).toFloat(),
+                    minimumColumns.toFloat()..maximumColumns.toFloat(),
                 )
                 if (!enabled) disabled()
                 setProgress { if (it.isFinite()) resize(it.roundToInt()) else false }
@@ -428,14 +495,14 @@ private fun GraphicalSidebarSplitter(
                     onDragStart = { preview.value = width },
                     onDragCancel = { preview.value = null },
                     onDragEnd = {
-                        val pixels = (preview.value ?: width).coerceIn(0f, maximum)
+                        val pixels = (preview.value ?: width).coerceIn(minimum, maximum)
                         preview.value = null
                         resize((pixels / unit).roundToInt())
                     },
                 ) { change, delta ->
                     change.consume()
                     val direction = if (side == SessionSidebarSide.Left) 1 else -1
-                    preview.value = ((preview.value ?: width) + direction * delta).coerceIn(0f, maximum)
+                    preview.value = ((preview.value ?: width) + direction * delta).coerceIn(minimum, maximum)
                 }
             },
     ) {
@@ -452,4 +519,7 @@ private class GraphicalRootOwnerKey(private val owner: Any?) {
 }
 
 private val GraphicalSidebarSplitterWidth = 8.dp
+private val MinimumGraphicalBodyWidth = 320.dp
+private val MinimumGraphicalSidebarWidth = 220.dp
+private val MaximumGraphicalDrawerWidth = 320.dp
 internal val LocalGraphicalHostCapabilities = staticCompositionLocalOf { SettingsHostCapabilities() }

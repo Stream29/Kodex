@@ -60,6 +60,40 @@ val historyIndexComponentTest by testSuite(compartment = { TestCompartment.RealT
         }
     }
 
+    test("summaries strip common Markdown without changing detail text") {
+        val cases = listOf(
+            "**bold** __strong__ *italic* _emphasis_ ***both***" to "bold strong italic emphasis both",
+            "Use **`agent_commits`** and `` `literal` ``." to "Use agent_commits and `literal`.",
+            "Read [**the guide**](https://example.com/Guide_(API))." to "Read the guide.",
+            "## Heading\r\n\r\n> Quote\r\n> - Nested   item\r\n* Bullet\r\n1. Numbered" to
+                "Heading Quote Nested item Bullet Numbered",
+            """
+                ```kotlin
+                # literal comment
+                println("**agent_commits**")
+                ```
+                **Done**
+            """.trimIndent() to """# literal comment println("**agent_commits**") Done""",
+            "```\n```" to "[empty]",
+            "agent_commits foo_bar_baz value__with__underscores _private" to
+                "agent_commits foo_bar_baz value__with__underscores _private",
+            "Keep #42, 3.14, -5, a * b, x > y, [image], \\*escaped\\*, and *unclosed." to
+                "Keep #42, 3.14, -5, a * b, x > y, [image], \\*escaped\\*, and *unclosed.",
+            "Use `*literal*` and `[x](y)`." to "Use *literal* and [x](y).",
+        )
+        val deps = IndexPorts(production = false)
+        cases.forEachIndexed { index, (source, _) -> deps.timeline.values[index + 1] = message(source) }
+        deps.latestIndex.value = cases.size
+        withIndex(deps) { vm ->
+            val window = vm.awaitWindow { it.indexes == (1..cases.size).toList() }
+            cases.forEachIndexed { index, (source, expected) ->
+                val entry = assertNotNull(window.entryAtOrNull(index + 1))
+                assertEquals(expected, entry.summary, source)
+                assertEquals(source, entry.detail.content)
+            }
+        }
+    }
+
     test("external equal boundary rescans local fallback and production without inventing nonce") {
         for (production in listOf(false, true)) {
             val deps = IndexPorts(production)

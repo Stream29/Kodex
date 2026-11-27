@@ -381,5 +381,43 @@ private fun StablePlanUpdate.toPlanDetail(): String = buildList {
     }
 }.joinToString("\n").toDetail()
 
-private fun String.toSummary(): String = trim().replace(Regex("\\s+"), " ").ifEmpty { "[empty]" }
+private val SummaryWhitespace = Regex("""\s+""")
+private val SummaryBlockPrefixes = Regex("""^[ \t]*(?:(?:#{1,6}|>|[-+*]|[0-9]{1,9}[.)])[ \t]+)+""")
+private val SummaryFenceStart = Regex("""[ \t]*(`{3,}|~{3,})[^`~]*""")
+private val SummaryInlineMarkup = Regex(
+    // Capture the readable text in group 2 (code), 3 (link), or 5 (emphasis).
+    """(?<![\\`])(`+)(?!`)(.*?)(?<!`)\1(?!`)""" +
+        """|(?<!\\)\[([^\[\]]+)\]\([^()\s]*(?:\([^()\s]*\)[^()\s]*)*\)""" +
+        """|(?<![\p{L}\p{N}_*\\])(\*{1,3}|_{1,3})(?![\s*_])(.+?)(?<![\s\\])\4(?![\p{L}\p{N}_*])""",
+)
+
+private fun String.stripSummaryInlineMarkup(): String = SummaryInlineMarkup.replace(this) { match ->
+    // Code is literal; link labels and emphasis can contain more inline markup.
+    match.groups[2]?.value?.trim()
+        ?: match.groupValues[3].ifEmpty { match.groupValues[5] }.stripSummaryInlineMarkup()
+}
+
+private fun String.toSummary(): String {
+    val plainText = buildString {
+        var fence: String? = null
+        for (line in this@toSummary.lineSequence()) {
+            val openFence = fence
+            if (openFence != null) {
+                val trimmed = line.trim()
+                if (trimmed.length >= openFence.length && trimmed.all { it == openFence.first() }) {
+                    fence = null
+                    continue
+                }
+                append(line)
+            } else {
+                fence = SummaryFenceStart.matchEntire(line)?.groupValues?.get(1)
+                if (fence != null) continue
+                append(line.replaceFirst(SummaryBlockPrefixes, "").stripSummaryInlineMarkup())
+            }
+            append(' ')
+        }
+    }
+    return plainText.trim().replace(SummaryWhitespace, " ").ifEmpty { "[empty]" }
+}
+
 private fun String.toDetail(): String = trim().ifEmpty { "[empty]" }

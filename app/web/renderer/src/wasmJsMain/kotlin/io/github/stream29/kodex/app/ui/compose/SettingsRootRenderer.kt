@@ -74,18 +74,20 @@ private class ComposeSettingsRoot(
         }
         ComposeDialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
             Surface(
-                Modifier.padding(12.dp).widthIn(max = 1040.dp).fillMaxWidth().heightIn(max = 780.dp),
+                Modifier.padding(12.dp).widthIn(max = 1040.dp).fillMaxWidth()
+                    .heightIn(max = 780.dp).fillMaxHeight().semantics { paneTitle = "Settings" },
                 shape = RoundedCornerShape(4.dp), color = MaterialTheme.colorScheme.surfaceContainerLow,
             ) {
                 Column(
-                    Modifier.fillMaxWidth().onPreviewKeyEvent { navigationFocused && pageKey(it) }.onKeyEvent(::pageKey),
+                    Modifier.fillMaxSize().onPreviewKeyEvent { navigationFocused && pageKey(it) }.onKeyEvent(::pageKey),
                 ) {
                     Box(Modifier.padding(12.dp)) {
                         Text("Settings", style = MaterialTheme.typography.titleLarge)
                     }
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                    BoxWithConstraints(Modifier.fillMaxWidth().weight(1f, fill = false)) {
-                        val wide = maxWidth >= 720.dp
+                    BoxWithConstraints(Modifier.fillMaxWidth().weight(1f)) {
+                        // A short viewport also needs horizontal tabs to avoid vertical navigation shifts.
+                        val wide = maxWidth >= 720.dp && maxHeight >= 360.dp
                         @Composable fun Navigation() {
                             navigation.forEach { entry ->
                                 key(entry.page) {
@@ -111,10 +113,10 @@ private class ComposeSettingsRoot(
                                 }
                             }
                         }
-                        @Composable fun Page() {
+                        @Composable fun Page(modifier: Modifier) {
                             key(selectedPage) {
                                 Column(
-                                    Modifier.fillMaxWidth().semantics { contentDescription = "Settings content ${selectedPage.name}" }
+                                    modifier.fillMaxWidth().semantics { contentDescription = "Settings content ${selectedPage.name}" }
                                         .onSizeChanged { pageHeight = it.height.coerceAtLeast(1) }
                                         .verticalScroll(pageScroll).padding(12.dp),
                                     verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -122,22 +124,22 @@ private class ComposeSettingsRoot(
                             }
                         }
                         if (wide) {
-                            Row(Modifier.fillMaxWidth()) {
+                            Row(Modifier.fillMaxSize()) {
                                 Column(
                                     Modifier.width(192.dp).verticalScroll(rememberScrollState()).padding(8.dp)
                                         .onFocusChanged { navigationFocused = it.hasFocus }.focusGroup(),
                                     verticalArrangement = Arrangement.spacedBy(2.dp),
                                 ) { Navigation() }
-                                Box(Modifier.weight(1f)) { Page() }
+                                Page(Modifier.weight(1f).fillMaxHeight())
                             }
                         } else {
-                            Column {
+                            Column(Modifier.fillMaxSize()) {
                                 Row(
                                     Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 8.dp)
                                         .onFocusChanged { navigationFocused = it.hasFocus }.focusGroup(),
                                     horizontalArrangement = Arrangement.spacedBy(2.dp),
                                 ) { Navigation() }
-                                Box(Modifier.weight(1f, fill = false)) { Page() }
+                                Page(Modifier.weight(1f))
                             }
                         }
                     }
