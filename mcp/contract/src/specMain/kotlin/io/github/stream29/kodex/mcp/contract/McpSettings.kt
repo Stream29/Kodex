@@ -4,6 +4,7 @@ import io.github.stream29.kodex.utils.kotlinxioserialization.PathAsStringSeriali
 import kotlinx.io.files.Path
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlin.jvm.JvmInline
 
 /** Settings required to maintain the application-wide MCP server set. */
 public interface McpSettings {
@@ -17,6 +18,7 @@ public interface McpSettings {
  * the dedicated type prevents data-class, collection, and exception rendering
  * from accidentally printing credentials.
  */
+@JvmInline
 @Serializable
 public value class McpSecret(
     public val value: String,

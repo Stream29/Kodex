@@ -2,6 +2,7 @@ plugins {
     id("kodex.spec-api-module")
     id("kodex.kmp-spec-impl")
     id("kodex.kmp-host")
+    id("kodex.kmp-jvm")
     id("kodex.kmp-tests")
 }
 
@@ -15,6 +16,9 @@ kotlin {
         }
         mingwX64Main.dependencies {
             api(libs.bundles.ktor.client.mingw.engines)
+        }
+        jvmMain.dependencies {
+            api(libs.ktor.client.cio)
         }
     }
 }

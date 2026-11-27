@@ -1,3 +1,5 @@
+@file:kotlin.jvm.JvmName("McpDraftConfigurationImplKt")
+
 package io.github.stream29.kodex.mcp.contract
 
 public actual fun McpServerDraft.validatedName(): String = serverName.trim().also {

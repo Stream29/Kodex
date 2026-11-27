@@ -31,6 +31,10 @@ internal fun KotlinMultiplatformExtension.configureDesktopTargets() {
     }
 }
 
+internal fun KotlinMultiplatformExtension.configureJvmBackendTarget() {
+    jvm()
+}
+
 @OptIn(org.jetbrains.kotlin.gradle.ExperimentalWasmDsl::class)
 internal fun KotlinMultiplatformExtension.configureFrontendTargets() {
     configureDesktopTargets()
