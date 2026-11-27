@@ -6,7 +6,7 @@ import kotlin.test.assertNotEquals
 
 val backendProtocolTest by testSuite {
     test("Session grouping advances only the business checkpoint and keeps management protocol one") {
-        assertEquals("0.7.8", BackendBusinessProtocol)
+        assertEquals("0.7.9", BackendBusinessProtocol)
         assertNotEquals("0.7.7", BackendBusinessProtocol)
         assertNotEquals("0.7.6", BackendBusinessProtocol)
         assertNotEquals("0.7.5", BackendBusinessProtocol)

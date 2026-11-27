@@ -42,6 +42,8 @@ private class ComposeSessionGroupsRenderer(private val restoration: RowMenuFocus
     @Composable
     override fun Panel(
         rows: List<SessionGroupRow>,
+        showArchivedDirectories: Boolean,
+        onToggleArchivedDirectories: () -> Unit,
         onRefresh: () -> Unit,
         onCollapse: () -> Unit,
         onToggleGroup: (String?) -> Unit,
@@ -63,6 +65,10 @@ private class ComposeSessionGroupsRenderer(private val restoration: RowMenuFocus
                     color = colors.onSurface, style = MaterialTheme.typography.titleSmall,
                     maxLines = 1, overflow = TextOverflow.Ellipsis,
                 )
+                SessionArchiveOptions(
+                    "Sessions options", "Show archived directories", showArchivedDirectories,
+                    fallback, restoration, onToggleArchivedDirectories,
+                )
                 ToolWindowIconButton("Refresh sessions", ToolWindowIcon.Refresh, onRefresh, Modifier.focusRequester(fallback))
                 ToolWindowIconButton("Collapse Sessions", ToolWindowIcon.Collapse, onCollapse)
             }
@@ -76,6 +82,7 @@ private class ComposeSessionGroupsRenderer(private val restoration: RowMenuFocus
                     when (row) {
                         SessionGroupRow.Loading -> CatalogListNotice("Loading sessions…")
                         SessionGroupRow.Empty -> CatalogListNotice("No persisted sessions")
+                        SessionGroupRow.OnlyArchived -> CatalogListNotice("No unarchived sessions")
                         is SessionGroupRow.LoadingEntries -> Box(Modifier.padding(start = 16.dp)) {
                             CatalogListNotice("Loading sessions…")
                         }
@@ -134,15 +141,6 @@ private fun SessionGroupHeader(
 ) {
     val colors = MaterialTheme.colorScheme
     val fullPath = header.cwd ?: header.title
-    val optionsFocus = remember { FocusRequester() }
-    var bounds by remember { mutableStateOf<Rect?>(null) }
-    var opening by remember { mutableStateOf<Any?>(null) }
-    DisposableEffect(Unit) {
-        onDispose {
-            bounds = null
-            opening = null
-        }
-    }
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
         Box(Modifier.weight(1f)) {
             ToolWindowTooltip(fullPath) {
@@ -171,12 +169,12 @@ private fun SessionGroupHeader(
                     }
                     Column(Modifier.weight(1f)) {
                         Text(
-                            header.title, style = MaterialTheme.typography.labelLarge,
+                            header.title, Modifier.fillMaxWidth(), style = MaterialTheme.typography.labelLarge,
                             maxLines = 1, overflow = TextOverflow.Ellipsis,
                         )
                         header.subtitle?.let {
                             Text(
-                                it, color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodySmall,
+                                it, Modifier.fillMaxWidth(), color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodySmall,
                                 maxLines = 1, overflow = TextOverflow.Ellipsis,
                             )
                         }
@@ -185,15 +183,40 @@ private fun SessionGroupHeader(
             }
         }
         ToolWindowIconButton("New session in $fullPath", ToolWindowIcon.New, { onNewInGroup(header.cwd) })
-        ToolWindowIconButton(
-            "Options for $fullPath", ToolWindowIcon.Options,
-            onClick = {
-                try { optionsFocus.requestFocus() } catch (_: IllegalStateException) { }
-                opening = Any()
-            },
-            modifier = Modifier.focusRequester(optionsFocus).onGloballyPositioned { bounds = it.boundsInWindow() },
-        )
+        if (header.canToggleArchived) {
+            SessionArchiveOptions("Options for $fullPath", "Show archived", header.showArchived, fallback, restoration) {
+                onToggleArchived(header.cwd)
+            }
+        }
     }
+}
+
+@Composable
+private fun SessionArchiveOptions(
+    description: String,
+    label: String,
+    checked: Boolean,
+    fallback: FocusRequester,
+    restoration: RowMenuFocusRestoration,
+    onToggle: () -> Unit,
+) {
+    val optionsFocus = remember { FocusRequester() }
+    var bounds by remember { mutableStateOf<Rect?>(null) }
+    var opening by remember { mutableStateOf<Any?>(null) }
+    DisposableEffect(Unit) {
+        onDispose {
+            bounds = null
+            opening = null
+        }
+    }
+    ToolWindowIconButton(
+        description, ToolWindowIcon.Options,
+        onClick = {
+            try { optionsFocus.requestFocus() } catch (_: IllegalStateException) { }
+            opening = Any()
+        },
+        modifier = Modifier.focusRequester(optionsFocus).onGloballyPositioned { bounds = it.boundsInWindow() },
+    )
     opening?.let { request ->
         fun isPlaced() = bounds?.let { it.width > 0 && it.height > 0 } == true
         fun dismiss() { if (opening === request) opening = null }
@@ -206,16 +229,16 @@ private fun SessionGroupHeader(
                     onClick = {
                         if (opening === request && isPlaced()) {
                             dismiss()
-                            onToggleArchived(header.cwd)
+                            onToggle()
                         }
                     },
                     modifier = Modifier.fillMaxWidth().focusRequester(first).semantics {
                         role = Role.Checkbox
-                        toggleableState = if (header.showArchived) ToggleableState.On else ToggleableState.Off
+                        toggleableState = if (checked) ToggleableState.On else ToggleableState.Off
                     },
                 ) {
-                    Text("Show archived", Modifier.weight(1f))
-                    if (header.showArchived) Icon(ToolWindowIcon.Check.vector, contentDescription = null)
+                    Text(label, Modifier.weight(1f))
+                    if (checked) Icon(ToolWindowIcon.Check.vector, contentDescription = null)
                 }
             }
         }
@@ -227,6 +250,7 @@ private fun SessionGroupRow.lazyKey(): String {
     return when (this) {
         SessionGroupRow.Loading -> "loading"
         SessionGroupRow.Empty -> "empty"
+        SessionGroupRow.OnlyArchived -> "onlyArchived"
         is SessionGroupRow.Header -> "header:${groupKey(cwd)}"
         is SessionGroupRow.LoadingEntries -> "loadingEntries:${groupKey(cwd)}"
         is SessionGroupRow.Limit -> "limit:${groupKey(cwd)}"

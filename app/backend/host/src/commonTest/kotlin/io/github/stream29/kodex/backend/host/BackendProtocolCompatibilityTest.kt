@@ -22,12 +22,12 @@ import kotlin.test.assertTrue
 val backendProtocolCompatibilityTest by testSuite(compartment = { TestCompartment.RealTime }) {
     test("old business checkpoints are refused without stopping or replacing the locked backend") {
         withHost { home, endpoint, backend ->
-            assertEquals("0.7.8", endpoint.businessProtocol)
+            assertEquals("0.7.9", endpoint.businessProtocol)
             assertEquals(1, endpoint.controlProtocol)
             val record = Path(home, ".locks", "backend", "connection.json")
             val originalRecord = SystemCoroutineFileSystem.readString(record)
             try {
-                for (oldProtocol in listOf("0.7.4", "0.7.5", "0.7.7")) {
+                for (oldProtocol in listOf("0.7.4", "0.7.5", "0.7.7", "0.7.8")) {
                     val obsolete = BackendEndpoint(
                         endpoint.instanceId, endpoint.pid, endpoint.port, endpoint.password,
                         endpoint.applicationVersion, businessProtocol = oldProtocol,

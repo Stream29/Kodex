@@ -27,6 +27,7 @@ public data class StoredSessionGroup(
     public val groupNonce: Long,
     public val latestUpdatedAt: Instant?,
     public val hasRunning: Boolean,
+    public val hasUnarchived: Boolean,
 )
 
 public data class StoredSessionGroupPage(

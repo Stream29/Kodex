@@ -246,7 +246,7 @@ public actual class SqliteKodexSessionRepository internal constructor(
         requireOpen()
         val running = runningGroupsLocked().values.toSet()
         connection.readSessionGroupHeads().map { row ->
-            StoredSessionGroup(row.cwd, row.nonce, instant(row.latestUpdatedAt), row.cwd in running)
+            StoredSessionGroup(row.cwd, row.nonce, instant(row.latestUpdatedAt), row.cwd in running, row.hasUnarchived)
         }
     }
 

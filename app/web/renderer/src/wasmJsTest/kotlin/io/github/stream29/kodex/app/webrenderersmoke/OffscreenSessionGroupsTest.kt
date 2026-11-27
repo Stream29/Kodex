@@ -109,6 +109,7 @@ val offscreenSessionGroupsTest by testSuite {
         var expanded by mutableStateOf(true)
         var showAll by mutableStateOf(false)
         var archived by mutableStateOf(setOf<String?>())
+        var archivedDirectories by mutableStateOf(false)
         val events = mutableListOf<Pair<String, String?>>()
         val entry = SessionGroupRow.Entry(path, SessionCatalogEntry(7, "Row seven"), selected = true)
         val scene = OffscreenScene.create(width = 216, height = 310) {
@@ -122,6 +123,8 @@ val offscreenSessionGroupsTest by testSuite {
                     add(SessionGroupRow.Header(other, "project", "two", false, other in archived, false))
                     add(SessionGroupRow.Header(null, "未设置目录", null, false, null in archived, false))
                 },
+                showArchivedDirectories = archivedDirectories,
+                onToggleArchivedDirectories = { archivedDirectories = !archivedDirectories },
                 onRefresh = { events += "refresh" to null },
                 onCollapse = { events += "collapse" to null },
                 onToggleGroup = { if (it == path) expanded = !expanded },
@@ -137,6 +140,22 @@ val offscreenSessionGroupsTest by testSuite {
             assertTrue(scene.hasText("directory") && scene.hasText("two"))
             assertFalse(scene.hasText("Show archived"))
             assertTrue(scene.isSelected("Row seven"))
+            val panelOptions = "Sessions options"
+            val panelArchive = "Show archived directories"
+            scene.clickDescription(panelOptions)
+            scene.settle { scene.overlayTextFocused(panelArchive) }
+            assertEquals(ToggleableState.Off, scene.archiveToggleState(panelArchive))
+            scene.key(Key.Enter)
+            scene.settle { !scene.hasText(panelArchive) && scene.isFocused(panelOptions) }
+            assertTrue(archivedDirectories)
+            assertTrue(archived.isEmpty())
+            scene.clickDescription(panelOptions)
+            scene.settle { scene.overlayTextFocused(panelArchive) }
+            assertEquals(ToggleableState.On, scene.archiveToggleState(panelArchive))
+            scene.escape()
+            scene.settle { !scene.hasText(panelArchive) }
+            assertTrue(archivedDirectories)
+
             scene.clickDescription("Refresh sessions")
             scene.clickDescription("New session in $path")
             scene.clickDescription("New session in 未设置目录")
@@ -184,7 +203,7 @@ val offscreenSessionGroupsTest by testSuite {
                     add(SessionGroupRow.Header("/running", "running", null, expanded, false, true))
                     if (expanded) add(SessionGroupRow.Entry("/running", SessionCatalogEntry(3, "Working", running = true), false))
                 },
-                {}, {}, { expanded = !expanded }, {}, {}, {}, {}, { _, _ -> },
+                false, {}, {}, {}, { expanded = !expanded }, {}, {}, {}, {}, { _, _ -> },
             )
         }
         try {
@@ -223,7 +242,7 @@ val offscreenSessionGroupsTest by testSuite {
                 val renderer = rememberComposeSessionGroupsRenderer()
                 renderer.Panel(
                     listOf(header) + entries.dropLast(1) + last,
-                    {}, {}, {}, {}, {}, {},
+                    false, {}, {}, {}, {}, {}, {}, {},
                     onOpen = { commands += "open" to it.entry.sessionIndex },
                     onContextMenu = { row, origin -> menu = row to origin },
                 )
@@ -310,8 +329,8 @@ private fun OffscreenScene.isFocused(label: String) =
 private fun OffscreenScene.isSelected(label: String) =
     control(label).config.getOrNull(SemanticsProperties.Selected) == true
 
-private fun OffscreenScene.archiveToggleState() =
-    controlText("Show archived").config.getOrNull(SemanticsProperties.ToggleableState)
+private fun OffscreenScene.archiveToggleState(label: String = "Show archived") =
+    controlText(label).config.getOrNull(SemanticsProperties.ToggleableState)
 
 private fun OffscreenScene.composedGroupEntries() = nodes().count {
     it.config.getOrNull(SemanticsProperties.TestTag)?.startsWith("session-catalog-row-") == true

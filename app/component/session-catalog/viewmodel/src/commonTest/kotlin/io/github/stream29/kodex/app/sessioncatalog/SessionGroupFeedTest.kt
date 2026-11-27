@@ -18,7 +18,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlin.test.assertEquals
-import kotlin.test.assertNull
+import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 import kotlin.time.Instant
 
@@ -51,12 +51,49 @@ val sessionGroupFeedTest by testSuite {
             mount.cancelAndJoin()
             assertTrue(reads.activeGroups.isEmpty())
             assertEquals(0, reads.activeSummary)
-            assertNull(feed.state.value.groups)
-            assertTrue(feed.state.value.pages.isEmpty())
             val remount = launch { feed.observe(focused) { throw it } }
             runCurrent()
             assertEquals(setOf<String?>("/previous", "/old"), reads.activeGroups)
             assertEquals(GroupCall("/old", true, null), reads.pageCalls.last { it.cwd == "/old" })
+            remount.cancelAndJoin()
+        }
+    }
+
+    test("restarting observation retains loaded summaries and pages until fresh reads complete") {
+        runTest {
+            val reads = GroupReads()
+            val feed = SessionGroupFeed(reads)
+            val focus = MutableStateFlow<SessionGroupFocus?>(null)
+            val mount = launch { feed.observe(focus) { throw it } }
+            runCurrent()
+            val oldGroups = assertNotNull(feed.state.value.groups)
+            val oldPages = feed.state.value.pages
+            assertEquals(setOf<String?>("/recent", "/previous"), oldPages.keys)
+
+            mount.cancelAndJoin()
+            assertEquals(oldGroups, feed.state.value.groups)
+            assertEquals(oldPages, feed.state.value.pages)
+
+            val summaryGate = CompletableDeferred<Unit>()
+            val pageGate = CompletableDeferred<Unit>()
+            reads.summaryGate = summaryGate
+            oldPages.keys.forEach { reads.gates[it] = pageGate }
+            reads.emit("/recent")
+            val remount = launch { feed.observe(focus) { throw it } }
+            runCurrent()
+            assertEquals(2, reads.summaryCalls)
+            assertEquals(2, reads.pageCalls.count { it.cwd == "/recent" })
+            assertEquals(oldGroups, feed.state.value.groups)
+            assertEquals(oldPages, feed.state.value.pages)
+
+            summaryGate.complete(Unit)
+            runCurrent()
+            assertEquals(1L, feed.state.value.groups!!.single { it.cwd == "/recent" }.groupNonce)
+            assertEquals(oldPages, feed.state.value.pages)
+
+            pageGate.complete(Unit)
+            runCurrent()
+            assertEquals(1L, feed.state.value.pages.getValue("/recent").groupNonce)
             remount.cancelAndJoin()
         }
     }
@@ -107,6 +144,52 @@ val sessionGroupFeedTest by testSuite {
             focus.value = null
             runCurrent()
             assertTrue(null !in reads.activeGroups)
+
+            focus.value = SessionGroupFocus(null, 4)
+            runCurrent()
+            mount.cancelAndJoin()
+            assertTrue(null in feed.state.value.pages)
+            focus.value = null
+            val remount = launch { feed.observe(focus) { throw it } }
+            runCurrent()
+            assertTrue(null !in feed.state.value.pages)
+            remount.cancelAndJoin()
+        }
+    }
+
+    test("archive-only groups are hidden without page reads and reappear on restore") {
+        runTest {
+            val reads = GroupReads()
+            reads.archiveOnly += "/recent"
+            val feed = SessionGroupFeed(reads)
+            // Even a focused group must not be subscribed while hidden.
+            val focus = MutableStateFlow<SessionGroupFocus?>(SessionGroupFocus("/recent", 42))
+            val mount = launch { feed.observe(focus) { throw it } }
+            runCurrent()
+            assertEquals(listOf("/previous", "/old", null), feed.state.value.visibleGroups!!.map { it.cwd })
+            assertEquals(setOf<String?>("/previous", "/old"), reads.activeGroups)
+            assertTrue(reads.pageCalls.none { it.cwd == "/recent" })
+
+            feed.toggleArchivedDirectories()
+            runCurrent()
+            assertEquals(GroupCall("/recent", true, 5), reads.pageCalls.last { it.cwd == "/recent" })
+            assertTrue(feed.state.value.visibleEntries("/recent").single().archived)
+            feed.toggleArchivedDirectories()
+            runCurrent()
+            assertTrue("/recent" !in reads.activeGroups)
+            assertTrue(feed.state.value.visibleEntries("/recent").isEmpty())
+
+            reads.archiveOnly -= "/recent"
+            reads.summaryNonce.value++
+            runCurrent()
+            assertEquals("/recent", feed.state.value.visibleGroups!!.first().cwd)
+            assertEquals(GroupCall("/recent", false, 5), reads.pageCalls.last { it.cwd == "/recent" })
+
+            reads.archiveOnly += "/recent"
+            reads.summaryNonce.value++
+            runCurrent()
+            assertTrue("/recent" !in reads.activeGroups)
+            assertTrue(feed.state.value.visibleGroups!!.none { it.cwd == "/recent" })
             mount.cancelAndJoin()
         }
     }
@@ -123,6 +206,8 @@ private class GroupReads : SessionGroupReads {
     val groupStarts = mutableMapOf<String?, Int>()
     val activeGroups = mutableSetOf<String?>()
     val pageCalls = mutableListOf<GroupCall>()
+    val archiveOnly = mutableSetOf<String?>()
+    var summaryGate: CompletableDeferred<Unit>? = null
     val gates = mutableMapOf<String?, CompletableDeferred<Unit>>()
 
     fun emit(cwd: String?) { nonces.getValue(cwd).value++ }
@@ -132,9 +217,16 @@ private class GroupReads : SessionGroupReads {
         try { emitAll(summaryNonce) } finally { activeSummary-- }
     }
 
-    override suspend fun listSessionGroups(): List<SessionGroupSummary> = groups.mapIndexed { index, cwd ->
-        SessionGroupSummary(cwd, nonces.getValue(cwd).value, Instant.fromEpochSeconds(if (cwd == null) 9 else index.toLong()), false)
-    }.also { summaryCalls++ }
+    override suspend fun listSessionGroups(): List<SessionGroupSummary> {
+        summaryCalls++
+        summaryGate?.await()
+        return groups.mapIndexed { index, cwd ->
+            SessionGroupSummary(
+                cwd, nonces.getValue(cwd).value, Instant.fromEpochSeconds(if (cwd == null) 9 else index.toLong()),
+                hasRunning = false, hasUnarchived = cwd !in archiveOnly,
+            )
+        }
+    }
 
     override fun getSessionGroupNonceFlow(cwd: String?): Flow<Long> = flow {
         groupStarts[cwd] = groupStarts.getOrElse(cwd) { 0 } + 1
@@ -146,6 +238,9 @@ private class GroupReads : SessionGroupReads {
         pageCalls += GroupCall(cwd, includeArchived, limit)
         gates[cwd]?.await()
         val nonce = nonces.getValue(cwd).value
-        return SessionGroupPage(cwd, nonce, listOf(SessionCatalogEntry(1, "revision $nonce")), 0)
+        val archived = cwd in archiveOnly
+        val entries = if (archived && !includeArchived) emptyList()
+        else listOf(SessionCatalogEntry(1, "revision $nonce", archived = archived))
+        return SessionGroupPage(cwd, nonce, entries, 0)
     }
 }

@@ -35,44 +35,45 @@ internal class SessionGroupFeed(private val reads: SessionGroupReads) {
 
     fun refresh() = refreshEpoch.update { it + 1 }
 
+    fun toggleArchivedDirectories() =
+        mutableState.update { it.copy(showArchivedDirectories = !it.showArchivedDirectories) }
+
     fun toggleGroup(cwd: String?, focus: SessionGroupFocus?) = mutableState.update { state ->
-        if (state.groups.orEmpty().none { it.cwd == cwd }) state
+        if (state.visibleGroups.orEmpty().none { it.cwd == cwd }) state
         else state.copy(manualExpansion = state.manualExpansion + (cwd to !state.isExpanded(cwd, focus)))
     }
 
     fun toggleArchived(cwd: String?) = mutableState.update { state ->
-        if (state.groups.orEmpty().none { it.cwd == cwd }) state
+        if (state.visibleGroups.orEmpty().none { it.cwd == cwd && it.hasUnarchived }) state
         else state.copy(showArchivedGroups = state.showArchivedGroups.toggled(cwd))
     }
 
     fun toggleLimit(cwd: String?) = mutableState.update { state ->
-        if (state.groups.orEmpty().none { it.cwd == cwd }) state
+        if (state.visibleGroups.orEmpty().none { it.cwd == cwd }) state
         else state.copy(expandedLimitGroups = state.expandedLimitGroups.toggled(cwd))
     }
 
     suspend fun observe(focus: Flow<SessionGroupFocus?>, onFailure: (Throwable) -> Unit): Unit =
         mounted.withLock {
-            try {
-                coroutineScope {
-                    launch { observeSummaries(onFailure) }
-                    val jobs = mutableMapOf<String?, Job>()
-                    val expansion = state.distinctUntilChanged { old, new ->
-                        old.groups === new.groups && old.manualExpansion === new.manualExpansion
+            coroutineScope {
+                launch { observeSummaries(onFailure) }
+                val jobs = mutableMapOf<String?, Job>()
+                val expansion = state.distinctUntilChanged { old, new ->
+                    old.groups === new.groups && old.manualExpansion === new.manualExpansion &&
+                        old.showArchivedDirectories == new.showArchivedDirectories
+                }
+                combine(expansion, focus) { state, focused ->
+                    state.visibleGroups.orEmpty().filter { state.isExpanded(it.cwd, focused) }.map { it.cwd }.toSet()
+                }.distinctUntilChanged().collect { expanded ->
+                    // Retained pages can outlive their jobs, and focus can change between mounts.
+                    (jobs.keys + state.value.pages.keys - expanded).forEach { cwd ->
+                        jobs.remove(cwd)?.cancelAndJoin()
+                        mutableState.update { it.copy(pages = it.pages - cwd) }
                     }
-                    combine(expansion, focus) { state, focused ->
-                        state.groups.orEmpty().filter { state.isExpanded(it.cwd, focused) }.map { it.cwd }.toSet()
-                    }.distinctUntilChanged().collect { expanded ->
-                        (jobs.keys - expanded).forEach { cwd ->
-                            jobs.remove(cwd)?.cancelAndJoin()
-                            mutableState.update { it.copy(pages = it.pages - cwd) }
-                        }
-                        for (cwd in expanded) {
-                            if (cwd !in jobs) jobs[cwd] = launch { observePage(cwd, onFailure) }
-                        }
+                    for (cwd in expanded) {
+                        if (cwd !in jobs) jobs[cwd] = launch { observePage(cwd, onFailure) }
                     }
                 }
-            } finally {
-                mutableState.update { it.copy(groups = null, pages = emptyMap()) }
             }
         }
 
@@ -90,6 +91,7 @@ internal class SessionGroupFeed(private val reads: SessionGroupReads) {
     private suspend fun observePage(cwd: String?, onFailure: (Throwable) -> Unit): Unit = coroutineScope {
         val invalidations = invalidations({ reads.getSessionGroupNonceFlow(cwd) }, onFailure)
         state.map { it.pageQuery(cwd) }.distinctUntilChanged().collectLatest { query ->
+            if (query == null) return@collectLatest
             // Only a change in query parameters cancels a read. A burst of nonces
             // conflates to one follow-up read rather than starving an ongoing read.
             invalidations.conflate().collect {
@@ -132,7 +134,9 @@ private data class Invalidation(val nonce: Long?, val refreshEpoch: Long)
 private data class PageQuery(val includeArchived: Boolean, val limit: Int?)
 
 private fun SessionGroupsState.pageQuery(cwd: String?) =
-    PageQuery(cwd in showArchivedGroups, if (cwd in expandedLimitGroups) null else 5)
+    visibleGroups?.firstOrNull { it.cwd == cwd }?.let { group ->
+        PageQuery(includesArchived(group), if (cwd in expandedLimitGroups) null else 5)
+    }
 
 private fun <T> Set<T>.toggled(value: T): Set<T> = if (value in this) this - value else this + value
 

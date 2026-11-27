@@ -26,6 +26,7 @@ import kotlin.test.assertTrue
 val mosaicSessionGroupsRendererTest by testSuite {
     test("nullable directory actions stay anchored and pass null to the caller") {
         var archived by mutableStateOf(false)
+        var archivedDirectories by mutableStateOf(false)
         var panelMounted by mutableStateOf(true)
         val created = mutableListOf<String?>()
         val toggled = mutableListOf<String?>()
@@ -38,6 +39,8 @@ val mosaicSessionGroupsRendererTest by testSuite {
                         if (panelMounted) {
                             renderer.Panel(
                                 rows = listOf(groupHeader(showArchived = archived)),
+                                showArchivedDirectories = archivedDirectories,
+                                onToggleArchivedDirectories = { archivedDirectories = !archivedDirectories },
                                 onRefresh = { panelActions += "refresh" },
                                 onCollapse = { panelActions += "collapse" },
                                 onToggleGroup = {},
@@ -56,6 +59,18 @@ val mosaicSessionGroupsRendererTest by testSuite {
             }
             assertTrue(first.lineSequence().first().contains("[↻][—]"), first)
             assertTrue(first.lineSequence().drop(1).first().contains("[+][…]"), first)
+
+            click(16, 0)
+            awaitText("[ ] Show archived directories")
+            sendKeyEvent(KeyboardEvent(codepoint = 13))
+            awaitText("[↻][—]", absent = "Show archived directories")
+            assertTrue(archivedDirectories)
+            assertFalse(archived)
+            click(16, 0)
+            awaitText("[x] Show archived directories")
+            sendKeyEvent(KeyboardEvent(codepoint = 27))
+            awaitText("[↻][—]", absent = "Show archived directories")
+            assertTrue(archivedDirectories)
 
             click(19, 0)
             click(22, 0)
@@ -90,6 +105,8 @@ val mosaicSessionGroupsRendererTest by testSuite {
                     Row {
                         renderer.Panel(
                             rows = listOf(groupHeader(), firstRow, secondRow, SessionGroupRow.Limit(null, 7)),
+                            showArchivedDirectories = false,
+                            onToggleArchivedDirectories = {},
                             onRefresh = {},
                             onCollapse = {},
                             onToggleGroup = {},
@@ -154,6 +171,8 @@ val mosaicSessionGroupsRendererTest by testSuite {
                     val renderer = rememberMosaicSessionGroupsRenderer(columns = PanelWidth)
                     renderer.Panel(
                         rows = rows,
+                        showArchivedDirectories = false,
+                        onToggleArchivedDirectories = {},
                         onRefresh = {},
                         onCollapse = {},
                         onToggleGroup = {},

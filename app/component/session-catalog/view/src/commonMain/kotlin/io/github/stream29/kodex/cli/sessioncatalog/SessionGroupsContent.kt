@@ -46,12 +46,14 @@ public actual fun SessionGroupsContent(
         }
         renderer.Panel(
             rows = remember(state, focus) { state.rows(focus) },
+            showArchivedDirectories = state.showArchivedDirectories,
+            onToggleArchivedDirectories = viewModel::toggleArchivedDirectories,
             onRefresh = viewModel::refresh,
             onCollapse = onCollapse,
             onToggleGroup = { viewModel.toggleGroup(it, focused.value) },
             onNewInGroup = { cwd ->
                 runCommand {
-                    if (viewModel.state.value.groups.orEmpty().any { it.cwd == cwd }) requestNew.value(cwd)
+                    if (viewModel.state.value.visibleGroups.orEmpty().any { it.cwd == cwd }) requestNew.value(cwd)
                 }
             },
             onToggleArchived = viewModel::toggleArchived,

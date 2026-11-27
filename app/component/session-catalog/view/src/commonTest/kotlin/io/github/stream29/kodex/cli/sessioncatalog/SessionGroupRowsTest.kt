@@ -27,7 +27,7 @@ val sessionGroupRowsTest by testSuite {
 
     test("manual collapse overrides focus; no focused Agent does not expand the null cwd") {
         val state = SessionGroupsState(groups = listOf("/a", "/b", "/c", null).map {
-            SessionGroupSummary(it, 1, null, false)
+            SessionGroupSummary(it, 1, null, hasRunning = false, hasUnarchived = true)
         })
         fun expanded(s: SessionGroupsState, focus: SessionGroupFocus?) = s.rows(focus)
             .filterIsInstance<SessionGroupRow.Header>().filter { it.expanded }.map { it.cwd }
@@ -43,7 +43,7 @@ val sessionGroupRowsTest by testSuite {
             SessionCatalogEntry(sessionIndex = id, archived = id == 8, rootAgentId = 100 + id)
         }
         val state = SessionGroupsState(
-            groups = listOf(SessionGroupSummary("/a", 1, null, false)),
+            groups = listOf(SessionGroupSummary("/a", 1, null, hasRunning = false, hasUnarchived = true)),
             pages = mapOf("/a" to SessionGroupPage("/a", 1, entries, 0)),
             expandedLimitGroups = setOf("/a"),
             showArchivedGroups = setOf("/a"),
@@ -53,20 +53,32 @@ val sessionGroupRowsTest by testSuite {
         assertEquals(entries, all.filterIsInstance<SessionGroupRow.Entry>().map { it.entry })
         assertEquals(8, all.filterIsInstance<SessionGroupRow.Entry>().single { it.selected }.entry.sessionIndex)
         assertEquals(SessionGroupRow.Limit("/a", null), all.last())
-        val limited = state.copy(expandedLimitGroups = emptySet(), showArchivedGroups = emptySet()).rows(focused)
+        val limited = state.copy(
+            expandedLimitGroups = emptySet(), showArchivedGroups = emptySet(), showArchivedDirectories = true,
+        ).rows(focused)
+        val header = limited.first() as SessionGroupRow.Header
+        assertTrue(header.canToggleArchived)
+        assertFalse(header.showArchived)
         val visible = limited.filterIsInstance<SessionGroupRow.Entry>()
         assertEquals(listOf(10, 9, 7, 6, 5), visible.map { it.entry.sessionIndex })
         assertFalse(visible.any { it.selected })
         assertEquals(SessionGroupRow.Limit("/a", 3), limited.last())
     }
 
-    test("all archived leaves the group header and initial empty and loading differ") {
+    test("archive-only empty state differs from no sessions and the panel switch shows archived rows") {
         assertEquals(listOf(SessionGroupRow.Loading), SessionGroupsState().rows(null))
         assertEquals(listOf(SessionGroupRow.Empty), SessionGroupsState(groups = emptyList()).rows(null))
-        val rows = SessionGroupsState(
-            groups = listOf(SessionGroupSummary("/archive", 7, null, false)),
-            pages = mapOf("/archive" to SessionGroupPage("/archive", 7, emptyList(), 0)),
-        ).rows(null)
-        assertTrue((rows.single() as SessionGroupRow.Header).expanded)
+        val archived = SessionCatalogEntry(7, archived = true)
+        val state = SessionGroupsState(
+            groups = listOf(SessionGroupSummary(null, 7, null, hasRunning = false, hasUnarchived = false)),
+            pages = mapOf(null to SessionGroupPage(null, 7, listOf(archived), 0)),
+        )
+        assertEquals(listOf(SessionGroupRow.OnlyArchived), state.rows(SessionGroupFocus(null, 7)))
+        val rows = state.copy(showArchivedDirectories = true).rows(null)
+        val header = rows.first() as SessionGroupRow.Header
+        assertTrue(header.expanded)
+        assertTrue(header.showArchived)
+        assertFalse(header.canToggleArchived)
+        assertEquals(archived, (rows.last() as SessionGroupRow.Entry).entry)
     }
 }

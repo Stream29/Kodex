@@ -21,6 +21,8 @@ public interface SessionGroupsViewModel : AutoCloseable {
     public val deleteTarget: StateFlow<SessionCatalogDeleteHandle?>
     public suspend fun observeGroups(focus: Flow<SessionGroupFocus?>, onFailure: (Throwable) -> Unit)
     public fun refresh()
+    /** Show or hide archive-only groups without changing the per-group archive filters. */
+    public fun toggleArchivedDirectories()
     public fun toggleGroup(cwd: String?, focus: SessionGroupFocus?)
     public fun toggleArchived(cwd: String?)
     public fun toggleLimit(cwd: String?)

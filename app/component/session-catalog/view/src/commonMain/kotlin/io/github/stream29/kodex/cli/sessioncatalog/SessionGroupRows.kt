@@ -4,16 +4,18 @@ import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupFocus
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupsState
 
 internal fun SessionGroupsState.rows(focus: SessionGroupFocus?): List<SessionGroupRow> {
-    val groups = groups ?: return listOf(SessionGroupRow.Loading)
-    if (groups.isEmpty()) return listOf(SessionGroupRow.Empty)
+    val groups = visibleGroups ?: return listOf(SessionGroupRow.Loading)
+    if (groups.isEmpty()) {
+        return listOf(if (this.groups.orEmpty().isEmpty()) SessionGroupRow.Empty else SessionGroupRow.OnlyArchived)
+    }
     val labels = groupLabels(groups.map { it.cwd })
     return buildList {
         groups.forEach { group ->
             val cwd = group.cwd
             val (title, subtitle) = labels.getValue(cwd)
             val expanded = isExpanded(cwd, focus)
-            val showArchived = cwd in showArchivedGroups
-            add(SessionGroupRow.Header(cwd, title, subtitle, expanded, showArchived, group.hasRunning))
+            val showArchived = includesArchived(group)
+            add(SessionGroupRow.Header(cwd, title, subtitle, expanded, showArchived, group.hasRunning, group.hasUnarchived))
             if (!expanded) return@forEach
             val page = pages[cwd]
             if (page == null) {

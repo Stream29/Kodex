@@ -159,7 +159,7 @@ internal class BackendGlobalRpc(
     override suspend fun listSessionGroups(): List<SessionGroupSummary> {
         ensureAdmission()
         return catalogRepository().listSessionGroups().map {
-            SessionGroupSummary(it.cwd, it.groupNonce, it.latestUpdatedAt, it.hasRunning)
+            SessionGroupSummary(it.cwd, it.groupNonce, it.latestUpdatedAt, it.hasRunning, it.hasUnarchived)
         }
     }
 

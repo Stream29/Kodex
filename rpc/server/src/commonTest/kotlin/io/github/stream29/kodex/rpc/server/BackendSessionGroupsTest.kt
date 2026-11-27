@@ -16,6 +16,7 @@ import kotlinx.coroutines.withTimeout
 import kotlinx.io.files.Path
 import kotlinx.rpc.withService
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.seconds
 
@@ -23,12 +24,17 @@ val backendSessionGroupsTest by testSuite(compartment = { TestCompartment.RealTi
     test("two independent RPC clients share committed group changes and retain Session addressing") {
         withServices { services, _ ->
             val home = services.settings.contextSettings.value.kodexHome
-            val oldCwd = Path(home, "project")
-            val newCwd = Path(home, "renamed-project")
-            SystemCoroutineFileSystem.createDirectories(oldCwd)
-            SystemCoroutineFileSystem.createDirectories(newCwd)
-            val oldPath = SystemCoroutineFileSystem.resolve(oldCwd).toString()
-            val newPath = SystemCoroutineFileSystem.resolve(newCwd).toString()
+            suspend fun directory(name: String): Path {
+                val path = Path(home, name)
+                SystemCoroutineFileSystem.createDirectories(path)
+                return SystemCoroutineFileSystem.resolve(path)
+            }
+            // createSession and settings preserve the supplied cwd, even when the
+            // temp directory has a symlink spelling (such as /var on macOS).
+            val oldCwd = directory("project")
+            val newCwd = directory("renamed-project")
+            val oldPath = oldCwd.toString()
+            val newPath = newCwd.toString()
             withInMemoryRpc(services::register) { writes ->
                 withInMemoryRpc(services::register) { reads ->
                     val mutator = RestoringRpcClient(writes).withService<GlobalRpc>()
@@ -68,12 +74,15 @@ val backendSessionGroupsTest by testSuite(compartment = { TestCompartment.RealTi
                         assertTrue(runtime.compareAndSetSettings(root, renamed, renamed.copy(cwd = newCwd)))
                     }
                     assertEquals(listOf(newPath), observer.listSessionGroups().map { it.cwd })
+                    assertTrue(observer.listSessionGroups().single().hasUnarchived)
                     assertTrue(observer.listSessionsInGroup(oldPath, true).entries.isEmpty())
-                    change(observer.getSessionGroupNonceFlow(newPath)) { mutator.archiveSession(index) }
+                    change(observer.getSessionGroupsNonceFlow()) { mutator.archiveSession(index) }
                     assertEquals(newPath, observer.listSessionGroups().single().cwd)
+                    assertFalse(observer.listSessionGroups().single().hasUnarchived)
                     assertTrue(observer.listSessionsInGroup(newPath, false, 5).entries.isEmpty())
                     assertTrue(observer.listSessionsInGroup(newPath, true, 5).entries.single().archived)
-                    change(observer.getSessionGroupNonceFlow(newPath)) { mutator.unarchiveSession(index) }
+                    change(observer.getSessionGroupsNonceFlow()) { mutator.unarchiveSession(index) }
+                    assertTrue(observer.listSessionGroups().single().hasUnarchived)
                     assertEquals(index, observer.getSessionCatalog(false).single().sessionIndex)
                     change(observer.getSessionGroupNonceFlow(newPath)) { assertTrue(mutator.deleteSession(index)) }
                     assertTrue(observer.listSessionGroups().isEmpty())

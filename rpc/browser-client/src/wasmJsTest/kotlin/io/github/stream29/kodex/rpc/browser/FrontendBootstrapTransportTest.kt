@@ -38,7 +38,7 @@ internal val frontendBootstrapTransportTest by testSuite {
                         val info = bootstrapLocalFrontend(LaunchOrigin, LaunchPath, LaunchTicket)
                         assertEquals("direct-test", info.endpoint.instanceId)
                         assertEquals(1234, info.endpoint.port)
-                        assertEquals("0.7.8", info.endpoint.businessProtocol)
+                        assertEquals("0.7.9", info.endpoint.businessProtocol)
                         assertEquals("/project", info.workingDirectory)
                     }
                     assertEquals(1, bootstrapFetchCount(state))
@@ -103,7 +103,7 @@ internal val frontendBootstrapTransportTest by testSuite {
             protocol: mode === 'old' ? 2 : 3,
             workingDirectory: '/project',
             endpoint: {instanceId: 'direct-test', port: 1234, password: 'c'.repeat(64),
-                businessProtocol: mode === 'oldBusiness' ? '0.7.7' : '0.7.8'}
+                businessProtocol: mode === 'oldBusiness' ? '0.7.8' : '0.7.9'}
         };
         if (mode === 'extra') result.host = {};
         return new Response(JSON.stringify(result));

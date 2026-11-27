@@ -2,7 +2,9 @@ package io.github.stream29.kodex.agentsession.sqlite
 
 import io.github.stream29.kodex.utils.sqlite.SqliteConnection
 
-internal data class SqliteSessionGroupHead(val cwd: String?, val nonce: Long, val latestUpdatedAt: String?)
+internal data class SqliteSessionGroupHead(
+    val cwd: String?, val nonce: Long, val latestUpdatedAt: String?, val hasUnarchived: Boolean,
+)
 
 internal data class SqliteSessionGroupPage(
     val nonce: Long,
@@ -24,10 +26,13 @@ internal fun SqliteConnection.readSessionGroupHeads(): List<SqliteSessionGroupHe
         SELECT g.cwd, g.group_nonce, (
             SELECT c.updated_at FROM session_catalog_view AS c
             WHERE c.cwd IS g.cwd ORDER BY c.updated_at DESC, c.root_agent_id DESC LIMIT 1
-        ) AS latest
+        ) AS latest, EXISTS (
+            SELECT 1 FROM session_catalog_view AS c JOIN agents AS root ON root.agent_id = c.root_agent_id
+            WHERE c.cwd IS g.cwd AND root.completed = 0
+        )
         FROM session_groups AS g ORDER BY (g.cwd IS NULL), latest DESC, g.cwd
         """,
-    ).map { SqliteSessionGroupHead(it[0] as String?, it[1] as Long, it[2] as String?) }
+    ).map { SqliteSessionGroupHead(it[0] as String?, it[1] as Long, it[2] as String?, it[3] == 1L) }
 
 /** Reads a single group under the owning repository's database lock. */
 internal fun SqliteConnection.readSessionGroupPage(

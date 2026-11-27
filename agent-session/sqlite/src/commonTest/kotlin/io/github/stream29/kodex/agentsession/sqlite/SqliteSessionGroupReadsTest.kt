@@ -25,6 +25,13 @@ val sqliteSessionGroupReadsTest by testSuite {
                 (15,'unset',NULL,NULL,'2026-11-21T01:00:00.001000002Z')
             """)
             assertEquals(listOf("/archived", "/a", null), db.readSessionGroupHeads().map { it.cwd })
+            assertEquals(
+                mapOf("/archived" to false, "/a" to true, null to true),
+                db.readSessionGroupHeads().associate { it.cwd to it.hasUnarchived },
+            )
+            db.execute("UPDATE agents SET completed = 1 WHERE agent_id = 15")
+            assertEquals(false, db.readSessionGroupHeads().single { it.cwd == null }.hasUnarchived)
+            db.execute("UPDATE agents SET completed = 0 WHERE agent_id = 15")
             val limited = db.readSessionGroupPage("/a", false, 2)
             assertEquals(3L, limited.nonce)
             assertEquals(listOf(102L, 101L), limited.rows.map { it.first() })

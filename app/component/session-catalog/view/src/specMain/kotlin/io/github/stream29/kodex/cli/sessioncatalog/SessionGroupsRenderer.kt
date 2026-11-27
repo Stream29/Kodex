@@ -8,6 +8,8 @@ import io.github.stream29.kodex.app.sessiondelete.contract.SessionDeleteViewMode
 public sealed interface SessionGroupRow {
     public data object Loading : SessionGroupRow
     public data object Empty : SessionGroupRow
+    /** Sessions exist, but every group is hidden by the panel archive filter. */
+    public data object OnlyArchived : SessionGroupRow
 
     public data class Header(
         public val cwd: String?,
@@ -16,6 +18,7 @@ public sealed interface SessionGroupRow {
         public val expanded: Boolean,
         public val showArchived: Boolean,
         public val hasRunning: Boolean,
+        public val canToggleArchived: Boolean = true,
     ) : SessionGroupRow
 
     public data class LoadingEntries(public val cwd: String?) : SessionGroupRow
@@ -34,6 +37,8 @@ public interface SessionGroupsRenderer {
     @Composable
     public fun Panel(
         rows: List<SessionGroupRow>,
+        showArchivedDirectories: Boolean,
+        onToggleArchivedDirectories: () -> Unit,
         onRefresh: () -> Unit,
         onCollapse: () -> Unit,
         onToggleGroup: (String?) -> Unit,
