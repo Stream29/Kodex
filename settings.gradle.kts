@@ -209,6 +209,10 @@ moduleTree("app") {
     }
 }
 
+moduleTree("env") {
+    module("control-protocol")
+}
+
 moduleTree("hook") {
     module("notification")
 }
