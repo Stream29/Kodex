@@ -60,7 +60,7 @@ import io.github.stream29.kodex.utils.logging.global
 import io.github.stream29.kodex.utils.logging.session
 import io.github.stream29.kodex.utils.shellclient.Shell
 import io.github.stream29.kodex.utils.shellclient.ShellSettings
-import io.github.stream29.kodex.utils.shellclient.default
+import io.github.stream29.kodex.utils.shellclient.ShellType
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.flowOf
@@ -738,7 +738,7 @@ private class RequestOnlyRuntime(
 }
 
 private data class TestShellSettings(
-    override val shell: Shell = Shell.default,
+    override val shell: Shell = Shell(ShellType.Sh, Path("/bin/sh")),
 ) : ShellSettings
 
 private class RuntimeTestTool(

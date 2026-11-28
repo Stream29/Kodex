@@ -2,6 +2,7 @@ plugins {
     id("kodex.spec-api-module")
     id("kodex.kmp-spec-impl")
     id("kodex.kmp-host")
+    id("kodex.kmp-jvm")
     id("kodex.kmp-tests")
     alias(libs.plugins.kotlin.serialization)
 }
@@ -28,6 +29,7 @@ kotlin {
                 implementation(project(":openai-json-codec"))
                 implementation(project(":tool-await-event"))
                 implementation(project(":tool-unified-exec-contract"))
+                implementation(project(":utils-coroutines"))
                 implementation(libs.kotlinx.coroutines.test)
             }
         }

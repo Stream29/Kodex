@@ -2,6 +2,7 @@ plugins {
     id("kodex.spec-api-module")
     id("kodex.kmp-spec-impl")
     id("kodex.kmp-host")
+    id("kodex.kmp-jvm")
     id("kodex.kmp-tests")
 }
 
@@ -44,7 +45,6 @@ kotlin {
             implementation(project(":tool-unified-exec"))
             implementation(project(":utils-coroutines"))
             implementation(project(":utils-kotlinx-io-coroutines"))
-            implementation(project(":utils-shell-client-system"))
             implementation(libs.kotlinx.coroutines.test)
             implementation(libs.kotlinx.io.core)
             implementation(libs.kotlinx.schema.json)

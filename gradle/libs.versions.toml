@@ -29,6 +29,11 @@ kotlin-logging = "8.0.4"
 kermit = "2.1.0"
 cache4k = "0.14.0"
 multiplatform-markdown = "0.45.0"
+lettuce = "6.5.5.RELEASE"
+rabbitmq-amqp-client = "5.25.0"
+postgresql = "42.7.5"
+hikaricp = "6.3.0"
+slf4j = "2.0.17"
 
 [libraries]
 sqliter-driver = { module = "co.touchlab:sqliter-driver", version.ref = "sqliter" }
@@ -86,6 +91,11 @@ kotlin-logging = { module = "io.github.oshai:kotlin-logging", version.ref = "kot
 kermit-io = { module = "co.touchlab:kermit-io", version.ref = "kermit" }
 kermit-core = { module = "co.touchlab:kermit", version.ref = "kermit" }
 cache4k = { module = "io.github.reactivecircus.cache4k:cache4k", version.ref = "cache4k" }
+lettuce-core = { module = "io.lettuce:lettuce-core", version.ref = "lettuce" }
+rabbitmq-amqp-client = { module = "com.rabbitmq:amqp-client", version.ref = "rabbitmq-amqp-client" }
+postgresql = { module = "org.postgresql:postgresql", version.ref = "postgresql" }
+hikaricp = { module = "com.zaxxer:HikariCP", version.ref = "hikaricp" }
+slf4j-simple = { module = "org.slf4j:slf4j-simple", version.ref = "slf4j" }
 
 [bundles]
 ktor-client-linux-engines = ["ktor-client-curl"]

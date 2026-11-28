@@ -180,7 +180,7 @@ public actual fun CoroutineScope.UnifiedExecToolClient(
         workingDirectoryProvider = workingDirectoryProvider,
         settingsProvider = settingsProvider,
         environmentProvider = environmentProvider,
-        shellClient = ShellClient(),
+        shellClient = defaultSystemShellClient(),
     )
 
 internal class ManagedProcessSession(
