@@ -1,0 +1,84 @@
+services:
+  postgres:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${KODEX_PG_DATABASE:-kodex}
+      POSTGRES_USER: ${KODEX_PG_SUPERUSER:-postgres}
+      POSTGRES_PASSWORD: ${KODEX_PG_SUPERUSER_PASSWORD:-kodex_admin_change_me}
+    volumes:
+      - kodex_pg_data:/var/lib/postgresql/data
+      - ./docker/init-postgres-roles.sql:/docker-entrypoint-initdb.d/01-init-roles.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - kodex_redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+
+  rabbitmq:
+    image: rabbitmq:4-alpine
+    restart: unless-stopped
+    environment:
+      RABBITMQ_DEFAULT_USER: ${KODEX_RABBITMQ_USER:-kodex}
+      RABBITMQ_DEFAULT_PASS: ${KODEX_RABBITMQ_PASSWORD:-kodex_mq_change_me}
+    volumes:
+      - kodex_rabbitmq_data:/var/lib/rabbitmq
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 15
+
+  cloud-backend:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    environment:
+      KODEX_HOST: "0.0.0.0"
+      KODEX_PORT: "${KODEX_PORT:-8080}"
+      # For reverse-proxy TLS termination (adjust CIDRs to your ingress/proxy):
+      KODEX_TRUSTED_PROXIES: "${KODEX_TRUSTED_PROXIES:-127.0.0.1/32,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16}"
+      # Or mount PEM certs and set KODEX_TLS_CERT / KODEX_TLS_KEY + KODEX_PORT=8443 for direct HTTPS/WSS.
+      KODEX_PUBLIC_BASE_URL: "${KODEX_PUBLIC_BASE_URL:-}"
+      KODEX_PG_HOST: "postgres"
+      KODEX_PG_PORT: "5432"
+      KODEX_PG_DATABASE: "${KODEX_PG_DATABASE:-kodex}"
+      KODEX_PG_USER: "${KODEX_PG_USER:-kodex_app}"
+      KODEX_PG_PASSWORD: "${KODEX_PG_PASSWORD:-kodex_app_change_me}"
+      KODEX_PG_RO_USER: "${KODEX_PG_RO_USER:-kodex_sql_ro}"
+      KODEX_PG_RO_PASSWORD: "${KODEX_PG_RO_PASSWORD:-kodex_ro_change_me}"
+      KODEX_PG_SSL_MODE: "${KODEX_PG_SSL_MODE:-disable}"
+      KODEX_REDIS_URI: "redis://redis:6379"
+      KODEX_RABBITMQ_URI: "amqp://${KODEX_RABBITMQ_USER:-kodex}:${KODEX_RABBITMQ_PASSWORD:-kodex_mq_change_me}@rabbitmq:5672/"
+      KODEX_WORKING_DIRECTORY: "/workspace"
+    ports:
+      - "${KODEX_PUBLISH_PORT:-8080}:${KODEX_PORT:-8080}"
+    volumes:
+      - kodex_backend_home:/var/lib/kodex
+      - ${KODEX_WORKSPACE_HOST_DIR:-.}:/workspace
+
+volumes:
+  kodex_pg_data:
+  kodex_redis_data:
+  kodex_rabbitmq_data:
+  kodex_backend_home:

@@ -1,0 +1,715 @@
+@file:OptIn(kotlin.time.ExperimentalTime::class)
+
+package io.github.stream29.kodex.app.cloudbackend
+
+import io.github.oshai.kotlinlogging.KotlinLogging
+import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
+import io.github.stream29.kodex.backend.BackendBusinessProtocol
+import io.github.stream29.kodex.rpc.client.RpcWireSerializers
+import io.github.stream29.kodex.rpc.server.BackendServices
+import io.github.stream29.kodex.rpc.websocket.WebSocketRpcTransport
+import io.ktor.client.HttpClient
+import io.ktor.client.engine.cio.CIO
+import io.ktor.http.CacheControl
+import io.ktor.http.ContentType
+import io.ktor.http.Cookie
+import io.ktor.http.HttpHeaders
+import io.ktor.http.HttpStatusCode
+import io.ktor.http.content.CachingOptions
+import io.ktor.http.content.EntityTagVersion
+import io.ktor.http.content.LastModifiedVersion
+import io.ktor.http.content.versions
+import io.ktor.server.application.ApplicationCall
+import io.ktor.server.application.ApplicationCallPipeline
+import io.ktor.server.application.call
+import io.ktor.server.application.install
+import io.ktor.server.engine.connector
+import io.ktor.server.engine.embeddedServer
+import io.ktor.server.engine.sslConnector
+import io.ktor.server.http.content.CompressedFileType
+import io.ktor.server.http.content.staticFiles
+import io.ktor.server.http.content.staticResources
+import io.ktor.server.netty.Netty
+import io.ktor.server.plugins.cachingheaders.CachingHeaders
+import io.ktor.server.plugins.calllogging.CallLogging
+import io.ktor.server.plugins.conditionalheaders.ConditionalHeaders
+import io.ktor.server.plugins.statuspages.StatusPages
+import io.ktor.server.request.httpMethod
+import io.ktor.server.request.path
+import io.ktor.server.request.queryString
+import io.ktor.server.request.receiveChannel
+import io.ktor.server.response.header
+import io.ktor.server.response.respond
+import io.ktor.server.response.respondText
+import io.ktor.server.routing.get
+import io.ktor.server.routing.post
+import io.ktor.server.routing.route
+import io.ktor.server.routing.routing
+import io.ktor.server.websocket.DefaultWebSocketServerSession
+import io.ktor.server.websocket.WebSockets
+import io.ktor.server.websocket.pingPeriod
+import io.ktor.server.websocket.timeout
+import io.ktor.server.websocket.webSocket
+import io.ktor.util.AttributeKey
+import io.ktor.util.toMap
+import io.ktor.utils.io.readRemaining
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import kotlinx.io.readByteArray
+import kotlinx.rpc.krpc.rpcServerConfig
+import kotlinx.rpc.krpc.serialization.json.json
+import kotlinx.rpc.krpc.server.KrpcServer
+import kotlinx.serialization.ExperimentalSerializationApi
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.put
+import java.io.File
+import kotlin.time.Duration.Companion.seconds
+
+private val serverLogger = KotlinLogging.logger {}
+
+internal const val CloudSessionCookieName: String = "kodex_session"
+private const val MaxJsonBodyBytes: Int = 16_384
+
+private val ApplicationWasm: ContentType = ContentType("application", "wasm")
+
+@OptIn(ExperimentalSerializationApi::class)
+private val WireJson: Json = Json {
+    encodeDefaults = true
+    explicitNulls = true
+    ignoreUnknownKeys = true
+}
+
+private data class AuthenticatedPrincipal(
+    val record: DeviceTokenRecord,
+    val viaCookie: Boolean,
+)
+
+private val PrincipalKey = AttributeKey<AuthenticatedPrincipal>("KodexCloudPrincipal")
+
+public actual suspend fun <R> withCloudBackendServer(
+    config: CloudBackendServerConfig,
+    database: PostgresDatabase,
+    tokenStore: PostgresDeviceTokenStore,
+    services: BackendServices,
+    oauthCallbackHub: CloudOAuthCallbackHub,
+    checkRedisReady: suspend () -> Boolean,
+    checkRabbitMqReady: suspend () -> Boolean,
+    openAiDeviceAuthGateway: OpenAiDeviceAuthGateway?,
+    block: suspend CoroutineScope.(CloudBackendHandle) -> R,
+): R = coroutineScope {
+    val trustedProxies = validateTransportConfig(config)
+    val loadedTls = config.tls?.let(::loadPemKeyStore)
+
+    val ownedOpenAiHttpClient = if (openAiDeviceAuthGateway == null) {
+        HttpClient(CIO) { followRedirects = false }
+    } else {
+        null
+    }
+    val deviceAuthGateway = openAiDeviceAuthGateway
+        ?: KtorOpenAiDeviceAuthGateway(config.openAiOAuth, requireNotNull(ownedOpenAiHttpClient))
+
+    val connectionsMutex = Mutex()
+    val activeTransports = mutableSetOf<WebSocketRpcTransport>()
+    var stopping = false
+
+    val engine = embeddedServer(
+        factory = Netty,
+        configure = {
+            if (loadedTls != null) {
+                sslConnector(
+                    keyStore = loadedTls.keyStore,
+                    keyAlias = loadedTls.keyAlias,
+                    keyStorePassword = { loadedTls.keyStorePassword },
+                    privateKeyPassword = { loadedTls.privateKeyPassword },
+                ) {
+                    host = config.host
+                    port = config.port
+                }
+            } else {
+                connector {
+                    host = config.host
+                    port = config.port
+                }
+            }
+        },
+    ) {
+        install(CallLogging) {
+            // Log only method, path, and status — never query strings, cookies, or Authorization headers.
+            format { call ->
+                val status = call.response.status()?.value ?: 0
+                "${call.request.httpMethod.value} ${call.request.path()} -> $status"
+            }
+        }
+
+        install(StatusPages) {
+            exception<Throwable> { call, cause ->
+                if (cause is CancellationException) throw cause
+                serverLogger.error(cause) { "Unhandled error on ${call.request.httpMethod.value} ${call.request.path()}" }
+                call.response.header(HttpHeaders.CacheControl, "no-store")
+                call.respondJson(
+                    HttpStatusCode.InternalServerError,
+                    buildJsonObject { put("error", "Internal server error.") }.toString(),
+                )
+            }
+        }
+
+        install(WebSockets) {
+            maxFrameSize = 16L * 1024L * 1024L
+            pingPeriod = 30.seconds
+            timeout = 60.seconds
+        }
+
+        install(ConditionalHeaders) {
+            version { call, content ->
+                val path = call.request.path()
+                if (isStaticWebPath(path) && content.versions.none { it is EntityTagVersion }) {
+                    val length = content.contentLength ?: -1L
+                    val lastMod = content.versions
+                        .filterIsInstance<LastModifiedVersion>()
+                        .firstOrNull()?.lastModified?.timestamp ?: 0L
+                    val encoding = content.headers[HttpHeaders.ContentEncoding] ?: "identity"
+                    val etagHash = sha256Hex("$path:$length:$lastMod:$encoding").take(24)
+                    listOf(EntityTagVersion(etagHash))
+                } else {
+                    emptyList()
+                }
+            }
+        }
+
+        install(CachingHeaders) {
+            options { call, content ->
+                val path = call.request.path()
+                if (!isStaticWebPath(path)) return@options null
+                val ct = content.contentType?.withoutParameters()
+                when {
+                    ct == ContentType.Text.Html || path == "/" || path.endsWith(".html", ignoreCase = true) ->
+                        CachingOptions(CacheControl.NoCache(null))
+
+                    ct == ApplicationWasm ||
+                        ct == ContentType.Application.JavaScript ||
+                        ct == ContentType.Text.JavaScript ||
+                        ct == ContentType.Text.CSS ||
+                        path.endsWith(".wasm", ignoreCase = true) ||
+                        path.endsWith(".js", ignoreCase = true) ||
+                        path.endsWith(".css", ignoreCase = true) ->
+                        CachingOptions(
+                            CacheControl.MaxAge(
+                                maxAgeSeconds = 31_536_000,
+                                visibility = CacheControl.Visibility.Public,
+                            ),
+                        )
+
+                    else -> CachingOptions(CacheControl.MaxAge(maxAgeSeconds = 3600, visibility = CacheControl.Visibility.Public))
+                }
+            }
+        }
+
+        suspend fun ApplicationCall.authenticateRequest(): AuthenticatedPrincipal? {
+            val bearer = request.headers.getAll(HttpHeaders.Authorization)
+                ?.singleOrNull()
+                ?.takeIf { it.startsWith("Bearer ") }
+                ?.removePrefix("Bearer ")
+                ?.trim()
+            if (!bearer.isNullOrEmpty()) {
+                val record = withContext(Dispatchers.IO) { tokenStore.verifyDeviceToken(bearer) }
+                return record?.let { AuthenticatedPrincipal(it, viaCookie = false) }
+            }
+            val cookie = request.cookies[CloudSessionCookieName]
+            if (!cookie.isNullOrBlank()) {
+                val record = withContext(Dispatchers.IO) { tokenStore.verifyBrowserSession(cookie) }
+                return record?.let { AuthenticatedPrincipal(it, viaCookie = true) }
+            }
+            return null
+        }
+
+        suspend fun ApplicationCall.requireAuthenticatedApi(effectiveOrigin: EffectiveRequestOrigin): AuthenticatedPrincipal? {
+            val principal = authenticateRequest()
+            if (principal == null) {
+                respondJson(
+                    HttpStatusCode.Unauthorized,
+                    buildJsonObject { put("error", "Authentication required.") }.toString(),
+                )
+                return null
+            }
+            if (principal.viaCookie) {
+                val originHeader = request.headers.getAll(HttpHeaders.Origin)?.singleOrNull()
+                if (originHeader != null && !originsMatch(originHeader, effectiveOrigin.origin)) {
+                    respondJson(
+                        HttpStatusCode.Forbidden,
+                        buildJsonObject { put("error", "Cross-origin request rejected.") }.toString(),
+                    )
+                    return null
+                }
+            }
+            return principal
+        }
+
+        suspend fun DefaultWebSocketServerSession.serveKrpc() {
+            val transport = WebSocketRpcTransport(this, coroutineContext)
+            try {
+                val admitted = connectionsMutex.withLock {
+                    if (stopping) false else {
+                        activeTransports.add(transport)
+                        true
+                    }
+                }
+                if (!admitted) return
+                val rpcServer = object : KrpcServer(
+                    rpcServerConfig {
+                        serialization {
+                            json {
+                                serializersModule = RpcWireSerializers
+                            }
+                        }
+                    },
+                    transport,
+                ) {}
+                services.register(rpcServer, allowAgentSql = true)
+                transport.awaitClosed()
+            } finally {
+                withContext(NonCancellable) {
+                    try {
+                        transport.shutdown()
+                    } finally {
+                        connectionsMutex.withLock { activeTransports.remove(transport) }
+                    }
+                }
+            }
+        }
+
+        intercept(ApplicationCallPipeline.Plugins) {
+            if (call.request.path() != "/rpc/v1") return@intercept
+
+            val queryProtocol = call.request.queryParameters["protocol"]
+            val headerProtocol = call.request.headers.getAll("X-Kodex-Protocol")?.singleOrNull()
+            val protocolValid = when {
+                queryProtocol != null && queryProtocol != BackendBusinessProtocol -> false
+                headerProtocol != null && headerProtocol != BackendBusinessProtocol -> false
+                else -> true
+            }
+            if (!protocolValid) {
+                call.response.header(HttpHeaders.CacheControl, "no-store")
+                call.respondJson(
+                    HttpStatusCode.UpgradeRequired,
+                    buildJsonObject {
+                        put("error", "Incompatible business protocol. Expected $BackendBusinessProtocol.")
+                    }.toString(),
+                )
+                finish()
+                return@intercept
+            }
+
+            val bearer = call.request.headers.getAll(HttpHeaders.Authorization)
+                ?.singleOrNull()
+                ?.takeIf { it.startsWith("Bearer ") }
+                ?.removePrefix("Bearer ")
+                ?.trim()
+            if (!bearer.isNullOrEmpty()) {
+                val record = withContext(Dispatchers.IO) { tokenStore.verifyDeviceToken(bearer) }
+                if (record == null) {
+                    call.response.header(HttpHeaders.CacheControl, "no-store")
+                    call.respondJson(
+                        HttpStatusCode.Unauthorized,
+                        buildJsonObject { put("error", "Invalid or revoked device token.") }.toString(),
+                    )
+                    finish()
+                    return@intercept
+                }
+                call.attributes.put(PrincipalKey, AuthenticatedPrincipal(record, viaCookie = false))
+                return@intercept
+            }
+
+            val cookie = call.request.cookies[CloudSessionCookieName]
+            if (!cookie.isNullOrBlank()) {
+                val originHeaders = call.request.headers.getAll(HttpHeaders.Origin)
+                val origin = originHeaders?.singleOrNull()
+                val effectiveOrigin = resolveEffectiveOrigin(call, config, trustedProxies)
+                if (origin == null || !originsMatch(origin, effectiveOrigin.origin)) {
+                    call.response.header(HttpHeaders.CacheControl, "no-store")
+                    call.respondJson(
+                        HttpStatusCode.Forbidden,
+                        buildJsonObject { put("error", "Cross-origin WebSocket upgrade rejected.") }.toString(),
+                    )
+                    finish()
+                    return@intercept
+                }
+                val record = withContext(Dispatchers.IO) { tokenStore.verifyBrowserSession(cookie) }
+                if (record == null) {
+                    call.response.header(HttpHeaders.CacheControl, "no-store")
+                    call.respondJson(
+                        HttpStatusCode.Unauthorized,
+                        buildJsonObject { put("error", "Invalid or expired browser session.") }.toString(),
+                    )
+                    finish()
+                    return@intercept
+                }
+                call.attributes.put(PrincipalKey, AuthenticatedPrincipal(record, viaCookie = true))
+                return@intercept
+            }
+
+            call.response.header(HttpHeaders.CacheControl, "no-store")
+            call.respondJson(
+                HttpStatusCode.Unauthorized,
+                buildJsonObject { put("error", "Authentication required.") }.toString(),
+            )
+            finish()
+        }
+
+        routing {
+            get("/healthz") {
+                call.response.header(HttpHeaders.CacheControl, "no-store")
+                call.respondJson(
+                    HttpStatusCode.OK,
+                    buildJsonObject {
+                        put("status", "ok")
+                        put("business_protocol", BackendBusinessProtocol)
+                    }.toString(),
+                )
+            }
+
+            get("/readyz") {
+                call.response.header(HttpHeaders.CacheControl, "no-store")
+                val pgOk = runCatching {
+                    withContext(Dispatchers.IO) {
+                        database.withConnection { conn -> conn.query("SELECT 1").isNotEmpty() }
+                    }
+                }.getOrDefault(false)
+                val redisOk = runCatching { checkRedisReady() }.getOrDefault(false)
+                val rabbitOk = runCatching { checkRabbitMqReady() }.getOrDefault(false)
+                val ready = pgOk && redisOk && rabbitOk
+                val status = if (ready) HttpStatusCode.OK else HttpStatusCode.ServiceUnavailable
+                call.respondJson(
+                    status,
+                    buildJsonObject {
+                        put("status", if (ready) "ready" else "not_ready")
+                        put("business_protocol", BackendBusinessProtocol)
+                        put("postgres", pgOk)
+                        put("redis", redisOk)
+                        put("rabbitmq", rabbitOk)
+                    }.toString(),
+                )
+            }
+
+            get("/api/v1/auth/session") {
+                call.response.header(HttpHeaders.CacheControl, "no-store")
+                val principal = call.authenticateRequest()
+                val payload = if (principal != null) {
+                    CloudSessionAuthInfo(
+                        authenticated = true,
+                        businessProtocol = BackendBusinessProtocol,
+                        workingDirectory = config.workingDirectory,
+                        tokenLabel = principal.record.label,
+                    )
+                } else {
+                    CloudSessionAuthInfo(
+                        authenticated = false,
+                        businessProtocol = BackendBusinessProtocol,
+                        workingDirectory = null,
+                        tokenLabel = null,
+                    )
+                }
+                call.respondJson(HttpStatusCode.OK, WireJson.encodeToString(CloudSessionAuthInfo.serializer(), payload))
+            }
+
+            post("/api/v1/auth/login") {
+                call.response.header(HttpHeaders.CacheControl, "no-store")
+                val body = call.readJsonObjectOrNull()
+                val token = (body?.get("token") as? JsonPrimitive)?.contentOrNull?.trim()
+                if (token.isNullOrEmpty()) {
+                    call.respondJson(
+                        HttpStatusCode.BadRequest,
+                        buildJsonObject { put("error", "Device token is required.") }.toString(),
+                    )
+                    return@post
+                }
+                val record = withContext(Dispatchers.IO) { tokenStore.verifyDeviceToken(token) }
+                if (record == null) {
+                    call.respondJson(
+                        HttpStatusCode.Unauthorized,
+                        buildJsonObject { put("error", "Invalid or revoked device token.") }.toString(),
+                    )
+                    return@post
+                }
+                val sessionId = withContext(Dispatchers.IO) {
+                    tokenStore.createBrowserSession(record.tokenId, config.sessionTtlSeconds)
+                }
+                val effectiveOrigin = resolveEffectiveOrigin(call, config, trustedProxies)
+                call.response.cookies.append(
+                    Cookie(
+                        name = CloudSessionCookieName,
+                        value = sessionId,
+                        maxAge = config.sessionTtlSeconds.coerceAtMost(Int.MAX_VALUE.toLong()).toInt(),
+                        path = "/",
+                        secure = effectiveOrigin.isSecure,
+                        httpOnly = true,
+                        extensions = mapOf("SameSite" to "Lax"),
+                    ),
+                )
+                val payload = CloudSessionAuthInfo(
+                    authenticated = true,
+                    businessProtocol = BackendBusinessProtocol,
+                    workingDirectory = config.workingDirectory,
+                    tokenLabel = record.label,
+                )
+                call.respondJson(HttpStatusCode.OK, WireJson.encodeToString(CloudSessionAuthInfo.serializer(), payload))
+            }
+
+            post("/api/v1/auth/logout") {
+                call.response.header(HttpHeaders.CacheControl, "no-store")
+                val cookie = call.request.cookies[CloudSessionCookieName]
+                if (!cookie.isNullOrBlank()) {
+                    withContext(Dispatchers.IO) { tokenStore.revokeBrowserSession(cookie) }
+                }
+                val effectiveOrigin = resolveEffectiveOrigin(call, config, trustedProxies)
+                call.response.cookies.append(
+                    Cookie(
+                        name = CloudSessionCookieName,
+                        value = "",
+                        maxAge = 0,
+                        path = "/",
+                        secure = effectiveOrigin.isSecure,
+                        httpOnly = true,
+                        extensions = mapOf("SameSite" to "Lax"),
+                    ),
+                )
+                call.respond(HttpStatusCode.NoContent)
+            }
+
+            get("/api/v1/oauth/config") {
+                call.response.header(HttpHeaders.CacheControl, "no-store")
+                val effectiveOrigin = resolveEffectiveOrigin(call, config, trustedProxies)
+                if (call.requireAuthenticatedApi(effectiveOrigin) == null) return@get
+                val base = effectiveOrigin.effectivePublicBaseUrl
+                call.respondJson(
+                    HttpStatusCode.OK,
+                    buildJsonObject {
+                        put("public_base_url", base)
+                        put("mcp_callback_url", "$base$CloudMcpOAuthCallbackPath")
+                        put("openai_callback_url", "$base$CloudOpenAiOAuthCallbackPath")
+                    }.toString(),
+                )
+            }
+
+            post("/api/v1/oauth/openai/probe") {
+                call.response.header(HttpHeaders.CacheControl, "no-store")
+                val effectiveOrigin = resolveEffectiveOrigin(call, config, trustedProxies)
+                if (call.requireAuthenticatedApi(effectiveOrigin) == null) return@post
+                val base = effectiveOrigin.effectivePublicBaseUrl
+                val httpsCallbackUrl = if (base.startsWith("https://", ignoreCase = true)) {
+                    "$base$CloudOpenAiOAuthCallbackPath"
+                } else {
+                    null
+                }
+                val response = OpenAiCloudAuthProbeResponse(
+                    mode = if (httpsCallbackUrl != null) "https_callback" else "device_code",
+                    callbackUrl = httpsCallbackUrl,
+                    deviceAuthSupported = true,
+                )
+                call.respondJson(
+                    HttpStatusCode.OK,
+                    WireJson.encodeToString(OpenAiCloudAuthProbeResponse.serializer(), response),
+                )
+            }
+
+            post("/api/v1/oauth/openai/device/start") {
+                call.response.header(HttpHeaders.CacheControl, "no-store")
+                val effectiveOrigin = resolveEffectiveOrigin(call, config, trustedProxies)
+                if (call.requireAuthenticatedApi(effectiveOrigin) == null) return@post
+                val started = try {
+                    deviceAuthGateway.startDeviceAuth()
+                } catch (cancellation: CancellationException) {
+                    throw cancellation
+                } catch (failure: Exception) {
+                    serverLogger.warn { "OpenAI device auth start failed: ${failure.message}" }
+                    call.respondJson(
+                        HttpStatusCode.BadGateway,
+                        buildJsonObject { put("error", failure.message ?: "Failed to start device authorization.") }.toString(),
+                    )
+                    return@post
+                }
+                call.respondJson(
+                    HttpStatusCode.OK,
+                    WireJson.encodeToString(OpenAiDeviceAuthStartResponse.serializer(), started),
+                )
+            }
+
+            post("/api/v1/oauth/openai/device/poll") {
+                call.response.header(HttpHeaders.CacheControl, "no-store")
+                val effectiveOrigin = resolveEffectiveOrigin(call, config, trustedProxies)
+                if (call.requireAuthenticatedApi(effectiveOrigin) == null) return@post
+                val body = call.readJsonObjectOrNull()
+                val deviceAuthId = (body?.get("device_auth_id") as? JsonPrimitive)?.contentOrNull?.trim()
+                val userCode = (body?.get("user_code") as? JsonPrimitive)?.contentOrNull?.trim()
+                if (deviceAuthId.isNullOrEmpty()) {
+                    call.respondJson(
+                        HttpStatusCode.BadRequest,
+                        buildJsonObject { put("error", "device_auth_id is required.") }.toString(),
+                    )
+                    return@post
+                }
+                val poll = try {
+                    deviceAuthGateway.pollDeviceAuth(deviceAuthId = deviceAuthId, userCode = userCode)
+                } catch (cancellation: CancellationException) {
+                    throw cancellation
+                } catch (failure: Exception) {
+                    serverLogger.warn { "OpenAI device auth poll failed." }
+                    OpenAiDeviceAuthPollResponse(status = "failed", error = failure.message ?: "Device auth poll failed.")
+                }
+                call.respondJson(
+                    HttpStatusCode.OK,
+                    WireJson.encodeToString(OpenAiDeviceAuthPollResponse.serializer(), poll),
+                )
+            }
+
+            for (callbackPath in listOf(CloudMcpOAuthCallbackPath, CloudOpenAiOAuthCallbackPath)) {
+                get(callbackPath) {
+                    call.response.header(HttpHeaders.CacheControl, "no-store")
+                    call.response.header("Referrer-Policy", "no-referrer")
+                    call.response.header("X-Content-Type-Options", "nosniff")
+                    val rawQuery = call.request.queryString()
+                    val queryMap = call.request.queryParameters.toMap()
+                    val accepted = oauthCallbackHub.handleCallback(
+                        path = callbackPath,
+                        query = queryMap,
+                        rawQuery = rawQuery,
+                    )
+                    if (accepted) {
+                        call.respondText(
+                            text = OAuthCallbackSuccessHtml,
+                            contentType = ContentType.Text.Html.withParameter("charset", "utf-8"),
+                            status = HttpStatusCode.OK,
+                        )
+                    } else {
+                        call.respondText(
+                            text = OAuthCallbackRejectedHtml,
+                            contentType = ContentType.Text.Html.withParameter("charset", "utf-8"),
+                            status = HttpStatusCode.BadRequest,
+                        )
+                    }
+                }
+            }
+
+            route("/rpc/v1") {
+                webSocket {
+                    serveKrpc()
+                }
+            }
+
+            if (config.staticDir != null) {
+                val rootDir = File(config.staticDir)
+                require(rootDir.isDirectory) { "Static web directory does not exist: ${config.staticDir}" }
+                staticFiles("/", rootDir) {
+                    default("index.html")
+                    preCompressed(CompressedFileType.BROTLI, CompressedFileType.GZIP)
+                    contentType { file ->
+                        val baseName = file.name.removeSuffix(".br").removeSuffix(".gz")
+                        if (baseName.endsWith(".wasm", ignoreCase = true)) ApplicationWasm else null
+                    }
+                }
+            } else {
+                staticResources("/", "static/web") {
+                    default("index.html")
+                    preCompressed(CompressedFileType.BROTLI, CompressedFileType.GZIP)
+                    contentType { url ->
+                        val basePath = url.path.removeSuffix(".br").removeSuffix(".gz")
+                        if (basePath.endsWith(".wasm", ignoreCase = true)) ApplicationWasm else null
+                    }
+                }
+            }
+        }
+    }
+
+    var primaryError: Throwable? = null
+    try {
+        engine.startSuspend(wait = false)
+        val boundPort = engine.engine.resolvedConnectors().single().port
+        block(CloudBackendHandle(boundPort = boundPort, isTls = loadedTls != null))
+    } catch (failure: Throwable) {
+        primaryError = failure
+        throw failure
+    } finally {
+        try {
+            withContext(NonCancellable) {
+                val toClose = connectionsMutex.withLock {
+                    stopping = true
+                    activeTransports.toList()
+                }
+                try {
+                    coroutineScope { toClose.map { async { it.shutdown() } }.awaitAll() }
+                } finally {
+                    try {
+                        engine.stopSuspend(gracePeriodMillis = 200, timeoutMillis = 2_000)
+                    } finally {
+                        ownedOpenAiHttpClient?.close()
+                    }
+                }
+            }
+        } catch (cleanup: Throwable) {
+            if (primaryError == null) throw cleanup else primaryError.addSuppressed(cleanup)
+        }
+    }
+}
+
+private fun isStaticWebPath(path: String): Boolean =
+    !path.startsWith("/api/") &&
+        !path.startsWith("/rpc/") &&
+        !path.startsWith("/oauth/") &&
+        path != "/healthz" &&
+        path != "/readyz"
+
+private suspend fun ApplicationCall.respondJson(status: HttpStatusCode, body: String) {
+    respondText(
+        text = body,
+        contentType = ContentType.Application.Json.withParameter("charset", "utf-8"),
+        status = status,
+    )
+}
+
+private suspend fun ApplicationCall.readJsonObjectOrNull(): JsonObject? {
+    val bytes = receiveChannel().readRemaining(MaxJsonBodyBytes.toLong() + 1L).use { it.readByteArray() }
+    if (bytes.size > MaxJsonBodyBytes) return null
+    val text = try {
+        bytes.decodeToString(throwOnInvalidSequence = true)
+    } catch (_: Exception) {
+        return null
+    }
+    return try {
+        Json.parseToJsonElement(text) as? JsonObject
+    } catch (_: Exception) {
+        null
+    }
+}
+
+private val OAuthCallbackSuccessHtml: String = """
+    <!doctype html>
+    <html lang="en">
+    <head><meta charset="utf-8"><title>Kodex Authorization Complete</title></head>
+    <body>
+    <h1>Authorization received</h1>
+    <p>You may close this window and return to Kodex.</p>
+    </body>
+    </html>
+""".trimIndent()
+
+private val OAuthCallbackRejectedHtml: String = """
+    <!doctype html>
+    <html lang="en">
+    <head><meta charset="utf-8"><title>Kodex Authorization Rejected</title></head>
+    <body>
+    <h1>Authorization callback rejected</h1>
+    <p>This authorization link is invalid, expired, or has already been used.</p>
+    </body>
+    </html>
+""".trimIndent()
