@@ -1,0 +1,51 @@
+package io.github.stream29.kodex.rpc.browser
+
+import io.github.stream29.kodex.rpc.local.FrontendRpcConnection
+import kotlinx.coroutines.CoroutineScope
+
+/** Session state reported by the same-origin cloud backend. */
+public data class CloudSessionStatus(
+    public val authenticated: Boolean,
+    public val businessProtocol: String,
+    public val workingDirectory: String? = null,
+    public val tokenLabel: String? = null,
+)
+
+/**
+ * Probes the current same-origin cloud backend session via `GET <origin>/api/v1/auth/session`.
+ *
+ * @throws IllegalArgumentException if [origin] is not a valid HTTP(S) origin.
+ * @throws IllegalStateException if the cloud backend is unreachable or returns an invalid response.
+ */
+public expect suspend fun fetchCloudSession(origin: String): CloudSessionStatus
+
+/**
+ * Authenticates with a device token via `POST <origin>/api/v1/auth/login` and establishes the
+ * same-origin session cookie.
+ *
+ * @throws IllegalArgumentException if [origin] is invalid or [token] is blank.
+ * @throws IllegalStateException if sign-in is rejected or the cloud backend is unreachable.
+ */
+public expect suspend fun loginCloudSession(origin: String, token: String): CloudSessionStatus
+
+/**
+ * Clears the current same-origin cloud backend session cookie via `POST <origin>/api/v1/auth/logout`.
+ *
+ * @throws IllegalArgumentException if [origin] is not a valid HTTP(S) origin.
+ * @throws IllegalStateException if sign-out fails or the cloud backend is unreachable.
+ */
+public expect suspend fun logoutCloudSession(origin: String): Unit
+
+/**
+ * Connects to the same-origin cloud backend kRPC WebSocket (`/rpc/v1?protocol=...`) using the
+ * browser's session cookie. On disconnect, re-probes `/api/v1/auth/session` and transitions to
+ * terminal failure if the session is unauthenticated or protocol-incompatible rather than
+ * retrying indefinitely.
+ *
+ * @throws IllegalArgumentException if [origin] is invalid or the backend business protocol is incompatible.
+ * @throws IllegalStateException if the session is unauthenticated or the initial connection cannot be established.
+ */
+public expect suspend fun <R> withCloudBrowserClient(
+    origin: String,
+    block: suspend CoroutineScope.(workingDirectory: String, FrontendRpcConnection) -> R,
+): R
