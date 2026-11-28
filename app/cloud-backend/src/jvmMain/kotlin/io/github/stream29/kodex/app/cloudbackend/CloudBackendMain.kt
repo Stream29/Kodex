@@ -4,6 +4,8 @@ package io.github.stream29.kodex.app.cloudbackend
 
 import com.github.ajalt.clikt.core.CoreCliktCommand
 import com.github.ajalt.clikt.core.Context
+import com.github.ajalt.clikt.core.PrintMessage
+import com.github.ajalt.clikt.core.context
 import com.github.ajalt.clikt.core.main as cliktMain
 import com.github.ajalt.clikt.core.subcommands
 import com.github.ajalt.clikt.parameters.options.default
@@ -45,6 +47,13 @@ private val CliJson: Json = Json {
     explicitNulls = false
 }
 
+@OptIn(ExperimentalSerializationApi::class)
+private val ImportReportJson: Json = Json {
+    prettyPrint = true
+    encodeDefaults = true
+    explicitNulls = true
+}
+
 public actual fun main(args: Array<String>) {
     buildCloudBackendCli().cliktMain(args)
 }
@@ -52,6 +61,7 @@ public actual fun main(args: Array<String>) {
 internal fun buildCloudBackendCli(): CoreCliktCommand =
     KodexCloudBackendCommand().subcommands(
         ServeCommand(),
+        ImportSqliteCommand(),
         TokenCommand().subcommands(
             TokenCreateCommand(),
             TokenListCommand(),
@@ -60,6 +70,17 @@ internal fun buildCloudBackendCli(): CoreCliktCommand =
     )
 
 internal class KodexCloudBackendCommand : CoreCliktCommand(name = "kodex-cloud-backend") {
+    init {
+        context {
+            readEnvvar = { name -> System.getenv(name) }
+            echoMessage = { _, message, newline, err ->
+                val stream = if (err) System.err else System.out
+                if (newline) stream.println(message) else stream.print(message)
+            }
+            exitProcess = { status -> kotlin.system.exitProcess(status) }
+        }
+    }
+
     override val printHelpOnEmptyArgs: Boolean = true
 
     override fun help(context: Context): String =
@@ -95,7 +116,7 @@ internal abstract class PostgresCliCommand(name: String) : CoreCliktCommand(name
         help = "Optional CA certificate path for PostgreSQL TLS",
     )
 
-    protected fun openPostgresDatabase(): PostgresDatabase {
+    protected fun openPostgresDatabase(includeReadOnly: Boolean = true): PostgresDatabase {
         val ssl = parsePostgresSslMode(pgSslMode)
         val config = PostgresConfig(
             host = pgHost,
@@ -106,14 +127,30 @@ internal abstract class PostgresCliCommand(name: String) : CoreCliktCommand(name
             sslRootCert = pgSslRootCert,
         )
         val appCreds = PostgresCredentials(username = pgUser, password = pgPassword)
-        val roCreds = pgRoUser?.takeIf { it.isNotBlank() }?.let { user ->
-            PostgresCredentials(username = user, password = pgRoPassword.orEmpty())
+        val roCreds = if (includeReadOnly) {
+            pgRoUser?.takeIf { it.isNotBlank() }?.let { user ->
+                PostgresCredentials(username = user, password = pgRoPassword.orEmpty())
+            }
+        } else {
+            null
         }
         return PostgresDatabase.open(
             config = config,
             appCredentials = appCreds,
             readOnlyCredentials = roCreds,
         )
+    }
+
+    protected fun redactCliSecrets(text: String): String {
+        var result = text
+        val secrets = listOfNotNull(
+            pgPassword.takeIf { it.isNotEmpty() },
+            pgRoPassword?.takeIf { it.isNotEmpty() },
+        )
+        for (secret in secrets) {
+            result = result.replace(secret, "<redacted>")
+        }
+        return result
     }
 }
 
@@ -344,6 +381,54 @@ internal class TokenRevokeCommand : PostgresCliCommand(name = "revoke") {
                         put("revoked", revoked)
                     },
                 ),
+            )
+        }
+    }
+}
+
+internal class ImportSqliteCommand : PostgresCliCommand(name = "import-sqlite") {
+    override fun help(context: Context): String =
+        "Perform a one-shot read-only import from a v0.9.x SQLite v5 database into an empty PostgreSQL target."
+
+    private val sqliteDbPath: String by option(
+        "--sqlite-db",
+        envvar = "KODEX_SQLITE_DB",
+        help = "Path to the read-only v0.9.x SQLite v5 database file",
+    ).required()
+
+    private val environmentId: String by option(
+        "--environment-id",
+        envvar = "KODEX_ENVIRONMENT_ID",
+        help = "Target session environment identifier",
+    ).default(DefaultSessionEnvironmentId)
+
+    override fun run() {
+        try {
+            val importConfig = SqliteImportConfig(
+                sqliteDbPath = sqliteDbPath,
+                environmentId = environmentId,
+            )
+            openPostgresDatabase(includeReadOnly = false).use { database ->
+                val report = runBlocking {
+                    importSqliteV5ToPostgres(importConfig, database)
+                }
+                echo(ImportReportJson.encodeToString(SqliteImportReport.serializer(), report))
+            }
+        } catch (error: SqliteImportException) {
+            val safeMessage = redactCliSecrets(error.message ?: error.code.name)
+            throw PrintMessage(
+                message = "Import failed [${error.code}]: $safeMessage",
+                statusCode = 1,
+                printError = true,
+            )
+        } catch (error: PrintMessage) {
+            throw error
+        } catch (error: Throwable) {
+            val safeMessage = redactCliSecrets(error.message ?: error::class.simpleName.orEmpty())
+            throw PrintMessage(
+                message = "Import failed [${SqliteImportErrorCode.IMPORT_FAILED}]: $safeMessage",
+                statusCode = 1,
+                printError = true,
             )
         }
     }

@@ -215,10 +215,12 @@ kotlin {
                 implementation(libs.ktor.server.websockets)
                 implementation(libs.postgresql)
                 implementation(libs.hikaricp)
+                implementation(libs.sqlite.jdbc)
                 runtimeOnly(libs.slf4j.simple)
             }
         }
         jvmTest.dependencies {
+            implementation(project(":agent-session-test"))
             implementation(project(":openai-client-test"))
             implementation(project(":rpc-in-memory"))
             implementation(libs.kotlinx.coroutines.test)
@@ -243,6 +245,13 @@ val cloudE2eEnvNames = listOf(
     "KODEX_TEST_CLOUD_PG_RO_PASSWORD",
     "KODEX_TEST_CLOUD_REDIS_URI",
     "KODEX_TEST_CLOUD_RABBITMQ_URI",
+    "KODEX_TEST_PG_HOST",
+    "KODEX_TEST_PG_PORT",
+    "KODEX_TEST_PG_DB",
+    "KODEX_TEST_PG_USER",
+    "KODEX_TEST_PG_PASSWORD",
+    "KODEX_TEST_PG_RO_USER",
+    "KODEX_TEST_PG_RO_PASSWORD",
 )
 
 tasks.withType<org.gradle.api.tasks.testing.Test>().configureEach {

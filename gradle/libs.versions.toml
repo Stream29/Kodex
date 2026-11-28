@@ -33,6 +33,7 @@ lettuce = "6.5.5.RELEASE"
 rabbitmq-amqp-client = "5.25.0"
 postgresql = "42.7.5"
 hikaricp = "6.3.0"
+sqlite-jdbc = "3.49.1.0"
 slf4j = "2.0.17"
 
 [libraries]
@@ -103,6 +104,7 @@ lettuce-core = { module = "io.lettuce:lettuce-core", version.ref = "lettuce" }
 rabbitmq-amqp-client = { module = "com.rabbitmq:amqp-client", version.ref = "rabbitmq-amqp-client" }
 postgresql = { module = "org.postgresql:postgresql", version.ref = "postgresql" }
 hikaricp = { module = "com.zaxxer:HikariCP", version.ref = "hikaricp" }
+sqlite-jdbc = { module = "org.xerial:sqlite-jdbc", version.ref = "sqlite-jdbc" }
 slf4j-simple = { module = "org.slf4j:slf4j-simple", version.ref = "slf4j" }
 
 [bundles]
