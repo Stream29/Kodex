@@ -141,6 +141,12 @@ moduleTree("agent-storage") {
     module("in-memory")
 }
 
+moduleTree("agent-turn") {
+    module("contract")
+    module("in-memory")
+    module("redis")
+}
+
 moduleTree("app") {
     moduleTree("backend") {
         module("settings")
