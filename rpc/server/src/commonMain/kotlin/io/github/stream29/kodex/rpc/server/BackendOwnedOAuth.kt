@@ -45,6 +45,7 @@ internal class BackendOwnedOAuth(
     private val cancelInner: suspend (Long) -> Unit,
     private val releaseInner: suspend (Long) -> Unit,
     private val openListener: suspend (CoroutineScope, List<String>) -> OAuthLoopbackListener = ::openOAuthLoopbackListener,
+    private val openTargetListener: (suspend (CoroutineScope, OAuthTarget, List<String>) -> OAuthLoopbackListener)? = null,
     private val callbackDeadline: Duration = 10.minutes,
     capacity: Int = 128,
     private val timeSource: TimeSource = TimeSource.Monotonic,
@@ -153,7 +154,9 @@ internal class BackendOwnedOAuth(
                 }
             }
             val callback = run {
-                val opened = openListener(owner, candidates(slot.target))
+                val targetCandidates = candidates(slot.target)
+                val opened = openTargetListener?.invoke(owner, slot.target, targetCandidates)
+                    ?: openListener(owner, targetCandidates)
                 listener = opened
                 val prepared = begin(slot.target, opened.redirectUri) { innerId = it }
                 check(innerId == prepared.id) { "OAuth preparation identity mismatch." }

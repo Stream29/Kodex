@@ -2,6 +2,7 @@ plugins {
     id("kodex.spec-api-module")
     id("kodex.kmp-spec-impl")
     id("kodex.kmp-cli")
+    id("kodex.kmp-jvm")
     id("kodex.kmp-tests")
     id("kodex.krpc-utils-patch")
 }
@@ -22,6 +23,11 @@ kotlin {
         commonTest.dependencies {
             implementation(libs.kotlinx.coroutines.test)
             implementation(project(":utils-kotlinx-io-coroutines"))
+        }
+        jvmTest.dependencies {
+            runtimeOnly(libs.slf4j.simple)
+        }
+        nativeTest.dependencies {
             implementation(project(":rpc-in-memory"))
             implementation(project(":rpc-client"))
             implementation(project(":rpc-server"))

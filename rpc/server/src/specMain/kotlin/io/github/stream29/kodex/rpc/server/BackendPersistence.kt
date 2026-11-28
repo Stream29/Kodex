@@ -1,0 +1,71 @@
+package io.github.stream29.kodex.rpc.server
+
+import io.github.stream29.kodex.agenteventbus.AgentEventBus
+import io.github.stream29.kodex.agenteventbus.AgentNotificationSignal
+import io.github.stream29.kodex.agentschedule.contract.ScheduleRepository
+import io.github.stream29.kodex.agentsession.contract.KodexAgentSession
+import io.github.stream29.kodex.agentsession.contract.KodexSessionEntry
+import io.github.stream29.kodex.agentsession.contract.KodexSessionRepository
+import io.github.stream29.kodex.agentsession.contract.StoredAgent
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.rpc.models.AgentSqlQueryResult
+import io.github.stream29.kodex.rpc.models.AgentSqlSchemaResult
+import io.github.stream29.kodex.rpc.models.Notification
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.flow.Flow
+import kotlin.time.Instant
+
+/** Summary of one session group keyed by working directory. */
+public data class BackendSessionGroupSummary(
+    public val cwd: String?,
+    public val groupNonce: Long,
+    public val latestUpdatedAt: Instant?,
+    public val hasRunning: Boolean,
+    public val hasUnarchived: Boolean,
+)
+
+/** One page of session entries in a working-directory group. */
+public data class BackendSessionGroupPage(
+    public val groupNonce: Long,
+    public val entries: List<KodexSessionEntry>,
+    public val hiddenCount: Int,
+)
+
+/** Optional read-only SQL query service backed by the persistence layer. */
+public interface BackendAgentSqlService {
+    public suspend fun query(sql: String): AgentSqlQueryResult
+    public suspend fun schema(): AgentSqlSchemaResult
+}
+
+/** Storage-agnostic persistence boundary owned by a backend service graph. */
+public interface BackendPersistence {
+    public val sessionRepository: KodexSessionRepository
+    public val scheduleRepository: ScheduleRepository
+    public val runnerFailure: Deferred<Throwable>
+    public val agentSql: BackendAgentSqlService?
+
+    public fun ensureAdmission(): Unit
+    public fun startScheduleRunner(eventBus: AgentEventBus): Unit
+    public fun startAwaitDeadlineRunner(eventBus: AgentEventBus): Unit
+
+    public suspend fun createChild(
+        parentAgentId: AgentId,
+        expectedOwner: KodexAgentSession? = null,
+    ): StoredAgent
+
+    public suspend fun discardUninitializedChild(agentId: AgentId): Boolean
+    public suspend fun markChildCompleted(agentId: AgentId): AgentId?
+
+    public val sessionGroupsNonce: Flow<Long>
+    public fun sessionGroupNonce(cwd: String?): Flow<Long>
+    public suspend fun listSessionGroups(): List<BackendSessionGroupSummary>
+    public suspend fun listSessionsInGroup(
+        cwd: String?,
+        includeArchived: Boolean,
+        limit: Int?,
+    ): BackendSessionGroupPage
+
+    public suspend fun projectNotification(signal: AgentNotificationSignal): Notification?
+    public suspend fun shutdownSessions(): Unit
+    public suspend fun closeAndDrain(): Unit
+}

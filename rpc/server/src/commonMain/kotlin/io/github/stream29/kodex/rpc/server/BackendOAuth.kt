@@ -38,14 +38,9 @@ internal class BackendOAuth internal constructor(
     private val credentials: BackendFileSystemAuthStore,
     private val openAi: OpenAiLoginClient,
     private val mcp: McpManagerImpl,
-    private val waitForCallbackDeadline: suspend (Duration) -> Unit,
+    private val allowCustomRedirect: Boolean = false,
+    private val waitForCallbackDeadline: suspend (Duration) -> Unit = { delay(it) },
 ) : AutoCloseable {
-    constructor(
-        scope: CoroutineScope,
-        credentials: BackendFileSystemAuthStore,
-        openAi: OpenAiLoginClient,
-        mcp: McpManagerImpl,
-    ) : this(scope, credentials, openAi, mcp, { delay(it) })
     private val owner = scope.supervisorChildScope()
     private val mutex = Mutex()
     private val attempts = mutableMapOf<Long, Attempt>()
@@ -68,7 +63,7 @@ internal class BackendOAuth internal constructor(
     ): BackendOAuthPreparation {
         currentCoroutineContext().ensureActive()
         owner.ensureActive()
-        validateRedirect(target, redirectUri)
+        validateRedirect(target, redirectUri, allowCustomRedirect)
         val attempt = mutex.withLock {
             require(attempts.values.none { it.target == target }) { "This target is already authorizing." }
             check(nextId < Long.MAX_VALUE) { "OAuth attempt identities are exhausted." }
@@ -235,16 +230,18 @@ private class Attempt(val id: Long, val target: OAuthTarget, val redirectUri: St
     var expiry: Job? = null
 }
 
-private fun validateRedirect(target: OAuthTarget, value: String) {
+private fun validateRedirect(target: OAuthTarget, value: String, allowCustomRedirect: Boolean) {
     val uri = Url(value)
-    require(uri.protocol.name == "http" && uri.host in setOf("localhost", "127.0.0.1")) {
+    val isLoopbackHttp = uri.protocol.name == "http" && uri.host in setOf("localhost", "127.0.0.1")
+    val isCustomHttps = allowCustomRedirect && uri.protocol.name == "https" && uri.host.isNotBlank()
+    require(isLoopbackHttp || isCustomHttps) {
         "OAuth requires a supported loopback redirect."
     }
     require(uri.user == null && uri.password == null && uri.fragment.isEmpty() && uri.parameters.isEmpty()) {
         "The redirect must not contain user information, query parameters or a fragment."
     }
     require(uri.port in 1..65535) { "The redirect port is invalid." }
-    if (target is OAuthTarget.OpenAi) {
+    if (target is OAuthTarget.OpenAi && !isCustomHttps) {
         require(uri.host == "localhost" && uri.port in setOf(1455, 1457) && uri.encodedPath == "/auth/callback") {
             "The OpenAI callback address is unsupported."
         }

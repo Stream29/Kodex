@@ -2,6 +2,7 @@ plugins {
     id("kodex.spec-api-module")
     id("kodex.kmp-spec-impl")
     id("kodex.kmp-host")
+    id("kodex.kmp-jvm")
     id("kodex.ktor-native-network-override")
     alias(libs.plugins.kotlin.serialization)
     id("kodex.kmp-tests")
@@ -36,6 +37,9 @@ kotlin {
         }
         mingwX64Main.dependencies {
             implementation(libs.bundles.ktor.client.mingw.engines)
+        }
+        jvmMain.dependencies {
+            implementation(libs.ktor.client.cio)
         }
         commonTest.dependencies {
             implementation(project(":openai-json-codec"))

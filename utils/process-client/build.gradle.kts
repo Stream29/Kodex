@@ -8,6 +8,7 @@ plugins {
     id("kodex.spec-api-module")
     id("kodex.kmp-spec-impl")
     id("kodex.kmp-host")
+    id("kodex.kmp-jvm")
     id("kodex.kmp-tests")
 }
 
@@ -18,10 +19,12 @@ kotlin {
 
     applyHierarchyTemplate(KotlinHierarchyTemplate.default) {
         common {
-            group("posix") {
-                withLinuxX64()
-                withLinuxArm64()
-                withMacosArm64()
+            group("native") {
+                group("posix") {
+                    withLinuxX64()
+                    withLinuxArm64()
+                    withMacosArm64()
+                }
             }
         }
     }

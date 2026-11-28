@@ -37,6 +37,9 @@ kotlin {
         nativeMain.dependencies {
             implementation(project(":utils-shell-client-system"))
         }
+        jvmMain.dependencies {
+            implementation(project(":utils-shell-client-system"))
+        }
         commonTest.dependencies {
             implementation(project(":tool-core"))
             implementation(libs.kotlinx.coroutines.core)

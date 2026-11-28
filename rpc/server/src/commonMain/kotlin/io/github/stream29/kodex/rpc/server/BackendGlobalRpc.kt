@@ -4,9 +4,7 @@ package io.github.stream29.kodex.rpc.server
 
 import io.github.stream29.kodex.agentcontext.contract.ContextPathEvaluation
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRecord
-import io.github.stream29.kodex.agentschedule.contract.ScheduleRepository
 import io.github.stream29.kodex.agentsession.contract.KodexSessionEntry
-import io.github.stream29.kodex.agentsession.sqlite.SqliteKodexSessionRepository
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionCatalogEntry
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupPage
@@ -50,13 +48,10 @@ internal class BackendGlobalRpc(
     private val account: BackendAccountState,
     private val effects: BackendFrontendEffects,
     private val sessions: BackendSessionManagement,
-    private val catalogRepository: suspend () -> SqliteKodexSessionRepository,
-    private val schedules: ScheduleRepository? = null,
+    private val persistence: BackendPersistence,
     private val home: Path? = null,
-    private val checkAdmission: () -> Unit = {},
 ) : GlobalRpc {
     private val operations: CoroutineScope = scope.supervisorChildScope()
-    private val agentSql = home?.let { BackendAgentSql(Path(it, "kodex.db")) }
     private val paths by lazy {
         val roots = settings.contextSettings.value
         BackendPathProvider(
@@ -70,7 +65,7 @@ internal class BackendGlobalRpc(
 
     private fun ensureAdmission() {
         scope.ensureActive()
-        checkAdmission()
+        persistence.ensureAdmission()
     }
 
     private inline fun <T> observation(read: () -> T): T {
@@ -154,24 +149,24 @@ internal class BackendGlobalRpc(
 
     override fun getSessionGroupsNonceFlow(): Flow<Long> = flow {
         ensureAdmission()
-        emitAll(catalogRepository().sessionGroupsNonce)
+        emitAll(persistence.sessionGroupsNonce)
     }
 
     override suspend fun listSessionGroups(): List<SessionGroupSummary> {
         ensureAdmission()
-        return catalogRepository().listSessionGroups().map {
+        return persistence.listSessionGroups().map {
             SessionGroupSummary(it.cwd, it.groupNonce, it.latestUpdatedAt, it.hasRunning, it.hasUnarchived)
         }
     }
 
     override fun getSessionGroupNonceFlow(cwd: String?): Flow<Long> = flow {
         ensureAdmission()
-        emitAll(catalogRepository().sessionGroupNonce(cwd))
+        emitAll(persistence.sessionGroupNonce(cwd))
     }
 
     override suspend fun listSessionsInGroup(cwd: String?, includeArchived: Boolean, limit: Int?): SessionGroupPage {
         ensureAdmission()
-        val page = catalogRepository().listSessionsInGroup(cwd, includeArchived, limit)
+        val page = persistence.listSessionsInGroup(cwd, includeArchived, limit)
         return SessionGroupPage(cwd, page.groupNonce, page.entries.map { it.toCatalogEntry() }, page.hiddenCount)
     }
 
@@ -183,12 +178,12 @@ internal class BackendGlobalRpc(
     override suspend fun queryAgentSql(sql: String): AgentSqlQueryResult {
         ensureAdmission()
         // Unlike accepted writes, this read is owned by the calling RPC job.
-        return checkNotNull(agentSql).query(sql)
+        return checkNotNull(persistence.agentSql) { "Agent SQL is not configured on BackendPersistence." }.query(sql)
     }
 
     override suspend fun getAgentSqlSchema(): AgentSqlSchemaResult {
         ensureAdmission()
-        return checkNotNull(agentSql).schema()
+        return checkNotNull(persistence.agentSql) { "Agent SQL is not configured on BackendPersistence." }.schema()
     }
 
     override suspend fun createSchedule(
@@ -197,9 +192,8 @@ internal class BackendGlobalRpc(
         cron: String?,
         description: String,
     ): ScheduleRecord = inBackend {
-        val repository = checkNotNull(schedules) { "ScheduleRepository is not configured on BackendGlobalRpc." }
         sessions.withPersistedAgent(agentId) {
-            repository.create(
+            persistence.scheduleRepository.create(
                 agentId = agentId,
                 triggerAt = triggerAt,
                 cron = cron,
@@ -210,13 +204,11 @@ internal class BackendGlobalRpc(
     }
 
     override suspend fun listSchedules(agentId: AgentId): List<ScheduleRecord> = inBackend {
-        val repository = checkNotNull(schedules) { "ScheduleRepository is not configured on BackendGlobalRpc." }
-        repository.list(agentId)
+        persistence.scheduleRepository.list(agentId)
     }
 
     override suspend fun deleteSchedule(scheduleId: Long): Boolean = inBackend {
-        val repository = checkNotNull(schedules) { "ScheduleRepository is not configured on BackendGlobalRpc." }
-        repository.delete(scheduleId)
+        persistence.scheduleRepository.delete(scheduleId)
     }
 
     override suspend fun listMcpTools(): List<McpCatalogTool> = observation {
