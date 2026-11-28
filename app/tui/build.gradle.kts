@@ -50,13 +50,13 @@ kotlin {
         }
         mosaicTest.dependencies {
             implementation(libs.mosaic.testing)
-            implementation(project(":app-backend-migration"))
             implementation(project(":app-backend-settings"))
             implementation(project(":mcp-contract"))
             implementation(project(":rpc-server"))
             implementation(project(":rpc-in-memory"))
             implementation(project(":app-component-application-viewmodel"))
             implementation(project(":app-component-settings-viewmodel"))
+            implementation(project(":utils-kotlinx-io-coroutines"))
         }
     }
 }

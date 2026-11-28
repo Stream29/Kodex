@@ -16,8 +16,8 @@ import io.github.stream29.kodex.rpc.contract.AgentRuntimeRpc
 import io.github.stream29.kodex.rpc.contract.GlobalRpc
 import io.github.stream29.kodex.rpc.inmemory.withInMemoryRpc
 import io.github.stream29.kodex.rpc.models.*
+import io.github.stream29.kodex.app.test.withInMemoryBackendServices
 import io.github.stream29.kodex.rpc.server.defaultBackendSettings
-import io.github.stream29.kodex.rpc.server.withBackendServices
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputQuestion
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSystem
@@ -166,7 +166,7 @@ private suspend fun withNotificationRpc(
     }
     try {
         SystemCoroutineFileSystem.createDirectories(root)
-        withBackendServices(
+        withInMemoryBackendServices(
             home = Path(root, "home"), codexHome = Path(root, "codex"), agentsHome = Path(root, "agents"),
             defaults = defaultBackendSettings().copy(
                 sessionTitle = SessionTitleSettings(false),

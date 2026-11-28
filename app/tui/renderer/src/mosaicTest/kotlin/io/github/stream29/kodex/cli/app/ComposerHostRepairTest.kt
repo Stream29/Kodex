@@ -40,8 +40,9 @@ import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
 import io.github.stream29.kodex.rpc.client.RestoringRpcClient
 import io.github.stream29.kodex.rpc.inmemory.withInMemoryRpc
 import io.github.stream29.kodex.rpc.models.AgentStateValue
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.app.test.withInMemoryBackendServices
 import io.github.stream29.kodex.rpc.server.defaultBackendSettings
-import io.github.stream29.kodex.rpc.server.withBackendServices
 import io.github.stream29.kodex.utils.rpcexception.SessionNotActive
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
@@ -457,10 +458,8 @@ private suspend fun composerHost(
         createResponse { flow { response() } }
     }
     try {
-        val seededIndex = seedUserMessage?.let { message ->
-            seedTestHistory(root, "Test Session", mapOf(1 to StableUserMessage(listOf(ContentItem.InputText(message)))))
-        }
-        withBackendServices(
+        var seededIndex: AgentId? = null
+        withInMemoryBackendServices(
             root, Path(root, "codex"), Path(root, "agents"),
             defaults = defaultBackendSettings().let {
                 it.copy(
@@ -472,6 +471,11 @@ private suspend fun composerHost(
             createLoginClient = { ComposerHostLoginClient },
             broker = InMemoryMqBroker(),
             streamService = InMemoryStreamService(),
+            seed = { repository ->
+                seededIndex = seedUserMessage?.let { message ->
+                    seedTestHistory(repository, root, "Test Session", mapOf(1 to StableUserMessage(listOf(ContentItem.InputText(message)))))
+                }
+            },
         ) { backend ->
             withInMemoryRpc(backend::register) { raw ->
                 val services = RpcServices(decorate(RestoringRpcClient(raw)))

@@ -50,28 +50,23 @@ val cliFailureBoundaryTest by testSuite {
     test("all runtime invocation branches retain their failure boundary") {
         val cases = listOf(
             listOf("tui"),
-            listOf("tui", "--backend-url", "http://127.0.0.1:18080"),
-            listOf("web"),
-            listOf("app"),
-            listOf("backend", "start"), listOf("backend", "status"), listOf("backend", "stop"),
-            listOf("backend", "reload"),
+            listOf("tui", "--backend-url", "https://kodex.example.com", "--token", "test-token"),
+            listOf("session", "list"),
         )
         for (arguments in cases) {
             val failure = IllegalStateException("branch failure")
             val parserOutput = mutableListOf<Pair<String, Boolean>>()
             val output = mutableListOf<String>()
             var reported: Throwable? = null
-            val code = dispatchCli(arguments, { msg, err -> parserOutput += msg to err }) { invocation ->
-                runCliSafely(invocation is BackendStartCommand, { 42 }, { reported = it }, { output += it }) {
+            val code = dispatchCli(arguments, { msg, err -> parserOutput += msg to err }) { _ ->
+                runCliSafely(false, { 42 }, { reported = it }, { output += it }) {
                     throw failure
                 }
             }
             assertEquals(emptyList(), parserOutput, arguments.toString())
             assertEquals(1, code, arguments.toString())
             assertSame(failure, reported, arguments.toString())
-            val prefix = if (arguments == listOf("backend", "start")) "Unable to run Kodex [pid=42]: "
-                else "Unable to run Kodex: "
-            assertEquals(listOf(prefix + "branch failure"), output, arguments.toString())
+            assertEquals(listOf("Unable to run Kodex: branch failure"), output, arguments.toString())
         }
     }
 }

@@ -8,6 +8,7 @@ import de.infix.testBalloon.framework.core.testScope
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agenteventbus.AgentEventBus
 import io.github.stream29.kodex.agentruntime.contract.submitUserMessage
+import io.github.stream29.kodex.agentsession.inmemory.InMemorySessionStore
 import io.github.stream29.kodex.agentsession.test.testKodexAgentDependencies
 import io.github.stream29.kodex.agentstate.contract.KodexAgentStateValue
 import io.github.stream29.kodex.agentstate.contract.clearPending
@@ -88,12 +89,17 @@ val awaitDeadlineRunnerTest by testSuite(
                         }
                     }
                 }, clock).use { dependencies ->
-                    fun persistence() = LazySqliteBackendPersistence(
-                        this, home, dependencies, {}, { 20.seconds }, {}, sessionTtl = 1200.milliseconds, broker = InMemoryMqBroker(),
+                    val sharedStore = InMemorySessionStore()
+                    fun persistence() = InMemoryBackendPersistence(
+                        owner = this,
+                        dependencies = dependencies,
+                        broker = InMemoryMqBroker(),
+                        store = sharedStore,
+                        sessionTtl = 1200.milliseconds,
                     )
                     val first = persistence()
                     val agentId = try {
-                        val repository = first.acquire().first
+                        val repository = first.sessions
                         first.startAwaitDeadlineRunner(AgentEventBus(first.sessionRepository, InMemoryMqBroker()))
                         val rootId = repository.create()
                         val id = repository.createChild(rootId).agentId
@@ -117,7 +123,7 @@ val awaitDeadlineRunnerTest by testSuite(
                     wallTime.value = origin + 91.seconds // pass the original deadline while the backend is stopped
                     val second = persistence()
                     try {
-                        val repository = second.acquire().first
+                        val repository = second.sessions
                         assertTrue(repository.openSessions.value.isEmpty())
                         assertEquals(origin + 90.seconds, repository.pendingAwaitDeadlines.value.getValue(agentId).timeoutAt)
                         failNext.value = true
@@ -171,11 +177,13 @@ val awaitDeadlineRunnerTest by testSuite(
                         }
                     }
                 }, clock).use { dependencies ->
-                    val backend = LazySqliteBackendPersistence(
-                        this, home, dependencies, {}, { 20.seconds }, {}, broker = InMemoryMqBroker(),
+                    val backend = InMemoryBackendPersistence(
+                        owner = this,
+                        dependencies = dependencies,
+                        broker = InMemoryMqBroker(),
                     )
                     try {
-                        val (repository) = backend.acquire()
+                        val repository = backend.sessions
                         backend.startAwaitDeadlineRunner(AgentEventBus(backend.sessionRepository, InMemoryMqBroker()))
                         val ids = List(2) { repository.create() }
                         val sessions = ids.map { id ->

@@ -28,7 +28,6 @@ kotlin {
         }
         nativeTest.dependencies {
             implementation(project(":rpc-server"))
-            implementation(project(":app-backend-migration"))
             implementation(project(":app-backend-settings"))
             implementation(project(":openai-client"))
             implementation(project(":app-rpc-test-support"))
@@ -37,6 +36,7 @@ kotlin {
             implementation(project(":agent-session-test"))
             implementation(project(":openai-client-test"))
             implementation(project(":utils-coroutines"))
+            implementation(project(":utils-kotlinx-io-coroutines"))
             implementation(libs.kotlinx.coroutines.test)
         }
     }

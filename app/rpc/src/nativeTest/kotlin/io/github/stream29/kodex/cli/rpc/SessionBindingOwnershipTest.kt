@@ -14,8 +14,8 @@ import io.github.stream29.kodex.openai.client.contract.OpenAiLoginClient
 import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
 import io.github.stream29.kodex.rpc.client.RestoringRpcClient
 import io.github.stream29.kodex.rpc.inmemory.withInMemoryRpc
+import io.github.stream29.kodex.app.test.withInMemoryBackendServices
 import io.github.stream29.kodex.rpc.server.defaultBackendSettings
-import io.github.stream29.kodex.rpc.server.withBackendServices
 import io.github.stream29.kodex.utils.rpcexception.SessionNotActive
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
@@ -246,7 +246,7 @@ private suspend fun sessionFrontend(
         createResponse { flow { answer() } }
     }
     try {
-        withBackendServices(
+        withInMemoryBackendServices(
             home, Path(home, "codex"), Path(home, "agents"),
             defaults = defaultBackendSettings().let {
                 it.copy(

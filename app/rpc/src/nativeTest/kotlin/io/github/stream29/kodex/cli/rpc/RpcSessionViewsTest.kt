@@ -30,8 +30,8 @@ import io.github.stream29.kodex.rpc.inmemory.withInMemoryRpc
 import io.github.stream29.kodex.rpc.local.BackendConnectionLost
 import io.github.stream29.kodex.rpc.models.AgentStateValue
 import io.github.stream29.kodex.rpc.models.ShellSessionState
+import io.github.stream29.kodex.app.test.withInMemoryBackendServices
 import io.github.stream29.kodex.rpc.server.defaultBackendSettings
-import io.github.stream29.kodex.rpc.server.withBackendServices
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputQuestion
 import io.github.stream29.kodex.tool.unifiedexec.ExecCommandArguments
@@ -1097,7 +1097,7 @@ internal suspend fun frontend(
         }
     }
     try {
-        withBackendServices(
+        withInMemoryBackendServices(
             root, Path(root, "codex"), Path(root, "agents"),
             defaults = defaultBackendSettings().let {
                 it.copy(

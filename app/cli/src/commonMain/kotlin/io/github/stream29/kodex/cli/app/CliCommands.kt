@@ -14,15 +14,20 @@ public actual val CliToolJson: Json = Json {
     explicitNulls = false
 }
 
-private val backendUrlPattern = Regex("""http://(127\.0\.0\.1|localhost):([1-9][0-9]{0,4})""")
+public actual fun parseCloudBackendUrl(value: String): String = normalizeCloudBackendUrl(value)
 
-public actual fun parseLocalBackendUrlPort(value: String): Int {
-    val match = requireNotNull(backendUrlPattern.matchEntire(value)) {
-        "Use a loopback HTTP backend URL with an explicit port (http://127.0.0.1:<port> or http://localhost:<port>)."
-    }
-    val port = match.groupValues[2].toInt()
-    require(port in 1..65535) { "Invalid backend URL port." }
-    return port
+private fun retiredCommandDiagnostic(token: String): String? = when (token) {
+    "backend" ->
+        "Command 'kodex backend' has been retired: the local Native SQLite backend has been removed in favor of 'kodex-cloud-backend'. " +
+            "Run kodex-cloud-backend and connect with 'kodex tui --backend-url <url> --token <token>' " +
+            "(or set $KodexBackendUrlEnvironmentVariable and $KodexBackendTokenEnvironmentVariable)."
+    "web" ->
+        "Command 'kodex web' has been retired: the local Native web host has been removed in favor of 'kodex-cloud-backend', " +
+            "which serves the Web UI directly at the same-origin cloud backend URL."
+    "app" ->
+        "Command 'kodex app' has been retired: the local Native Kauri WebView host has been removed in favor of 'kodex-cloud-backend'. " +
+            "Open the Web UI directly in your browser at the cloud backend URL, or run 'kodex tui'."
+    else -> null
 }
 
 public actual suspend fun dispatchCli(
@@ -34,8 +39,15 @@ public actual suspend fun dispatchCli(
     ) -> Int,
     execute: suspend (KodexLeafCommand) -> Int,
 ): Int {
-    val baseCommand = KodexCommand()
     val firstToken = arguments.firstOrNull()
+    if (firstToken != null) {
+        retiredCommandDiagnostic(firstToken)?.let { message ->
+            output(message, true)
+            return 1
+        }
+    }
+
+    val baseCommand = KodexCommand()
     val needsDynamicMcp =
         firstToken != null &&
             !firstToken.startsWith("-") &&
@@ -123,46 +135,46 @@ internal fun collectToolListLines(
     }
 }
 
-private fun parseDynamicBackendUrlOption(raw: String): Int =
+private fun parseDynamicBackendUrlOption(raw: String): String =
     try {
-        parseLocalBackendUrlPort(raw)
+        parseCloudBackendUrl(raw)
     } catch (e: IllegalArgumentException) {
         throw UsageError(e.message ?: "Invalid --backend-url", paramName = "--backend-url")
     }
 
-private fun parseDynamicBackendHomeOption(raw: String): String =
+private fun parseDynamicBackendTokenOption(raw: String): String =
     try {
-        validateBackendHomeValue(raw)
+        validateBackendTokenValue(raw)
     } catch (e: IllegalArgumentException) {
-        throw UsageError(e.message ?: "Backend Home path must not be blank.", paramName = "--backend-home")
+        throw UsageError(e.message ?: "Invalid --token", paramName = "--token")
     }
 
 private fun extractDynamicBackendTarget(tokens: List<String>): CliBackendTarget? {
-    var port: Int? = null
-    var home: String? = null
+    var backendUrl: String? = null
+    var token: String? = null
     var index = 0
     while (index < tokens.size) {
-        val token = tokens[index]
-        if (token == "--") break
+        val tokenArg = tokens[index]
+        if (tokenArg == "--") break
         when {
-            token == "--backend-url" -> {
+            tokenArg == "--backend-url" -> {
                 val raw = tokens.getOrNull(++index)
                     ?: throw UsageError("option --backend-url requires a value", paramName = "--backend-url")
-                port = parseDynamicBackendUrlOption(raw)
+                backendUrl = parseDynamicBackendUrlOption(raw)
             }
-            token.startsWith("--backend-url=") -> {
-                port = parseDynamicBackendUrlOption(token.substringAfter("--backend-url="))
+            tokenArg.startsWith("--backend-url=") -> {
+                backendUrl = parseDynamicBackendUrlOption(tokenArg.substringAfter("--backend-url="))
             }
-            token == "--backend-home" -> {
+            tokenArg == "--token" -> {
                 val raw = tokens.getOrNull(++index)
-                    ?: throw UsageError("option --backend-home requires a value", paramName = "--backend-home")
-                home = parseDynamicBackendHomeOption(raw)
+                    ?: throw UsageError("option --token requires a value", paramName = "--token")
+                token = parseDynamicBackendTokenOption(raw)
             }
-            token.startsWith("--backend-home=") -> {
-                home = parseDynamicBackendHomeOption(token.substringAfter("--backend-home="))
+            tokenArg.startsWith("--token=") -> {
+                token = parseDynamicBackendTokenOption(tokenArg.substringAfter("--token="))
             }
         }
         index++
     }
-    return if (port == null && home == null) null else CliBackendTarget(port = port, backendHome = home)
+    return if (backendUrl == null && token == null) null else CliBackendTarget(backendUrl = backendUrl, token = token)
 }

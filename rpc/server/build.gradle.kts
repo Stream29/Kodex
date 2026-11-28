@@ -52,12 +52,6 @@ kotlin {
             implementation(libs.kotlinx.serialization.json)
             implementation(libs.kotlin.logging)
         }
-        nativeMain.dependencies {
-            implementation(project(":agent-schedule-sqlite"))
-            implementation(project(":agent-session-sqlite"))
-            implementation(project(":agent-storage-sqlite"))
-            implementation(project(":utils-sqlite"))
-        }
         commonTest.dependencies {
             implementation(project(":agent-session-test"))
             implementation(project(":agent-storage-core"))
@@ -68,9 +62,6 @@ kotlin {
             implementation(project(":rpc-client"))
         }
         nativeTest.dependencies {
-            implementation(project(":agent-session-sqlite"))
-            implementation(project(":agent-storage-sqlite"))
-            implementation(project(":utils-sqlite"))
             implementation(project(":app-rpc"))
             implementation(libs.ktor.client.cio)
             implementation(libs.ktor.server.cio)

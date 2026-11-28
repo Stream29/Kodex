@@ -5,6 +5,7 @@ package io.github.stream29.kodex.rpc.browser
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.backend.BackendBusinessProtocol
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlin.js.JsAny
@@ -17,6 +18,7 @@ import kotlin.test.assertTrue
 import kotlin.test.fail
 
 private const val CloudTestOrigin = "https://cloud.kodex.test"
+private val fetchOwner = Mutex()
 
 private suspend fun withCloudFetch(mode: String, block: suspend (JsAny) -> Unit) {
     withContext(Dispatchers.Default.limitedParallelism(1)) {

@@ -10,12 +10,10 @@ import io.github.stream29.kodex.agenteventbus.BackendMqExchanges
 import io.github.stream29.kodex.agenteventbus.BackendSignalKeys
 import io.github.stream29.kodex.agenteventbus.publishNotification
 import io.github.stream29.kodex.agenteventbus.publishSignal
+import io.github.stream29.kodex.agentsession.inmemory.InMemorySessionStore
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.encodePayloadJson
-import io.github.stream29.kodex.agentstorage.sqlite.initializeKodexHomeDatabase
-import io.github.stream29.kodex.agentstorage.sqlite.recomputeSessionCatalog
 import io.github.stream29.kodex.agentcontext.contract.ContextPathEvaluation
 import io.github.stream29.kodex.cli.settings.KodexAuthSource
 import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
@@ -40,7 +38,6 @@ import io.github.stream29.kodex.utils.mq.InMemoryMqBroker
 import io.github.stream29.kodex.utils.mq.MqBroker
 import io.github.stream29.kodex.utils.mq.MqTopicSignal
 import io.github.stream29.kodex.utils.rpcexception.*
-import io.github.stream29.kodex.utils.sqlite.openSqliteConnection
 import io.github.stream29.kodex.utils.stream.InMemoryStreamService
 import io.github.stream29.kodex.utils.stream.StreamService
 import io.ktor.http.URLBuilder
@@ -59,15 +56,17 @@ import kotlin.time.Instant
 val backendServicesTest by testSuite(compartment = { TestCompartment.RealTime }) {
     test("injected broker carries committed settings, groups and notifications between backend graphs") {
         val broker = InMemoryMqBroker()
-        withServices(broker = broker) { writer, _ ->
+        val sharedStore = InMemorySessionStore()
+        withServices(broker = broker, store = sharedStore) { writer, _ ->
             val home = writer.settings.contextSettings.value.kodexHome
-            withBackendServices(
+            withInMemoryBackendServices(
                 home, Path(home, "peer-codex"), Path(home, "agents"),
                 defaults = writer.global.getSettings(),
                 createLoginClient = { ServicesTestLogin() },
                 createClient = { mockOpenAiClient() },
                 broker = broker,
                 streamService = InMemoryStreamService(),
+                store = sharedStore,
             ) { reader ->
                 val observed = Channel<MqTopicSignal.Message>(Channel.UNLIMITED)
                 val subscription = launch(start = CoroutineStart.UNDISPATCHED) {
@@ -148,25 +147,32 @@ val backendServicesTest by testSuite(compartment = { TestCompartment.RealTime })
     }
 
     test("AgentId RPC resolves root and child owners and rejects child AgentId on session operations") {
-        withServices { services, _ ->
-            val home = services.settings.contextSettings.value.kodexHome
-            SystemCoroutineFileSystem.createDirectories(home)
-            openSqliteConnection(Path(home, "kodex.db")).use { db ->
-                initializeKodexHomeDatabase(db)
-                db.execute("INSERT INTO agents(agent_id, root_agent_id, parent_agent_id) VALUES(90, 90, NULL), (12, 12, NULL), (91, 90, 90)")
-                for ((id, title) in listOf(90L to "Root 90", 12L to "Unrelated root", 91L to "The child")) {
-                    db.execute(
-                        """INSERT INTO agent_commits VALUES(?, 'settings_snapshot', 0, ?, '2026-11-18T00:00:00Z')""",
-                        listOf(id, KodexAgentSettings(
-                            model = OpenAiModelId("test-model"), name = title,
-                            requestUserInputMode = RequestUserInputMode.AskUser,
-                        ).encodePayloadJson()),
-                    )
-                }
-                db.execute("INSERT INTO session_catalog_view(root_agent_id) VALUES(90), (12)")
-                db.recomputeSessionCatalog(AgentId(90))
-                db.recomputeSessionCatalog(AgentId(12))
+        var persistenceRef: InMemoryBackendPersistence? = null
+        withServices(onPersistenceCreated = { persistence ->
+            persistenceRef = persistence
+            for ((id, title) in listOf(AgentId(90) to "Root 90", AgentId(12) to "Unrelated root")) {
+                persistence.sessions.seedAgent(
+                    agentId = id,
+                    rootAgentId = id,
+                    parentAgentId = null,
+                    initialSettings = KodexAgentSettings(
+                        model = OpenAiModelId("test-model"),
+                        name = title,
+                        requestUserInputMode = RequestUserInputMode.AskUser,
+                    ),
+                )
             }
+            persistence.sessions.seedAgent(
+                agentId = AgentId(91),
+                rootAgentId = AgentId(90),
+                parentAgentId = AgentId(90),
+                initialSettings = KodexAgentSettings(
+                    model = OpenAiModelId("test-model"),
+                    name = "The child",
+                    requestUserInputMode = RequestUserInputMode.AskUser,
+                ),
+            )
+        }) { services, _ ->
             withInMemoryRpc(services::register) { raw ->
                 val client = RestoringRpcClient(raw)
                 val global = client.withService<GlobalRpc>()
@@ -193,9 +199,7 @@ val backendServicesTest by testSuite(compartment = { TestCompartment.RealTime })
                 global.archiveSession(AgentId(90))
                 assertEquals(listOf(AgentId(90)), global.getSessionCatalog(true).filter { it.archived }.map { it.rootAgentId })
                 global.unarchiveSession(AgentId(90))
-                openSqliteConnection(Path(home, "kodex.db")).use { db ->
-                    assertEquals(listOf(listOf(0L)), db.query("SELECT completed FROM agents WHERE agent_id = 90"))
-                }
+                assertFalse(checkNotNull(persistenceRef).sessions.getAgentRecord(AgentId(90))!!.completed)
                 val delivered = async(start = CoroutineStart.UNDISPATCHED) {
                     services.notifications.filterIsInstance<Notification.AskUserCreated>().first()
                 }
@@ -377,7 +381,7 @@ val backendServicesTest by testSuite(compartment = { TestCompartment.RealTime })
         }
     }
 
-    test("session RPC mutations commit to SQLite without writing mirror files while settings stay in settings.yml") {
+    test("session RPC mutations persist through BackendPersistence without creating sessions directory while settings stay in settings.yml") {
         withServices { services, _ ->
             val home = services.settings.contextSettings.value.kodexHome
             val fs = SystemCoroutineFileSystem
@@ -390,45 +394,22 @@ val backendServicesTest by testSuite(compartment = { TestCompartment.RealTime })
                 val settingsFile = Path(home, "settings.yml")
                 assertTrue(fs.readString(settingsFile).contains("123"))
                 val agentId = global.createSession(Path("."))
-                openSqliteConnection(Path(home, "kodex.db"), readOnly = true).use { db ->
-                    assertEquals(listOf(listOf(agentId.value.toLong())), db.query("SELECT agent_id FROM agents WHERE parent_agent_id IS NULL"))
-                    runtime.submit(agentId, listOf(ContentItem.InputText("SQLite mutation")))
-                    runtime.getRunningTurnFlow(agentId).first { !it }
-                    val committedRow = db.query(
-                        """SELECT "index", payload_json FROM agent_commits WHERE agent_id = ? AND type = 'user_message'""",
-                        listOf(agentId.value.toLong()),
-                    ).single()
-                    val state = committedRow[0] as Long
-                    val payload = committedRow[1] as String
-                    assertTrue(payload.contains("SQLite mutation"))
-                    assertNull(fs.metadataOrNull(Path(home, "sessions")))
-                    global.archiveSession(agentId)
-                    assertEquals(
-                        listOf(listOf(1L)),
-                        db.query("SELECT completed FROM agents WHERE agent_id = ?", listOf(agentId.value.toLong())),
-                    )
-                    global.unarchiveSession(agentId)
-                    assertEquals(
-                        listOf(listOf(0L)),
-                        db.query("SELECT completed FROM agents WHERE agent_id = ?", listOf(agentId.value.toLong())),
-                    )
-                    val forkAgentId = global.forkAgent(agentId)
-                    assertEquals(listOf(listOf(2L)), db.query("SELECT count(*) FROM agents WHERE parent_agent_id IS NULL"))
-                    val forkPayload = db.query(
-                        """SELECT payload_json FROM agent_commits WHERE agent_id = ? AND type = 'user_message' AND "index" = ?""",
-                        listOf(forkAgentId.value.toLong(), state),
-                    ).single().single() as String
-                    assertTrue(forkPayload.contains("SQLite mutation"))
-                    assertNull(fs.metadataOrNull(Path(home, "sessions")))
-                    assertTrue(global.deleteSession(forkAgentId))
-                    assertTrue(global.deleteSession(agentId))
-                    assertEquals(listOf(listOf(0L)), db.query("SELECT count(*) FROM agents"))
-                    assertEquals(listOf(listOf(0L)), db.query("SELECT count(*) FROM agent_commits"))
-                    assertNull(fs.metadataOrNull(Path(home, "sessions")))
-                    assertEquals(123, global.getSettings().daemonTtlSeconds.toInt())
-                    assertTrue(fs.readString(settingsFile).contains("123"))
-                    assertTrue(db.query("SELECT name FROM sqlite_master WHERE name = 'global_settings'").isEmpty())
-                }
+                runtime.submit(agentId, listOf(ContentItem.InputText("Persistence mutation")))
+                runtime.getRunningTurnFlow(agentId).first { !it }
+                assertNull(fs.metadataOrNull(Path(home, "sessions")))
+                global.archiveSession(agentId)
+                assertTrue(global.getSessionCatalog(true).single { it.rootAgentId == agentId }.archived)
+                global.unarchiveSession(agentId)
+                assertFalse(global.getSessionCatalog(true).single { it.rootAgentId == agentId }.archived)
+                val forkAgentId = global.forkAgent(agentId)
+                assertEquals(2, global.getSessionCatalog(true).size)
+                assertNull(fs.metadataOrNull(Path(home, "sessions")))
+                assertTrue(global.deleteSession(forkAgentId))
+                assertTrue(global.deleteSession(agentId))
+                assertTrue(global.getSessionCatalog(true).isEmpty())
+                assertNull(fs.metadataOrNull(Path(home, "sessions")))
+                assertEquals(123, global.getSettings().daemonTtlSeconds.toInt())
+                assertTrue(fs.readString(settingsFile).contains("123"))
             }
         }
     }
@@ -625,6 +606,8 @@ internal suspend fun withServices(
     checkAdmission: () -> Unit = {},
     broker: MqBroker = InMemoryMqBroker(),
     streamService: StreamService = InMemoryStreamService(),
+    store: InMemorySessionStore = InMemorySessionStore(),
+    onPersistenceCreated: suspend (InMemoryBackendPersistence) -> Unit = {},
     block: suspend CoroutineScope.(BackendServices, ServicesTestLogin) -> Unit,
 ) = withTimeout(30.seconds) {
     val tempDir = if (SystemTemporaryDirectory.isAbsolute) {
@@ -659,7 +642,7 @@ internal suspend fun withServices(
         override fun close() { clientClosed = true; mock.close() }
     }
     try {
-        withBackendServicesWithTitleGenerator(
+        withInMemoryBackendServices(
             home = root, codexHome = Path(root, "codex"), agentsHome = Path(root, "agents"),
             defaults = defaultBackendSettings().copy(
                 newSession = KodexNewSessionSettings(model = OpenAiModelId("test-model")),
@@ -670,6 +653,8 @@ internal suspend fun withServices(
             checkAdmission = checkAdmission,
             broker = broker,
             streamService = streamService,
+            store = store,
+            onPersistenceCreated = onPersistenceCreated,
         ) { services ->
             block(services, login)
         }

@@ -14,7 +14,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
-import io.github.stream29.kodex.backend.BackendEndpoint
+import io.github.stream29.kodex.app.test.withInMemoryBackendServices
 import io.github.stream29.kodex.cli.rpc.RpcServices
 import io.github.stream29.kodex.cli.settings.SessionTitleSettings
 import io.github.stream29.kodex.mcp.contract.McpAuthenticationState
@@ -44,7 +44,6 @@ import io.github.stream29.kodex.rpc.models.SubagentSpawnRequest
 import io.github.stream29.kodex.rpc.models.SubagentSpawnResult
 import io.github.stream29.kodex.rpc.models.SubagentSpawnStage
 import io.github.stream29.kodex.rpc.server.defaultBackendSettings
-import io.github.stream29.kodex.rpc.server.withBackendServices
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputQuestion
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputAnswer
@@ -89,7 +88,7 @@ val cliToolExecutionTest by testSuite(compartment = { TestCompartment.RealTime }
         val fs = SystemCoroutineFileSystem
         try {
             fs.createDirectories(root)
-            withBackendServices(
+            withInMemoryBackendServices(
                 root, Path(root, "codex"), Path(root, "agents"),
                 defaults = defaultBackendSettings().copy(sessionTitle = SessionTitleSettings(false)),
                 createClient = { mockOpenAiClient { createResponse { flow { awaitCancellation() } } } },
@@ -154,7 +153,7 @@ val cliToolExecutionTest by testSuite(compartment = { TestCompartment.RealTime }
         val fs = SystemCoroutineFileSystem
         try {
             fs.createDirectories(root)
-            withBackendServices(
+            withInMemoryBackendServices(
                 root, Path(root, "codex"), Path(root, "agents"),
                 defaults = defaultBackendSettings().copy(sessionTitle = SessionTitleSettings(false)),
                 createClient = { mockOpenAiClient() },
@@ -213,7 +212,7 @@ val cliToolExecutionTest by testSuite(compartment = { TestCompartment.RealTime }
         val fs = SystemCoroutineFileSystem
         val unrelatedDirectory = Path(root, "unrelated-directory")
         try {
-            withBackendServices(root, Path(root, "codex"), Path(root, "agents"),
+            withInMemoryBackendServices(root, Path(root, "codex"), Path(root, "agents"),
                 defaults = defaultBackendSettings().copy(sessionTitle = SessionTitleSettings(false)),
                 createClient = { mockOpenAiClient { createResponse { flow { awaitCancellation() } } } },
                 broker = InMemoryMqBroker(),
@@ -348,11 +347,10 @@ val cliToolExecutionTest by testSuite(compartment = { TestCompartment.RealTime }
         val replies = mutableListOf<String>()
         val exit = dispatchCliWithToolRpc(
             arguments = listOf("agent", "status", "--agent", "7"),
-            defaultHome = Path(SystemTemporaryDirectory, "unused"),
             output = { value, error -> assertFalse(error); replies += value },
             env = { null },
-            ensure = { error("fixture-only upstream details") },
-            openServices = { _, _, _ -> error("Must not open a failed discovery") },
+            resolveBackend = { error("fixture-only upstream details") },
+            openServices = { _, _ -> error("Must not open a failed discovery") },
         ) { leaf, invoke -> invoke(assertIs<KodexToolLeafCommand>(leaf)) }
         assertEquals(1, exit)
         val output = replies.single()
@@ -362,48 +360,42 @@ val cliToolExecutionTest by testSuite(compartment = { TestCompartment.RealTime }
         assertEquals("connect", envelope.error?.phase)
         assertEquals(AgentId(7), envelope.error?.agentId)
     }
-    test("resolveToolBackend ensures a backend unless --backend-url is explicit") {
-        val home = Path(SystemTemporaryDirectory, "kodex-cli-ensure-backend-${Random.nextLong()}")
-        val expected = BackendEndpoint("instance-ensure", 42, 18080, "a".repeat(64), "0.6.0")
-        var ensuredHome: Path? = null
-        val (resolvedDefaultHome, resolvedDefaultEndpoint) = resolveToolBackend(
+    test("resolveCloudBackendConfig combines CLI flags with KODEX_BACKEND_URL and KODEX_BACKEND_TOKEN") {
+        val fromEnv = resolveCloudBackendConfig(
             target = null,
-            defaultHome = Path("/unused"),
-            env = { if (it == KodexHomeEnvironmentVariable) home.toString() else null },
-            ensure = { candidate ->
-                ensuredHome = candidate
-                expected
+            env = { name ->
+                when (name) {
+                    KodexBackendUrlEnvironmentVariable -> "https://cloud.example.com/"
+                    KodexBackendTokenEnvironmentVariable -> "env-secret-token"
+                    else -> null
+                }
             },
-            connect = { _, _ -> error("Default target must ensure instead of connectBackend") },
         )
-        assertEquals(home, resolvedDefaultHome)
-        assertEquals(home, ensuredHome)
-        assertEquals(expected, resolvedDefaultEndpoint)
+        assertEquals("https://cloud.example.com", fromEnv.backendUrl)
+        assertEquals("env-secret-token", fromEnv.token)
 
-        var connectedTarget: Pair<Path, Int>? = null
-        val (resolvedExplicitHome, resolvedExplicitEndpoint) = resolveToolBackend(
-            target = CliBackendTarget(port = 18080, backendHome = home.toString()),
-            defaultHome = Path("/unused"),
-            env = { null },
-            ensure = { error("Explicit --backend-url must not auto-start a backend") },
-            connect = { candidate, port ->
-                connectedTarget = candidate to port
-                expected
+        val overridden = resolveCloudBackendConfig(
+            target = CliBackendTarget(backendUrl = "http://127.0.0.1:8080/base/", token = "flag-token"),
+            env = { name ->
+                when (name) {
+                    KodexBackendUrlEnvironmentVariable -> "https://ignored.example.com"
+                    KodexBackendTokenEnvironmentVariable -> "ignored-token"
+                    else -> null
+                }
             },
         )
-        assertEquals(home, resolvedExplicitHome)
-        assertEquals(home to 18080, connectedTarget)
-        assertEquals(expected, resolvedExplicitEndpoint)
+        assertEquals("http://127.0.0.1:8080/base", overridden.backendUrl)
+        assertEquals("flag-token", overridden.token)
     }
 
     test("dynamic MCP tool invocation reuses a single RPC connection across discovery and execution") {
-        val endpoint = BackendEndpoint("instance-mcp", 42, 18080, "a".repeat(64), "0.6.0")
+        val config = CloudBackendConfig("https://kodex.example.test", "test-device-token")
         val root = Path(SystemTemporaryDirectory, "kodex-cli-single-conn-${Random.nextLong()}")
         val client = mockOpenAiClient {
             listModels { OpenAiResult.Success(ModelsResponse(emptyList())) }
         }
         try {
-            withBackendServices(
+            withInMemoryBackendServices(
                 home = root,
                 codexHome = Path(root, "codex"),
                 agentsHome = Path(root, "agents"),
@@ -453,10 +445,9 @@ val cliToolExecutionTest by testSuite(compartment = { TestCompartment.RealTime }
                         val stdout = mutableListOf<String>()
                         val code = dispatchCliWithToolRpc(
                             arguments = listOf("github", "echo_title", "--json", """{"title":"one-connection"}"""),
-                            defaultHome = root,
                             output = { msg, _ -> error("Unexpected parser output: $msg") },
-                            ensure = { endpoint },
-                            openServices = { _, _, use ->
+                            resolveBackend = { config },
+                            openServices = { _, use ->
                                 opened++
                                 try {
                                     use(mcpServices)
@@ -484,13 +475,12 @@ val cliToolExecutionTest by testSuite(compartment = { TestCompartment.RealTime }
                         val helpMessages = mutableListOf<String>()
                         val helpCode = dispatchCliWithToolRpc(
                             arguments = listOf("github", "--help"),
-                            defaultHome = root,
                             output = { msg, err ->
                                 assertFalse(err)
                                 helpMessages += msg
                             },
-                            ensure = { endpoint },
-                            openServices = { _, _, use ->
+                            resolveBackend = { config },
+                            openServices = { _, use ->
                                 helpOpened++
                                 try { use(mcpServices) } finally { helpClosed++ }
                             },
@@ -515,7 +505,7 @@ val cliToolExecutionTest by testSuite(compartment = { TestCompartment.RealTime }
     }
 
     test("unknown top-level commands treat target as MCP, wait through cold Connecting, and report actionable diagnostics") {
-        val endpoint = BackendEndpoint("instance-mcp-diag", 42, 18081, "b".repeat(64), "0.6.0")
+        val config = CloudBackendConfig("https://kodex.example.test", "test-device-token")
         val root = Path(SystemTemporaryDirectory, "kodex-cli-mcp-diag-${Random.nextLong()}")
         val client = mockOpenAiClient {
             listModels { OpenAiResult.Success(ModelsResponse(emptyList())) }
@@ -541,19 +531,18 @@ val cliToolExecutionTest by testSuite(compartment = { TestCompartment.RealTime }
                 1,
                 dispatchCliWithToolRpc(
                     arguments = listOf("chrome-devtools", "list_pages"),
-                    defaultHome = root,
                     output = { msg, err ->
                         assertTrue(err)
                         backendErrors += msg
                     },
-                    ensure = { error("Backend startup failed in test.") },
-                    openServices = { _, _, _ -> error("Must not open RPC on ensure failure") },
-                ) { _, _ -> error("Must not execute on ensure failure") },
+                    resolveBackend = { error("Backend startup failed in test.") },
+                    openServices = { _, _ -> error("Must not open RPC on resolve failure") },
+                ) { _, _ -> error("Must not execute on resolve failure") },
             )
             assertContains(backendErrors.single(), "Backend startup failed in test.")
             assertFalse(backendErrors.single().contains("got unexpected extra arguments"))
 
-            withBackendServices(
+            withInMemoryBackendServices(
                 home = root,
                 codexHome = Path(root, "codex"),
                 agentsHome = Path(root, "agents"),
@@ -609,14 +598,13 @@ val cliToolExecutionTest by testSuite(compartment = { TestCompartment.RealTime }
                             val errors = mutableListOf<String>()
                             val code = dispatchCliWithToolRpc(
                                 arguments = args,
-                                defaultHome = root,
                                 output = { msg, err ->
                                     assertTrue(err, "Expected stderr for $args: $msg")
                                     errors += msg
                                 },
-                                ensure = { endpoint },
+                                resolveBackend = { config },
                                 mcpConnectTimeout = 120.milliseconds,
-                                openServices = { _, _, use -> use(mcpServices) },
+                                openServices = { _, use -> use(mcpServices) },
                             ) { _, _ -> error("Unexpected leaf execution for $args") }
                             return code to errors
                         }
@@ -638,11 +626,10 @@ val cliToolExecutionTest by testSuite(compartment = { TestCompartment.RealTime }
                             try {
                                 dispatchCliWithToolRpc(
                                     arguments = listOf("chrome-devtools", "list_pages"),
-                                    defaultHome = root,
                                     output = { msg, _ -> error("Unexpected diagnostic output: $msg") },
-                                    ensure = { endpoint },
+                                    resolveBackend = { config },
                                     mcpConnectTimeout = 2_000.milliseconds,
-                                    openServices = { _, _, use -> use(mcpServices) },
+                                    openServices = { _, use -> use(mcpServices) },
                                     executeTool = { toolLeaf, services ->
                                         executeCliToolCommand(toolLeaf, services, writeStdout = stdout::add)
                                     },
@@ -730,7 +717,7 @@ val cliToolExecutionTest by testSuite(compartment = { TestCompartment.RealTime }
             }
         }
         try {
-            withBackendServices(
+            withInMemoryBackendServices(
                 home = root,
                 codexHome = Path(root, "codex"),
                 agentsHome = Path(root, "agents"),

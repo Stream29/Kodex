@@ -2,7 +2,6 @@
 
 package io.github.stream29.kodex.cli.app
 
-import io.github.stream29.kodex.app.migration.KodexHomeVersionException
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRecord
 import io.github.stream29.kodex.agentschedule.contract.nextCronTriggerAt
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
@@ -12,9 +11,6 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
-import io.github.stream29.kodex.backend.BackendEndpoint
-import io.github.stream29.kodex.backend.host.connectBackend
-import io.github.stream29.kodex.backend.host.ensureBackend
 import io.github.stream29.kodex.cli.rpc.RpcServices
 import io.github.stream29.kodex.mcp.contract.McpAuthenticationState
 import io.github.stream29.kodex.mcp.contract.McpCatalogTool
@@ -30,7 +26,6 @@ import io.github.stream29.kodex.openai.effectiveContextWindow
 import io.github.stream29.kodex.openai.resolvedAutoCompactionTokenLimit
 import io.github.stream29.kodex.rpc.client.RestoringRpcClient
 import io.github.stream29.kodex.rpc.contract.AgentRuntimeRpc
-import io.github.stream29.kodex.rpc.local.withLocalRpcClient
 import io.github.stream29.kodex.rpc.models.GeneratedImageArtifact
 import io.github.stream29.kodex.rpc.models.AgentSqlError
 import io.github.stream29.kodex.rpc.models.AgentSqlInputBytes
@@ -46,7 +41,6 @@ import io.github.stream29.kodex.rpc.models.SubagentSpawnStage
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 import io.github.stream29.kodex.tool.unifiedexec.KodexAgentIdEnvironmentVariable
-import io.github.stream29.kodex.tool.unifiedexec.KodexHomeEnvironmentVariable
 import io.github.stream29.kodex.tool.unifiedexec.KodexInvocationIdEnvironmentVariable
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSystem
 import io.github.stream29.kodex.utils.osenvironment.environmentVariable
@@ -129,23 +123,6 @@ internal data class CliMcpServerDetail(
     val tools: List<McpCatalogTool> = emptyList(),
 )
 
-internal suspend fun resolveExistingOrCandidatePath(path: Path): Path =
-    if (SystemCoroutineFileSystem.exists(path)) SystemCoroutineFileSystem.resolve(path) else path
-
-internal suspend fun resolveToolBackend(
-    target: CliBackendTarget?,
-    defaultHome: Path,
-    env: (String) -> String? = ::environmentVariable,
-    ensure: suspend (Path) -> BackendEndpoint = ::ensureBackend,
-    connect: suspend (Path, Int) -> BackendEndpoint = ::connectBackend,
-): Pair<Path, BackendEndpoint> {
-    val rawHome = target?.backendHome ?: env(KodexHomeEnvironmentVariable)?.takeIf { it.isNotBlank() }
-    val resolvedHome = resolveExistingOrCandidatePath(if (rawHome == null) defaultHome else Path(rawHome))
-    val port = target?.port
-    val endpoint = if (port != null) connect(resolvedHome, port) else ensure(resolvedHome)
-    return resolvedHome to endpoint
-}
-
 internal val DefaultCliMcpConnectTimeout: Duration = 30.seconds
 
 private sealed interface DynamicMcpResolution {
@@ -159,15 +136,15 @@ private sealed interface DynamicMcpResolution {
  */
 internal suspend fun dispatchCliWithToolRpc(
     arguments: List<String>,
-    defaultHome: Path,
     output: (message: String, error: Boolean) -> Unit,
     env: (String) -> String? = ::environmentVariable,
-    ensure: suspend (Path) -> BackendEndpoint = ::ensureBackend,
-    connect: suspend (Path, Int) -> BackendEndpoint = ::connectBackend,
+    resolveBackend: (CliBackendTarget?) -> CloudBackendConfig = { target ->
+        resolveCloudBackendConfig(target, env)
+    },
     mcpConnectTimeout: Duration = DefaultCliMcpConnectTimeout,
-    openServices: suspend (Path, BackendEndpoint, suspend (RpcServices) -> Int) -> Int =
-        { home, endpoint, use ->
-            withLocalRpcClient(home, endpoint) { connection ->
+    openServices: suspend (CloudBackendConfig, suspend (RpcServices) -> Int) -> Int =
+        { config, use ->
+            withCloudRpcClient(config.backendUrl, config.token) { connection ->
                 use(RpcServices(RestoringRpcClient(connection)))
             }
         },
@@ -189,8 +166,8 @@ internal suspend fun dispatchCliWithToolRpc(
             }
             var enteredBlock = false
             try {
-                val (resolvedHome, endpoint) = resolveToolBackend(target, defaultHome, env, ensure, connect)
-                openServices(resolvedHome, endpoint) { services ->
+                val config = resolveBackend(target)
+                openServices(config) { services ->
                     when (val resolution = resolveDynamicMcpDomains(services, serverName, mcpConnectTimeout)) {
                         is DynamicMcpResolution.Available -> {
                             enteredBlock = true
@@ -226,8 +203,8 @@ internal suspend fun dispatchCliWithToolRpc(
                     var entered = false
                     var exitCode: Int? = null
                     try {
-                        val (resolvedHome, endpoint) = resolveToolBackend(target, defaultHome, env, ensure, connect)
-                        openServices(resolvedHome, endpoint) { services ->
+                        val config = resolveBackend(target)
+                        openServices(config) { services ->
                             entered = true
                             executeTool(toolLeaf, services).also { exitCode = it }
                         }
@@ -239,8 +216,7 @@ internal suspend fun dispatchCliWithToolRpc(
                         currentCoroutineContext().ensureActive()
                         exitCode?.let { return@invokeTool it } // A known reply survives connection teardown failure.
                         if (entered) throw failure
-                        val reason = (failure as? KodexHomeVersionException)?.message
-                            ?: "Could not connect to the selected backend."
+                        val reason = "Could not connect to the selected backend."
                         if (toolLeaf is AgentSqlCommand) return@invokeTool writeAgentSqlError(
                             AgentSqlError.UNAVAILABLE, reason,
                         ) { output(it, false) }

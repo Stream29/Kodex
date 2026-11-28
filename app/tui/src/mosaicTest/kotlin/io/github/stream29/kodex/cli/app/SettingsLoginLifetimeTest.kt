@@ -19,7 +19,6 @@ import io.github.stream29.kodex.app.application.contract.ApplicationViewModel
 import io.github.stream29.kodex.app.application.contract.ApplicationTabSelection
 import io.github.stream29.kodex.app.application.contract.SidebarSettingsViewModel
 import io.github.stream29.kodex.app.mcpsettings.*
-import io.github.stream29.kodex.app.migration.prepareKodexHome
 import io.github.stream29.kodex.app.settings.contract.*
 import io.github.stream29.kodex.app.session.contract.PersistedSessionViewModel
 import io.github.stream29.kodex.app.session.contract.AgentTabViewModel
@@ -724,19 +723,17 @@ private suspend fun withSettingsApplication(block: suspend (KodexApplication) ->
             OpenAiLoginResult<OpenAiSubscriptionTokenRefresh> = error("No credentials expected")
     }
     try {
-        val handle = prepareKodexHome(home)
-        try {
-            UnifiedSettingsStore.open(home, defaultBackendSettings()).backendStore.update {
-                it.copy(
-                    sessionTitle = it.sessionTitle.copy(enabled = false),
-                    newSession = it.newSession.copy(model = OpenAiModelId("test-model")),
-                )
-            }
-            withKodexApplication(
-                handle, home, Path(home, "codex"), Path(home, "agents"), applicationWidth = 120,
-                createClient = { client }, createLoginClient = { loginClient },
-            ) { app -> block(app) }
-        } finally { withContext(NonCancellable) { handle.closeAndJoin() } }
+        io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSystem.createDirectories(home)
+        UnifiedSettingsStore.open(home, defaultBackendSettings()).backendStore.update {
+            it.copy(
+                sessionTitle = it.sessionTitle.copy(enabled = false),
+                newSession = it.newSession.copy(model = OpenAiModelId("test-model")),
+            )
+        }
+        withKodexApplication(
+            home, home, Path(home, "codex"), Path(home, "agents"), applicationWidth = 120,
+            createClient = { client }, createLoginClient = { loginClient },
+        ) { app -> block(app) }
     } finally { withContext(NonCancellable) { deleteTestDirectory(home) } }
 }
 

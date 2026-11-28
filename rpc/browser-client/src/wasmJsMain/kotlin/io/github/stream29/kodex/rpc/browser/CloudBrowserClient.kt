@@ -9,6 +9,7 @@ import io.github.stream29.kodex.rpc.local.ManagedFrontendRpcConnection
 import io.github.stream29.kodex.rpc.websocket.WebSocketRpcTransport
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.js.Js
+import io.ktor.client.engine.js.JsError
 import io.ktor.client.plugins.HttpTimeout
 import io.ktor.client.plugins.websocket.WebSockets
 import io.ktor.client.plugins.websocket.webSocketSession
@@ -42,6 +43,10 @@ private class CloudProtocolRejected(message: String) : IllegalArgumentException(
 private class CloudHttpRejected(message: String) : IllegalStateException(message)
 private class CloudTransientFailure(message: String, cause: Throwable? = null) : IllegalStateException(message, cause)
 private class CloudRecoveryFailed(val failure: Throwable) : IllegalStateException()
+
+// Ktor Wasm wraps a rejected fetch in Error(cause = JsError), outside Exception.
+private fun isBrowserNetworkFailure(failure: Throwable): Boolean =
+    failure is Exception || failure is JsError || failure.cause is JsError
 
 private fun newCloudHttpClient(webSockets: Boolean): HttpClient = HttpClient(Js) {
     followRedirects = false

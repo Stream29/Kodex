@@ -115,7 +115,6 @@ moduleTree("agent-eventbus") {
 moduleTree("agent-schedule") {
     module("contract")
     module("postgres")
-    module("sqlite")
 }
 
 moduleTree("agent-runtime") {
@@ -125,7 +124,6 @@ moduleTree("agent-runtime") {
 
 moduleTree("agent-session") {
     module("postgres")
-    module("sqlite")
     module("contract")
     module("test")
 }
@@ -138,18 +136,13 @@ moduleTree("agent-state") {
 
 moduleTree("agent-storage") {
     module("postgres")
-    module("sqlite")
     module("clean-models")
     module("core")
-    module("filesystem-layout")
     module("in-memory")
 }
 
 moduleTree("app") {
     moduleTree("backend") {
-        module("daemon")
-        module("host")
-        module("migration")
         module("settings")
     }
     module("cli")
@@ -208,10 +201,8 @@ moduleTree("app") {
         module("renderer")
     }
     moduleTree("web") {
-        module("host")
         module("renderer")
         moduleTree("test-support") {
-            module("backend")
             module("renderer")
         }
         module("theme")
@@ -245,12 +236,9 @@ moduleTree("openai") {
 moduleTree("rpc") {
     module("browser-client")
     module("connection")
-    module("backend-control-client")
     module("client")
     module("in-memory")
     module("krpc-utils-patch")
-    module("local")
-    module("local-server")
     module("models")
     module("server")
     module("websocket")
@@ -274,12 +262,9 @@ moduleTree("tool") {
 }
 
 moduleTree("utils") {
-    module("sqlite")
     module("coroutines")
     module("external-url")
-    module("filesystem-lease")
     module("images")
-    module("kauri")
     module("kodex-home")
     module("kotlinx-io-coroutines")
     module("kotlinx-io-serialization")

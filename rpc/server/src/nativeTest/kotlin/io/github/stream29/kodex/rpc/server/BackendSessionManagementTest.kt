@@ -8,7 +8,6 @@ import io.github.stream29.kodex.agentsession.contract.AgentForkCopy
 import io.github.stream29.kodex.agentsession.contract.KodexAgentSession
 import io.github.stream29.kodex.agentsession.contract.KodexSessionRepository
 import io.github.stream29.kodex.agentsession.inmemory.InMemoryKodexSessionRepository
-import io.github.stream29.kodex.agentsession.sqlite.SqliteKodexSessionRepository
 import io.github.stream29.kodex.agentsession.test.testKodexAgentDependencies
 import io.github.stream29.kodex.agentstate.contract.KodexAgentStateValue
 import io.github.stream29.kodex.agentstate.contract.forcedCompact
@@ -206,7 +205,7 @@ val backendSessionManagementTest by testSuite(compartment = { TestCompartment.Re
 
     test("session management operations reject child AgentId without mutating root or child") {
         runtimeFixture { repository, rootId, _ ->
-            val sqlite = repository as SqliteKodexSessionRepository
+            val sqlite = repository as InMemoryKodexSessionRepository
             val management = testSessionManagement(repository)
             val child = sqlite.createChild(rootId)
             assertFailsWith<SessionNotFound> { management.archiveSession(child.agentId) }
@@ -248,7 +247,7 @@ val backendSessionManagementTest by testSuite(compartment = { TestCompartment.Re
 
     test("both Agent fork paths drop child creation rows including a source tail") {
         runtimeFixture { repository, agentId, _ ->
-            val sqlite = repository as SqliteKodexSessionRepository
+            val sqlite = repository as InMemoryKodexSessionRepository
             val management = testSessionManagement(repository)
             val session = sqlite.open(agentId)
             val child = sqlite.createChild(agentId)
@@ -376,7 +375,7 @@ val backendSessionManagementTest by testSuite(compartment = { TestCompartment.Re
 
     test("exact child fork allocates a distinct root Session and does not clone any descendants") {
         runtimeFixture { repository, root, _ ->
-            val sqlite = repository as SqliteKodexSessionRepository
+            val sqlite = repository as InMemoryKodexSessionRepository
             val management = testSessionManagement(repository)
             val child = sqlite.createChild(root)
             val unrelatedSession = management.createSession(Path("."))
@@ -412,7 +411,7 @@ val backendSessionManagementTest by testSuite(compartment = { TestCompartment.Re
     test("fork rejects an uninitialized exact child before allocating a Session") {
         runtimeFixture { repository, root, _ ->
             val management = testSessionManagement(repository)
-            val child = (repository as SqliteKodexSessionRepository).createChild(root)
+            val child = (repository as InMemoryKodexSessionRepository).createChild(root)
             assertFailsWith<IllegalArgumentException> { management.forkAgent(child.agentId) }
             val active = checkNotNull(repository.openAgent(child.agentId))
             assertFailsWith<IllegalArgumentException> {

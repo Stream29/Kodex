@@ -4,8 +4,6 @@ package io.github.stream29.kodex.rpc.browser
 
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.backend.BackendBusinessProtocol
-import io.github.stream29.kodex.backend.LocalBrowserEndpoint
 import io.github.stream29.kodex.cli.rpc.RpcServices
 import io.github.stream29.kodex.rpc.local.ActiveRpcPeer
 import io.github.stream29.kodex.rpc.local.BackendConnectionLost
@@ -17,37 +15,14 @@ import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.rpc.RpcCall
 import kotlinx.rpc.RpcClient
-import kotlinx.serialization.json.buildJsonObject
-import kotlinx.serialization.json.put
 import kotlin.test.*
 
-private val endpoint = LocalBrowserEndpoint("instance", 12345, "a".repeat(64), BackendBusinessProtocol)
 private val unusedClient = object : RpcClient {
     override suspend fun <T> call(call: RpcCall): T = error("Unexpected call")
     override fun <T> callServerStreaming(call: RpcCall) = emptyFlow<T>()
 }
 
 internal val browserConnectionTest by testSuite {
-    test("validate descriptor before networking") {
-        validateBrowserEndpoint(endpoint)
-        for (invalid in listOf(
-            LocalBrowserEndpoint("instance", 0, "a".repeat(64), BackendBusinessProtocol),
-            LocalBrowserEndpoint("instance", 123, "short", BackendBusinessProtocol),
-            LocalBrowserEndpoint("instance", 123, "a".repeat(64), "old"),
-        )) assertFailsWith<IllegalArgumentException> { validateBrowserEndpoint(invalid) }
-    }
-    test("production heartbeat schema and TTL") {
-        fun status(ttl: Long, instance: String = "instance", phase: String = "ready") = buildJsonObject {
-            put("instance", instance); put("phase", phase)
-            put("business_protocol", BackendBusinessProtocol); put("idle_ttl_seconds", ttl)
-        }
-        assertEquals(20_000L, heartbeatInterval(status(-1), endpoint))
-        assertEquals(20_000L, heartbeatInterval(status(300), endpoint))
-        assertEquals(333L, heartbeatInterval(status(1), endpoint))
-        assertFails { heartbeatInterval(status(0), endpoint) }
-        assertFails { heartbeatInterval(status(300, "other"), endpoint) }
-        assertFails { heartbeatInterval(status(300, phase = "stopping"), endpoint) }
-    }
     test("recovery precedes publication and rejects dead replacement") {
         val connection = ManagedFrontendRpcConnection()
         val first = ActiveRpcPeer(unusedClient) { true }
@@ -81,7 +56,7 @@ internal val browserConnectionTest by testSuite {
     test("rejection remains terminal after stale detach") {
         val connection = ManagedFrontendRpcConnection()
         val peer = ActiveRpcPeer(unusedClient) { true }
-        connection.install(peer); connection.fail(BrowserRejectedMessage); connection.detach(peer)
+        connection.install(peer); connection.fail(CloudSessionRejectedMessage); connection.detach(peer)
         assertEquals(BackendConnectionState.Failed, connection.state.value)
         assertFalse(connection.available)
         assertNotNull(connection.failureReason.value)
@@ -91,7 +66,7 @@ internal val browserConnectionTest by testSuite {
         val connection = ManagedFrontendRpcConnection()
         val first = ActiveRpcPeer(unusedClient) { true }
         connection.install(first); connection.detach(first)
-        connection.onReconnection { _, _ -> connection.fail(BrowserRejectedMessage) }
+        connection.onReconnection { _, _ -> connection.fail(CloudSessionRejectedMessage) }
         assertFailsWith<IllegalStateException> { connection.install(ActiveRpcPeer(unusedClient) { true }) }
         assertFalse(connection.available)
         assertEquals(BackendConnectionState.Failed, connection.state.value)

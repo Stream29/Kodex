@@ -12,8 +12,11 @@ val sidebarSettingsViewModelTest by testSuite {
             val vm = app.sidebarSettings
             assertEquals(30, vm.state.value.leftWidth)
             vm.toggle(ToolWindowId.HistoryIndex)
+            vm.state.first { it.activeRight == ToolWindowId.HistoryIndex }
             vm.toggle(ToolWindowId.TerminalSessions)
+            vm.state.first { it.activeRight == ToolWindowId.TerminalSessions }
             vm.toggle(ToolWindowId.Sessions)
+            vm.state.first { it.activeLeft == ToolWindowId.Sessions }
             vm.collapse(ToolWindowSide.Left)
             vm.resizeLeft(19)
             vm.resizeRight(17)

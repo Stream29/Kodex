@@ -19,8 +19,8 @@ import io.github.stream29.kodex.rpc.models.SessionSpawnResult
 import io.github.stream29.kodex.rpc.models.SessionSpawnSource
 import io.github.stream29.kodex.rpc.models.SubagentSpawnRequest
 import io.github.stream29.kodex.rpc.models.SubagentSpawnResult
+import io.github.stream29.kodex.app.test.withInMemoryBackendServices
 import io.github.stream29.kodex.rpc.server.defaultBackendSettings
-import io.github.stream29.kodex.rpc.server.withBackendServices
 import io.github.stream29.kodex.tool.unifiedexec.KodexAgentIdEnvironmentVariable
 import io.github.stream29.kodex.tool.unifiedexec.KodexInvocationIdEnvironmentVariable
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSystem
@@ -40,7 +40,7 @@ val cliAgentTargetingTest by testSuite(compartment = { TestCompartment.RealTime 
         val fs = SystemCoroutineFileSystem
         try {
             fs.createDirectories(root)
-            withBackendServices(
+            withInMemoryBackendServices(
                 root, Path(root, "codex"), Path(root, "agents"),
                 defaults = defaultBackendSettings().copy(sessionTitle = SessionTitleSettings(false)),
                 createClient = { mockOpenAiClient { createResponse { flow { awaitCancellation() } } } },

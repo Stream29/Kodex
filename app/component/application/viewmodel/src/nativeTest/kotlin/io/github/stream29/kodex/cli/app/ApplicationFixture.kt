@@ -1,6 +1,5 @@
 package io.github.stream29.kodex.cli.app
 
-import io.github.stream29.kodex.app.migration.prepareKodexHome
 import io.github.stream29.kodex.app.application.contract.ApplicationViewModel
 import io.github.stream29.kodex.app.session.contract.PersistedSessionViewModel
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupFocus
@@ -14,6 +13,7 @@ import io.github.stream29.kodex.openai.client.contract.OpenAiLoginClient
 import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
 import io.github.stream29.kodex.rpc.server.defaultBackendSettings
 import io.github.stream29.kodex.rpc.models.AgentStateValue
+import io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSystem
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
 import kotlinx.io.files.Path
@@ -27,19 +27,17 @@ internal suspend fun applicationFixture(
 ) = withContext(Dispatchers.Default) { withTimeout(45.seconds) {
     val home = Path(SystemTemporaryDirectory, "kodex-application-rpc-${Random.nextLong()}")
     try {
-        val handle = prepareKodexHome(home)
-        try {
-            UnifiedSettingsStore.open(home, defaultBackendSettings()).backendStore.update {
-                it.copy(
-                    sessionTitle = it.sessionTitle.copy(enabled = false),
-                    newSession = it.newSession.copy(model = OpenAiModelId("test-model")),
-                )
-            }
-            withKodexApplication(
-                handle, home, Path(home, "codex"), Path(home, "agents"), applicationWidth = 120,
-                createClient = { applicationClient(response) }, createLoginClient = { ApplicationLoginClient },
-            ) { app -> block(app, home) }
-        } finally { withContext(NonCancellable) { handle.closeAndJoin() } }
+        SystemCoroutineFileSystem.createDirectories(home)
+        UnifiedSettingsStore.open(home, defaultBackendSettings()).backendStore.update {
+            it.copy(
+                sessionTitle = it.sessionTitle.copy(enabled = false),
+                newSession = it.newSession.copy(model = OpenAiModelId("test-model")),
+            )
+        }
+        withKodexApplication(
+            home, home, Path(home, "codex"), Path(home, "agents"), applicationWidth = 120,
+            createClient = { applicationClient(response) }, createLoginClient = { ApplicationLoginClient },
+        ) { app -> block(app, home) }
     } finally { withContext(NonCancellable) { deleteTestDirectory(home) } }
 } }
 

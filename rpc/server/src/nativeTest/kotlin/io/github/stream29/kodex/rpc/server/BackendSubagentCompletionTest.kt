@@ -7,7 +7,7 @@ import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agenteventbus.AgentEventBus
 import io.github.stream29.kodex.agentsession.contract.KodexAgentSession
-import io.github.stream29.kodex.agentsession.sqlite.SqliteKodexSessionRepository
+import io.github.stream29.kodex.agentsession.inmemory.InMemoryKodexSessionRepository
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
@@ -59,7 +59,7 @@ val backendSubagentCompletionTest by testSuite(compartment = { TestCompartment.R
             }
         }
         runtimeFixture(client) { repository, rootId, _ ->
-            val repo = repository as SqliteKodexSessionRepository
+            val repo = repository as InMemoryKodexSessionRepository
             val parent = checkNotNull(repo.openAgent(rootId))
             val (childId, child) = repo.initializedChild(rootId)
             val backend = BackendAgentRuntimeRpc(repo, AgentEventBus(repo, InMemoryMqBroker()), InMemoryStreamService(), markChildCompleted = repo::markChildCompleted)
@@ -129,7 +129,7 @@ val backendSubagentCompletionTest by testSuite(compartment = { TestCompartment.R
                 }
             }
             runtimeFixture(client) { repository, rootId, _ ->
-                val repo = repository as SqliteKodexSessionRepository
+                val repo = repository as InMemoryKodexSessionRepository
                 val (parentId, parent) = repo.initializedChild(rootId)
                 val (childId, _) = repo.initializedChild(parentId)
                 val rpc = BackendAgentRuntimeRpc(repo, AgentEventBus(repo, InMemoryMqBroker()), InMemoryStreamService(), markChildCompleted = repo::markChildCompleted)
@@ -150,7 +150,7 @@ val backendSubagentCompletionTest by testSuite(compartment = { TestCompartment.R
 
     test("a failed parent notification leaves a completed child and is not replayed") {
         runtimeFixture { repository, rootId, _ ->
-            val repo = repository as SqliteKodexSessionRepository
+            val repo = repository as InMemoryKodexSessionRepository
             val (childId, _) = repo.initializedChild(rootId)
             var attempts = 0
             val eventBus = object : AgentEventBus by AgentEventBus(repo, InMemoryMqBroker()) {
@@ -175,7 +175,7 @@ val backendSubagentCompletionTest by testSuite(compartment = { TestCompartment.R
 
 private val CompletionTypes = setOf(AgentCommitType.EventSubagentCompleted)
 
-private suspend fun SqliteKodexSessionRepository.initializedChild(parentId: AgentId): Pair<AgentId, KodexAgentSession> {
+private suspend fun InMemoryKodexSessionRepository.initializedChild(parentId: AgentId): Pair<AgentId, KodexAgentSession> {
     val id = createChild(parentId).agentId
     val owner = checkNotNull(openAgent(id))
     owner.runtime.modify { it.initialize(KodexAgentSettings(model = OpenAiModelId("test-model"))) }

@@ -6,10 +6,7 @@ import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agenteventbus.AgentEventBus
 import io.github.stream29.kodex.agentsession.contract.KodexSessionRepository
-import io.github.stream29.kodex.agentsession.sqlite.SqliteKodexSessionRepository
-import io.github.stream29.kodex.agentstorage.sqlite.initializeKodexHomeDatabase
-import io.github.stream29.kodex.agentstorage.sqlite.recomputeSessionCatalog
-import io.github.stream29.kodex.utils.sqlite.openSqliteConnection
+import io.github.stream29.kodex.agentsession.inmemory.InMemoryKodexSessionRepository
 import io.github.stream29.kodex.agentsession.test.testKodexAgentDependencies
 import io.github.stream29.kodex.agentstate.contract.KodexAgentStateValue
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
@@ -785,19 +782,12 @@ internal suspend fun runtimeFixture(
     val root = Path(SystemTemporaryDirectory, "kodex-rpc-runtime-${Random.nextLong()}")
     val repoOwner = CoroutineScope(coroutineContext + SupervisorJob())
     try {
-        // Keep the fixtures' existing root Agent ID 0 while preparing the live schema.
         SystemCoroutineFileSystem.createDirectories(root)
-        openSqliteConnection(Path(root, "kodex.db")).use { db ->
-            initializeKodexHomeDatabase(db)
-            db.execute("INSERT INTO agents(agent_id, root_agent_id) VALUES(0, 0)")
-            db.execute("INSERT INTO session_catalog_view(root_agent_id) VALUES(0)")
-            db.recomputeSessionCatalog(AgentId(0))
-        }
         val broker = InMemoryMqBroker()
-        val repository = repoOwner.SqliteKodexSessionRepository(root, testKodexAgentDependencies(client), broker)
+        val repository = repoOwner.InMemoryKodexSessionRepository(testKodexAgentDependencies(client))
         try {
             val eventBus = AgentEventBus(repository, broker)
-            val index = AgentId(0)
+            val index = repository.create()
             val session = repository.open(index)
             session.runtime.modify {
                 it.initialize(KodexAgentSettings(model = OpenAiModelId("test-model"), name = "Session $index"))
@@ -823,7 +813,8 @@ internal suspend fun runtimeFixture(
             }
         } finally {
             withContext(NonCancellable) {
-                repository.closeAndJoin()
+                repository.closeAllSessions()
+                repository.cancelScopeAndJoin()
             }
         }
     } finally {

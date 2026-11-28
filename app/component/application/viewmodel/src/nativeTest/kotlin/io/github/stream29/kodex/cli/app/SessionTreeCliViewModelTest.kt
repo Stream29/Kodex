@@ -35,7 +35,7 @@ val sessionTreeCliViewModelTest by testSuite {
             vm.withMountedCatalog { catalog ->
                 val cwd = session.settings.value.cwd.toString()
                 val row = catalog.state.first { it.pages[cwd]?.entries?.size == 1 }.pages.getValue(cwd).entries.single()
-                catalog.toggleArchived(cwd)
+                catalog.toggleArchivedDirectories()
                 catalog.requestArchive(SessionGroupTarget(cwd, row))
                 val archived = catalog.state.first { it.pages[cwd]?.entries?.singleOrNull()?.archived == true }
                     .pages.getValue(cwd).entries.single()
@@ -55,7 +55,7 @@ val sessionTreeCliViewModelTest by testSuite {
             assertEquals(PersistedSessionLifecycleState.Closed, session.lifecycle.value)
             vm.withMountedCatalog { catalog ->
                 val cwd = catalog.state.value.groups!!.single().cwd
-                catalog.toggleArchived(cwd)
+                catalog.toggleArchivedDirectories()
                 val row = catalog.state.first { it.pages[cwd]?.entries?.size == 1 }.pages.getValue(cwd).entries.single()
                 assertTrue(row.archived)
                 assertTrue(row.isActive)
@@ -87,7 +87,7 @@ val sessionTreeCliViewModelTest by testSuite {
                 assertSame(catalog, vm.sessionCatalog)
                 assertSame(popup, vm.popup.value)
             }
-            assertNull(vm.sessionCatalog?.state?.value?.groups)
+            assertNotNull(vm.sessionCatalog?.state?.value?.groups)
         }
     }
     test("login dismissal restores its settings parent and target closure disposes both") {

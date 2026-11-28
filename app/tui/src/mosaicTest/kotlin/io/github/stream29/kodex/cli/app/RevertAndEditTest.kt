@@ -67,8 +67,9 @@ val revertAndEditTest by testSuite {
         var seededRootAgentId: AgentId? = null
         val fixture = SessionViewModelTestFixture.create(
             this,
-            seed = { home ->
+            seed = { repository, home ->
                 seededRootAgentId = seedTestHistory(
+                    repository,
                     home,
                     "owner",
                     mapOf(1 to StableUserMessage(listOf(ContentItem.InputText(text)))),

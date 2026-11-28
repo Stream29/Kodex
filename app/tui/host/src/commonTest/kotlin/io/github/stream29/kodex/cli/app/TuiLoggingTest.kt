@@ -1,7 +1,5 @@
 package io.github.stream29.kodex.cli.app
 
-import io.github.stream29.kodex.backend.backendProcessAlive
-
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.oshai.kotlinlogging.KMarkerFactory
 import io.github.oshai.kotlinlogging.KotlinLogging
@@ -37,7 +35,7 @@ val tuiLoggingTest by testSuite {
         val startup = Path(directory, "backend-startup.log")
         listOf(live, legacy, foreign, startup).forEach { SystemCoroutineFileSystem.writeString(it, "preserved") }
 
-        initializeTuiLogging(home, ::backendProcessAlive)
+        initializeTuiLogging(home) { it == processId() }
         assertEquals(Level.INFO, KotlinLoggingConfiguration.direct.logLevel)
         assertFalse(KotlinLoggingConfiguration.logStartupMessage)
         assertEquals(10L * 1024L * 1024L, TuiLogRollOnSizeBytes)

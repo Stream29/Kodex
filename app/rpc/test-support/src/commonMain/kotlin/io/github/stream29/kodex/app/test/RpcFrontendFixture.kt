@@ -2,17 +2,12 @@
 
 package io.github.stream29.kodex.app.test
 
-import io.github.stream29.kodex.utils.mq.InMemoryMqBroker
-import io.github.stream29.kodex.utils.stream.InMemoryStreamService
-
-import io.github.stream29.kodex.agentsession.sqlite.SqliteKodexSessionRepository
-import io.github.stream29.kodex.agentsession.test.testKodexAgentDependencies
+import io.github.stream29.kodex.agentsession.contract.KodexSessionRepository
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexCommit
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
 import io.github.stream29.kodex.agentstorage.contract.ext.initialize
-import io.github.stream29.kodex.app.migration.prepareKodexHome
 import io.github.stream29.kodex.app.session.contract.*
 import io.github.stream29.kodex.cli.newsession.DefaultNewSessionViewModelFactory
 import io.github.stream29.kodex.cli.rpc.*
@@ -23,8 +18,9 @@ import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
 import io.github.stream29.kodex.rpc.client.RestoringRpcClient
 import io.github.stream29.kodex.rpc.inmemory.withInMemoryRpc
 import io.github.stream29.kodex.rpc.server.*
-import io.github.stream29.kodex.utils.coroutines.cancelAndJoin
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSystem
+import io.github.stream29.kodex.utils.mq.InMemoryMqBroker
+import io.github.stream29.kodex.utils.stream.InMemoryStreamService
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
 import kotlinx.io.files.Path
@@ -68,7 +64,7 @@ public actual fun testSettings(name: String, cwd: Path): KodexAgentSettings =
 public actual suspend fun startRpcFrontendFixture(
     scope: CoroutineScope,
     response: suspend FlowCollector<ResponsesStreamEvent>.() -> Unit,
-    seed: suspend CoroutineScope.(Path) -> Unit,
+    seed: suspend CoroutineScope.(KodexSessionRepository, Path) -> Unit,
     frontendDispatcher: CoroutineDispatcher?,
 ): RpcFrontendFixture {
     val ready = CompletableDeferred<RpcFrontendFixture>()
@@ -82,56 +78,57 @@ public actual suspend fun startRpcFrontendFixture(
             createResponse { flow { response() } }
         }
         try {
-            val home = prepareKodexHome(root)
-            try {
-                seed(root)
-                withBackendServices(
-                    root, Path(root, "codex"), Path(root, "agents"),
-                    defaults = defaultBackendSettings().let {
-                        it.copy(
-                            sessionTitle = SessionTitleSettings(false),
-                            newSession = it.newSession.copy(model = OpenAiModelId("test-model")),
-                        )
-                    },
-                    createClient = { client }, createLoginClient = { TestLoginClient },
-                    requiresPreparedHome = true,
-                    broker = InMemoryMqBroker(),
-                    streamService = InMemoryStreamService(),
-                ) { backend ->
-                    withInMemoryRpc(backend::register) { raw ->
-                        val services = RpcServices(RestoringRpcClient(raw))
-                        // Normal completion of the connection block waits for its children.
-                        // Retained drafts must be cancelled before that wait, just as the
-                        // actual Application closes its frontend owner before RPC teardown.
-                        val frontendJob = SupervisorJob(coroutineContext[Job])
-                        val frontendScope = CoroutineScope(
-                            coroutineContext + frontendJob +
-                                (frontendDispatcher ?: Dispatchers.Default),
-                        )
+            SystemCoroutineFileSystem.createDirectories(root)
+            val resolvedRoot = SystemCoroutineFileSystem.resolve(root)
+            withInMemoryBackendServices(
+                home = resolvedRoot,
+                codexHome = Path(resolvedRoot, "codex"),
+                agentsHome = Path(resolvedRoot, "agents"),
+                defaults = defaultBackendSettings().let {
+                    it.copy(
+                        sessionTitle = SessionTitleSettings(false),
+                        newSession = it.newSession.copy(model = OpenAiModelId("test-model")),
+                    )
+                },
+                createClient = { client },
+                createLoginClient = { TestLoginClient },
+                broker = InMemoryMqBroker(),
+                streamService = InMemoryStreamService(),
+                seed = { repository -> seed(repository, resolvedRoot) },
+            ) { backend ->
+                withInMemoryRpc(backend::register) { raw ->
+                    val services = RpcServices(RestoringRpcClient(raw))
+                    // Normal completion of the connection block waits for its children.
+                    // Retained drafts must be cancelled before that wait, just as the
+                    // actual Application closes its frontend owner before RPC teardown.
+                    val frontendJob = SupervisorJob(coroutineContext[Job])
+                    val frontendScope = CoroutineScope(
+                        coroutineContext + frontendJob +
+                            (frontendDispatcher ?: Dispatchers.Default),
+                    )
+                    try {
+                        val global = RpcGlobalSettings.open(services.global, frontendScope, 80)
                         try {
-                            val global = RpcGlobalSettings.open(services.global, frontendScope, 80)
+                            val models = global.models
+                            val failures = MutableStateFlow<List<Throwable>>(emptyList())
+                            val views = RpcSessionViews(frontendScope, services, models,
+                                reportUnhandledError = { error -> failures.update { it + error } })
+                            val drafts = DefaultNewSessionViewModelFactory(views, views, global, frontendScope)
                             try {
-                                val models = global.models
-                                val failures = MutableStateFlow<List<Throwable>>(emptyList())
-                                val views = RpcSessionViews(frontendScope, services, models,
-                                    reportUnhandledError = { error -> failures.update { it + error } })
-                                val drafts = DefaultNewSessionViewModelFactory(views, views, global, frontendScope)
-                                try {
-                                    ready.complete(RpcFrontendFixture(
-                                        frontendScope.coroutineContext, root, services, views, global,
-                                        views, drafts, models, failures, finish,
-                                    ))
-                                    finish.await()
-                                } finally { withContext(NonCancellable) { views.shutdown() } }
-                            } finally { withContext(NonCancellable) {
-                                global.close()
-                            } }
+                                ready.complete(RpcFrontendFixture(
+                                    frontendScope.coroutineContext, resolvedRoot, services, views, global,
+                                    views, drafts, models, failures, finish,
+                                ))
+                                finish.await()
+                            } finally { withContext(NonCancellable) { views.shutdown() } }
                         } finally { withContext(NonCancellable) {
-                            frontendJob.cancelAndJoin()
+                            global.close()
                         } }
-                    }
+                    } finally { withContext(NonCancellable) {
+                        frontendJob.cancelAndJoin()
+                    } }
                 }
-            } finally { withContext(NonCancellable) { home.closeAndJoin() } }
+            }
         } catch (error: Throwable) {
             ready.completeExceptionally(error)
             throw error
@@ -163,14 +160,16 @@ public actual suspend fun deleteTestDirectory(path: Path) {
     SystemCoroutineFileSystem.delete(path)
 }
 
-public actual suspend fun CoroutineScope.seedTestHistory(
-    home: Path, name: String, events: Map<Int, IndexCommit>,
+public actual suspend fun seedTestHistory(
+    repository: KodexSessionRepository,
+    cwd: Path,
+    name: String,
+    events: Map<Int, IndexCommit>,
 ): AgentId {
-    val repository = SqliteKodexSessionRepository(home, testKodexAgentDependencies(), InMemoryMqBroker())
+    val index = repository.create()
     try {
-        val index = repository.create()
         repository.open(index).runtime.modify { storage ->
-            storage.initialize(testSettings(name, home))
+            storage.initialize(testSettings(name, cwd))
             events.entries.sortedBy { it.key }.forEach { (at, event) ->
                 while (storage.latestIndex() + 1 < at) {
                     storage.commit(UnstableSnapshot(emptyList()))
@@ -179,8 +178,10 @@ public actual suspend fun CoroutineScope.seedTestHistory(
                 check(committed == at) { "Expected event to commit at $at, but committed at $committed." }
             }
         }
-        return index
-    } finally { withContext(NonCancellable) { repository.cancelAndJoin() } }
+    } finally {
+        repository.closeSession(index)
+    }
+    return index
 }
 
 private object TestLoginClient : OpenAiLoginClient {

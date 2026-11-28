@@ -21,7 +21,6 @@ kotlin {
             implementation(project(":app-tui"))
         }
         commonTest.dependencies {
-            implementation(project(":app-backend-daemon"))
             implementation(libs.kotlinx.coroutines.core)
         }
     }

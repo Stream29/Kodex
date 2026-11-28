@@ -41,6 +41,7 @@ kotlin {
         }
         nativeTest.dependencies {
             implementation(project(":app-backend-settings"))
+            implementation(project(":app-rpc-test-support"))
             implementation(project(":rpc-server"))
             implementation(project(":rpc-in-memory"))
             implementation(project(":openai-client-test"))

@@ -46,7 +46,7 @@ val mcpConfigurationAdmissionTest by testSuite(compartment = { TestCompartment.R
             val store = io.github.stream29.kodex.cli.settings.UnifiedSettingsStore.open(home, defaultBackendSettings()).backendStore
             val configuration = McpServerConfiguration.Stdio("never-run", enabled = false)
             store.update { it.copy(mcpServers = mapOf("terminal" to configuration)) }
-            withBackendServices(
+            withInMemoryBackendServices(
                 home,
                 Path(home, "codex"),
                 Path(home, "agents"),
@@ -71,7 +71,7 @@ val mcpConfigurationAdmissionTest by testSuite(compartment = { TestCompartment.R
             SystemCoroutineFileSystem.writeString(settingsPath, invalidYaml)
             val before = SystemCoroutineFileSystem.readBytes(settingsPath)
             assertFailsWith<IllegalArgumentException> {
-                withBackendServices(
+                withInMemoryBackendServices(
                     home,
                     Path(home, "codex"),
                     Path(home, "agents"),

@@ -22,48 +22,12 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.io.files.Path
 import kotlinx.rpc.RpcServer
 import kotlin.time.Clock
-import kotlin.time.Duration
-import kotlin.time.Duration.Companion.seconds
-
-/**
- * Owns a complete backend graph without selecting a CLI or running Home migration.
- *
- * The product host passes [requiresPreparedHome] and must provide a prepared Home. Isolated
- * service fixtures may omit the flag to create a database lazily in an unused root.
- * The OpenAI login/client factories are injectable test
- * seams, not frontend services; their returned clients are owned here and closed after their
- * consumers. Settings, authentication, model and global-service initialization does not create
- * `kodex.db` on an empty Home.
- * [clock] supplies wall time for backend scheduling and persisted Agent deadlines.
- * [broker] and [streamService] are borrowed for the graph's broadcasts, inbox and transient RPC streams.
- *
- * @throws CancellationException if the calling coroutine is cancelled; acquired resources are
- * cleaned before cancellation escapes.
- * @throws Throwable if resource creation, graph initialization or [block] fails, or cleanup fails
- * after normal return.
- */
-public expect suspend fun <R> withBackendServices(
-    home: Path,
-    codexHome: Path,
-    agentsHome: Path,
-    defaults: BackendSettings = defaultBackendSettings(),
-    createLoginClient: () -> LoginClient = { OpenAiLoginClient() },
-    createClient: (OpenAiAuthStore) -> Client = { OpenAiClient(it) },
-    renewBackend: suspend () -> Unit = {},
-    backendRenewalInterval: () -> Duration = { 20.seconds },
-    checkAdmission: () -> Unit = {},
-    requiresPreparedHome: Boolean = false,
-    clock: Clock = Clock.System,
-    broker: MqBroker,
-    streamService: StreamService,
-    block: suspend CoroutineScope.(BackendServices) -> R,
-): R
 
 /**
  * Owns a complete backend graph backed by a caller-supplied [BackendPersistence] implementation
  * and optional OAuth callback seam.
  *
- * Works on both JVM and Native targets without coupling the backend graph to SQLite.
+ * Works on both JVM and Native targets without coupling the backend graph to any specific database.
  * When [openOAuthListener] is null, OAuth callbacks fall back to loopback listener binding.
  * When [oauthCandidates] is null, default loopback / configured MCP redirect URIs are used.
  *
@@ -95,11 +59,12 @@ public expect suspend fun <R> withBackendServicesWithPersistence(
 ): R
 
 /**
- * Registered exactly once per shared connection; the graph remains owned by [withBackendServices].
+ * Registered exactly once per shared connection; the graph remains owned by
+ * [withBackendServicesWithPersistence].
  *
  * This non-owning view of the complete backend service graph must not outlive its
- * [withBackendServices] callback. [register] installs the Global and AgentRuntime RPC services;
- * call it once per shared RPC connection.
+ * [withBackendServicesWithPersistence] callback. [register] installs the Global and AgentRuntime
+ * RPC services; call it once per shared RPC connection.
  */
 public expect class BackendServices {
     public val global: GlobalRpc

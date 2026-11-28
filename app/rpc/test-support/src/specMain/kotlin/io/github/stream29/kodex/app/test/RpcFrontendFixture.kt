@@ -2,9 +2,10 @@
 
 package io.github.stream29.kodex.app.test
 
+import io.github.stream29.kodex.agentsession.contract.KodexSessionRepository
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexCommit
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.app.session.contract.NewSessionViewModel
 import io.github.stream29.kodex.app.session.contract.PersistedSessionViewModel
 import io.github.stream29.kodex.app.session.contract.PersistedSessionViewModelRegistry
@@ -48,7 +49,7 @@ public expect fun testSettings(name: String = "", cwd: Path = Path(".")): KodexA
 public expect suspend fun startRpcFrontendFixture(
     scope: CoroutineScope,
     response: suspend FlowCollector<ResponsesStreamEvent>.() -> Unit = { testAnswer() },
-    seed: suspend CoroutineScope.(Path) -> Unit = {},
+    seed: suspend CoroutineScope.(KodexSessionRepository, Path) -> Unit = { _, _ -> },
     frontendDispatcher: CoroutineDispatcher? = null,
 ): RpcFrontendFixture
 
@@ -60,7 +61,10 @@ public expect suspend fun withRpcFrontend(
 public expect suspend fun FlowCollector<ResponsesStreamEvent>.testAnswer()
 public expect suspend fun deleteTestDirectory(path: Path)
 
-/** Offline fixture seeding finishes before the RPC backend acquires this Session. */
-public expect suspend fun CoroutineScope.seedTestHistory(
-    home: Path, name: String, events: Map<Int, IndexCommit>,
+/** Seeds a session directly into [repository] before the frontend opens it. */
+public expect suspend fun seedTestHistory(
+    repository: KodexSessionRepository,
+    cwd: Path,
+    name: String,
+    events: Map<Int, IndexCommit>,
 ): AgentId

@@ -96,15 +96,6 @@ val webCompatibilityNotices = tasks.register<SyncComposeNotices>("webCompatibili
 }
 kotlin.sourceSets.named("wasmJsMain") { resources.srcDir(webCompatibilityNotices) }
 
-val webKauriNotices = tasks.register<Sync>("webKauriNotices") {
-    into(layout.buildDirectory.dir("generated/web-kauri-notices"))
-    into("third-party/kauri") {
-        from(layout.settingsDirectory.file("utils/kauri/LICENSE-WebView2-SDK.txt"))
-        from(layout.settingsDirectory.file("utils/kauri/NOTICE.md"))
-    }
-}
-kotlin.sourceSets.named("wasmJsMain") { resources.srcDir(webKauriNotices) }
-
 val webDistribution = (kotlin.targets.getByName("wasmJs") as KotlinWasmTargetDsl)
     .binaries.single { it.name == "productionExecutable" }.distribution.outputDirectory
 configurations.create("webDistributionElements") {

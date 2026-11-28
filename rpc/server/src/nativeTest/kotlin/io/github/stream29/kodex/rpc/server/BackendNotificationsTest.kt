@@ -22,6 +22,7 @@ import io.github.stream29.kodex.utils.rpcexception.AgentRunFailureReported
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
 import kotlin.test.*
+import kotlin.time.Duration.Companion.seconds
 
 val backendNotificationsTest by testSuite(compartment = { TestCompartment.RealTime }) {
     test("no subscriber and resubscription never replay an old notification") {
@@ -196,7 +197,9 @@ val backendNotificationsTest by testSuite(compartment = { TestCompartment.RealTi
                 val failure = assertFailsWith<AgentRunFailureReported> {
                     rpc.resume(index)
                 }
-                yield()
+                withTimeout(5.seconds) {
+                    while (events.isEmpty()) delay(10)
+                }
                 assertEquals(1, attempts)
                 val stop = assertIs<Notification.Stop.UnhandledError>(events.single())
                 assertEquals(stop.message, failure.diagnostic)

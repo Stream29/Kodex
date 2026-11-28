@@ -6,7 +6,7 @@ import io.github.stream29.kodex.utils.stream.InMemoryStreamService
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agenteventbus.AgentEventBus
-import io.github.stream29.kodex.agentsession.sqlite.SqliteKodexSessionRepository
+import io.github.stream29.kodex.agentsession.inmemory.InMemoryKodexSessionRepository
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCreatedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
@@ -28,7 +28,7 @@ val backendSubagentSpawnerTest by testSuite(compartment = { TestCompartment.Real
     test("spawn is bound to a live owner and creates new history at each level") {
         val client = mockOpenAiClient { createResponse { flow { awaitCancellation() } } }
         runtimeFixture(client) { repository, rootId, _ ->
-            val repo = repository as SqliteKodexSessionRepository
+            val repo = repository as InMemoryKodexSessionRepository
             val bus = AgentEventBus(repo, InMemoryMqBroker())
             val rpc = BackendAgentRuntimeRpc(repo, bus, InMemoryStreamService(), subagentSpawner = BackendSubagentSpawner(
                 repo, { emptyList() }, repo::createChild, repo::discardUninitializedChild,
@@ -55,6 +55,14 @@ val backendSubagentSpawnerTest by testSuite(compartment = { TestCompartment.Real
             assertTrue(rpc.compareAndSetSettings(rootId, settings.copy(subagentCreationMode = SubagentCreationMode.Reject), settings))
             val child = assertIs<SubagentSpawnResult.Created>(rpc.spawnSubagent(request))
             val childOwner = checkNotNull(repo.openAgent(child.agentId))
+            val messages = setOf(AgentCommitType.UserMessage)
+            rpc.getRunningTurnFlow(child.agentId).first { it }
+            childOwner.runtime.latestIndex.first { index -> childOwner.storage.countCommitsIn(0..index, messages) != 0 }
+            assertEquals(listOf(ContentItem.InputText("first-task")), assertIs<StableUserMessage>(
+                childOwner.storage.getFirstCommitsIn(0..Int.MAX_VALUE, messages, 2).single().commit,
+            ).content)
+            rpc.cancelRunningTurn(child.agentId)
+            rpc.getRunningTurnFlow(child.agentId).first { !it }
             val grandchild = assertIs<SubagentSpawnResult.Created>(rpc.spawnSubagent(SubagentSpawnRequest(
                 SessionSpawnSource(child.agentId, childOwner.runtime.invocationId), "second-task", "Check",
             )))
@@ -62,15 +70,12 @@ val backendSubagentSpawnerTest by testSuite(compartment = { TestCompartment.Real
             assertEquals(child.agentId, grandchild.parentAgentId)
             assertEquals(child.rootAgentId, grandchild.rootAgentId)
             assertNotEquals(root.runtime.invocationId, childOwner.runtime.invocationId)
-            for ((id, task) in listOf(child.agentId to "first-task", grandchild.agentId to "second-task")) {
-                rpc.getRunningTurnFlow(id).first { it }
-                val owner = checkNotNull(repo.openAgent(id))
-                val messages = setOf(AgentCommitType.UserMessage)
-                owner.runtime.latestIndex.first { index -> owner.storage.countCommitsIn(0..index, messages) != 0 }
-                assertEquals(listOf(ContentItem.InputText(task)), assertIs<StableUserMessage>(
-                    owner.storage.getFirstCommitsIn(0..Int.MAX_VALUE, messages, 2).single().commit,
-                ).content)
-            }
+            rpc.getRunningTurnFlow(grandchild.agentId).first { it }
+            val grandchildOwner = checkNotNull(repo.openAgent(grandchild.agentId))
+            grandchildOwner.runtime.latestIndex.first { index -> grandchildOwner.storage.countCommitsIn(0..index, messages) != 0 }
+            assertEquals(listOf(ContentItem.InputText("second-task")), assertIs<StableUserMessage>(
+                grandchildOwner.storage.getFirstCommitsIn(0..Int.MAX_VALUE, messages, 2).single().commit,
+            ).content)
             val rootEvent = root.storage.getLastCommitsIn(
                 0..Int.MAX_VALUE, setOf(AgentCommitType.EventSubagentCreated), 1,
             ).single().commit
@@ -87,7 +92,7 @@ val backendSubagentSpawnerTest by testSuite(compartment = { TestCompartment.Real
 
     test("spawn retains the known child on either partial failure") {
         runtimeFixture { repository, rootId, _ ->
-            val repo = repository as SqliteKodexSessionRepository
+            val repo = repository as InMemoryKodexSessionRepository
             val bus = AgentEventBus(repo, InMemoryMqBroker())
             val root = checkNotNull(repo.openAgent(rootId))
             val request = SubagentSpawnRequest(SessionSpawnSource(rootId, root.runtime.invocationId), "task", "Partial")
