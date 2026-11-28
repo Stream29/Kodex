@@ -1,3 +1,5 @@
+@file:Suppress("EXPECT_ACTUAL_CLASSIFIERS_ARE_IN_BETA_WARNING")
+
 package io.github.stream29.kodex.utils.stream.redis
 
 import io.github.oshai.kotlinlogging.KotlinLogging
@@ -17,6 +19,8 @@ import io.lettuce.core.XReadArgs
 import io.lettuce.core.XReadArgs.StreamOffset
 import io.lettuce.core.api.StatefulRedisConnection
 import io.lettuce.core.codec.ByteArrayCodec
+import io.lettuce.core.codec.StringCodec
+import io.lettuce.core.pubsub.StatefulRedisPubSubConnection
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
@@ -43,14 +47,117 @@ import kotlin.coroutines.resumeWithException
 
 private val logger = KotlinLogging.logger {}
 
+public actual class SharedRedisClient private constructor(
+    public actual val config: RedisConnectionConfig,
+    private val redisUri: RedisURI,
+    private val client: RedisClient,
+) : AutoCloseable {
+    private val closed = AtomicBoolean(false)
+
+    public actual val isClosed: Boolean
+        get() = closed.get()
+
+    public actual suspend fun connectBytes(): StatefulRedisConnection<ByteArray, ByteArray> {
+        checkNotClosed()
+        return client.connectAsync(ByteArrayCodec.INSTANCE, redisUri).awaitRedisCancellable()
+    }
+
+    public actual suspend fun connectStrings(): StatefulRedisConnection<String, String> {
+        checkNotClosed()
+        return client.connectAsync(StringCodec.UTF8, redisUri).awaitRedisCancellable()
+    }
+
+    public actual suspend fun connectPubSubStrings(): StatefulRedisPubSubConnection<String, String> {
+        checkNotClosed()
+        return client.connectPubSubAsync(StringCodec.UTF8, redisUri).awaitRedisCancellable()
+    }
+
+    public actual override fun close() {
+        if (!closed.compareAndSet(false, true)) return
+        logger.debug { "Closing SharedRedisClient ($config)" }
+        runCatching { client.shutdown(Duration.ZERO, SHUTDOWN_TIMEOUT) }
+    }
+
+    private fun checkNotClosed() {
+        check(!closed.get()) { "SharedRedisClient is closed." }
+    }
+
+    public actual companion object {
+        public actual fun open(config: RedisConnectionConfig): SharedRedisClient {
+            val uri = buildRedisUri(config)
+            val client = buildRedisClient(uri, config.tls)
+            return SharedRedisClient(config = config, redisUri = uri, client = client)
+        }
+    }
+}
+
+public actual class RedisLuaScript actual constructor(public actual val source: String) {
+    public actual val sha1: String = MessageDigest.getInstance("SHA-1")
+        .digest(source.encodeToByteArray())
+        .joinToString("") { "%02x".format(it) }
+}
+
+public actual suspend fun <K, V, T> StatefulRedisConnection<K, V>.evalLuaScript(
+    script: RedisLuaScript,
+    outputType: ScriptOutputType,
+    keys: Array<K>,
+    args: Array<V>,
+): T? = try {
+    async().evalsha<T>(script.sha1, outputType, keys, *args).awaitRedisCancellable()
+} catch (_: RedisNoScriptException) {
+    async().eval<T>(script.source, outputType, keys, *args).awaitRedisCancellable()
+}
+
+public actual suspend fun <T> CompletionStage<T>.awaitRedisCancellable(
+    onCancel: (() -> Unit)?,
+): T = suspendCancellableCoroutine { cont ->
+    cont.invokeOnCancellation {
+        if (this is Future<*>) {
+            cancel(false)
+        }
+        onCancel?.invoke()
+    }
+    whenComplete { value, error ->
+        if (cont.isActive) {
+            if (error != null) {
+                cont.resumeWithException(unwrapFutureError(error))
+            } else {
+                cont.resume(value)
+            }
+        }
+    }
+}
+
 public actual fun RedisStreamService(config: RedisStreamConfig): CloseableStreamService =
-    RedisStreamServiceImpl(config)
+    RedisStreamServiceImpl(
+        sharedClient = SharedRedisClient.open(config.toConnectionConfig()),
+        ownsClient = true,
+        keyPrefix = config.keyPrefix,
+        readBlockTimeoutMillis = config.readBlockTimeoutMillis,
+    )
+
+public actual fun RedisStreamService(
+    client: SharedRedisClient,
+    keyPrefix: String,
+    readBlockTimeoutMillis: Long,
+): CloseableStreamService {
+    require(readBlockTimeoutMillis > 0L) {
+        "Redis readBlockTimeoutMillis must be positive, got $readBlockTimeoutMillis."
+    }
+    return RedisStreamServiceImpl(
+        sharedClient = client,
+        ownsClient = false,
+        keyPrefix = keyPrefix,
+        readBlockTimeoutMillis = readBlockTimeoutMillis,
+    )
+}
 
 private class RedisStreamServiceImpl(
-    private val config: RedisStreamConfig,
+    private val sharedClient: SharedRedisClient,
+    private val ownsClient: Boolean,
+    private val keyPrefix: String,
+    private val readBlockTimeoutMillis: Long,
 ) : CloseableStreamService {
-    private val redisUri: RedisURI = buildRedisUri(config)
-    private val client: RedisClient = buildRedisClient(redisUri, config.tls)
     private val closed = AtomicBoolean(false)
     private val sharedConnectionMutex = Mutex()
 
@@ -58,9 +165,9 @@ private class RedisStreamServiceImpl(
     private var sharedConnection: StatefulRedisConnection<ByteArray, ByteArray>? = null
     private val activeReaderConnections = ConcurrentHashMap.newKeySet<StatefulRedisConnection<ByteArray, ByteArray>>()
 
-    private val ptrPrefix = "${config.keyPrefix}ptr:"
-    private val streamPrefixBytes = "${config.keyPrefix}s:".encodeToByteArray()
-    private val metaPrefixBytes = "${config.keyPrefix}m:".encodeToByteArray()
+    private val ptrPrefix = "${keyPrefix}ptr:"
+    private val streamPrefixBytes = "${keyPrefix}s:".encodeToByteArray()
+    private val metaPrefixBytes = "${keyPrefix}m:".encodeToByteArray()
 
     override suspend fun create(key: String) {
         checkNotClosed()
@@ -194,8 +301,8 @@ private class RedisStreamServiceImpl(
         val uuid = (initResult[1] as ByteArray).decodeToString()
         var cursor = (initResult[2] as ByteArray).decodeToString()
 
-        val streamKeyBytes = "${config.keyPrefix}s:$uuid".encodeToByteArray()
-        val metaKeyBytes = "${config.keyPrefix}m:$uuid".encodeToByteArray()
+        val streamKeyBytes = "${keyPrefix}s:$uuid".encodeToByteArray()
+        val metaKeyBytes = "${keyPrefix}m:$uuid".encodeToByteArray()
         var blockingConn: StatefulRedisConnection<ByteArray, ByteArray>? = null
 
         try {
@@ -213,9 +320,9 @@ private class RedisStreamServiceImpl(
                     ReadStep.Wait -> {
                         val conn = blockingConn ?: openBlockingConnection().also { blockingConn = it }
                         val messages = conn.async().xread(
-                            XReadArgs.Builder.block(config.readBlockTimeoutMillis).count(1),
+                            XReadArgs.Builder.block(readBlockTimeoutMillis).count(1),
                             StreamOffset.from(streamKeyBytes, cursor),
-                        ).awaitCancellable(
+                        ).awaitRedisCancellable(
                             onCancel = {
                                 if (activeReaderConnections.remove(conn) && conn.isOpen) {
                                     conn.closeAsync()
@@ -246,7 +353,7 @@ private class RedisStreamServiceImpl(
 
     override fun close() {
         if (!closed.compareAndSet(false, true)) return
-        logger.debug { "Closing RedisStreamService ($config)" }
+        logger.debug { "Closing RedisStreamService (${sharedClient.config}, keyPrefix=$keyPrefix)" }
         val readerSnapshot = activeReaderConnections.toList()
         activeReaderConnections.clear()
         for (conn in readerSnapshot) {
@@ -256,7 +363,9 @@ private class RedisStreamServiceImpl(
             sharedConnection = null
             runCatching { conn.close() }
         }
-        runCatching { client.shutdown(Duration.ZERO, SHUTDOWN_TIMEOUT) }
+        if (ownsClient) {
+            runCatching { sharedClient.close() }
+        }
     }
 
     private suspend fun readNextOrStatus(
@@ -292,7 +401,7 @@ private class RedisStreamServiceImpl(
         return sharedConnectionMutex.withLock {
             checkNotClosed()
             sharedConnection?.takeIf { it.isOpen }?.let { return@withLock it }
-            val conn = client.connectAsync(ByteArrayCodec.INSTANCE, redisUri).awaitCancellable()
+            val conn = sharedClient.connectBytes()
             if (closed.get()) {
                 conn.closeAsync()
                 throw IllegalStateException("RedisStreamService is closed.")
@@ -304,7 +413,7 @@ private class RedisStreamServiceImpl(
 
     private suspend fun openBlockingConnection(): StatefulRedisConnection<ByteArray, ByteArray> {
         checkNotClosed()
-        val conn = client.connectAsync(ByteArrayCodec.INSTANCE, redisUri).awaitCancellable()
+        val conn = sharedClient.connectBytes()
         if (closed.get()) {
             conn.closeAsync()
             throw IllegalStateException("RedisStreamService is closed.")
@@ -319,18 +428,11 @@ private class RedisStreamServiceImpl(
     }
 
     private suspend fun <T> evalScript(
-        script: LuaScript,
+        script: RedisLuaScript,
         outputType: ScriptOutputType,
         keys: Array<ByteArray>,
         args: Array<ByteArray>,
-    ): T? {
-        val conn = getSharedConnection()
-        return try {
-            conn.async().evalsha<T>(script.sha1, outputType, keys, *args).awaitCancellable()
-        } catch (_: RedisNoScriptException) {
-            conn.async().eval<T>(script.source, outputType, keys, *args).awaitCancellable()
-        }
-    }
+    ): T? = getSharedConnection().evalLuaScript(script, outputType, keys, args)
 
     private fun ptrKeyBytes(key: String): ByteArray = "$ptrPrefix$key".encodeToByteArray()
 
@@ -347,12 +449,6 @@ private sealed interface ReadStep {
 }
 
 private class ParsedEntryFields(val type: String, val payload: ByteArray)
-
-private class LuaScript(val source: String) {
-    val sha1: String = MessageDigest.getInstance("SHA-1")
-        .digest(source.encodeToByteArray())
-        .joinToString("") { "%02x".format(it) }
-}
 
 private fun parseFlatFields(fields: List<Any?>): ParsedEntryFields {
     var type = ""
@@ -396,7 +492,7 @@ private fun parseCursorOrNull(cursor: String): String? {
 private fun parseIdPart(value: String): ULong? =
     if (value.isNotEmpty() && value.all { it in '0'..'9' }) value.toULongOrNull() else null
 
-private fun buildRedisUri(config: RedisStreamConfig): RedisURI {
+private fun buildRedisUri(config: RedisConnectionConfig): RedisURI {
     val uri = RedisURI.create(config.uri)
     if (config.username != null || config.password != null) {
         uri.credentialsProvider = StaticCredentialsProvider(
@@ -465,26 +561,6 @@ private fun loadKeyStoreTrustManagerFactory(file: File, password: CharArray?): T
     }
 }
 
-private suspend fun <T> CompletionStage<T>.awaitCancellable(
-    onCancel: (() -> Unit)? = null,
-): T = suspendCancellableCoroutine { cont ->
-    cont.invokeOnCancellation {
-        if (this is Future<*>) {
-            cancel(false)
-        }
-        onCancel?.invoke()
-    }
-    whenComplete { value, error ->
-        if (cont.isActive) {
-            if (error != null) {
-                cont.resumeWithException(unwrapFutureError(error))
-            } else {
-                cont.resume(value)
-            }
-        }
-    }
-}
-
 private fun unwrapFutureError(error: Throwable): Throwable {
     var current = error
     while ((current is CompletionException || current is ExecutionException) && current.cause != null) {
@@ -502,7 +578,7 @@ private val FIELD_PAYLOAD = "p".encodeToByteArray()
 private val DELETED_STREAM_TTL_MILLIS_BYTES = "5000".encodeToByteArray()
 private val SHUTDOWN_TIMEOUT: Duration = Duration.ofSeconds(2)
 
-private val CREATE_SCRIPT = LuaScript(
+private val CREATE_SCRIPT = RedisLuaScript(
     """
     local oldUuid = redis.call('GET', KEYS[1])
     if oldUuid then
@@ -519,7 +595,7 @@ private val CREATE_SCRIPT = LuaScript(
     """.trimIndent(),
 )
 
-private val APPEND_SCRIPT = LuaScript(
+private val APPEND_SCRIPT = RedisLuaScript(
     """
     local uuid = redis.call('GET', KEYS[1])
     if not uuid then
@@ -546,7 +622,7 @@ private val APPEND_SCRIPT = LuaScript(
     """.trimIndent(),
 )
 
-private val COMPLETE_SCRIPT = LuaScript(
+private val COMPLETE_SCRIPT = RedisLuaScript(
     """
     local uuid = redis.call('GET', KEYS[1])
     if not uuid then
@@ -564,7 +640,7 @@ private val COMPLETE_SCRIPT = LuaScript(
     """.trimIndent(),
 )
 
-private val DELETE_SCRIPT = LuaScript(
+private val DELETE_SCRIPT = RedisLuaScript(
     """
     local oldUuid = redis.call('GET', KEYS[1])
     if not oldUuid then
@@ -581,7 +657,7 @@ private val DELETE_SCRIPT = LuaScript(
     """.trimIndent(),
 )
 
-private val EXISTS_SCRIPT = LuaScript(
+private val EXISTS_SCRIPT = RedisLuaScript(
     """
     local uuid = redis.call('GET', KEYS[1])
     if not uuid then
@@ -591,7 +667,7 @@ private val EXISTS_SCRIPT = LuaScript(
     """.trimIndent(),
 )
 
-private val LATEST_SCRIPT = LuaScript(
+private val LATEST_SCRIPT = RedisLuaScript(
     """
     local uuid = redis.call('GET', KEYS[1])
     if not uuid then
@@ -621,7 +697,7 @@ private val LATEST_SCRIPT = LuaScript(
     """.trimIndent(),
 )
 
-private val INIT_READ_SCRIPT = LuaScript(
+private val INIT_READ_SCRIPT = RedisLuaScript(
     """
     local uuid = redis.call('GET', KEYS[1])
     if not uuid then
@@ -648,7 +724,7 @@ private val INIT_READ_SCRIPT = LuaScript(
     """.trimIndent(),
 )
 
-private val READ_NEXT_SCRIPT = LuaScript(
+private val READ_NEXT_SCRIPT = RedisLuaScript(
     """
     local meta = redis.call('GET', KEYS[2])
     if not meta then

@@ -285,6 +285,11 @@ public data class TurnControlReply(
 )
 
 /**
+ * Global competing-consumer MQ queue used to wake worker nodes for Agents with queued controls.
+ */
+public const val TurnWakeupQueue: String = "kodex.turn.wakeups"
+
+/**
  * Lightweight wakeup event published to the global MQ when an Agent has queued work.
  */
 @Serializable

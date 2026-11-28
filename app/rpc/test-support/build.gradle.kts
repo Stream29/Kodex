@@ -1,8 +1,7 @@
 plugins {
     id("kodex.spec-api-module")
     id("kodex.kmp-spec-impl")
-    id("kodex.krpc-utils-patch")
-    id("kodex.kmp-cli")
+    id("kodex.kmp-jvm-only")
 }
 
 // Test fixtures only. No production module may depend on this module.

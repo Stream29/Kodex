@@ -10,18 +10,18 @@ import com.jakewharton.mosaic.testing.TestMosaic
 import com.jakewharton.mosaic.testing.runMosaicTest
 import com.jakewharton.mosaic.ui.Text
 import de.infix.testBalloon.framework.core.testSuite
-import io.github.stream29.kodex.agentsession.inmemory.InMemoryKodexSessionRepository
-import io.github.stream29.kodex.agentsession.test.testKodexAgentDependencies
+import io.github.stream29.kodex.agentstate.contract.KodexAgentStateValue
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
+import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
 import io.github.stream29.kodex.app.history.contract.AgentHistoryLoadState
 import io.github.stream29.kodex.app.history.contract.item.MessageHistoryItemViewModel
 import io.github.stream29.kodex.cli.components.LazyColumn
 import io.github.stream29.kodex.openai.ContentItem
-import io.github.stream29.kodex.utils.coroutines.cancelAndJoin
 import io.github.stream29.kodex.utils.coroutines.supervisorChildScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
@@ -36,20 +36,19 @@ val agentHistoryAnchorTest by testSuite {
         val direction = if (newer) "newer" else "older"
         test("keeps the anchor at offset $scrollOffset when the $direction window arrives late") {
             coroutineScope {
-                val repository = InMemoryKodexSessionRepository(testKodexAgentDependencies())
-                val runtime = repository.open(repository.create()).runtime
-                runtime.modify { storage ->
-                    repeat(1_000) { position ->
-                        storage.commit(
+                val storage = InMemoryKodexAgentStorage.empty()
+                repeat(1_000) { position ->
+                    storage.commit(
+                        listOf(
                             StableUserMessage(
                                 listOf(ContentItem.InputText("$position")),
                             ),
-                        )
-                    }
+                        ),
+                    )
                 }
                 val model = createAgentHistoryViewModel(
-                    AgentHistorySource(runtime.storage, runtime.latestIndex, runtime.state),
-                    supervisorChildScope(), kotlinx.coroutines.flow.MutableStateFlow(false),
+                    AgentHistorySource(storage, storage.latestIndexFlow, MutableStateFlow(KodexAgentStateValue.Empty)),
+                    supervisorChildScope(), MutableStateFlow(false),
                 )
                 val viewState = AgentHistoryViewState()
                 try {
@@ -128,7 +127,6 @@ val agentHistoryAnchorTest by testSuite {
                     }
                 } finally {
                     model.close()
-                    repository.cancelAndJoin()
                 }
             }
         }

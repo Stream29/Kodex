@@ -1,9 +1,7 @@
 plugins {
     id("kodex.spec-api-module")
     id("kodex.kmp-spec-impl")
-    id("kodex.krpc-utils-patch")
-    id("kodex.kmp-cli")
-    id("kodex.kmp-jvm")
+    id("kodex.kmp-jvm-only")
     alias(libs.plugins.kotlin.serialization)
     id("kodex.kmp-tests")
 }
@@ -63,7 +61,7 @@ kotlin {
             implementation(project(":rpc-in-memory"))
             implementation(project(":rpc-client"))
         }
-        nativeTest.dependencies {
+        jvmTest.dependencies {
             implementation(project(":app-rpc"))
             implementation(libs.ktor.client.cio)
             implementation(libs.ktor.server.cio)

@@ -1,21 +1,15 @@
 package io.github.stream29.kodex.cli.app
 
 import de.infix.testBalloon.framework.core.testSuite
-import io.github.stream29.kodex.agentsession.inmemory.InMemoryKodexSessionRepository
-import io.github.stream29.kodex.agentsession.test.testKodexAgentDependencies
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableDeveloperMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.app.agent.contract.AgentHistoryActionState
 import io.github.stream29.kodex.app.agent.contract.AgentViewModel
 import io.github.stream29.kodex.app.history.contract.item.MessageHistoryItemState
-import io.github.stream29.kodex.app.test.seedTestHistory
 import io.github.stream29.kodex.openai.ContentItem
-import io.github.stream29.kodex.openai.OpenAiModelId
-import io.github.stream29.kodex.utils.coroutines.cancelAndJoin
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
@@ -67,9 +61,8 @@ val revertAndEditTest by testSuite {
         var seededRootAgentId: AgentId? = null
         val fixture = SessionViewModelTestFixture.create(
             this,
-            seed = { repository, home ->
-                seededRootAgentId = seedTestHistory(
-                    repository,
+            seed = { backend, home ->
+                seededRootAgentId = backend.seedHistory(
                     home,
                     "owner",
                     mapOf(1 to StableUserMessage(listOf(ContentItem.InputText(text)))),

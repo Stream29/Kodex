@@ -301,7 +301,8 @@ val kodexAgentCompactionRuntimeTest by testSuite {
                         runtime.resume()
                     }
                 }
-                assertSame(failure, actual)
+                assertEquals(failure.message, actual.message)
+                assertTrue(actual === failure || actual.cause === failure)
                 val errors = logger.events.filter { it.level == Level.ERROR }
                 assertEquals(1, errors.size)
                 assertEquals(null, errors.single().cause)

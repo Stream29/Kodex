@@ -1,4 +1,4 @@
-@file:OptIn(ExperimentalCoroutinesApi::class)
+@file:OptIn(ExperimentalCoroutinesApi::class, kotlin.uuid.ExperimentalUuidApi::class)
 
 package io.github.stream29.kodex.agenteventbus
 
@@ -9,10 +9,18 @@ import io.github.stream29.kodex.agentsession.contract.KodexSessionRepository
 import io.github.stream29.kodex.agentstate.contract.KodexAgentStateValue
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAskUserEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableScheduleEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCompletedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCreatedEvent
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
+import io.github.stream29.kodex.agentturn.contract.TurnControl
+import io.github.stream29.kodex.agentturn.contract.TurnControlInterruptMode
+import io.github.stream29.kodex.agentturn.contract.TurnStore
+import io.github.stream29.kodex.agentturn.core.publishTurnWakeup
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 import io.github.stream29.kodex.tool.unifiedexec.UnifiedExecProcessSession
@@ -24,35 +32,42 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
+import kotlin.uuid.Uuid
 
 public actual fun AgentEventBus(
     repository: KodexSessionRepository,
     broker: MqBroker,
+    turnStore: TurnStore?,
+    readTargetEpoch: (suspend (AgentId) -> Long?)?,
+    answerAskUser: (suspend (AgentId, AskId, RequestUserInputResponse) -> Pair<AskUserEntry, Long?>)?,
 ): AgentEventBus =
-    RepositoryAgentEventBus(repository, broker).also { bus ->
-        bus.attachInboxConsumer()
+    RepositoryAgentEventBus(
+        repository = repository,
+        broker = broker,
+        turnStore = turnStore,
+        readTargetEpoch = readTargetEpoch,
+        answerAskUser = answerAskUser,
+    ).also { bus ->
         bus.attachWatchedTerminalExitObserver()
     }
 
 private class RepositoryAgentEventBus(
     private val repository: KodexSessionRepository,
     override val broker: MqBroker,
+    private val turnStore: TurnStore?,
+    private val readTargetEpoch: (suspend (AgentId) -> Long?)?,
+    private val answerAskUser: (suspend (AgentId, AskId, RequestUserInputResponse) -> Pair<AskUserEntry, Long?>)?,
 ) : AgentEventBus {
-    private val inbox = AgentInbox(broker)
-
-    fun attachInboxConsumer() {
-        repository.launch(start = CoroutineStart.UNDISPATCHED) {
-            inbox.consume(::handleInboxMessage)
-        }
-    }
-
     override suspend fun submitUserMessage(
         agentId: AgentId,
         content: List<ContentItem>,
     ) {
         if (content.isEmpty()) return
-        inbox.submit(AgentInboxMessage.UserMessage(agentId, content))
+        dispatchSteer(agentId, listOf(StableUserMessage(content))) { session ->
+            submitUserMessage(session, content)
+        }
     }
 
     override suspend fun submitUserMessage(session: KodexAgentSession, content: List<ContentItem>) {
@@ -64,7 +79,10 @@ private class RepositoryAgentEventBus(
     }
 
     override suspend fun submitSubagentCompletion(parentAgentId: AgentId, childAgentId: AgentId) {
-        inbox.submit(AgentInboxMessage.SubagentCompletion(parentAgentId, childAgentId))
+        val events = listOf(StableSubagentCompletedEvent(childAgentId))
+        dispatchSteer(parentAgentId, events) { session ->
+            session.runtime.submit(events)
+        }
     }
 
     override suspend fun submitAskUserAnswer(
@@ -72,7 +90,27 @@ private class RepositoryAgentEventBus(
         askId: AskId,
         response: RequestUserInputResponse,
     ) {
-        inbox.submit(AgentInboxMessage.AskUserAnswer(agentId, askId, response))
+        val distributedStore = turnStore
+        val directAnswer = answerAskUser
+        val hasLocalSession = repository.openSessions.value[agentId]?.coroutineContext?.job?.isActive == true
+        if (distributedStore != null && directAnswer != null && !hasLocalSession) {
+            requireNotNull(repository.getAgentRecord(agentId)) { "Agent $agentId does not exist." }
+            val (answered, targetEpoch) = directAnswer(agentId, askId, response)
+            enqueueSteerAndWakeup(
+                distributedStore = distributedStore,
+                agentId = agentId,
+                targetEpoch = targetEpoch,
+                events = listOf(
+                    StableAskUserEvent(
+                        askId = answered.askId,
+                        arguments = answered.questions,
+                        response = response,
+                    ),
+                ),
+            )
+            return
+        }
+        requireAgent(agentId).runtime.submitAskUserAnswer(askId, response)
     }
 
     override suspend fun submitScheduleTrigger(
@@ -80,32 +118,51 @@ private class RepositoryAgentEventBus(
         scheduleId: Long,
         description: String,
     ) {
-        inbox.submit(AgentInboxMessage.ScheduleTrigger(agentId, scheduleId, description))
+        val events = listOf(StableScheduleEvent(scheduleId, description))
+        dispatchSteer(agentId, events) { session ->
+            session.runtime.submit(events)
+        }
     }
 
     override suspend fun submitAwaitDeadline(agentId: AgentId, expected: PendingAwaitDeadline) {
-        inbox.submit(AgentInboxMessage.AwaitDeadlineTrigger(
-            agentId, expected.snapshotIndex, expected.callId, expected.timeoutAt,
-        ))
+        repository.openForAwaitDeadline(agentId, expected)?.runtime?.requestAwaitDeadlineCheck(expected)?.join()
     }
 
-    private suspend fun handleInboxMessage(message: AgentInboxMessage) {
-        val agentId = message.targetAgentId
-        when (message) {
-            is AgentInboxMessage.UserMessage -> {
-                if (message.content.isNotEmpty()) submitUserMessage(requireAgent(agentId), message.content)
-            }
-            is AgentInboxMessage.AskUserAnswer ->
-                requireAgent(agentId).runtime.submitAskUserAnswer(message.askId, message.response)
-            is AgentInboxMessage.ScheduleTrigger ->
-                requireAgent(agentId).runtime.submit(listOf(StableScheduleEvent(message.scheduleId, message.description)))
-            is AgentInboxMessage.SubagentCompletion ->
-                requireAgent(agentId).runtime.submit(listOf(StableSubagentCompletedEvent(message.childAgentId)))
-            is AgentInboxMessage.AwaitDeadlineTrigger -> {
-                val expected = PendingAwaitDeadline(message.snapshotIndex, message.callId, message.timeoutAt)
-                repository.openForAwaitDeadline(agentId, expected)?.runtime?.requestAwaitDeadlineCheck(expected)?.join()
-            }
+    private suspend fun dispatchSteer(
+        agentId: AgentId,
+        events: List<AgentCommit.Steerable>,
+        localSubmit: suspend (KodexAgentSession) -> Unit,
+    ) {
+        val distributedStore = turnStore
+        if (distributedStore != null) {
+            requireNotNull(repository.getAgentRecord(agentId)) { "Agent $agentId does not exist." }
+            enqueueSteerAndWakeup(
+                distributedStore = distributedStore,
+                agentId = agentId,
+                targetEpoch = readTargetEpoch?.invoke(agentId),
+                events = events,
+            )
+            return
         }
+        localSubmit(requireAgent(agentId))
+    }
+
+    private suspend fun enqueueSteerAndWakeup(
+        distributedStore: TurnStore,
+        agentId: AgentId,
+        targetEpoch: Long?,
+        events: List<AgentCommit.Steerable>,
+    ) {
+        distributedStore.enqueueControl(
+            agentId = agentId,
+            control = TurnControl.Steer(
+                commandId = Uuid.generateV7().toString(),
+                targetEpoch = targetEpoch,
+                events = events,
+            ),
+            interruptMode = TurnControlInterruptMode.Steer,
+        )
+        publishTurnWakeup(broker, agentId)
     }
 
     private suspend fun requireAgent(agentId: AgentId): KodexAgentSession =

@@ -2,6 +2,7 @@ plugins {
     id("kodex.spec-api-module")
     id("kodex.kmp-spec-impl")
     id("kodex.kmp-frontend")
+    id("kodex.kmp-jvm")
     id("kodex.kmp-tests")
 }
 
@@ -22,7 +23,7 @@ kotlin {
             implementation(libs.kotlinx.coroutines.test)
             implementation(project(":openai-json-codec"))
         }
-        nativeTest.dependencies {
+        jvmTest.dependencies {
             implementation(project(":agent-session-test"))
         }
     }

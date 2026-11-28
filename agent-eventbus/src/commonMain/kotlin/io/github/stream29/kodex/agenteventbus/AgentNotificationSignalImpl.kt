@@ -5,9 +5,16 @@ import io.github.stream29.kodex.utils.mq.MqTopicSignal
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.mapNotNull
 import kotlinx.serialization.SerializationException
+import kotlinx.serialization.json.Json
+
+private val NotificationJson: Json = Json {
+    ignoreUnknownKeys = true
+    explicitNulls = false
+    encodeDefaults = true
+}
 
 public actual suspend fun MqBroker.publishNotification(signal: AgentNotificationSignal, headers: Map<String, String>) {
-    val body = EventBusJson.encodeToString(AgentNotificationSignal.serializer(), signal).encodeToByteArray()
+    val body = NotificationJson.encodeToString(AgentNotificationSignal.serializer(), signal).encodeToByteArray()
     publish(BackendMqExchanges.Broadcast, signal.routingKey, body, headers)
 }
 
@@ -17,7 +24,7 @@ public actual fun MqBroker.subscribeNotifications(bufferCapacity: Int): Flow<Not
             when (delivery) {
                 is MqTopicSignal.Message -> delivery.message.let { message ->
                     val signal = try {
-                        EventBusJson.decodeFromString<AgentNotificationSignal>(message.body.decodeToString())
+                        NotificationJson.decodeFromString<AgentNotificationSignal>(message.body.decodeToString())
                     } catch (_: SerializationException) {
                         null
                     }

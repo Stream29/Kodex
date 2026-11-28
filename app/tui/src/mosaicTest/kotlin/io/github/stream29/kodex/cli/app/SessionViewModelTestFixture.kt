@@ -1,13 +1,14 @@
 package io.github.stream29.kodex.cli.app
 
-import io.github.stream29.kodex.agentsession.contract.KodexSessionRepository
-import io.github.stream29.kodex.app.test.*
+import io.github.stream29.kodex.app.faketest.FakeBackendServices
+import io.github.stream29.kodex.app.faketest.FakeRpcFrontendFixture
+import io.github.stream29.kodex.app.faketest.startFakeRpcFrontendFixture
 import io.github.stream29.kodex.app.session.contract.*
-import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.io.files.Path
 
-internal class SessionViewModelTestFixture private constructor(val rpc: RpcFrontendFixture) {
+internal class SessionViewModelTestFixture private constructor(val rpc: FakeRpcFrontendFixture) {
     private val singleton = rpc.draft()
     fun newSession(): NewSessionViewModel = singleton
     suspend fun persistedSession(name: String): PersistedSessionViewModel = rpc.create(name)
@@ -19,8 +20,8 @@ internal class SessionViewModelTestFixture private constructor(val rpc: RpcFront
         suspend fun create(
             scope: CoroutineScope,
             frontendDispatcher: CoroutineDispatcher? = null,
-            seed: suspend CoroutineScope.(KodexSessionRepository, Path) -> Unit = { _, _ -> },
+            seed: suspend CoroutineScope.(FakeBackendServices, Path) -> Unit = { _, _ -> },
         ): SessionViewModelTestFixture =
-            SessionViewModelTestFixture(startRpcFrontendFixture(scope, seed = seed, frontendDispatcher = frontendDispatcher))
+            SessionViewModelTestFixture(startFakeRpcFrontendFixture(scope, seed = seed, frontendDispatcher = frontendDispatcher))
     }
 }

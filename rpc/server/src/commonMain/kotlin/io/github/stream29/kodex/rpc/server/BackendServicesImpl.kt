@@ -204,7 +204,17 @@ internal suspend fun <R> withBackendServicesCore(
             try {
                 val activePersistence = createPersistence(owner, dependencies, broker, checkAdmission)
                     .also { persistence = it }
-                val eventBus = AgentEventBus(activePersistence.sessionRepository, broker)
+                val eventBus = AgentEventBus(
+                    repository = activePersistence.sessionRepository,
+                    broker = broker,
+                    turnStore = turnStore,
+                    readTargetEpoch = { agentId -> activePersistence.readAgentFrontier(agentId)?.epoch },
+                    answerAskUser = { agentId, askId, response ->
+                        val direct = activePersistence.answerAskUserDirect(agentId, askId, response)
+                            ?: throw IllegalArgumentException("Agent $agentId does not exist.")
+                        direct.first to direct.second.epoch
+                    },
+                )
                 activePersistence.startScheduleRunner(eventBus)
                 activePersistence.startAwaitDeadlineRunner(eventBus)
                 val management = BackendSessionManagement(

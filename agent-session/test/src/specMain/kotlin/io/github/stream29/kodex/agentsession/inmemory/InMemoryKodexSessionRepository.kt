@@ -17,6 +17,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.contract.UndeliveredAskUserAnswer
 import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
+import io.github.stream29.kodex.agentturn.contract.TurnStore
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
@@ -30,6 +31,7 @@ public expect class InMemorySessionStore()
 /** Process-local root and child session repository for tests and transient hosts. */
 public expect class InMemoryKodexSessionRepository : KodexSessionRepository {
     override val coroutineContext: CoroutineContext
+    override val turnStore: TurnStore
     override val entries: StateFlow<List<AgentId>>
     override val openSessions: StateFlow<Map<AgentId, KodexAgentSession>>
     override val pendingAwaitDeadlines: StateFlow<Map<AgentId, PendingAwaitDeadline>>

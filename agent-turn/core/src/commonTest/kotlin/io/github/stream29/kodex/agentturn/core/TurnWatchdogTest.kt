@@ -17,6 +17,7 @@ import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.agentturn.contract.TurnControlJson
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.agentturn.contract.TurnWakeupEvent
+import io.github.stream29.kodex.agentturn.contract.TurnWakeupQueue
 import io.github.stream29.kodex.agentturn.inmemory.InMemoryTurnStore
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputAnswer

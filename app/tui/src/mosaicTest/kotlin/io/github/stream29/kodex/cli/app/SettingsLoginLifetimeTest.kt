@@ -22,16 +22,14 @@ import io.github.stream29.kodex.app.mcpsettings.*
 import io.github.stream29.kodex.app.settings.contract.*
 import io.github.stream29.kodex.app.session.contract.PersistedSessionViewModel
 import io.github.stream29.kodex.app.session.contract.AgentTabViewModel
-import io.github.stream29.kodex.cli.settings.UnifiedSettingsStore
 import io.github.stream29.kodex.cli.settings.ToolWindowId
-import io.github.stream29.kodex.rpc.server.defaultBackendSettings
 import io.github.stream29.kodex.rpc.models.AgentStateValue
-import io.github.stream29.kodex.app.test.deleteTestDirectory
-import io.github.stream29.kodex.app.test.testAnswer
+import io.github.stream29.kodex.app.faketest.fakeDefaultBackendSettings
+import io.github.stream29.kodex.app.faketest.fakeDeleteTestDirectory as deleteTestDirectory
+import io.github.stream29.kodex.app.faketest.fakeTestAnswer as testAnswer
+import io.github.stream29.kodex.app.faketest.withFakeKodexApplication
 import io.github.stream29.kodex.mcp.contract.*
 import io.github.stream29.kodex.openai.*
-import io.github.stream29.kodex.openai.client.contract.OpenAiLoginClient
-import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
 import io.github.stream29.kodex.utils.terminaltext.terminalCellWidth
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
@@ -709,30 +707,13 @@ private val settingsRootDispatcher = Dispatchers.Default.limitedParallelism(1)
 private suspend fun withSettingsApplication(block: suspend (KodexApplication) -> Unit) =
     withContext(settingsRootDispatcher) {
     val home = Path(SystemTemporaryDirectory, "kodex-settings-root-${Random.nextLong()}")
-    val client = mockOpenAiClient {
-        listModels { OpenAiResult.Success(ModelsResponse(listOf(ModelInfo(
-            OpenAiModelId("test-model"), "Test Model", contextWindow = 100_000, maxContextWindow = 100_000,
-        )))) }
-        createResponse { flow { testAnswer() } }
-    }
-    val loginClient = object : OpenAiLoginClient {
-        override fun authorizationUrl(request: OpenAiLoginAuthorization) = error("No browser expected")
-        override suspend fun exchangeAuthorizationCode(request: OpenAiAuthorizationCodeExchange):
-            OpenAiLoginResult<OpenAiSubscriptionTokens> = error("No credential exchange expected")
-        override suspend fun refreshSubscriptionTokens(refreshToken: String):
-            OpenAiLoginResult<OpenAiSubscriptionTokenRefresh> = error("No credentials expected")
-    }
     try {
-        io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSystem.createDirectories(home)
-        UnifiedSettingsStore.open(home, defaultBackendSettings()).backendStore.update {
-            it.copy(
-                sessionTitle = it.sessionTitle.copy(enabled = false),
-                newSession = it.newSession.copy(model = OpenAiModelId("test-model")),
-            )
-        }
-        withKodexApplication(
-            home, home, Path(home, "codex"), Path(home, "agents"), applicationWidth = 120,
-            createClient = { client }, createLoginClient = { loginClient },
+        withFakeKodexApplication(
+            home = home,
+            workingDirectory = home,
+            applicationWidth = 120,
+            defaults = fakeDefaultBackendSettings(OpenAiModelId("test-model")),
+            response = { testAnswer() },
         ) { app -> block(app) }
     } finally { withContext(NonCancellable) { deleteTestDirectory(home) } }
 }

@@ -5,6 +5,7 @@ import de.infix.testBalloon.framework.core.testScope
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentturn.contract.TurnState
+import io.github.stream29.kodex.agentturn.test.TurnStoreContractTests
 import kotlin.test.assertFailsWith
 
 private class FakeClock(var currentMs: Long = 1_000_000L) {

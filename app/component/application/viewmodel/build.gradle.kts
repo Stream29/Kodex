@@ -3,6 +3,7 @@ plugins {
     id("kodex.kmp-spec-impl")
     id("kodex.krpc-utils-patch")
     id("kodex.kmp-frontend")
+    id("kodex.kmp-jvm")
     id("kodex.kmp-tests")
 }
 
@@ -26,7 +27,7 @@ kotlin {
         commonTest.dependencies {
             implementation(libs.kotlinx.coroutines.test)
         }
-        nativeTest.dependencies {
+        jvmTest.dependencies {
             implementation(project(":rpc-server"))
             implementation(project(":app-backend-settings"))
             implementation(project(":openai-client"))

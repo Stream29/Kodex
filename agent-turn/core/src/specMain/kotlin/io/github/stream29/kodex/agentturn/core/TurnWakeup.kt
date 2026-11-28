@@ -1,12 +1,9 @@
 package io.github.stream29.kodex.agentturn.core
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentturn.contract.TurnWakeupEvent
+import io.github.stream29.kodex.agentturn.contract.TurnWakeupQueue
 import io.github.stream29.kodex.utils.mq.MqBroker
-
-/**
- * Global competing-consumer MQ queue used to wake worker nodes for Agents with queued controls.
- */
-public const val TurnWakeupQueue: String = "kodex.turn.wakeups"
 
 /**
  * Ensures [TurnWakeupQueue] is declared and publishes a lightweight [TurnWakeupEvent] for [agentId].

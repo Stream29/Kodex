@@ -19,15 +19,14 @@ import io.github.stream29.kodex.agentturn.contract.TurnSteeredException
 import io.github.stream29.kodex.agentturn.contract.TurnStore
 import io.github.stream29.kodex.agentturn.contract.TurnStreamingType
 import io.github.stream29.kodex.agentturn.contract.WatchdogEntry
-import io.lettuce.core.RedisClient
-import io.lettuce.core.RedisNoScriptException
-import io.lettuce.core.RedisURI
+import io.github.stream29.kodex.utils.stream.redis.RedisLuaScript
+import io.github.stream29.kodex.utils.stream.redis.SharedRedisClient
+import io.github.stream29.kodex.utils.stream.redis.awaitRedisCancellable
+import io.github.stream29.kodex.utils.stream.redis.evalLuaScript
 import io.lettuce.core.ScriptOutputType
-import io.lettuce.core.StaticCredentialsProvider
 import io.lettuce.core.XReadArgs
 import io.lettuce.core.XReadArgs.StreamOffset
 import io.lettuce.core.api.StatefulRedisConnection
-import io.lettuce.core.codec.StringCodec
 import io.lettuce.core.pubsub.RedisPubSubAdapter
 import io.lettuce.core.pubsub.StatefulRedisPubSubConnection
 import kotlinx.coroutines.CancellationException
@@ -40,30 +39,60 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.Serializable
-import java.security.MessageDigest
-import java.time.Duration
 import java.util.UUID
-import java.util.concurrent.CompletionException
-import java.util.concurrent.CompletionStage
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.ExecutionException
-import java.util.concurrent.Future
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
-import kotlin.coroutines.resume
-import kotlin.coroutines.resumeWithException
 
 private val logger = KotlinLogging.logger {}
 
 public actual fun RedisTurnStore(
     config: RedisTurnStoreConfig,
     nowMs: () -> Long,
-): TurnStore = RedisTurnStoreImpl(config = config, nowMs = nowMs)
+): TurnStore = RedisTurnStoreImpl(
+    sharedClient = SharedRedisClient.open(config.toConnectionConfig()),
+    ownsClient = true,
+    rawKeyPrefix = config.keyPrefix,
+    leaseTtlMs = config.leaseTtlMs,
+    claimTtlMs = config.claimTtlMs,
+    streamTtlMs = config.streamTtlMs,
+    replyTtlMs = config.replyTtlMs,
+    streamReadBlockMs = config.streamReadBlockMs,
+    nowMs = nowMs,
+)
+
+public actual fun RedisTurnStore(
+    client: SharedRedisClient,
+    keyPrefix: String,
+    leaseTtlMs: Long,
+    claimTtlMs: Long,
+    streamTtlMs: Long,
+    replyTtlMs: Long,
+    streamReadBlockMs: Long,
+    nowMs: () -> Long,
+): TurnStore {
+    require(keyPrefix.trimEnd(':').isNotBlank()) { "Redis keyPrefix must not be blank." }
+    require(leaseTtlMs > 0L) { "leaseTtlMs must be positive, got $leaseTtlMs." }
+    require(claimTtlMs > 0L) { "claimTtlMs must be positive, got $claimTtlMs." }
+    require(streamTtlMs > 0L) { "streamTtlMs must be positive, got $streamTtlMs." }
+    require(replyTtlMs > 0L) { "replyTtlMs must be positive, got $replyTtlMs." }
+    require(streamReadBlockMs > 0L) { "streamReadBlockMs must be positive, got $streamReadBlockMs." }
+    return RedisTurnStoreImpl(
+        sharedClient = client,
+        ownsClient = false,
+        rawKeyPrefix = keyPrefix,
+        leaseTtlMs = leaseTtlMs,
+        claimTtlMs = claimTtlMs,
+        streamTtlMs = streamTtlMs,
+        replyTtlMs = replyTtlMs,
+        streamReadBlockMs = streamReadBlockMs,
+        nowMs = nowMs,
+    )
+}
 
 @Serializable
 private data class RedisTurnStateWire(
@@ -179,12 +208,17 @@ private fun decodeEnvelope(raw: String): TurnControlEnvelope =
 private val NOT_ACTIVE_JSON: String = encodeTurnState(TurnState.NotActive)
 
 private class RedisTurnStoreImpl(
-    private val config: RedisTurnStoreConfig,
+    private val sharedClient: SharedRedisClient,
+    private val ownsClient: Boolean,
+    rawKeyPrefix: String,
+    private val leaseTtlMs: Long,
+    private val claimTtlMs: Long,
+    private val streamTtlMs: Long,
+    private val replyTtlMs: Long,
+    private val streamReadBlockMs: Long,
     private val nowMs: () -> Long,
 ) : TurnStore {
-    private val keyPrefix: String = config.keyPrefix.trimEnd(':')
-    private val redisUri: RedisURI = buildRedisUri(config)
-    private val client: RedisClient = RedisClient.create(redisUri)
+    private val keyPrefix: String = rawKeyPrefix.trimEnd(':')
     private val closed = AtomicBoolean(false)
     private val sharedConnectionMutex = Mutex()
 
@@ -212,7 +246,7 @@ private class RedisTurnStoreImpl(
         require(turnId.isNotBlank()) { "turnId must not be blank" }
         require(initialState.isActive) { "initialState must be active, got NotActive" }
         checkNotClosed()
-        val deadlineMs = nowMs() + config.leaseTtlMs
+        val deadlineMs = nowMs() + leaseTtlMs
         val stateJson = encodeTurnState(initialState)
         val initialFlowId = (initialState as? TurnState.RequestLlm.Streaming)?.flowId.orEmpty()
         val initialStreamKey = if (initialFlowId.isNotEmpty()) streamKeyForFlow(agentId, initialFlowId) else ""
@@ -240,7 +274,7 @@ private class RedisTurnStoreImpl(
 
     override suspend fun heartbeatTurn(agentId: AgentId, turnId: String): TurnLease {
         checkNotClosed()
-        val deadlineMs = nowMs() + config.leaseTtlMs
+        val deadlineMs = nowMs() + leaseTtlMs
         val result = evalScript<String>(
             script = LUA_HEARTBEAT_TURN,
             outputType = ScriptOutputType.VALUE,
@@ -255,13 +289,13 @@ private class RedisTurnStoreImpl(
 
     override suspend fun getTurnState(agentId: AgentId): TurnState {
         checkNotClosed()
-        val raw = getSharedConnection().async().hget(turnKey(agentId), "state_json").awaitCancellable()
+        val raw = getSharedConnection().async().hget(turnKey(agentId), "state_json").awaitRedisCancellable()
         return decodeTurnState(raw)
     }
 
     override suspend fun checkTurn(agentId: AgentId, turnId: String): TurnState {
         checkNotClosed()
-        val vals = getSharedConnection().async().hmget(turnKey(agentId), "turn_id", "state_json").awaitCancellable()
+        val vals = getSharedConnection().async().hmget(turnKey(agentId), "turn_id", "state_json").awaitRedisCancellable()
         val curTurnId = vals.getOrNull(0)?.takeIf { it.hasValue() }?.value
         val stateRaw = vals.getOrNull(1)?.takeIf { it.hasValue() }?.value
         if (curTurnId == null || curTurnId != turnId || stateRaw == null) {
@@ -273,7 +307,7 @@ private class RedisTurnStoreImpl(
     override suspend fun listActiveAgentIds(): Set<AgentId> {
         checkNotClosed()
         val conn = getSharedConnection()
-        val members = conn.async().zrange(watchdogZSetKey(), 0L, -1L).awaitCancellable()
+        val members = conn.async().zrange(watchdogZSetKey(), 0L, -1L).awaitRedisCancellable()
         if (members.isEmpty()) return emptySet()
 
         val parsed = members.mapNotNull { member ->
@@ -286,7 +320,7 @@ private class RedisTurnStoreImpl(
         }
         val active = LinkedHashSet<AgentId>(parsed.size)
         for ((agentId, future) in futures) {
-            if (future.awaitCancellable() == 1L) {
+            if (future.awaitRedisCancellable() == 1L) {
                 active.add(agentId)
             }
         }
@@ -373,7 +407,7 @@ private class RedisTurnStoreImpl(
             script = LUA_APPEND_STREAM_CHUNK,
             outputType = ScriptOutputType.VALUE,
             keys = arrayOf(turnKey(agentId), streamKey),
-            args = arrayOf(turnId, flowId, chunk, config.streamTtlMs.toString()),
+            args = arrayOf(turnId, flowId, chunk, streamTtlMs.toString()),
         )
         when (result) {
             "OK" -> Unit
@@ -398,7 +432,7 @@ private class RedisTurnStoreImpl(
         }
         try {
             pubSub.addListener(listener)
-            pubSub.async().subscribe(channelName).awaitCancellable()
+            pubSub.async().subscribe(channelName).awaitRedisCancellable()
 
             val initial = getTurnState(agentId)
             emit(initial)
@@ -460,9 +494,9 @@ private class RedisTurnStoreImpl(
                         currentCoroutineContext().ensureActive()
                         val conn = blockingConn ?: openBlockingConnection().also { blockingConn = it }
                         val messages = conn.async().xread(
-                            XReadArgs.Builder.block(config.streamReadBlockMs).count(64),
+                            XReadArgs.Builder.block(streamReadBlockMs).count(64),
                             StreamOffset.from(streamKey, lastId),
-                        ).awaitCancellable(
+                        ).awaitRedisCancellable(
                             onCancel = {
                                 closeBlockingConnection(conn)
                             },
@@ -571,13 +605,13 @@ private class RedisTurnStoreImpl(
 
     override suspend fun peekControl(agentId: AgentId): TurnControlEnvelope? {
         checkNotClosed()
-        val raw = getSharedConnection().async().lindex(controlsKey(agentId), 0L).awaitCancellable() ?: return null
+        val raw = getSharedConnection().async().lindex(controlsKey(agentId), 0L).awaitRedisCancellable() ?: return null
         return decodeEnvelope(raw)
     }
 
     override suspend fun listControls(agentId: AgentId): List<TurnControlEnvelope> {
         checkNotClosed()
-        val rawItems = getSharedConnection().async().lrange(controlsKey(agentId), 0L, -1L).awaitCancellable()
+        val rawItems = getSharedConnection().async().lrange(controlsKey(agentId), 0L, -1L).awaitRedisCancellable()
         return rawItems.map { decodeEnvelope(it) }
     }
 
@@ -595,7 +629,7 @@ private class RedisTurnStoreImpl(
         }
         try {
             pubSub.addListener(listener)
-            pubSub.async().subscribe(channelName).awaitCancellable()
+            pubSub.async().subscribe(channelName).awaitRedisCancellable()
 
             emit(listControls(agentId))
 
@@ -671,7 +705,7 @@ private class RedisTurnStoreImpl(
 
     override suspend fun hasPendingControls(agentId: AgentId): Boolean {
         checkNotClosed()
-        val len = getSharedConnection().async().llen(controlsKey(agentId)).awaitCancellable()
+        val len = getSharedConnection().async().llen(controlsKey(agentId)).awaitRedisCancellable()
         return len > 0L
     }
 
@@ -683,7 +717,7 @@ private class RedisTurnStoreImpl(
             script = LUA_PUBLISH_COMMAND_REPLY,
             outputType = ScriptOutputType.INTEGER,
             keys = arrayOf(cmdReplyKey(commandId)),
-            args = arrayOf(cmdReplyChannel(commandId), payload, config.replyTtlMs.toString()),
+            args = arrayOf(cmdReplyChannel(commandId), payload, replyTtlMs.toString()),
         )
     }
 
@@ -692,7 +726,7 @@ private class RedisTurnStoreImpl(
         if (commandId.isBlank()) return null
 
         // Fast path: check cached reply before opening a Pub/Sub connection.
-        getSharedConnection().async().get(cmdReplyKey(commandId)).awaitCancellable()?.let { raw ->
+        getSharedConnection().async().get(cmdReplyKey(commandId)).awaitRedisCancellable()?.let { raw ->
             return TurnControlJson.decodeFromString(TurnControlReply.serializer(), raw)
         }
         if (timeoutMs <= 0L) return null
@@ -709,10 +743,10 @@ private class RedisTurnStoreImpl(
         }
         return try {
             pubSub.addListener(listener)
-            pubSub.async().subscribe(channelName).awaitCancellable()
+            pubSub.async().subscribe(channelName).awaitRedisCancellable()
 
             // Re-check after subscribing to close the race window between initial GET and SUBSCRIBE.
-            getSharedConnection().async().get(cmdReplyKey(commandId)).awaitCancellable()?.let { raw ->
+            getSharedConnection().async().get(cmdReplyKey(commandId)).awaitRedisCancellable()?.let { raw ->
                 return TurnControlJson.decodeFromString(TurnControlReply.serializer(), raw)
             }
 
@@ -730,7 +764,7 @@ private class RedisTurnStoreImpl(
         checkNotClosed()
         val effectiveLimit = if (limit <= 0) 64 else limit
         val now = nowMs()
-        val claimUntilMs = now + config.claimTtlMs
+        val claimUntilMs = now + claimTtlMs
         val members = evalScript<List<Any?>>(
             script = LUA_CLAIM_EXPIRED_WATCHDOG,
             outputType = ScriptOutputType.MULTI,
@@ -763,7 +797,7 @@ private class RedisTurnStoreImpl(
 
     override fun close() {
         if (!closed.compareAndSet(false, true)) return
-        logger.debug { "Closing RedisTurnStore ($config)" }
+        logger.debug { "Closing RedisTurnStore (${sharedClient.config}, keyPrefix=$keyPrefix)" }
         val readerSnapshot = activeReaderConnections.toList()
         activeReaderConnections.clear()
         for (conn in readerSnapshot) {
@@ -778,7 +812,9 @@ private class RedisTurnStoreImpl(
             sharedConnection = null
             runCatching { conn.close() }
         }
-        runCatching { client.shutdown(Duration.ZERO, SHUTDOWN_TIMEOUT) }
+        if (ownsClient) {
+            runCatching { sharedClient.close() }
+        }
     }
 
     private suspend fun getSharedConnection(): StatefulRedisConnection<String, String> {
@@ -787,7 +823,7 @@ private class RedisTurnStoreImpl(
         return sharedConnectionMutex.withLock {
             checkNotClosed()
             sharedConnection?.takeIf { it.isOpen }?.let { return@withLock it }
-            val conn = client.connectAsync(StringCodec.UTF8, redisUri).awaitCancellable()
+            val conn = sharedClient.connectStrings()
             if (closed.get()) {
                 conn.closeAsync()
                 throw IllegalStateException("RedisTurnStore is closed.")
@@ -799,7 +835,7 @@ private class RedisTurnStoreImpl(
 
     private suspend fun openBlockingConnection(): StatefulRedisConnection<String, String> {
         checkNotClosed()
-        val conn = client.connectAsync(StringCodec.UTF8, redisUri).awaitCancellable()
+        val conn = sharedClient.connectStrings()
         if (closed.get()) {
             conn.closeAsync()
             throw IllegalStateException("RedisTurnStore is closed.")
@@ -821,7 +857,7 @@ private class RedisTurnStoreImpl(
 
     private suspend fun openPubSubConnection(): StatefulRedisPubSubConnection<String, String> {
         checkNotClosed()
-        val conn = client.connectPubSubAsync(StringCodec.UTF8, redisUri).awaitCancellable()
+        val conn = sharedClient.connectPubSubStrings()
         if (closed.get()) {
             conn.closeAsync()
             throw IllegalStateException("RedisTurnStore is closed.")
@@ -842,18 +878,11 @@ private class RedisTurnStoreImpl(
     }
 
     private suspend fun <T> evalScript(
-        script: LuaScript,
+        script: RedisLuaScript,
         outputType: ScriptOutputType,
         keys: Array<String>,
         args: Array<String>,
-    ): T? {
-        val conn = getSharedConnection()
-        return try {
-            conn.async().evalsha<T>(script.sha1, outputType, keys, *args).awaitCancellable()
-        } catch (_: RedisNoScriptException) {
-            conn.async().eval<T>(script.source, outputType, keys, *args).awaitCancellable()
-        }
-    }
+    ): T? = getSharedConnection().evalLuaScript(script, outputType, keys, args)
 
     private fun checkNotClosed() {
         check(!closed.get()) { "RedisTurnStore is closed." }
@@ -862,54 +891,7 @@ private class RedisTurnStoreImpl(
 
 private class StreamInvalidatedSignal : CancellationException("Streaming flow invalidated")
 
-private class LuaScript(val source: String) {
-    val sha1: String = MessageDigest.getInstance("SHA-1")
-        .digest(source.encodeToByteArray())
-        .joinToString("") { "%02x".format(it) }
-}
-
-private fun buildRedisUri(config: RedisTurnStoreConfig): RedisURI {
-    val uri = RedisURI.create(config.uri)
-    if (config.username != null || config.password != null) {
-        uri.credentialsProvider = StaticCredentialsProvider(
-            config.username,
-            config.password?.toCharArray(),
-        )
-    }
-    return uri
-}
-
-private suspend fun <T> CompletionStage<T>.awaitCancellable(
-    onCancel: (() -> Unit)? = null,
-): T = suspendCancellableCoroutine { cont ->
-    cont.invokeOnCancellation {
-        if (this is Future<*>) {
-            cancel(false)
-        }
-        onCancel?.invoke()
-    }
-    whenComplete { value, error ->
-        if (cont.isActive) {
-            if (error != null) {
-                cont.resumeWithException(unwrapFutureError(error))
-            } else {
-                cont.resume(value)
-            }
-        }
-    }
-}
-
-private fun unwrapFutureError(error: Throwable): Throwable {
-    var current = error
-    while ((current is CompletionException || current is ExecutionException) && current.cause != null) {
-        current = current.cause!!
-    }
-    return current
-}
-
-private val SHUTDOWN_TIMEOUT: Duration = Duration.ofSeconds(2)
-
-private val LUA_START_TURN = LuaScript(
+private val LUA_START_TURN = RedisLuaScript(
     """
     local turnKey = KEYS[1]
     local watchdogKey = KEYS[2]
@@ -925,7 +907,7 @@ private val LUA_START_TURN = LuaScript(
     """.trimIndent(),
 )
 
-private val LUA_HEARTBEAT_TURN = LuaScript(
+private val LUA_HEARTBEAT_TURN = RedisLuaScript(
     """
     local curTurnId = redis.call('HGET', KEYS[1], 'turn_id')
     if not curTurnId or curTurnId ~= ARGV[2] then return 'INVALID_TURN' end
@@ -934,7 +916,7 @@ private val LUA_HEARTBEAT_TURN = LuaScript(
     """.trimIndent(),
 )
 
-private val LUA_TRANSITION_TURN_STATE = LuaScript(
+private val LUA_TRANSITION_TURN_STATE = RedisLuaScript(
     """
     local turnKey = KEYS[1]
     local turnId, nextKind, nextJson, nextFlowId, nextStreamKey, pubChannel, expectedKind = ARGV[1], ARGV[2], ARGV[3], ARGV[4], ARGV[5], ARGV[6], ARGV[7]
@@ -958,7 +940,7 @@ private val LUA_TRANSITION_TURN_STATE = LuaScript(
     """.trimIndent(),
 )
 
-private val LUA_OPEN_STREAMING = LuaScript(
+private val LUA_OPEN_STREAMING = RedisLuaScript(
     """
     local turnKey = KEYS[1]
     local turnId, epoch, latestIndex, streamingType, flowId, streamKey, pubChannel = ARGV[1], tonumber(ARGV[2]), tonumber(ARGV[3]), ARGV[4], ARGV[5], ARGV[6], ARGV[7]
@@ -987,7 +969,7 @@ private val LUA_OPEN_STREAMING = LuaScript(
     """.trimIndent(),
 )
 
-private val LUA_ENQUEUE_CONTROL = LuaScript(
+private val LUA_ENQUEUE_CONTROL = RedisLuaScript(
     """
     local turnKey = KEYS[1]
     local controlsKey = KEYS[2]
@@ -1026,7 +1008,7 @@ private val LUA_ENQUEUE_CONTROL = LuaScript(
     """.trimIndent(),
 )
 
-private val LUA_ENQUEUE_CONTROL_IF_IDLE = LuaScript(
+private val LUA_ENQUEUE_CONTROL_IF_IDLE = RedisLuaScript(
     """
     local turnKey = KEYS[1]
     local controlsKey = KEYS[2]
@@ -1038,7 +1020,7 @@ private val LUA_ENQUEUE_CONTROL_IF_IDLE = LuaScript(
     """.trimIndent(),
 )
 
-private val LUA_SIGNAL_CANCEL = LuaScript(
+private val LUA_SIGNAL_CANCEL = RedisLuaScript(
     """
     local turnKey, pubChannel = KEYS[1], ARGV[1]
     local curKind = redis.call('HGET', turnKey, 'state_kind')
@@ -1066,7 +1048,7 @@ private val LUA_SIGNAL_CANCEL = LuaScript(
     """.trimIndent(),
 )
 
-private val LUA_FINISH_TURN = LuaScript(
+private val LUA_FINISH_TURN = RedisLuaScript(
     """
     local turnKey, controlsKey, watchdogKey = KEYS[1], KEYS[2], KEYS[3]
     local member, turnId, pubChannel, notActiveJson, force = ARGV[1], ARGV[2], ARGV[3], ARGV[4], ARGV[5]
@@ -1084,7 +1066,7 @@ private val LUA_FINISH_TURN = LuaScript(
     """.trimIndent(),
 )
 
-private val LUA_ACK_CONTROL_HEAD = LuaScript(
+private val LUA_ACK_CONTROL_HEAD = RedisLuaScript(
     """
     local controlsKey = KEYS[1]
     local expected, controlsPubChannel = ARGV[1], ARGV[2]
@@ -1098,7 +1080,7 @@ private val LUA_ACK_CONTROL_HEAD = LuaScript(
     """.trimIndent(),
 )
 
-private val LUA_REMOVE_CONTROL_MATCHING = LuaScript(
+private val LUA_REMOVE_CONTROL_MATCHING = RedisLuaScript(
     """
     local controlsKey = KEYS[1]
     local target, controlsPubChannel = ARGV[1], ARGV[2]
@@ -1110,7 +1092,7 @@ private val LUA_REMOVE_CONTROL_MATCHING = LuaScript(
     """.trimIndent(),
 )
 
-private val LUA_REMOVE_CONTROLS_BATCH = LuaScript(
+private val LUA_REMOVE_CONTROLS_BATCH = RedisLuaScript(
     """
     local controlsKey = KEYS[1]
     local controlsPubChannel = ARGV[1]
@@ -1126,7 +1108,7 @@ private val LUA_REMOVE_CONTROLS_BATCH = LuaScript(
     """.trimIndent(),
 )
 
-private val LUA_PRUNE_CONTROLS = LuaScript(
+private val LUA_PRUNE_CONTROLS = RedisLuaScript(
     """
     local controlsKey = KEYS[1]
     local maxEpoch, controlsPubChannel = tonumber(ARGV[1]), ARGV[2]
@@ -1160,7 +1142,7 @@ private val LUA_PRUNE_CONTROLS = LuaScript(
     """.trimIndent(),
 )
 
-private val LUA_CLEAR_CONTROLS = LuaScript(
+private val LUA_CLEAR_CONTROLS = RedisLuaScript(
     """
     local controlsKey = KEYS[1]
     local controlsPubChannel = ARGV[1]
@@ -1173,7 +1155,7 @@ private val LUA_CLEAR_CONTROLS = LuaScript(
     """.trimIndent(),
 )
 
-private val LUA_APPEND_STREAM_CHUNK = LuaScript(
+private val LUA_APPEND_STREAM_CHUNK = RedisLuaScript(
     """
     local turnKey, streamKey = KEYS[1], KEYS[2]
     local turnId, expectedFlowId, chunk, streamTtlMs = ARGV[1], ARGV[2], ARGV[3], tonumber(ARGV[4])
@@ -1192,7 +1174,7 @@ private val LUA_APPEND_STREAM_CHUNK = LuaScript(
     """.trimIndent(),
 )
 
-private val LUA_CLAIM_EXPIRED_WATCHDOG = LuaScript(
+private val LUA_CLAIM_EXPIRED_WATCHDOG = RedisLuaScript(
     """
     local watchdogKey = KEYS[1]
     local nowMs, claimUntilMs, limit, keyPrefix, notActiveJson = tonumber(ARGV[1]), tonumber(ARGV[2]), tonumber(ARGV[3]), ARGV[4], ARGV[5]
@@ -1210,7 +1192,7 @@ private val LUA_CLAIM_EXPIRED_WATCHDOG = LuaScript(
     """.trimIndent(),
 )
 
-private val LUA_REMOVE_WATCHDOG_IF_CLAIMED = LuaScript(
+private val LUA_REMOVE_WATCHDOG_IF_CLAIMED = RedisLuaScript(
     """
     local turnKey = KEYS[1]
     local watchdogKey = KEYS[2]
@@ -1222,7 +1204,7 @@ private val LUA_REMOVE_WATCHDOG_IF_CLAIMED = LuaScript(
     """.trimIndent(),
 )
 
-private val LUA_PUBLISH_COMMAND_REPLY = LuaScript(
+private val LUA_PUBLISH_COMMAND_REPLY = RedisLuaScript(
     """
     local replyKey = KEYS[1]
     local replyChannel, payload, ttlMs = ARGV[1], ARGV[2], tonumber(ARGV[3])

@@ -5,9 +5,11 @@ import io.github.stream29.kodex.agentsession.contract.KodexAgentSession
 import io.github.stream29.kodex.agentsession.contract.KodexSessionRepository
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCreatedEvent
 import io.github.stream29.kodex.agentstorage.contract.ext.AskUserAlreadyAnswered
 import io.github.stream29.kodex.agentstorage.contract.ext.AskUserEntryNotFound
+import io.github.stream29.kodex.agentturn.contract.TurnStore
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 import io.github.stream29.kodex.utils.mq.MqBroker
@@ -15,18 +17,17 @@ import io.github.stream29.kodex.utils.mq.MqBroker
 /**
  * Backend-global event delivery bus enumerating all external wakeup paths into an Agent.
  *
- * ID-addressed submissions go through [BackendMqQueues.AgentInbox] and await a Direct Reply-To
- * confirmation. Consumers compete for deliveries and ordinarily resolve the target with
- * [KodexSessionRepository.openAgent], activating unloaded Agents and renewing residency TTL.
+ * When a distributed [TurnStore] is configured, ID-addressed steer submissions enqueue
+ * `TurnControl.Steer` into [TurnStore] and publish a `TurnWakeupEvent` on `kodex.turn.wakeups`
+ * (a single consolidated RabbitMQ wakeup pipeline). When no external [TurnStore] is wired
+ * (single-process / in-memory mode), submissions resolve the target directly via
+ * [KodexSessionRepository.openAgent] and invoke the runtime synchronously.
+ *
  * Deadline submissions open only a matching await. Captured-session operations and watched
  * terminal exits stay local.
- *
- * Cancelling a submission stops waiting for its confirmation, not processing an already queued
- * message. Consumer cancellation can cause redelivery of unsettled work. Turn execution and stop
- * events remain owned by `AgentRuntime`.
  */
 public interface AgentEventBus {
-    /** Broker shared by the inbox and backend broadcast publishers and subscribers. */
+    /** Broker shared by turn wakeups and backend broadcast publishers and subscribers. */
     public val broker: MqBroker
 
     /**
@@ -79,10 +80,17 @@ public interface AgentEventBus {
 }
 
 /**
- * Creates an [AgentEventBus] using [broker] and starts inbox consumption and watched terminal
+ * Creates an [AgentEventBus] backed by [repository] and [broker], and starts watched terminal
  * exit observation in [repository]'s scope.
+ *
+ * When [turnStore] is provided, steer submissions route through [turnStore] + `kodex.turn.wakeups`
+ * instead of opening a local session. Optional [readTargetEpoch] and [answerAskUser] hooks let
+ * distributed hosts supply frontier epochs and direct database AskUser updates without opening a session.
  */
 public expect fun AgentEventBus(
     repository: KodexSessionRepository,
     broker: MqBroker,
+    turnStore: TurnStore? = null,
+    readTargetEpoch: (suspend (AgentId) -> Long?)? = null,
+    answerAskUser: (suspend (AgentId, AskId, RequestUserInputResponse) -> Pair<AskUserEntry, Long?>)? = null,
 ): AgentEventBus

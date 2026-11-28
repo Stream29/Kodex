@@ -104,6 +104,7 @@ public actual class InMemoryKodexSessionRepository internal constructor(
         onBufferOverflow = BufferOverflow.DROP_OLDEST,
     )
 
+    actual override val turnStore: TurnStore get() = effectiveTurnStore
     actual override val entries: StateFlow<List<AgentId>> = store.entries.asStateFlow()
     actual override val openSessions: StateFlow<Map<AgentId, KodexAgentSession>> = residency.openSessions
     actual override val pendingAwaitDeadlines: StateFlow<Map<AgentId, PendingAwaitDeadline>> = store.deadlines.asStateFlow()

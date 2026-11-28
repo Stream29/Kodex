@@ -5,6 +5,7 @@ import de.infix.testBalloon.framework.core.testScope
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentturn.contract.TurnAlreadyActiveException
+import io.github.stream29.kodex.agentturn.contract.TurnWakeupQueue
 import io.github.stream29.kodex.utils.mq.InMemoryMqBroker
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.cancelAndJoin

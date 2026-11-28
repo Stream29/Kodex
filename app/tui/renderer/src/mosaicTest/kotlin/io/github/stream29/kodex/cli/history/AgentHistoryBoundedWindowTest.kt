@@ -11,9 +11,9 @@ import com.jakewharton.mosaic.ui.Column
 import de.infix.testBalloon.framework.core.TestConfig
 import de.infix.testBalloon.framework.core.testSuite
 import de.infix.testBalloon.framework.core.testScope
-import io.github.stream29.kodex.agentsession.inmemory.InMemoryKodexSessionRepository
-import io.github.stream29.kodex.agentsession.test.testKodexAgentDependencies
+import io.github.stream29.kodex.agentstate.contract.KodexAgentStateValue
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
+import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
 import io.github.stream29.kodex.app.history.contract.AgentHistoryLoadState
 import io.github.stream29.kodex.app.history.contract.AgentHistoryViewModel
 import io.github.stream29.kodex.app.history.contract.HistoryItemWindow
@@ -52,25 +52,21 @@ val agentHistoryBoundedWindowTest by testSuite {
             // A round trip visits 2,000 rows across multi-item pages. This is a
             // hang guard, not a platform-independent throughput benchmark.
             val navigationBudget = 300.seconds
-            val repository = InMemoryKodexSessionRepository(
-                testKodexAgentDependencies(),
-                sessionTtl = Duration.INFINITE,
-            )
+            val storage = InMemoryKodexAgentStorage.empty()
             val modelOwner = supervisorChildScope()
             var ownedModel: AgentHistoryViewModel? = null
             try {
-                val runtime = repository.open(repository.create()).runtime
-                runtime.modify { storage ->
-                    repeat(itemCount) { position ->
-                        storage.commit(
+                repeat(itemCount) { position ->
+                    storage.commit(
+                        listOf(
                             StableUserMessage(
                                 content = listOf(ContentItem.InputText("$position")),
                             ),
-                        )
-                    }
+                        ),
+                    )
                 }
                 val model = createAgentHistoryViewModel(
-                    AgentHistorySource(runtime.storage, runtime.latestIndex, runtime.state),
+                    AgentHistorySource(storage, storage.latestIndexFlow, kotlinx.coroutines.flow.MutableStateFlow(KodexAgentStateValue.Empty)),
                     modelOwner, kotlinx.coroutines.flow.MutableStateFlow(false),
                 ).also { ownedModel = it }
                 val viewState = AgentHistoryViewState()
@@ -188,11 +184,7 @@ val agentHistoryBoundedWindowTest by testSuite {
                     ownedModel?.close()
                 } finally {
                     withContext(NonCancellable) {
-                        try {
-                            modelOwner.cancelAndJoin()
-                        } finally {
-                            repository.cancelAndJoin()
-                        }
+                        modelOwner.cancelAndJoin()
                     }
                 }
             }

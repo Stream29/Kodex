@@ -9,10 +9,6 @@ public object BackendMqExchanges {
     public const val Broadcast: String = "kodex.broadcast"
 }
 
-public object BackendMqQueues {
-    public const val AgentInbox: String = "kodex.agent.inbox"
-}
-
 /** Backend broadcast routing keys and subscription patterns. */
 public object BackendSignalKeys {
     public const val SessionGroups: String = "session.groups"

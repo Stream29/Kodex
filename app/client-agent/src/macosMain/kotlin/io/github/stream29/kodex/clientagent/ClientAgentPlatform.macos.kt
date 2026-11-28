@@ -5,7 +5,6 @@ package io.github.stream29.kodex.clientagent
 import io.github.stream29.kodex.env.protocol.OsPlatform
 import io.github.stream29.kodex.utils.osenvironment.environmentVariable
 import io.ktor.client.HttpClient
-import io.ktor.client.engine.cio.CIO
 import io.ktor.client.plugins.websocket.WebSockets
 import kotlinx.cinterop.ByteVar
 import kotlinx.cinterop.allocArray
@@ -40,7 +39,7 @@ internal actual fun createClientAgentHttpClient(
             "Custom tlsCaCertPath ($tlsCaCertPath) is currently supported on JVM only; install the CA certificate into the OS trust store on native targets.",
         )
     }
-    return HttpClient(CIO) {
+    return HttpClient {
         followRedirects = false
         install(WebSockets) {
             maxFrameSize = maxFrameBytes

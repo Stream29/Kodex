@@ -16,8 +16,7 @@ kotlin {
             api(libs.kotlinx.coroutines.core)
         }
         commonTest.dependencies {
-            implementation(project(":app-rpc-test-support"))
-            implementation(project(":agent-session-test"))
+            implementation(project(":app-rpc-fake-test-support"))
             implementation(project(":agent-storage-core"))
             implementation(project(":app-component-composer-viewmodel"))
             implementation(project(":app-component-history-viewmodel"))
@@ -50,9 +49,7 @@ kotlin {
         }
         mosaicTest.dependencies {
             implementation(libs.mosaic.testing)
-            implementation(project(":app-backend-settings"))
             implementation(project(":mcp-contract"))
-            implementation(project(":rpc-server"))
             implementation(project(":rpc-in-memory"))
             implementation(project(":app-component-application-viewmodel"))
             implementation(project(":app-component-settings-viewmodel"))

@@ -27,7 +27,6 @@ import io.github.stream29.kodex.agentturn.contract.TurnControlInterruptMode
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.agentturn.contract.TurnStore
 import io.github.stream29.kodex.agentturn.redis.RedisTurnStore
-import io.github.stream29.kodex.agentturn.redis.RedisTurnStoreConfig
 import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
 import io.github.stream29.kodex.cli.settings.SessionTitleSettings
 import io.github.stream29.kodex.openai.ContentItem
@@ -56,8 +55,9 @@ import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputQuestion
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 import io.github.stream29.kodex.utils.mq.rabbitmq.RabbitMqBroker
 import io.github.stream29.kodex.utils.mq.rabbitmq.RabbitMqConfig
-import io.github.stream29.kodex.utils.stream.redis.RedisStreamConfig
+import io.github.stream29.kodex.utils.stream.redis.RedisConnectionConfig
 import io.github.stream29.kodex.utils.stream.redis.RedisStreamService
+import io.github.stream29.kodex.utils.stream.redis.SharedRedisClient
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -301,120 +301,128 @@ private suspend fun withDualCloudBackend(
         PostgresDatabase.open(adminConfig.copy(schema = schemaName), creds).use { database ->
             ensureKodexCloudPostgresSchema(database)
             val tokenStore = PostgresDeviceTokenStore(database)
-            val turnStoreCfg = RedisTurnStoreConfig(
-                uri = stack.redisUri,
-                keyPrefix = turnPrefix,
-                leaseTtlMs = turnLeaseTtlMs,
-                claimTtlMs = turnClaimTtlMs,
-            )
-            val streamCfg = RedisStreamConfig(uri = stack.redisUri, keyPrefix = streamPrefix)
+            val redisCfg = RedisConnectionConfig(uri = stack.redisUri)
             val rabbitCfg = RabbitMqConfig(uri = stack.rabbitMqUri)
 
-            RedisStreamService(streamCfg).use { streamA ->
-                RedisStreamService(streamCfg).use { streamB ->
-                    RedisTurnStore(turnStoreCfg).use { turnStoreA ->
-                        RedisTurnStore(turnStoreCfg).use { turnStoreB ->
-                            RabbitMqBroker(rabbitCfg).use { brokerA ->
-                                RabbitMqBroker(rabbitCfg).use { brokerB ->
-                                    val oauthA = CloudOAuthCallbackHub()
-                                    val oauthB = CloudOAuthCallbackHub()
-                                    withBackendServicesWithPersistence(
-                                        home = Path(File(tempRoot, "home-a").absolutePath),
-                                        codexHome = Path(File(tempRoot, "codex-a").absolutePath),
-                                        agentsHome = Path(File(tempRoot, "agents-a").absolutePath),
-                                        defaults = defaultBackendSettings().copy(
-                                            sessionTitle = SessionTitleSettings(enabled = false),
-                                            newSession = KodexNewSessionSettings(model = OpenAiModelId("test-model")),
-                                        ),
-                                        createLoginClient = { TurnTestLoginClient },
-                                        createClient = { clientA() },
-                                        broker = brokerA,
-                                        streamService = streamA,
-                                        turnStore = turnStoreA,
-                                        createPersistence = { owner, deps, activeBroker, admission ->
-                                            createPostgresBackendPersistence(
-                                                owner = owner,
-                                                database = database,
-                                                dependencies = deps,
-                                                broker = activeBroker,
-                                                checkAdmission = admission,
-                                            )
-                                        },
-                                    ) { servicesA ->
-                                        withBackendServicesWithPersistence(
-                                            home = Path(File(tempRoot, "home-b").absolutePath),
-                                            codexHome = Path(File(tempRoot, "codex-b").absolutePath),
-                                            agentsHome = Path(File(tempRoot, "agents-b").absolutePath),
-                                            defaults = defaultBackendSettings().copy(
-                                                sessionTitle = SessionTitleSettings(enabled = false),
-                                                newSession = KodexNewSessionSettings(model = OpenAiModelId("test-model")),
-                                            ),
-                                            createLoginClient = { TurnTestLoginClient },
-                                            createClient = { clientB() },
-                                            broker = brokerB,
-                                            streamService = streamB,
-                                            turnStore = turnStoreB,
-                                            createPersistence = { owner, deps, activeBroker, admission ->
-                                                createPostgresBackendPersistence(
-                                                    owner = owner,
-                                                    database = database,
-                                                    dependencies = deps,
-                                                    broker = activeBroker,
-                                                    checkAdmission = admission,
-                                                )
-                                            },
-                                        ) { servicesB ->
-                                            val cfgA = CloudBackendServerConfig(
-                                                host = "127.0.0.1",
-                                                port = 0,
-                                                insecureHttp = true,
-                                                workingDirectory = workspaceA.absolutePath,
-                                                turnKeyPrefix = turnPrefix,
-                                                turnLeaseTtlMs = turnLeaseTtlMs,
-                                                turnClaimTtlMs = turnClaimTtlMs,
-                                            )
-                                            val cfgB = CloudBackendServerConfig(
-                                                host = "127.0.0.1",
-                                                port = 0,
-                                                insecureHttp = true,
-                                                workingDirectory = workspaceB.absolutePath,
-                                                turnKeyPrefix = turnPrefix,
-                                                turnLeaseTtlMs = turnLeaseTtlMs,
-                                                turnClaimTtlMs = turnClaimTtlMs,
-                                            )
-                                            withCloudBackendServer(
-                                                config = cfgA,
-                                                database = database,
-                                                tokenStore = tokenStore,
-                                                services = servicesA,
-                                                oauthCallbackHub = oauthA,
-                                                checkRedisReady = { true },
-                                                checkRabbitMqReady = { true },
+            SharedRedisClient.open(redisCfg).use { redisA ->
+                SharedRedisClient.open(redisCfg).use { redisB ->
+                    RedisStreamService(redisA, keyPrefix = streamPrefix).use { streamA ->
+                        RedisStreamService(redisB, keyPrefix = streamPrefix).use { streamB ->
+                            RedisTurnStore(
+                                client = redisA,
+                                keyPrefix = turnPrefix,
+                                leaseTtlMs = turnLeaseTtlMs,
+                                claimTtlMs = turnClaimTtlMs,
+                            ).use { turnStoreA ->
+                                RedisTurnStore(
+                                    client = redisB,
+                                    keyPrefix = turnPrefix,
+                                    leaseTtlMs = turnLeaseTtlMs,
+                                    claimTtlMs = turnClaimTtlMs,
+                                ).use { turnStoreB ->
+                                    RabbitMqBroker(rabbitCfg).use { brokerA ->
+                                        RabbitMqBroker(rabbitCfg).use { brokerB ->
+                                            val oauthA = CloudOAuthCallbackHub()
+                                            val oauthB = CloudOAuthCallbackHub()
+                                            withBackendServicesWithPersistence(
+                                                home = Path(File(tempRoot, "home-a").absolutePath),
+                                                codexHome = Path(File(tempRoot, "codex-a").absolutePath),
+                                                agentsHome = Path(File(tempRoot, "agents-a").absolutePath),
+                                                defaults = defaultBackendSettings().copy(
+                                                    sessionTitle = SessionTitleSettings(enabled = false),
+                                                    newSession = KodexNewSessionSettings(model = OpenAiModelId("test-model")),
+                                                ),
+                                                createLoginClient = { TurnTestLoginClient },
+                                                createClient = { clientA() },
+                                                broker = brokerA,
+                                                streamService = streamA,
                                                 turnStore = turnStoreA,
-                                                mqBroker = brokerA,
-                                                enableTurnWakeupWorker = enableWakeupWorkerA,
-                                                enableTurnWatchdog = enableWatchdogA,
-                                            ) { handleA ->
-                                                withCloudBackendServer(
-                                                    config = cfgB,
-                                                    database = database,
-                                                    tokenStore = tokenStore,
-                                                    services = servicesB,
-                                                    oauthCallbackHub = oauthB,
-                                                    checkRedisReady = { true },
-                                                    checkRabbitMqReady = { true },
-                                                    turnStore = turnStoreB,
-                                                    mqBroker = brokerB,
-                                                    enableTurnWakeupWorker = enableWakeupWorkerB,
-                                                    enableTurnWatchdog = enableWatchdogB,
-                                                ) { handleB ->
-                                                    block(
-                                                        DualCloudContext(
-                                                            database = database,
-                                                            nodeA = CloudNodeContext(servicesA, handleA, turnStoreA, brokerA),
-                                                            nodeB = CloudNodeContext(servicesB, handleB, turnStoreB, brokerB),
-                                                        ),
+                                                createPersistence = { owner, deps, activeBroker, admission ->
+                                                    createPostgresBackendPersistence(
+                                                        owner = owner,
+                                                        database = database,
+                                                        dependencies = deps,
+                                                        broker = activeBroker,
+                                                        checkAdmission = admission,
                                                     )
+                                                },
+                                            ) { servicesA ->
+                                                withBackendServicesWithPersistence(
+                                                    home = Path(File(tempRoot, "home-b").absolutePath),
+                                                    codexHome = Path(File(tempRoot, "codex-b").absolutePath),
+                                                    agentsHome = Path(File(tempRoot, "agents-b").absolutePath),
+                                                    defaults = defaultBackendSettings().copy(
+                                                        sessionTitle = SessionTitleSettings(enabled = false),
+                                                        newSession = KodexNewSessionSettings(model = OpenAiModelId("test-model")),
+                                                    ),
+                                                    createLoginClient = { TurnTestLoginClient },
+                                                    createClient = { clientB() },
+                                                    broker = brokerB,
+                                                    streamService = streamB,
+                                                    turnStore = turnStoreB,
+                                                    createPersistence = { owner, deps, activeBroker, admission ->
+                                                        createPostgresBackendPersistence(
+                                                            owner = owner,
+                                                            database = database,
+                                                            dependencies = deps,
+                                                            broker = activeBroker,
+                                                            checkAdmission = admission,
+                                                        )
+                                                    },
+                                                ) { servicesB ->
+                                                    val cfgA = CloudBackendServerConfig(
+                                                        host = "127.0.0.1",
+                                                        port = 0,
+                                                        insecureHttp = true,
+                                                        workingDirectory = workspaceA.absolutePath,
+                                                        turnKeyPrefix = turnPrefix,
+                                                        turnLeaseTtlMs = turnLeaseTtlMs,
+                                                        turnClaimTtlMs = turnClaimTtlMs,
+                                                    )
+                                                    val cfgB = CloudBackendServerConfig(
+                                                        host = "127.0.0.1",
+                                                        port = 0,
+                                                        insecureHttp = true,
+                                                        workingDirectory = workspaceB.absolutePath,
+                                                        turnKeyPrefix = turnPrefix,
+                                                        turnLeaseTtlMs = turnLeaseTtlMs,
+                                                        turnClaimTtlMs = turnClaimTtlMs,
+                                                    )
+                                                    withCloudBackendServer(
+                                                        config = cfgA,
+                                                        database = database,
+                                                        tokenStore = tokenStore,
+                                                        services = servicesA,
+                                                        oauthCallbackHub = oauthA,
+                                                        checkRedisReady = { true },
+                                                        checkRabbitMqReady = { true },
+                                                        turnStore = turnStoreA,
+                                                        mqBroker = brokerA,
+                                                        enableTurnWakeupWorker = enableWakeupWorkerA,
+                                                        enableTurnWatchdog = enableWatchdogA,
+                                                    ) { handleA ->
+                                                        withCloudBackendServer(
+                                                            config = cfgB,
+                                                            database = database,
+                                                            tokenStore = tokenStore,
+                                                            services = servicesB,
+                                                            oauthCallbackHub = oauthB,
+                                                            checkRedisReady = { true },
+                                                            checkRabbitMqReady = { true },
+                                                            turnStore = turnStoreB,
+                                                            mqBroker = brokerB,
+                                                            enableTurnWakeupWorker = enableWakeupWorkerB,
+                                                            enableTurnWatchdog = enableWatchdogB,
+                                                        ) { handleB ->
+                                                            block(
+                                                                DualCloudContext(
+                                                                    database = database,
+                                                                    nodeA = CloudNodeContext(servicesA, handleA, turnStoreA, brokerA),
+                                                                    nodeB = CloudNodeContext(servicesB, handleB, turnStoreB, brokerB),
+                                                                ),
+                                                            )
+                                                        }
+                                                    }
                                                 }
                                             }
                                         }

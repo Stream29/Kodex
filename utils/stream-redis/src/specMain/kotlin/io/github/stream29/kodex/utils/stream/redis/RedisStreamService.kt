@@ -1,6 +1,12 @@
+@file:Suppress("EXPECT_ACTUAL_CLASSIFIERS_ARE_IN_BETA_WARNING")
+
 package io.github.stream29.kodex.utils.stream.redis
 
 import io.github.stream29.kodex.utils.stream.StreamService
+import io.lettuce.core.ScriptOutputType
+import io.lettuce.core.api.StatefulRedisConnection
+import io.lettuce.core.pubsub.StatefulRedisPubSubConnection
+import java.util.concurrent.CompletionStage
 
 /**
  * TLS configuration for `rediss://` connections.
@@ -21,6 +27,66 @@ public data class RedisTlsConfig(
         "RedisTlsConfig(caCertificatePath=$caCertificatePath, trustStorePath=$trustStorePath, " +
             "trustStorePassword=${if (trustStorePassword != null) "***" else "null"}, verifyPeer=$verifyPeer)"
 }
+
+/**
+ * Shared Redis connection configuration supporting `redis://` and TLS `rediss://` URIs.
+ *
+ * Credentials supplied via [username]/[password] or embedded in [uri] are redacted from [toString].
+ */
+public data class RedisConnectionConfig(
+    public val uri: String,
+    public val username: String? = null,
+    public val password: String? = null,
+    public val tls: RedisTlsConfig = RedisTlsConfig(),
+) {
+    init {
+        require(uri.isNotBlank()) { "Redis URI must not be blank." }
+    }
+
+    override fun toString(): String =
+        "RedisConnectionConfig(uri=${redactRedisUri(uri)}, " +
+            "username=${if (username != null) "***" else "null"}, " +
+            "password=${if (password != null) "***" else "null"}, tls=$tls)"
+}
+
+/**
+ * Shared TLS-capable Lettuce client handle that can be borrowed by multiple Redis services
+ * (such as [RedisStreamService] and `RedisTurnStore`) so a process maintains a single
+ * Netty event-loop and client resource pool.
+ */
+public expect class SharedRedisClient : AutoCloseable {
+    public val config: RedisConnectionConfig
+    public val isClosed: Boolean
+
+    public suspend fun connectBytes(): StatefulRedisConnection<ByteArray, ByteArray>
+    public suspend fun connectStrings(): StatefulRedisConnection<String, String>
+    public suspend fun connectPubSubStrings(): StatefulRedisPubSubConnection<String, String>
+
+    override fun close()
+
+    public companion object {
+        public fun open(config: RedisConnectionConfig): SharedRedisClient
+    }
+}
+
+/** Pre-hashed Lua script whose [sha1] digest is used for `EVALSHA` with automatic `EVAL` fallback. */
+public expect class RedisLuaScript(source: String) {
+    public val source: String
+    public val sha1: String
+}
+
+/** Evaluates [script] via `EVALSHA`, transparently falling back to `EVAL` on `NOSCRIPT`. */
+public expect suspend fun <K, V, T> StatefulRedisConnection<K, V>.evalLuaScript(
+    script: RedisLuaScript,
+    outputType: ScriptOutputType,
+    keys: Array<K>,
+    args: Array<V>,
+): T?
+
+/** Awaits a Lettuce [CompletionStage] with coroutine cancellation support and unwrapped failure causes. */
+public expect suspend fun <T> CompletionStage<T>.awaitRedisCancellable(
+    onCancel: (() -> Unit)? = null,
+): T
 
 /**
  * Configuration for [RedisStreamService].
@@ -50,6 +116,13 @@ public data class RedisStreamConfig(
         }
     }
 
+    public fun toConnectionConfig(): RedisConnectionConfig = RedisConnectionConfig(
+        uri = uri,
+        username = username,
+        password = password,
+        tls = tls,
+    )
+
     override fun toString(): String =
         "RedisStreamConfig(uri=${redactRedisUri(uri)}, keyPrefix=$keyPrefix, " +
             "username=${if (username != null) "***" else "null"}, " +
@@ -61,14 +134,26 @@ public data class RedisStreamConfig(
 public interface CloseableStreamService : StreamService, AutoCloseable
 
 /**
- * Creates a Redis Streams-backed [CloseableStreamService] using Lettuce.
+ * Creates a Redis Streams-backed [CloseableStreamService] owning its own [SharedRedisClient].
  *
  * Call [CloseableStreamService.close] when the service is no longer needed to release
  * Redis connections and the underlying client resources.
  */
 public expect fun RedisStreamService(config: RedisStreamConfig): CloseableStreamService
 
-private fun redactRedisUri(uri: String): String {
+/**
+ * Creates a Redis Streams-backed [CloseableStreamService] borrowing an existing [SharedRedisClient].
+ *
+ * Closing the returned service releases only its own connections and does not shut down [client].
+ */
+public expect fun RedisStreamService(
+    client: SharedRedisClient,
+    keyPrefix: String = "kodex:stream:",
+    readBlockTimeoutMillis: Long = 1_000L,
+): CloseableStreamService
+
+/** Redacts userinfo and `password=` query parameters from a Redis connection URI. */
+public fun redactRedisUri(uri: String): String {
     val schemeEnd = uri.indexOf("://")
     var sanitized = if (schemeEnd >= 0) {
         val authorityStart = schemeEnd + 3

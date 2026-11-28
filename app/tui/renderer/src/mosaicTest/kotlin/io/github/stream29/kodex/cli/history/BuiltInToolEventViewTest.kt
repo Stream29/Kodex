@@ -270,7 +270,7 @@ val builtInToolEventViewTest by testSuite {
         runMosaicTest {
             val text = setContentAndSnapshot {
                 io.github.stream29.kodex.app.ui.WithMosaicComponentRenderers {
-                    pending.render()
+                    Box(Modifier.width(100)) { pending.render() }
                 }
             }
             assertEquals("> ${arguments.name}", text)

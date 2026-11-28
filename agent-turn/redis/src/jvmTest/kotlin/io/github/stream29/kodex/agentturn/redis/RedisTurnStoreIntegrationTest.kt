@@ -10,8 +10,12 @@ import io.github.stream29.kodex.agentturn.contract.TurnControlInterruptMode
 import io.github.stream29.kodex.agentturn.contract.TurnControlReply
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.agentturn.contract.TurnStreamingType
-import io.github.stream29.kodex.agentturn.inmemory.TurnStoreContractTests
+import io.github.stream29.kodex.agentturn.test.TurnStoreContractTests
 import io.github.stream29.kodex.openai.ContentItem
+import io.github.stream29.kodex.utils.stream.redis.RedisConnectionConfig
+import io.github.stream29.kodex.utils.stream.redis.RedisStreamService
+import io.github.stream29.kodex.utils.stream.redis.RedisTlsConfig
+import io.github.stream29.kodex.utils.stream.redis.SharedRedisClient
 import io.lettuce.core.RedisClient
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
@@ -139,11 +143,16 @@ val redisTurnStoreConfigTest by testSuite(
         assertFailsWith<IllegalArgumentException> { RedisTurnStoreConfig(uri = "redis://127.0.0.1:6379", streamReadBlockMs = 0L) }
     }
 
-    test("toString redacts URI credentials, query password, and explicit username/password") {
+    test("toString redacts URI credentials, query password, explicit username/password, and TLS truststore password") {
         val cfg = RedisTurnStoreConfig(
             uri = "redis://alice:secret-pass@127.0.0.1:6379/0?password=query-secret&client=kodex",
             username = "acl-user",
             password = "explicit-password",
+            tls = RedisTlsConfig(
+                caCertificatePath = "/tmp/ca.pem",
+                trustStorePath = "/tmp/trust.p12",
+                trustStorePassword = "tls-store-secret",
+            ),
         )
         val rendered = cfg.toString()
         assertFalse(rendered.contains("alice"), rendered)
@@ -151,6 +160,7 @@ val redisTurnStoreConfigTest by testSuite(
         assertFalse(rendered.contains("query-secret"), rendered)
         assertFalse(rendered.contains("acl-user"), rendered)
         assertFalse(rendered.contains("explicit-password"), rendered)
+        assertFalse(rendered.contains("tls-store-secret"), rendered)
         assertTrue(rendered.contains("redis://***@127.0.0.1:6379/0?password=***&client=kodex"), rendered)
     }
 }
@@ -444,6 +454,37 @@ val redisTurnStoreIntegrationTest by testSuite(
             writer.close()
             assertFailsWith<IllegalStateException> { writer.getTurnState(agent) }
             assertFailsWith<IllegalStateException> { writer.listActiveAgentIds() }
+        }
+
+        test("redis-specific: borrowed SharedRedisClient is shared across RedisStreamService and RedisTurnStore without premature shutdown") { redis ->
+            val streamPrefix = "kodex:shared-stream:${UUID.randomUUID()}:"
+            val turnPrefix = uniquePrefix()
+            val agent = AgentId(101)
+            val sharedClient = SharedRedisClient.open(RedisConnectionConfig(uri = redis.uri))
+            try {
+                val streamService = RedisStreamService(client = sharedClient, keyPrefix = streamPrefix)
+                val turnStore = RedisTurnStore(client = sharedClient, keyPrefix = turnPrefix)
+                try {
+                    val entryId = streamService.append("shared-key", "hello".encodeToByteArray())
+                    assertEquals("hello", streamService.latest("shared-key")?.payload?.decodeToString())
+                    assertTrue(entryId.isNotBlank())
+
+                    turnStore.startTurn(agent, "turn-shared", TurnState.RequestLlm.Streaming(epoch = 1L, latestIndex = 0))
+                    assertTrue(turnStore.getTurnState(agent).isActive)
+                    turnStore.finishTurn(agent, "turn-shared", force = false)
+                } finally {
+                    turnStore.close()
+                }
+
+                // Closing borrowed TurnStore must NOT shut down the shared client or break RedisStreamService.
+                assertFalse(sharedClient.isClosed)
+                assertTrue(streamService.exists("shared-key"))
+                streamService.close()
+                assertFalse(sharedClient.isClosed)
+            } finally {
+                sharedClient.close()
+            }
+            assertTrue(sharedClient.isClosed)
         }
     }
 }

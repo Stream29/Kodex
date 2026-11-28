@@ -22,14 +22,15 @@ import io.github.stream29.kodex.agentstorage.postgres.PostgresCredentials
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.agentstorage.postgres.PostgresSslMode
 import io.github.stream29.kodex.agentturn.redis.RedisTurnStore
-import io.github.stream29.kodex.agentturn.redis.RedisTurnStoreConfig
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.TokenRole
 import io.github.stream29.kodex.rpc.server.withBackendServicesWithPersistence
 import io.github.stream29.kodex.utils.mq.rabbitmq.RabbitMqBroker
 import io.github.stream29.kodex.utils.mq.rabbitmq.RabbitMqConfig
-import io.github.stream29.kodex.utils.stream.redis.RedisStreamConfig
+import io.github.stream29.kodex.utils.stream.redis.RedisConnectionConfig
 import io.github.stream29.kodex.utils.stream.redis.RedisStreamService
+import io.github.stream29.kodex.utils.stream.redis.RedisTlsConfig
+import io.github.stream29.kodex.utils.stream.redis.SharedRedisClient
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.runBlocking
 import kotlinx.io.files.Path
@@ -214,6 +215,16 @@ internal class ServeCommand : PostgresCliCommand(name = "serve") {
     private val redisUri: String by option("--redis-uri", envvar = "KODEX_REDIS_URI", help = "Redis connection URI")
         .default("redis://127.0.0.1:6379")
     private val redisPassword: String? by option("--redis-password", envvar = "KODEX_REDIS_PASSWORD", help = "Optional Redis password")
+    private val redisTlsCaCert: String? by option(
+        "--redis-tls-ca-cert",
+        envvar = "KODEX_REDIS_TLS_CA_CERT",
+        help = "Optional CA certificate path for Redis TLS (rediss://)",
+    )
+    private val redisTlsInsecure: Boolean by option(
+        "--redis-tls-insecure",
+        envvar = "KODEX_REDIS_TLS_INSECURE",
+        help = "Disable peer certificate verification for Redis TLS (local dev only)",
+    ).flag(default = false)
     private val rabbitMqUri: String by option("--rabbitmq-uri", envvar = "KODEX_RABBITMQ_URI", help = "RabbitMQ connection URI")
         .default("amqp://guest:guest@127.0.0.1:5672/")
     private val sessionTtlSeconds: Long by option(
@@ -283,20 +294,21 @@ internal class ServeCommand : PostgresCliCommand(name = "serve") {
         )
         validateTransportConfig(serverConfig)
 
-        val redisConfig = RedisStreamConfig(uri = redisUri, password = redisPassword)
-        val turnStoreConfig = RedisTurnStoreConfig(
+        val redisConnectionConfig = RedisConnectionConfig(
             uri = redisUri,
-            keyPrefix = serverConfig.turnKeyPrefix,
             password = redisPassword,
-            leaseTtlMs = serverConfig.turnLeaseTtlMs,
-            claimTtlMs = serverConfig.turnClaimTtlMs,
+            tls = RedisTlsConfig(
+                caCertificatePath = redisTlsCaCert,
+                verifyPeer = !redisTlsInsecure,
+            ),
         )
         val rabbitConfig = RabbitMqConfig(uri = rabbitMqUri)
 
         cliLogger.info {
             "Starting kodex-cloud-backend host=$host port=$port tls=${tls != null} " +
                 "trustedProxies=${serverConfig.trustedProxies.size} insecureHttp=$insecureHttp " +
-                "pg=$pgHost:$pgPort/$pgDatabase redis=$redisConfig turnStore=$turnStoreConfig rabbitmq=$rabbitConfig"
+                "pg=$pgHost:$pgPort/$pgDatabase redis=$redisConnectionConfig " +
+                "turnKeyPrefix=${serverConfig.turnKeyPrefix} rabbitmq=$rabbitConfig"
         }
 
         val shutdownSignal = CompletableDeferred<Unit>()
@@ -308,58 +320,65 @@ internal class ServeCommand : PostgresCliCommand(name = "serve") {
                 ensureKodexCloudPostgresSchema(database)
                 val tokenStore = PostgresDeviceTokenStore(database)
                 val oauthHub = CloudOAuthCallbackHub()
-                RedisStreamService(redisConfig).use { streamService ->
-                    RedisTurnStore(turnStoreConfig).use { turnStore ->
-                        RabbitMqBroker(rabbitConfig).use { broker ->
-                            runBlocking {
-                                val effectiveBase = publicBaseUrl?.trimEnd('/') ?: run {
-                                    val scheme = if (tls != null) "https" else "http"
-                                    "$scheme://$host:$port"
-                                }
-                                withBackendServicesWithPersistence(
-                                    home = Path(homeDir),
-                                    codexHome = Path(codexHomeDir),
-                                    agentsHome = Path(agentsHomeDir),
-                                    broker = broker,
-                                    streamService = streamService,
-                                    turnStore = turnStore,
-                                    oauthCandidates = { target -> oauthHub.candidateRedirectUris(effectiveBase, target) },
-                                    openOAuthListener = { scope, target, candidates ->
-                                        oauthHub.openListener(scope, target, candidates)
-                                    },
-                                    createPersistence = { owner, dependencies, activeBroker, checkAdmission ->
-                                        createPostgresBackendPersistence(
-                                            owner = owner,
-                                            database = database,
-                                            dependencies = dependencies,
-                                            broker = activeBroker,
-                                            checkAdmission = checkAdmission,
-                                            environmentId = environmentId,
-                                        )
-                                    },
-                                ) { services ->
-                                    withCloudBackendServer(
-                                        config = serverConfig,
-                                        database = database,
-                                        tokenStore = tokenStore,
-                                        services = services,
-                                        oauthCallbackHub = oauthHub,
-                                        checkRedisReady = {
-                                            streamService.exists("__kodex_readyz__")
-                                            true
-                                        },
-                                        checkRabbitMqReady = {
-                                            broker.publish("kodex.readyz", "readyz.ping", ByteArray(0))
-                                            true
-                                        },
+                SharedRedisClient.open(redisConnectionConfig).use { sharedRedis ->
+                    RedisStreamService(sharedRedis).use { streamService ->
+                        RedisTurnStore(
+                            client = sharedRedis,
+                            keyPrefix = serverConfig.turnKeyPrefix,
+                            leaseTtlMs = serverConfig.turnLeaseTtlMs,
+                            claimTtlMs = serverConfig.turnClaimTtlMs,
+                        ).use { turnStore ->
+                            RabbitMqBroker(rabbitConfig).use { broker ->
+                                runBlocking {
+                                    val effectiveBase = publicBaseUrl?.trimEnd('/') ?: run {
+                                        val scheme = if (tls != null) "https" else "http"
+                                        "$scheme://$host:$port"
+                                    }
+                                    withBackendServicesWithPersistence(
+                                        home = Path(homeDir),
+                                        codexHome = Path(codexHomeDir),
+                                        agentsHome = Path(agentsHomeDir),
+                                        broker = broker,
+                                        streamService = streamService,
                                         turnStore = turnStore,
-                                        mqBroker = broker,
-                                    ) { handle ->
-                                        cliLogger.info {
-                                            "kodex-cloud-backend listening on ${if (handle.isTls) "https" else "http"}://$host:${handle.boundPort}"
+                                        oauthCandidates = { target -> oauthHub.candidateRedirectUris(effectiveBase, target) },
+                                        openOAuthListener = { scope, target, candidates ->
+                                            oauthHub.openListener(scope, target, candidates)
+                                        },
+                                        createPersistence = { owner, dependencies, activeBroker, checkAdmission ->
+                                            createPostgresBackendPersistence(
+                                                owner = owner,
+                                                database = database,
+                                                dependencies = dependencies,
+                                                broker = activeBroker,
+                                                checkAdmission = checkAdmission,
+                                                environmentId = environmentId,
+                                            )
+                                        },
+                                    ) { services ->
+                                        withCloudBackendServer(
+                                            config = serverConfig,
+                                            database = database,
+                                            tokenStore = tokenStore,
+                                            services = services,
+                                            oauthCallbackHub = oauthHub,
+                                            checkRedisReady = {
+                                                streamService.exists("__kodex_readyz__")
+                                                true
+                                            },
+                                            checkRabbitMqReady = {
+                                                broker.publish("kodex.readyz", "readyz.ping", ByteArray(0))
+                                                true
+                                            },
+                                            turnStore = turnStore,
+                                            mqBroker = broker,
+                                        ) { handle ->
+                                            cliLogger.info {
+                                                "kodex-cloud-backend listening on ${if (handle.isTls) "https" else "http"}://$host:${handle.boundPort}"
+                                            }
+                                            shutdownSignal.await()
+                                            services.shutdownSessions()
                                         }
-                                        shutdownSignal.await()
-                                        services.shutdownSessions()
                                     }
                                 }
                             }

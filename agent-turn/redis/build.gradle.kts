@@ -10,13 +10,13 @@ kotlin {
     sourceSets {
         named("specMain").dependencies {
             api(project(":agent-turn-contract"))
+            api(project(":utils-stream-redis"))
         }
         jvmMain.dependencies {
-            implementation(libs.lettuce.core)
             implementation(libs.kotlin.logging)
         }
         jvmTest.dependencies {
-            implementation(project(":agent-turn-in-memory"))
+            implementation(project(":agent-turn-test"))
             implementation(libs.kotlinx.coroutines.test)
             runtimeOnly(libs.slf4j.simple)
         }

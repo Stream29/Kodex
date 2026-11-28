@@ -17,6 +17,7 @@ import io.github.stream29.kodex.agentstorage.contract.UndeliveredAskUserAnswer
 import io.github.stream29.kodex.agentstorage.postgres.DefaultSessionEnvironmentId
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.agentstorage.postgres.PostgresSqlSession
+import io.github.stream29.kodex.agentturn.contract.TurnStore
 import io.github.stream29.kodex.utils.coroutines.CoroutineCloseable
 import io.github.stream29.kodex.utils.mq.MqBroker
 import kotlinx.coroutines.CoroutineDispatcher
@@ -66,6 +67,7 @@ public expect class PostgresKodexSessionRepository : KodexSessionRepository, Cor
     public suspend fun markChildCompleted(agentId: AgentId): AgentId?
 
     override val coroutineContext: CoroutineContext
+    override val turnStore: TurnStore
     override val entries: StateFlow<List<AgentId>>
     override val openSessions: StateFlow<Map<AgentId, KodexAgentSession>>
     override val pendingAwaitDeadlines: StateFlow<Map<AgentId, PendingAwaitDeadline>>

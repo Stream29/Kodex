@@ -2,8 +2,21 @@ package io.github.stream29.kodex.agentturn.core
 
 import io.github.stream29.kodex.agentsession.contract.KodexSessionRepository
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingToolCall
+import io.github.stream29.kodex.agentstorage.contract.StorageFrontier
 import io.github.stream29.kodex.agentturn.contract.TurnStore
 import io.github.stream29.kodex.utils.mq.MqBroker
+
+/**
+ * Pure-read durable snapshot of an Agent's current frontier and pending tool state.
+ */
+public data class TurnAgentSnapshot(
+    public val frontier: StorageFrontier,
+    public val hasNonAwaitPending: Boolean,
+    public val hasOnlyAwaitPending: Boolean,
+    public val isLegallyParked: Boolean,
+    public val pendingCalls: List<PendingToolCall>,
+)
 
 /**
  * Background reconciler for expired Turn leases and undelivered answered `ask_user` events.

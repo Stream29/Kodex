@@ -9,10 +9,10 @@ kotlin {
     sourceSets {
         named("specMain").dependencies {
             api(project(":utils-stream"))
+            api(libs.lettuce.core)
             api(libs.kotlinx.coroutines.core)
         }
         jvmMain.dependencies {
-            implementation(libs.lettuce.core)
             implementation(libs.kotlin.logging)
         }
         jvmTest.dependencies {

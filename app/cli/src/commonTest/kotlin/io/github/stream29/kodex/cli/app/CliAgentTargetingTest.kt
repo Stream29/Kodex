@@ -1,17 +1,13 @@
 package io.github.stream29.kodex.cli.app
 
-import io.github.stream29.kodex.utils.mq.InMemoryMqBroker
-import io.github.stream29.kodex.utils.stream.InMemoryStreamService
-
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
+import io.github.stream29.kodex.app.faketest.withFakeBackendServices
 import io.github.stream29.kodex.cli.rpc.RpcServices
-import io.github.stream29.kodex.cli.settings.SessionTitleSettings
 import io.github.stream29.kodex.openai.ContentItem
-import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
 import io.github.stream29.kodex.rpc.client.RestoringRpcClient
 import io.github.stream29.kodex.rpc.inmemory.withInMemoryRpc
 import io.github.stream29.kodex.rpc.models.SessionSpawnRequest
@@ -19,14 +15,11 @@ import io.github.stream29.kodex.rpc.models.SessionSpawnResult
 import io.github.stream29.kodex.rpc.models.SessionSpawnSource
 import io.github.stream29.kodex.rpc.models.SubagentSpawnRequest
 import io.github.stream29.kodex.rpc.models.SubagentSpawnResult
-import io.github.stream29.kodex.app.test.withInMemoryBackendServices
-import io.github.stream29.kodex.rpc.server.defaultBackendSettings
 import io.github.stream29.kodex.tool.unifiedexec.KodexAgentIdEnvironmentVariable
 import io.github.stream29.kodex.tool.unifiedexec.KodexInvocationIdEnvironmentVariable
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSystem
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.withTimeout
 import kotlinx.io.files.Path
 import kotlinx.io.files.SystemTemporaryDirectory
@@ -40,12 +33,9 @@ val cliAgentTargetingTest by testSuite(compartment = { TestCompartment.RealTime 
         val fs = SystemCoroutineFileSystem
         try {
             fs.createDirectories(root)
-            withInMemoryBackendServices(
-                root, Path(root, "codex"), Path(root, "agents"),
-                defaults = defaultBackendSettings().copy(sessionTitle = SessionTitleSettings(false)),
-                createClient = { mockOpenAiClient { createResponse { flow { awaitCancellation() } } } },
-                broker = InMemoryMqBroker(),
-                streamService = InMemoryStreamService(),
+            withFakeBackendServices(
+                home = root,
+                response = { awaitCancellation() },
             ) { backend ->
                 suspend fun newSession() = assertIs<SessionSpawnResult.Created>(
                     backend.global.spawnSession(SessionSpawnRequest(root.toString())),

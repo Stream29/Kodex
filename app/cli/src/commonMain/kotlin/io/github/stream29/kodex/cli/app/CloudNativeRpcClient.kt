@@ -9,7 +9,6 @@ import io.github.stream29.kodex.rpc.local.ManagedFrontendRpcConnection
 import io.github.stream29.kodex.rpc.websocket.WebSocketRpcTransport
 import io.github.stream29.kodex.utils.osenvironment.environmentVariable
 import io.ktor.client.HttpClient
-import io.ktor.client.engine.cio.CIO
 import io.ktor.client.plugins.HttpTimeout
 import io.ktor.client.plugins.ResponseException
 import io.ktor.client.plugins.websocket.WebSockets
@@ -151,6 +150,15 @@ private fun extractTerminalRejection(failure: Throwable): String? {
     return null
 }
 
+internal fun createCloudRpcHttpClient(): HttpClient = HttpClient {
+    followRedirects = false
+    install(WebSockets)
+    install(HttpTimeout) {
+        connectTimeoutMillis = 10_000
+        requestTimeoutMillis = 30_000
+    }
+}
+
 internal suspend fun <R> withCloudRpcClient(
     backendUrl: String,
     token: String,
@@ -159,14 +167,7 @@ internal suspend fun <R> withCloudRpcClient(
     val validatedUrl = normalizeCloudBackendUrl(backendUrl)
     val validatedToken = validateBackendTokenValue(token)
     val wsUrl = cloudBackendWebSocketUrl(validatedUrl, BackendBusinessProtocol)
-    val http = HttpClient(CIO) {
-        followRedirects = false
-        install(WebSockets)
-        install(HttpTimeout) {
-            connectTimeoutMillis = 10_000
-            requestTimeoutMillis = 30_000
-        }
-    }
+    val http = createCloudRpcHttpClient()
     val connection = ManagedFrontendRpcConnection()
     val initial = CompletableDeferred<Unit>()
 

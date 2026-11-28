@@ -146,6 +146,7 @@ moduleTree("agent-turn") {
     module("core")
     module("in-memory")
     module("redis")
+    module("test")
 }
 
 moduleTree("app") {
@@ -202,6 +203,7 @@ moduleTree("app") {
     moduleTree("rpc") {
         module("protocol")
         module("test-support")
+        module("fake-test-support")
     }
     moduleTree("tui") {
         module("components")
@@ -211,9 +213,6 @@ moduleTree("app") {
     moduleTree("web") {
         module("host")
         module("renderer")
-        moduleTree("test-support") {
-            module("renderer")
-        }
         module("theme")
     }
 }

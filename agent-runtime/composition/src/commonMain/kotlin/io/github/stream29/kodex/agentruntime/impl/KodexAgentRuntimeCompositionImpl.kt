@@ -38,6 +38,7 @@ import io.github.stream29.kodex.agentturn.contract.TurnInvalidException
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.agentturn.contract.TurnStore
 import io.github.stream29.kodex.agentturn.contract.TurnWakeupEvent
+import io.github.stream29.kodex.agentturn.contract.TurnWakeupQueue
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventInput
 import io.github.stream29.kodex.openai.CompactionPhase
 import io.github.stream29.kodex.openai.CompactionReason
@@ -164,7 +165,6 @@ public actual fun KodexAgentState.buildMasterAgentRuntime(
 }
 
 private const val TURN_HEARTBEAT_INTERVAL_MS: Long = 1_000L
-private const val TURN_WAKEUP_QUEUE: String = "kodex.turn.wakeups"
 
 private interface ActiveTurnLease {
     val turnId: String
@@ -361,14 +361,14 @@ private class AgentRuntimeImpl(
 
     private suspend fun publishWakeupIfConfigured() {
         val broker = mqBroker ?: return
-        broker.declareQueue(TURN_WAKEUP_QUEUE)
+        broker.declareQueue(TurnWakeupQueue)
         val payload = TurnControlJson.encodeToString(
             TurnWakeupEvent.serializer(),
             TurnWakeupEvent(turnAgentId),
         ).encodeToByteArray()
         broker.publish(
             exchange = "",
-            routingKey = TURN_WAKEUP_QUEUE,
+            routingKey = TurnWakeupQueue,
             body = payload,
         )
     }

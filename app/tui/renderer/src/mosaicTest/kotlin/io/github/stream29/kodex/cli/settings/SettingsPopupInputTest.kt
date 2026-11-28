@@ -16,7 +16,7 @@ import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.app.settings.createSessionSettingsViewModel
 import io.github.stream29.kodex.app.settings.createSettingsViewModel
 import io.github.stream29.kodex.app.settings.contract.*
-import io.github.stream29.kodex.app.test.startRpcFrontendFixture
+import io.github.stream29.kodex.app.faketest.startFakeRpcFrontendFixture as startRpcFrontendFixture
 import io.github.stream29.kodex.cli.components.TuiPopupHost
 import io.github.stream29.kodex.cli.rpc.*
 import kotlinx.coroutines.*

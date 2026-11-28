@@ -20,7 +20,6 @@ plugins {
     id("kodex.spec-api-module")
     id("kodex.kmp-spec-impl")
     id("kodex.kmp-jvm-only")
-    id("kodex.krpc-utils-patch")
     alias(libs.plugins.kotlin.serialization)
     id("kodex.kmp-tests")
 }

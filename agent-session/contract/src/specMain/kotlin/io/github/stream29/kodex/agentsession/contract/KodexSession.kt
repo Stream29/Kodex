@@ -7,6 +7,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.contract.MutableObservableKodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.UndeliveredAskUserAnswer
+import io.github.stream29.kodex.agentturn.contract.TurnStore
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
@@ -92,6 +93,9 @@ public class AgentForkSourceChanged : IllegalStateException("The fork source's a
  * One collection of root Session entries owning in-memory [KodexAgentSession] residency and TTL.
  */
 public interface KodexSessionRepository : CoroutineScope {
+    /** Authoritative [TurnStore] shared by sessions managed by this repository. */
+    public val turnStore: TurnStore
+
     /** Ordered snapshot of this repository's root Session Agent IDs. */
     public val entries: StateFlow<List<AgentId>>
 

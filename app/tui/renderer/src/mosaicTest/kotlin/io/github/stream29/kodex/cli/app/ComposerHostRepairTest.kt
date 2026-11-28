@@ -1,8 +1,5 @@
 package io.github.stream29.kodex.cli.app
 
-import io.github.stream29.kodex.utils.mq.InMemoryMqBroker
-import io.github.stream29.kodex.utils.stream.InMemoryStreamService
-
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -20,29 +17,25 @@ import com.jakewharton.mosaic.testing.runMosaicTest
 import com.jakewharton.mosaic.ui.Text
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.app.agent.contract.*
-import io.github.stream29.kodex.app.session.contract.PersistedSessionViewModel
-import io.github.stream29.kodex.app.test.deleteTestDirectory
-import io.github.stream29.kodex.app.test.seedTestHistory
-import io.github.stream29.kodex.app.test.testAnswer
-import io.github.stream29.kodex.cli.agent.canEditHistory
-import io.github.stream29.kodex.cli.components.TuiPopupHost
-import io.github.stream29.kodex.cli.components.TuiPopupAnchor
+import io.github.stream29.kodex.app.faketest.fakeDefaultBackendSettings
+import io.github.stream29.kodex.app.faketest.fakeDeleteTestDirectory as deleteTestDirectory
+import io.github.stream29.kodex.app.faketest.fakeTestAnswer as testAnswer
+import io.github.stream29.kodex.app.faketest.withFakeBackendServices
 import io.github.stream29.kodex.app.history.contract.item.HistoryItemViewModel
+import io.github.stream29.kodex.app.session.contract.PersistedSessionViewModel
+import io.github.stream29.kodex.cli.agent.canEditHistory
+import io.github.stream29.kodex.cli.components.TuiPopupAnchor
+import io.github.stream29.kodex.cli.components.TuiPopupHost
 import io.github.stream29.kodex.cli.rpc.*
 import io.github.stream29.kodex.cli.runtimeconfiguration.RuntimeConfigurationDropdowns
 import io.github.stream29.kodex.cli.settings.NewLineKey
-import io.github.stream29.kodex.cli.settings.SessionTitleSettings
 import io.github.stream29.kodex.openai.*
-import io.github.stream29.kodex.openai.client.contract.OpenAiLoginClient
-import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
 import io.github.stream29.kodex.rpc.client.RestoringRpcClient
 import io.github.stream29.kodex.rpc.inmemory.withInMemoryRpc
 import io.github.stream29.kodex.rpc.models.AgentStateValue
-import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.app.test.withInMemoryBackendServices
-import io.github.stream29.kodex.rpc.server.defaultBackendSettings
 import io.github.stream29.kodex.utils.rpcexception.SessionNotActive
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
@@ -451,29 +444,15 @@ private suspend fun composerHost(
     block: suspend ComposerHostFixture.() -> Unit,
 ) = withContext(composerHostDispatcher) { withTimeout(40.seconds) {
     val root = Path(SystemTemporaryDirectory, "kodex-composer-host-${Random.nextLong()}")
-    val client = mockOpenAiClient {
-        listModels { OpenAiResult.Success(ModelsResponse(listOf(ModelInfo(
-            OpenAiModelId("test-model"), "Test Model", contextWindow = 100_000, maxContextWindow = 100_000,
-        )))) }
-        createResponse { flow { response() } }
-    }
     try {
         var seededIndex: AgentId? = null
-        withInMemoryBackendServices(
-            root, Path(root, "codex"), Path(root, "agents"),
-            defaults = defaultBackendSettings().let {
-                it.copy(
-                    sessionTitle = SessionTitleSettings(false),
-                    newSession = it.newSession.copy(model = OpenAiModelId("test-model")),
-                )
-            },
-            createClient = { client },
-            createLoginClient = { ComposerHostLoginClient },
-            broker = InMemoryMqBroker(),
-            streamService = InMemoryStreamService(),
-            seed = { repository ->
+        withFakeBackendServices(
+            home = root,
+            defaults = fakeDefaultBackendSettings(OpenAiModelId("test-model")),
+            response = response,
+            seed = { backend ->
                 seededIndex = seedUserMessage?.let { message ->
-                    seedTestHistory(repository, root, "Test Session", mapOf(1 to StableUserMessage(listOf(ContentItem.InputText(message)))))
+                    backend.seedHistory(root, "Test Session", mapOf(1 to StableUserMessage(listOf(ContentItem.InputText(message)))))
                 }
             },
         ) { backend ->
@@ -492,14 +471,3 @@ private suspend fun composerHost(
         }
     } finally { withContext(NonCancellable) { deleteTestDirectory(root) } }
 } }
-
-private object ComposerHostLoginClient : OpenAiLoginClient {
-    override fun authorizationUrl(request: OpenAiLoginAuthorization): String =
-        "https://login.example.invalid"
-    override suspend fun exchangeAuthorizationCode(
-        request: OpenAiAuthorizationCodeExchange,
-    ): OpenAiLoginResult<OpenAiSubscriptionTokens> = error("No login in Composer host tests.")
-    override suspend fun refreshSubscriptionTokens(
-        refreshToken: String,
-    ): OpenAiLoginResult<OpenAiSubscriptionTokenRefresh> = error("No credentials in Composer host tests.")
-}

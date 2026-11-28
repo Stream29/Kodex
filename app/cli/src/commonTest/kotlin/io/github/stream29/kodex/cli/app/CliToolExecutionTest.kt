@@ -2,9 +2,6 @@
 
 package io.github.stream29.kodex.cli.app
 
-import io.github.stream29.kodex.utils.mq.InMemoryMqBroker
-import io.github.stream29.kodex.utils.stream.InMemoryStreamService
-
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRecord
@@ -14,9 +11,9 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
-import io.github.stream29.kodex.app.test.withInMemoryBackendServices
+import io.github.stream29.kodex.app.faketest.fakeDefaultBackendSettings
+import io.github.stream29.kodex.app.faketest.withFakeBackendServices
 import io.github.stream29.kodex.cli.rpc.RpcServices
-import io.github.stream29.kodex.cli.settings.SessionTitleSettings
 import io.github.stream29.kodex.mcp.contract.McpAuthenticationState
 import io.github.stream29.kodex.mcp.contract.McpCatalogTool
 import io.github.stream29.kodex.mcp.contract.McpClientFailureReason
@@ -26,11 +23,8 @@ import io.github.stream29.kodex.mcp.contract.McpTransportKind
 import io.github.stream29.kodex.openai.CallToolResult
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.ModelInfo
-import io.github.stream29.kodex.openai.ModelsResponse
 import io.github.stream29.kodex.openai.OpenAiModelId
-import io.github.stream29.kodex.openai.OpenAiResult
 import io.github.stream29.kodex.openai.SearchResponse
-import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
 import io.github.stream29.kodex.rpc.client.RestoringRpcClient
 import io.github.stream29.kodex.rpc.contract.GlobalRpc
 import io.github.stream29.kodex.rpc.contract.AgentRuntimeRpc
@@ -43,7 +37,6 @@ import io.github.stream29.kodex.rpc.models.SessionSpawnResult
 import io.github.stream29.kodex.rpc.models.SubagentSpawnRequest
 import io.github.stream29.kodex.rpc.models.SubagentSpawnResult
 import io.github.stream29.kodex.rpc.models.SubagentSpawnStage
-import io.github.stream29.kodex.rpc.server.defaultBackendSettings
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputQuestion
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputAnswer
@@ -88,12 +81,9 @@ val cliToolExecutionTest by testSuite(compartment = { TestCompartment.RealTime }
         val fs = SystemCoroutineFileSystem
         try {
             fs.createDirectories(root)
-            withInMemoryBackendServices(
-                root, Path(root, "codex"), Path(root, "agents"),
-                defaults = defaultBackendSettings().copy(sessionTitle = SessionTitleSettings(false)),
-                createClient = { mockOpenAiClient { createResponse { flow { awaitCancellation() } } } },
-                broker = InMemoryMqBroker(),
-                streamService = InMemoryStreamService(),
+            withFakeBackendServices(
+                home = root,
+                response = { awaitCancellation() },
             ) { backend ->
                 val response = backend.global.spawnSession(SessionSpawnRequest(root.toString()))
                 val created = assertIs<SessionSpawnResult.Created>(response, response.toString())
@@ -153,12 +143,8 @@ val cliToolExecutionTest by testSuite(compartment = { TestCompartment.RealTime }
         val fs = SystemCoroutineFileSystem
         try {
             fs.createDirectories(root)
-            withInMemoryBackendServices(
-                root, Path(root, "codex"), Path(root, "agents"),
-                defaults = defaultBackendSettings().copy(sessionTitle = SessionTitleSettings(false)),
-                createClient = { mockOpenAiClient() },
-                broker = InMemoryMqBroker(),
-                streamService = InMemoryStreamService(),
+            withFakeBackendServices(
+                home = root,
             ) { backend ->
                 suspend fun newSession() = assertIs<SessionSpawnResult.Created>(
                     backend.global.spawnSession(SessionSpawnRequest(root.toString())),
@@ -212,11 +198,9 @@ val cliToolExecutionTest by testSuite(compartment = { TestCompartment.RealTime }
         val fs = SystemCoroutineFileSystem
         val unrelatedDirectory = Path(root, "unrelated-directory")
         try {
-            withInMemoryBackendServices(root, Path(root, "codex"), Path(root, "agents"),
-                defaults = defaultBackendSettings().copy(sessionTitle = SessionTitleSettings(false)),
-                createClient = { mockOpenAiClient { createResponse { flow { awaitCancellation() } } } },
-                broker = InMemoryMqBroker(),
-                streamService = InMemoryStreamService(),
+            withFakeBackendServices(
+                home = root,
+                response = { awaitCancellation() },
             ) { backend ->
                 fs.createDirectories(unrelatedDirectory)
                 val runtime = object : AgentRuntimeRpc by backend.runtime {
@@ -391,18 +375,10 @@ val cliToolExecutionTest by testSuite(compartment = { TestCompartment.RealTime }
     test("dynamic MCP tool invocation reuses a single RPC connection across discovery and execution") {
         val config = CloudBackendConfig("https://kodex.example.test", "test-device-token")
         val root = Path(SystemTemporaryDirectory, "kodex-cli-single-conn-${Random.nextLong()}")
-        val client = mockOpenAiClient {
-            listModels { OpenAiResult.Success(ModelsResponse(emptyList())) }
-        }
         try {
-            withInMemoryBackendServices(
+            withFakeBackendServices(
                 home = root,
-                codexHome = Path(root, "codex"),
-                agentsHome = Path(root, "agents"),
-                defaults = defaultBackendSettings().copy(sessionTitle = SessionTitleSettings(false)),
-                createClient = { client },
-                broker = InMemoryMqBroker(),
-                streamService = InMemoryStreamService(),
+                models = emptyList(),
             ) { backend ->
                 var opened = 0
                 var closed = 0
@@ -507,9 +483,6 @@ val cliToolExecutionTest by testSuite(compartment = { TestCompartment.RealTime }
     test("unknown top-level commands treat target as MCP, wait through cold Connecting, and report actionable diagnostics") {
         val config = CloudBackendConfig("https://kodex.example.test", "test-device-token")
         val root = Path(SystemTemporaryDirectory, "kodex-cli-mcp-diag-${Random.nextLong()}")
-        val client = mockOpenAiClient {
-            listModels { OpenAiResult.Success(ModelsResponse(emptyList())) }
-        }
         fun serverState(
             name: String,
             enabled: Boolean = true,
@@ -542,14 +515,9 @@ val cliToolExecutionTest by testSuite(compartment = { TestCompartment.RealTime }
             assertContains(backendErrors.single(), "Backend startup failed in test.")
             assertFalse(backendErrors.single().contains("got unexpected extra arguments"))
 
-            withInMemoryBackendServices(
+            withFakeBackendServices(
                 home = root,
-                codexHome = Path(root, "codex"),
-                agentsHome = Path(root, "agents"),
-                defaults = defaultBackendSettings().copy(sessionTitle = SessionTitleSettings(false)),
-                createClient = { client },
-                broker = InMemoryMqBroker(),
-                streamService = InMemoryStreamService(),
+                models = emptyList(),
             ) { backend ->
                 withInMemoryRpc(backend::register) { baseRaw ->
                     val baseServices = RpcServices(RestoringRpcClient(baseRaw))
@@ -692,44 +660,30 @@ val cliToolExecutionTest by testSuite(compartment = { TestCompartment.RealTime }
 
     test("flat CLI tool commands execute end-to-end against RPC services using KODEX_AGENT_ID and --agent") {
         val root = Path(SystemTemporaryDirectory, "kodex-cli-tool-e2e-${Random.nextLong()}")
-        val client = mockOpenAiClient {
-            listModels {
-                OpenAiResult.Success(
-                    ModelsResponse(
-                        listOf(
-                            ModelInfo(
-                                slug = OpenAiModelId("test-model"),
-                                displayName = "Test Model",
-                                contextWindow = 100_000,
-                                maxContextWindow = 100_000,
-                            ),
-                        ),
+        try {
+            withFakeBackendServices(
+                home = root,
+                defaults = fakeDefaultBackendSettings(OpenAiModelId("gpt-6-astra")),
+                models = listOf(
+                    ModelInfo(
+                        slug = OpenAiModelId("gpt-6-astra"),
+                        displayName = "GPT-6-Astra",
+                        contextWindow = 272_000L,
+                        maxContextWindow = 872_000L,
                     ),
-                )
-            }
-            search { request ->
-                OpenAiResult.Success(
+                    ModelInfo(
+                        slug = OpenAiModelId("test-model"),
+                        displayName = "Test Model",
+                        contextWindow = 100_000L,
+                        maxContextWindow = 100_000L,
+                    ),
+                ),
+                search = { commands ->
                     SearchResponse(
                         encryptedOutput = "opaque-side-channel-ciphertext",
-                        output = "Result for ${request.commands?.searchQuery?.single()?.q}",
-                    ),
-                )
-            }
-        }
-        try {
-            withInMemoryBackendServices(
-                home = root,
-                codexHome = Path(root, "codex"),
-                agentsHome = Path(root, "agents"),
-                defaults = defaultBackendSettings().let {
-                    it.copy(
-                        sessionTitle = SessionTitleSettings(false),
-                        newSession = it.newSession.copy(model = OpenAiModelId("gpt-6-astra")),
+                        output = "Result for ${commands.searchQuery?.single()?.q}",
                     )
                 },
-                createClient = { client },
-                broker = InMemoryMqBroker(),
-                streamService = InMemoryStreamService(),
             ) { backend ->
                 withInMemoryRpc(backend::register) { raw ->
                     val services = RpcServices(RestoringRpcClient(raw))

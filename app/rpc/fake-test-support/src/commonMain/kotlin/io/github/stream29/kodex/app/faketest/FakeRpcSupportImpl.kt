@@ -1,0 +1,1066 @@
+@file:Suppress("EXPECT_ACTUAL_CLASSIFIERS_ARE_IN_BETA_WARNING")
+@file:OptIn(kotlin.time.ExperimentalTime::class)
+
+package io.github.stream29.kodex.app.faketest
+
+import io.github.stream29.kodex.agentcontext.contract.AgentContextSourceSettings
+import io.github.stream29.kodex.agentcontext.contract.ContextPathComparison
+import io.github.stream29.kodex.agentcontext.contract.ContextPathEvaluation
+import io.github.stream29.kodex.agentschedule.contract.ScheduleRecord
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserAnswer
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSnapshot
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexCommit
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAskUserEvent
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
+import io.github.stream29.kodex.agentstorage.contract.ext.initialize
+import io.github.stream29.kodex.agentstorage.contract.getSettingsAtOrNull
+import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
+import io.github.stream29.kodex.app.session.contract.NewSessionViewModel
+import io.github.stream29.kodex.app.session.contract.NewSessionViewModelArguments
+import io.github.stream29.kodex.app.session.contract.PersistedSessionViewModel
+import io.github.stream29.kodex.app.session.contract.PersistedSessionViewModelRegistry
+import io.github.stream29.kodex.app.sessioncatalog.contract.SessionCatalogEntry
+import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupPage
+import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupSummary
+import io.github.stream29.kodex.app.settings.contract.SettingsAccountUsageState
+import io.github.stream29.kodex.app.settings.contract.SettingsAuthenticationState
+import io.github.stream29.kodex.cli.app.KodexApplication
+import io.github.stream29.kodex.cli.app.withFrontendApplication
+import io.github.stream29.kodex.cli.newsession.DefaultNewSessionViewModelFactory
+import io.github.stream29.kodex.cli.rpc.RpcGlobalSettings
+import io.github.stream29.kodex.cli.rpc.RpcServices
+import io.github.stream29.kodex.cli.rpc.RpcSessionViews
+import io.github.stream29.kodex.cli.settings.KodexAuthSource
+import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
+import io.github.stream29.kodex.cli.settings.SessionTitleSettings
+import io.github.stream29.kodex.mcp.contract.McpCatalogTool
+import io.github.stream29.kodex.mcp.contract.McpCodexImportCandidate
+import io.github.stream29.kodex.mcp.contract.McpManagedServerState
+import io.github.stream29.kodex.openai.CallToolResult
+import io.github.stream29.kodex.openai.ContentItem
+import io.github.stream29.kodex.openai.MessageRole
+import io.github.stream29.kodex.openai.ModelInfo
+import io.github.stream29.kodex.openai.OpenAiAuthState
+import io.github.stream29.kodex.openai.OpenAiModelId
+import io.github.stream29.kodex.openai.Reasoning
+import io.github.stream29.kodex.openai.Response
+import io.github.stream29.kodex.openai.ResponseItem
+import io.github.stream29.kodex.openai.ResponseItemId
+import io.github.stream29.kodex.openai.ResponsesStreamEvent
+import io.github.stream29.kodex.openai.SearchCommands
+import io.github.stream29.kodex.openai.SearchResponse
+import io.github.stream29.kodex.openai.accountusage.CodexRateLimitResetOutcome
+import io.github.stream29.kodex.rpc.client.RestoringRpcClient
+import io.github.stream29.kodex.rpc.contract.AgentRuntimeRpc
+import io.github.stream29.kodex.rpc.contract.GlobalRpc
+import io.github.stream29.kodex.rpc.inmemory.withInMemoryRpc
+import io.github.stream29.kodex.rpc.local.BackendConnectionState
+import io.github.stream29.kodex.rpc.local.FrontendRpcConnection
+import io.github.stream29.kodex.rpc.models.AgentSqlDiagnostic
+import io.github.stream29.kodex.rpc.models.AgentSqlError
+import io.github.stream29.kodex.rpc.models.AgentSqlQueryResult
+import io.github.stream29.kodex.rpc.models.AgentSqlSchemaResult
+import io.github.stream29.kodex.rpc.models.AgentStateValue
+import io.github.stream29.kodex.rpc.models.BackendChildDirectory
+import io.github.stream29.kodex.rpc.models.BackendSettings
+import io.github.stream29.kodex.rpc.models.CliFrontendSettings
+import io.github.stream29.kodex.rpc.models.ContextPathQuery
+import io.github.stream29.kodex.rpc.models.DirectoryListResult
+import io.github.stream29.kodex.rpc.models.DirectoryQuery
+import io.github.stream29.kodex.rpc.models.DirectoryQueryFailure
+import io.github.stream29.kodex.rpc.models.DirectoryValidationResult
+import io.github.stream29.kodex.rpc.models.FrontendErrorAdmission
+import io.github.stream29.kodex.rpc.models.GeneratedImageArtifact
+import io.github.stream29.kodex.rpc.models.ImageGenToolArguments
+import io.github.stream29.kodex.rpc.models.OAuthLoginEvent
+import io.github.stream29.kodex.rpc.models.OAuthTarget
+import io.github.stream29.kodex.rpc.models.SessionSpawnRejection
+import io.github.stream29.kodex.rpc.models.SessionSpawnRequest
+import io.github.stream29.kodex.rpc.models.SessionSpawnResult
+import io.github.stream29.kodex.rpc.models.ShellSessionState
+import io.github.stream29.kodex.rpc.models.SubagentSpawnRejection
+import io.github.stream29.kodex.rpc.models.SubagentSpawnRequest
+import io.github.stream29.kodex.rpc.models.SubagentSpawnResult
+import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
+import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
+import io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSystem
+import io.github.stream29.kodex.utils.rpcexception.AgentCompleted
+import io.github.stream29.kodex.utils.rpcexception.AgentNotActive
+import io.github.stream29.kodex.utils.rpcexception.AgentNotFound
+import io.github.stream29.kodex.utils.rpcexception.AskAnswerRejected
+import io.github.stream29.kodex.utils.rpcexception.CacheNonceMismatch
+import io.github.stream29.kodex.utils.rpcexception.NoMatchException
+import io.github.stream29.kodex.utils.rpcexception.SessionNotFound
+import io.github.stream29.kodex.utils.rpcexception.ShellSessionNotRegistered
+import io.github.stream29.kodex.utils.shellclient.Shell
+import io.github.stream29.kodex.utils.shellclient.ShellType
+import io.github.stream29.kodex.utils.shellclient.StdoutSlice
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.FlowCollector
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import kotlinx.io.files.Path
+import kotlinx.io.files.SystemTemporaryDirectory
+import kotlinx.rpc.RpcClient
+import kotlinx.rpc.RpcServer
+import kotlinx.rpc.registerService
+import kotlinx.serialization.json.JsonObject
+import kotlin.random.Random
+import kotlin.time.Clock
+import kotlin.time.Instant
+
+public actual fun fakeDefaultBackendSettings(model: OpenAiModelId): BackendSettings = BackendSettings(
+    authSource = KodexAuthSource.Kodex,
+    shell = Shell(ShellType.Bash, Path("/bin/bash")),
+    contextSources = AgentContextSourceSettings(),
+    newSession = KodexNewSessionSettings(model = model),
+    sessionTitle = SessionTitleSettings(enabled = false),
+    mcpServers = emptyMap(),
+)
+
+public actual fun fakeTestSettings(name: String, cwd: Path): KodexAgentSettings =
+    KodexAgentSettings(model = OpenAiModelId("test-model"), cwd = cwd, name = name)
+
+public actual suspend fun FlowCollector<ResponsesStreamEvent>.fakeTestAnswer() {
+    emit(
+        ResponsesStreamEvent.OutputItemDone(
+            0,
+            ResponseItem.Message(
+                id = ResponseItemId("answer"),
+                role = MessageRole.Assistant,
+                content = listOf(ContentItem.OutputText("test answer")),
+            ),
+        ),
+    )
+    emit(ResponsesStreamEvent.Completed(Response(id = "response", endTurn = true)))
+}
+
+public actual suspend fun fakeDeleteTestDirectory(path: Path) {
+    val metadata = SystemCoroutineFileSystem.metadataOrNull(path) ?: return
+    if (metadata.isDirectory) SystemCoroutineFileSystem.list(path).forEach { fakeDeleteTestDirectory(it) }
+    SystemCoroutineFileSystem.delete(path, mustExist = false)
+}
+
+private class FakeAgent(
+    val agentId: AgentId,
+    val rootAgentId: AgentId,
+    val parentAgentId: AgentId?,
+    val invocationId: String,
+    val storage: InMemoryKodexAgentStorage,
+    val createdAt: Instant,
+) {
+    val turnMutex = Mutex()
+    var archived: Boolean = false
+    var completed: Boolean = false
+    var updatedAt: Instant = createdAt
+    val state = MutableStateFlow<AgentStateValue>(AgentStateValue.Empty)
+    val running = MutableStateFlow(false)
+    val pendingSteer = MutableStateFlow<List<AgentCommit.Steerable>>(emptyList())
+    val shellSessions = MutableStateFlow<Map<Int, ShellSessionState>>(emptyMap())
+    var turnJob: Job? = null
+    var responseJob: Job? = null
+    var nextAskId: Int = 1
+}
+
+public actual class FakeBackendServices internal constructor(
+    private val scope: CoroutineScope,
+    defaults: BackendSettings,
+    models: List<ModelInfo>,
+    private val response: suspend FlowCollector<ResponsesStreamEvent>.() -> Unit,
+    private val search: suspend (SearchCommands) -> SearchResponse,
+) {
+    private val mutex = Mutex()
+    private var nextAgentId = 1
+    private var nextScheduleId = 1L
+    private val agents = linkedMapOf<AgentId, FakeAgent>()
+    private val schedules = linkedMapOf<Long, ScheduleRecord>()
+
+    private val backendSettings = MutableStateFlow(defaults)
+    private val frontendSettings = MutableStateFlow(CliFrontendSettings())
+    private val modelsFlow = MutableStateFlow(models)
+    private val authFlow = MutableStateFlow<SettingsAuthenticationState>(
+        SettingsAuthenticationState.Unavailable(OpenAiAuthState.Unavailable.CredentialsNotFound),
+    )
+    private val usageFlow = MutableStateFlow<SettingsAccountUsageState>(SettingsAccountUsageState.Unavailable)
+    private val mcpFlow = MutableStateFlow<List<McpManagedServerState>>(emptyList())
+    private val groupsNonce = MutableStateFlow(1L)
+
+    public actual val global: GlobalRpc = FakeGlobalRpc()
+    public actual val runtime: AgentRuntimeRpc = FakeAgentRuntimeRpc()
+
+    public actual fun register(server: RpcServer) {
+        server.registerService(GlobalRpc::class) { global }
+        server.registerService(AgentRuntimeRpc::class) { runtime }
+    }
+
+    public actual suspend fun seedHistory(
+        cwd: Path,
+        name: String,
+        events: Map<Int, IndexCommit>,
+    ): AgentId = mutex.withLock {
+        val id = AgentId(nextAgentId++)
+        val storage = InMemoryKodexAgentStorage.empty(id)
+        val now = Clock.System.now()
+        storage.initialize(fakeTestSettings(name, cwd))
+        events.entries.sortedBy { it.key }.forEach { (at, event) ->
+            while (storage.latestIndex() + 1 < at) {
+                storage.commit(listOf(UnstableSnapshot(emptyList())))
+            }
+            val committed = storage.commit(listOf(event))
+            check(committed == at) { "Expected event to commit at $at, but committed at $committed." }
+        }
+        val agent = FakeAgent(id, id, null, "inv-${id.value}", storage, now)
+        agent.state.value = deriveState(storage)
+        agents[id] = agent
+        groupsNonce.update { it + 1L }
+        id
+    }
+
+    internal suspend fun shutdown() {
+        val all = mutex.withLock { agents.values.toList() }
+        all.forEach { it.turnJob?.cancelAndJoin() }
+    }
+
+    private suspend fun deriveState(storage: InMemoryKodexAgentStorage): AgentStateValue {
+        val latest = storage.latestIndex()
+        if (latest <= 0) return AgentStateValue.Empty
+        val last = storage.getLastCommitsIn(1..latest, AgentCommitType.IndexTypes, 1).singleOrNull()?.commit
+        return when (last) {
+            is StableUserMessage -> AgentStateValue.UserMessage
+            is StableAssistantMessage -> AgentStateValue.AssistantMessage
+            else -> AgentStateValue.Empty
+        }
+    }
+
+    private suspend fun requireAgent(agentId: AgentId): FakeAgent =
+        mutex.withLock { agents[agentId] } ?: throw AgentNotFound()
+
+    private suspend fun requireRootAgent(agentId: AgentId): FakeAgent =
+        mutex.withLock { agents[agentId]?.takeIf { it.agentId == it.rootAgentId } } ?: throw SessionNotFound()
+
+    private suspend fun createRootLocked(settings: KodexAgentSettings): FakeAgent {
+        val id = AgentId(nextAgentId++)
+        val resolvedName = settings.name.ifBlank { "Session $id" }
+        val storage = InMemoryKodexAgentStorage(settings.copy(name = resolvedName), id)
+        val agent = FakeAgent(id, id, null, "inv-${id.value}", storage, Clock.System.now())
+        agents[id] = agent
+        groupsNonce.update { it + 1L }
+        return agent
+    }
+
+    private suspend fun startTurnIfIdle(agent: FakeAgent) {
+        agent.turnMutex.withLock {
+            if (agent.running.value) return
+            agent.running.value = true
+            agent.turnJob = scope.launch {
+                try {
+                    runTurnLoop(agent)
+                } finally {
+                    agent.running.value = false
+                }
+            }
+        }
+    }
+
+    private suspend fun runTurnLoop(agent: FakeAgent) {
+        while (true) {
+            val drained = agent.turnMutex.withLock {
+                val queued = agent.pendingSteer.value
+                if (queued.isNotEmpty()) {
+                    agent.pendingSteer.value = emptyList()
+                }
+                queued
+            }
+            for (commit in drained) {
+                agent.storage.commit(listOf(commit))
+                agent.updatedAt = Clock.System.now()
+            }
+            val currentResponse = scope.launch {
+                flow { response() }.collect { event ->
+                    if (event is ResponsesStreamEvent.OutputItemDone) {
+                        val msg = event.item as? ResponseItem.Message
+                        if (msg != null && msg.role == MessageRole.Assistant) {
+                            agent.storage.commit(listOf(StableAssistantMessage(msg.content)))
+                            agent.updatedAt = Clock.System.now()
+                            agent.state.value = AgentStateValue.AssistantMessage
+                        }
+                    }
+                }
+            }
+            agent.turnMutex.withLock { agent.responseJob = currentResponse }
+            try {
+                currentResponse.join()
+            } finally {
+                agent.turnMutex.withLock { if (agent.responseJob === currentResponse) agent.responseJob = null }
+            }
+            val moreSteer = agent.turnMutex.withLock { agent.pendingSteer.value.isNotEmpty() }
+            if (!moreSteer) break
+        }
+    }
+
+    private suspend fun catalogEntry(agent: FakeAgent): SessionCatalogEntry {
+        val latest = agent.storage.latestIndex()
+        val settings = if (latest >= 0) agent.storage.getSettingsAtOrNull(latest) else null
+        val name = settings?.name?.takeIf(String::isNotBlank)
+        return SessionCatalogEntry(
+            rootAgentId = agent.rootAgentId,
+            name = name,
+            createdAt = agent.createdAt,
+            updatedAt = agent.updatedAt,
+            archived = agent.archived,
+            running = agent.running.value,
+            isActive = true,
+        )
+    }
+
+    private inner class FakeGlobalRpc : GlobalRpc {
+        override suspend fun validateDirectory(query: DirectoryQuery): DirectoryValidationResult {
+            val raw = query.path.trim()
+            if (raw.isEmpty()) return DirectoryValidationResult.Failure(DirectoryQueryFailure.InvalidPath)
+            val resolved = resolvePath(raw, query.launchBaseDirectory)
+                ?: return DirectoryValidationResult.Failure(DirectoryQueryFailure.InvalidPath)
+            val meta = SystemCoroutineFileSystem.metadataOrNull(resolved)
+            if (meta?.isDirectory == true) return DirectoryValidationResult.Directory(resolved.toString())
+            val parent = resolved.parent?.takeIf { SystemCoroutineFileSystem.metadataOrNull(it)?.isDirectory == true }
+            return DirectoryValidationResult.Failure(DirectoryQueryFailure.NotDirectory, parent?.toString())
+        }
+
+        override suspend fun listDirectories(query: DirectoryQuery): DirectoryListResult {
+            val resolved = resolvePath(query.path.trim(), query.launchBaseDirectory)
+                ?: return DirectoryListResult.Failure(DirectoryQueryFailure.InvalidPath)
+            val meta = SystemCoroutineFileSystem.metadataOrNull(resolved)
+            if (meta?.isDirectory != true) return DirectoryListResult.Failure(DirectoryQueryFailure.NotDirectory)
+            val children = SystemCoroutineFileSystem.list(resolved)
+                .filter { SystemCoroutineFileSystem.metadataOrNull(it)?.isDirectory == true }
+                .sortedBy { it.name }
+                .map { BackendChildDirectory(it.toString(), it.name) }
+            return DirectoryListResult.Directories(
+                directory = resolved.toString(),
+                parentDirectory = resolved.parent?.toString(),
+                children = children,
+            )
+        }
+
+        override suspend fun evaluateContextPaths(query: ContextPathQuery): ContextPathEvaluation =
+            ContextPathEvaluation.Evaluated(
+                candidate = ContextPathComparison(query.candidate.trim().takeIf(String::isNotEmpty), false),
+                originalPaths = query.originalPaths.map { ContextPathComparison(it.trim().takeIf(String::isNotEmpty), false) },
+            )
+
+        override suspend fun getFrontendSettings(): CliFrontendSettings = frontendSettings.value
+        override fun getFrontendSettingsFlow(): Flow<CliFrontendSettings> = frontendSettings.asStateFlow()
+        override suspend fun compareAndSetFrontendSettings(
+            expect: CliFrontendSettings,
+            update: CliFrontendSettings,
+        ): Boolean = frontendSettings.compareAndSet(expect, update)
+
+        override suspend fun getSettings(): BackendSettings = backendSettings.value
+        override fun getSettingsFlow(): Flow<BackendSettings> = backendSettings.asStateFlow()
+        override suspend fun compareAndSetSettings(expect: BackendSettings, update: BackendSettings): Boolean =
+            backendSettings.compareAndSet(expect, update)
+
+        override suspend fun getModels(): List<ModelInfo> = modelsFlow.value
+        override fun getModelsFlow(): Flow<List<ModelInfo>> = modelsFlow.asStateFlow()
+        override suspend fun getAuthentication(): SettingsAuthenticationState = authFlow.value
+        override fun getAuthenticationFlow(): Flow<SettingsAuthenticationState> = authFlow.asStateFlow()
+        override suspend fun getAccountUsage(): SettingsAccountUsageState = usageFlow.value
+        override fun getAccountUsageFlow(): Flow<SettingsAccountUsageState> = usageFlow.asStateFlow()
+        override suspend fun refreshAccountUsage() = Unit
+        override suspend fun consumeUsageReset(creditId: String): CodexRateLimitResetOutcome =
+            error("FakeBackendServices does not support usage reset.")
+
+        override fun startOAuthLogin(target: OAuthTarget): Flow<OAuthLoginEvent> = emptyFlow()
+        override suspend fun reportFrontendError(message: String?): FrontendErrorAdmission =
+            FrontendErrorAdmission.Admitted
+        override suspend fun cancelOAuthLogin(attemptId: Long) = Unit
+        override suspend fun removeAuthentication(source: KodexAuthSource) = Unit
+        override suspend fun getMcpServers(): List<McpManagedServerState> = mcpFlow.value
+        override fun getMcpServersFlow(): Flow<List<McpManagedServerState>> = mcpFlow.asStateFlow()
+        override suspend fun reconnectMcpServer(serverName: String) = Unit
+        override suspend fun logoutMcpServer(serverName: String) = Unit
+        override suspend fun getCodexMcpSettings(): List<McpCodexImportCandidate> = emptyList()
+
+        override suspend fun getSessionCatalog(includeArchived: Boolean): List<SessionCatalogEntry> {
+            val roots = mutex.withLock {
+                agents.values.filter { it.agentId == it.rootAgentId && (includeArchived || !it.archived) }
+            }
+            return roots.map { catalogEntry(it) }
+                .sortedWith(compareByDescending<SessionCatalogEntry> { it.updatedAt }.thenByDescending { it.rootAgentId })
+        }
+
+        override fun getSessionGroupsNonceFlow(): Flow<Long> = groupsNonce.asStateFlow()
+        override suspend fun listSessionGroups(): List<SessionGroupSummary> {
+            val roots = mutex.withLock { agents.values.filter { it.agentId == it.rootAgentId } }
+            val byCwd = linkedMapOf<String?, MutableList<FakeAgent>>()
+            for (agent in roots) {
+                val latest = agent.storage.latestIndex()
+                val cwd = if (latest >= 0) agent.storage.getSettingsAtOrNull(latest)?.cwd?.toString() else null
+                byCwd.getOrPut(cwd) { mutableListOf() }.add(agent)
+            }
+            return byCwd.entries.map { (cwd, group) ->
+                SessionGroupSummary(
+                    cwd = cwd,
+                    groupNonce = groupsNonce.value,
+                    latestUpdatedAt = group.maxOfOrNull { it.updatedAt },
+                    hasRunning = group.any { it.running.value },
+                    hasUnarchived = group.any { !it.archived },
+                )
+            }
+        }
+
+        override fun getSessionGroupNonceFlow(cwd: String?): Flow<Long> = groupsNonce.asStateFlow()
+        override suspend fun listSessionsInGroup(
+            cwd: String?,
+            includeArchived: Boolean,
+            limit: Int?,
+        ): SessionGroupPage {
+            val roots = mutex.withLock {
+                agents.values.filter { it.agentId == it.rootAgentId && (includeArchived || !it.archived) }
+            }.filter { agent ->
+                val latest = agent.storage.latestIndex()
+                val entryCwd = if (latest >= 0) agent.storage.getSettingsAtOrNull(latest)?.cwd?.toString() else null
+                entryCwd == cwd
+            }
+            val entries = roots.map { catalogEntry(it) }
+                .sortedWith(compareByDescending<SessionCatalogEntry> { it.updatedAt }.thenByDescending { it.rootAgentId })
+            val shown = if (limit != null && limit >= 0) entries.take(limit) else entries
+            return SessionGroupPage(cwd, groupsNonce.value, shown, (entries.size - shown.size).coerceAtLeast(0))
+        }
+
+        override suspend fun isRootAgent(agentId: AgentId): Boolean =
+            mutex.withLock { agents[agentId]?.let { it.agentId == it.rootAgentId } == true }
+
+        override suspend fun createSession(cwd: Path): AgentId = mutex.withLock {
+            val defaults = backendSettings.value.newSession
+            val settings = KodexAgentSettings(
+                model = defaults.model,
+                reasoning = Reasoning(effort = defaults.reasoningEffort),
+                serviceTier = defaults.serviceTier,
+                requestUserInputMode = defaults.requestUserInputMode,
+                cwd = cwd,
+            )
+            createRootLocked(settings).rootAgentId
+        }
+
+        override suspend fun spawnSession(request: SessionSpawnRequest): SessionSpawnResult = mutex.withLock {
+            val source = request.source
+            if (source != null) {
+                val owner = agents[source.agentId]
+                if (owner == null || owner.invocationId != source.invocationId) {
+                    return@withLock SessionSpawnResult.Rejected(SessionSpawnRejection.InvalidSource)
+                }
+            }
+            val dir = Path(request.workingDirectory ?: request.launchDirectory)
+            val defaults = backendSettings.value.newSession
+            val settings = KodexAgentSettings(
+                model = request.model ?: defaults.model,
+                reasoning = Reasoning(effort = request.reasoningEffort ?: defaults.reasoningEffort),
+                serviceTier = request.serviceTier ?: defaults.serviceTier,
+                requestUserInputMode = request.requestUserInputMode ?: defaults.requestUserInputMode,
+                cwd = dir,
+            )
+            val created = createRootLocked(settings)
+            SessionSpawnResult.Created(created.rootAgentId, created.invocationId)
+        }
+
+        override suspend fun queryAgentSql(sql: String): AgentSqlQueryResult =
+            AgentSqlQueryResult(
+                elapsedMillis = 0L,
+                error = AgentSqlDiagnostic(AgentSqlError.UNAVAILABLE, "Unavailable in fake backend"),
+            )
+
+        override suspend fun getAgentSqlSchema(): AgentSqlSchemaResult =
+            AgentSqlSchemaResult(
+                relations = emptyList(),
+                functions = emptyList(),
+                payloadPaths = emptyMap(),
+                examples = emptyList(),
+            )
+
+        override suspend fun createSchedule(
+            agentId: AgentId,
+            triggerAt: Instant,
+            cron: String?,
+            description: String,
+        ): ScheduleRecord = mutex.withLock {
+            if (agentId !in agents) throw AgentNotFound()
+            val record = ScheduleRecord(
+                scheduleId = nextScheduleId++,
+                agentId = agentId,
+                triggerAt = triggerAt,
+                cron = cron,
+                description = description,
+                createdAt = Clock.System.now(),
+            )
+            schedules[record.scheduleId] = record
+            record
+        }
+
+        override suspend fun listSchedules(agentId: AgentId): List<ScheduleRecord> = mutex.withLock {
+            schedules.values.filter { it.agentId == agentId }.sortedBy { it.triggerAt }
+        }
+
+        override suspend fun deleteSchedule(scheduleId: Long): Boolean = mutex.withLock {
+            schedules.remove(scheduleId) != null
+        }
+
+        override suspend fun listMcpTools(): List<McpCatalogTool> = emptyList()
+        override suspend fun callMcpTool(
+            serverName: String,
+            toolName: String,
+            arguments: JsonObject,
+        ): CallToolResult = error("No MCP server '$serverName' in fake backend.")
+
+        override suspend fun archiveSession(rootAgentId: AgentId) {
+            val root = requireRootAgent(rootAgentId)
+            root.archived = true
+            groupsNonce.update { it + 1L }
+        }
+
+        override suspend fun unarchiveSession(rootAgentId: AgentId) {
+            val root = requireRootAgent(rootAgentId)
+            root.archived = false
+            groupsNonce.update { it + 1L }
+        }
+
+        override suspend fun forkAgent(agentId: AgentId): AgentId {
+            val source = requireAgent(agentId)
+            val latest = source.storage.latestIndex()
+            val commits = if (latest >= 0) {
+                source.storage.getFirstCommitsIn(0..latest, AgentCommitType.All, Int.MAX_VALUE)
+            } else emptyList()
+            return mutex.withLock {
+                val id = AgentId(nextAgentId++)
+                val forkedStorage = InMemoryKodexAgentStorage.importCommits(id, commits)
+                val forked = FakeAgent(id, id, null, "inv-${id.value}", forkedStorage, Clock.System.now())
+                forked.state.value = deriveState(forkedStorage)
+                agents[id] = forked
+                groupsNonce.update { it + 1L }
+                id
+            }
+        }
+
+        override suspend fun forkAgentHistory(
+            agentId: AgentId,
+            untilExclusive: Int,
+            expectedCacheNonce: Long,
+        ): AgentId {
+            val source = requireAgent(agentId)
+            if (source.storage.cacheNonce() != expectedCacheNonce) throw CacheNonceMismatch()
+            val upper = (untilExclusive - 1).coerceAtLeast(0)
+            val commits = source.storage.getFirstCommitsIn(0..upper, AgentCommitType.All, Int.MAX_VALUE)
+            return mutex.withLock {
+                val id = AgentId(nextAgentId++)
+                val forkedStorage = InMemoryKodexAgentStorage.importCommits(id, commits)
+                val forked = FakeAgent(id, id, null, "inv-${id.value}", forkedStorage, Clock.System.now())
+                forked.state.value = deriveState(forkedStorage)
+                agents[id] = forked
+                groupsNonce.update { it + 1L }
+                id
+            }
+        }
+
+        override suspend fun deleteSession(rootAgentId: AgentId): Boolean {
+            val existing = mutex.withLock {
+                val agent = agents[rootAgentId] ?: return@withLock null
+                if (agent.agentId != agent.rootAgentId) throw SessionNotFound()
+                agents.remove(rootAgentId)
+            } ?: return false
+            existing.turnJob?.cancelAndJoin()
+            groupsNonce.update { it + 1L }
+            return true
+        }
+    }
+
+    private inner class FakeAgentRuntimeRpc : AgentRuntimeRpc {
+        override suspend fun spawnSubagent(request: SubagentSpawnRequest): SubagentSpawnResult {
+            if (request.message.isBlank()) return SubagentSpawnResult.Rejected(SubagentSpawnRejection.InvalidMessage)
+            val child = mutex.withLock {
+                val parent = agents[request.source.agentId]
+                if (parent == null || parent.invocationId != request.source.invocationId) {
+                    return@withLock null
+                }
+                val parentLatest = parent.storage.latestIndex()
+                val parentSettings = if (parentLatest >= 0) parent.storage.getSettingsAtOrNull(parentLatest) else null
+                val childId = AgentId(nextAgentId++)
+                val settings = (parentSettings ?: fakeTestSettings(request.name)).copy(
+                    name = request.name,
+                    model = request.model ?: parentSettings?.model ?: backendSettings.value.newSession.model,
+                    reasoning = Reasoning(
+                        effort = request.reasoningEffort ?: parentSettings?.reasoning?.effort
+                            ?: backendSettings.value.newSession.reasoningEffort,
+                    ),
+                    cwd = request.workingDirectory?.let(::Path) ?: parentSettings?.cwd ?: Path("."),
+                )
+                val storage = InMemoryKodexAgentStorage(settings, childId)
+                storage.commit(listOf(StableUserMessage(listOf(ContentItem.InputText(request.message)))))
+                val created = FakeAgent(childId, parent.rootAgentId, parent.agentId, "inv-${childId.value}", storage, Clock.System.now())
+                created.state.value = AgentStateValue.UserMessage
+                agents[childId] = created
+                created
+            } ?: return SubagentSpawnResult.Rejected(SubagentSpawnRejection.InvalidSource)
+            startTurnIfIdle(child)
+            return SubagentSpawnResult.Created(child.rootAgentId, child.parentAgentId!!, child.agentId)
+        }
+
+        override suspend fun completeAgent(agentId: AgentId, expectedInvocationId: String?) {
+            val agent = requireAgent(agentId)
+            if (expectedInvocationId != null && agent.invocationId != expectedInvocationId) {
+                throw AgentNotActive()
+            }
+            if (agent.agentId == agent.rootAgentId) {
+                agent.archived = true
+                groupsNonce.update { it + 1L }
+            } else {
+                agent.completed = true
+            }
+        }
+
+        override suspend fun keepAgentAlive(agentId: AgentId) {
+            requireAgent(agentId)
+        }
+
+        override suspend fun getCacheNonce(agentId: AgentId): Long = requireAgent(agentId).storage.cacheNonce()
+        override fun getCacheNonceFlow(agentId: AgentId): Flow<Long> = flow {
+            val agent = requireAgent(agentId)
+            agent.storage.cacheNonce.collect { emit(it) }
+        }
+
+        override suspend fun getLatestIndex(agentId: AgentId): Int = requireAgent(agentId).storage.latestIndex()
+        override fun getLatestIndexFlow(agentId: AgentId): Flow<Int> = flow {
+            val agent = requireAgent(agentId)
+            agent.storage.latestIndexFlow.collect { emit(it) }
+        }
+
+        override suspend fun countCommitsIn(
+            agentId: AgentId,
+            cacheNonce: Long,
+            fromInclusive: Int,
+            toInclusive: Int,
+            types: Set<AgentCommitType>,
+        ): Int {
+            val agent = requireAgent(agentId)
+            if (agent.storage.cacheNonce() != cacheNonce) throw CacheNonceMismatch()
+            return agent.storage.countCommitsIn(fromInclusive..toInclusive, types)
+        }
+
+        override suspend fun getFirstCommitsIn(
+            agentId: AgentId,
+            cacheNonce: Long,
+            fromInclusive: Int,
+            toInclusive: Int,
+            types: Set<AgentCommitType>,
+            limit: Int,
+        ): List<IndexedAgentCommit> {
+            val agent = requireAgent(agentId)
+            if (agent.storage.cacheNonce() != cacheNonce) throw CacheNonceMismatch()
+            return agent.storage.getFirstCommitsIn(fromInclusive..toInclusive, types, limit)
+        }
+
+        override suspend fun getLastCommitsIn(
+            agentId: AgentId,
+            cacheNonce: Long,
+            fromInclusive: Int,
+            toInclusive: Int,
+            types: Set<AgentCommitType>,
+            limit: Int,
+        ): List<IndexedAgentCommit> {
+            val agent = requireAgent(agentId)
+            if (agent.storage.cacheNonce() != cacheNonce) throw CacheNonceMismatch()
+            return agent.storage.getLastCommitsIn(fromInclusive..toInclusive, types, limit)
+        }
+
+        override suspend fun compareAndSetSettings(
+            agentId: AgentId,
+            expect: KodexAgentSettings,
+            update: KodexAgentSettings,
+        ): Boolean {
+            val agent = requireAgent(agentId)
+            val latest = agent.storage.latestIndex()
+            val current = if (latest >= 0) agent.storage.getSettingsAtOrNull(latest) else null
+            if (current != expect) return false
+            if (current != update) {
+                agent.storage.commit(listOf(update))
+                agent.updatedAt = Clock.System.now()
+                groupsNonce.update { it + 1L }
+            }
+            return true
+        }
+
+        override suspend fun getState(agentId: AgentId): AgentStateValue = requireAgent(agentId).state.value
+        override fun getStateFlow(agentId: AgentId): Flow<AgentStateValue> = flow {
+            val agent = requireAgent(agentId)
+            agent.state.collect { emit(it) }
+        }
+
+        override fun currentFlow(agentId: AgentId, nonce: Long): Flow<ResponsesStreamEvent> = flow {
+            throw NoMatchException()
+        }
+
+        override suspend fun submit(
+            agentId: AgentId,
+            content: List<ContentItem>,
+            expectedInvocationId: String?,
+        ) {
+            val agent = requireAgent(agentId)
+            if (agent.completed) throw AgentCompleted()
+            if (expectedInvocationId != null && agent.invocationId != expectedInvocationId) {
+                throw AgentNotActive()
+            }
+            val message = StableUserMessage(content)
+            val shouldStart = agent.turnMutex.withLock {
+                if (agent.running.value) {
+                    agent.pendingSteer.update { it + message }
+                    agent.responseJob?.cancel()
+                    false
+                } else {
+                    agent.storage.commit(listOf(message))
+                    agent.updatedAt = Clock.System.now()
+                    agent.state.value = AgentStateValue.UserMessage
+                    true
+                }
+            }
+            if (shouldStart) startTurnIfIdle(agent)
+        }
+
+        override suspend fun submitAskUserAnswer(
+            agentId: AgentId,
+            askId: AskId,
+            response: RequestUserInputResponse,
+        ) {
+            val agent = requireAgent(agentId)
+            val latest = agent.storage.latestIndex()
+            val snapshot = if (latest >= 0) {
+                agent.storage.getLastCommitsIn(0..latest, setOf(AgentCommitType.AskUserSnapshot), 1)
+                    .singleOrNull()?.commit as? AskUserSnapshot
+            } else null
+            val existing = snapshot?.entries?.firstOrNull { it.askId == askId }
+                ?: throw AskAnswerRejected(alreadyAnswered = false)
+            if (existing.answer != null) throw AskAnswerRejected(alreadyAnswered = true)
+            val answeredAt = Clock.System.now()
+            val updatedEntries = snapshot.entries.map {
+                if (it.askId == askId) it.copy(answer = AskUserAnswer(response, answeredAt)) else it
+            }
+            agent.storage.commit(
+                listOf(
+                    AskUserSnapshot(updatedEntries),
+                    StableAskUserEvent(askId, existing.questions, response),
+                ),
+            )
+            agent.updatedAt = answeredAt
+        }
+
+        override suspend fun getPendingSteer(agentId: AgentId): List<AgentCommit.Steerable> =
+            requireAgent(agentId).pendingSteer.value
+
+        override fun getPendingSteerFlow(agentId: AgentId): Flow<List<AgentCommit.Steerable>> = flow {
+            val agent = requireAgent(agentId)
+            agent.pendingSteer.collect { emit(it) }
+        }
+
+        override suspend fun createAskUser(agentId: AgentId, arguments: RequestUserInputArgs): AskUserEntry {
+            val agent = requireAgent(agentId)
+            val latest = agent.storage.latestIndex()
+            val existing = if (latest >= 0) {
+                (agent.storage.getLastCommitsIn(0..latest, setOf(AgentCommitType.AskUserSnapshot), 1)
+                    .singleOrNull()?.commit as? AskUserSnapshot)?.entries.orEmpty()
+            } else emptyList()
+            val now = Clock.System.now()
+            val entry = AskUserEntry(
+                askId = AskId(agent.nextAskId++),
+                questions = arguments,
+                answer = null,
+                createdAt = now,
+            )
+            agent.storage.commit(listOf(AskUserSnapshot(existing + entry)))
+            agent.updatedAt = now
+            return entry
+        }
+
+        override suspend fun runWebSearch(agentId: AgentId, commands: SearchCommands): SearchResponse {
+            requireAgent(agentId)
+            return search(commands)
+        }
+
+        override suspend fun generateImage(
+            agentId: AgentId,
+            arguments: ImageGenToolArguments,
+        ): GeneratedImageArtifact = error("FakeBackendServices does not support image generation.")
+
+        override suspend fun resume(agentId: AgentId) {
+            val agent = requireAgent(agentId)
+            if (agent.completed) throw AgentCompleted()
+            startTurnIfIdle(agent)
+            agent.turnJob?.join()
+        }
+
+        override suspend fun requestResume(agentId: AgentId): Boolean {
+            val agent = requireAgent(agentId)
+            if (agent.completed) throw AgentCompleted()
+            if (agent.running.value) return false
+            startTurnIfIdle(agent)
+            return true
+        }
+
+        override suspend fun forcedCompact(agentId: AgentId): Int = requireAgent(agentId).storage.latestIndex()
+        override suspend fun clearPending(agentId: AgentId): Int = requireAgent(agentId).storage.latestIndex()
+
+        override suspend fun revertHistory(
+            agentId: AgentId,
+            untilExclusive: Int,
+            expectedCacheNonce: Long,
+        ) {
+            val agent = requireAgent(agentId)
+            if (agent.storage.cacheNonce() != expectedCacheNonce) throw CacheNonceMismatch()
+            agent.storage.revert(untilExclusive)
+            agent.pendingSteer.value = emptyList()
+            agent.state.value = deriveState(agent.storage)
+            agent.updatedAt = Clock.System.now()
+        }
+
+        override suspend fun getShellSessions(agentId: AgentId): Map<Int, ShellSessionState> =
+            requireAgent(agentId).shellSessions.value
+
+        override fun getShellSessionsFlow(agentId: AgentId): Flow<Map<Int, ShellSessionState>> = flow {
+            val agent = requireAgent(agentId)
+            agent.shellSessions.collect { emit(it) }
+        }
+
+        override suspend fun readShellSessionOutput(
+            agentId: AgentId,
+            shellSessionId: Int,
+            offset: ULong,
+            limit: UInt,
+            expectedRegistrationNonce: String?,
+        ): StdoutSlice = throw ShellSessionNotRegistered()
+
+        override suspend fun writeShellSessionStdin(
+            agentId: AgentId,
+            shellSessionId: Int,
+            chars: String,
+            closeInput: Boolean,
+        ) = throw ShellSessionNotRegistered()
+
+        override suspend fun closeShellSession(
+            agentId: AgentId,
+            shellSessionId: Int,
+            expectedRegistrationNonce: String?,
+        ) = throw ShellSessionNotRegistered()
+
+        override suspend fun getRunningTurn(agentId: AgentId): Boolean = requireAgent(agentId).running.value
+        override fun getRunningTurnFlow(agentId: AgentId): Flow<Boolean> = flow {
+            val agent = requireAgent(agentId)
+            agent.running.collect { emit(it) }
+        }
+
+        override suspend fun cancelRunningTurn(agentId: AgentId) {
+            val agent = requireAgent(agentId)
+            val job = agent.turnMutex.withLock { agent.turnJob }
+            job?.cancelAndJoin()
+        }
+    }
+
+    private suspend fun resolvePath(raw: String, launchBase: String): Path? {
+        val candidate = if (raw.startsWith("/")) Path(raw) else Path(Path(launchBase), raw)
+        return runCatching { SystemCoroutineFileSystem.resolve(candidate) }.getOrElse { candidate }
+    }
+}
+
+public actual suspend fun <R> withFakeBackendServices(
+    home: Path,
+    defaults: BackendSettings,
+    models: List<ModelInfo>,
+    response: suspend FlowCollector<ResponsesStreamEvent>.() -> Unit,
+    search: suspend (SearchCommands) -> SearchResponse,
+    seed: suspend CoroutineScope.(FakeBackendServices) -> Unit,
+    block: suspend CoroutineScope.(FakeBackendServices) -> R,
+): R = coroutineScope {
+    val backendJob = SupervisorJob(coroutineContext[Job])
+    val backendScope = CoroutineScope(coroutineContext + backendJob)
+    val backend = FakeBackendServices(backendScope, defaults, models, response, search)
+    try {
+        seed(backend)
+        block(backend)
+    } finally {
+        withContext(NonCancellable) {
+            backend.shutdown()
+            backendJob.cancelAndJoin()
+        }
+    }
+}
+
+public actual class FakeRpcFrontendFixture internal constructor(
+    actual override val coroutineContext: kotlin.coroutines.CoroutineContext,
+    public actual val root: Path,
+    public actual val services: RpcServices,
+    public actual val views: RpcSessionViews,
+    public actual val global: RpcGlobalSettings,
+    public actual val sessions: PersistedSessionViewModelRegistry,
+    public actual val drafts: DefaultNewSessionViewModelFactory,
+    public actual val models: StateFlow<List<ModelInfo>>,
+    public actual val failures: StateFlow<List<Throwable>>,
+    private val finish: CompletableDeferred<Unit>,
+) : CoroutineScope {
+    internal lateinit var completion: Deferred<Unit>
+
+    public actual suspend fun create(name: String): PersistedSessionViewModel {
+        val session = sessions.open(services.global.createSession(root))
+        session.rename(name)
+        session.settings.first { it.name == name }
+        return session
+    }
+
+    public actual fun draft(): NewSessionViewModel =
+        drafts.create(NewSessionViewModelArguments(root))
+
+    public actual suspend fun closeAndJoin(): Unit = withContext(NonCancellable) {
+        finish.complete(Unit)
+        completion.await()
+    }
+}
+
+public actual suspend fun startFakeRpcFrontendFixture(
+    scope: CoroutineScope,
+    response: suspend FlowCollector<ResponsesStreamEvent>.() -> Unit,
+    seed: suspend CoroutineScope.(FakeBackendServices, Path) -> Unit,
+    frontendDispatcher: CoroutineDispatcher?,
+): FakeRpcFrontendFixture {
+    val ready = CompletableDeferred<FakeRpcFrontendFixture>()
+    val finish = CompletableDeferred<Unit>()
+    val job = scope.async(Dispatchers.Default) {
+        val root = Path(SystemTemporaryDirectory, "kodex-fake-rpc-ui-test-${Random.nextLong()}")
+        try {
+            SystemCoroutineFileSystem.createDirectories(root)
+            val resolvedRoot = SystemCoroutineFileSystem.resolve(root)
+            withFakeBackendServices(
+                home = resolvedRoot,
+                response = response,
+                seed = { backend -> seed(backend, resolvedRoot) },
+            ) { backend ->
+                withInMemoryRpc(backend::register) { raw ->
+                    val services = RpcServices(RestoringRpcClient(raw))
+                    val frontendJob = SupervisorJob(coroutineContext[Job])
+                    val frontendScope = CoroutineScope(
+                        coroutineContext + frontendJob + (frontendDispatcher ?: Dispatchers.Default),
+                    )
+                    try {
+                        val global = RpcGlobalSettings.open(services.global, frontendScope, 80)
+                        try {
+                            val models = global.models
+                            val failures = MutableStateFlow<List<Throwable>>(emptyList())
+                            val views = RpcSessionViews(
+                                frontendScope,
+                                services,
+                                models,
+                                reportUnhandledError = { error -> failures.update { it + error } },
+                            )
+                            val drafts = DefaultNewSessionViewModelFactory(views, views, global, frontendScope)
+                            try {
+                                ready.complete(
+                                    FakeRpcFrontendFixture(
+                                        frontendScope.coroutineContext,
+                                        resolvedRoot,
+                                        services,
+                                        views,
+                                        global,
+                                        views,
+                                        drafts,
+                                        models,
+                                        failures,
+                                        finish,
+                                    ),
+                                )
+                                finish.await()
+                            } finally {
+                                withContext(NonCancellable) { views.shutdown() }
+                            }
+                        } finally {
+                            withContext(NonCancellable) { global.close() }
+                        }
+                    } finally {
+                        withContext(NonCancellable) { frontendJob.cancelAndJoin() }
+                    }
+                }
+            }
+        } catch (error: Throwable) {
+            ready.completeExceptionally(error)
+            throw error
+        } finally {
+            withContext(NonCancellable) { fakeDeleteTestDirectory(root) }
+        }
+    }
+    return try {
+        ready.await().also { it.completion = job }
+    } catch (error: Throwable) {
+        job.cancel()
+        withContext(NonCancellable) { job.join() }
+        throw error
+    }
+}
+
+private class FakeInMemoryFrontendConnection(private val client: RpcClient) :
+    FrontendRpcConnection, RpcClient by client {
+    override val state = MutableStateFlow(BackendConnectionState.Connected)
+    override val failureReason = MutableStateFlow<String?>(null)
+    override val available: Boolean get() = true
+    override fun bindOperation(): RpcClient = client
+    override fun onReconnection(handler: suspend (RpcClient, () -> Boolean) -> Unit) = Unit
+}
+
+public actual suspend fun <R> withFakeKodexApplication(
+    home: Path,
+    workingDirectory: Path,
+    applicationWidth: Int?,
+    defaults: BackendSettings,
+    response: suspend FlowCollector<ResponsesStreamEvent>.() -> Unit,
+    render: suspend CoroutineScope.(KodexApplication) -> R,
+): R {
+    SystemCoroutineFileSystem.createDirectories(home)
+    val resolvedHome = SystemCoroutineFileSystem.resolve(home)
+    val cwd = SystemCoroutineFileSystem.resolve(workingDirectory)
+    return withFakeBackendServices(
+        home = resolvedHome,
+        defaults = defaults,
+        response = response,
+    ) { backend ->
+        withInMemoryRpc(registerServices = { backend.register(this) }) { client ->
+            withFrontendApplication(
+                FakeInMemoryFrontendConnection(client),
+                cwd,
+                applicationWidth,
+            ) { app ->
+                render(app)
+            }
+        }
+    }
+}

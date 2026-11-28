@@ -6,6 +6,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.StateFlow
 
 /** Exact Agent or New Session address bound to one Composer child. */
+@kotlin.jvm.JvmInline
 public value class ComposerOwnerId(
     public val value: String,
 ) {

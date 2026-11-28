@@ -25,14 +25,12 @@ kotlin {
             implementation(project(":utils-kotlinx-io-coroutines"))
         }
         jvmTest.dependencies {
-            runtimeOnly(libs.slf4j.simple)
-        }
-        nativeTest.dependencies {
             implementation(project(":app-rpc-test-support"))
             implementation(project(":rpc-in-memory"))
             implementation(project(":rpc-client"))
             implementation(project(":rpc-server"))
             implementation(project(":openai-client-test"))
+            runtimeOnly(libs.slf4j.simple)
         }
     }
 }

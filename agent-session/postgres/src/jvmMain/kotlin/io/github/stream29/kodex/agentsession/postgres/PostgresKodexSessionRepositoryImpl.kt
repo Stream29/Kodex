@@ -111,6 +111,7 @@ public actual class PostgresKodexSessionRepository internal constructor(
 ) : KodexSessionRepository, CoroutineCloseable, CoroutineScope by scope {
     private val ownedTurnStore: InMemoryTurnStore? = if (dependencies.turnStore == null) InMemoryTurnStore() else null
     private val effectiveTurnStore: TurnStore = dependencies.turnStore ?: checkNotNull(ownedTurnStore)
+    actual override val turnStore: TurnStore get() = effectiveTurnStore
 
     init {
         ownedTurnStore?.let { owned ->

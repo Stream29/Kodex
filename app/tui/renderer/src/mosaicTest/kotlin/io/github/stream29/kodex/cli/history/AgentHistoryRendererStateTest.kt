@@ -15,10 +15,10 @@ import com.jakewharton.mosaic.testing.runMosaicTest
 import com.jakewharton.mosaic.ui.Column
 import com.jakewharton.mosaic.ui.Text
 import de.infix.testBalloon.framework.core.testSuite
-import io.github.stream29.kodex.agentsession.inmemory.InMemoryKodexSessionRepository
-import io.github.stream29.kodex.agentsession.test.testKodexAgentDependencies
+import io.github.stream29.kodex.agentstate.contract.KodexAgentStateValue
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
+import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingCustomToolCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
 import io.github.stream29.kodex.openai.OpenAiModelId
@@ -259,18 +259,14 @@ val agentHistoryRendererStateTest by testSuite {
 
     test("real VM navigation accepted before mount renders and acknowledges its exact target") {
         coroutineScope {
-            val repository = InMemoryKodexSessionRepository(testKodexAgentDependencies())
-            val runtime = repository.open(repository.create()).runtime
-            runtime.modify { storage ->
-                storage.commit(KodexAgentSettings(model = OpenAiModelId("test-model")))
-                for (index in 1..30) {
-                    storage.commit(
-                        StableUserMessage(listOf(ContentItem.InputText("row-$index"))),
-                    )
-                }
+            val storage = InMemoryKodexAgentStorage(KodexAgentSettings(model = OpenAiModelId("test-model")))
+            for (index in 1..30) {
+                storage.commit(
+                    listOf(StableUserMessage(listOf(ContentItem.InputText("row-$index")))),
+                )
             }
             val model = createAgentHistoryViewModel(
-                AgentHistorySource(runtime.storage, runtime.latestIndex, runtime.state),
+                AgentHistorySource(storage, storage.latestIndexFlow, MutableStateFlow(KodexAgentStateValue.Empty)),
                 supervisorChildScope(), MutableStateFlow(false),
             )
             val viewState = AgentHistoryViewState()
@@ -302,7 +298,6 @@ val agentHistoryRendererStateTest by testSuite {
                 }
             } finally {
                 model.close()
-                repository.cancelAndJoin()
             }
         }
     }
