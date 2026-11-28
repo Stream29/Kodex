@@ -285,6 +285,8 @@ moduleTree("utils") {
         module("backend-scope")
     }
     module("mq")
+    module("mq-rabbitmq")
+    module("mq-test")
     module("os-environment")
     module("oauth-loopback")
     module("patch")
