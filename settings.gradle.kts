@@ -295,5 +295,7 @@ moduleTree("utils") {
         module("system")
     }
     module("stream")
+    module("stream-redis")
+    module("stream-test")
     module("terminal-text")
 }
