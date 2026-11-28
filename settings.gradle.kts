@@ -114,6 +114,7 @@ moduleTree("agent-eventbus") {
 
 moduleTree("agent-schedule") {
     module("contract")
+    module("postgres")
     module("sqlite")
 }
 
@@ -123,6 +124,7 @@ moduleTree("agent-runtime") {
 }
 
 moduleTree("agent-session") {
+    module("postgres")
     module("sqlite")
     module("contract")
     module("test")
@@ -135,6 +137,7 @@ moduleTree("agent-state") {
 }
 
 moduleTree("agent-storage") {
+    module("postgres")
     module("sqlite")
     module("clean-models")
     module("core")
