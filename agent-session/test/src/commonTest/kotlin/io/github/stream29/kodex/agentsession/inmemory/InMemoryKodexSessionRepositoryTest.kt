@@ -7,15 +7,25 @@ import io.github.stream29.kodex.agentruntime.contract.ConcurrentAgentRuntimeResu
 import io.github.stream29.kodex.agentstate.contract.KodexAgentStateValue
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserAnswer
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAskUserEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContextCompaction
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTextTool
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
+import io.github.stream29.kodex.agentstorage.contract.StorageFrontierMismatchException
+import io.github.stream29.kodex.agentstorage.contract.UndeliveredAskUserAnswer
+import io.github.stream29.kodex.agentstorage.contract.ext.createAskUser
 import io.github.stream29.kodex.agentstorage.contract.ext.initialize
+import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputAnswer
+import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
+import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputQuestion
+import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 import io.github.stream29.kodex.agentstorage.contract.getCommitAtOrBefore
 import io.github.stream29.kodex.agentstorage.contract.getCommitExact
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
@@ -482,6 +492,71 @@ val inMemoryKodexSessionRepositoryTest by testSuite {
                     repository.cancelAndJoin()
                 }
             }
+        }
+
+        test("listUndeliveredAskUserAnswers scans root and child agents with limit and tracks delivery and revert") {
+            val groupChanges = mutableListOf<Set<String?>>()
+            val repository = InMemoryKodexSessionRepository(
+                dependencies = testKodexAgentDependencies(),
+                onSessionGroupsChanged = { groupChanges += it },
+            )
+            val rootA = repository.createInitialized(settings("root-a"))
+            val rootB = repository.createInitialized(settings("root-b"))
+            val childOfA = repository.createChild(rootA).agentId
+            repository.openAgent(childOfA)!!.storage.initialize(settings("child-a"))
+
+            val q1 = RequestUserInputArgs(
+                questions = listOf(RequestUserInputQuestion(id = "q1", header = "Q1", question = "Proceed?")),
+            )
+            val q2 = RequestUserInputArgs(
+                questions = listOf(RequestUserInputQuestion(id = "q2", header = "Q2", question = "Approve?")),
+            )
+            val resp1 = RequestUserInputResponse(answers = mapOf("q1" to RequestUserInputAnswer(listOf("yes"))))
+            val resp2 = RequestUserInputResponse(answers = mapOf("q2" to RequestUserInputAnswer(listOf("ok"))))
+
+            val storageA = repository.open(rootA).storage
+            val storageB = repository.open(rootB).storage
+            val storageChild = repository.openAgent(childOfA)!!.storage
+
+            // Root A: one answered (undelivered) and one unanswered.
+            val askA1 = storageA.createAskUser(q1, Instant.fromEpochSeconds(1))
+            val askA2 = storageA.createAskUser(q2, Instant.fromEpochSeconds(2))
+            val answeredA1 = askA1.copy(answer = AskUserAnswer(resp1, Instant.fromEpochSeconds(3)))
+            val frontierA = storageA.currentFrontier()
+            storageA.commitIfAt(frontierA, listOf(AskUserSnapshot(listOf(answeredA1, askA2))), Instant.fromEpochSeconds(3))
+            assertFailsWith<StorageFrontierMismatchException> {
+                storageA.commitIfAt(frontierA, listOf(userMessage()))
+            }
+
+            // Root B: only unanswered.
+            storageB.createAskUser(q1, Instant.fromEpochSeconds(4))
+
+            // Child of A: one answered (undelivered).
+            val askC1 = storageChild.createAskUser(q2, Instant.fromEpochSeconds(5))
+            val answeredC1 = askC1.copy(answer = AskUserAnswer(resp2, Instant.fromEpochSeconds(6)))
+            storageChild.commit(AskUserSnapshot(listOf(answeredC1)), Instant.fromEpochSeconds(6))
+
+            val expectedAll = listOf(
+                UndeliveredAskUserAnswer(rootA, answeredA1),
+                UndeliveredAskUserAnswer(childOfA, answeredC1),
+            )
+            assertEquals(expectedAll, repository.listUndeliveredAskUserAnswers())
+            assertEquals(listOf(UndeliveredAskUserAnswer(rootA, answeredA1)), repository.listUndeliveredAskUserAnswers(limit = 1))
+            assertEquals(emptyList(), repository.listUndeliveredAskUserAnswers(limit = 0))
+
+            // Commit StableAskUserEvent on Root A -> only child remains undelivered.
+            val deliveredIndex = storageA.commit(StableAskUserEvent(askA1.askId, q1, resp1), Instant.fromEpochSeconds(7))
+            assertEquals(
+                listOf(UndeliveredAskUserAnswer(childOfA, answeredC1)),
+                repository.listUndeliveredAskUserAnswers(),
+            )
+
+            // revertIfAt on Root A restores undelivered state and advances epoch.
+            val beforeGroups = groupChanges.size
+            val nextEpoch = storageA.revertIfAt(expectedEpoch = storageA.cacheNonce(), untilExclusive = deliveredIndex)
+            assertEquals(2L, nextEpoch)
+            assertTrue(groupChanges.size > beforeGroups)
+            assertEquals(expectedAll, repository.listUndeliveredAskUserAnswers())
         }
 
     }

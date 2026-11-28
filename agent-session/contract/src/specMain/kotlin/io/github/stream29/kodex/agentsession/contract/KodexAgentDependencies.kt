@@ -1,6 +1,7 @@
 package io.github.stream29.kodex.agentsession.contract
 
 import io.github.stream29.kodex.agentcontext.contract.AgentContextSettings
+import io.github.stream29.kodex.agentturn.contract.TurnStore
 import io.github.stream29.kodex.openai.client.contract.OpenAiClient
 import io.github.stream29.kodex.openai.modelcatalog.OpenAiModelCatalogStore
 import io.github.stream29.kodex.utils.shellclient.ShellSettings
@@ -20,6 +21,7 @@ public class KodexAgentDependencies(
     public val contextSettings: StateFlow<AgentContextSettings>,
     public val shellSettings: StateFlow<ShellSettings>,
     public val clock: Clock = Clock.System,
+    public val turnStore: TurnStore? = null,
 ) : AutoCloseable {
     /**
      * Stops higher-level consumers before closing the OpenAI client they use.

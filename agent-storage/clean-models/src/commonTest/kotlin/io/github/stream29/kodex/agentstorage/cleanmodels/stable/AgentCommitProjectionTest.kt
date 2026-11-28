@@ -15,7 +15,6 @@ val agentCommitProjectionTest by testSuite {
             KodexAgentSettings(OpenAiModelId("fixture")),
             LlmRequestMeta.Response(totalTokens = 5L, elapsedNanoseconds = 1_000_000L, outputTokens = 0),
             UnstableSnapshot(emptyList()),
-            SteerSnapshot(emptyList()),
             AskUserSnapshot(emptyList()),
         )
         for (record in records) {

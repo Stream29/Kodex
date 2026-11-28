@@ -27,6 +27,6 @@ public actual fun AgentCommit.toResponseHistoryItems(): List<ResponseItem.Histor
         is StableJsonTool -> toResponseHistoryItems()
         is StableTextTool -> toResponseHistoryItems()
         is StableCustomTool -> toResponseHistoryItems()
-        is KodexAgentSettings, is LlmRequestMeta, is UnstableSnapshot, is SteerSnapshot, is AskUserSnapshot ->
+        is KodexAgentSettings, is LlmRequestMeta, is UnstableSnapshot, is AskUserSnapshot ->
             throw IllegalArgumentException("Commit ${commitType.wireName} is not a conversation record.")
     }

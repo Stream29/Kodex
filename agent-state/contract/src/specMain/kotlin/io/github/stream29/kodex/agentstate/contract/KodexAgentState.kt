@@ -9,6 +9,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingToolCall
 import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.MutableKodexAgentStorage
+import io.github.stream29.kodex.agentturn.contract.TurnStore
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 import io.github.stream29.kodex.openai.CompactionPhase
@@ -20,6 +21,7 @@ import io.github.stream29.kodex.openai.OpenAiFailureDiagnostic
 import io.github.stream29.kodex.agentstate.impl.KodexAgentStateInvalidTransitionException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 
@@ -178,6 +180,26 @@ public interface KodexAgentState : CoroutineScope {
     public val storage: KodexAgentStorage
 
     /**
+     * Pure-Redis / in-memory Turn runtime and control channel store backing pending steer
+     * and distributed Turn coordination for this Agent.
+     */
+    public val turnStore: TurnStore
+
+    /**
+     * Returns all currently queued unconsumed [AgentCommit.Steerable] events from [turnStore]
+     * in FIFO order.
+     */
+    public suspend fun getPendingSteer(): List<AgentCommit.Steerable> =
+        turnStore.listPendingSteers(agentId ?: AgentId(0))
+
+    /**
+     * Subscribes to FIFO pending [AgentCommit.Steerable] snapshots from [turnStore], emitting
+     * the current snapshot immediately and updated snapshots on every queue mutation.
+     */
+    public fun subscribePendingSteer(): Flow<List<AgentCommit.Steerable>> =
+        turnStore.subscribePendingSteers(agentId ?: AgentId(0))
+
+    /**
      * Runs one caller-defined storage mutation as an atomic AgentState write.
      *
      * The implementation exposes mutable storage only for [block]'s lifetime.
@@ -265,8 +287,8 @@ public interface KodexAgentState : CoroutineScope {
     ): Int
 
     /**
-     * Delegates to [MutableKodexAgentStorage.steer] under the state write lock
-     * and advances [latestIndex].
+     * Enqueues [events] onto this Agent's [turnStore] steer control channel without writing to
+     * durable storage, returning the current [latestIndex].
      *
      * An empty [events] list is a no-op and returns [latestIndex]. Like
      * [updateSettings], this operation acquires the short state write lock and
@@ -280,10 +302,10 @@ public interface KodexAgentState : CoroutineScope {
     public suspend fun steer(events: List<AgentCommit.Steerable>): Int
 
     /**
-     * Delegates to [MutableKodexAgentStorage.consumeSteer] when
-     * [canAppendUserMessage] holds, atomically committing the queued
-     * [AgentCommit.Steerable] inputs and an empty `SteerSnapshot(emptyList())`
-     * while updating [latestIndex] and [state].
+     * Consumes all leading pending [AgentCommit.Steerable] controls from [turnStore] when
+     * [canAppendUserMessage] holds, committing them to durable storage first and removing them
+     * from [turnStore] only after durable persistence succeeds, while updating [latestIndex]
+     * and [state].
      *
      * Returns an empty list without writing when no steer is queued.
      *
@@ -373,9 +395,9 @@ public interface KodexAgentState : CoroutineScope {
     ): AskUserEntry
 
     /**
-     * Records first-time [response] for [askId] in `AskUserSnapshot` and atomically appends
-     * `StableAskUserEvent` to `SteerSnapshot` at the same index under the short state write lock,
-     * advancing [latestIndex] without changing the conversation phase.
+     * Records first-time [response] for [askId] in `AskUserSnapshot` under the short state write
+     * lock, advancing [latestIndex] without changing the conversation phase, and enqueues the
+     * corresponding `StableAskUserEvent` into [turnStore]'s steer control channel.
      *
      * @throws IllegalArgumentException if [askId] does not exist in the current `AskUserSnapshot`.
      * @throws IllegalStateException if [askId] has already been answered.

@@ -1,3 +1,5 @@
+@file:OptIn(kotlin.uuid.ExperimentalUuidApi::class)
+
 package io.github.stream29.kodex.rpc.server
 
 import io.github.oshai.kotlinlogging.KotlinLogging
@@ -15,13 +17,20 @@ import io.github.stream29.kodex.agentstate.contract.clearPending
 import io.github.stream29.kodex.agentstate.contract.forcedCompact
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAskUserEvent
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.contract.ObservableKodexAgentStorage
+import io.github.stream29.kodex.agentstorage.contract.StorageFrontierMismatchException
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
-import io.github.stream29.kodex.agentstorage.contract.getSteerAt
+import io.github.stream29.kodex.agentturn.contract.TurnControl
+import io.github.stream29.kodex.agentturn.contract.TurnControlInterruptMode
+import io.github.stream29.kodex.agentturn.contract.TurnStore
+import io.github.stream29.kodex.agentturn.core.publishTurnWakeup
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.RequestUserInputMode
 import io.github.stream29.kodex.openai.ResponsesStreamEvent
@@ -55,6 +64,7 @@ import io.github.stream29.kodex.utils.rpcexception.AgentNotFound
 import io.github.stream29.kodex.utils.rpcexception.AgentCompleted
 import io.github.stream29.kodex.utils.rpcexception.ShellSessionNotRegistered
 import io.github.stream29.kodex.utils.rpcexception.SubagentCompletionNoticeFailed
+import io.github.stream29.kodex.utils.mq.MqBroker
 import io.github.stream29.kodex.utils.shellclient.StdoutSlice
 import io.github.stream29.kodex.utils.stream.StreamNotFoundException
 import io.github.stream29.kodex.utils.stream.StreamService
@@ -74,6 +84,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.io.files.Path
+import kotlin.uuid.Uuid
 
 internal class BackendAgentRuntimeRpc(
     private val repository: KodexSessionRepository,
@@ -85,6 +96,9 @@ internal class BackendAgentRuntimeRpc(
     private val subagentSpawner: BackendSubagentSpawner? = null,
     private val archiveSession: suspend (AgentId) -> Unit = { repository.getEntry(it).archive() },
     private val markChildCompleted: suspend (AgentId) -> AgentId? = { error("Subagent persistence is not configured.") },
+    private val turnStore: TurnStore? = null,
+    private val mqBroker: MqBroker? = null,
+    private val persistence: BackendPersistence? = null,
 ) : AgentRuntimeRpc {
     private val viewsMutex = Mutex()
     private val views = mutableMapOf<KodexAgentSession, RuntimeView>()
@@ -289,7 +303,30 @@ internal class BackendAgentRuntimeRpc(
         emitAll(view.session.observeActive(checkAdmission, source))
     }
 
-    override suspend fun submit(agentId: AgentId, content: List<ContentItem>, expectedInvocationId: String?): Unit =
+    override suspend fun submit(agentId: AgentId, content: List<ContentItem>, expectedInvocationId: String?) {
+        val sharedStore = turnStore
+        val localSession = repository.openSessions.value[agentId]?.takeIf { it.coroutineContext.job.isActive }
+        if (localSession == null && sharedStore != null) {
+            checkAdmission()
+            if (expectedInvocationId != null) throw AgentNotActive()
+            requireIncompleteAgent(agentId)
+            if (content.isEmpty()) return
+            val frontier = persistence?.readAgentFrontier(agentId)
+            if (frontier != null) {
+                require(frontier.latestIndex >= 0) { "Steer updates require an existing state index." }
+            }
+            sharedStore.enqueueControl(
+                agentId = agentId,
+                control = TurnControl.Steer(
+                    commandId = Uuid.generateV7().toString(),
+                    targetEpoch = frontier?.epoch,
+                    events = listOf(StableUserMessage(content)),
+                ),
+                interruptMode = TurnControlInterruptMode.Steer,
+            )
+            mqBroker?.let { publishTurnWakeup(it, agentId) }
+            return
+        }
         command(agentId) {
             if (content.isEmpty()) return@command
             if (expectedInvocationId != null && runtime.invocationId != expectedInvocationId) {
@@ -300,12 +337,47 @@ internal class BackendAgentRuntimeRpc(
                 eventBus.submitUserMessage(session, content)
             }
         }
+    }
 
     override suspend fun submitAskUserAnswer(
         agentId: AgentId,
         askId: AskId,
         response: RequestUserInputResponse,
-    ): Unit =
+    ) {
+        val sharedStore = turnStore
+        val localSession = repository.openSessions.value[agentId]?.takeIf { it.coroutineContext.job.isActive }
+        if (localSession == null && sharedStore != null) {
+            checkAdmission()
+            if (repository.getAgentRecord(agentId) == null) throw AgentNotFound()
+            try {
+                val direct = persistence?.answerAskUserDirect(agentId, askId, response)
+                if (direct != null) {
+                    val (answered, frontier) = direct
+                    val askEvent = StableAskUserEvent(
+                        askId = answered.askId,
+                        arguments = answered.questions,
+                        response = response,
+                    )
+                    sharedStore.enqueueControl(
+                        agentId = agentId,
+                        control = TurnControl.Steer(
+                            commandId = Uuid.generateV7().toString(),
+                            targetEpoch = frontier.epoch,
+                            events = listOf(askEvent),
+                        ),
+                        interruptMode = TurnControlInterruptMode.Steer,
+                    )
+                    mqBroker?.let { publishTurnWakeup(it, agentId) }
+                    return
+                }
+                eventBus.submitAskUserAnswer(agentId, askId, response)
+                return
+            } catch (_: AskUserEntryNotFound) {
+                throw AskAnswerRejected(alreadyAnswered = false)
+            } catch (_: AskUserAlreadyAnswered) {
+                throw AskAnswerRejected(alreadyAnswered = true)
+            }
+        }
         command(agentId) {
             try {
                 eventBus.submitAskUserAnswer(agentId, askId, response)
@@ -315,6 +387,39 @@ internal class BackendAgentRuntimeRpc(
                 throw AskAnswerRejected(alreadyAnswered = true)
             }
         }
+    }
+
+    override suspend fun getPendingSteer(agentId: AgentId): List<AgentCommit.Steerable> {
+        val sharedStore = turnStore
+        if (sharedStore != null) {
+            checkAdmission()
+            if (repository.getAgentRecord(agentId) == null) throw AgentNotFound()
+            return sharedStore.listPendingSteers(agentId)
+        }
+        return openSession(agentId).runtime.getPendingSteer()
+    }
+
+    override fun getPendingSteerFlow(agentId: AgentId): Flow<List<AgentCommit.Steerable>> {
+        val sharedStore = turnStore
+        if (sharedStore != null) {
+            return flow {
+                checkAdmission()
+                val session = repository.openSessions.value[agentId]
+                if (session != null && session.coroutineContext.job.isActive) {
+                    emitAll(
+                        session.observeActive(
+                            checkAdmission,
+                            sharedStore.subscribePendingSteers(agentId).distinctUntilChanged(),
+                        ),
+                    )
+                } else {
+                    if (repository.getAgentRecord(agentId) == null) throw AgentNotFound()
+                    emitAll(sharedStore.subscribePendingSteers(agentId).distinctUntilChanged())
+                }
+            }
+        }
+        return observe(agentId) { subscribePendingSteer().distinctUntilChanged() }
+    }
 
     override suspend fun createAskUser(
         agentId: AgentId,
@@ -392,11 +497,40 @@ internal class BackendAgentRuntimeRpc(
         }
     }
 
-    override suspend fun forcedCompact(agentId: AgentId): Int = command(agentId) {
-        exclusive { runtime.forcedCompact() }
+    override suspend fun forcedCompact(agentId: AgentId): Int {
+        val sharedStore = turnStore
+        if (sharedStore != null && repository.openSessions.value[agentId]?.takeIf { it.coroutineContext.job.isActive } == null) {
+            checkAdmission()
+            if (repository.getAgentRecord(agentId) == null) throw AgentNotFound()
+            if (sharedStore.getTurnState(agentId).isActive) throw ConcurrentAgentRuntimeResumeException()
+            repository.openAgent(agentId) ?: throw AgentNotFound()
+        }
+        return command(agentId) {
+            exclusive { runtime.forcedCompact() }
+        }
     }
 
     override suspend fun requestResume(agentId: AgentId): Boolean {
+        val sharedStore = turnStore
+        val broker = mqBroker
+        val localSession = repository.openSessions.value[agentId]?.takeIf { it.coroutineContext.job.isActive }
+        if (localSession == null && sharedStore != null && broker != null) {
+            checkAdmission()
+            requireIncompleteAgent(agentId)
+            if (sharedStore.getTurnState(agentId).isActive) return false
+            val frontier = persistence?.readAgentFrontier(agentId)
+            val enqueued = sharedStore.enqueueControlIfIdle(
+                agentId = agentId,
+                control = TurnControl.Resume(
+                    commandId = Uuid.generateV7().toString(),
+                    targetEpoch = frontier?.epoch,
+                ),
+            )
+            if (enqueued) {
+                publishTurnWakeup(broker, agentId)
+            }
+            return enqueued
+        }
         val accepted = CompletableDeferred<Boolean>()
         val run = startCommand(agentId, CoroutineStart.DEFAULT) {
             val completed = tryExclusive {
@@ -443,24 +577,64 @@ internal class BackendAgentRuntimeRpc(
         }
     }
 
-    override suspend fun clearPending(agentId: AgentId): Int =
-        command(agentId) { runtime.clearPending() }
+    override suspend fun clearPending(agentId: AgentId): Int {
+        val sharedStore = turnStore
+        if (sharedStore != null) {
+            checkAdmission()
+            val localSession = repository.openSessions.value[agentId]?.takeIf { it.coroutineContext.job.isActive }
+            if (localSession == null) {
+                if (repository.getAgentRecord(agentId) == null) throw AgentNotFound()
+                require(!sharedStore.getTurnState(agentId).isActive) { "Cannot clear pending tool calls while a Turn is active." }
+                val direct = persistence?.clearPendingDirect(agentId)
+                if (direct != null) return direct
+                repository.openAgent(agentId) ?: throw AgentNotFound()
+            } else {
+                require(!sharedStore.getTurnState(agentId).isActive) { "Cannot clear pending tool calls while a Turn is active." }
+            }
+        }
+        return command(agentId) { runtime.clearPending() }
+    }
 
     override suspend fun revertHistory(
         agentId: AgentId,
         untilExclusive: Int,
         expectedCacheNonce: Long,
-    ): Unit = command(agentId) {
-        exclusive {
-            require(runtime.runningTurn.value == null) { "Cannot replace running Agent history." }
-            runtime.modify { storage ->
-                require(runtime.runningTurn.value == null) { "Cannot replace running Agent history." }
-                val observable = runtime.storage as ObservableKodexAgentStorage
-                if (observable.cacheNonce.value != expectedCacheNonce) throw CacheNonceMismatch()
-                require(untilExclusive > 0 && untilExclusive <= storage.latestIndex() + 1) {
-                    "History boundary must retain initialization and lie within storage."
+    ) {
+        val sharedStore = turnStore
+        if (sharedStore != null) {
+            checkAdmission()
+            val localSession = repository.openSessions.value[agentId]?.takeIf { it.coroutineContext.job.isActive }
+            if (localSession == null) {
+                if (repository.getAgentRecord(agentId) == null) throw AgentNotFound()
+                require(!sharedStore.getTurnState(agentId).isActive) { "Cannot replace running Agent history." }
+                val direct = persistence?.revertHistoryDirect(agentId, untilExclusive, expectedCacheNonce)
+                if (direct != null) {
+                    sharedStore.pruneControls(agentId, expectedCacheNonce)
+                    return
                 }
-                storage.revert(untilExclusive)
+                repository.openAgent(agentId) ?: throw AgentNotFound()
+            }
+        }
+        command(agentId) {
+            exclusive {
+                require(runtime.runningTurn.value == null && turnStore?.getTurnState(agentId)?.isActive != true) {
+                    "Cannot replace running Agent history."
+                }
+                runtime.modify { storage ->
+                    require(runtime.runningTurn.value == null && turnStore?.getTurnState(agentId)?.isActive != true) {
+                        "Cannot replace running Agent history."
+                    }
+                    val observable = runtime.storage as ObservableKodexAgentStorage
+                    if (observable.cacheNonce.value != expectedCacheNonce) throw CacheNonceMismatch()
+                    require(untilExclusive > 0 && untilExclusive <= storage.latestIndex() + 1) {
+                        "History boundary must retain initialization and lie within storage."
+                    }
+                    try {
+                        storage.revertIfAt(expectedCacheNonce, untilExclusive)
+                    } catch (_: StorageFrontierMismatchException) {
+                        throw CacheNonceMismatch()
+                    }
+                }
             }
         }
     }
@@ -515,14 +689,59 @@ internal class BackendAgentRuntimeRpc(
                 .registeredShell(shellSessionId, expectedRegistrationNonce).close()
         }
 
-    override suspend fun getRunningTurn(agentId: AgentId): Boolean =
-        openSession(agentId).runtime.runningTurn.value != null
+    override suspend fun getRunningTurn(agentId: AgentId): Boolean {
+        val sharedStore = turnStore
+        if (sharedStore != null) {
+            checkAdmission()
+            val localSession = repository.openSessions.value[agentId]?.takeIf { it.coroutineContext.job.isActive }
+            if (localSession == null && repository.getAgentRecord(agentId) == null) throw AgentNotFound()
+            return localSession?.runtime?.runningTurn?.value != null || sharedStore.getTurnState(agentId).isActive
+        }
+        return openSession(agentId).runtime.runningTurn.value != null
+    }
 
-    override fun getRunningTurnFlow(agentId: AgentId): Flow<Boolean> =
-        observe(agentId) { runningTurn.map { it != null }.distinctUntilChanged() }
+    override fun getRunningTurnFlow(agentId: AgentId): Flow<Boolean> {
+        val sharedStore = turnStore
+        if (sharedStore != null) {
+            return flow {
+                checkAdmission()
+                val session = repository.openSessions.value[agentId]
+                val remoteFlow = sharedStore.subscribeTurnState(agentId).map { it.isActive }.distinctUntilChanged()
+                if (session != null && session.coroutineContext.job.isActive) {
+                    val combined = combine(
+                        session.runtime.runningTurn.map { it != null },
+                        remoteFlow,
+                    ) { local, remote -> local || remote }.distinctUntilChanged()
+                    emitAll(session.observeActive(checkAdmission, combined))
+                } else {
+                    if (repository.getAgentRecord(agentId) == null) throw AgentNotFound()
+                    emitAll(remoteFlow)
+                }
+            }
+        }
+        return observe(agentId) { runningTurn.map { it != null }.distinctUntilChanged() }
+    }
 
-    override suspend fun cancelRunningTurn(agentId: AgentId): Unit = command(agentId) {
-        runtime.runningTurn.value?.cancel()
+    override suspend fun cancelRunningTurn(agentId: AgentId) {
+        val sharedStore = turnStore
+        if (sharedStore != null) {
+            checkAdmission()
+            val localSession = repository.openSessions.value[agentId]?.takeIf { it.coroutineContext.job.isActive }
+            if (localSession == null) {
+                if (repository.getAgentRecord(agentId) == null) throw AgentNotFound()
+                sharedStore.signalCancel(agentId)
+                return
+            }
+            command(agentId) {
+                sharedStore.signalCancel(agentId)
+                runtime.runningTurn.value?.cancel()
+            }
+            return
+        }
+        command(agentId) {
+            runtime.turnStore.signalCancel(agentId)
+            runtime.runningTurn.value?.cancel()
+        }
     }
 
     private fun <T> observe(agentId: AgentId, source: AgentRuntime.() -> Flow<T>): Flow<T> = flow {
@@ -601,7 +820,7 @@ private class RuntimeView(val session: KodexAgentSession, agentId: AgentId, stre
 
 private suspend fun AgentRuntime.isAcceptedResumeStart(beforeIndex: Int): Boolean =
     when (state.value) {
-        KodexAgentStateValue.Empty -> beforeIndex >= 0 && storage.getSteerAt(beforeIndex).isNotEmpty()
+        KodexAgentStateValue.Empty -> beforeIndex >= 0 && getPendingSteer().isNotEmpty()
         KodexAgentStateValue.ExternalWrite,
         KodexAgentStateValue.Compacting,
         is KodexAgentStateValue.RequestResponse,

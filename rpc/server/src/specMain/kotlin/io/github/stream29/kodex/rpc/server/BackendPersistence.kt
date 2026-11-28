@@ -8,9 +8,13 @@ import io.github.stream29.kodex.agentsession.contract.KodexSessionEntry
 import io.github.stream29.kodex.agentsession.contract.KodexSessionRepository
 import io.github.stream29.kodex.agentsession.contract.StoredAgent
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
+import io.github.stream29.kodex.agentstorage.contract.StorageFrontier
 import io.github.stream29.kodex.rpc.models.AgentSqlQueryResult
 import io.github.stream29.kodex.rpc.models.AgentSqlSchemaResult
 import io.github.stream29.kodex.rpc.models.Notification
+import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.flow.Flow
 import kotlin.time.Instant
@@ -66,6 +70,18 @@ public interface BackendPersistence {
     ): BackendSessionGroupPage
 
     public suspend fun projectNotification(signal: AgentNotificationSignal): Notification?
+    public suspend fun readAgentFrontier(agentId: AgentId): StorageFrontier? = null
+    public suspend fun answerAskUserDirect(
+        agentId: AgentId,
+        askId: AskId,
+        response: RequestUserInputResponse,
+    ): Pair<AskUserEntry, StorageFrontier>? = null
+    public suspend fun revertHistoryDirect(
+        agentId: AgentId,
+        untilExclusive: Int,
+        expectedCacheNonce: Long,
+    ): Long? = null
+    public suspend fun clearPendingDirect(agentId: AgentId): Int? = null
     public suspend fun shutdownSessions(): Unit
     public suspend fun closeAndDrain(): Unit
 }

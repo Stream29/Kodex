@@ -53,8 +53,8 @@ public sealed interface AgentStopEvent {
  * A fully composed Agent runtime for one Session.
  *
  * It retains the [KodexAgentState] state operations (including [steer] and
- * [consumeSteer] delegated to [storage]) while coordinating one outer turn at
- * a time. Responding runtime layers observe [latestIndex] and [storage] to
+ * [consumeSteer] backed by [turnStore]) while coordinating one outer turn at
+ * a time. Responding runtime layers observe [subscribePendingSteer] to
  * preempt in-flight model requests when steer is queued and call [consumeSteer]
  * only at legal insertion boundaries. The unified-exec client belongs to the
  * Session and is shared by both shell tools and observers.
@@ -78,7 +78,7 @@ public interface AgentRuntime : KodexAgentState {
      * - Any non-`await_event` pending tool call left unmatched by `KodexToolRuntime` (such as an
      *   unknown or retired tool name emitted by the model) is completed as a failed tool output
      *   so the turn can continue instead of stalling in `ToolPending`.
-     * - When `SteerSnapshot` is non-empty at a pending `await_event` boundary, completes
+     * - When pending steer is non-empty in [turnStore] at a pending `await_event` boundary, completes
      *   `await_event` with `AwaitEventOutput` and continues the turn to consume the steer.
      * - Otherwise validates watched terminals, handles terminal exits and due timeouts, and rejects
      *   a still-running terminal as the sole condition before parking. Accepted timeouts are armed
@@ -129,13 +129,14 @@ public interface AgentRuntime : KodexAgentState {
     ): Int
 
     /**
-     * Synchronously persists [events] into `SteerSnapshot` via [steer] (no-op when empty) and
+     * Synchronously enqueues [events] into [turnStore] via [steer] (no-op when empty) and
      * coordinates turn execution with [runningTurn]:
-     * - When [runningTurn] is active, the running turn observes [latestIndex], preempts any
+     * - When [runningTurn] is active, the running turn observes [subscribePendingSteer], preempts any
      *   in-flight model stream, and consumes the steer via [consumeSteer] at the next safe boundary
      *   (and if the active [resume] turn was just exiting before releasing [runningTurn], the
-     *   runtime re-checks wakeable `SteerSnapshot` on slot release so no submission is stranded).
-     * - When [runningTurn] is idle (`null`), launches [resume] asynchronously inside this
+     *   runtime re-checks wakeable pending steer on slot release so no submission is stranded).
+     * - When [runningTurn] is idle (`null`) and the Agent is in a wakeable state (not parked on
+     *   crash-leftover non-await pending tool calls), launches [resume] asynchronously inside this
      *   [AgentRuntime]'s own [kotlinx.coroutines.CoroutineScope] (`UNDISPATCHED`) so [runningTurn]
      *   is occupied before [submit] returns.
      */
@@ -143,8 +144,9 @@ public interface AgentRuntime : KodexAgentState {
 
     /**
      * Synchronously commits first-time [response] for [askId] via [answerAskUser]
-     * (`AskUserSnapshot` + `SteerSnapshot` at one storage index) and ensures [resume] is running
-     * under the same [runningTurn] handoff guarantee as [submit].
+     * (updating `AskUserSnapshot` in durable storage and enqueuing `StableAskUserEvent` into
+     * [turnStore]) and ensures [resume] is running under the same [runningTurn] handoff guarantee
+     * as [submit].
      */
     public suspend fun submitAskUserAnswer(
         askId: AskId,

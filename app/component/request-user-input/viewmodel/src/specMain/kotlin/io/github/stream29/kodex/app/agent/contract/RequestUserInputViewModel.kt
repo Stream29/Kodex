@@ -178,7 +178,7 @@ public interface RequestUserInputDependencies {
 
     /**
      * Submits the user's answer for [askId] via `AgentRuntimeRpc.submitAskUserAnswer`, which
-     * atomically updates `AskUserSnapshot`, queues `StableAskUserEvent` into `SteerSnapshot`,
+     * updates `AskUserSnapshot` in durable storage, enqueues `StableAskUserEvent` into `TurnStore`,
      * and wakes/steers the Agent.
      * @throws CancellationException if the bound wait/operation is cancelled.
      * @throws Exception if submission fails.

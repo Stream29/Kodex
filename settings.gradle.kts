@@ -143,6 +143,7 @@ moduleTree("agent-storage") {
 
 moduleTree("agent-turn") {
     module("contract")
+    module("core")
     module("in-memory")
     module("redis")
 }

@@ -153,7 +153,7 @@ val backendRuntimeRpcTest by testSuite(compartment = { TestCompartment.RealTime 
             assertFailsWith<IllegalArgumentException> { rpc.revertHistory(index, 0, nonce) }
             rpc.revertHistory(index, 1, nonce)
             assertEquals(0, rpc.getLatestIndex(index))
-            assertEquals(emptyList(), session.storage.getSteerAt(rpc.getLatestIndex(index)))
+            assertEquals(emptyList(), rpc.getPendingSteer(index))
             assertNotEquals(nonce, rpc.getCacheNonce(index))
             assertFailsWith<CacheNonceMismatch> { rpc.getFirstCommitsIn(index, nonce, 1, 1, AgentCommitType.IndexTypes) }
             session.runtime.appendUserMessage(listOf(ContentItem.InputText("replacement")))
@@ -335,7 +335,7 @@ val backendRuntimeRpcTest by testSuite(compartment = { TestCompartment.RealTime 
             rpc.submit(index, listOf(ContentItem.InputText("queued")))
             release.complete(Unit)
             assertTrue(operation.await() > 1)
-            assertEquals(pending, repository.openSessions.value.getValue(index).storage.getSteerAt(rpc.getLatestIndex(index)))
+            assertEquals(pending, rpc.getPendingSteer(index))
             assertFalse(rpc.getRunningTurn(index))
         }
     }

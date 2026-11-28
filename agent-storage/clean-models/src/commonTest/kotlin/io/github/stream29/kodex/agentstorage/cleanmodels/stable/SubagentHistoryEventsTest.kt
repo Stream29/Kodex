@@ -48,8 +48,8 @@ val subagentHistoryEventsTest by testSuite {
         val oldPayload = """{"type":"event_subagent_completed","child_agent_id":92}"""
         assertEquals(oldPayload, completed.encodePayloadJson())
         assertEquals(completed, AgentCommitType.EventSubagentCompleted.decodePayloadJson(oldPayload))
-        val steer = SteerSnapshot(listOf(completed))
-        assertEquals("[$oldPayload]", steer.encodePayloadJson())
-        assertEquals(steer, steer.commitType.decodePayloadJson("[$oldPayload]"))
+        val steerableJson = Json.encodeToString(AgentCommit.Steerable.serializer(), completed)
+        assertEquals(oldPayload, steerableJson)
+        assertEquals(completed, Json.decodeFromString(AgentCommit.Steerable.serializer(), oldPayload))
     }
 }

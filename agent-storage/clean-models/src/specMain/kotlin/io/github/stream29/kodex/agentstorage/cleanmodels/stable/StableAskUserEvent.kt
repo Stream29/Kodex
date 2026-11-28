@@ -15,8 +15,8 @@ import kotlinx.serialization.Serializable
  *
  * Kept distinct from [StableUserMessage] so UIs can render the form result; the model sees it as
  * a User message, and [CompactionRetainedItem] preserves it across context compactions within the
- * 64,000-token retention budget. Answering an `ask_user` atomically updates [AskUserSnapshot] and
- * queues this event into [SteerSnapshot] at the same storage index.
+ * 64,000-token retention budget. Answering an `ask_user` updates [AskUserSnapshot] in durable
+ * storage and enqueues this event into the Agent's `TurnStore` steer control channel.
  */
 @Serializable
 @SerialName("event_ask_user")

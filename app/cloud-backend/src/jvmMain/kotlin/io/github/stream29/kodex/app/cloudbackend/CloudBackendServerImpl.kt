@@ -4,6 +4,9 @@ package io.github.stream29.kodex.app.cloudbackend
 
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
+import io.github.stream29.kodex.agentturn.contract.TurnStore
+import io.github.stream29.kodex.agentturn.core.TurnWakeupWorker
+import io.github.stream29.kodex.agentturn.core.TurnWatchdog
 import io.github.stream29.kodex.backend.BackendBusinessProtocol
 import io.github.stream29.kodex.env.protocol.AgentConnectWebSocketPath
 import io.github.stream29.kodex.env.protocol.AuthenticatedTokenContext
@@ -15,6 +18,9 @@ import io.github.stream29.kodex.env.protocol.validateFrontendRole
 import io.github.stream29.kodex.rpc.client.RpcWireSerializers
 import io.github.stream29.kodex.rpc.server.BackendServices
 import io.github.stream29.kodex.rpc.websocket.WebSocketRpcTransport
+import io.github.stream29.kodex.utils.coroutines.cancelAndJoin
+import io.github.stream29.kodex.utils.coroutines.supervisorChildScope
+import io.github.stream29.kodex.utils.mq.MqBroker
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.cio.CIO
 import io.ktor.http.CacheControl
@@ -61,12 +67,14 @@ import io.ktor.util.AttributeKey
 import io.ktor.util.toMap
 import io.ktor.utils.io.readRemaining
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineName
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -128,6 +136,10 @@ public actual suspend fun <R> withCloudBackendServer(
     checkRabbitMqReady: suspend () -> Boolean,
     openAiDeviceAuthGateway: OpenAiDeviceAuthGateway?,
     environmentHub: EnvironmentConnectionHub?,
+    turnStore: TurnStore?,
+    mqBroker: MqBroker?,
+    enableTurnWakeupWorker: Boolean,
+    enableTurnWatchdog: Boolean,
     block: suspend CoroutineScope.(CloudBackendHandle) -> R,
 ): R = coroutineScope {
     val trustedProxies = validateTransportConfig(config)
@@ -830,6 +842,7 @@ public actual suspend fun <R> withCloudBackendServer(
     }
 
     var primaryError: Throwable? = null
+    var turnWorkerScope: CoroutineScope? = null
     try {
         engine.startSuspend(wait = false)
         val boundPort = engine.engine.resolvedConnectors().single().port
@@ -837,12 +850,58 @@ public actual suspend fun <R> withCloudBackendServer(
             val scheme = if (loadedTls != null) "https" else "http"
             resolvedBackendUrl = "$scheme://${config.host}:$boundPort"
         }
+        val activeTurnWatchdog = if (turnStore != null && mqBroker != null) {
+            val workerScope = supervisorChildScope().also { turnWorkerScope = it }
+            val watchdog = TurnWatchdog(
+                turnStore = turnStore,
+                mq = mqBroker,
+                sessionRepository = services.sessionRepository,
+                inspectAgent = { agentId -> inspectPostgresAgentSnapshot(database, agentId) },
+            )
+            if (enableTurnWakeupWorker) {
+                val wakeupWorker = TurnWakeupWorker(
+                    mq = mqBroker,
+                    prefetch = config.turnWakeupPrefetch,
+                ) { agentId ->
+                    handleCloudTurnWakeup(
+                        agentId = agentId,
+                        database = database,
+                        turnStore = turnStore,
+                        sessionRepository = services.sessionRepository,
+                    )
+                }
+                workerScope.launch(CoroutineName("cloud-turn-wakeup-worker")) {
+                    try {
+                        wakeupWorker.run()
+                    } catch (cancellation: CancellationException) {
+                        throw cancellation
+                    } catch (failure: Throwable) {
+                        serverLogger.error(failure) { "TurnWakeupWorker stopped unexpectedly." }
+                    }
+                }
+            }
+            if (enableTurnWatchdog) {
+                workerScope.launch(CoroutineName("cloud-turn-watchdog")) {
+                    try {
+                        watchdog.runLoop(config.turnWatchdogIntervalMs)
+                    } catch (cancellation: CancellationException) {
+                        throw cancellation
+                    } catch (failure: Throwable) {
+                        serverLogger.error(failure) { "TurnWatchdog stopped unexpectedly." }
+                    }
+                }
+            }
+            watchdog
+        } else {
+            null
+        }
         block(
             CloudBackendHandle(
                 boundPort = boundPort,
                 isTls = loadedTls != null,
                 backendInstanceId = activeHub.backendInstanceId,
                 environmentHub = activeHub,
+                turnWatchdog = activeTurnWatchdog,
             ),
         )
     } catch (failure: Throwable) {
@@ -856,10 +915,14 @@ public actual suspend fun <R> withCloudBackendServer(
                     activeTransports.toList()
                 }
                 try {
-                    coroutineScope {
-                        val rpcClosers = toClose.map { async { it.shutdown() } }
-                        val hubCloser = async { activeHub.closeAll() }
-                        (rpcClosers + hubCloser).awaitAll()
+                    try {
+                        turnWorkerScope?.cancelAndJoin()
+                    } finally {
+                        coroutineScope {
+                            val rpcClosers = toClose.map { async { it.shutdown() } }
+                            val hubCloser = async { activeHub.closeAll() }
+                            (rpcClosers + hubCloser).awaitAll()
+                        }
                     }
                 } finally {
                     try {

@@ -69,9 +69,12 @@ private val AllowedTargetTables: Set<String> = KodexBusinessTablesSet + setOf(
 )
 
 /**
- * Exhaustive 33 -> 32 mapping from `v0.9.x` SQLite v5 `agent_commits.type` wire names
- * to `v0.10.0` [AgentCommitType] values.
+ * Exhaustive 32 -> 31 mapping from non-steer `v0.9.x` SQLite v5 `agent_commits.type` wire names
+ * to `v0.10.0` [AgentCommitType] values. Legacy `"steer"` rows are skipped cleanly during import
+ * because unconsumed steers live exclusively in `TurnStore` (Redis) and are not stored in PostgreSQL.
  */
+internal const val LegacyV5SteerCommitType: String = "steer"
+
 internal val LegacyV5CommitTypeMapping: Map<String, AgentCommitType> = mapOf(
     "user_message" to AgentCommitType.UserMessage,
     "assistant_message" to AgentCommitType.AssistantMessageFinal,
@@ -104,7 +107,6 @@ internal val LegacyV5CommitTypeMapping: Map<String, AgentCommitType> = mapOf(
     "llm_request_meta_response" to AgentCommitType.LlmRequestMetaResponse,
     "settings" to AgentCommitType.SettingsSnapshot,
     "unstable" to AgentCommitType.UnstableSnapshot,
-    "steer" to AgentCommitType.SteerSnapshot,
     "ask_user" to AgentCommitType.AskUserSnapshot,
 )
 
@@ -164,6 +166,7 @@ private data class ValidatedSourceSnapshot(
     val sessionGroups: List<ValidatedSessionGroupRow>,
     val schedules: List<ValidatedScheduleRow>,
     val assistantMessagesMerged: Int,
+    val skippedSteerRows: Int,
     val expectedFinalAssistantCommitCount: Int,
     val agentIdSequenceWatermark: Long?,
     val scheduleIdSequenceWatermark: Long?,
@@ -255,6 +258,7 @@ public actual suspend fun importSqliteV5ToPostgres(
         sessionGroupsImported = snapshot.sessionGroups.size,
         schedulesImported = snapshot.schedules.size,
         assistantMessagesMerged = snapshot.assistantMessagesMerged,
+        skippedSteerRows = snapshot.skippedSteerRows,
         agentIdSequenceWatermark = snapshot.agentIdSequenceWatermark,
         scheduleIdSequenceWatermark = snapshot.scheduleIdSequenceWatermark,
         environmentId = config.environmentId,
@@ -552,10 +556,11 @@ private fun validateAndBuildSnapshot(
     }
     validatedAgents.sortWith(compareBy<ValidatedAgentRow> { it.depth }.thenBy { it.agentId })
 
-    // 3. Agent Commits (33 -> 32 mapping + collision check)
+    // 3. Agent Commits (32 -> 31 mapping + skip legacy "steer" + collision check)
     val validatedCommits = ArrayList<ValidatedCommitRow>()
     val seenCommitKeys = HashSet<Triple<Int, Int, String>>()
     var assistantMessagesMerged = 0
+    var skippedSteerRows = 0
     var expectedFinalAssistantCommitCount = 0
 
     sqlite.prepareStatement(
@@ -576,6 +581,10 @@ private fun validateAndBuildSnapshot(
                         message = "Null agent_commits.type encountered for agent_id=$agentId.",
                     )
                 val commitIndex = readNonNegativeInt(rs, 3, "agent_commits.index (agent_id=$agentId, type=$legacyType)")
+                if (legacyType == LegacyV5SteerCommitType) {
+                    skippedSteerRows++
+                    continue
+                }
                 val mappedType = LegacyV5CommitTypeMapping[legacyType]
                     ?: throw SqliteImportException(
                         code = SqliteImportErrorCode.UNKNOWN_COMMIT_TYPE,
@@ -860,6 +869,7 @@ private fun validateAndBuildSnapshot(
         sessionGroups = validatedSessionGroups,
         schedules = validatedSchedules,
         assistantMessagesMerged = assistantMessagesMerged,
+        skippedSteerRows = skippedSteerRows,
         expectedFinalAssistantCommitCount = expectedFinalAssistantCommitCount,
         agentIdSequenceWatermark = agentWatermark,
         scheduleIdSequenceWatermark = scheduleWatermark,

@@ -6,6 +6,7 @@ import io.github.stream29.kodex.agentruntime.contract.PendingAwaitDeadline
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.contract.MutableObservableKodexAgentStorage
+import io.github.stream29.kodex.agentstorage.contract.UndeliveredAskUserAnswer
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
@@ -155,6 +156,12 @@ public interface KodexSessionRepository : CoroutineScope {
 
     /** Removes one root Session entry and its complete subtree and storage. */
     public suspend fun delete(rootAgentId: AgentId)
+
+    /**
+     * Lists answered `ask_user` entries across persisted agents whose corresponding
+     * `StableAskUserEvent` has not yet been committed, ordered deterministically up to [limit].
+     */
+    public suspend fun listUndeliveredAskUserAnswers(limit: Int = 64): List<UndeliveredAskUserAnswer>
 }
 
 /** Explicit deletion did not start because a child of the Session is running. */

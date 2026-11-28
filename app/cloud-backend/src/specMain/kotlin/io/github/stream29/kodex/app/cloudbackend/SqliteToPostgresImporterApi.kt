@@ -30,6 +30,7 @@ public data class SqliteImportReport(
     @SerialName("session_groups_imported") public val sessionGroupsImported: Int,
     @SerialName("schedules_imported") public val schedulesImported: Int,
     @SerialName("assistant_messages_merged") public val assistantMessagesMerged: Int,
+    @SerialName("skipped_steer_rows") public val skippedSteerRows: Int = 0,
     @SerialName("agent_id_sequence_watermark") public val agentIdSequenceWatermark: Long?,
     @SerialName("schedule_id_sequence_watermark") public val scheduleIdSequenceWatermark: Long?,
     @SerialName("environment_id") public val environmentId: String,

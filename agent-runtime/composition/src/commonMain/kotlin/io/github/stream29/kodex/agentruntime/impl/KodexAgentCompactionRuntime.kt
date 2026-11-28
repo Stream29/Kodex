@@ -7,7 +7,6 @@ import io.github.stream29.kodex.agentstate.contract.KodexAgentState
 import io.github.stream29.kodex.agentstate.contract.KodexAgentStateValue
 import io.github.stream29.kodex.agentstate.contract.RequestFinish
 import io.github.stream29.kodex.agentstate.contract.canAppendUserMessage
-import io.github.stream29.kodex.agentstorage.contract.getSteerAt
 import io.github.stream29.kodex.openai.CompactionPhase
 import io.github.stream29.kodex.openai.CompactionReason
 import io.github.stream29.kodex.openai.CompactionTrigger
@@ -30,6 +29,7 @@ internal class KodexAgentCompactionRuntime(
     private val delegate: KodexAgentState,
     private val modelCatalog: OpenAiModelCatalogStore,
     private val logger: KLogger,
+    private val onSteerConsumed: (suspend () -> Unit)? = null,
 ) : ResumableAgentLayer, KodexAgentState by delegate {
 
     override suspend fun resume() {
@@ -133,9 +133,7 @@ internal class KodexAgentCompactionRuntime(
     }
 
     private suspend fun waitForSteer() {
-        latestIndex.first { index ->
-            index >= 0 && storage.getSteerAt(index).isNotEmpty()
-        }
+        delegate.subscribePendingSteer().first { it.isNotEmpty() }
     }
 
     private suspend fun deliverPendingSteer(): Boolean {
@@ -157,6 +155,7 @@ internal class KodexAgentCompactionRuntime(
             if (inputs.isEmpty()) return@withContext false
             logger.info { "Agent steer delivery started (${inputs.size} input(s))." }
             logger.info { "Agent steer delivery completed (${inputs.size} input(s))." }
+            onSteerConsumed?.invoke()
             true
         }
         caller.ensureActive()
@@ -209,10 +208,12 @@ internal class KodexAgentCompactionRuntime(
 internal fun KodexAgentState.compactionRuntime(
     modelCatalog: OpenAiModelCatalogStore,
     logger: KLogger,
+    onSteerConsumed: (suspend () -> Unit)? = null,
 ): KodexAgentCompactionRuntime = KodexAgentCompactionRuntime(
     delegate = this,
     modelCatalog = modelCatalog,
     logger = logger,
+    onSteerConsumed = onSteerConsumed,
 )
 
 private class SteerRequestCancellation : CancellationException("Preempted by pending steer.")

@@ -5,12 +5,15 @@ package io.github.stream29.kodex.agentstorage.postgres
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SteerSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.decodePayloadJson
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.encodePayloadJson
 import io.github.stream29.kodex.agentstorage.contract.MutableObservableKodexAgentStorage
+import io.github.stream29.kodex.agentstorage.contract.StorageFrontier
+import io.github.stream29.kodex.agentstorage.contract.StorageFrontierMismatchException
+import io.github.stream29.kodex.agentstorage.contract.UndeliveredAskUserAnswer
 import io.github.stream29.kodex.agentstorage.contract.validateCommitBatch
 import io.github.stream29.kodex.openai.jsoncodec.OpenAiJsonCodec
 import kotlinx.coroutines.CoroutineDispatcher
@@ -91,10 +94,10 @@ public actual class PostgresAgentStorage actual constructor(
         }
     }
 
-    private suspend fun write(
+    private suspend fun writeTimeline(
         changedTypes: Set<AgentCommitType>?,
         block: (PostgresSqlSession, LockedAgentRow) -> HistoryChange,
-    ): Int {
+    ): TimelineState {
         currentCoroutineContext().ensureActive()
         return publishMutex.withLock {
             withContext(NonCancellable) {
@@ -114,7 +117,7 @@ public actual class PostgresAgentStorage actual constructor(
                     publishTimelineState(timeline)
                     if (groups.isNotEmpty()) onSessionGroupsChanged?.invoke(groups)
                     if (changed) onHistoryChanged?.invoke(changedTypes)
-                    timeline.latestIndex
+                    timeline
                 }
             }
         }
@@ -130,6 +133,55 @@ public actual class PostgresAgentStorage actual constructor(
 
     public actual override suspend fun cacheNonce(): Long = read { session ->
         (session.query("SELECT cache_nonce FROM agents WHERE agent_id = ?", listOf(sqlAgentId)).single()[0] as Number).toLong()
+    }
+
+    public actual override suspend fun currentFrontier(): StorageFrontier = read { session ->
+        val state = readTimelineState(session)
+        StorageFrontier(epoch = state.nonce, latestIndex = state.latestIndex)
+    }
+
+    public actual override suspend fun listUndeliveredAskUserAnswers(): List<UndeliveredAskUserAnswer> = read { session ->
+        val rows = session.query(
+            """
+            WITH latest_snapshot AS (
+                SELECT payload_json
+                FROM agent_commits
+                WHERE agent_id = ? AND type = ?
+                ORDER BY commit_index DESC
+                LIMIT 1
+            ),
+            answered_entries AS (
+                SELECT
+                    t.ord,
+                    (t.elem->>'ask_id')::integer AS ask_id,
+                    t.elem::text AS entry_json
+                FROM latest_snapshot,
+                LATERAL json_array_elements(payload_json::json) WITH ORDINALITY AS t(elem, ord)
+                WHERE t.elem->'answer' IS NOT NULL
+                  AND json_typeof(t.elem->'answer') <> 'null'
+            )
+            SELECT ae.entry_json
+            FROM answered_entries AS ae
+            WHERE NOT EXISTS (
+                SELECT 1
+                FROM agent_commits AS ev
+                WHERE ev.agent_id = ?
+                  AND ev.type = ?
+                  AND (ev.payload_json::json->>'ask_id')::integer = ae.ask_id
+            )
+            ORDER BY ae.ord ASC
+            """.trimIndent(),
+            listOf(
+                sqlAgentId,
+                AgentCommitType.AskUserSnapshot.wireName,
+                sqlAgentId,
+                AgentCommitType.EventAskUser.wireName,
+            ),
+        )
+        rows.map { row ->
+            val entry = OpenAiJsonCodec.decodeFromString(AskUserEntry.serializer(), row[0] as String)
+            UndeliveredAskUserAnswer(agentId = agentId, entry = entry)
+        }
     }
 
     public actual override suspend fun countCommitsIn(
@@ -202,7 +254,7 @@ public actual class PostgresAgentStorage actual constructor(
             commit.commitType.wireName to commit.encodePayloadJson(OpenAiJsonCodec)
         }
         val settings = sorted.filterIsInstance<KodexAgentSettings>().singleOrNull()
-        return write(onHistoryChanged?.let { sorted.mapTo(mutableSetOf()) { it.commitType } }) { tx, locked ->
+        return writeTimeline(onHistoryChanged?.let { sorted.mapTo(mutableSetOf()) { it.commitType } }) { tx, locked ->
             val nextIndex = tailUnsafe(tx) + 1
             for ((wireType, payloadJson) in encoded) {
                 tx.execute(
@@ -217,31 +269,56 @@ public actual class PostgresAgentStorage actual constructor(
                 tx.appendSessionCatalog(sqlAgentId, nextIndex, timestamp, settings)
             }
             HistoryChange(timeline = true, catalog = locked.isRoot)
+        }.latestIndex
+    }
+
+    public actual override suspend fun commitIfAt(expected: StorageFrontier, commits: List<AgentCommit>): Int =
+        commitIfAt(expected, commits, Clock.System.now())
+
+    public actual override suspend fun commitIfAt(
+        expected: StorageFrontier,
+        commits: List<AgentCommit>,
+        timestamp: Instant,
+    ): Int {
+        validateCommitBatch(commits)
+        val sorted = commits.sortedBy { it.commitType.ordinal }
+        val encoded = sorted.map { commit ->
+            commit.commitType.wireName to commit.encodePayloadJson(OpenAiJsonCodec)
         }
+        val settings = sorted.filterIsInstance<KodexAgentSettings>().singleOrNull()
+        return writeTimeline(onHistoryChanged?.let { sorted.mapTo(mutableSetOf()) { it.commitType } }) { tx, locked ->
+            val actualLatestIndex = tailUnsafe(tx)
+            val actual = StorageFrontier(epoch = locked.cacheNonce, latestIndex = actualLatestIndex)
+            if (actual != expected) {
+                throw StorageFrontierMismatchException(expected, actual)
+            }
+            check(actualLatestIndex < Int.MAX_VALUE) { "Agent storage index is exhausted." }
+            val nextIndex = actualLatestIndex + 1
+            for ((wireType, payloadJson) in encoded) {
+                tx.execute(
+                    """
+                    INSERT INTO agent_commits (agent_id, commit_index, type, created_at, payload_json)
+                    VALUES (?, ?, ?, ?, ?)
+                    """.trimIndent(),
+                    listOf(sqlAgentId, nextIndex, wireType, timestamp, payloadJson),
+                )
+            }
+            if (locked.isRoot) {
+                tx.appendSessionCatalog(sqlAgentId, nextIndex, timestamp, settings)
+            }
+            HistoryChange(timeline = true, catalog = locked.isRoot)
+        }.latestIndex
     }
 
     public actual override suspend fun revert(untilExclusive: Int) {
         require(untilExclusive >= 0) { "Revert boundary $untilExclusive must be non-negative." }
-        val emptySteerJson = SteerSnapshot(emptyList()).encodePayloadJson(OpenAiJsonCodec)
-        write(changedTypes = null) { tx, locked ->
+        writeTimeline(changedTypes = null) { tx, locked ->
             val deleted = tx.execute(
                 "DELETE FROM agent_commits WHERE agent_id = ? AND commit_index >= ?",
                 listOf(sqlAgentId, untilExclusive),
             )
             val changed = deleted != 0
-            val cleared = tx.execute(
-                """
-                UPDATE agent_commits
-                SET payload_json = ?
-                WHERE agent_id = ?
-                  AND type = ?
-                  AND payload_json <> '[]'
-                  AND json_array_length(payload_json::json) > 0
-                """.trimIndent(),
-                listOf(emptySteerJson, sqlAgentId, AgentCommitType.SteerSnapshot.wireName),
-            )
-            val clearedSteer = cleared != 0
-            if (changed || clearedSteer) {
+            if (changed) {
                 tx.execute(
                     "UPDATE agents SET cache_nonce = cache_nonce + 1 WHERE agent_id = ?",
                     listOf(sqlAgentId),
@@ -250,8 +327,34 @@ public actual class PostgresAgentStorage actual constructor(
             if (changed && locked.isRoot) {
                 tx.recomputeSessionCatalog(agentId)
             }
-            HistoryChange(timeline = changed || clearedSteer, catalog = changed && locked.isRoot)
+            HistoryChange(timeline = changed, catalog = changed && locked.isRoot)
         }
+    }
+
+    public actual override suspend fun revertIfAt(expectedEpoch: Long, untilExclusive: Int): Long {
+        require(untilExclusive >= 0) { "Revert boundary $untilExclusive must be non-negative." }
+        return writeTimeline(changedTypes = null) { tx, locked ->
+            val actualLatestIndex = tailUnsafe(tx)
+            if (locked.cacheNonce != expectedEpoch) {
+                throw StorageFrontierMismatchException(
+                    expected = StorageFrontier(epoch = expectedEpoch, latestIndex = actualLatestIndex),
+                    actual = StorageFrontier(epoch = locked.cacheNonce, latestIndex = actualLatestIndex),
+                )
+            }
+            val deleted = tx.execute(
+                "DELETE FROM agent_commits WHERE agent_id = ? AND commit_index >= ?",
+                listOf(sqlAgentId, untilExclusive),
+            )
+            val changed = deleted != 0
+            tx.execute(
+                "UPDATE agents SET cache_nonce = cache_nonce + 1 WHERE agent_id = ?",
+                listOf(sqlAgentId),
+            )
+            if (changed && locked.isRoot) {
+                tx.recomputeSessionCatalog(agentId)
+            }
+            HistoryChange(timeline = true, catalog = changed && locked.isRoot)
+        }.nonce
     }
 }
 

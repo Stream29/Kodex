@@ -5,27 +5,35 @@ import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserAnswer
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAskUserEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCompletedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCreatedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableWebSearchCall
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SteerSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
+import io.github.stream29.kodex.agentstorage.contract.StorageFrontier
+import io.github.stream29.kodex.agentstorage.contract.StorageFrontierMismatchException
+import io.github.stream29.kodex.agentstorage.contract.UndeliveredAskUserAnswer
+import io.github.stream29.kodex.agentstorage.contract.ext.createAskUser
 import io.github.stream29.kodex.agentstorage.contract.ext.initialize
 import io.github.stream29.kodex.agentstorage.contract.getCommitAtOrAfter
 import io.github.stream29.kodex.agentstorage.contract.getCommitAtOrBefore
 import io.github.stream29.kodex.agentstorage.contract.getCommitExact
 import io.github.stream29.kodex.agentstorage.contract.getCommitsIn
-import io.github.stream29.kodex.agentstorage.contract.getSteerAt
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.MessagePhase
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.ResponseItem
+import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputAnswer
+import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
+import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputQuestion
+import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -120,17 +128,15 @@ val postgresStorageTest by testSuite(compartment = { TestCompartment.RealTime })
                 conn.execute(
                     """
                     INSERT INTO agent_commits (agent_id, commit_index, type, created_at, payload_json)
-                    VALUES (91, 1, 'event_subagent_completed', '2026-11-19T00:00:00Z', ?),
-                           (91, 2, 'steer_snapshot', '2026-11-19T00:00:00Z', ?)
+                    VALUES (91, 1, 'event_subagent_completed', '2026-11-19T00:00:00Z', ?)
                     """.trimIndent(),
-                    listOf(oldPayload, "[$oldPayload]"),
+                    listOf(oldPayload),
                 )
             }
             val parent = PostgresAgentStorage(db, AgentId(91))
             assertEquals(spawn, parent.getCommitExact(0, AgentCommitType.IndexTypes)?.commit)
             assertEquals(completion, parent.getCommitExact(1, AgentCommitType.IndexTypes)?.commit)
             assertNull(parent.getCommitExact(1, AgentCommitType.WorkTypes))
-            assertEquals(listOf(completion), parent.getSteerAt(2))
             for (elsewhere in listOf(12, 90, 92)) {
                 assertEquals(-1, PostgresAgentStorage(db, AgentId(elsewhere)).latestIndex())
             }
@@ -151,15 +157,19 @@ val postgresStorageTest by testSuite(compartment = { TestCompartment.RealTime })
             })
             assertEquals(1L, store.cacheNonce())
             assertEquals(-1, store.latestIndexFlow.value)
-            store.commit(SteerSnapshot(listOf(StableUserMessage(listOf(ContentItem.InputText("queued"))))))
-            store.commit(SteerSnapshot(emptyList()))
+            store.commit(StableUserMessage(listOf(ContentItem.InputText("first"))))
+            store.commit(StableUserMessage(listOf(ContentItem.InputText("second"))))
+            store.commit(StableUserMessage(listOf(ContentItem.InputText("third"))))
             assertEquals(1L, store.cacheNonce())
 
-            store.revert(2) // Clears the older non-empty steer snapshot without deleting a row.
+            store.revert(3) // No-op revert beyond tail must not increment nonce or emit callback.
+            assertEquals(1L, store.cacheNonce.value)
+            assertEquals(2, store.latestIndexFlow.value)
+
+            store.revert(2)
             assertEquals(2L, store.cacheNonce.value)
             assertEquals(1, store.latestIndexFlow.value)
-            assertTrue(store.getSteerAt(0).isEmpty())
-            store.revert(2) // Both remaining snapshots are already empty.
+            store.revert(2) // Already reverted; no-op.
             assertEquals(2L, observer.cacheNonce())
             assertEquals(1L, observer.cacheNonce.value)
             observer.refreshObservableState()
@@ -170,7 +180,7 @@ val postgresStorageTest by testSuite(compartment = { TestCompartment.RealTime })
             assertEquals(3L, store.cacheNonce())
             assertEquals(0, store.latestIndexFlow.value)
             assertEquals(
-                listOf(Triple(0, false, 1L), Triple(1, false, 1L), Triple(1, true, 2L), Triple(0, true, 3L)),
+                listOf(Triple(0, false, 1L), Triple(1, false, 1L), Triple(2, false, 1L), Triple(1, true, 2L), Triple(0, true, 3L)),
                 seen,
             )
 
@@ -186,7 +196,7 @@ val postgresStorageTest by testSuite(compartment = { TestCompartment.RealTime })
             db.withConnection { it.execute("UPDATE agents SET cache_nonce = ? WHERE agent_id = 0", listOf(Long.MAX_VALUE)) }
             var callbacks = 0
             val store = PostgresAgentStorage(db, AgentId(0), onHistoryChanged = { callbacks++ })
-            store.commit(SteerSnapshot(emptyList()))
+            store.commit(UnstableSnapshot(emptyList()))
             val failure = assertFailsWith<PostgresFailure> { store.revert(0) }
             assertEquals(PostgresErrorKind.DataException, failure.kind)
             assertEquals(1, callbacks)
@@ -385,6 +395,139 @@ val postgresStorageTest by testSuite(compartment = { TestCompartment.RealTime })
             assertEquals(1, storage.commit(StableUserMessage(listOf(ContentItem.InputText("after-drop")))))
             assertEquals(1, storage.latestIndex())
             assertEquals(2, storage.countCommitsIn(0..10, AgentCommitType.IndexTypes))
+        }
+    }
+
+    test("commitIfAt and revertIfAt enforce PostgreSQL frontier fencing across concurrent writers and stale epochs") {
+        withIsolatedPostgresDatabaseSuspend(maxPoolSize = 8) { db ->
+            db.seedRootZero()
+            var historyCallbacks = 0
+            val workerA = PostgresAgentStorage(db, AgentId(0), dispatcher = Dispatchers.IO, onHistoryChanged = { historyCallbacks++ })
+            val workerB = PostgresAgentStorage(db, AgentId(0), dispatcher = Dispatchers.IO)
+            val workerC = PostgresAgentStorage(db, AgentId(0), dispatcher = Dispatchers.IO)
+
+            val fInit = workerA.currentFrontier()
+            assertEquals(StorageFrontier(epoch = 1L, latestIndex = -1), fInit)
+
+            // Matching frontier succeeds on empty timeline.
+            assertEquals(0, workerA.commitIfAt(fInit, listOf(StableUserMessage(listOf(ContentItem.InputText("m0"))))))
+            assertEquals(1, historyCallbacks)
+            val f0 = workerA.currentFrontier()
+            assertEquals(StorageFrontier(epoch = 1L, latestIndex = 0), f0)
+
+            // Stale latestIndex is rejected inside PG without modifying rows or emitting callbacks.
+            val staleIdx = assertFailsWith<StorageFrontierMismatchException> {
+                workerA.commitIfAt(fInit, listOf(StableUserMessage(listOf(ContentItem.InputText("stale")))))
+            }
+            assertEquals(fInit, staleIdx.expected)
+            assertEquals(f0, staleIdx.actual)
+            assertEquals(1, historyCallbacks)
+            assertEquals(0, workerB.latestIndex())
+
+            // Concurrent multi-connection commitIfAt race at the same frontier: exactly one wins.
+            val racers = listOf(workerA, workerB, workerC, PostgresAgentStorage(db, AgentId(0), dispatcher = Dispatchers.IO))
+            val raceResults = coroutineScope {
+                racers.mapIndexed { idx, writer ->
+                    async(Dispatchers.IO) {
+                        runCatching {
+                            writer.commitIfAt(f0, listOf(StableUserMessage(listOf(ContentItem.InputText("race-$idx")))))
+                        }
+                    }
+                }.awaitAll()
+            }
+            assertEquals(1, raceResults.count { it.isSuccess })
+            assertEquals(3, raceResults.count { it.exceptionOrNull() is StorageFrontierMismatchException })
+            val f1 = workerA.currentFrontier()
+            assertEquals(StorageFrontier(epoch = 1L, latestIndex = 1), f1)
+
+            // revertIfAt on matching epoch advances cache_nonce in PG and returns expectedEpoch + 1.
+            val epoch2 = workerB.revertIfAt(expectedEpoch = 1L, untilExclusive = 1)
+            assertEquals(2L, epoch2)
+            assertEquals(StorageFrontier(epoch = 2L, latestIndex = 0), workerA.currentFrontier())
+
+            // Zombie worker holding stale epoch (even though latestIndex == 0 matches!) is fenced out by PG.
+            val callbacksBeforeZombie = historyCallbacks
+            val zombieErr = assertFailsWith<StorageFrontierMismatchException> {
+                workerA.commitIfAt(f0, listOf(StableUserMessage(listOf(ContentItem.InputText("zombie")))))
+            }
+            assertEquals(f0, zombieErr.expected)
+            assertEquals(StorageFrontier(epoch = 2L, latestIndex = 0), zombieErr.actual)
+            assertEquals(callbacksBeforeZombie, historyCallbacks)
+
+            // Stale revertIfAt on workerC (whose in-memory cacheNonce is still 1!) is rejected inside PG transaction.
+            assertEquals(1L, workerC.cacheNonce.value)
+            val staleRevertErr = assertFailsWith<StorageFrontierMismatchException> {
+                workerC.revertIfAt(expectedEpoch = 1L, untilExclusive = 0)
+            }
+            assertEquals(StorageFrontier(epoch = 1L, latestIndex = 0), staleRevertErr.expected)
+            assertEquals(StorageFrontier(epoch = 2L, latestIndex = 0), staleRevertErr.actual)
+            assertEquals(0, workerA.latestIndex())
+
+            // Fresh commitIfAt at epoch 2 succeeds.
+            assertEquals(1, workerC.commitIfAt(StorageFrontier(epoch = 2L, latestIndex = 0), listOf(StableUserMessage(listOf(ContentItem.InputText("post-revert"))))))
+            assertEquals(StorageFrontier(epoch = 2L, latestIndex = 1), workerA.currentFrontier())
+        }
+    }
+
+    test("listUndeliveredAskUserAnswers detects answered-but-uncommitted entries and reacts to delivery and revert") {
+        withIsolatedPostgresDatabaseSuspend { db ->
+            db.seedRootZero()
+            val storage = PostgresAgentStorage(db, AgentId(0))
+            assertEquals(emptyList(), storage.listUndeliveredAskUserAnswers())
+
+            storage.initialize(KodexAgentSettings(model = OpenAiModelId("pg-ask")))
+            val q1 = RequestUserInputArgs(
+                questions = listOf(RequestUserInputQuestion(id = "q1", header = "H1", question = "One?")),
+            )
+            val q2 = RequestUserInputArgs(
+                questions = listOf(RequestUserInputQuestion(id = "q2", header = "H2", question = "Two?")),
+            )
+            val ask1 = storage.createAskUser(q1, Instant.fromEpochSeconds(10))
+            val ask2 = storage.createAskUser(q2, Instant.fromEpochSeconds(11))
+            assertEquals(emptyList(), storage.listUndeliveredAskUserAnswers())
+
+            val resp1 = RequestUserInputResponse(answers = mapOf("q1" to RequestUserInputAnswer(listOf("alpha"))))
+            val resp2 = RequestUserInputResponse(answers = mapOf("q2" to RequestUserInputAnswer(listOf("beta"))))
+            val answered1 = ask1.copy(answer = AskUserAnswer(resp1, Instant.fromEpochSeconds(12)))
+            val answered2 = ask2.copy(answer = AskUserAnswer(resp2, Instant.fromEpochSeconds(13)))
+
+            val snap1Idx = storage.commit(AskUserSnapshot(listOf(answered1, ask2)), Instant.fromEpochSeconds(12))
+            assertEquals(
+                listOf(UndeliveredAskUserAnswer(AgentId(0), answered1)),
+                storage.listUndeliveredAskUserAnswers(),
+            )
+
+            storage.commit(AskUserSnapshot(listOf(answered1, answered2)), Instant.fromEpochSeconds(13))
+            assertEquals(
+                listOf(
+                    UndeliveredAskUserAnswer(AgentId(0), answered1),
+                    UndeliveredAskUserAnswer(AgentId(0), answered2),
+                ),
+                storage.listUndeliveredAskUserAnswers(),
+            )
+
+            val ev1Idx = storage.commit(StableAskUserEvent(ask1.askId, q1, resp1), Instant.fromEpochSeconds(14))
+            assertEquals(
+                listOf(UndeliveredAskUserAnswer(AgentId(0), answered2)),
+                storage.listUndeliveredAskUserAnswers(),
+            )
+
+            storage.commit(StableAskUserEvent(ask2.askId, q2, resp2), Instant.fromEpochSeconds(15))
+            assertEquals(emptyList(), storage.listUndeliveredAskUserAnswers())
+
+            // Reverting past ev1Idx exposes both answered entries again.
+            storage.revert(ev1Idx)
+            assertEquals(
+                listOf(
+                    UndeliveredAskUserAnswer(AgentId(0), answered1),
+                    UndeliveredAskUserAnswer(AgentId(0), answered2),
+                ),
+                storage.listUndeliveredAskUserAnswers(),
+            )
+
+            // Reverting past snap1Idx restores unanswered state.
+            storage.revert(snap1Idx)
+            assertEquals(emptyList(), storage.listUndeliveredAskUserAnswers())
         }
     }
 }

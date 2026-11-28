@@ -21,6 +21,8 @@ import io.github.stream29.kodex.agentstorage.postgres.PostgresConfig
 import io.github.stream29.kodex.agentstorage.postgres.PostgresCredentials
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.agentstorage.postgres.PostgresSslMode
+import io.github.stream29.kodex.agentturn.redis.RedisTurnStore
+import io.github.stream29.kodex.agentturn.redis.RedisTurnStoreConfig
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.TokenRole
 import io.github.stream29.kodex.rpc.server.withBackendServicesWithPersistence
@@ -224,6 +226,31 @@ internal class ServeCommand : PostgresCliCommand(name = "serve") {
         envvar = "KODEX_ENVIRONMENT_ID",
         help = "Session environment identifier",
     ).default(DefaultSessionEnvironmentId)
+    private val turnKeyPrefix: String by option(
+        "--turn-key-prefix",
+        envvar = "KODEX_TURN_KEY_PREFIX",
+        help = "Redis key prefix for distributed TurnStore state and control queues",
+    ).default(CloudBackendServerConfig.DefaultTurnKeyPrefix)
+    private val turnLeaseTtlMs: Long by option(
+        "--turn-lease-ttl-ms",
+        envvar = "KODEX_TURN_LEASE_TTL_MS",
+        help = "Redis Turn lease TTL in milliseconds",
+    ).long().default(CloudBackendServerConfig.DefaultTurnLeaseTtlMs)
+    private val turnClaimTtlMs: Long by option(
+        "--turn-claim-ttl-ms",
+        envvar = "KODEX_TURN_CLAIM_TTL_MS",
+        help = "Redis Watchdog claim TTL in milliseconds",
+    ).long().default(CloudBackendServerConfig.DefaultTurnClaimTtlMs)
+    private val turnWatchdogIntervalMs: Long by option(
+        "--turn-watchdog-interval-ms",
+        envvar = "KODEX_TURN_WATCHDOG_INTERVAL_MS",
+        help = "TurnWatchdog reconciliation sweep interval in milliseconds",
+    ).long().default(CloudBackendServerConfig.DefaultTurnWatchdogIntervalMs)
+    private val turnWakeupPrefetch: Int by option(
+        "--turn-wakeup-prefetch",
+        envvar = "KODEX_TURN_WAKEUP_PREFETCH",
+        help = "RabbitMQ TurnWakeupWorker prefetch concurrency",
+    ).int().default(CloudBackendServerConfig.DefaultTurnWakeupPrefetch)
 
     override fun run() {
         val tls = when {
@@ -248,16 +275,28 @@ internal class ServeCommand : PostgresCliCommand(name = "serve") {
             staticDir = staticDir,
             workingDirectory = workingDirectory,
             sessionTtlSeconds = sessionTtlSeconds,
+            turnKeyPrefix = turnKeyPrefix,
+            turnLeaseTtlMs = turnLeaseTtlMs,
+            turnClaimTtlMs = turnClaimTtlMs,
+            turnWatchdogIntervalMs = turnWatchdogIntervalMs,
+            turnWakeupPrefetch = turnWakeupPrefetch,
         )
         validateTransportConfig(serverConfig)
 
         val redisConfig = RedisStreamConfig(uri = redisUri, password = redisPassword)
+        val turnStoreConfig = RedisTurnStoreConfig(
+            uri = redisUri,
+            keyPrefix = serverConfig.turnKeyPrefix,
+            password = redisPassword,
+            leaseTtlMs = serverConfig.turnLeaseTtlMs,
+            claimTtlMs = serverConfig.turnClaimTtlMs,
+        )
         val rabbitConfig = RabbitMqConfig(uri = rabbitMqUri)
 
         cliLogger.info {
             "Starting kodex-cloud-backend host=$host port=$port tls=${tls != null} " +
                 "trustedProxies=${serverConfig.trustedProxies.size} insecureHttp=$insecureHttp " +
-                "pg=$pgHost:$pgPort/$pgDatabase redis=$redisConfig rabbitmq=$rabbitConfig"
+                "pg=$pgHost:$pgPort/$pgDatabase redis=$redisConfig turnStore=$turnStoreConfig rabbitmq=$rabbitConfig"
         }
 
         val shutdownSignal = CompletableDeferred<Unit>()
@@ -270,53 +309,58 @@ internal class ServeCommand : PostgresCliCommand(name = "serve") {
                 val tokenStore = PostgresDeviceTokenStore(database)
                 val oauthHub = CloudOAuthCallbackHub()
                 RedisStreamService(redisConfig).use { streamService ->
-                    RabbitMqBroker(rabbitConfig).use { broker ->
-                        runBlocking {
-                            val effectiveBase = publicBaseUrl?.trimEnd('/') ?: run {
-                                val scheme = if (tls != null) "https" else "http"
-                                "$scheme://$host:$port"
-                            }
-                            withBackendServicesWithPersistence(
-                                home = Path(homeDir),
-                                codexHome = Path(codexHomeDir),
-                                agentsHome = Path(agentsHomeDir),
-                                broker = broker,
-                                streamService = streamService,
-                                oauthCandidates = { target -> oauthHub.candidateRedirectUris(effectiveBase, target) },
-                                openOAuthListener = { scope, target, candidates ->
-                                    oauthHub.openListener(scope, target, candidates)
-                                },
-                                createPersistence = { owner, dependencies, activeBroker, checkAdmission ->
-                                    createPostgresBackendPersistence(
-                                        owner = owner,
+                    RedisTurnStore(turnStoreConfig).use { turnStore ->
+                        RabbitMqBroker(rabbitConfig).use { broker ->
+                            runBlocking {
+                                val effectiveBase = publicBaseUrl?.trimEnd('/') ?: run {
+                                    val scheme = if (tls != null) "https" else "http"
+                                    "$scheme://$host:$port"
+                                }
+                                withBackendServicesWithPersistence(
+                                    home = Path(homeDir),
+                                    codexHome = Path(codexHomeDir),
+                                    agentsHome = Path(agentsHomeDir),
+                                    broker = broker,
+                                    streamService = streamService,
+                                    turnStore = turnStore,
+                                    oauthCandidates = { target -> oauthHub.candidateRedirectUris(effectiveBase, target) },
+                                    openOAuthListener = { scope, target, candidates ->
+                                        oauthHub.openListener(scope, target, candidates)
+                                    },
+                                    createPersistence = { owner, dependencies, activeBroker, checkAdmission ->
+                                        createPostgresBackendPersistence(
+                                            owner = owner,
+                                            database = database,
+                                            dependencies = dependencies,
+                                            broker = activeBroker,
+                                            checkAdmission = checkAdmission,
+                                            environmentId = environmentId,
+                                        )
+                                    },
+                                ) { services ->
+                                    withCloudBackendServer(
+                                        config = serverConfig,
                                         database = database,
-                                        dependencies = dependencies,
-                                        broker = activeBroker,
-                                        checkAdmission = checkAdmission,
-                                        environmentId = environmentId,
-                                    )
-                                },
-                            ) { services ->
-                                withCloudBackendServer(
-                                    config = serverConfig,
-                                    database = database,
-                                    tokenStore = tokenStore,
-                                    services = services,
-                                    oauthCallbackHub = oauthHub,
-                                    checkRedisReady = {
-                                        streamService.exists("__kodex_readyz__")
-                                        true
-                                    },
-                                    checkRabbitMqReady = {
-                                        broker.publish("kodex.readyz", "readyz.ping", ByteArray(0))
-                                        true
-                                    },
-                                ) { handle ->
-                                    cliLogger.info {
-                                        "kodex-cloud-backend listening on ${if (handle.isTls) "https" else "http"}://$host:${handle.boundPort}"
+                                        tokenStore = tokenStore,
+                                        services = services,
+                                        oauthCallbackHub = oauthHub,
+                                        checkRedisReady = {
+                                            streamService.exists("__kodex_readyz__")
+                                            true
+                                        },
+                                        checkRabbitMqReady = {
+                                            broker.publish("kodex.readyz", "readyz.ping", ByteArray(0))
+                                            true
+                                        },
+                                        turnStore = turnStore,
+                                        mqBroker = broker,
+                                    ) { handle ->
+                                        cliLogger.info {
+                                            "kodex-cloud-backend listening on ${if (handle.isTls) "https" else "http"}://$host:${handle.boundPort}"
+                                        }
+                                        shutdownSignal.await()
+                                        services.shutdownSessions()
                                     }
-                                    shutdownSignal.await()
-                                    services.shutdownSessions()
                                 }
                             }
                         }

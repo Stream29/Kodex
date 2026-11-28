@@ -11,6 +11,7 @@ import io.github.stream29.kodex.agentstate.contract.canCompact
 import io.github.stream29.kodex.agentstate.contract.canRequestResponseApi
 import io.github.stream29.kodex.agentstate.tool.toPendingToolEvent
 import io.github.stream29.kodex.agentstate.tool.visibleToolSpecs
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
@@ -18,8 +19,12 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAgentMessage
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAskUserEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableDeveloperMessage
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableScheduleEvent
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCompletedEvent
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTerminalExitedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContextCompaction
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableImageGenerationCall
@@ -43,8 +48,12 @@ import io.github.stream29.kodex.agentstorage.contract.ext.buildCompactionRetaine
 import io.github.stream29.kodex.agentstorage.contract.ext.createAskUser
 import io.github.stream29.kodex.agentstorage.contract.getLlmRequestMetaAtOrNull
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
-import io.github.stream29.kodex.agentstorage.contract.getSteerAt
 import io.github.stream29.kodex.agentstorage.contract.getUnstableAtOrNull
+import io.github.stream29.kodex.agentturn.contract.TurnControl
+import io.github.stream29.kodex.agentturn.contract.TurnControlInterruptMode
+import io.github.stream29.kodex.agentturn.contract.TurnStore
+import io.github.stream29.kodex.agentturn.inmemory.InMemoryTurnStore
+import io.github.stream29.kodex.openai.MessagePhase
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 import io.github.stream29.kodex.openai.CodexResponsesMetadata
@@ -77,11 +86,13 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.job
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -114,14 +125,21 @@ public actual suspend fun CoroutineScope.KodexAgentState(
     storage: MutableKodexAgentStorage,
     contextSettings: StateFlow<AgentContextSettings>,
     clock: Clock,
+    turnStore: TurnStore?,
 ): KodexAgentState {
     val stateScope = supervisorChildScope()
+    var ownedTurnStore: TurnStore? = null
     try {
         val loadedLatestIndex = storage.latestIndex()
+        val effectiveTurnStore = turnStore ?: InMemoryTurnStore().also { ownedTurnStore = it }
+        ownedTurnStore?.let { owned ->
+            stateScope.coroutineContext.job.invokeOnCompletion { owned.close() }
+        }
         return KodexAgentStateImpl(
             scope = stateScope,
             client = client,
             storage = storage,
+            turnStore = effectiveTurnStore,
             contextSettings = contextSettings,
             clock = clock,
             fallbackThreadId = Uuid.random().toString(),
@@ -129,6 +147,7 @@ public actual suspend fun CoroutineScope.KodexAgentState(
             initialState = storage.stateAt(loadedLatestIndex),
         )
     } catch (failure: Throwable) {
+        ownedTurnStore?.close()
         stateScope.cancel()
         throw failure
     }
@@ -146,6 +165,7 @@ private class KodexAgentStateImpl(
     scope: CoroutineScope,
     private val client: OpenAiClient,
     override val storage: MutableKodexAgentStorage,
+    override val turnStore: TurnStore,
     contextSettings: StateFlow<AgentContextSettings>,
     private val clock: Clock,
     private val fallbackThreadId: String,
@@ -154,6 +174,8 @@ private class KodexAgentStateImpl(
 ) : KodexAgentState, CoroutineScope by scope {
     private val contextPrefixResolver = AgentContextPrefixResolver(contextSettings)
     private val writeMutex = Mutex()
+    private val turnAgentId: AgentId = storage.agentId ?: AgentId(0)
+    private val modifyStorage: MutableKodexAgentStorage = RevertPruningStorage(storage, turnStore, turnAgentId)
     private fun now(): Instant = clock.now()
 
     override var lastResponseFailure: OpenAiFailureDiagnostic? = null
@@ -165,6 +187,12 @@ private class KodexAgentStateImpl(
     override val latestIndex: StateFlow<Int>
         field = MutableStateFlow(loadedLatestIndex)
 
+    override suspend fun getPendingSteer(): List<AgentCommit.Steerable> =
+        turnStore.listPendingSteers(turnAgentId)
+
+    override fun subscribePendingSteer(): Flow<List<AgentCommit.Steerable>> =
+        turnStore.subscribePendingSteers(turnAgentId)
+
     override suspend fun <T> modify(
         block: suspend (MutableKodexAgentStorage) -> T,
     ): T =
@@ -173,7 +201,7 @@ private class KodexAgentStateImpl(
             inFlight = KodexAgentStateValue.ExternalWrite,
             resyncOnSuccess = true,
         ) {
-            block(storage)
+            block(modifyStorage)
         }
 
     override suspend fun requestResponseApi(): RequestFinish {
@@ -424,14 +452,25 @@ private class KodexAgentStateImpl(
         }
     }
 
+    @OptIn(ExperimentalUuidApi::class)
     override suspend fun steer(events: List<AgentCommit.Steerable>): Int =
         writeMutex.withLock {
             if (events.isEmpty()) return@withLock latestIndex.value
-            val index = storage.steer(events)
-            latestIndex.value = index
-            index
+            val frontier = storage.currentFrontier()
+            require(frontier.latestIndex >= 0) { "Steer updates require an existing state index." }
+            turnStore.enqueueControl(
+                agentId = turnAgentId,
+                control = TurnControl.Steer(
+                    commandId = Uuid.generateV7().toString(),
+                    targetEpoch = frontier.epoch,
+                    events = events,
+                ),
+                interruptMode = TurnControlInterruptMode.Steer,
+            )
+            frontier.latestIndex
         }
 
+    @OptIn(ExperimentalUuidApi::class)
     override suspend fun consumeSteer(): List<AgentCommit.Steerable> {
         writeMutex.lock()
         try {
@@ -441,18 +480,58 @@ private class KodexAgentStateImpl(
             }
             currentState.requireCanAppendUserMessage()
             val currentLatest = storage.latestIndex()
-            if (currentLatest < 0 || storage.getSteerAt(currentLatest).isEmpty()) {
+            if (currentLatest < 0) {
+                return emptyList()
+            }
+            require(storage.pendingToolEventsAt(currentLatest).isEmpty()) {
+                "Cannot consume steer while local tool calls are pending."
+            }
+            val leadingSteers = turnStore.listControls(turnAgentId)
+                .takeWhile { it.control is TurnControl.Steer }
+            if (leadingSteers.isEmpty()) {
+                return emptyList()
+            }
+            val events = leadingSteers.flatMap { (it.control as TurnControl.Steer).events }
+            if (events.isEmpty()) {
+                turnStore.removeControlsBatch(turnAgentId, leadingSteers.map { it.raw })
                 return emptyList()
             }
             state.value = KodexAgentStateValue.ExternalWrite
             var succeeded = false
             try {
-                val consumed = storage.consumeSteer()
+                val timestamp = now()
+                var currentSettings = storage.getSettingsAt(currentLatest)
+                var previousMessageStartsNewTurn = storage.startsNewTurnAfter(currentLatest)
+                for (event in events) {
+                    val isUserTurnInput = event is StableUserMessage ||
+                        event is StableAskUserEvent ||
+                        event is StableScheduleEvent ||
+                        event is StableSubagentCompletedEvent ||
+                        event is StableTerminalExitedEvent
+                    val startsNewTurn = isUserTurnInput && previousMessageStartsNewTurn
+                    val commits = buildList<AgentCommit> {
+                        if (startsNewTurn) {
+                            currentSettings = currentSettings.copy(
+                                turnId = Uuid.generateV7().toString(),
+                            )
+                            add(currentSettings)
+                        }
+                        add(event)
+                    }
+                    storage.commit(commits, timestamp)
+                    previousMessageStartsNewTurn = when {
+                        event is StableAssistantMessage -> event.phase != MessagePhase.Commentary
+                        isUserTurnInput -> false
+                        else -> previousMessageStartsNewTurn
+                    }
+                }
+                // Remove consumed steer controls from TurnStore ONLY after durable commits succeed.
+                turnStore.removeControlsBatch(turnAgentId, leadingSteers.map { it.raw })
                 val index = storage.latestIndex()
                 latestIndex.value = index
                 state.value = storage.stateAt(index)
                 succeeded = true
-                return consumed
+                return events
             } finally {
                 if (!succeeded) {
                     withContext(NonCancellable) {
@@ -546,12 +625,28 @@ private class KodexAgentStateImpl(
         created
     }
 
+    @OptIn(ExperimentalUuidApi::class)
     override suspend fun answerAskUser(
         askId: AskId,
         response: RequestUserInputResponse,
     ): AskUserEntry = writeMutex.withLock {
         val answered = storage.answerAskUser(askId, response, now())
-        latestIndex.value = storage.latestIndex()
+        val frontier = storage.currentFrontier()
+        latestIndex.value = frontier.latestIndex
+        val askEvent = StableAskUserEvent(
+            askId = answered.askId,
+            arguments = answered.questions,
+            response = response,
+        )
+        turnStore.enqueueControl(
+            agentId = turnAgentId,
+            control = TurnControl.Steer(
+                commandId = Uuid.generateV7().toString(),
+                targetEpoch = frontier.epoch,
+                events = listOf(askEvent),
+            ),
+            interruptMode = TurnControlInterruptMode.Steer,
+        )
         answered
     }
 
@@ -1030,5 +1125,23 @@ private fun ResponseItem.toRequestResponse(
         -> KodexAgentStateValue.RequestResponse.ToolCall(events)
 
         else -> KodexAgentStateValue.RequestResponse.Unknown(events)
+    }
+}
+
+private class RevertPruningStorage(
+    private val delegate: MutableKodexAgentStorage,
+    private val turnStore: TurnStore,
+    private val turnAgentId: AgentId,
+) : MutableKodexAgentStorage by delegate {
+    override suspend fun revert(untilExclusive: Int) {
+        val epochBefore = delegate.cacheNonce()
+        delegate.revert(untilExclusive)
+        turnStore.pruneControls(turnAgentId, epochBefore)
+    }
+
+    override suspend fun revertIfAt(expectedEpoch: Long, untilExclusive: Int): Long {
+        val nextEpoch = delegate.revertIfAt(expectedEpoch, untilExclusive)
+        turnStore.pruneControls(turnAgentId, expectedEpoch)
+        return nextEpoch
     }
 }

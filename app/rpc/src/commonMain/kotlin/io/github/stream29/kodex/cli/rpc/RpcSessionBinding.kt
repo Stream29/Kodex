@@ -14,7 +14,6 @@ import io.github.stream29.kodex.agentstorage.contract.getAskUsersAt
 import io.github.stream29.kodex.agentstorage.contract.getCommitAtOrBefore
 import io.github.stream29.kodex.agentstorage.contract.getLlmRequestMetaAtOrNull
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
-import io.github.stream29.kodex.agentstorage.contract.getSteerAt
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.rpc.client.asSuspendMutableStateFlow
 import io.github.stream29.kodex.rpc.client.rpcCachedAgentStorage
@@ -111,9 +110,9 @@ public actual class RpcSessionBinding private constructor(
             val shell = scope.rpcStateIn(
                 { runtime.getShellSessions(agentId) }, { runtime.getShellSessionsFlow(agentId).requiredState() },
             )
-            val pending = scope.visibleValue(storage) { position ->
-                if (position >= 0) storage.getSteerAt(position) else emptyList()
-            }
+            val pending = scope.rpcStateIn(
+                { runtime.getPendingSteer(agentId) }, { runtime.getPendingSteerFlow(agentId).requiredState() },
+            )
             val pendingAskUser = scope.visibleValue(storage) { position ->
                 if (position >= 0) {
                     storage.getAskUsersAt(position)

@@ -19,6 +19,7 @@ kotlin {
             implementation(project(":agent-runtime-composition"))
             implementation(project(":openai-json-codec"))
             implementation(project(":agent-state-core"))
+            implementation(project(":agent-turn-in-memory"))
             implementation(project(":utils-coroutines"))
             implementation(libs.postgresql)
             implementation(libs.hikaricp)

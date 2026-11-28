@@ -228,8 +228,8 @@ private fun insertSqliteCommit(
 }
 
 val sqliteToPostgresImporterTest by testSuite(compartment = { TestCompartment.RealTime }) {
-    test("33->32 legacy commit type mapping, report JSON serialization, and CLI import-sqlite registration") {
-        assertEquals(33, LegacyV5CommitTypeMapping.size)
+    test("32->31 legacy commit type mapping, skipped steer handling, report JSON serialization, and CLI import-sqlite registration") {
+        assertEquals(32, LegacyV5CommitTypeMapping.size)
         assertEquals(AgentCommitType.All, LegacyV5CommitTypeMapping.values.toSet())
         assertEquals(AgentCommitType.AssistantMessageFinal, LegacyV5CommitTypeMapping["assistant_message"])
         assertEquals(AgentCommitType.AssistantMessageFinal, LegacyV5CommitTypeMapping["assistant_message_final"])
@@ -241,7 +241,7 @@ val sqliteToPostgresImporterTest by testSuite(compartment = { TestCompartment.Re
         assertEquals(AgentCommitType.CompactionReplay, LegacyV5CommitTypeMapping["context_compaction"])
         assertEquals(AgentCommitType.SettingsSnapshot, LegacyV5CommitTypeMapping["settings"])
         assertEquals(AgentCommitType.UnstableSnapshot, LegacyV5CommitTypeMapping["unstable"])
-        assertEquals(AgentCommitType.SteerSnapshot, LegacyV5CommitTypeMapping["steer"])
+        assertNull(LegacyV5CommitTypeMapping["steer"])
         assertEquals(AgentCommitType.AskUserSnapshot, LegacyV5CommitTypeMapping["ask_user"])
 
         val json = Json { encodeDefaults = true }
@@ -253,6 +253,7 @@ val sqliteToPostgresImporterTest by testSuite(compartment = { TestCompartment.Re
             sessionGroupsImported = 0,
             schedulesImported = 0,
             assistantMessagesMerged = 0,
+            skippedSteerRows = 2,
             agentIdSequenceWatermark = null,
             scheduleIdSequenceWatermark = null,
             environmentId = "local",
@@ -323,22 +324,21 @@ val sqliteToPostgresImporterTest by testSuite(compartment = { TestCompartment.Re
         }
     }
 
-    test("Fixture 1 (3-01): All 33 legacy AgentCommitType values migrate cleanly with LZ4 TOAST and illegal type fails closed") {
+    test("Fixture 1 (3-01): All 32 mapped legacy AgentCommitType values migrate cleanly, legacy steer rows are skipped, and illegal type fails closed") {
         val env = loadImporterTestPgEnvOrNull() ?: return@test
         withTimeout(60.seconds) {
             val tempDir = Files.createTempDirectory("kodex-import-fixture1-").toFile()
             try {
-                // 1a. All 33 legacy types including assistant_message -> assistant_message_final merge and shared commit_index
+                // 1a. All 32 mapped legacy types + 2 legacy "steer" rows (shared index + standalone index)
                 val validDb = File(tempDir, "fixture1-33-types.db")
                 val largePadding = "kodex-lz4-compressible-payload-".repeat(700) // ~21 KB -> triggers PG TOAST LZ4!
                 val expectedRows = LinkedHashMap<Pair<Int, String>, String>() // (commit_index, targetWireName) -> verbatim payload
 
-                val all33LegacyTypes = LegacyV5CommitTypeMapping.keys.toList()
-                assertEquals(33, all33LegacyTypes.size)
+                val all32MappedLegacyTypes = LegacyV5CommitTypeMapping.keys.toList()
+                assertEquals(32, all32MappedLegacyTypes.size)
                 val sharedIndexTypes = setOf(
                     "settings",
                     "unstable",
-                    "steer",
                     "ask_user",
                     "llm_request_meta_response",
                     "command_execution_tool_event",
@@ -357,11 +357,11 @@ val sqliteToPostgresImporterTest by testSuite(compartment = { TestCompartment.Re
                         )
                     }
                     var nextIndex = 10
-                    for ((ord, legacyType) in all33LegacyTypes.withIndex()) {
+                    for ((ord, legacyType) in all32MappedLegacyTypes.withIndex()) {
                         val commitIndex = when (legacyType) {
                             "assistant_message" -> 0
                             "assistant_message_final" -> 1
-                            in sharedIndexTypes -> 2 // 7 distinct commit types sharing the exact same commit_index!
+                            in sharedIndexTypes -> 2 // 6 distinct commit types sharing the exact same commit_index!
                             else -> nextIndex++
                         }
                         val payload = if (legacyType == "user_message") {
@@ -374,6 +374,9 @@ val sqliteToPostgresImporterTest by testSuite(compartment = { TestCompartment.Re
                         val targetWireName = LegacyV5CommitTypeMapping.getValue(legacyType).wireName
                         assertNull(expectedRows.put(commitIndex to targetWireName, payload))
                     }
+                    // Also insert two legacy "steer" rows (one sharing commit_index 2, one standalone) that MUST be skipped.
+                    insertSqliteCommit(conn, 1, "steer", 2, """[]""", "2026-11-10T01:00:50.123456Z")
+                    insertSqliteCommit(conn, 1, "steer", nextIndex++, """[{"type":"user_message","content":[]}]""", "2026-11-10T01:00:51.123456Z")
                 }
 
                 val shaBefore = fileSha256(validDb)
@@ -385,11 +388,12 @@ val sqliteToPostgresImporterTest by testSuite(compartment = { TestCompartment.Re
                     assertEquals(shaBefore, fileSha256(validDb), "Source SQLite file must remain byte-for-byte unchanged")
                     assertEquals(1, report.agentsImported)
                     assertEquals(1, report.rootSessionsImported)
-                    assertEquals(33, report.commitsImported)
+                    assertEquals(32, report.commitsImported)
                     assertEquals(1, report.catalogEntriesImported)
                     assertEquals(1, report.sessionGroupsImported)
                     assertEquals(0, report.schedulesImported)
                     assertEquals(1, report.assistantMessagesMerged)
+                    assertEquals(2, report.skippedSteerRows)
                     assertEquals(1L, report.agentIdSequenceWatermark)
                     assertNull(report.scheduleIdSequenceWatermark)
                     assertEquals("eu-west-1", report.environmentId)
@@ -403,7 +407,7 @@ val sqliteToPostgresImporterTest by testSuite(compartment = { TestCompartment.Re
                             ORDER BY commit_index ASC, type ASC
                             """.trimIndent(),
                         )
-                        assertEquals(33, rows.size)
+                        assertEquals(32, rows.size)
                         val actualMap = LinkedHashMap<Pair<Int, String>, String>()
                         var largeRowCompression: String? = null
                         for (row in rows) {
@@ -411,13 +415,14 @@ val sqliteToPostgresImporterTest by testSuite(compartment = { TestCompartment.Re
                             val type = row[1] as String
                             val payload = row[2] as String
                             val compression = row[3] as String?
+                            assertTrue(type != "steer_snapshot" && type != "steer")
                             actualMap[idx to type] = payload
                             if (type == AgentCommitType.UserMessage.wireName) {
                                 largeRowCompression = compression
                             }
                         }
                         assertEquals(expectedRows, actualMap)
-                        assertEquals(32, actualMap.keys.map { it.second }.toSet().size)
+                        assertEquals(31, actualMap.keys.map { it.second }.toSet().size)
                         assertEquals(
                             2,
                             actualMap.keys.count { it.second == AgentCommitType.AssistantMessageFinal.wireName },

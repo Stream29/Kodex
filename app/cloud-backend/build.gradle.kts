@@ -174,6 +174,9 @@ kotlin {
             api(project(":agent-storage-postgres"))
             api(project(":agent-session-postgres"))
             api(project(":agent-schedule-postgres"))
+            api(project(":agent-turn-contract"))
+            api(project(":agent-turn-core"))
+            api(project(":agent-turn-redis"))
             api(project(":utils-stream-redis"))
             api(project(":utils-mq-rabbitmq"))
             api(libs.kotlinx.coroutines.core)
@@ -184,6 +187,7 @@ kotlin {
             dependencies {
                 implementation(project(":app-rpc-protocol"))
                 implementation(project(":agent-eventbus"))
+                implementation(project(":agent-runtime-contract"))
                 implementation(project(":agent-schedule-contract"))
                 implementation(project(":agent-session-contract"))
                 implementation(project(":agent-storage-clean-models"))
@@ -222,6 +226,7 @@ kotlin {
         }
         jvmTest.dependencies {
             implementation(project(":agent-session-test"))
+            implementation(project(":agent-turn-in-memory"))
             implementation(project(":app-client-agent"))
             implementation(project(":openai-client-test"))
             implementation(project(":rpc-in-memory"))

@@ -31,11 +31,14 @@ import io.github.stream29.kodex.agentsession.contract.pendingDeadline
 import io.github.stream29.kodex.agentstate.impl.KodexAgentState
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SteerSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
+import io.github.stream29.kodex.agentturn.contract.TurnStore
+import io.github.stream29.kodex.agentturn.inmemory.InMemoryTurnStore
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.decodePayloadJson
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.encodePayloadJson
+import io.github.stream29.kodex.agentstorage.contract.UndeliveredAskUserAnswer
 import io.github.stream29.kodex.agentstorage.postgres.PostgresAgentStorage
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.agentstorage.postgres.PostgresSqlSession
@@ -106,6 +109,14 @@ public actual class PostgresKodexSessionRepository internal constructor(
     private val onDeleteInTransaction: (tx: PostgresSqlSession, rootAgentId: AgentId) -> () -> Unit,
     private val broker: MqBroker,
 ) : KodexSessionRepository, CoroutineCloseable, CoroutineScope by scope {
+    private val ownedTurnStore: InMemoryTurnStore? = if (dependencies.turnStore == null) InMemoryTurnStore() else null
+    private val effectiveTurnStore: TurnStore = dependencies.turnStore ?: checkNotNull(ownedTurnStore)
+
+    init {
+        ownedTurnStore?.let { owned ->
+            scope.coroutineContext.job.invokeOnCompletion { owned.close() }
+        }
+    }
     private val originId = Uuid.random().toString()
     private val originHeaders = mapOf(MqHeaders.OriginId to originId)
     private val lifecycleMutex = Mutex()
@@ -133,8 +144,13 @@ public actual class PostgresKodexSessionRepository internal constructor(
 
     @Volatile
     private var closed = false
+    @Volatile
+    private var lastKnownActiveTurnIds: Set<AgentId> = emptySet()
     private val groupNonces = SessionGroupNonces(initialInventory.groupNonces)
     public actual val sessionGroupsNonce: Flow<Long> = groupNonces.groups
+
+    private suspend fun queryActiveTurnIds(): Set<AgentId> =
+        effectiveTurnStore.listActiveAgentIds().also { lastKnownActiveTurnIds = it }
 
     @OptIn(ExperimentalCoroutinesApi::class)
     private val runningGroupObservation = scope.launch {
@@ -148,14 +164,18 @@ public actual class PostgresKodexSessionRepository internal constructor(
                 }) { running -> running.filterNotNull().toSet() }
             }
         }.distinctUntilChanged().collect { observedRunning ->
-            withProjectionLock {
-                if (closed) return@withProjectionLock
-                database.withConnection { conn ->
-                    groupNonces.runningChanged(runningGroups(conn))
+            projectionMutex.withLock {
+                if (closed) return@withLock
+                val activeTurnIds = queryActiveTurnIds()
+                withContext(dispatcher) {
+                    if (closed) return@withContext
+                    database.withConnection { conn ->
+                        groupNonces.runningChanged(runningGroups(conn, activeTurnIds))
+                    }
+                    val changed = (observedRunning - previouslyRunning) + (previouslyRunning - observedRunning)
+                    previouslyRunning = observedRunning
+                    changed.forEach { tryPublishSignal(BackendSignalKeys.agentRunning(it)) }
                 }
-                val changed = (observedRunning - previouslyRunning) + (previouslyRunning - observedRunning)
-                previouslyRunning = observedRunning
-                changed.forEach { tryPublishSignal(BackendSignalKeys.agentRunning(it)) }
             }
         }
     }
@@ -255,21 +275,29 @@ public actual class PostgresKodexSessionRepository internal constructor(
         database.withConnection { querySessionInventory(it) }
     }
 
-    public actual override suspend fun listEntries(includeArchived: Boolean): List<KodexSessionEntry> = withDb {
+    public actual override suspend fun listEntries(includeArchived: Boolean): List<KodexSessionEntry> {
+        requireOpen()
         val activeSessions = openSessions.value
-        database.withConnection { conn ->
-            conn.query(rootCatalogQuery(includeArchived)).map { row -> entry(row, activeSessions) }
+        val activeTurnIds = queryActiveTurnIds()
+        return withDb {
+            database.withConnection { conn ->
+                conn.query(rootCatalogQuery(includeArchived)).map { row -> entry(row, activeSessions, activeTurnIds) }
+            }
         }
     }
 
     public actual fun sessionGroupNonce(cwd: String?): Flow<Long> = groupNonces.group(cwd)
 
-    public actual suspend fun listSessionGroups(): List<StoredSessionGroup> = withProjectionLock {
+    public actual suspend fun listSessionGroups(): List<StoredSessionGroup> = projectionMutex.withLock {
         requireOpen()
-        database.withConnection { conn ->
-            val running = runningGroups(conn).values.toSet()
-            conn.readSessionGroupHeads().map { row ->
-                StoredSessionGroup(row.cwd, row.nonce, row.latestUpdatedAt, row.cwd in running, row.hasUnarchived)
+        val activeTurnIds = queryActiveTurnIds()
+        withContext(dispatcher) {
+            requireOpen()
+            database.withConnection { conn ->
+                val running = runningGroups(conn, activeTurnIds).values.toSet()
+                conn.readSessionGroupHeads().map { row ->
+                    StoredSessionGroup(row.cwd, row.nonce, row.latestUpdatedAt, row.cwd in running, row.hasUnarchived)
+                }
             }
         }
     }
@@ -278,50 +306,94 @@ public actual class PostgresKodexSessionRepository internal constructor(
         cwd: String?,
         includeArchived: Boolean,
         limit: Int?,
-    ): StoredSessionGroupPage = withProjectionLock {
+    ): StoredSessionGroupPage = projectionMutex.withLock {
         requireOpen()
         val active = openSessions.value
-        val page = database.withConnection { it.readSessionGroupPage(cwd, includeArchived, limit) }
-        StoredSessionGroupPage(page.nonce, page.rows.map { entry(it, active) }, page.hiddenCount)
-    }
-
-    private fun runningGroups(session: PostgresSqlSession): Map<AgentId, String?> = buildMap {
-        for ((id, owner) in openSessions.value) {
-            if (owner.coroutineContext[Job]?.isActive != true || owner.runtime.runningTurn.value == null) continue
-            session.sessionCatalogGroup(id)?.let { put(id, it.cwd) }
+        val activeTurnIds = queryActiveTurnIds()
+        withContext(dispatcher) {
+            requireOpen()
+            val page = database.withConnection { it.readSessionGroupPage(cwd, includeArchived, limit) }
+            StoredSessionGroupPage(page.nonce, page.rows.map { entry(it, active, activeTurnIds) }, page.hiddenCount)
         }
     }
 
-    private fun publishGroupsCommitted(changes: Map<String?, Boolean>) {
+    private fun runningGroups(
+        session: PostgresSqlSession,
+        activeTurnIds: Set<AgentId> = lastKnownActiveTurnIds,
+    ): Map<AgentId, String?> = buildMap {
+        val runningAgentIds = buildSet {
+            addAll(activeTurnIds)
+            for ((id, owner) in openSessions.value) {
+                if (owner.coroutineContext[Job]?.isActive == true && owner.runtime.runningTurn.value != null) {
+                    add(id)
+                }
+            }
+        }
+        if (runningAgentIds.isEmpty()) return@buildMap
+        val placeholders = runningAgentIds.joinToString(",") { "?" }
+        val rows = session.query(
+            """
+            SELECT DISTINCT a.root_agent_id, c.cwd
+            FROM agents AS a
+            JOIN session_catalog_view AS c ON c.root_agent_id = a.root_agent_id
+            WHERE a.agent_id IN ($placeholders)
+            """.trimIndent(),
+            runningAgentIds.map { it.value },
+        )
+        for (row in rows) {
+            put(AgentId((row[0] as Number).toInt()), row[1] as String?)
+        }
+    }
+
+    private fun publishGroupsCommitted(
+        changes: Map<String?, Boolean>,
+        activeTurnIds: Set<AgentId> = lastKnownActiveTurnIds,
+    ) {
         if (changes.isNotEmpty()) {
             database.withConnection { conn ->
                 groupNonces.committed(
                     changes.mapValues { (cwd, exists) ->
                         if (exists) conn.readSessionGroupNonce(cwd) else null
                     },
-                    runningGroups(conn),
+                    runningGroups(conn, activeTurnIds),
                 )
             }
         }
     }
 
-    private fun refreshGroupsLocked() {
+    private fun refreshGroupsLocked(activeTurnIds: Set<AgentId>) {
         database.withConnection { conn ->
             mutableEntries.value = querySessionInventory(conn)
-            groupNonces.reconcile(conn.readSessionGroupNonces(), runningGroups(conn))
+            groupNonces.reconcile(conn.readSessionGroupNonces(), runningGroups(conn, activeTurnIds))
         }
     }
 
     private suspend fun handleExternalSignal(key: String) {
         if (key == BackendSignalKeys.SessionGroups) {
-            withProjectionLock { if (!closed) refreshGroupsLocked() }
+            projectionMutex.withLock {
+                if (closed) return@withLock
+                val activeTurnIds = queryActiveTurnIds()
+                withContext(dispatcher) {
+                    if (!closed) refreshGroupsLocked(activeTurnIds)
+                }
+            }
             return
         }
         val parts = key.split('.')
         if (parts.size != 3 || parts[0] != "agent") return
         val agentId = parts[1].toIntOrNull()?.takeIf { it >= 0 }?.let(::AgentId) ?: return
         when (key) {
-            BackendSignalKeys.agentRunning(agentId) -> withProjectionLock { if (!closed) refreshGroupsLocked() }
+            BackendSignalKeys.agentRunning(agentId) -> projectionMutex.withLock {
+                if (closed) return@withLock
+                val activeTurnIds = queryActiveTurnIds()
+                withContext(dispatcher) {
+                    if (!closed) {
+                        database.withConnection { conn ->
+                            groupNonces.runningChanged(runningGroups(conn, activeTurnIds))
+                        }
+                    }
+                }
+            }
             BackendSignalKeys.agentTimeline(agentId) -> lifecycleMutex.withLock { refreshTimelineLocked(agentId) }
             BackendSignalKeys.agentAwaitDeadline(agentId) -> withProjectionLock { if (!closed) refreshDeadlineLocked(agentId) }
             BackendSignalKeys.agentDeleted(agentId) -> lifecycleMutex.withLock { evictDeletedLocked(agentId) }
@@ -331,12 +403,16 @@ public actual class PostgresKodexSessionRepository internal constructor(
     private suspend fun resync() {
         lifecycleMutex.withLock {
             for (agentId in openSessions.value.keys) refreshTimelineLocked(agentId)
-            withProjectionLock {
-                if (!closed) {
-                    database.withConnection { conn ->
-                        mutableAwaitDeadlines.value = queryAwaitDeadlines(conn)
-                        mutableEntries.value = querySessionInventory(conn)
-                        groupNonces.reconcile(conn.readSessionGroupNonces(), runningGroups(conn))
+            projectionMutex.withLock {
+                if (closed) return@withLock
+                val activeTurnIds = queryActiveTurnIds()
+                withContext(dispatcher) {
+                    if (!closed) {
+                        database.withConnection { conn ->
+                            mutableAwaitDeadlines.value = queryAwaitDeadlines(conn)
+                            mutableEntries.value = querySessionInventory(conn)
+                            groupNonces.reconcile(conn.readSessionGroupNonces(), runningGroups(conn, activeTurnIds))
+                        }
                     }
                 }
             }
@@ -361,20 +437,27 @@ public actual class PostgresKodexSessionRepository internal constructor(
         withProjectionLock { mutableAwaitDeadlines.value -= agentId }
     }
 
-    public actual override suspend fun getEntry(rootAgentId: AgentId): KodexSessionEntry = withDb {
+    public actual override suspend fun getEntry(rootAgentId: AgentId): KodexSessionEntry {
+        requireOpen()
         val activeSessions = openSessions.value
-        database.withConnection { conn ->
-            PostgresAgentRecords.requireRoot(conn, rootAgentId)
-            entry(
-                conn.query("$RootCatalog AND root.agent_id = ?", listOf(rootAgentId.value)).single(),
-                activeSessions,
-            )
+        val remoteRunning = effectiveTurnStore.getTurnState(rootAgentId).isActive
+        val activeTurnIds = if (remoteRunning) setOf(rootAgentId) else emptySet()
+        return withDb {
+            database.withConnection { conn ->
+                PostgresAgentRecords.requireRoot(conn, rootAgentId)
+                entry(
+                    conn.query("$RootCatalog AND root.agent_id = ?", listOf(rootAgentId.value)).single(),
+                    activeSessions,
+                    activeTurnIds,
+                )
+            }
         }
     }
 
     private fun entry(
         row: List<Any?>,
         activeSessions: Map<AgentId, KodexAgentSession>,
+        activeTurnIds: Set<AgentId>,
     ): KodexSessionEntry {
         val rootId = AgentId((row[0] as Number).toInt())
         val owner = activeSessions[rootId]?.takeIf { it.coroutineContext[Job]?.isActive == true }
@@ -385,7 +468,7 @@ public actual class PostgresKodexSessionRepository internal constructor(
             override val createdAt = row[4] as Instant?
             override val lastActivityAt = row[5] as Instant?
             override val isActive = owner != null
-            override val running = owner?.runtime?.runningTurn?.value != null
+            override val running = (owner?.runtime?.runningTurn?.value != null) || (rootId in activeTurnIds)
             override suspend fun archive() = archive(rootId, true)
             override suspend fun unarchive() = archive(rootId, false)
         }
@@ -421,53 +504,57 @@ public actual class PostgresKodexSessionRepository internal constructor(
         sourceAgentId: AgentId,
         expectedOwner: KodexAgentSession?,
         untilExclusive: Int?,
-    ): AgentForkCopy? = withProjectionLock {
+    ): AgentForkCopy? = projectionMutex.withLock {
         requireOpen()
-        val activeOwner = openSessions.value[sourceAgentId]?.takeIf { it.coroutineContext.job.isActive }
-        val outcome = broker.publishAfterCommit(originHeaders) { signals ->
-            database.transaction { tx ->
-                if (!PostgresAgentRecords.lockAgent(tx, sourceAgentId)) return@transaction null
-                if (activeOwner !== expectedOwner) throw AgentForkSourceChanged()
-                require(activeOwner?.runtime?.runningTurn?.value == null) { "Cannot fork a running Agent." }
-                val source = sourceAgentId.value
-                val latest = (tx.query(
-                    "SELECT max(commit_index) FROM agent_commits WHERE agent_id = ?",
-                    listOf(source),
-                ).single()[0] as Number?)?.toInt()
-                require(latest != null) { "Cannot fork an uninitialized Agent." }
-                val last = if (untilExclusive == null) latest else untilExclusive - 1
-                require(last in 0..latest) { "Invalid fork boundary." }
-                val settingsType = AgentCommitType.SettingsSnapshot.wireName
-                require(
-                    tx.query(
-                        "SELECT 1 FROM agent_commits WHERE agent_id = ? AND type = ? AND commit_index = 0",
-                        listOf(source, settingsType),
-                    ).isNotEmpty(),
-                ) { "Cannot fork an uninitialized Agent." }
-                val payload = tx.query(
-                    """
-                    SELECT payload_json FROM agent_commits
-                    WHERE agent_id = ? AND type = ? AND commit_index <= ?
-                    ORDER BY commit_index DESC LIMIT 1
-                    """.trimIndent(),
-                    listOf(source, settingsType, last),
-                ).single()[0] as String
-                val settings = AgentCommitType.SettingsSnapshot.decodePayloadJson(payload) as KodexAgentSettings
-                val checkpoint = (tx.query(
-                    "SELECT max(commit_index) FROM agent_commits WHERE agent_id = ? AND type = ? AND commit_index <= ?",
-                    listOf(source, AgentCommitType.CompactionReplay.wireName, last),
-                ).single()[0] as Number?)?.toInt() ?: 0
+        val remoteRunning = effectiveTurnStore.getTurnState(sourceAgentId).isActive
+        withContext(dispatcher) {
+            requireOpen()
+            val activeOwner = openSessions.value[sourceAgentId]?.takeIf { it.coroutineContext.job.isActive }
+            val outcome = broker.publishAfterCommit(originHeaders) { signals ->
+                database.transaction { tx ->
+                    if (!PostgresAgentRecords.lockAgent(tx, sourceAgentId)) return@transaction null
+                    if (activeOwner !== expectedOwner) throw AgentForkSourceChanged()
+                    require(activeOwner?.runtime?.runningTurn?.value == null && !remoteRunning) { "Cannot fork a running Agent." }
+                    val source = sourceAgentId.value
+                    val latest = (tx.query(
+                        "SELECT max(commit_index) FROM agent_commits WHERE agent_id = ?",
+                        listOf(source),
+                    ).single()[0] as Number?)?.toInt()
+                    require(latest != null) { "Cannot fork an uninitialized Agent." }
+                    val last = if (untilExclusive == null) latest else untilExclusive - 1
+                    require(last in 0..latest) { "Invalid fork boundary." }
+                    val settingsType = AgentCommitType.SettingsSnapshot.wireName
+                    require(
+                        tx.query(
+                            "SELECT 1 FROM agent_commits WHERE agent_id = ? AND type = ? AND commit_index = 0",
+                            listOf(source, settingsType),
+                        ).isNotEmpty(),
+                    ) { "Cannot fork an uninitialized Agent." }
+                    val payload = tx.query(
+                        """
+                        SELECT payload_json FROM agent_commits
+                        WHERE agent_id = ? AND type = ? AND commit_index <= ?
+                        ORDER BY commit_index DESC LIMIT 1
+                        """.trimIndent(),
+                        listOf(source, settingsType, last),
+                    ).single()[0] as String
+                    val settings = AgentCommitType.SettingsSnapshot.decodePayloadJson(payload) as KodexAgentSettings
+                    val checkpoint = (tx.query(
+                        "SELECT max(commit_index) FROM agent_commits WHERE agent_id = ? AND type = ? AND commit_index <= ?",
+                        listOf(source, AgentCommitType.CompactionReplay.wireName, last),
+                    ).single()[0] as Number?)?.toInt() ?: 0
 
-                val (targetAgent, groups) = createCopyInTransaction(tx, sourceAgentId, checkpoint..last, signals)
-                Triple(targetAgent, settings, groups)
-            }
-        } ?: return@withProjectionLock null
+                    val (targetAgent, groups) = createCopyInTransaction(tx, sourceAgentId, checkpoint..last, signals)
+                    Triple(targetAgent, settings, groups)
+                }
+            } ?: return@withContext null
 
-        val (targetAgent, settings, groups) = outcome
-        publishGroupsCommitted(groups)
-        refreshDeadlineLocked(targetAgent)
-        mutableEntries.value = database.withConnection { querySessionInventory(it) }
-        AgentForkCopy(targetAgent, settings)
+            val (targetAgent, settings, groups) = outcome
+            publishGroupsCommitted(groups)
+            refreshDeadlineLocked(targetAgent)
+            mutableEntries.value = database.withConnection { querySessionInventory(it) }
+            AgentForkCopy(targetAgent, settings)
+        }
     }
 
     private fun createCopyLocked(
@@ -545,21 +632,18 @@ public actual class PostgresKodexSessionRepository internal constructor(
         selection: String,
         parameters: List<Any?>,
     ) {
-        val emptySteerJson = SteerSnapshot(emptyList()).encodePayloadJson()
-        val steerWire = AgentCommitType.SteerSnapshot.wireName
         val subagentCreatedWire = AgentCommitType.EventSubagentCreated.wireName
         val unstableWire = AgentCommitType.UnstableSnapshot.wireName
 
         tx.execute(
             """
             INSERT INTO agent_commits (agent_id, commit_index, type, created_at, payload_json)
-            SELECT ?, src.commit_index, src.type, src.created_at,
-                CASE WHEN src.type = ? THEN ? ELSE src.payload_json END
+            SELECT ?, src.commit_index, src.type, src.created_at, src.payload_json
             FROM ($selection) AS src
             WHERE src.type <> ?
               AND NOT (src.type = ? AND strpos(src.payload_json, '"armed_for_agent_id"') > 0)
             """.trimIndent(),
-            listOf(target, steerWire, emptySteerJson) + parameters + listOf(subagentCreatedWire, unstableWire),
+            listOf(target) + parameters + listOf(subagentCreatedWire, unstableWire),
         )
 
         val armedRows = tx.query(
@@ -642,16 +726,22 @@ public actual class PostgresKodexSessionRepository internal constructor(
                 storage = storage,
                 contextSettings = dependencies.contextSettings,
                 clock = dependencies.clock,
+                turnStore = effectiveTurnStore,
             )
-            val runtime = state.buildMasterAgentRuntime(dependencies) { claim ->
-                lifecycleMutex.withLock {
-                    val owner = residency.activeSessionOrNullLocked(agentId)
-                    if (owner?.coroutineContext?.get(Job) !== sessionScope.coroutineContext[Job]) {
-                        throw AgentResumeNotAdmittedException()
+            val runtime = state.buildMasterAgentRuntime(
+                dependencies = dependencies,
+                admitTurn = { claim ->
+                    lifecycleMutex.withLock {
+                        val owner = residency.activeSessionOrNullLocked(agentId)
+                        if (owner?.coroutineContext?.get(Job) !== sessionScope.coroutineContext[Job]) {
+                            throw AgentResumeNotAdmittedException()
+                        }
+                        claim()
                     }
-                    claim()
-                }
-            }
+                },
+                turnStore = effectiveTurnStore,
+                mqBroker = broker,
+            )
             sessionScope.launch(start = CoroutineStart.UNDISPATCHED) {
                 runtime.stopEvents.collect { stopEvent ->
                     mutableStopEvents.tryEmit(IndexedAgentStopEvent(record.rootAgentId, stopEvent, agentId))
@@ -711,8 +801,16 @@ public actual class PostgresKodexSessionRepository internal constructor(
                 PostgresAgentRecords.idsInSession(conn, rootAgentId)
             }
         }
-        if (agentIds.any { id -> id != rootAgentId && residency.activeSessionOrNullLocked(id)?.runtime?.runningTurn?.value != null }) {
+        val activeTurnIds = queryActiveTurnIds()
+        if (agentIds.any { id ->
+                id != rootAgentId &&
+                    (residency.activeSessionOrNullLocked(id)?.runtime?.runningTurn?.value != null || id in activeTurnIds)
+            }
+        ) {
             throw RunningSubagentsPreventDeletion()
+        }
+        if (rootAgentId in activeTurnIds) {
+            runCatching { effectiveTurnStore.signalCancel(rootAgentId) }
         }
         val handles = agentIds.mapNotNull(residency::detachLocked)
         withContext(NonCancellable) {
@@ -738,6 +836,59 @@ public actual class PostgresKodexSessionRepository internal constructor(
                 publishGroupsCommitted(groupChanges)
                 mutableAwaitDeadlines.value -= deletedIds.toSet()
                 mutableEntries.value = database.withConnection { querySessionInventory(it) }
+            }
+        }
+    }
+
+    public actual override suspend fun listUndeliveredAskUserAnswers(limit: Int): List<UndeliveredAskUserAnswer> {
+        require(limit >= 0) { "Limit $limit must be non-negative." }
+        return withDb {
+            if (limit == 0) return@withDb emptyList()
+            database.withConnection { conn ->
+                val rows = conn.query(
+                    """
+                    WITH latest_snapshots AS (
+                        SELECT DISTINCT ON (agent_id)
+                            agent_id,
+                            payload_json
+                        FROM agent_commits
+                        WHERE type = ?
+                        ORDER BY agent_id ASC, commit_index DESC
+                    ),
+                    answered_entries AS (
+                        SELECT
+                            ls.agent_id,
+                            t.ord,
+                            (t.elem->>'ask_id')::integer AS ask_id,
+                            t.elem::text AS entry_json
+                        FROM latest_snapshots AS ls,
+                        LATERAL json_array_elements(ls.payload_json::json) WITH ORDINALITY AS t(elem, ord)
+                        WHERE t.elem->'answer' IS NOT NULL
+                          AND json_typeof(t.elem->'answer') <> 'null'
+                    )
+                    SELECT ae.agent_id, ae.entry_json
+                    FROM answered_entries AS ae
+                    WHERE NOT EXISTS (
+                        SELECT 1
+                        FROM agent_commits AS ev
+                        WHERE ev.agent_id = ae.agent_id
+                          AND ev.type = ?
+                          AND (ev.payload_json::json->>'ask_id')::integer = ae.ask_id
+                    )
+                    ORDER BY ae.agent_id ASC, ae.ord ASC
+                    LIMIT ?
+                    """.trimIndent(),
+                    listOf(
+                        AgentCommitType.AskUserSnapshot.wireName,
+                        AgentCommitType.EventAskUser.wireName,
+                        limit,
+                    ),
+                )
+                rows.map { row ->
+                    val id = AgentId((row[0] as Number).toInt())
+                    val entry = OpenAiJsonCodec.decodeFromString(AskUserEntry.serializer(), row[1] as String)
+                    UndeliveredAskUserAnswer(agentId = id, entry = entry)
+                }
             }
         }
     }

@@ -22,7 +22,6 @@ public enum class AgentCommitFamily {
     Settings,
     LlmRequestMeta,
     Unstable,
-    Steer,
     AskUser,
 }
 
@@ -124,9 +123,6 @@ public enum class AgentCommitType(
     @SerialName("unstable_snapshot")
     UnstableSnapshot("unstable_snapshot", AgentCommitFamily.Unstable),
 
-    @SerialName("steer_snapshot")
-    SteerSnapshot("steer_snapshot", AgentCommitFamily.Steer),
-
     @SerialName("ask_user_snapshot")
     AskUserSnapshot("ask_user_snapshot", AgentCommitFamily.AskUser);
 
@@ -165,7 +161,6 @@ public enum class AgentCommitType(
 
         public val SettingsTypes: Set<AgentCommitType> = setOf(SettingsSnapshot)
         public val UnstableTypes: Set<AgentCommitType> = setOf(UnstableSnapshot)
-        public val SteerTypes: Set<AgentCommitType> = setOf(SteerSnapshot)
         public val AskUserTypes: Set<AgentCommitType> = setOf(AskUserSnapshot)
 
         public fun fromWireName(wireName: String): AgentCommitType =
@@ -224,7 +219,6 @@ public sealed interface AgentCommit {
             is LlmRequestMeta.Compaction -> AgentCommitType.LlmRequestMetaCompaction
             is LlmRequestMeta.Response -> AgentCommitType.LlmRequestMetaResponse
             is UnstableSnapshot -> AgentCommitType.UnstableSnapshot
-            is SteerSnapshot -> AgentCommitType.SteerSnapshot
             is AskUserSnapshot -> AgentCommitType.AskUserSnapshot
         }
 }
@@ -265,20 +259,8 @@ public data class UnstableSnapshot(
     public val events: List<PendingRecord>,
 ) : AgentCommit
 
-/**
- * Persisted snapshot of unconsumed steerable events at a logical storage index.
- */
-@Serializable
-@SerialName("steer")
-public data class SteerSnapshot(
-    public val events: List<AgentCommit.Steerable>,
-) : AgentCommit
-
 private val UnstableEventListSerializer: KSerializer<List<PendingRecord>> =
     ListSerializer(PendingRecord.serializer())
-
-private val SteerableEventListSerializer: KSerializer<List<AgentCommit.Steerable>> =
-    ListSerializer(AgentCommit.Steerable.serializer())
 
 private val AskUserEntryListSerializer: KSerializer<List<AskUserEntry>> =
     ListSerializer(AskUserEntry.serializer())
@@ -293,7 +275,6 @@ public fun AgentCommit.encodePayloadJson(json: Json = OpenAiJsonCodec): String =
         is KodexAgentSettings -> json.encodeToString(KodexAgentSettings.serializer(), this)
         is LlmRequestMeta -> json.encodeToString(LlmRequestMeta.serializer(), this)
         is UnstableSnapshot -> json.encodeToString(UnstableEventListSerializer, events)
-        is SteerSnapshot -> json.encodeToString(SteerableEventListSerializer, events)
         is AskUserSnapshot -> json.encodeToString(AskUserEntryListSerializer, entries)
     }
 
@@ -317,7 +298,6 @@ public fun AgentCommitType.decodePayloadJson(
         AgentCommitType.LlmRequestMetaResponse ->
             json.decodeFromString(LlmRequestMeta.Response.serializer(), payloadJson)
         AgentCommitType.UnstableSnapshot -> UnstableSnapshot(json.decodeFromString(UnstableEventListSerializer, payloadJson))
-        AgentCommitType.SteerSnapshot -> SteerSnapshot(json.decodeFromString(SteerableEventListSerializer, payloadJson))
         AgentCommitType.AskUserSnapshot -> AskUserSnapshot(json.decodeFromString(AskUserEntryListSerializer, payloadJson))
         else -> error("Unhandled AgentCommitType: $this")
     }

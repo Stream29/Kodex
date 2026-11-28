@@ -13,7 +13,6 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCompletedEvent
 import io.github.stream29.kodex.agentstorage.contract.ext.initialize
-import io.github.stream29.kodex.agentstorage.contract.getSteerAt
 import io.github.stream29.kodex.openai.*
 import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
 import io.github.stream29.kodex.rpc.client.RestoringRpcClient
@@ -84,7 +83,7 @@ val backendSubagentCompletionTest by testSuite(compartment = { TestCompartment.R
                 assertTrue(repo.getEntry(parent.rootAgentId).archived)
                 // The parent is held at releaseParent; observe without entering a state mutation.
                 val storage = parent.storage
-                val queued = storage.getSteerAt(storage.latestIndex()).filterIsInstance<StableSubagentCompletedEvent>()
+                val queued = parent.runtime.getPendingSteer().filterIsInstance<StableSubagentCompletedEvent>()
                 val committed = storage.getFirstCommitsIn(0..Int.MAX_VALUE, CompletionTypes, 2).map { it.commit }
                 assertEquals(listOf(StableSubagentCompletedEvent(childId)), queued + committed)
                 assertFailsWith<AgentCompleted> { rpc.submit(childId, listOf(ContentItem.InputText("not accepted"))) }
@@ -143,7 +142,7 @@ val backendSubagentCompletionTest by testSuite(compartment = { TestCompartment.R
                 checkCompletion(parent, childId)
                 val root = checkNotNull(repo.openAgent(rootId))
                 assertEquals(0, root.storage.countCommitsIn(0..Int.MAX_VALUE, CompletionTypes))
-                assertTrue(root.storage.getSteerAt(root.runtime.latestIndex.value).isEmpty())
+                assertTrue(root.runtime.getPendingSteer().isEmpty())
             }
         }
     }

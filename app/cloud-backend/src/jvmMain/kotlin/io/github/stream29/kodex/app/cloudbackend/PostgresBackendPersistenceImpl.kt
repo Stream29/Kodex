@@ -1,10 +1,14 @@
-@file:OptIn(kotlin.time.ExperimentalTime::class)
+@file:OptIn(kotlin.time.ExperimentalTime::class, kotlin.uuid.ExperimentalUuidApi::class)
 
 package io.github.stream29.kodex.app.cloudbackend
 
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.agenteventbus.AgentEventBus
 import io.github.stream29.kodex.agenteventbus.AgentNotificationSignal
+import io.github.stream29.kodex.agenteventbus.BackendMqExchanges
+import io.github.stream29.kodex.agenteventbus.BackendSignalKeys
+import io.github.stream29.kodex.agentruntime.contract.AgentResumeNotAdmittedException
+import io.github.stream29.kodex.agentruntime.contract.ConcurrentAgentRuntimeResumeException
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRepository
 import io.github.stream29.kodex.agentschedule.contract.nextCronTriggerAt
 import io.github.stream29.kodex.agentschedule.postgres.PostgresScheduleRepository
@@ -14,15 +18,33 @@ import io.github.stream29.kodex.agentsession.contract.KodexSessionRepository
 import io.github.stream29.kodex.agentsession.contract.StoredAgent
 import io.github.stream29.kodex.agentsession.postgres.PostgresKodexSessionRepository
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.decodePayloadJson
+import io.github.stream29.kodex.agentstorage.cleanmodels.toFailedToolEvent
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingToolCall
+import io.github.stream29.kodex.agentstorage.contract.StorageFrontier
+import io.github.stream29.kodex.agentstorage.contract.StorageFrontierMismatchException
+import io.github.stream29.kodex.agentstorage.contract.ext.answerAskUser
+import io.github.stream29.kodex.agentstorage.contract.getUnstableAtOrNull
 import io.github.stream29.kodex.agentstorage.postgres.PostgresAgentSql
 import io.github.stream29.kodex.agentstorage.postgres.PostgresAgentSqlError
 import io.github.stream29.kodex.agentstorage.postgres.PostgresAgentSqlQueryResult
 import io.github.stream29.kodex.agentstorage.postgres.PostgresAgentSqlSchemaResult
+import io.github.stream29.kodex.agentstorage.postgres.PostgresAgentStorage
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
+import io.github.stream29.kodex.agentturn.contract.TurnAlreadyActiveException
+import io.github.stream29.kodex.agentturn.contract.TurnControl
+import io.github.stream29.kodex.agentturn.contract.TurnControlReply
+import io.github.stream29.kodex.agentturn.contract.TurnState
+import io.github.stream29.kodex.agentturn.contract.TurnStore
+import io.github.stream29.kodex.agentturn.core.TurnAgentSnapshot
 import io.github.stream29.kodex.rpc.models.AgentSqlColumn
 import io.github.stream29.kodex.rpc.models.AgentSqlDiagnostic
 import io.github.stream29.kodex.rpc.models.AgentSqlError
@@ -35,13 +57,16 @@ import io.github.stream29.kodex.rpc.server.BackendAgentSqlService
 import io.github.stream29.kodex.rpc.server.BackendPersistence
 import io.github.stream29.kodex.rpc.server.BackendSessionGroupPage
 import io.github.stream29.kodex.rpc.server.BackendSessionGroupSummary
+import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 import io.github.stream29.kodex.utils.coroutines.cancelAndJoin
 import io.github.stream29.kodex.utils.mq.MqBroker
+import io.github.stream29.kodex.utils.rpcexception.CacheNonceMismatch
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineName
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
@@ -60,7 +85,9 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlin.time.Clock
 import kotlin.time.Duration.Companion.milliseconds
+import kotlin.uuid.Uuid
 
 private val persistenceLogger = KotlinLogging.logger {}
 
@@ -111,6 +138,7 @@ public actual suspend fun createPostgresBackendPersistence(
         persistenceScope = persistenceScope,
         database = database,
         dependencies = dependencies,
+        broker = broker,
         sessions = sessions,
         schedules = schedules,
         checkAdmission = checkAdmission,
@@ -122,6 +150,7 @@ internal class PostgresBackendPersistence(
     private val persistenceScope: CoroutineScope,
     private val database: PostgresDatabase,
     private val dependencies: KodexAgentDependencies,
+    private val broker: MqBroker,
     private val sessions: PostgresKodexSessionRepository,
     private val schedules: PostgresScheduleRepository,
     private val checkAdmission: () -> Unit,
@@ -254,6 +283,102 @@ internal class PostgresBackendPersistence(
 
         is AgentNotificationSignal.StopUnhandledError ->
             Notification.Stop.UnhandledError(signal.rootAgentId, signal.message, signal.agentId)
+    }
+
+    private fun openDirectStorage(agentId: AgentId): PostgresAgentStorage = PostgresAgentStorage(
+        database = database,
+        agentId = agentId,
+        dispatcher = dispatcher,
+        requireAccess = { ensureAdmission() },
+        onHistoryChanged = { changedTypes ->
+            tryPublishBroadcastSignal(BackendSignalKeys.agentTimeline(agentId))
+            if (changedTypes == null || AgentCommitType.UnstableSnapshot in changedTypes) {
+                tryPublishBroadcastSignal(BackendSignalKeys.agentAwaitDeadline(agentId))
+            }
+        },
+        onSessionGroupsChanged = { changes ->
+            if (changes.isNotEmpty()) {
+                tryPublishBroadcastSignal(BackendSignalKeys.SessionGroups)
+            }
+        },
+    )
+
+    private fun tryPublishBroadcastSignal(routingKey: String) {
+        try {
+            broker.tryPublish(BackendMqExchanges.Broadcast, routingKey, byteArrayOf())
+        } catch (_: Exception) {
+            // Best-effort peer invalidation after PG commit.
+        }
+    }
+
+    override suspend fun readAgentFrontier(agentId: AgentId): StorageFrontier? {
+        ensureAdmission()
+        return withContext(dispatcher) {
+            database.withConnection { conn ->
+                val row = conn.query(
+                    """
+                    SELECT cache_nonce,
+                           (SELECT coalesce(max(commit_index), -1) FROM agent_commits WHERE agent_id = agents.agent_id)
+                    FROM agents
+                    WHERE agent_id = ?
+                    """.trimIndent(),
+                    listOf(agentId.value),
+                ).singleOrNull() ?: return@withConnection null
+                StorageFrontier(
+                    epoch = (row[0] as Number).toLong(),
+                    latestIndex = (row[1] as Number).toInt(),
+                )
+            }
+        }
+    }
+
+    override suspend fun answerAskUserDirect(
+        agentId: AgentId,
+        askId: AskId,
+        response: RequestUserInputResponse,
+    ): Pair<AskUserEntry, StorageFrontier>? {
+        ensureAdmission()
+        val storage = try {
+            withContext(dispatcher) { openDirectStorage(agentId) }
+        } catch (_: NoSuchElementException) {
+            return null
+        }
+        val answered = storage.answerAskUser(askId, response, dependencies.clock.now())
+        return answered to storage.currentFrontier()
+    }
+
+    override suspend fun revertHistoryDirect(
+        agentId: AgentId,
+        untilExclusive: Int,
+        expectedCacheNonce: Long,
+    ): Long? {
+        ensureAdmission()
+        val storage = try {
+            withContext(dispatcher) { openDirectStorage(agentId) }
+        } catch (_: NoSuchElementException) {
+            return null
+        }
+        val latest = storage.latestIndex()
+        require(untilExclusive > 0 && untilExclusive <= latest + 1) {
+            "History boundary must retain initialization and lie within storage."
+        }
+        return try {
+            storage.revertIfAt(expectedCacheNonce, untilExclusive)
+        } catch (_: StorageFrontierMismatchException) {
+            throw CacheNonceMismatch()
+        }
+    }
+
+    override suspend fun clearPendingDirect(agentId: AgentId): Int? {
+        ensureAdmission()
+        return clearPendingCallsInPostgres(
+            database = database,
+            agentId = agentId,
+            reason = "user interrupt",
+            clock = dependencies.clock,
+            dispatcher = dispatcher,
+            storageFactory = { openDirectStorage(agentId) },
+        )
     }
 
     @OptIn(ExperimentalCoroutinesApi::class)
@@ -564,5 +689,240 @@ private suspend fun runRunnerLoop(
             delay(backoff)
             backoff = (backoff * 2).coerceAtMost(2_000L)
         }
+    }
+}
+
+private val InspectStateCommitTypes: Set<AgentCommitType> = setOf(
+    AgentCommitType.UserMessage,
+    AgentCommitType.AgentMessage,
+    AgentCommitType.EventAskUser,
+    AgentCommitType.EventSchedule,
+    AgentCommitType.EventSubagentCompleted,
+    AgentCommitType.EventTerminalExited,
+    AgentCommitType.AssistantMessageCommentary,
+    AgentCommitType.AssistantMessageFinal,
+    AgentCommitType.ToolAwaitEvent,
+    AgentCommitType.PlanUpdate,
+    AgentCommitType.ToolCommandExecution,
+    AgentCommitType.ToolPatch,
+    AgentCommitType.ToolReadMedia,
+    AgentCommitType.ToolInvalidCall,
+    AgentCommitType.ToolServerSearch,
+    AgentCommitType.ToolHostedWebSearch,
+    AgentCommitType.ToolHostedImageGeneration,
+    AgentCommitType.ToolJson,
+    AgentCommitType.ToolText,
+    AgentCommitType.ToolCustom,
+)
+
+public actual suspend fun inspectPostgresAgentSnapshot(
+    database: PostgresDatabase,
+    agentId: AgentId,
+    dispatcher: CoroutineDispatcher,
+): TurnAgentSnapshot? {
+    val storage = try {
+        withContext(dispatcher) {
+            PostgresAgentStorage(
+                database = database,
+                agentId = agentId,
+                dispatcher = dispatcher,
+            )
+        }
+    } catch (_: NoSuchElementException) {
+        return null
+    }
+    val frontier = storage.currentFrontier()
+    if (frontier.latestIndex < 0) {
+        return TurnAgentSnapshot(
+            frontier = frontier,
+            hasNonAwaitPending = false,
+            hasOnlyAwaitPending = false,
+            isLegallyParked = true,
+            pendingCalls = emptyList(),
+        )
+    }
+    val pendingCalls = storage.getUnstableAtOrNull(frontier.latestIndex)
+        .orEmpty()
+        .filterIsInstance<PendingToolCall>()
+    val hasNonAwaitPending = pendingCalls.any { it !is PendingAwait }
+    val hasOnlyAwaitPending = pendingCalls.isNotEmpty() && !hasNonAwaitPending
+    val isLegallyParked = when {
+        hasNonAwaitPending -> false
+        hasOnlyAwaitPending -> true
+        else -> {
+            val lastType = storage.getLastCommitsIn(0..frontier.latestIndex, InspectStateCommitTypes, limit = 1)
+                .lastOrNull()
+                ?.commit
+                ?.commitType
+            lastType == null ||
+                lastType == AgentCommitType.AssistantMessageFinal ||
+                lastType == AgentCommitType.AssistantMessageCommentary
+        }
+    }
+    return TurnAgentSnapshot(
+        frontier = frontier,
+        hasNonAwaitPending = hasNonAwaitPending,
+        hasOnlyAwaitPending = hasOnlyAwaitPending,
+        isLegallyParked = isLegallyParked,
+        pendingCalls = pendingCalls,
+    )
+}
+
+internal suspend fun clearPendingCallsInPostgres(
+    database: PostgresDatabase,
+    agentId: AgentId,
+    reason: String,
+    clock: Clock = Clock.System,
+    dispatcher: CoroutineDispatcher = Dispatchers.IO,
+    storageFactory: (() -> PostgresAgentStorage)? = null,
+): Int? {
+    val storage = try {
+        withContext(dispatcher) {
+            storageFactory?.invoke() ?: PostgresAgentStorage(
+                database = database,
+                agentId = agentId,
+                dispatcher = dispatcher,
+            )
+        }
+    } catch (_: NoSuchElementException) {
+        return null
+    }
+    val frontier = storage.currentFrontier()
+    if (frontier.latestIndex < 0) return frontier.latestIndex
+    val unstable = storage.getUnstableAtOrNull(frontier.latestIndex).orEmpty()
+    val pendingCalls = unstable.filterIsInstance<PendingToolCall>()
+    if (pendingCalls.isEmpty()) return frontier.latestIndex
+    val remaining = unstable.filterNot { it is PendingToolCall }
+    val commits = buildList<AgentCommit> {
+        for (pending in pendingCalls) {
+            add(pending.toFailedToolEvent(reason))
+        }
+        add(UnstableSnapshot(remaining))
+    }
+    return storage.commitIfAt(frontier, commits, clock.now())
+}
+
+internal suspend fun handleCloudTurnWakeup(
+    agentId: AgentId,
+    database: PostgresDatabase,
+    turnStore: TurnStore,
+    sessionRepository: KodexSessionRepository,
+    clock: Clock = Clock.System,
+    dispatcher: CoroutineDispatcher = Dispatchers.IO,
+) {
+    val record = sessionRepository.getAgentRecord(agentId) ?: return
+    if (record.parentAgentId != null && record.completed) return
+    if (turnStore.getTurnState(agentId).isActive) return
+
+    val snapshot = inspectPostgresAgentSnapshot(database, agentId, dispatcher) ?: return
+    val controls = turnStore.listControls(agentId)
+
+    if (snapshot.hasNonAwaitPending) {
+        val hasActionable = controls.any { envelope ->
+            envelope.control is TurnControl.Resume ||
+                envelope.control is TurnControl.ClearPending ||
+                envelope.control is TurnControl.RevertTo
+        }
+        if (!hasActionable) {
+            // Crash-leftover non-await pending tools exist with no Resume/ClearPending/RevertTo:
+            // never auto-re-execute stale tools and keep queued steers visible in Redis.
+            return
+        }
+
+        val recoveryTurnId = Uuid.generateV7().toString()
+        try {
+            turnStore.startTurn(
+                agentId = agentId,
+                turnId = recoveryTurnId,
+                initialState = TurnState.ExecuteTool.Cancelling(
+                    epoch = snapshot.frontier.epoch,
+                    latestIndex = snapshot.frontier.latestIndex,
+                ),
+            )
+        } catch (_: TurnAlreadyActiveException) {
+            return
+        }
+
+        var shouldResumeAfterRecovery = false
+        try {
+            val freshControls = turnStore.listControls(agentId)
+            for (envelope in freshControls) {
+                when (val cmd = envelope.control) {
+                    is TurnControl.RevertTo -> {
+                        val storage = withContext(dispatcher) {
+                            PostgresAgentStorage(database, agentId, dispatcher)
+                        }
+                        try {
+                            val newEpoch = storage.revertIfAt(cmd.expectedEpoch, cmd.untilExclusive)
+                            turnStore.removeControlMatching(agentId, envelope.raw)
+                            turnStore.pruneControls(agentId, cmd.expectedEpoch)
+                            if (cmd.replyNeeded) {
+                                turnStore.publishCommandReply(
+                                    cmd.commandId,
+                                    TurnControlReply(
+                                        ok = true,
+                                        newEpoch = newEpoch,
+                                        latestIndex = storage.latestIndex(),
+                                    ),
+                                )
+                            }
+                        } catch (e: StorageFrontierMismatchException) {
+                            turnStore.removeControlMatching(agentId, envelope.raw)
+                            if (cmd.replyNeeded) {
+                                turnStore.publishCommandReply(
+                                    cmd.commandId,
+                                    TurnControlReply(
+                                        ok = false,
+                                        errorCode = "epoch_mismatch",
+                                        errorMessage = e.message,
+                                    ),
+                                )
+                            }
+                        }
+                    }
+
+                    is TurnControl.ClearPending -> {
+                        clearPendingCallsInPostgres(database, agentId, "clear pending", clock, dispatcher)
+                        turnStore.removeControlMatching(agentId, envelope.raw)
+                    }
+
+                    is TurnControl.Resume -> {
+                        clearPendingCallsInPostgres(database, agentId, "tool call cleared on resume", clock, dispatcher)
+                        turnStore.removeControlMatching(agentId, envelope.raw)
+                        shouldResumeAfterRecovery = true
+                    }
+
+                    else -> Unit
+                }
+            }
+        } finally {
+            withContext(NonCancellable) {
+                runCatching { turnStore.finishTurn(agentId, recoveryTurnId, force = true) }
+            }
+        }
+
+        if (!shouldResumeAfterRecovery) return
+    } else if (controls.isEmpty() && snapshot.isLegallyParked) {
+        return
+    }
+
+    val session = sessionRepository.openAgent(agentId) ?: return
+    if (session.runtime.runningTurn.value != null) return
+    (session.storage as? PostgresAgentStorage)?.refreshObservableState()
+    if (session.runtime.runningTurn.value == null) {
+        runCatching { session.runtime.modify {} }
+    }
+    try {
+        session.runtime.resume()
+    } catch (_: TurnAlreadyActiveException) {
+        // Another worker acquired the Turn lease concurrently.
+    } catch (_: ConcurrentAgentRuntimeResumeException) {
+        // Another Turn is already active locally or remotely.
+    } catch (_: AgentResumeNotAdmittedException) {
+        // Agent cannot resume in its current state.
+    } catch (cancellation: CancellationException) {
+        throw cancellation
+    } catch (failure: Throwable) {
+        persistenceLogger.warn(failure) { "Wakeup-driven Turn failed for agent=${agentId.value}." }
     }
 }

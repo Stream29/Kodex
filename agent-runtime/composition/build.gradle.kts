@@ -13,6 +13,8 @@ kotlin {
                 api(project(":agent-runtime-contract"))
                 api(project(":agent-session-contract"))
                 api(project(":agent-state-contract"))
+                api(project(":agent-turn-contract"))
+                api(project(":utils-mq"))
             }
         }
         commonMain.dependencies {

@@ -2,6 +2,7 @@
 
 package io.github.stream29.kodex.app.cloudbackend
 
+import io.github.stream29.kodex.agentturn.core.TurnWatchdog
 import io.github.stream29.kodex.env.protocol.BackendInstanceId
 import io.github.stream29.kodex.env.protocol.DefaultEnvironmentDeadTimeoutMillis
 import io.github.stream29.kodex.env.protocol.DefaultEnvironmentHeartbeatIntervalMillis
@@ -87,6 +88,11 @@ public data class CloudBackendServerConfig(
     public val sessionTtlSeconds: Long = DefaultBrowserSessionTtlSeconds,
     public val openAiOAuth: CloudOAuthOpenAiConfig = CloudOAuthOpenAiConfig(),
     public val environmentHub: EnvironmentHubConfig = EnvironmentHubConfig(),
+    public val turnKeyPrefix: String = DefaultTurnKeyPrefix,
+    public val turnLeaseTtlMs: Long = DefaultTurnLeaseTtlMs,
+    public val turnClaimTtlMs: Long = DefaultTurnClaimTtlMs,
+    public val turnWatchdogIntervalMs: Long = DefaultTurnWatchdogIntervalMs,
+    public val turnWakeupPrefetch: Int = DefaultTurnWakeupPrefetch,
 ) {
     init {
         require(host.isNotBlank()) { "Bind host must not be blank." }
@@ -95,10 +101,20 @@ public data class CloudBackendServerConfig(
             "Working directory must be non-blank and free of NUL characters."
         }
         require(sessionTtlSeconds > 0L) { "sessionTtlSeconds must be positive: $sessionTtlSeconds" }
+        require(turnKeyPrefix.trimEnd(':').isNotBlank()) { "turnKeyPrefix must not be blank." }
+        require(turnLeaseTtlMs > 0L) { "turnLeaseTtlMs must be positive: $turnLeaseTtlMs" }
+        require(turnClaimTtlMs > 0L) { "turnClaimTtlMs must be positive: $turnClaimTtlMs" }
+        require(turnWatchdogIntervalMs > 0L) { "turnWatchdogIntervalMs must be positive: $turnWatchdogIntervalMs" }
+        require(turnWakeupPrefetch >= 0) { "turnWakeupPrefetch must be non-negative: $turnWakeupPrefetch" }
     }
 
     public companion object {
         public const val DefaultBrowserSessionTtlSeconds: Long = 30L * 24L * 3600L
+        public const val DefaultTurnKeyPrefix: String = "kodex:turn"
+        public const val DefaultTurnLeaseTtlMs: Long = 5_000L
+        public const val DefaultTurnClaimTtlMs: Long = 10_000L
+        public const val DefaultTurnWatchdogIntervalMs: Long = 1_000L
+        public const val DefaultTurnWakeupPrefetch: Int = 8
     }
 }
 
@@ -177,4 +193,5 @@ public data class CloudBackendHandle(
     public val isTls: Boolean,
     public val backendInstanceId: BackendInstanceId,
     public val environmentHub: EnvironmentConnectionHub,
+    public val turnWatchdog: TurnWatchdog? = null,
 )

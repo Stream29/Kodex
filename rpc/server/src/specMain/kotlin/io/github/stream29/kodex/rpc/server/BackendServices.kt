@@ -3,6 +3,8 @@
 package io.github.stream29.kodex.rpc.server
 
 import io.github.stream29.kodex.agentsession.contract.KodexAgentDependencies
+import io.github.stream29.kodex.agentsession.contract.KodexSessionRepository
+import io.github.stream29.kodex.agentturn.contract.TurnStore
 import io.github.stream29.kodex.openai.client.OpenAiClient
 import io.github.stream29.kodex.openai.client.OpenAiLoginClient
 import io.github.stream29.kodex.openai.client.contract.OpenAiAuthStore
@@ -47,6 +49,7 @@ public expect suspend fun <R> withBackendServicesWithPersistence(
     clock: Clock = Clock.System,
     broker: MqBroker,
     streamService: StreamService,
+    turnStore: TurnStore? = null,
     openOAuthListener: (suspend (CoroutineScope, OAuthTarget, List<String>) -> OAuthLoopbackListener)? = null,
     oauthCandidates: ((OAuthTarget) -> List<String>)? = null,
     createPersistence: suspend (
@@ -71,6 +74,7 @@ public expect class BackendServices {
     public val runtime: AgentRuntimeRpc
     public val settings: BackendGlobalState
     public val notifications: Flow<Notification>
+    public val sessionRepository: KodexSessionRepository
 
     /** Closes all open Sessions (draining accepted operations) before network teardown. */
     public suspend fun shutdownSessions(): Unit

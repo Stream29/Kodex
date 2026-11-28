@@ -20,6 +20,7 @@ kotlin {
             implementation(project(":agent-runtime-composition"))
             implementation(project(":agent-state-core"))
             implementation(project(":agent-state-test"))
+            implementation(project(":agent-turn-in-memory"))
             implementation(project(":openai-model-catalog"))
             implementation(project(":openai-models"))
             implementation(project(":utils-coroutines"))

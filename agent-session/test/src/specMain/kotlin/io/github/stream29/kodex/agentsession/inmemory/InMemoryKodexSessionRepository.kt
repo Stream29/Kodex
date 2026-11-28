@@ -15,6 +15,7 @@ import io.github.stream29.kodex.agentsession.contract.KodexSessionRepository
 import io.github.stream29.kodex.agentsession.contract.StoredAgent
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
+import io.github.stream29.kodex.agentstorage.contract.UndeliveredAskUserAnswer
 import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.Flow
@@ -46,6 +47,7 @@ public expect class InMemoryKodexSessionRepository : KodexSessionRepository {
     override suspend fun closeSession(rootAgentId: AgentId)
     override suspend fun closeAllSessions()
     override suspend fun delete(rootAgentId: AgentId)
+    override suspend fun listUndeliveredAskUserAnswers(limit: Int): List<UndeliveredAskUserAnswer>
 
     public suspend fun createChild(parentAgentId: AgentId, expectedOwner: KodexAgentSession? = null): StoredAgent
     public suspend fun discardUninitializedChild(agentId: AgentId): Boolean

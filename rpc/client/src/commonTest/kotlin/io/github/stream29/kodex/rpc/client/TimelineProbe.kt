@@ -54,6 +54,10 @@ internal abstract class StubAgentRuntimeRpc : AgentRuntimeRpc {
         askId: AskId,
         response: RequestUserInputResponse,
     ) = throw UnsupportedOperationException()
+    override suspend fun getPendingSteer(agentId: AgentId): List<AgentCommit.Steerable> =
+        throw UnsupportedOperationException()
+    override fun getPendingSteerFlow(agentId: AgentId): Flow<List<AgentCommit.Steerable>> =
+        throw UnsupportedOperationException()
     override suspend fun createAskUser(
         agentId: AgentId,
         arguments: RequestUserInputArgs,

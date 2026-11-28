@@ -53,8 +53,10 @@ public expect suspend fun MutableKodexAgentStorage.createAskUser(
 ): AskUserEntry
 
 /**
- * Records first-time [response] for [askId] in `AskUserSnapshot` and atomically appends the
- * corresponding `StableAskUserEvent` to `SteerSnapshot` at the same storage index.
+ * Records first-time [response] for [askId] in `AskUserSnapshot`.
+ *
+ * Callers (`KodexAgentState` / `AgentRuntime`) are responsible for enqueuing the corresponding
+ * `StableAskUserEvent` into the Agent's `TurnStore` steer control channel.
  *
  * @throws IllegalArgumentException if [askId] does not exist in the current `AskUserSnapshot`.
  * @throws IllegalStateException if [askId] has already been answered.

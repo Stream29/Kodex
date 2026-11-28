@@ -6,12 +6,9 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAskUserEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContextCompaction
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SteerSnapshot
 import io.github.stream29.kodex.agentstorage.contract.MutableKodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.getAskUsersAt
-import io.github.stream29.kodex.agentstorage.contract.getSteerAt
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 import kotlin.time.Instant
@@ -79,17 +76,8 @@ public actual suspend fun MutableKodexAgentStorage.answerAskUser(
     val updatedEntries = existing.toMutableList().apply {
         set(entryIndex, answeredEntry)
     }
-    val existingSteer = getSteerAt(currentLatest)
-    val askUserEvent = StableAskUserEvent(
-        askId = askId,
-        arguments = target.questions,
-        response = response,
-    )
     commit(
-        listOf(
-            AskUserSnapshot(updatedEntries),
-            SteerSnapshot(existingSteer + askUserEvent),
-        ),
+        listOf(AskUserSnapshot(updatedEntries)),
         timestamp,
     )
     return answeredEntry

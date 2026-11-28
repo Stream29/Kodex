@@ -7,7 +7,6 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettin
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContextCompaction
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SteerSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
 import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
 import io.github.stream29.kodex.openai.ContentItem
@@ -26,7 +25,7 @@ val agentStorageProjectionTest by testSuite {
         storage.commit(listOf(prior, settings), stamp)
         storage.commit(listOf(point, settings, LlmRequestMeta.Response(totalTokens = 5L, elapsedNanoseconds = 1_000_000L, outputTokens = 0)), stamp)
         val end = storage.commit(
-            listOf(after, UnstableSnapshot(emptyList()), SteerSnapshot(listOf(after)), AskUserSnapshot(emptyList())),
+            listOf(after, UnstableSnapshot(emptyList()), AskUserSnapshot(emptyList())),
             stamp,
         )
         assertEquals(listOf<AgentCommit>(point, after), storage.activeMessageWindowAt(end))

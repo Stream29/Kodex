@@ -50,8 +50,8 @@ public interface AgentEventBus {
 
     /**
      * Records first-time [response] for [askId] in [agentId]'s `AskUserSnapshot` timeline and
-     * atomically queues the corresponding `StableAskUserEvent` into `SteerSnapshot`, waking
-     * [agentId] when `runningTurn == null`.
+     * enqueues the corresponding `StableAskUserEvent` into `TurnStore`'s steer control channel,
+     * waking [agentId] when `runningTurn == null`.
      *
      * @throws AskUserEntryNotFound if [askId] does not exist in [agentId]'s current `AskUserSnapshot`.
      * @throws AskUserAlreadyAnswered if [askId] has already been answered.

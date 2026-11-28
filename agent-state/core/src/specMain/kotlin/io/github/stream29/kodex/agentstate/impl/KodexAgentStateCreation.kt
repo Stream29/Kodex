@@ -3,6 +3,7 @@ package io.github.stream29.kodex.agentstate.impl
 import io.github.stream29.kodex.agentcontext.contract.AgentContextSettings
 import io.github.stream29.kodex.agentstate.contract.KodexAgentState
 import io.github.stream29.kodex.agentstorage.contract.MutableKodexAgentStorage
+import io.github.stream29.kodex.agentturn.contract.TurnStore
 import io.github.stream29.kodex.openai.client.contract.OpenAiClient
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.StateFlow
@@ -19,8 +20,10 @@ import kotlin.time.Clock
  * resolves the complete context prefix internally; the prefix is never
  * persisted or included in remote compaction input.
  *
- * Client and storage are borrowed. Suspending operations execute in the
- * caller's coroutine; cancelling the created child scope does not close these
+ * Client, storage, and any caller-supplied [turnStore] are borrowed. When
+ * [turnStore] is `null`, an owned in-memory store is created and closed when
+ * the state scope completes. Suspending operations execute in the caller's
+ * coroutine; cancelling the created child scope does not close borrowed
  * resources or promise cancellation/rollback of unrelated caller jobs.
  *
  * @throws kotlinx.coroutines.CancellationException when loading is cancelled.
@@ -31,4 +34,5 @@ public expect suspend fun CoroutineScope.KodexAgentState(
     storage: MutableKodexAgentStorage,
     contextSettings: StateFlow<AgentContextSettings>,
     clock: Clock = Clock.System,
+    turnStore: TurnStore? = null,
 ): KodexAgentState

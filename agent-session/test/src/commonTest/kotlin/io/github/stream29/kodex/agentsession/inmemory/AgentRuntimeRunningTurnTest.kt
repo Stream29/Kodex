@@ -20,13 +20,17 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableDeveloperM
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTextTool
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAskUserEvent
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingFunctionToolCall
 import io.github.stream29.kodex.agentstorage.contract.ext.initialize
+import io.github.stream29.kodex.agentstorage.contract.getAskUsersAt
 import io.github.stream29.kodex.agentstorage.contract.getCommitAtOrBefore
 import io.github.stream29.kodex.agentstorage.contract.getCommitsIn
 import io.github.stream29.kodex.agentstorage.contract.getLlmRequestMetaAtOrNull
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
-import io.github.stream29.kodex.agentstorage.contract.getSteerAt
+import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.RemoteCompactionV2Response
@@ -38,7 +42,12 @@ import io.github.stream29.kodex.openai.MessageRole
 import io.github.stream29.kodex.openai.modelcatalog.OpenAiModelCatalogStore
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventArguments
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventInput
+import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputAnswer
+import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
+import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputQuestion
+import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
 import io.github.stream29.kodex.openai.client.contract.OpenAiClient
 import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
 import io.github.stream29.kodex.utils.coroutines.cancelAndJoin
@@ -268,7 +277,7 @@ val agentRuntimeRunningTurnTest by testSuite {
                 assertTrue(metadata.single().contains("\"trigger\":\"manual\""))
                 assertTrue(metadata.single().contains("\"reason\":\"user_requested\""))
                 assertTrue(metadata.single().contains("\"phase\":\"standalone_turn\""))
-                assertEquals(queued, root.storage.getSteerAt(runtime.latestIndex.value))
+                assertEquals(queued, runtime.getPendingSteer())
                 assertNull(runtime.runningTurn.value)
             } finally {
                 finish.complete(Unit)
@@ -398,7 +407,7 @@ val agentRuntimeRunningTurnTest by testSuite {
             assertNull(runtime.runningTurn.value)
             assertEquals(originalIndex, runtime.latestIndex.value)
             assertEquals(KodexAgentStateValue.UserMessage, runtime.state.value)
-            assertEquals(queued, root.storage.getSteerAt(runtime.latestIndex.value))
+            assertEquals(queued, runtime.getPendingSteer())
         }
 
         for (preTurn in listOf(true, false)) {
@@ -459,6 +468,98 @@ val agentRuntimeRunningTurnTest by testSuite {
                     turn.cancelJobAndJoin()
                 }
             }
+        }
+
+        test("steer writes zero storage rows, answerAskUser enqueues to TurnStore, and revert prunes stale-epoch steers") {
+            val root = openTurnTestSession(mockOpenAiClient())
+            val runtime = root.runtime
+            val initialLatest = root.storage.latestIndex()
+            val queued = StableUserMessage(listOf(ContentItem.InputText("zero-pg-steer")))
+            val steerIndex = runtime.steer(listOf(queued))
+            assertEquals(initialLatest, steerIndex)
+            assertEquals(initialLatest, root.storage.latestIndex())
+            assertEquals(listOf(queued), runtime.getPendingSteer())
+
+            val questions = RequestUserInputArgs(
+                questions = listOf(RequestUserInputQuestion(id = "q1", header = "Confirm", question = "Proceed?")),
+            )
+            val created = runtime.createAskUser(questions)
+            val response = RequestUserInputResponse(answers = mapOf("q1" to RequestUserInputAnswer(listOf("yes"))))
+            val beforeAnswer = root.storage.latestIndex()
+            val answered = runtime.answerAskUser(created.askId, response)
+            assertEquals(beforeAnswer + 1, root.storage.latestIndex())
+            assertEquals(response, answered.answer?.response)
+            assertEquals(listOf(answered), root.storage.getAskUsersAt(root.storage.latestIndex()))
+            val expectedAskEvent = StableAskUserEvent(created.askId, questions, response)
+            assertEquals(listOf(queued, expectedAskEvent), runtime.getPendingSteer())
+
+            // Reverting prunes all steers queued in the old epoch from TurnStore.
+            runtime.modify { it.revert(1) }
+            assertEquals(emptyList(), runtime.getPendingSteer())
+        }
+
+        test("external TurnStore.signalCancel cooperatively cancels active turn and releases lease") {
+            val entered = CompletableDeferred<Unit>()
+            val root = openTurnTestSession(
+                mockOpenAiClient {
+                    createResponse {
+                        flow {
+                            entered.complete(Unit)
+                            awaitCancellation()
+                        }
+                    }
+                },
+            )
+            val runtime = root.runtime
+            val agentId = checkNotNull(runtime.agentId)
+            runtime.appendUserMessage(listOf(ContentItem.InputText("cancel me via TurnStore")))
+            val turn = async(start = CoroutineStart.UNDISPATCHED) { runtime.resume() }
+            try {
+                entered.await()
+                assertTrue(runtime.turnStore.getTurnState(agentId).isActive)
+                assertTrue(runtime.turnStore.signalCancel(agentId))
+                assertFailsWith<CancellationException> { turn.await() }
+                assertNull(runtime.runningTurn.value)
+                assertEquals(TurnState.NotActive, runtime.turnStore.getTurnState(agentId))
+            } finally {
+                turn.cancelJobAndJoin()
+            }
+        }
+
+        test("submit on crash-leftover non-await PendingToolCall queues steer without re-executing stale tools") {
+            var requests = 0
+            val root = openTurnTestSession(
+                mockOpenAiClient {
+                    createResponse {
+                        requests++
+                        flowOf(ResponsesStreamEvent.Completed(Response(id = "r1", endTurn = true)))
+                    }
+                },
+            )
+            val runtime = root.runtime
+            runtime.appendUserMessage(listOf(ContentItem.InputText("before crash")))
+            runtime.modify { storage ->
+                storage.commit(
+                    UnstableSnapshot(
+                        listOf(
+                            PendingFunctionToolCall(
+                                name = "exec_command",
+                                arguments = JsonObject(emptyMap()),
+                                callId = "crash_leftover_call",
+                            ),
+                        ),
+                    ),
+                )
+            }
+            val queued = listOf(StableUserMessage(listOf(ContentItem.InputText("message after crash"))))
+            runtime.submit(queued)
+
+            // Must NOT start a background turn or re-execute the crash-leftover tool call.
+            assertNull(runtime.runningTurn.value)
+            assertEquals(0, requests)
+            assertEquals(queued, runtime.getPendingSteer())
+            val pending = runtime.state.value as KodexAgentStateValue.ToolPending
+            assertEquals(listOf("crash_leftover_call"), pending.events.map { it.callId })
         }
     }
 }

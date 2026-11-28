@@ -8,6 +8,7 @@ import io.github.stream29.kodex.agentstate.contract.KodexAgentStateValue
 import io.github.stream29.kodex.agentstate.contract.RequestFinish
 import io.github.stream29.kodex.agentstate.impl.KodexAgentState
 import io.github.stream29.kodex.agentstate.test.TestAgentContextSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
@@ -16,13 +17,11 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantM
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTextTool
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SteerSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingFunctionToolCall
 import io.github.stream29.kodex.agentstorage.contract.getCommitAtOrBefore
 import io.github.stream29.kodex.agentstorage.contract.getCommitsIn
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
-import io.github.stream29.kodex.agentstorage.contract.getSteerAt
 import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
 import io.github.stream29.kodex.openai.AgentMessageInputContent
 import io.github.stream29.kodex.openai.CompactionPhase
@@ -473,10 +472,11 @@ val compactionSteerTest by testSuite {
             withSteerRuntime(wrapState = { delegate ->
                 object : AgentState by delegate {
                     override suspend fun consumeSteer(): List<AgentCommit.Steerable> {
-                        val events = delegate.storage.getSteerAt(delegate.storage.latestIndex())
+                        val events = delegate.getPendingSteer()
                         (delegate.storage as InMemoryKodexAgentStorage).commit(
-                            listOf(events.first(), SteerSnapshot(emptyList())),
+                            listOf(events.first()),
                         )
+                        delegate.turnStore.clearControls(delegate.agentId ?: AgentId(0))
                         throw failure
                     }
                 }
@@ -700,20 +700,17 @@ val compactionSteerTest by testSuite {
         }
     }
 
-    @OptIn(kotlinx.coroutines.ExperimentalForInheritanceCoroutinesApi::class)
     test("sampling completion leaves no active steer waiter") {
         runTest {
             var activeWaiters = 0
             withSteerRuntime(wrapState = { delegate ->
                 object : AgentState by delegate {
-                    override val latestIndex: StateFlow<Int> = object : StateFlow<Int> by delegate.latestIndex {
-                        override suspend fun collect(collector: FlowCollector<Int>): Nothing {
-                            activeWaiters += 1
-                            try {
-                                delegate.latestIndex.collect(collector)
-                            } finally {
-                                activeWaiters -= 1
-                            }
+                    override fun subscribePendingSteer(): Flow<List<AgentCommit.Steerable>> = flow {
+                        activeWaiters += 1
+                        try {
+                            delegate.subscribePendingSteer().collect { emit(it) }
+                        } finally {
+                            activeWaiters -= 1
                         }
                     }
                 }
@@ -737,10 +734,10 @@ private class SteerFixture(
     val compactRequests: List<ResponsesApiRequest>,
 ) {
     suspend fun pendingSteer(): List<AgentCommit.Steerable> =
-        storage.getSteerAt(storage.latestIndex())
+        state.getPendingSteer()
 
     suspend fun clearSteer() {
-        storage.commit(SteerSnapshot(emptyList()))
+        state.turnStore.clearControls(state.agentId ?: AgentId(0))
     }
 
     suspend fun userHistory(): List<StableUserMessage> =

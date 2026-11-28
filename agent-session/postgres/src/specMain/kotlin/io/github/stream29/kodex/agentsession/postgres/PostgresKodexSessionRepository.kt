@@ -13,6 +13,7 @@ import io.github.stream29.kodex.agentsession.contract.KodexSessionEntry
 import io.github.stream29.kodex.agentsession.contract.KodexSessionRepository
 import io.github.stream29.kodex.agentsession.contract.StoredAgent
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.contract.UndeliveredAskUserAnswer
 import io.github.stream29.kodex.agentstorage.postgres.DefaultSessionEnvironmentId
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.agentstorage.postgres.PostgresSqlSession
@@ -91,6 +92,7 @@ public expect class PostgresKodexSessionRepository : KodexSessionRepository, Cor
     override suspend fun closeSession(rootAgentId: AgentId)
     override suspend fun closeAllSessions()
     override suspend fun delete(rootAgentId: AgentId)
+    override suspend fun listUndeliveredAskUserAnswers(limit: Int): List<UndeliveredAskUserAnswer>
     override suspend fun close()
     public suspend fun closeAndJoin()
 }

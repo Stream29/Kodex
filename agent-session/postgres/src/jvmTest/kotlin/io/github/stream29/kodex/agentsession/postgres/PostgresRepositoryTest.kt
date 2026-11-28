@@ -7,8 +7,13 @@ import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentsession.test.testKodexAgentDependencies
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserAnswer
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAskUserEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
+import io.github.stream29.kodex.agentstorage.contract.UndeliveredAskUserAnswer
+import io.github.stream29.kodex.agentstorage.contract.ext.createAskUser
 import io.github.stream29.kodex.agentstorage.contract.ext.initialize
 import io.github.stream29.kodex.agentstorage.contract.getCommitAtOrBefore
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
@@ -16,6 +21,10 @@ import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.agentstorage.postgres.PostgresFailure
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.OpenAiModelId
+import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputAnswer
+import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
+import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputQuestion
+import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 import io.github.stream29.kodex.utils.coroutines.use
 import io.github.stream29.kodex.utils.mq.InMemoryMqBroker
 import kotlinx.coroutines.CoroutineScope
@@ -148,10 +157,10 @@ val postgresRepositoryTest by testSuite(compartment = { TestCompartment.RealTime
                     session.storage.revert(1)
                     assertNotEquals(nonce, observable.cacheNonce.value)
                     assertEquals(0, observable.latestIndexFlow.value)
-                    session.storage.steer(listOf(StableUserMessage(listOf(ContentItem.InputText("steered")))))
+                    session.runtime.steer(listOf(StableUserMessage(listOf(ContentItem.InputText("steered")))))
                     assertEquals(
                         listOf(StableUserMessage(listOf(ContentItem.InputText("steered")))),
-                        session.storage.consumeSteer(),
+                        session.runtime.consumeSteer(),
                     )
                     repository.getEntry(first).archive()
                     assertEquals(listOf(second), repository.listEntries(false).map { it.rootAgentId })
@@ -320,6 +329,85 @@ val postgresRepositoryTest by testSuite(compartment = { TestCompartment.RealTime
                     } finally {
                         repository.closeAndJoin()
                     }
+                }
+            }
+        }
+    }
+
+    test("listUndeliveredAskUserAnswers scans only agents with ask_user_snapshot and respects delivery, revert, and limit") {
+        pgFixture { db ->
+            testKodexAgentDependencies().use { dependencies ->
+                PostgresKodexSessionRepository(db, dependencies, InMemoryMqBroker()).use { repo ->
+                    // Agent 1 (root): no ask_user commits at all.
+                    val idleRoot = repo.create()
+                    repo.open(idleRoot).storage.initialize(settings("idle"))
+
+                    // Agent 2 (root): one answered + one unanswered.
+                    val rootA = repo.create()
+                    val storageA = repo.open(rootA).storage
+                    storageA.initialize(settings("root-a"))
+
+                    // Agent 3 (root): only unanswered.
+                    val rootB = repo.create()
+                    val storageB = repo.open(rootB).storage
+                    storageB.initialize(settings("root-b"))
+
+                    // Agent 4 (child of rootA): two answered, one already delivered.
+                    val childId = repo.createChild(rootA).agentId
+                    val storageChild = repo.openAgent(childId)!!.storage
+                    storageChild.initialize(settings("child-a"))
+
+                    val q1 = RequestUserInputArgs(
+                        questions = listOf(RequestUserInputQuestion(id = "q1", header = "Q1", question = "Continue?")),
+                    )
+                    val q2 = RequestUserInputArgs(
+                        questions = listOf(RequestUserInputQuestion(id = "q2", header = "Q2", question = "Confirm?")),
+                    )
+                    val resp1 = RequestUserInputResponse(answers = mapOf("q1" to RequestUserInputAnswer(listOf("yes"))))
+                    val resp2 = RequestUserInputResponse(answers = mapOf("q2" to RequestUserInputAnswer(listOf("done"))))
+
+                    val askA1 = storageA.createAskUser(q1, Instant.fromEpochSeconds(10))
+                    val askA2 = storageA.createAskUser(q2, Instant.fromEpochSeconds(11))
+                    val answeredA1 = askA1.copy(answer = AskUserAnswer(resp1, Instant.fromEpochSeconds(12)))
+                    storageA.commit(AskUserSnapshot(listOf(answeredA1, askA2)), Instant.fromEpochSeconds(12))
+
+                    storageB.createAskUser(q1, Instant.fromEpochSeconds(13))
+
+                    val askC1 = storageChild.createAskUser(q1, Instant.fromEpochSeconds(14))
+                    val askC2 = storageChild.createAskUser(q2, Instant.fromEpochSeconds(15))
+                    val answeredC1 = askC1.copy(answer = AskUserAnswer(resp1, Instant.fromEpochSeconds(16)))
+                    val answeredC2 = askC2.copy(answer = AskUserAnswer(resp2, Instant.fromEpochSeconds(17)))
+                    storageChild.commit(AskUserSnapshot(listOf(answeredC1, answeredC2)), Instant.fromEpochSeconds(17))
+                    // Deliver askC1, leaving askC2 undelivered.
+                    val evC1Idx = storageChild.commit(
+                        StableAskUserEvent(askC1.askId, q1, resp1),
+                        Instant.fromEpochSeconds(18),
+                    )
+
+                    val expected = listOf(
+                        UndeliveredAskUserAnswer(rootA, answeredA1),
+                        UndeliveredAskUserAnswer(childId, answeredC2),
+                    )
+                    assertEquals(expected, repo.listUndeliveredAskUserAnswers())
+                    assertEquals(listOf(UndeliveredAskUserAnswer(rootA, answeredA1)), repo.listUndeliveredAskUserAnswers(limit = 1))
+                    assertEquals(emptyList(), repo.listUndeliveredAskUserAnswers(limit = 0))
+
+                    // Deliver askA1 -> only askC2 remains.
+                    storageA.commit(StableAskUserEvent(askA1.askId, q1, resp1), Instant.fromEpochSeconds(19))
+                    assertEquals(
+                        listOf(UndeliveredAskUserAnswer(childId, answeredC2)),
+                        repo.listUndeliveredAskUserAnswers(),
+                    )
+
+                    // Revert child back before evC1Idx -> both askC1 and askC2 appear in snapshot order.
+                    storageChild.revert(evC1Idx)
+                    assertEquals(
+                        listOf(
+                            UndeliveredAskUserAnswer(childId, answeredC1),
+                            UndeliveredAskUserAnswer(childId, answeredC2),
+                        ),
+                        repo.listUndeliveredAskUserAnswers(),
+                    )
                 }
             }
         }

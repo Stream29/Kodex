@@ -20,6 +20,7 @@ kotlin {
         }
         commonMain.dependencies {
             implementation(project(":agent-context"))
+            implementation(project(":agent-turn-in-memory"))
             implementation(project(":tool-apply-patch"))
             implementation(project(":tool-await-event"))
             implementation(project(":tool-intent-name"))

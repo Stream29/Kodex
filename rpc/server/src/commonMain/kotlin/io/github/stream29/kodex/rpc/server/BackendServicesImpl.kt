@@ -12,6 +12,8 @@ import io.github.stream29.kodex.agentruntime.contract.AgentStopEvent
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRepository
 import io.github.stream29.kodex.agentsession.contract.IndexedAgentStopEvent
 import io.github.stream29.kodex.agentsession.contract.KodexAgentDependencies
+import io.github.stream29.kodex.agentsession.contract.KodexSessionRepository
+import io.github.stream29.kodex.agentturn.contract.TurnStore
 import io.github.stream29.kodex.cli.auth.BackendFileSystemAuthStore
 import io.github.stream29.kodex.cli.notification.notifyUnhandledErrorHooks
 import io.github.stream29.kodex.cli.sessiontitle.OpenAiSessionTitleGenerator
@@ -71,6 +73,7 @@ public actual suspend fun <R> withBackendServicesWithPersistence(
     clock: Clock,
     broker: MqBroker,
     streamService: StreamService,
+    turnStore: TurnStore?,
     openOAuthListener: (suspend (CoroutineScope, OAuthTarget, List<String>) -> OAuthLoopbackListener)?,
     oauthCandidates: ((OAuthTarget) -> List<String>)?,
     createPersistence: suspend (
@@ -92,6 +95,7 @@ public actual suspend fun <R> withBackendServicesWithPersistence(
     clock = clock,
     broker = broker,
     streamService = streamService,
+    turnStore = turnStore,
     openOAuthListener = openOAuthListener,
     oauthCandidates = oauthCandidates,
     createPersistence = createPersistence,
@@ -110,6 +114,7 @@ internal suspend fun <R> withBackendServicesCore(
     clock: Clock = Clock.System,
     broker: MqBroker,
     streamService: StreamService,
+    turnStore: TurnStore? = null,
     openOAuthListener: (suspend (CoroutineScope, OAuthTarget, List<String>) -> OAuthLoopbackListener)? = null,
     oauthCandidates: ((OAuthTarget) -> List<String>)? = null,
     createPersistence: suspend (
@@ -192,6 +197,7 @@ internal suspend fun <R> withBackendServicesCore(
                 global.contextSettings,
                 global.contextSettings,
                 clock,
+                turnStore = turnStore,
             )
             var persistence: BackendPersistence? = null
             var operationFailure: Throwable? = null
@@ -225,6 +231,9 @@ internal suspend fun <R> withBackendServicesCore(
                     ),
                     archiveSession = management::archiveSession,
                     markChildCompleted = activePersistence::markChildCompleted,
+                    turnStore = turnStore,
+                    mqBroker = broker,
+                    persistence = activePersistence,
                 )
                 val service = BackendGlobalRpc(
                     scope = owner,
@@ -308,6 +317,9 @@ public actual class BackendServices internal constructor(
             subscriptions.update { it - 1 }
         }
     }
+
+    public actual val sessionRepository: KodexSessionRepository
+        get() = persistence.sessionRepository
 
     public actual suspend fun shutdownSessions(): Unit = persistence.shutdownSessions()
 

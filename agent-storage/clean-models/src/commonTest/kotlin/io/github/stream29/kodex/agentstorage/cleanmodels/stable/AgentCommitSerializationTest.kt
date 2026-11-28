@@ -38,8 +38,8 @@ import kotlin.test.assertTrue
 import kotlin.time.Instant
 
 val agentCommitSerializationTest by testSuite {
-    test("all 32 commit types round-trip wireName, SerialName, and AgentCommitFamily") {
-        assertEquals(32, AgentCommitType.entries.size)
+    test("all 31 commit types round-trip wireName, SerialName, and AgentCommitFamily") {
+        assertEquals(31, AgentCommitType.entries.size)
         val expected = mapOf(
             AgentCommitType.UserMessage to ("user_message" to AgentCommitFamily.Index),
             AgentCommitType.AssistantMessageCommentary to ("assistant_message_commentary" to AgentCommitFamily.Index),
@@ -71,7 +71,6 @@ val agentCommitSerializationTest by testSuite {
             AgentCommitType.LlmRequestMetaResponse to ("llm_request_meta_response" to AgentCommitFamily.LlmRequestMeta),
             AgentCommitType.SettingsSnapshot to ("settings_snapshot" to AgentCommitFamily.Settings),
             AgentCommitType.UnstableSnapshot to ("unstable_snapshot" to AgentCommitFamily.Unstable),
-            AgentCommitType.SteerSnapshot to ("steer_snapshot" to AgentCommitFamily.Steer),
             AgentCommitType.AskUserSnapshot to ("ask_user_snapshot" to AgentCommitFamily.AskUser),
         )
         assertEquals(AgentCommitType.entries.toSet(), expected.keys)
@@ -89,25 +88,24 @@ val agentCommitSerializationTest by testSuite {
         assertEquals(null, (AgentCommitType.AssistantMessageFinal.decodePayloadJson(unphasedAssistant.encodePayloadJson()) as StableAssistantMessage).phase)
     }
 
-    test("terminal work and steer payloads require a nonblank single-line name") {
+    test("terminal work and steerable payloads require a nonblank single-line name") {
         val type = AgentCommitType.EventTerminalExited
         val old = """{"type":"event_terminal_exited","session_id":37,"command":"fixture","exit_code":0"""
         for (suffix in listOf("}", ""","name":null}""")) {
             assertFailsWith<SerializationException> { type.decodePayloadJson(old + suffix) }
-            assertFailsWith<SerializationException> { AgentCommitType.SteerSnapshot.decodePayloadJson("[${old + suffix}]") }
+            assertFailsWith<SerializationException> { OpenAiJsonCodec.decodeFromString(AgentCommit.Steerable.serializer(), old + suffix) }
         }
         for (name in listOf("", "  ", "Run\nfixture")) {
             val invalid = old + ""","name":${JsonPrimitive(name)}}"""
             assertFailsWith<IllegalArgumentException> { type.decodePayloadJson(invalid) }
-            assertFailsWith<IllegalArgumentException> { AgentCommitType.SteerSnapshot.decodePayloadJson("[$invalid]") }
+            assertFailsWith<IllegalArgumentException> { OpenAiJsonCodec.decodeFromString(AgentCommit.Steerable.serializer(), invalid) }
         }
         val input = old + ""","name":"Run fixture"}"""
         val terminal = StableTerminalExitedEvent(37, name = "Run fixture", command = "fixture", exitCode = 0)
-        val queued = SteerSnapshot(listOf(terminal))
         assertEquals(terminal, type.decodePayloadJson(input))
-        assertEquals(queued, AgentCommitType.SteerSnapshot.decodePayloadJson("[$input]"))
+        assertEquals(terminal, OpenAiJsonCodec.decodeFromString(AgentCommit.Steerable.serializer(), input))
         assertEquals(terminal, type.decodePayloadJson(terminal.encodePayloadJson()))
-        assertEquals(queued, AgentCommitType.SteerSnapshot.decodePayloadJson(queued.encodePayloadJson()))
+        assertEquals(terminal, OpenAiJsonCodec.decodeFromString(AgentCommit.Steerable.serializer(), OpenAiJsonCodec.encodeToString(AgentCommit.Steerable.serializer(), terminal)))
         assertEquals(AgentCommitFamily.Work, type.family)
         assertEquals(false, type in AgentCommitType.IndexTypes)
         assertEquals(true, type in AgentCommitType.WorkTypes)

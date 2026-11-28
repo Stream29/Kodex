@@ -2,6 +2,7 @@ package io.github.stream29.kodex.rpc.contract
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
@@ -25,8 +26,8 @@ import kotlinx.rpc.annotations.Rpc
 /**
  * Runtime and storage capabilities of the root Agent addressed by an existing Session index.
  *
- * Pending steer is persisted in the target Agent's storage via `SteerSnapshot` and observed by
- * the frontend directly through `AgentStorage` (`getSteerAt(latestIndex)`), while user input
+ * Pending steer is queued in the target Agent's `TurnStore` control channel and observed by
+ * the frontend through [getPendingSteer] / [getPendingSteerFlow], while user input
  * submission goes through [submit].
  * Targets are AgentIds, never SessionIds. Access does not implicitly open a target.
  * AgentNotFound denotes absent persistence and AgentNotActive denotes absent or retired
@@ -139,14 +140,14 @@ public interface AgentRuntimeRpc {
     /**
      * Submits one user message through the global `AgentEventBus.submitUserMessage` channel.
      *
-     * Requires an active Agent (`AgentNotActive` otherwise). Persists the message into
-     * `SteerSnapshot` and either lets the currently active turn consume the queued steer at its
-     * next safe point (`runningTurn` occupied) or starts a new backend-owned `resume` turn
-     * (`runningTurn` idle). Automatic session-title generation is a standalone capability
-     * attached at Session creation, not part of [submit].
+     * Requires an active Agent (`AgentNotActive` otherwise). Enqueues the message into
+     * `TurnStore`'s steer control channel and either lets the currently active turn consume
+     * the queued steer at its next safe point (`runningTurn` occupied) or starts a new
+     * backend-owned `resume` turn (`runningTurn` idle). Automatic session-title generation
+     * is a standalone capability attached at Session creation, not part of [submit].
      *
      * Accepted work belongs to the backend Agent lifetime; cancelling the caller's wait does
-     * not undo the persisted steer or cancel an accepted turn.
+     * not undo the queued steer or cancel an accepted turn.
      */
     public suspend fun submit(agentId: AgentId, content: List<ContentItem>, expectedInvocationId: String? = null): Unit
 
@@ -154,15 +155,28 @@ public interface AgentRuntimeRpc {
      * Submits a first-time user answer for `ask_user` entry [askId] on [agentId] through
      * the global `AgentEventBus.submitAskUserAnswer` channel.
      *
-     * Requires an active Agent (`AgentNotActive` otherwise). Atomically records [response]
-     * in `AskUserSnapshot` and appends `StableAskUserEvent` to `SteerSnapshot`, starting a
-     * backend-owned `resume` turn when `runningTurn` is idle.
+     * Requires an active Agent (`AgentNotActive` otherwise). Records [response] in
+     * `AskUserSnapshot` and enqueues `StableAskUserEvent` into `TurnStore`'s steer control
+     * channel, starting a backend-owned `resume` turn when `runningTurn` is idle.
      */
     public suspend fun submitAskUserAnswer(
         agentId: AgentId,
         askId: AskId,
         response: RequestUserInputResponse,
     ): Unit
+
+    /**
+     * Returns all currently queued unconsumed [AgentCommit.Steerable] events for [agentId]
+     * from `TurnStore` in FIFO order.
+     */
+    public suspend fun getPendingSteer(agentId: AgentId): List<AgentCommit.Steerable>
+
+    /**
+     * Subscribes to FIFO pending [AgentCommit.Steerable] snapshots for [agentId] from
+     * `TurnStore`, emitting the current snapshot immediately and updated snapshots on every
+     * queue mutation.
+     */
+    public fun getPendingSteerFlow(agentId: AgentId): Flow<List<AgentCommit.Steerable>>
 
     /**
      * Creates a new unanswered [AskUserEntry] in [agentId]'s `AskUserSnapshot` (`kodex ask create`).

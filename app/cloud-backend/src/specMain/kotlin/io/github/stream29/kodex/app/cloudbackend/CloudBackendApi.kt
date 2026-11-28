@@ -7,6 +7,8 @@ import io.github.stream29.kodex.agentsession.contract.KodexAgentDependencies
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.postgres.DefaultSessionEnvironmentId
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
+import io.github.stream29.kodex.agentturn.contract.TurnStore
+import io.github.stream29.kodex.agentturn.core.TurnAgentSnapshot
 import io.github.stream29.kodex.env.protocol.AuthenticatedTokenContext
 import io.github.stream29.kodex.env.protocol.BackendInstanceId
 import io.github.stream29.kodex.env.protocol.EnvironmentCapabilities
@@ -152,6 +154,16 @@ public expect class CloudOAuthCallbackHub() {
 }
 
 /**
+ * Performs a pure-read inspection of [agentId] directly against PostgreSQL without opening or
+ * loading a resident session into memory. Returns `null` if [agentId] does not exist.
+ */
+public expect suspend fun inspectPostgresAgentSnapshot(
+    database: PostgresDatabase,
+    agentId: AgentId,
+    dispatcher: CoroutineDispatcher = Dispatchers.IO,
+): TurnAgentSnapshot?
+
+/**
  * Starts the Ktor Netty Cloud Backend server serving static pre-compressed Wasm assets,
  * health/readiness probes, role-scoped device-token / cookie authentication, same-origin kRPC
  * WebSocket (`/rpc/v1`), Environment Agent execution control WebSocket (`/agent/v1/connect`),
@@ -167,5 +179,9 @@ public expect suspend fun <R> withCloudBackendServer(
     checkRabbitMqReady: suspend () -> Boolean,
     openAiDeviceAuthGateway: OpenAiDeviceAuthGateway? = null,
     environmentHub: EnvironmentConnectionHub? = null,
+    turnStore: TurnStore? = null,
+    mqBroker: MqBroker? = null,
+    enableTurnWakeupWorker: Boolean = true,
+    enableTurnWatchdog: Boolean = true,
     block: suspend CoroutineScope.(CloudBackendHandle) -> R,
 ): R

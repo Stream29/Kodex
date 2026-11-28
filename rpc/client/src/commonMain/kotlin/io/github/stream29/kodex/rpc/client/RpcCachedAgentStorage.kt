@@ -119,7 +119,6 @@ private val SingleCommitCategorySets: Set<Set<AgentCommitType>> = setOf(
     AgentCommitType.SettingsTypes,
     AgentCommitType.LlmRequestMetaTypes,
     AgentCommitType.UnstableTypes,
-    AgentCommitType.SteerTypes,
     AgentCommitType.AskUserTypes,
 )
 

@@ -1,13 +1,12 @@
 package io.github.stream29.kodex.cli.sessiontitle
 
 import io.github.stream29.kodex.agentstate.contract.KodexAgentState
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SteerSnapshot
 import io.github.stream29.kodex.agentstorage.contract.ObservableKodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.getCommitsIn
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
-import io.github.stream29.kodex.agentstorage.contract.getSteerAt
 import io.github.stream29.kodex.cli.settings.SessionTitleSettings
 import io.github.stream29.kodex.openai.ContentItem
 import kotlinx.coroutines.CancellationException
@@ -61,10 +60,10 @@ private class SessionTitleGenerationController(
         val nonceFlow = observableStorage?.cacheNonce ?: flowOf(0L)
         return scope.launch(start = CoroutineStart.UNDISPATCHED) {
             try {
-                combine(nonceFlow, agentState.latestIndex) { nonce, latest ->
-                    nonce to latest
-                }.collect { (nonce, latest) ->
-                    onStorageState(nonce, latest)
+                combine(nonceFlow, agentState.latestIndex, agentState.subscribePendingSteer()) { nonce, latest, pendingSteer ->
+                    Triple(nonce, latest, pendingSteer)
+                }.collect { (nonce, latest, pendingSteer) ->
+                    onStorageState(nonce, latest, pendingSteer)
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled
@@ -77,19 +76,18 @@ private class SessionTitleGenerationController(
         }
     }
 
-    private suspend fun onStorageState(nonce: Long, latest: Int) {
+    private suspend fun onStorageState(nonce: Long, latest: Int, pendingSteer: List<AgentCommit.Steerable>) {
         mutex.withLock {
             if (!initialized) {
                 initialized = true
                 observedNonce = attachNonce
                 if (nonce == attachNonce) {
-                    val existing = findFirstNonblankUserText(0..attachIndex.coerceAtMost(latest))
+                    val existing = findFirstCommittedUserMessageText(0..attachIndex.coerceAtMost(latest))
                     if (existing != null) {
                         consumed = true
                         consumedSource = existing.source
                     }
                     scannedIndex = attachIndex.coerceAtMost(latest)
-                    if (latest <= scannedIndex) return
                 } else {
                     scannedIndex = attachIndex
                 }
@@ -99,7 +97,7 @@ private class SessionTitleGenerationController(
                 observedNonce = nonce
                 invalidateAttemptLocked()
                 val actualLatest = agentState.storage.latestIndex()
-                val retainedOrReplacement = findFirstNonblankUserText(0..actualLatest)
+                val retainedOrReplacement = findFirstNonblankUserText(0..actualLatest, pendingSteer)
                 scannedIndex = actualLatest
                 if (retainedOrReplacement == null) {
                     consumed = false
@@ -119,30 +117,38 @@ private class SessionTitleGenerationController(
                 return
             }
 
-            if (latest <= scannedIndex) {
+            if (latest > scannedIndex) {
+                val fromIndex = scannedIndex + 1
                 scannedIndex = latest
-                return
-            }
-
-            val fromIndex = scannedIndex + 1
-            scannedIndex = latest
-            if (consumed) {
-                if (consumedSource is ConsumedTextSource.Steer) {
-                    findFirstCommittedUserMessageText(fromIndex..latest)?.let { committed ->
-                        consumedSource = committed.source
+                if (consumed) {
+                    if (consumedSource is ConsumedTextSource.Steer) {
+                        findFirstCommittedUserMessageText(fromIndex..latest)?.let { committed ->
+                            consumedSource = committed.source
+                        }
                     }
+                    return
                 }
+                val candidate = findFirstNonblankUserText(fromIndex..latest, pendingSteer) ?: return
+                consumed = true
+                consumedSource = candidate.source
+                maybeStartGenerationLocked(
+                    userText = candidate.text,
+                    expectedNonce = nonce,
+                    latestIndex = latest,
+                )
                 return
             }
 
-            val candidate = findFirstNonblankUserText(fromIndex..latest) ?: return
-            consumed = true
-            consumedSource = candidate.source
-            maybeStartGenerationLocked(
-                userText = candidate.text,
-                expectedNonce = nonce,
-                latestIndex = latest,
-            )
+            if (!consumed) {
+                val candidate = findFirstPendingSteerUserText(pendingSteer) ?: return
+                consumed = true
+                consumedSource = candidate.source
+                maybeStartGenerationLocked(
+                    userText = candidate.text,
+                    expectedNonce = nonce,
+                    latestIndex = latest,
+                )
+            }
         }
     }
 
@@ -230,41 +236,20 @@ private class SessionTitleGenerationController(
         return null
     }
 
-    private suspend fun findFirstNonblankUserText(range: IntRange): FoundUserText? {
-        if (range.isEmpty() || range.last < 0) return null
-        val bounded = range.first.coerceAtLeast(0)..range.last
-        if (bounded.isEmpty()) return null
-        val commits = agentState.storage.getCommitsIn(
-            bounded,
-            setOf(AgentCommitType.UserMessage, AgentCommitType.SteerSnapshot),
-        )
-        for (indexed in commits) {
-            when (val commit = indexed.commit) {
-                is StableUserMessage -> {
-                    val text = commit.content.firstNonblankInputText() ?: continue
-                    return FoundUserText(
-                        text = text,
-                        source = ConsumedTextSource.CommittedMessage(indexed.index, commit),
-                    )
-                }
+    private suspend fun findFirstNonblankUserText(
+        range: IntRange,
+        pendingSteer: List<AgentCommit.Steerable>,
+    ): FoundUserText? =
+        findFirstCommittedUserMessageText(range) ?: findFirstPendingSteerUserText(pendingSteer)
 
-                is SteerSnapshot -> {
-                    for (steerable in commit.events) {
-                        val message = steerable as? StableUserMessage ?: continue
-                        val text = message.content.firstNonblankInputText() ?: continue
-                        // Only treat SteerSnapshot as present if the range includes current unconsumed steer
-                        // or during incremental observation when steer was just committed.
-                        if (bounded.first > 0 || agentState.storage.getSteerAt(bounded.last).contains(message)) {
-                            return FoundUserText(
-                                text = text,
-                                source = ConsumedTextSource.Steer(message),
-                            )
-                        }
-                    }
-                }
-
-                else -> Unit
-            }
+    private fun findFirstPendingSteerUserText(pendingSteer: List<AgentCommit.Steerable>): FoundUserText? {
+        for (steerable in pendingSteer) {
+            val message = steerable as? StableUserMessage ?: continue
+            val text = message.content.firstNonblankInputText() ?: continue
+            return FoundUserText(
+                text = text,
+                source = ConsumedTextSource.Steer(message),
+            )
         }
         return null
     }

@@ -5,7 +5,8 @@ This guide covers building, deploying, migrating, and connecting clients to the 
 - Direct TLS HTTPS/WSS or reverse-proxy-terminated HTTP/WS
 - Pre-compressed same-origin Wasm Web UI (`static/web` with `.br` and `.gz`)
 - PostgreSQL 17 persistence (read/write `kodex_app` + read-only `kodex_sql_ro`)
-- Redis 7 (`StreamService`) and RabbitMQ 4 (`MqBroker`)
+- Redis 7 (`StreamService` + `RedisTurnStore` Turn leases & per-Agent control queues) and RabbitMQ 4 (`MqBroker` + `kodex.turn.wakeups` competing workers)
+- `TurnWatchdog` background reconciliation (expired lease recovery + undelivered `ask_user` PostgreSQL fallback)
 - Outbound-only WebSocket Environment Agent hub (`/agent/v1/connect`)
 - Authenticated kRPC frontend gateway (`/rpc/v1`)
 
@@ -17,7 +18,7 @@ This guide covers building, deploying, migrating, and connecting clients to the 
 - **PostgreSQL 17** with two least-privilege roles:
   - `kodex_app`: owns schema and application tables
   - `kodex_sql_ro`: strictly read-only role (`default_transaction_read_only = on`) for `kodex agent sql`
-- **Redis 7** (with AOF persistence recommended)
+- **Redis 7** with **AOF persistence enabled (`--appendonly yes`)** and **`maxmemory-policy noeviction`** (required so per-Agent control queues and active Turn leases are never silently evicted)
 - **RabbitMQ 4**
 - **Node.js** (build time only, for Brotli pre-compression of Wasm static assets)
 
@@ -106,6 +107,18 @@ java -jar kodex-cloud-backend-all.jar serve \
 
 Ensure your reverse proxy forwards `X-Forwarded-Proto`, `X-Forwarded-Host`, and WebSocket upgrade headers (`Upgrade`, `Connection`) for `/rpc/v1` and `/agent/v1/connect`.
 
+### Distributed Turn Control & Multi-Instance Architecture
+
+`kodex-cloud-backend serve` runs statelessly across multiple backend instances backed by PostgreSQL 17 + Redis 7 + RabbitMQ 4:
+
+- **Pure-Redis Turn Leases (`RedisTurnStore`)**: Exclusive per-Agent Turn ownership, CAS `TurnState` transitions (`RequestLlm.Streaming`, `RequestLlm.Steered`, `ExecuteTool.*`, `Compacting.*`, `*Cancelling`), replayable streaming buffers, and cooperative `stop()` (`signalCancel`) live in Redis Lua scripts under `--turn-key-prefix` (default `kodex:turn`, env `KODEX_TURN_KEY_PREFIX`). Configure lease/claim TTLs with `--turn-lease-ttl-ms` (`5000`) and `--turn-claim-ttl-ms` (`10000`).
+- **Per-Agent Control Queue (`kodex:turn:{<agentId>}:controls`)**: Pending steers (`TurnControl.Steer`), `Resume`, `ClearPending`, and `RevertTo` commands are queued durably in Redis rather than PostgreSQL (`steer_snapshot` is not written to PG). Steer events are committed to PostgreSQL first and acknowledged from Redis only after the PG commit succeeds; `RevertTo` fences writes with PG `revertIfAt` + `cache_nonce` and atomically prunes stale-epoch controls via `pruneControls`.
+- **RabbitMQ Competing Workers (`kodex.turn.wakeups`)**: Every backend instance runs a `TurnWakeupWorker` consuming lightweight `TurnWakeupEvent(agentId)` notifications from `kodex.turn.wakeups` with configurable concurrency (`--turn-wakeup-prefetch`, default `8`). Any instance can accept `submit()`, `submitAskUserAnswer()`, `cancelRunningTurn()`, or observe `getRunningTurn()` / `getPendingSteer()` / `runningGroups` without holding a local resident session. Crash-leftover non-await `PendingToolCall`s are never auto-re-executed on `Steer`; only explicit `Resume` or `ClearPending` clears them.
+- **Background `TurnWatchdog`**: Each instance runs `TurnWatchdog` every `--turn-watchdog-interval-ms` (default `1000`) using pure-read PostgreSQL inspection (`inspectPostgresAgentSnapshot`, zero resident session loading):
+  - **Expired Lease Recovery**: Claims expired ZSET lease entries, conditionally removes legally parked idle Agents, and enqueues idle `TurnControl.Resume` + RabbitMQ wakeup for crashed mid-run Agents.
+  - **`AskUser` PostgreSQL Fallback**: Sweeps answered `AskUserSnapshot` entries in PostgreSQL that have no corresponding `event_ask_user` commit yet and idempotently re-enqueues `StableAskUserEvent` into Redis + RabbitMQ so answers survive Redis/MQ outages.
+- **Redis Persistence Requirement**: Production deployments MUST configure Redis 7 with `--appendonly yes` (AOF) and `maxmemory-policy noeviction`.
+
 ---
 
 ## 4. One-Shot `v0.9.x` SQLite Migration (`import-sqlite`)
@@ -122,7 +135,8 @@ java -jar kodex-cloud-backend-all.jar import-sqlite \
 
 - Opens the SQLite file read-only and commits atomically into PostgreSQL.
 - Fails safely if the target PostgreSQL database already contains session data.
-- Prints a JSON import report with migrated row counts.
+- Legacy `steer_snapshot` rows are not migrated into PostgreSQL (pending steers live exclusively in Redis control queues); the JSON import report records the count of skipped rows under `skipped_steer_rows`.
+- Prints a JSON import report with migrated row counts (including `skipped_steer_rows`).
 
 ---
 
