@@ -277,6 +277,7 @@ moduleTree("utils") {
     module("coroutines")
     module("external-url")
     module("images")
+    module("kauri")
     module("kodex-home")
     module("kotlinx-io-coroutines")
     module("kotlinx-io-serialization")
