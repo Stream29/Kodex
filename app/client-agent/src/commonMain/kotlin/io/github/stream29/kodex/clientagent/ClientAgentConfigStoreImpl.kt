@@ -1,0 +1,131 @@
+@file:Suppress("EXPECT_ACTUAL_CLASSIFIERS_ARE_IN_BETA_WARNING")
+
+package io.github.stream29.kodex.clientagent
+
+import com.charleskorn.kaml.PolymorphismStyle
+import com.charleskorn.kaml.SingleLineStringStyle
+import com.charleskorn.kaml.Yaml
+import com.charleskorn.kaml.YamlConfiguration
+import io.github.stream29.kodex.env.protocol.BackendInstanceId
+import io.github.stream29.kodex.env.protocol.DefaultEnvironmentMaxConcurrentCalls
+import io.github.stream29.kodex.env.protocol.DefaultEnvironmentMaxFrameBytes
+import io.github.stream29.kodex.env.protocol.EnvironmentCapabilities
+import io.github.stream29.kodex.env.protocol.EnvironmentCapability
+import io.github.stream29.kodex.env.protocol.EnvironmentId
+import io.github.stream29.kodex.env.protocol.OsPlatform
+import io.github.stream29.kodex.mcp.contract.McpServerConfiguration
+import io.github.stream29.kodex.utils.kotlinxiocoroutines.CoroutineFileSystem
+import io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSystem
+import io.github.stream29.kodex.utils.osenvironment.userHomeDirectory
+import kotlinx.io.files.Path
+import kotlinx.serialization.SerialName
+import kotlinx.serialization.Serializable
+
+public actual fun defaultClientAgentConfigFile(): Path {
+    val home = userHomeDirectory() ?: Path(".")
+    return Path(home, DefaultClientAgentConfigRelativePath)
+}
+
+public actual object ClientAgentConfigStore {
+    public actual suspend fun load(path: Path): ClientAgentConfig =
+        loadFromFileSystem(path, SystemCoroutineFileSystem)
+
+    public actual suspend fun save(path: Path, config: ClientAgentConfig) {
+        saveToFileSystem(path, config, SystemCoroutineFileSystem)
+    }
+
+    internal suspend fun loadFromFileSystem(
+        path: Path,
+        fileSystem: CoroutineFileSystem,
+    ): ClientAgentConfig {
+        val yamlText = fileSystem.readString(path)
+        val parsed = ClientAgentYaml.decodeFromString(ClientAgentYamlFile.serializer(), yamlText)
+        val capabilitySet = parsed.capabilities ?: EnvironmentCapability.entries.toSet()
+        return ClientAgentConfig(
+            backendUrl = parsed.backendUrl,
+            token = parsed.token,
+            environmentId = EnvironmentId(parsed.environmentId),
+            displayName = parsed.displayName,
+            expectedBackendInstanceId = parsed.expectedBackendInstanceId?.let(::BackendInstanceId),
+            hostname = parsed.hostname ?: defaultHostname(),
+            osPlatform = parsed.osPlatform ?: currentOsPlatform(),
+            capabilities = EnvironmentCapabilities(
+                capabilities = capabilitySet,
+                maxFrameBytes = parsed.maxFrameBytes,
+                maxConcurrentCalls = parsed.maxConcurrentCalls,
+            ),
+            allowInsecureLoopback = parsed.allowInsecureLoopback,
+            reconnectDelayMillis = parsed.reconnectDelayMillis,
+            localMcpServers = parsed.localMcpServers,
+            agentConfigFile = path,
+            tlsCaCertPath = parsed.tlsCaCertPath?.let(::Path),
+        )
+    }
+
+    internal suspend fun saveToFileSystem(
+        path: Path,
+        config: ClientAgentConfig,
+        fileSystem: CoroutineFileSystem,
+    ) {
+        path.parent?.let { parent ->
+            fileSystem.createDirectories(parent, mustCreate = false)
+        }
+        val payload = ClientAgentYamlFile(
+            backendUrl = config.backendUrl,
+            token = config.token,
+            environmentId = config.environmentId.value,
+            displayName = config.displayName,
+            expectedBackendInstanceId = config.expectedBackendInstanceId?.value,
+            hostname = config.hostname,
+            osPlatform = config.osPlatform,
+            allowInsecureLoopback = config.allowInsecureLoopback,
+            reconnectDelayMillis = config.reconnectDelayMillis,
+            maxFrameBytes = config.capabilities.maxFrameBytes,
+            maxConcurrentCalls = config.capabilities.maxConcurrentCalls,
+            capabilities = config.capabilities.capabilities,
+            localMcpServers = config.localMcpServers,
+            tlsCaCertPath = config.tlsCaCertPath?.toString(),
+        )
+        val encoded = ClientAgentYaml.encodeToString(ClientAgentYamlFile.serializer(), payload)
+        fileSystem.writePrivateString(path, encoded)
+    }
+}
+
+@Serializable
+private data class ClientAgentYamlFile(
+    @SerialName("backend_url")
+    val backendUrl: String,
+    val token: String,
+    @SerialName("environment_id")
+    val environmentId: String,
+    @SerialName("display_name")
+    val displayName: String,
+    @SerialName("expected_backend_instance_id")
+    val expectedBackendInstanceId: String? = null,
+    val hostname: String? = null,
+    @SerialName("os_platform")
+    val osPlatform: OsPlatform? = null,
+    @SerialName("allow_insecure_loopback")
+    val allowInsecureLoopback: Boolean = false,
+    @SerialName("reconnect_delay_millis")
+    val reconnectDelayMillis: Long = 1_000L,
+    @SerialName("max_frame_bytes")
+    val maxFrameBytes: Int = DefaultEnvironmentMaxFrameBytes,
+    @SerialName("max_concurrent_calls")
+    val maxConcurrentCalls: Int = DefaultEnvironmentMaxConcurrentCalls,
+    val capabilities: Set<EnvironmentCapability>? = null,
+    @SerialName("local_mcp_servers")
+    val localMcpServers: Map<String, McpServerConfiguration> = emptyMap(),
+    @SerialName("tls_ca_cert_path")
+    val tlsCaCertPath: String? = null,
+)
+
+private val ClientAgentYaml: Yaml = Yaml(
+    configuration = YamlConfiguration(
+        encodeDefaults = true,
+        strictMode = false,
+        polymorphismStyle = PolymorphismStyle.Property,
+        polymorphismPropertyName = "type",
+        singleLineStringStyle = SingleLineStringStyle.PlainExceptAmbiguous,
+    ),
+)

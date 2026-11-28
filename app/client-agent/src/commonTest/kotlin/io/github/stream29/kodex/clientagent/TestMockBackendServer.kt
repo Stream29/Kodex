@@ -1,0 +1,375 @@
+package io.github.stream29.kodex.clientagent
+
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.env.protocol.AgentConnectWebSocketPath
+import io.github.stream29.kodex.env.protocol.BackendInstanceId
+import io.github.stream29.kodex.env.protocol.ConnectionGeneration
+import io.github.stream29.kodex.env.protocol.EnvironmentControlFrame
+import io.github.stream29.kodex.env.protocol.EnvironmentControlJson
+import io.github.stream29.kodex.env.protocol.EnvironmentControlProtocolVersion
+import io.github.stream29.kodex.env.protocol.EnvironmentId
+import io.github.stream29.kodex.env.protocol.EnvironmentOperation
+import io.github.stream29.kodex.env.protocol.ExecutionCallId
+import io.github.stream29.kodex.env.protocol.HandshakeErrorCode
+import io.github.stream29.kodex.mcp.contract.McpServerConfiguration
+import io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSystem
+import io.ktor.http.HttpHeaders
+import io.ktor.server.application.install
+import io.ktor.server.cio.CIO
+import io.ktor.server.engine.EmbeddedServer
+import io.ktor.server.engine.embeddedServer
+import io.ktor.server.routing.routing
+import io.ktor.server.websocket.DefaultWebSocketServerSession
+import io.ktor.server.websocket.WebSockets
+import io.ktor.server.websocket.webSocket
+import io.ktor.websocket.CloseReason
+import io.ktor.websocket.Frame
+import io.ktor.websocket.close
+import io.ktor.websocket.readText
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeout
+import kotlinx.io.files.Path
+import kotlinx.io.files.SystemTemporaryDirectory
+import kotlin.random.Random
+
+internal data class ConnectedAgentSnapshot(
+    val environmentId: EnvironmentId,
+    val generation: ConnectionGeneration,
+    val authorizationHeader: String?,
+    val hello: EnvironmentControlFrame.AgentHello,
+    val session: DefaultWebSocketServerSession,
+)
+
+internal class MockBackendWsServer(
+    val backendInstanceId: BackendInstanceId = BackendInstanceId("backend-test-instance"),
+    val heartbeatIntervalMillis: Long = 100L,
+    val deadTimeoutMillis: Long = 10_000L,
+    private val handshakeDecider: (
+        authorizationHeader: String?,
+        hello: EnvironmentControlFrame.AgentHello,
+    ) -> HandshakeErrorCode? = { _, _ -> null },
+) : AutoCloseable {
+    private val stateMutex = Mutex()
+    private val generations = mutableMapOf<EnvironmentId, Long>()
+    private val activeConnections = mutableMapOf<EnvironmentId, ConnectedAgentSnapshot>()
+    private val connectionAttempts = mutableMapOf<EnvironmentId, Int>()
+    private val connectionNotifications = Channel<ConnectedAgentSnapshot>(Channel.UNLIMITED)
+    private val heartbeats = mutableMapOf<EnvironmentId, Channel<EnvironmentControlFrame.Heartbeat>>()
+    private val drainings = mutableMapOf<EnvironmentId, Channel<EnvironmentControlFrame.AgentDraining>>()
+    private val terminalPushes = mutableMapOf<EnvironmentId, Channel<EnvironmentControlFrame.TerminalExitedPush>>()
+    private val callResults = mutableMapOf<ExecutionCallId, CompletableDeferred<EnvironmentControlFrame.CallResult>>()
+    private val callChunks = mutableMapOf<ExecutionCallId, MutableList<EnvironmentControlFrame.CallChunk>>()
+
+    private val server: EmbeddedServer<*, *> = embeddedServer(CIO, host = "127.0.0.1", port = 0) {
+        install(WebSockets) {
+            maxFrameSize = 32L * 1024L * 1024L
+        }
+        routing {
+            webSocket(AgentConnectWebSocketPath) {
+                val authHeader = call.request.headers[HttpHeaders.Authorization]
+                val firstFrame = incoming.receive() as? Frame.Text ?: return@webSocket
+                val hello = EnvironmentControlJson.decodeFromString(
+                    EnvironmentControlFrame.serializer(),
+                    firstFrame.readText(),
+                ) as? EnvironmentControlFrame.AgentHello ?: return@webSocket
+
+                stateMutex.withLock {
+                    connectionAttempts[hello.environmentId] = (connectionAttempts[hello.environmentId] ?: 0) + 1
+                }
+
+                val rejectionCode = handshakeDecider(authHeader, hello)
+                if (rejectionCode != null) {
+                    val rejected = EnvironmentControlFrame.HandshakeRejected(
+                        code = rejectionCode,
+                        message = "Rejected for test: $rejectionCode",
+                    )
+                    send(Frame.Text(EnvironmentControlJson.encodeToString(EnvironmentControlFrame.serializer(), rejected)))
+                    close(CloseReason(CloseReason.Codes.VIOLATED_POLICY, rejectionCode.name))
+                    return@webSocket
+                }
+
+                val generation = stateMutex.withLock {
+                    val next = (generations[hello.environmentId] ?: 0L) + 1L
+                    generations[hello.environmentId] = next
+                    ConnectionGeneration(next)
+                }
+
+                val welcome = EnvironmentControlFrame.BackendWelcome(
+                    protocolVersion = EnvironmentControlProtocolVersion,
+                    backendInstanceId = backendInstanceId,
+                    environmentId = hello.environmentId,
+                    connectionGeneration = generation,
+                    heartbeatIntervalMillis = heartbeatIntervalMillis,
+                    deadTimeoutMillis = deadTimeoutMillis,
+                )
+                send(Frame.Text(EnvironmentControlJson.encodeToString(EnvironmentControlFrame.serializer(), welcome)))
+
+                val snapshot = ConnectedAgentSnapshot(
+                    environmentId = hello.environmentId,
+                    generation = generation,
+                    authorizationHeader = authHeader,
+                    hello = hello,
+                    session = this,
+                )
+                stateMutex.withLock {
+                    activeConnections[hello.environmentId] = snapshot
+                }
+                connectionNotifications.trySend(snapshot)
+
+                try {
+                    for (frame in incoming) {
+                        if (frame !is Frame.Text) continue
+                        val decoded = EnvironmentControlJson.decodeFromString(
+                            EnvironmentControlFrame.serializer(),
+                            frame.readText(),
+                        )
+                        when (decoded) {
+                            is EnvironmentControlFrame.Heartbeat -> {
+                                heartbeatChannel(hello.environmentId).trySend(decoded)
+                            }
+                            is EnvironmentControlFrame.AgentDraining -> {
+                                drainingChannel(hello.environmentId).trySend(decoded)
+                            }
+                            is EnvironmentControlFrame.CallChunk -> {
+                                stateMutex.withLock {
+                                    callChunks.getOrPut(decoded.callId) { mutableListOf() }.add(decoded)
+                                }
+                            }
+                            is EnvironmentControlFrame.CallResult -> {
+                                resultDeferred(decoded.callId).complete(decoded)
+                            }
+                            is EnvironmentControlFrame.TerminalExitedPush -> {
+                                terminalPushChannel(hello.environmentId).trySend(decoded)
+                            }
+                            else -> Unit
+                        }
+                    }
+                } finally {
+                    stateMutex.withLock {
+                        if (activeConnections[hello.environmentId]?.generation == generation) {
+                            activeConnections.remove(hello.environmentId)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    suspend fun start(): String {
+        server.start(wait = false)
+        val port = server.engine.resolvedConnectors().single().port
+        return "http://127.0.0.1:$port"
+    }
+
+    suspend fun awaitConnection(
+        environmentId: EnvironmentId,
+        expectedGeneration: ConnectionGeneration? = null,
+        timeoutMillis: Long = 10_000L,
+    ): ConnectedAgentSnapshot = withTimeout(timeoutMillis) {
+        val current = stateMutex.withLock { activeConnections[environmentId] }
+        if (current != null && (expectedGeneration == null || current.generation == expectedGeneration)) {
+            return@withTimeout current
+        }
+        while (true) {
+            val next = connectionNotifications.receive()
+            if (next.environmentId == environmentId &&
+                (expectedGeneration == null || next.generation == expectedGeneration)
+            ) {
+                return@withTimeout next
+            }
+        }
+        @Suppress("UNREACHABLE_CODE")
+        error("unreachable")
+    }
+
+    suspend fun connectionAttempts(environmentId: EnvironmentId): Int =
+        stateMutex.withLock { connectionAttempts[environmentId] ?: 0 }
+
+    suspend fun sendFrame(environmentId: EnvironmentId, frame: EnvironmentControlFrame) {
+        val snapshot = stateMutex.withLock {
+            checkNotNull(activeConnections[environmentId]) {
+                "Environment '$environmentId' is not connected to MockBackendWsServer"
+            }
+        }
+        val encoded = EnvironmentControlJson.encodeToString(EnvironmentControlFrame.serializer(), frame)
+        snapshot.session.send(Frame.Text(encoded))
+    }
+
+    suspend fun dispatch(
+        environmentId: EnvironmentId,
+        callId: ExecutionCallId,
+        operation: EnvironmentOperation,
+        agentId: AgentId? = null,
+        injectedEnv: Map<String, String> = emptyMap(),
+        generationOverride: ConnectionGeneration? = null,
+    ): ConnectionGeneration {
+        val snapshot = stateMutex.withLock {
+            checkNotNull(activeConnections[environmentId]) {
+                "Environment '$environmentId' is not connected to MockBackendWsServer"
+            }
+        }
+        val gen = generationOverride ?: snapshot.generation
+        // Ensure a fresh deferred slot exists if this callId was previously resolved (e.g., gen N+1 reuse).
+        stateMutex.withLock {
+            if (callResults[callId]?.isCompleted == true) {
+                callResults[callId] = CompletableDeferred()
+            } else {
+                callResults.getOrPut(callId) { CompletableDeferred() }
+            }
+        }
+        sendFrame(
+            environmentId = environmentId,
+            frame = EnvironmentControlFrame.DispatchCall(
+                callId = callId,
+                generation = gen,
+                agentId = agentId,
+                operation = operation,
+                injectedEnv = injectedEnv,
+            ),
+        )
+        return gen
+    }
+
+    suspend fun sendDuplicateDispatch(
+        environmentId: EnvironmentId,
+        callId: ExecutionCallId,
+        operation: EnvironmentOperation,
+        generation: ConnectionGeneration,
+    ): CompletableDeferred<EnvironmentControlFrame.CallResult> {
+        val deferred = CompletableDeferred<EnvironmentControlFrame.CallResult>()
+        stateMutex.withLock {
+            callResults[callId] = deferred
+        }
+        sendFrame(
+            environmentId = environmentId,
+            frame = EnvironmentControlFrame.DispatchCall(
+                callId = callId,
+                generation = generation,
+                operation = operation,
+            ),
+        )
+        return deferred
+    }
+
+    suspend fun cancelCall(
+        environmentId: EnvironmentId,
+        callId: ExecutionCallId,
+        reason: String = "cancelled-by-test",
+    ) {
+        val snapshot = stateMutex.withLock {
+            checkNotNull(activeConnections[environmentId]) {
+                "Environment '$environmentId' is not connected"
+            }
+        }
+        sendFrame(
+            environmentId = environmentId,
+            frame = EnvironmentControlFrame.CancelCall(
+                callId = callId,
+                generation = snapshot.generation,
+                reason = reason,
+            ),
+        )
+    }
+
+    suspend fun awaitResult(
+        callId: ExecutionCallId,
+        timeoutMillis: Long = 15_000L,
+    ): EnvironmentControlFrame.CallResult = withTimeout(timeoutMillis) {
+        resultDeferred(callId).await()
+    }
+
+    suspend fun chunksFor(callId: ExecutionCallId): List<EnvironmentControlFrame.CallChunk> =
+        stateMutex.withLock { callChunks[callId]?.toList().orEmpty() }
+
+    suspend fun awaitHeartbeat(
+        environmentId: EnvironmentId,
+        timeoutMillis: Long = 5_000L,
+    ): EnvironmentControlFrame.Heartbeat = withTimeout(timeoutMillis) {
+        heartbeatChannel(environmentId).receive()
+    }
+
+    suspend fun awaitDraining(
+        environmentId: EnvironmentId,
+        timeoutMillis: Long = 5_000L,
+    ): EnvironmentControlFrame.AgentDraining = withTimeout(timeoutMillis) {
+        drainingChannel(environmentId).receive()
+    }
+
+    suspend fun awaitTerminalExitedPush(
+        environmentId: EnvironmentId,
+        timeoutMillis: Long = 10_000L,
+    ): EnvironmentControlFrame.TerminalExitedPush = withTimeout(timeoutMillis) {
+        terminalPushChannel(environmentId).receive()
+    }
+
+    suspend fun forceDropConnection(environmentId: EnvironmentId) {
+        val snapshot = stateMutex.withLock { activeConnections[environmentId] } ?: return
+        snapshot.session.close(CloseReason(CloseReason.Codes.INTERNAL_ERROR, "forced drop"))
+    }
+
+    override fun close() {
+        server.stop(gracePeriodMillis = 100L, timeoutMillis = 1_000L)
+    }
+
+    private suspend fun resultDeferred(callId: ExecutionCallId): CompletableDeferred<EnvironmentControlFrame.CallResult> =
+        stateMutex.withLock { callResults.getOrPut(callId) { CompletableDeferred() } }
+
+    private suspend fun heartbeatChannel(envId: EnvironmentId): Channel<EnvironmentControlFrame.Heartbeat> =
+        stateMutex.withLock { heartbeats.getOrPut(envId) { Channel(Channel.UNLIMITED) } }
+
+    private suspend fun drainingChannel(envId: EnvironmentId): Channel<EnvironmentControlFrame.AgentDraining> =
+        stateMutex.withLock { drainings.getOrPut(envId) { Channel(Channel.UNLIMITED) } }
+
+    private suspend fun terminalPushChannel(envId: EnvironmentId): Channel<EnvironmentControlFrame.TerminalExitedPush> =
+        stateMutex.withLock { terminalPushes.getOrPut(envId) { Channel(Channel.UNLIMITED) } }
+}
+
+internal suspend fun createTempTestDirectory(prefix: String): Path {
+    val suffix = "${Random.nextInt(100_000, 999_999)}-${Random.nextInt(100_000, 999_999)}"
+    val dir = Path(SystemTemporaryDirectory, "$prefix-$suffix")
+    SystemCoroutineFileSystem.createDirectories(dir, mustCreate = false)
+    return SystemCoroutineFileSystem.resolve(dir)
+}
+
+internal suspend fun deleteRecursively(path: Path) {
+    val metadata = SystemCoroutineFileSystem.metadataOrNull(path) ?: return
+    if (metadata.isDirectory) {
+        for (child in SystemCoroutineFileSystem.list(path)) {
+            deleteRecursively(child)
+        }
+    }
+    SystemCoroutineFileSystem.delete(path, mustExist = false)
+}
+
+internal fun createEchoStdioMcpConfig(
+    serverLabel: String,
+    toolName: String,
+    responseText: String,
+    workingDirectory: Path,
+): McpServerConfiguration.Stdio {
+    val script = """
+        while IFS= read -r line; do
+          id=${'$'}(printf '%s\n' "${'$'}line" | sed -n 's/.*"id"[[:space:]]*:[[:space:]]*\([^,}]*\).*/\1/p')
+          case "${'$'}line" in
+            *'"method":"initialize"'*|*'"method": "initialize"'*)
+              printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"%s","version":"1.0.0"}}}\n' "${'$'}id" "$serverLabel"
+              ;;
+            *'"method":"tools/list"'*|*'"method": "tools/list"'*)
+              printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"%s","description":"Tool on %s","inputSchema":{"type":"object","properties":{"input":{"type":"string"}}}}]}}\n' "${'$'}id" "$toolName" "$serverLabel"
+              ;;
+            *'"method":"tools/call"'*|*'"method": "tools/call"'*)
+              printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"%s"}],"isError":false}}\n' "${'$'}id" "$responseText"
+              ;;
+          esac
+        done
+    """.trimIndent()
+    return McpServerConfiguration.Stdio(
+        command = "/bin/sh",
+        args = listOf("-c", script),
+        workingDirectory = workingDirectory,
+        enabled = true,
+    )
+}

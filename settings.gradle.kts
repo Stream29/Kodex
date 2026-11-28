@@ -146,6 +146,7 @@ moduleTree("app") {
         module("settings")
     }
     module("cli")
+    module("client-agent")
     module("cloud-backend")
     moduleTree("component") {
         moduleTree("agent") {
