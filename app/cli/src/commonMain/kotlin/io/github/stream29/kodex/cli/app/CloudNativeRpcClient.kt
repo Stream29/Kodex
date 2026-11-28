@@ -105,6 +105,9 @@ internal fun normalizeCloudBackendUrl(value: String): String {
     return "$scheme$authority$normalizedPath"
 }
 
+internal fun cloudBackendDisplayLabel(backendUrl: String): String =
+    normalizeCloudBackendUrl(backendUrl).substringAfter("://").substringBefore('/')
+
 internal fun cloudBackendWebSocketUrl(
     backendUrl: String,
     protocol: String = BackendBusinessProtocol,

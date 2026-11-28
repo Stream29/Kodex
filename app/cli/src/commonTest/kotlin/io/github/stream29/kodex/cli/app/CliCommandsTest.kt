@@ -19,17 +19,13 @@ import kotlin.test.assertTrue
 import kotlin.test.fail
 
 val cliCommandsTest by testSuite {
-    test("retired local commands backend, web, and app are rejected with actionable migration messages") {
+    test("retired local command backend is rejected with actionable migration message") {
         val retiredCases = listOf(
             listOf("backend") to "kodex-cloud-backend",
             listOf("backend", "start") to "kodex-cloud-backend",
             listOf("backend", "status") to "kodex-cloud-backend",
             listOf("backend", "stop") to "kodex-cloud-backend",
             listOf("backend", "reload") to "kodex-cloud-backend",
-            listOf("web") to "kodex-cloud-backend",
-            listOf("web", "--help") to "kodex-cloud-backend",
-            listOf("app") to "kodex-cloud-backend",
-            listOf("app", "--engine=chrome") to "kodex-cloud-backend",
         )
         for ((arguments, expectedHint) in retiredCases) {
             val messages = mutableListOf<String>()
@@ -68,6 +64,10 @@ val cliCommandsTest by testSuite {
             cloudBackendWebSocketUrl("http://127.0.0.1:8080"),
         )
 
+        assertEquals("kodex.example.com", cloudBackendDisplayLabel("https://kodex.example.com/"))
+        assertEquals("kodex.example.com:8443", cloudBackendDisplayLabel("https://kodex.example.com:8443/sub/path/"))
+        assertEquals("[::1]:8443", cloudBackendDisplayLabel("https://[::1]:8443/base"))
+
         val target = CliBackendTarget(backendUrl = "https://kodex.example.com", token = "secret-device-token")
         assertFalse(target.toString().contains("secret-device-token"))
         assertContains(target.toString(), "<redacted>")
@@ -91,7 +91,7 @@ val cliCommandsTest by testSuite {
         }
     }
 
-    test("valid TUI and cloud options select the exact leaf command after parsing") {
+    test("valid TUI, web, app, and cloud options select the exact leaf command after parsing") {
         assertEquals(0, dispatchCli(listOf("tui"), { _, _ -> fail("Unexpected output") }) { leaf ->
             val tui = assertIs<TuiCommand>(leaf)
             assertNull(tui.backend.resolve())
@@ -108,12 +108,51 @@ val cliCommandsTest by testSuite {
             )
             0
         })
+        assertEquals(0, dispatchCli(
+            listOf("web", "--backend-url=https://kodex.example.com:8443/api/", "--token=my-device-token"),
+            { _, _ -> fail("Unexpected output") },
+        ) { leaf ->
+            val web = assertIs<WebCommand>(leaf)
+            assertEquals(
+                CliBackendTarget(backendUrl = "https://kodex.example.com:8443/api", token = "my-device-token"),
+                web.backend.resolve(),
+            )
+            0
+        })
+        assertEquals(0, dispatchCli(listOf("app"), { _, _ -> fail("Unexpected output") }) { leaf ->
+            val app = assertIs<AppCommand>(leaf)
+            assertEquals(CliAppEngine.Default, app.engine)
+            assertNull(app.backend.resolve())
+            0
+        })
+        assertEquals(0, dispatchCli(
+            listOf("app", "--engine=chrome", "--backend-url=https://kodex.example.com:8443", "--token=my-device-token"),
+            { _, _ -> fail("Unexpected output") },
+        ) { leaf ->
+            val app = assertIs<AppCommand>(leaf)
+            assertEquals(CliAppEngine.Chrome, app.engine)
+            assertEquals(
+                CliBackendTarget(backendUrl = "https://kodex.example.com:8443", token = "my-device-token"),
+                app.backend.resolve(),
+            )
+            0
+        })
+        assertEquals(0, dispatchCli(
+            listOf("app", "--engine", "system"),
+            { _, _ -> fail("Unexpected output") },
+        ) { leaf ->
+            val app = assertIs<AppCommand>(leaf)
+            assertEquals(CliAppEngine.System, app.engine)
+            0
+        })
     }
 
     test("help at every level and empty groups never enter runtime or query MCP domains") {
         val paths = listOf(
             emptyList(),
             listOf("tui"),
+            listOf("web"),
+            listOf("app"),
             listOf("terminal"), listOf("terminal", "read"), listOf("terminal", "write"),
             listOf("ask"), listOf("ask", "create"), listOf("ask", "answer"),
             listOf("schedule"), listOf("schedule", "create"),
@@ -220,6 +259,9 @@ val cliCommandsTest by testSuite {
             listOf("tui", "--backend-home", "/tmp/only-home"),
             listOf("tui", "--token", "   "),
             listOf("tui", "--token", "has space"),
+            listOf("web", "extra"),
+            listOf("app", "--engine", "invalid"),
+            listOf("app", "extra"),
             listOf("terminal", "write", "1"),
             listOf("terminal", "write", "1", "hello", "--stdin"),
             listOf("ask", "get", "0"),

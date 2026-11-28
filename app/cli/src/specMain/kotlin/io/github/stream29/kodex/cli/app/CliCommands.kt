@@ -9,6 +9,7 @@ import com.github.ajalt.clikt.core.subcommands
 import com.github.ajalt.clikt.parameters.groups.OptionGroup
 import com.github.ajalt.clikt.parameters.groups.provideDelegate
 import com.github.ajalt.clikt.parameters.options.convert
+import com.github.ajalt.clikt.parameters.options.default
 import com.github.ajalt.clikt.parameters.options.option
 import com.github.ajalt.clikt.parameters.types.int
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
@@ -200,8 +201,10 @@ public class KodexCommand(
     mcpDomains: List<McpServerDomainCommand> = emptyList(),
 ) : KodexGroupCommand(
     "kodex",
-    "Kodex CLI: connect the terminal UI or invoke Agent and MCP tool commands against a Kodex Cloud Backend.",
+    "Kodex CLI: connect the terminal, desktop, or browser UI, or invoke Agent and MCP tool commands against a Kodex Cloud Backend.",
     TuiCommand(),
+    WebCommand(),
+    AppCommand(),
     TerminalCommand(),
     AskCommand(),
     ScheduleCommand(),
@@ -219,6 +222,42 @@ public class KodexCommand(
 }
 
 public class TuiCommand : KodexLeafCommand("tui", "Open the terminal user interface against a Kodex Cloud Backend.") {
+    public val backend: CloudBackendOptions by CloudBackendOptions()
+    override fun validate() {
+        backend.resolve()
+    }
+}
+
+public class WebCommand : KodexLeafCommand(
+    "web",
+    "Serve the embedded Web UI on loopback and open the system browser against a Kodex Cloud Backend.",
+) {
+    public val backend: CloudBackendOptions by CloudBackendOptions()
+    override fun validate() {
+        backend.resolve()
+    }
+}
+
+/** Desktop window engine requested for `kodex app`. */
+public enum class CliAppEngine { Default, Chrome, System }
+
+public class AppCommand : KodexLeafCommand(
+    "app",
+    "Open the embedded desktop application window against a Kodex Cloud Backend.",
+) {
+    public val engine: CliAppEngine by option(
+        "--engine",
+        metavar = "default|chrome|system",
+        help = "Choose default, chrome (Linux only), or system platform WebView.",
+    ).convert {
+        when (it) {
+            "default" -> CliAppEngine.Default
+            "chrome" -> CliAppEngine.Chrome
+            "system" -> CliAppEngine.System
+            else -> fail("Choose default, chrome, or system.")
+        }
+    }.default(CliAppEngine.Default)
+
     public val backend: CloudBackendOptions by CloudBackendOptions()
     override fun validate() {
         backend.resolve()

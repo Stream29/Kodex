@@ -3,12 +3,13 @@ package io.github.stream29.kodex.rpc.browser
 import io.github.stream29.kodex.rpc.local.FrontendRpcConnection
 import kotlinx.coroutines.CoroutineScope
 
-/** Session state reported by the same-origin cloud backend. */
+/** Session state reported by the same-origin cloud backend or desktop host. */
 public data class CloudSessionStatus(
     public val authenticated: Boolean,
     public val businessProtocol: String,
     public val workingDirectory: String? = null,
     public val tokenLabel: String? = null,
+    public val hostManagedAuth: Boolean = false,
 )
 
 /**

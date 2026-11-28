@@ -219,12 +219,22 @@ kodex-agent run \
   --backend-id "<backend_instance_id>"
 ```
 
-### B. Native CLI / TUI Frontend (`kodex`)
+### B. Native CLI / TUI & Desktop Kauri Frontend (`kodex`)
 
-Connect from any terminal device using a `FrontendClient` token:
+Connect from any terminal or desktop device using a `FrontendClient` token:
 
 ```bash
+# Terminal UI
 kodex tui \
+  --backend-url https://kodex.example.com:8443 \
+  --token "$FRONTEND_TOKEN"
+
+# Desktop application window (Kauri WebView / Chrome app mode) or local browser loopback bridge
+kodex app \
+  --backend-url https://kodex.example.com:8443 \
+  --token "$FRONTEND_TOKEN"
+# Or open the embedded Wasm UI in the system browser via the main-process loopback bridge:
+kodex web \
   --backend-url https://kodex.example.com:8443 \
   --token "$FRONTEND_TOKEN"
 
@@ -233,6 +243,8 @@ export KODEX_BACKEND_URL="https://kodex.example.com:8443"
 export KODEX_BACKEND_TOKEN="$FRONTEND_TOKEN"
 kodex session list
 ```
+
+In `kodex app` / `kodex web` mode, all external Cloud Backend networking, TLS, Bearer device tokens, and reconnection stay strictly inside the native main process; the embedded Wasm WebView only talks to a scoped `127.0.0.1` loopback kRPC bridge protected by a single-use launch ticket, `HttpOnly; SameSite=Strict` cookie, strict `Host`/`Origin` validation, and a loopback-only CSP (`connect-src 'self' ws://127.0.0.1:<port>`).
 
 Inside remote shell commands executed on a Client Agent, the Cloud Backend automatically injects `KODEX_BACKEND_URL`, `KODEX_BACKEND_ID`, `KODEX_AGENT_ID`, and a short-lived `KODEX_BACKEND_TOKEN` (`AgentCliToken`), allowing `kodex agent sql` inside agent shells to query PostgreSQL via `kodex_sql_ro` without touching any local Home database.
 

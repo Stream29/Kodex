@@ -103,12 +103,14 @@ internal fun parseCloudSessionStatus(text: String): CloudSessionStatus {
 
     val workingDirectory = parseOptionalString(root, "working_directory")
     val tokenLabel = parseOptionalString(root, "token_label")
+    val hostManagedAuth = parseOptionalBoolean(root, "hostManagedAuth")
 
     return CloudSessionStatus(
         authenticated = authenticated,
         businessProtocol = businessProtocol,
         workingDirectory = workingDirectory,
         tokenLabel = tokenLabel,
+        hostManagedAuth = hostManagedAuth,
     )
 }
 
@@ -133,4 +135,13 @@ private fun parseOptionalString(root: JsonObject, key: String): String? {
         ?: error("Invalid cloud session response: '$key' must be a string or null.")
     if (!primitive.isString) error("Invalid cloud session response: '$key' must be a string or null.")
     return primitive.content
+}
+
+private fun parseOptionalBoolean(root: JsonObject, key: String): Boolean {
+    val element = root[key] ?: return false
+    if (element is JsonNull) return false
+    val primitive = element as? JsonPrimitive
+        ?: error("Invalid cloud session response: '$key' must be a boolean.")
+    return primitive.takeUnless { it.isString }?.booleanOrNull
+        ?: error("Invalid cloud session response: '$key' must be a boolean.")
 }

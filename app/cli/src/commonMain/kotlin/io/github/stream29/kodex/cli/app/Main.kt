@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.cli.app
 
+import dev.kauri.framework.openEmbeddedResource
 import io.github.oshai.kotlinlogging.DirectLoggerFactory
 import io.github.oshai.kotlinlogging.KotlinLoggingConfiguration
 import io.github.oshai.kotlinlogging.Level
@@ -58,6 +59,42 @@ private suspend fun runLeafCommand(
                 withCloudRpcClient(config.backendUrl, config.token) { connection ->
                     withFrontendApplication(connection, cwd) { application ->
                         runTuiApplication(application)
+                    }
+                }
+            }
+            is WebCommand, is AppCommand -> {
+                val resolvedEngine = when (command) {
+                    is AppCommand -> resolveLocalAppEngine(
+                        when (command.engine) {
+                            CliAppEngine.Default -> LocalAppEngine.Default
+                            CliAppEngine.Chrome -> LocalAppEngine.Chrome
+                            CliAppEngine.System -> LocalAppEngine.System
+                        },
+                    )
+                    is WebCommand -> LocalAppEngine.Default
+                }
+                val target = when (command) {
+                    is WebCommand -> command.backend.resolve()
+                    is AppCommand -> command.backend.resolve()
+                }
+                val cwd = SystemCoroutineFileSystem.resolve(Path("."))
+                val config = resolveCloudBackendConfig(target)
+                val backendLabel = cloudBackendDisplayLabel(config.backendUrl)
+                installDesktopSignals()
+                withCloudRpcClient(config.backendUrl, config.token) { connection ->
+                    withCloudDesktopFrontendHost(
+                        connection = connection,
+                        workingDirectory = cwd.toString(),
+                        backendLabel = backendLabel,
+                        openResource = ::openEmbeddedResource,
+                        newSecret = ::newDesktopSecret,
+                    ) { launchUrl ->
+                        result = runLocalWebFrontend(
+                            url = launchUrl,
+                            window = command is AppCommand,
+                            stopRequested = ::desktopStopSignalReceived,
+                            engine = resolvedEngine,
+                        )
                     }
                 }
             }

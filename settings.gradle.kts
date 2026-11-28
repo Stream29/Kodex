@@ -209,6 +209,7 @@ moduleTree("app") {
         module("renderer")
     }
     moduleTree("web") {
+        module("host")
         module("renderer")
         moduleTree("test-support") {
             module("renderer")

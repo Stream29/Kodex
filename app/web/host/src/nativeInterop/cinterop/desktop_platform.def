@@ -1,0 +1,68 @@
+package = io.github.stream29.kodex.cli.app.cinterop
+linkerOpts.mingw = -lbcrypt
+---
+#include <stdint.h>
+#include <signal.h>
+
+static volatile sig_atomic_t kodex_desktop_signal_value;
+static void kodex_desktop_signal_handler(int value) { kodex_desktop_signal_value = value; }
+
+static inline void kodex_desktop_install_posix_signals(void) {
+    signal(SIGINT, kodex_desktop_signal_handler);
+    signal(SIGTERM, kodex_desktop_signal_handler);
+}
+
+static inline int kodex_desktop_stop_signal(void) {
+    return kodex_desktop_signal_value != 0;
+}
+
+#ifdef _WIN32
+#include <windows.h>
+#include <bcrypt.h>
+
+static BOOL WINAPI kodex_desktop_console_handler(DWORD ctrl_type) {
+    switch (ctrl_type) {
+        case CTRL_C_EVENT:
+        case CTRL_BREAK_EVENT:
+        case CTRL_CLOSE_EVENT:
+            kodex_desktop_signal_value = 1;
+            return TRUE;
+        default:
+            return FALSE;
+    }
+}
+
+static inline void kodex_desktop_install_signals(void) {
+    kodex_desktop_install_posix_signals();
+    SetConsoleCtrlHandler(kodex_desktop_console_handler, TRUE);
+}
+
+static inline int kodex_desktop_random(void *data, int count) {
+    return BCryptGenRandom(NULL, (PUCHAR)data, (ULONG)count, BCRYPT_USE_SYSTEM_PREFERRED_RNG) == 0 ? 0 : -1;
+}
+#else
+#include <errno.h>
+#include <fcntl.h>
+#include <unistd.h>
+
+static inline void kodex_desktop_install_signals(void) {
+    kodex_desktop_install_posix_signals();
+}
+
+static inline int kodex_desktop_random(void *data, int count) {
+    int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return -1;
+    int total = 0;
+    while (total < count) {
+        ssize_t n = read(fd, (char *)data + total, (size_t)(count - total));
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) {
+            close(fd);
+            return -1;
+        }
+        total += (int)n;
+    }
+    close(fd);
+    return 0;
+}
+#endif

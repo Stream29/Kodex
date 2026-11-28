@@ -60,6 +60,7 @@ private fun CloudBrowserApplication() {
     var probeAttempt by remember { mutableStateOf(0) }
     var tokenInput by remember { mutableStateOf("") }
     var tokenLabel by remember { mutableStateOf<String?>(null) }
+    var hostManagedAuth by remember { mutableStateOf(false) }
     var signingIn by remember { mutableStateOf(false) }
     var signingOut by remember { mutableStateOf(false) }
     var connecting by remember { mutableStateOf(false) }
@@ -72,6 +73,7 @@ private fun CloudBrowserApplication() {
             CloudAuthPhase.CheckingSession -> {
                 try {
                     val status = fetchCloudSession(origin)
+                    hostManagedAuth = status.hostManagedAuth
                     if (status.authenticated) {
                         if (status.businessProtocol != BackendBusinessProtocol) {
                             message = "Cloud backend business protocol (${status.businessProtocol}) is incompatible with this Web client ($BackendBusinessProtocol)."
@@ -183,16 +185,18 @@ private fun CloudBrowserApplication() {
                 Text("Kodex", style = MaterialTheme.typography.titleMedium)
                 if (phase == CloudAuthPhase.Authenticated) {
                     tokenLabel?.takeIf { it.isNotBlank() }?.let {
-                        UiText("Token: $it", UiTextRole.Supporting)
+                        UiText(if (hostManagedAuth) "Host: $it" else "Token: $it", UiTextRole.Supporting)
                     }
                     connectionState?.let {
                         UiText("Backend: $it", UiTextRole.Supporting)
                     }
-                    UiAction(
-                        label = if (signingOut) "Signing out…" else "Sign out",
-                        onClick = { signOut() },
-                        enabled = !signingOut,
-                    )
+                    if (!hostManagedAuth) {
+                        UiAction(
+                            label = if (signingOut) "Signing out…" else "Sign out",
+                            onClick = { signOut() },
+                            enabled = !signingOut,
+                        )
+                    }
                 }
             }
             bannerMessage?.let { errorText ->
@@ -207,15 +211,27 @@ private fun CloudBrowserApplication() {
                             UiAction("Dismiss message", { message = null })
                         }
                         if (phase == CloudAuthPhase.Authenticated && connectionState == BackendConnectionState.Failed) {
-                            UiAction(
-                                label = "Sign in again",
-                                onClick = {
-                                    message = connectionFailure
-                                    tokenLabel = null
-                                    phase = CloudAuthPhase.Unauthenticated
-                                },
-                                role = UiActionRole.Primary,
-                            )
+                            if (hostManagedAuth) {
+                                UiAction(
+                                    label = "Reconnect",
+                                    onClick = {
+                                        message = null
+                                        phase = CloudAuthPhase.CheckingSession
+                                        probeAttempt++
+                                    },
+                                    role = UiActionRole.Primary,
+                                )
+                            } else {
+                                UiAction(
+                                    label = "Sign in again",
+                                    onClick = {
+                                        message = connectionFailure
+                                        tokenLabel = null
+                                        phase = CloudAuthPhase.Unauthenticated
+                                    },
+                                    role = UiActionRole.Primary,
+                                )
+                            }
                         }
                     }
                 }
@@ -241,6 +257,34 @@ private fun CloudBrowserApplication() {
                 phase == CloudAuthPhase.Authenticated || connecting -> {
                     Column(Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState()).padding(12.dp)) {
                         UiText(if (phase == CloudAuthPhase.Authenticated) "Connecting to the cloud backend…" else "Disconnecting…")
+                    }
+                }
+                hostManagedAuth -> {
+                    val title = "Desktop Host Connection Unavailable"
+                    Box(
+                        Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState()).padding(16.dp)
+                            .semantics { paneTitle = title },
+                    ) {
+                        Box(Modifier.widthIn(max = 480.dp).fillMaxWidth()) {
+                            UiColumn {
+                                UiText(title, UiTextRole.Title)
+                                UiText(
+                                    "Authentication and backend connectivity are managed by the Kodex desktop host.",
+                                    UiTextRole.Supporting,
+                                )
+                                UiActions {
+                                    UiAction(
+                                        label = "Retry",
+                                        onClick = {
+                                            message = null
+                                            phase = CloudAuthPhase.CheckingSession
+                                            probeAttempt++
+                                        },
+                                        role = UiActionRole.Primary,
+                                    )
+                                }
+                            }
+                        }
                     }
                 }
                 else -> {

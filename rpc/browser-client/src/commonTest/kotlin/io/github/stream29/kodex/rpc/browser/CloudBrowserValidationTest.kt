@@ -24,6 +24,29 @@ internal val cloudBrowserValidationTest by testSuite {
         assertEquals(BackendBusinessProtocol, authenticated.businessProtocol)
         assertEquals("/workspace", authenticated.workingDirectory)
         assertEquals("my-laptop", authenticated.tokenLabel)
+        assertFalse(authenticated.hostManagedAuth)
+
+        val desktopHostManaged = parseCloudSessionStatus(
+            """
+            {
+              "authenticated": true,
+              "business_protocol": "$BackendBusinessProtocol",
+              "working_directory": "/workspace",
+              "token_label": "kodex.example.com:8443",
+              "hostManagedAuth": true
+            }
+            """.trimIndent(),
+        )
+        assertTrue(desktopHostManaged.authenticated)
+        assertEquals(BackendBusinessProtocol, desktopHostManaged.businessProtocol)
+        assertEquals("/workspace", desktopHostManaged.workingDirectory)
+        assertEquals("kodex.example.com:8443", desktopHostManaged.tokenLabel)
+        assertTrue(desktopHostManaged.hostManagedAuth)
+
+        val hostManagedNull = parseCloudSessionStatus(
+            """{"authenticated":true,"business_protocol":"$BackendBusinessProtocol","hostManagedAuth":null}""",
+        )
+        assertFalse(hostManagedNull.hostManagedAuth)
 
         val unauthenticatedOmitted = parseCloudSessionStatus(
             """{"authenticated":false,"business_protocol":"$BackendBusinessProtocol"}""",
@@ -53,6 +76,8 @@ internal val cloudBrowserValidationTest by testSuite {
             """{"authenticated":true,"business_protocol":8}""",
             """{"authenticated":true,"business_protocol":"$BackendBusinessProtocol","working_directory":42}""",
             """{"authenticated":true,"business_protocol":"$BackendBusinessProtocol","token_label":true}""",
+            """{"authenticated":true,"business_protocol":"$BackendBusinessProtocol","hostManagedAuth":"true"}""",
+            """{"authenticated":true,"business_protocol":"$BackendBusinessProtocol","hostManagedAuth":1}""",
         )) {
             assertFailsWith<IllegalStateException> { parseCloudSessionStatus(invalid) }
         }

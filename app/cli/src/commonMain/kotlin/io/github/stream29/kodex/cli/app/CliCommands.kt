@@ -21,12 +21,6 @@ private fun retiredCommandDiagnostic(token: String): String? = when (token) {
         "Command 'kodex backend' has been retired: the local Native SQLite backend has been removed in favor of 'kodex-cloud-backend'. " +
             "Run kodex-cloud-backend and connect with 'kodex tui --backend-url <url> --token <token>' " +
             "(or set $KodexBackendUrlEnvironmentVariable and $KodexBackendTokenEnvironmentVariable)."
-    "web" ->
-        "Command 'kodex web' has been retired: the local Native web host has been removed in favor of 'kodex-cloud-backend', " +
-            "which serves the Web UI directly at the same-origin cloud backend URL."
-    "app" ->
-        "Command 'kodex app' has been retired: the local Native Kauri WebView host has been removed in favor of 'kodex-cloud-backend'. " +
-            "Open the Web UI directly in your browser at the cloud backend URL, or run 'kodex tui'."
     else -> null
 }
 
