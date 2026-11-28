@@ -21,6 +21,8 @@ import io.github.stream29.kodex.agentstorage.postgres.PostgresConfig
 import io.github.stream29.kodex.agentstorage.postgres.PostgresCredentials
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.agentstorage.postgres.PostgresSslMode
+import io.github.stream29.kodex.env.protocol.EnvironmentId
+import io.github.stream29.kodex.env.protocol.TokenRole
 import io.github.stream29.kodex.rpc.server.withBackendServicesWithPersistence
 import io.github.stream29.kodex.utils.mq.rabbitmq.RabbitMqBroker
 import io.github.stream29.kodex.utils.mq.rabbitmq.RabbitMqConfig
@@ -35,6 +37,7 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import java.io.File
+import java.util.UUID
 import kotlin.time.Clock
 import kotlin.time.Duration.Companion.days
 
@@ -66,6 +69,10 @@ internal fun buildCloudBackendCli(): CoreCliktCommand =
             TokenCreateCommand(),
             TokenListCommand(),
             TokenRevokeCommand(),
+        ),
+        EnvCommand().subcommands(
+            EnvListCommand(),
+            EnvRevokeCommand(),
         ),
     )
 
@@ -334,9 +341,30 @@ internal class TokenCreateCommand : PostgresCliCommand(name = "create") {
     override fun help(context: Context): String = "Create a new device token and print its plaintext secret once."
 
     private val label: String by option("--label", help = "Human-readable token label").required()
+    private val roleOption: String by option(
+        "--role",
+        help = "Token role (frontend or agent)",
+    ).default("frontend")
+    private val boundEnvironmentIdOption: String? by option(
+        "--environment-id",
+        help = "Environment ID bound to an agent token (auto-generated UUIDv4 when omitted for --role agent)",
+    )
     private val expiresDays: Long? by option("--expires-days", help = "Optional lifetime in days").long()
 
     override fun run() {
+        val role = parseCliTokenRole(roleOption)
+        val boundEnvironmentId = when (role) {
+            TokenRole.EnvironmentAgent -> EnvironmentId(
+                boundEnvironmentIdOption?.trim()?.takeIf { it.isNotEmpty() } ?: UUID.randomUUID().toString(),
+            )
+            TokenRole.FrontendClient -> {
+                require(boundEnvironmentIdOption.isNullOrBlank()) {
+                    "--environment-id is only valid when --role agent is specified."
+                }
+                null
+            }
+            TokenRole.AgentCli -> error("AgentCli tokens are issued dynamically and cannot be created via CLI.")
+        }
         val expiresAt = expiresDays?.let { days ->
             require(days > 0L) { "--expires-days must be positive." }
             Clock.System.now() + days.days
@@ -344,8 +372,59 @@ internal class TokenCreateCommand : PostgresCliCommand(name = "create") {
         openPostgresDatabase().use { database ->
             ensureCloudAuthSchema(database)
             val store = PostgresDeviceTokenStore(database)
-            val issued = store.createToken(label = label, expiresAt = expiresAt)
+            val issued = store.createToken(
+                label = label,
+                role = role,
+                boundEnvironmentId = boundEnvironmentId,
+                expiresAt = expiresAt,
+            )
             echo(CliJson.encodeToString(IssuedDeviceToken.serializer(), issued))
+        }
+    }
+}
+
+internal class EnvCommand : CoreCliktCommand(name = "env") {
+    override val printHelpOnEmptyArgs: Boolean = true
+
+    override fun help(context: Context): String = "Inspect and revoke registered cloud execution environments."
+
+    override fun run() = Unit
+}
+
+internal class EnvListCommand : PostgresCliCommand(name = "list") {
+    override fun help(context: Context): String = "List registered execution environments from PostgreSQL."
+
+    override fun run() {
+        openPostgresDatabase().use { database ->
+            ensureCloudAuthSchema(database)
+            val store = PostgresDeviceTokenStore(database)
+            val environments = store.listEnvironments()
+            echo(CliJson.encodeToString(ListSerializer(PersistedEnvironmentRecord.serializer()), environments))
+        }
+    }
+}
+
+internal class EnvRevokeCommand : PostgresCliCommand(name = "revoke") {
+    override fun help(context: Context): String =
+        "Revoke an execution environment and all EnvironmentAgent tokens bound to it."
+
+    private val environmentId: String by option("--id", help = "Environment ID to revoke").required()
+
+    override fun run() {
+        val envId = EnvironmentId(environmentId.trim())
+        openPostgresDatabase().use { database ->
+            ensureCloudAuthSchema(database)
+            val store = PostgresDeviceTokenStore(database)
+            val revoked = store.revokeEnvironment(envId)
+            echo(
+                CliJson.encodeToString(
+                    kotlinx.serialization.json.JsonObject.serializer(),
+                    buildJsonObject {
+                        put("environment_id", envId.value)
+                        put("revoked", revoked)
+                    },
+                ),
+            )
         }
     }
 }
@@ -432,6 +511,14 @@ internal class ImportSqliteCommand : PostgresCliCommand(name = "import-sqlite") 
             )
         }
     }
+}
+
+internal fun parseCliTokenRole(raw: String): TokenRole = when (raw.trim().lowercase()) {
+    "frontend", "frontendclient" -> TokenRole.FrontendClient
+    "agent", "environmentagent" -> TokenRole.EnvironmentAgent
+    else -> throw IllegalArgumentException(
+        "Invalid token role '$raw'; expected 'frontend' or 'agent'.",
+    )
 }
 
 internal fun parsePostgresSslMode(raw: String): PostgresSslMode = when (raw.trim().lowercase()) {

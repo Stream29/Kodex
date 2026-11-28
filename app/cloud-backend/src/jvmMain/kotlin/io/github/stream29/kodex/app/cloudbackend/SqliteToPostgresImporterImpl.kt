@@ -62,6 +62,8 @@ private val KodexBusinessTables: List<String> = listOf(
 private val KodexBusinessTablesSet: Set<String> = KodexBusinessTables.toSet()
 
 private val AllowedTargetTables: Set<String> = KodexBusinessTablesSet + setOf(
+    "cloud_backend_metadata",
+    "cloud_environments",
     "cloud_device_tokens",
     "cloud_browser_sessions",
 )

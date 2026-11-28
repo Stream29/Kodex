@@ -1,0 +1,1502 @@
+@file:OptIn(kotlin.time.ExperimentalTime::class)
+
+package io.github.stream29.kodex.app.cloudbackend
+
+import de.infix.testBalloon.framework.core.TestCompartment
+import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.postgres.PostgresConfig
+import io.github.stream29.kodex.agentstorage.postgres.PostgresCredentials
+import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
+import io.github.stream29.kodex.agentstorage.postgres.PostgresSslMode
+import io.github.stream29.kodex.agentstorage.postgres.grantReadOnlySqlRole
+import io.github.stream29.kodex.backend.BackendBusinessProtocol
+import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
+import io.github.stream29.kodex.cli.settings.SessionTitleSettings
+import io.github.stream29.kodex.env.protocol.AgentConnectWebSocketPath
+import io.github.stream29.kodex.env.protocol.BackendInstanceId
+import io.github.stream29.kodex.env.protocol.ChunkStream
+import io.github.stream29.kodex.env.protocol.ConnectionGeneration
+import io.github.stream29.kodex.env.protocol.DiscoveredContextFile
+import io.github.stream29.kodex.env.protocol.DisconnectReason
+import io.github.stream29.kodex.env.protocol.EnvironmentCallOutcome
+import io.github.stream29.kodex.env.protocol.EnvironmentCapabilities
+import io.github.stream29.kodex.env.protocol.EnvironmentCapability
+import io.github.stream29.kodex.env.protocol.EnvironmentControlFrame
+import io.github.stream29.kodex.env.protocol.EnvironmentControlJson
+import io.github.stream29.kodex.env.protocol.EnvironmentControlProtocolVersion
+import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
+import io.github.stream29.kodex.env.protocol.EnvironmentId
+import io.github.stream29.kodex.env.protocol.EnvironmentOperation
+import io.github.stream29.kodex.env.protocol.EnvironmentOperationResult
+import io.github.stream29.kodex.env.protocol.EnvironmentStatus
+import io.github.stream29.kodex.env.protocol.ExecutionCallId
+import io.github.stream29.kodex.env.protocol.HandshakeErrorCode
+import io.github.stream29.kodex.env.protocol.NotDispatchedReason
+import io.github.stream29.kodex.env.protocol.OsPlatform
+import io.github.stream29.kodex.env.protocol.RemoteCallState
+import io.github.stream29.kodex.env.protocol.TokenRole
+import io.github.stream29.kodex.openai.ModelsResponse
+import io.github.stream29.kodex.openai.OpenAiAuthorizationCodeExchange
+import io.github.stream29.kodex.openai.OpenAiLoginAuthorization
+import io.github.stream29.kodex.openai.OpenAiLoginResult
+import io.github.stream29.kodex.openai.OpenAiModelId
+import io.github.stream29.kodex.openai.OpenAiResult
+import io.github.stream29.kodex.openai.OpenAiSubscriptionTokenRefresh
+import io.github.stream29.kodex.openai.OpenAiSubscriptionTokens
+import io.github.stream29.kodex.openai.client.contract.OpenAiLoginClient
+import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
+import io.github.stream29.kodex.rpc.client.RestoringRpcClient
+import io.github.stream29.kodex.rpc.client.RpcWireSerializers
+import io.github.stream29.kodex.rpc.contract.GlobalRpc
+import io.github.stream29.kodex.rpc.server.BackendServices
+import io.github.stream29.kodex.rpc.server.defaultBackendSettings
+import io.github.stream29.kodex.rpc.server.withBackendServicesWithPersistence
+import io.github.stream29.kodex.rpc.websocket.WebSocketRpcTransport
+import io.github.stream29.kodex.utils.mq.InMemoryMqBroker
+import io.github.stream29.kodex.utils.rpcexception.BackendLocalCredentialRequired
+import io.github.stream29.kodex.utils.stream.InMemoryStreamService
+import io.ktor.client.HttpClient
+import io.ktor.client.engine.cio.CIO
+import io.ktor.client.plugins.websocket.DefaultClientWebSocketSession
+import io.ktor.client.plugins.websocket.WebSockets
+import io.ktor.client.plugins.websocket.webSocketSession
+import io.ktor.client.request.get
+import io.ktor.client.request.header
+import io.ktor.client.request.post
+import io.ktor.client.request.setBody
+import io.ktor.client.statement.bodyAsText
+import io.ktor.http.ContentType
+import io.ktor.http.HttpHeaders
+import io.ktor.http.HttpStatusCode
+import io.ktor.http.contentType
+import io.ktor.websocket.CloseReason
+import io.ktor.websocket.Frame
+import io.ktor.websocket.close
+import io.ktor.websocket.readText
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.async
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.io.files.Path
+import kotlinx.rpc.krpc.client.InitializedKrpcClient
+import kotlinx.rpc.krpc.rpcClientConfig
+import kotlinx.rpc.krpc.serialization.json.json
+import kotlinx.rpc.withService
+import kotlinx.serialization.builtins.ListSerializer
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.boolean
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
+import java.io.File
+import java.nio.file.Files
+import java.util.Base64
+import kotlin.random.Random
+import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
+import kotlin.test.assertIs
+import kotlin.test.assertNotEquals
+import kotlin.test.assertNotNull
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
+import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.Duration.Companion.minutes
+import kotlin.time.Duration.Companion.seconds
+
+private data class Stage404PgEnv(
+    val host: String,
+    val port: Int,
+    val db: String,
+    val user: String,
+    val password: String,
+    val roUser: String,
+    val roPassword: String,
+)
+
+private fun loadStage404PgEnvOrNull(): Stage404PgEnv? {
+    val cloudHost = System.getenv("KODEX_TEST_CLOUD_PG_HOST")?.takeIf { it.isNotBlank() }
+    val pgHost = System.getenv("KODEX_TEST_PG_HOST")?.takeIf { it.isNotBlank() }
+    val host = cloudHost ?: pgHost ?: return null
+    val useCloud = cloudHost != null
+    fun env(cloudName: String, pgName: String, default: String): String {
+        val primary = if (useCloud) System.getenv(cloudName) else System.getenv(pgName)
+        val fallback = if (useCloud) System.getenv(pgName) else System.getenv(cloudName)
+        return primary?.takeIf { it.isNotBlank() }
+            ?: fallback?.takeIf { it.isNotBlank() }
+            ?: default
+    }
+    return Stage404PgEnv(
+        host = host,
+        port = env("KODEX_TEST_CLOUD_PG_PORT", "KODEX_TEST_PG_PORT", "5432").toInt(),
+        db = env("KODEX_TEST_CLOUD_PG_DB", "KODEX_TEST_PG_DB", "kodex_test"),
+        user = env("KODEX_TEST_CLOUD_PG_USER", "KODEX_TEST_PG_USER", "postgres"),
+        password = env("KODEX_TEST_CLOUD_PG_PASSWORD", "KODEX_TEST_PG_PASSWORD", "postgres"),
+        roUser = env("KODEX_TEST_CLOUD_PG_RO_USER", "KODEX_TEST_PG_RO_USER", "kodex_sql_ro"),
+        roPassword = env("KODEX_TEST_CLOUD_PG_RO_PASSWORD", "KODEX_TEST_PG_RO_PASSWORD", "kodex_ro_pass"),
+    )
+}
+
+private val Stage404Json = Json { ignoreUnknownKeys = true }
+
+private object Stage404StubLoginClient : OpenAiLoginClient {
+    override fun authorizationUrl(request: OpenAiLoginAuthorization): String = error("Unused")
+    override suspend fun exchangeAuthorizationCode(
+        request: OpenAiAuthorizationCodeExchange,
+    ): OpenAiLoginResult<OpenAiSubscriptionTokens> = error("Unused")
+
+    override suspend fun refreshSubscriptionTokens(
+        refreshToken: String,
+    ): OpenAiLoginResult<OpenAiSubscriptionTokenRefresh> = error("Unused")
+}
+
+private suspend fun withIsolatedStage404Schema(
+    env: Stage404PgEnv,
+    block: suspend (PostgresDatabase, String) -> Unit,
+) {
+    val schemaName = "stage404_${Random.nextLong().toULong().toString(16)}"
+    val adminConfig = PostgresConfig(
+        host = env.host,
+        port = env.port,
+        database = env.db,
+        schema = "public",
+        sslMode = PostgresSslMode.Disable,
+    )
+    val appCreds = PostgresCredentials(env.user, env.password)
+    val roCreds = PostgresCredentials(env.roUser, env.roPassword)
+    PostgresDatabase.open(adminConfig, appCreds).use { adminDb ->
+        adminDb.withConnection { conn ->
+            conn.execute("""CREATE SCHEMA "$schemaName"""")
+        }
+    }
+    try {
+        val isolatedConfig = adminConfig.copy(schema = schemaName)
+        PostgresDatabase.open(isolatedConfig, appCreds, roCreds).use { database ->
+            ensureKodexCloudPostgresSchema(database)
+            grantReadOnlySqlRole(database, env.roUser, enforceReadOnlyRole = false)
+            block(database, schemaName)
+        }
+    } finally {
+        runCatching {
+            PostgresDatabase.open(adminConfig, appCreds).use { adminDb ->
+                adminDb.withConnection { conn ->
+                    conn.execute("""DROP SCHEMA IF EXISTS "$schemaName" CASCADE""")
+                }
+            }
+        }
+    }
+}
+
+private suspend fun withStage404LiveServer(
+    env: Stage404PgEnv,
+    hubConfig: EnvironmentHubConfig = EnvironmentHubConfig(),
+    onTerminalExited: (suspend (EnvironmentTerminalExitedEvent) -> Unit)? = null,
+    block: suspend (
+        database: PostgresDatabase,
+        tokenStore: PostgresDeviceTokenStore,
+        services: BackendServices,
+        handle: CloudBackendHandle,
+        httpClient: HttpClient,
+        baseHttp: String,
+        baseWs: String,
+    ) -> Unit,
+) {
+    val tempRoot = Files.createTempDirectory("kodex-stage404-").toFile()
+    val workspaceDir = File(tempRoot, "workspace").apply { mkdirs() }
+    try {
+        withIsolatedStage404Schema(env) { database, _ ->
+            val tokenStore = PostgresDeviceTokenStore(database)
+            val oauthHub = CloudOAuthCallbackHub()
+            val broker = InMemoryMqBroker()
+            val streamService = InMemoryStreamService()
+            withBackendServicesWithPersistence(
+                home = Path(File(tempRoot, "home").absolutePath),
+                codexHome = Path(File(tempRoot, "codex").absolutePath),
+                agentsHome = Path(File(tempRoot, "agents").absolutePath),
+                defaults = defaultBackendSettings().copy(
+                    sessionTitle = SessionTitleSettings(enabled = false),
+                    newSession = KodexNewSessionSettings(model = OpenAiModelId("test-model")),
+                ),
+                createLoginClient = { Stage404StubLoginClient },
+                createClient = {
+                    mockOpenAiClient {
+                        listModels { OpenAiResult.Success(ModelsResponse(emptyList())) }
+                    }
+                },
+                broker = broker,
+                streamService = streamService,
+                openOAuthListener = { scope, target, candidates ->
+                    oauthHub.openListener(scope, target, candidates)
+                },
+                createPersistence = { owner, deps, activeBroker, admission ->
+                    createPostgresBackendPersistence(
+                        owner = owner,
+                        database = database,
+                        dependencies = deps,
+                        broker = activeBroker,
+                        checkAdmission = admission,
+                    )
+                },
+            ) { services ->
+                var liveUrl = ""
+                val customHub = if (onTerminalExited != null) {
+                    EnvironmentConnectionHub(
+                        tokenStore = tokenStore,
+                        config = hubConfig,
+                        backendUrlProvider = { liveUrl },
+                        onTerminalExited = onTerminalExited,
+                    )
+                } else {
+                    null
+                }
+                val serverConfig = CloudBackendServerConfig(
+                    host = "127.0.0.1",
+                    port = 0,
+                    insecureHttp = true,
+                    workingDirectory = workspaceDir.absolutePath,
+                    environmentHub = hubConfig,
+                )
+                withCloudBackendServer(
+                    config = serverConfig,
+                    database = database,
+                    tokenStore = tokenStore,
+                    services = services,
+                    oauthCallbackHub = oauthHub,
+                    checkRedisReady = { true },
+                    checkRabbitMqReady = { true },
+                    environmentHub = customHub,
+                ) { handle ->
+                    val baseHttp = "http://127.0.0.1:${handle.boundPort}"
+                    val baseWs = "ws://127.0.0.1:${handle.boundPort}"
+                    liveUrl = baseHttp
+                    val httpClient = HttpClient(CIO) {
+                        followRedirects = false
+                        install(WebSockets)
+                    }
+                    try {
+                        block(database, tokenStore, services, handle, httpClient, baseHttp, baseWs)
+                    } finally {
+                        httpClient.close()
+                    }
+                }
+            }
+        }
+    } finally {
+        tempRoot.deleteRecursively()
+    }
+}
+
+private suspend fun DefaultClientWebSocketSession.sendControlFrame(frame: EnvironmentControlFrame) {
+    send(Frame.Text(EnvironmentControlJson.encodeToString(EnvironmentControlFrame.serializer(), frame)))
+}
+
+private suspend fun DefaultClientWebSocketSession.receiveNextControlFrameUnbounded(): EnvironmentControlFrame {
+    while (true) {
+        val frame = incoming.receive()
+        if (frame is Frame.Text) {
+            return EnvironmentControlJson.decodeFromString(
+                EnvironmentControlFrame.serializer(),
+                frame.readText(),
+            )
+        }
+    }
+}
+
+private suspend fun DefaultClientWebSocketSession.receiveControlFrame(timeoutMs: Long = 5_000L): EnvironmentControlFrame =
+    withTimeout(timeoutMs) { receiveNextControlFrameUnbounded() }
+
+private suspend fun DefaultClientWebSocketSession.receiveNextNonHeartbeatFrame(
+    timeoutMs: Long = 5_000L,
+): EnvironmentControlFrame = withTimeout(timeoutMs) {
+    while (true) {
+        val frame = receiveNextControlFrameUnbounded()
+        if (frame !is EnvironmentControlFrame.Heartbeat) {
+            return@withTimeout frame
+        }
+    }
+    @Suppress("UNREACHABLE_CODE")
+    error("Unreachable")
+}
+
+private suspend fun DefaultClientWebSocketSession.receiveNextNonHeartbeatFrameOrNull(
+    timeoutMs: Long = 250L,
+): EnvironmentControlFrame? = withTimeoutOrNull(timeoutMs) {
+    while (true) {
+        val frame = receiveNextControlFrameUnbounded()
+        if (frame !is EnvironmentControlFrame.Heartbeat) {
+            return@withTimeoutOrNull frame
+        }
+    }
+    @Suppress("UNREACHABLE_CODE")
+    null
+}
+
+private suspend fun connectAgentAndWelcome(
+    httpClient: HttpClient,
+    baseWs: String,
+    token: String,
+    hello: EnvironmentControlFrame.AgentHello,
+): Pair<DefaultClientWebSocketSession, EnvironmentControlFrame.BackendWelcome> {
+    val socket = httpClient.webSocketSession(
+        urlString = "$baseWs$AgentConnectWebSocketPath",
+        block = { header(HttpHeaders.Authorization, "Bearer $token") },
+    )
+    socket.sendControlFrame(hello)
+    val reply = socket.receiveControlFrame()
+    val welcome = assertIs<EnvironmentControlFrame.BackendWelcome>(reply)
+    return socket to welcome
+}
+
+val cloudRemoteDispatchUnitTest by testSuite(compartment = { TestCompartment.RealTime }) {
+    test("formatRemoteCallFailureForAgent explicitly distinguishes FAILED_NOT_DISPATCHED vs FAILED_DISCONNECTED_UNKNOWN_OUTCOME") {
+        val envId = EnvironmentId("env-unit-1")
+
+        for (reason in NotDispatchedReason.entries) {
+            val state = RemoteCallState.FailedNotDispatched(reason = reason, message = "reason=$reason")
+            val msg = formatRemoteCallFailureForAgent(envId, state)
+            assertFalse(state.sideEffectsPossible)
+            assertTrue(msg.contains("FAILED_NOT_DISPATCHED"), "Missing FAILED_NOT_DISPATCHED in: $msg")
+            assertTrue(msg.contains("no side effects occurred"), "Missing no-side-effects assurance in: $msg")
+            assertTrue(msg.contains(envId.value))
+        }
+
+        for (reason in DisconnectReason.entries) {
+            val state = RemoteCallState.FailedDisconnectedUnknownOutcome(
+                generation = ConnectionGeneration(3L),
+                reason = reason,
+                message = "dropped",
+            )
+            val msg = formatRemoteCallFailureForAgent(envId, state)
+            assertTrue(state.sideEffectsPossible)
+            assertTrue(msg.contains("FAILED_DISCONNECTED_UNKNOWN_OUTCOME"), "Missing code in: $msg")
+            assertTrue(msg.contains("generation 3"), "Missing generation in: $msg")
+            assertTrue(msg.contains("side effects MAY have occurred"), "Missing side-effect warning in: $msg")
+            assertTrue(msg.contains(reason.name), "Missing reason in: $msg")
+        }
+
+        val toolErr = formatRemoteCallFailureForAgent(
+            envId,
+            RemoteCallState.FailedToolError(message = "patch conflict", code = "PATCH_FAILED"),
+        )
+        assertTrue(toolErr.contains("FAILED_TOOL_ERROR") && toolErr.contains("PATCH_FAILED"))
+
+        val cancelled = formatRemoteCallFailureForAgent(
+            envId,
+            RemoteCallState.CancelledByBackend(reason = "user aborted"),
+        )
+        assertTrue(cancelled.contains("CANCELLED_BY_BACKEND") && cancelled.contains("user aborted"))
+    }
+
+    test("EnvironmentHubConfig validation and CLI role/env subcommands work without Docker") {
+        val defaults = EnvironmentHubConfig()
+        assertEquals(15_000L, defaults.heartbeatIntervalMillis)
+        assertEquals(40_000L, defaults.deadTimeoutMillis)
+        assertEquals(900L, defaults.agentCliTokenTtlSeconds)
+
+        assertFailsWith<IllegalArgumentException> {
+            EnvironmentHubConfig(heartbeatIntervalMillis = 0L)
+        }
+        assertFailsWith<IllegalArgumentException> {
+            EnvironmentHubConfig(heartbeatIntervalMillis = 500L, deadTimeoutMillis = 500L)
+        }
+        assertFailsWith<IllegalArgumentException> {
+            EnvironmentHubConfig(agentCliTokenTtlSeconds = -1L)
+        }
+
+        assertEquals(TokenRole.FrontendClient, parseCliTokenRole("frontend"))
+        assertEquals(TokenRole.FrontendClient, parseCliTokenRole("FrontendClient"))
+        assertEquals(TokenRole.EnvironmentAgent, parseCliTokenRole("agent"))
+        assertEquals(TokenRole.EnvironmentAgent, parseCliTokenRole("ENVIRONMENTAGENT"))
+        assertFailsWith<IllegalArgumentException> { parseCliTokenRole("agentcli") }
+        assertFailsWith<IllegalArgumentException> { parseCliTokenRole("admin") }
+
+        val cli = buildCloudBackendCli()
+        val subcommandNames = cli.registeredSubcommandNames().toSet()
+        assertTrue("token" in subcommandNames)
+        assertTrue("env" in subcommandNames)
+    }
+}
+
+val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartment.RealTime }) {
+    test("PG identity, schema upgrade idempotency, role-scoped token constraints, and environment revocation cascade") {
+        val env = loadStage404PgEnvOrNull() ?: return@test
+        withTimeout(60.seconds) {
+            withIsolatedStage404Schema(env) { database, _ ->
+                val store = PostgresDeviceTokenStore(database)
+                val firstId = store.getBackendInstanceId()
+                // Calling ensureCloudAuthSchema repeatedly preserves the immutable BackendInstanceId.
+                ensureCloudAuthSchema(database)
+                assertEquals(firstId, store.getBackendInstanceId())
+
+                // Enforce role-to-environmentId binding invariants.
+                assertFailsWith<IllegalArgumentException> {
+                    store.createToken(label = "bad-agent", role = TokenRole.EnvironmentAgent, boundEnvironmentId = null)
+                }
+                assertFailsWith<IllegalArgumentException> {
+                    store.createToken(
+                        label = "bad-frontend",
+                        role = TokenRole.FrontendClient,
+                        boundEnvironmentId = EnvironmentId("env-should-not-bind"),
+                    )
+                }
+
+                val envId = EnvironmentId("env-pg-unit")
+                val frontendTok = store.createToken(label = "fe", role = TokenRole.FrontendClient)
+                val agentTok = store.createToken(
+                    label = "ag",
+                    role = TokenRole.EnvironmentAgent,
+                    boundEnvironmentId = envId,
+                )
+                val cliTok = store.issueShortLivedAgentCliToken(
+                    agentId = AgentId(77),
+                    environmentId = envId,
+                    ttl = 15.minutes,
+                )
+
+                assertEquals(TokenRole.FrontendClient, frontendTok.record.role)
+                assertNull(frontendTok.record.boundEnvironmentId)
+                assertEquals(TokenRole.EnvironmentAgent, agentTok.record.role)
+                assertEquals(envId, agentTok.record.boundEnvironmentId)
+                assertEquals(TokenRole.AgentCli, cliTok.record.role)
+                assertEquals(envId, cliTok.record.boundEnvironmentId)
+                assertNotNull(cliTok.record.expiresAt)
+
+                val agentCtx = store.verifyTokenContext(agentTok.plaintextToken)
+                assertNotNull(agentCtx)
+                assertEquals(TokenRole.EnvironmentAgent, agentCtx.role)
+                assertEquals(envId, agentCtx.boundEnvironmentId)
+                assertFalse(agentCtx.revoked)
+
+                val persisted = store.upsertEnvironment(
+                    environmentId = envId,
+                    displayName = "Build Box",
+                    osPlatform = OsPlatform.Linux,
+                    hostname = "build-01",
+                    capabilities = EnvironmentCapabilities(setOf(EnvironmentCapability.Shell)),
+                )
+                assertEquals("Build Box", persisted.displayName)
+                assertFalse(store.isEnvironmentRevoked(envId))
+
+                // Revoking environment marks cloud_environments.revoked_at AND revokes all bound tokens!
+                assertTrue(store.revokeEnvironment(envId))
+                assertTrue(store.isEnvironmentRevoked(envId))
+
+                val revokedAgentCtx = store.verifyTokenContext(agentTok.plaintextToken)
+                assertNotNull(revokedAgentCtx)
+                assertTrue(revokedAgentCtx.revoked)
+                assertNull(store.verifyDeviceToken(agentTok.plaintextToken))
+                assertNull(store.verifyDeviceToken(cliTok.plaintextToken))
+
+                // Unrelated FrontendClient token remains unaffected.
+                val stillValidFe = store.verifyTokenContext(frontendTok.plaintextToken)
+                assertNotNull(stillValidFe)
+                assertFalse(stillValidFe.revoked)
+            }
+
+            // Also verify seamless upgrade of legacy cloud_device_tokens schema (missing role / bound_environment_id).
+            val upgradeSchema = "stage404_upgrade_${Random.nextLong().toULong().toString(16)}"
+            val adminConfig = PostgresConfig(
+                host = env.host,
+                port = env.port,
+                database = env.db,
+                schema = "public",
+                sslMode = PostgresSslMode.Disable,
+            )
+            val appCreds = PostgresCredentials(env.user, env.password)
+            PostgresDatabase.open(adminConfig, appCreds).use { adminDb ->
+                adminDb.withConnection { conn -> conn.execute("""CREATE SCHEMA "$upgradeSchema"""") }
+            }
+            try {
+                PostgresDatabase.open(adminConfig.copy(schema = upgradeSchema), appCreds).use { db ->
+                    db.transaction { tx ->
+                        tx.execute(
+                            """
+                            CREATE TABLE cloud_device_tokens (
+                                token_id TEXT PRIMARY KEY,
+                                label TEXT NOT NULL,
+                                token_hash TEXT NOT NULL UNIQUE,
+                                created_at TIMESTAMPTZ NOT NULL,
+                                expires_at TIMESTAMPTZ,
+                                revoked_at TIMESTAMPTZ,
+                                last_used_at TIMESTAMPTZ
+                            )
+                            """.trimIndent(),
+                        )
+                        tx.execute(
+                            """
+                            INSERT INTO cloud_device_tokens (token_id, label, token_hash, created_at)
+                            VALUES ('tok_legacy', 'legacy-client', ?, NOW())
+                            """.trimIndent(),
+                            listOf(sha256Hex("kdx_legacy_secret")),
+                        )
+                    }
+                    ensureCloudAuthSchema(db)
+                    val upgradedStore = PostgresDeviceTokenStore(db)
+                    val legacyCtx = upgradedStore.verifyTokenContext("kdx_legacy_secret")
+                    assertNotNull(legacyCtx)
+                    assertEquals(TokenRole.FrontendClient, legacyCtx.role)
+                    assertNull(legacyCtx.boundEnvironmentId)
+                    assertFalse(legacyCtx.revoked)
+                }
+            } finally {
+                runCatching {
+                    PostgresDatabase.open(adminConfig, appCreds).use { adminDb ->
+                        adminDb.withConnection { conn ->
+                            conn.execute("""DROP SCHEMA IF EXISTS "$upgradeSchema" CASCADE""")
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    test("Role & handshake security matrix enforces /agent/v1/connect, /rpc/v1, /api/v1/auth/login, and browser cookie SQL restriction") {
+        val env = loadStage404PgEnvOrNull() ?: return@test
+        withTimeout(90.seconds) {
+            withStage404LiveServer(env) { _, tokenStore, _, handle, httpClient, baseHttp, baseWs ->
+                val envId = EnvironmentId("env-sec-matrix")
+                val frontendTok = tokenStore.createToken(label = "sec-fe", role = TokenRole.FrontendClient)
+                val agentTok = tokenStore.createToken(
+                    label = "sec-agent",
+                    role = TokenRole.EnvironmentAgent,
+                    boundEnvironmentId = envId,
+                )
+                val cliTok = tokenStore.issueShortLivedAgentCliToken(
+                    agentId = AgentId(1),
+                    environmentId = envId,
+                )
+
+                // 1. FrontendClient / AgentCli / missing / invalid token rejected on /agent/v1/connect
+                assertEquals(
+                    HttpStatusCode.Unauthorized,
+                    httpClient.get("$baseHttp$AgentConnectWebSocketPath").status,
+                )
+                assertEquals(
+                    HttpStatusCode.Unauthorized,
+                    httpClient.get("$baseHttp$AgentConnectWebSocketPath") {
+                        header(HttpHeaders.Authorization, "Bearer kdx_nonexistent")
+                    }.status,
+                )
+                assertEquals(
+                    HttpStatusCode.Forbidden,
+                    httpClient.get("$baseHttp$AgentConnectWebSocketPath") {
+                        header(HttpHeaders.Authorization, "Bearer ${frontendTok.plaintextToken}")
+                    }.status,
+                )
+                assertEquals(
+                    HttpStatusCode.Forbidden,
+                    httpClient.get("$baseHttp$AgentConnectWebSocketPath") {
+                        header(HttpHeaders.Authorization, "Bearer ${cliTok.plaintextToken}")
+                    }.status,
+                )
+
+                // 2. EnvironmentAgent token rejected with 403 on /rpc/v1, /api/v1/auth/login, /api/v1/environments
+                assertEquals(
+                    HttpStatusCode.Forbidden,
+                    httpClient.get("$baseHttp/rpc/v1?protocol=$BackendBusinessProtocol") {
+                        header(HttpHeaders.Authorization, "Bearer ${agentTok.plaintextToken}")
+                    }.status,
+                )
+                assertEquals(
+                    HttpStatusCode.Forbidden,
+                    httpClient.post("$baseHttp/api/v1/auth/login") {
+                        contentType(ContentType.Application.Json)
+                        setBody(buildJsonObject { put("token", agentTok.plaintextToken) }.toString())
+                    }.status,
+                )
+                assertEquals(
+                    HttpStatusCode.Forbidden,
+                    httpClient.get("$baseHttp/api/v1/environments") {
+                        header(HttpHeaders.Authorization, "Bearer ${agentTok.plaintextToken}")
+                    }.status,
+                )
+                assertEquals(
+                    HttpStatusCode.Forbidden,
+                    httpClient.post("$baseHttp/api/v1/environments/${envId.value}/revoke") {
+                        header(HttpHeaders.Authorization, "Bearer ${agentTok.plaintextToken}")
+                    }.status,
+                )
+
+                // 3. Browser cookie session rejects queryAgentSql & getAgentSqlSchema with BackendLocalCredentialRequired
+                val loginResp = httpClient.post("$baseHttp/api/v1/auth/login") {
+                    contentType(ContentType.Application.Json)
+                    setBody(buildJsonObject { put("token", frontendTok.plaintextToken) }.toString())
+                }
+                assertEquals(HttpStatusCode.OK, loginResp.status)
+                val cookiePair = loginResp.headers.getAll(HttpHeaders.SetCookie)!!.single().substringBefore(';')
+
+                run {
+                    val socket = httpClient.webSocketSession(
+                        urlString = "$baseWs/rpc/v1?protocol=$BackendBusinessProtocol",
+                        block = {
+                            header(HttpHeaders.Cookie, cookiePair)
+                            header(HttpHeaders.Origin, baseHttp)
+                        },
+                    )
+                    var transport: WebSocketRpcTransport? = null
+                    try {
+                        val opened = WebSocketRpcTransport(socket, currentCoroutineContext()).also { transport = it }
+                        val rawClient = object : InitializedKrpcClient(
+                            rpcClientConfig { serialization { json { serializersModule = RpcWireSerializers } } },
+                            opened,
+                        ) {}
+                        val global = RestoringRpcClient(rawClient).withService<GlobalRpc>()
+                        assertTrue(global.getSessionCatalog(includeArchived = false).isEmpty())
+                        assertFailsWith<BackendLocalCredentialRequired> {
+                            global.queryAgentSql("SELECT 1")
+                        }
+                        assertFailsWith<BackendLocalCredentialRequired> {
+                            global.getAgentSqlSchema()
+                        }
+                    } finally {
+                        withContext(NonCancellable) {
+                            transport?.shutdown()
+                            socket.close()
+                        }
+                    }
+                }
+
+                // 4. Both FrontendClient Bearer and AgentCli Bearer succeed on queryAgentSql
+                for (bearer in listOf(frontendTok.plaintextToken, cliTok.plaintextToken)) {
+                    val socket = httpClient.webSocketSession(
+                        urlString = "$baseWs/rpc/v1?protocol=$BackendBusinessProtocol",
+                        block = { header(HttpHeaders.Authorization, "Bearer $bearer") },
+                    )
+                    var transport: WebSocketRpcTransport? = null
+                    try {
+                        val opened = WebSocketRpcTransport(socket, currentCoroutineContext()).also { transport = it }
+                        val rawClient = object : InitializedKrpcClient(
+                            rpcClientConfig { serialization { json { serializersModule = RpcWireSerializers } } },
+                            opened,
+                        ) {}
+                        val global = RestoringRpcClient(rawClient).withService<GlobalRpc>()
+                        val sqlRes = global.queryAgentSql("SELECT COUNT(*) AS cnt FROM agents")
+                        assertNull(sqlRes.error, "Expected SQL query to succeed for Bearer token: $sqlRes")
+                        assertEquals("postgresql", sqlRes.engine)
+                    } finally {
+                        withContext(NonCancellable) {
+                            transport?.shutdown()
+                            socket.close()
+                        }
+                    }
+                }
+
+                // 5. Handshake rejections on /agent/v1/connect -> HandshakeRejected + zero registration
+                val baseHello = EnvironmentControlFrame.AgentHello(
+                    protocolVersion = EnvironmentControlProtocolVersion,
+                    expectedBackendInstanceId = handle.backendInstanceId,
+                    environmentId = envId,
+                    displayName = "Sec Test Host",
+                    osPlatform = OsPlatform.Linux,
+                    hostname = "sec-host",
+                    capabilities = EnvironmentCapabilities(setOf(EnvironmentCapability.Shell)),
+                )
+
+                suspend fun assertHandshakeRejected(
+                    hello: EnvironmentControlFrame.AgentHello,
+                    expectedCode: HandshakeErrorCode,
+                ) {
+                    val ws = httpClient.webSocketSession(
+                        urlString = "$baseWs$AgentConnectWebSocketPath",
+                        block = { header(HttpHeaders.Authorization, "Bearer ${agentTok.plaintextToken}") },
+                    )
+                    try {
+                        ws.sendControlFrame(hello)
+                        val reply = assertIs<EnvironmentControlFrame.HandshakeRejected>(ws.receiveControlFrame())
+                        assertEquals(expectedCode, reply.code)
+                        // Socket closes cleanly after rejection
+                        assertNull(withTimeoutOrNull(3_000L) { ws.incoming.receiveCatching().getOrNull() })
+                    } finally {
+                        runCatching { ws.close() }
+                    }
+                }
+
+                assertHandshakeRejected(
+                    hello = baseHello.copy(expectedBackendInstanceId = BackendInstanceId("wrong-backend-id")),
+                    expectedCode = HandshakeErrorCode.BACKEND_INSTANCE_MISMATCH,
+                )
+                assertHandshakeRejected(
+                    hello = baseHello.copy(environmentId = EnvironmentId("env-other-unowned")),
+                    expectedCode = HandshakeErrorCode.ENVIRONMENT_MISMATCH,
+                )
+                assertHandshakeRejected(
+                    hello = baseHello.copy(protocolVersion = 99),
+                    expectedCode = HandshakeErrorCode.UNSUPPORTED_PROTOCOL,
+                )
+
+                // Zero registration occurred from any rejected handshake!
+                assertTrue(handle.environmentHub.refreshEnvironments().isEmpty())
+                assertNull(tokenStore.getEnvironment(envId))
+            }
+        }
+    }
+
+    test("Remote dispatch enforces offline immediate failure, capability/concurrency gates, streaming chunks, AgentCliToken injection, and TerminalExitedPush") {
+        val env = loadStage404PgEnvOrNull() ?: return@test
+        val receivedTerminalExits = mutableListOf<EnvironmentTerminalExitedEvent>()
+        val terminalExitSignal = CompletableDeferred<EnvironmentTerminalExitedEvent>()
+        withTimeout(90.seconds) {
+            withStage404LiveServer(
+                env = env,
+                onTerminalExited = { ev ->
+                    receivedTerminalExits.add(ev)
+                    terminalExitSignal.complete(ev)
+                },
+            ) { _, tokenStore, _, handle, httpClient, baseHttp, baseWs ->
+                val envId = EnvironmentId("env-happy-path")
+                val frontendTok = tokenStore.createToken("happy-fe", TokenRole.FrontendClient)
+                val agentTok = tokenStore.createToken("happy-agent", TokenRole.EnvironmentAgent, envId)
+                val gateway = RemoteEnvironmentExecutionGateway(
+                    hub = handle.environmentHub,
+                    environmentId = envId,
+                    agentId = AgentId(101),
+                )
+
+                // 1. Offline dispatch fails immediately with FAILED_NOT_DISPATCHED (zero queueing!)
+                val offlineResult = gateway.execCommand(
+                    EnvironmentOperation.ExecCommand(command = "echo offline", workingDirectory = "/work"),
+                )
+                val offlineFailure = assertIs<RemoteExecutionResult.Failure>(offlineResult)
+                val offlineState = assertIs<RemoteCallState.FailedNotDispatched>(offlineFailure.state)
+                assertEquals(NotDispatchedReason.EnvironmentOffline, offlineState.reason)
+                assertFalse(offlineFailure.sideEffectsPossible)
+                assertTrue(offlineFailure.agentFacingMessage.contains("FAILED_NOT_DISPATCHED"))
+
+                // 2. Connect Agent advertising Shell/Filesystem/Directory/ContextDiscovery (no LocalMcp/Hooks)
+                val hello = EnvironmentControlFrame.AgentHello(
+                    protocolVersion = EnvironmentControlProtocolVersion,
+                    expectedBackendInstanceId = handle.backendInstanceId,
+                    environmentId = envId,
+                    displayName = "Dev Workstation",
+                    osPlatform = OsPlatform.Linux,
+                    hostname = "dev-box",
+                    capabilities = EnvironmentCapabilities(
+                        capabilities = setOf(
+                            EnvironmentCapability.Shell,
+                            EnvironmentCapability.Filesystem,
+                            EnvironmentCapability.Directory,
+                            EnvironmentCapability.ContextDiscovery,
+                        ),
+                        maxConcurrentCalls = 1,
+                    ),
+                )
+                val (agentWs, welcome) = connectAgentAndWelcome(httpClient, baseWs, agentTok.plaintextToken, hello)
+                try {
+                    assertEquals(handle.backendInstanceId, welcome.backendInstanceId)
+                    assertEquals(envId, welcome.environmentId)
+                    assertEquals(ConnectionGeneration(1L), welcome.connectionGeneration)
+
+                    // Earlier offline call was NOT queued and does NOT arrive upon connect!
+                    val unexpectedQueued = agentWs.receiveNextNonHeartbeatFrameOrNull(250L)
+                    assertNull(unexpectedQueued, "Offline call must never be queued or dispatched after connect")
+
+                    // Verify GET /api/v1/environments reports Online status + generation 1
+                    val listResp = httpClient.get("$baseHttp/api/v1/environments") {
+                        header(HttpHeaders.Authorization, "Bearer ${frontendTok.plaintextToken}")
+                    }
+                    assertEquals(HttpStatusCode.OK, listResp.status)
+                    val listed = EnvironmentControlJson.decodeFromString(
+                        ListSerializer(EnvironmentDescriptor.serializer()),
+                        listResp.bodyAsText(),
+                    )
+                    assertEquals(1, listed.size)
+                    assertEquals(envId, listed.single().environmentId)
+                    assertEquals(EnvironmentStatus.Online, listed.single().status)
+                    assertEquals(ConnectionGeneration(1L), listed.single().connectionGeneration)
+
+                    // 3. Unsupported capability -> FAILED_NOT_DISPATCHED immediately without sending frame
+                    val mcpRes = gateway.listLocalMcpServers()
+                    val mcpFail = assertIs<RemoteExecutionResult.Failure>(mcpRes)
+                    val capState = assertIs<RemoteCallState.FailedNotDispatched>(mcpFail.state)
+                    assertEquals(NotDispatchedReason.CapabilityUnsupported, capState.reason)
+                    assertFalse(mcpFail.sideEffectsPossible)
+                    assertNull(agentWs.receiveNextNonHeartbeatFrameOrNull(150L))
+
+                    // 4. Happy path ExecCommand with CallChunks + injectedEnv + ConcurrencyLimitReached gate!
+                    val collectedChunks = mutableListOf<EnvironmentControlFrame.CallChunk>()
+                    val execDeferred = async {
+                        gateway.execCommand(
+                            operation = EnvironmentOperation.ExecCommand(
+                                command = "echo hello",
+                                workingDirectory = "/repo",
+                            ),
+                            onChunk = RemoteCallChunkListener { chunk -> collectedChunks.add(chunk) },
+                        )
+                    }
+
+                    val dispatch = assertIs<EnvironmentControlFrame.DispatchCall>(
+                        agentWs.receiveNextNonHeartbeatFrame(),
+                    )
+                    assertEquals(ConnectionGeneration(1L), dispatch.generation)
+                    assertEquals(AgentId(101), dispatch.agentId)
+                    assertEquals(baseHttp, dispatch.injectedEnv["KODEX_BACKEND_URL"])
+                    assertEquals(handle.backendInstanceId.value, dispatch.injectedEnv["KODEX_BACKEND_ID"])
+                    assertEquals("101", dispatch.injectedEnv["KODEX_AGENT_ID"])
+                    val injectedToken = dispatch.injectedEnv["KODEX_BACKEND_TOKEN"]
+                    assertNotNull(injectedToken, "Expected KODEX_BACKEND_TOKEN to be injected into ExecCommand")
+
+                    // Verify concurrency limit (maxConcurrentCalls = 1) rejects 2nd concurrent call immediately!
+                    val overLimit = gateway.validateDirectory(EnvironmentOperation.ValidateDirectory("/repo"))
+                    val overLimitFail = assertIs<RemoteExecutionResult.Failure>(overLimit)
+                    val limitState = assertIs<RemoteCallState.FailedNotDispatched>(overLimitFail.state)
+                    assertEquals(NotDispatchedReason.ConcurrencyLimitReached, limitState.reason)
+                    assertFalse(overLimitFail.sideEffectsPossible)
+
+                    // Verify injected KODEX_BACKEND_TOKEN works end-to-end as an AgentCli Bearer token on /rpc/v1!
+                    run {
+                        val cliWs = httpClient.webSocketSession(
+                            urlString = "$baseWs/rpc/v1?protocol=$BackendBusinessProtocol",
+                            block = { header(HttpHeaders.Authorization, "Bearer $injectedToken") },
+                        )
+                        var transport: WebSocketRpcTransport? = null
+                        try {
+                            val opened = WebSocketRpcTransport(cliWs, currentCoroutineContext()).also { transport = it }
+                            val rawClient = object : InitializedKrpcClient(
+                                rpcClientConfig { serialization { json { serializersModule = RpcWireSerializers } } },
+                                opened,
+                            ) {}
+                            val global = RestoringRpcClient(rawClient).withService<GlobalRpc>()
+                            val sql = global.queryAgentSql("SELECT COUNT(*) FROM agents")
+                            assertNull(sql.error, "Injected AgentCliToken must be authorized for queryAgentSql: $sql")
+                        } finally {
+                            withContext(NonCancellable) {
+                                transport?.shutdown()
+                                cliWs.close()
+                            }
+                        }
+                    }
+
+                    // Stream 2 ordered chunks then send Succeeded outcome
+                    val chunk1Bytes = Base64.getEncoder().encodeToString("hello ".toByteArray())
+                    val chunk2Bytes = Base64.getEncoder().encodeToString("world\n".toByteArray())
+                    agentWs.sendControlFrame(
+                        EnvironmentControlFrame.CallChunk(
+                            callId = dispatch.callId,
+                            generation = ConnectionGeneration(1L),
+                            sequence = 0L,
+                            stream = ChunkStream.Stdout,
+                            dataBase64 = chunk1Bytes,
+                        ),
+                    )
+                    agentWs.sendControlFrame(
+                        EnvironmentControlFrame.CallChunk(
+                            callId = dispatch.callId,
+                            generation = ConnectionGeneration(1L),
+                            sequence = 1L,
+                            stream = ChunkStream.Stderr,
+                            dataBase64 = chunk2Bytes,
+                        ),
+                    )
+                    agentWs.sendControlFrame(
+                        EnvironmentControlFrame.CallResult(
+                            callId = dispatch.callId,
+                            generation = ConnectionGeneration(1L),
+                            outcome = EnvironmentCallOutcome.Succeeded(
+                                EnvironmentOperationResult.ShellOutput(
+                                    sessionId = 7,
+                                    registrationNonce = "nonce-7",
+                                    output = "hello world\n",
+                                    exitCode = 0,
+                                    running = false,
+                                    totalBytes = 12uL,
+                                ),
+                            ),
+                        ),
+                    )
+
+                    val execSuccess = assertIs<RemoteExecutionResult.Success<EnvironmentOperationResult.ShellOutput>>(
+                        execDeferred.await(),
+                    )
+                    assertEquals("hello world\n", execSuccess.value.output)
+                    assertEquals(0, execSuccess.value.exitCode)
+                    assertEquals(2, collectedChunks.size)
+                    assertEquals(ChunkStream.Stdout, collectedChunks[0].stream)
+                    assertEquals(ChunkStream.Stderr, collectedChunks[1].stream)
+
+                    // 5. Happy path ApplyPatch, ValidateDirectory, ScanEnvironmentContext
+                    val responder = launch {
+                        repeat(3) {
+                            val req = assertIs<EnvironmentControlFrame.DispatchCall>(
+                                agentWs.receiveNextNonHeartbeatFrame(),
+                            )
+                            // Non-ExecCommand operations must NOT inject AgentCliToken
+                            assertTrue(req.injectedEnv.isEmpty())
+                            val res: EnvironmentOperationResult = when (req.operation) {
+                                is EnvironmentOperation.ApplyPatch -> EnvironmentOperationResult.PatchApplied(
+                                    summary = "Updated 1 file",
+                                    affectedFiles = listOf("README.md"),
+                                )
+                                is EnvironmentOperation.ValidateDirectory -> EnvironmentOperationResult.DirectoryValidation(
+                                    valid = true,
+                                    canonicalPath = "/repo",
+                                )
+                                is EnvironmentOperation.ScanEnvironmentContext -> EnvironmentOperationResult.EnvironmentContextScanned(
+                                    canonicalWorkingDirectory = "/repo",
+                                    files = listOf(
+                                        DiscoveredContextFile(
+                                            path = "/repo/AGENTS.md",
+                                            scope = "project",
+                                            kind = "agents_md",
+                                            fingerprint = "sha256:abc",
+                                            content = "# Repo Guide",
+                                        ),
+                                    ),
+                                )
+                                else -> error("Unexpected op: ${req.operation}")
+                            }
+                            agentWs.sendControlFrame(
+                                EnvironmentControlFrame.CallResult(
+                                    callId = req.callId,
+                                    generation = ConnectionGeneration(1L),
+                                    outcome = EnvironmentCallOutcome.Succeeded(res),
+                                ),
+                            )
+                        }
+                    }
+
+                    val patchRes = assertIs<RemoteExecutionResult.Success<EnvironmentOperationResult.PatchApplied>>(
+                        gateway.applyPatch(EnvironmentOperation.ApplyPatch("/repo", "*** Begin Patch\n*** End Patch")),
+                    )
+                    assertEquals(listOf("README.md"), patchRes.value.affectedFiles)
+
+                    val dirRes = assertIs<RemoteExecutionResult.Success<EnvironmentOperationResult.DirectoryValidation>>(
+                        gateway.validateDirectory(EnvironmentOperation.ValidateDirectory("/repo")),
+                    )
+                    assertTrue(dirRes.value.valid)
+                    assertEquals("/repo", dirRes.value.canonicalPath)
+
+                    val scanRes = assertIs<RemoteExecutionResult.Success<EnvironmentOperationResult.EnvironmentContextScanned>>(
+                        gateway.scanEnvironmentContext(EnvironmentOperation.ScanEnvironmentContext("/repo")),
+                    )
+                    assertEquals(1, scanRes.value.files.size)
+                    assertEquals("/repo/AGENTS.md", scanRes.value.files.single().path)
+                    responder.join()
+
+                    // 6. TerminalExitedPush forwarding (and stale generation ignored)
+                    val flowEventDeferred = async { handle.environmentHub.terminalExitedEvents.first() }
+                    // Stale generation (2 != 1) must be dropped!
+                    agentWs.sendControlFrame(
+                        EnvironmentControlFrame.TerminalExitedPush(
+                            generation = ConnectionGeneration(2L),
+                            agentId = AgentId(101),
+                            sessionId = 999,
+                            commandName = "forged",
+                            tailOutput = "bad",
+                            exitCode = 1,
+                        ),
+                    )
+                    // Valid generation (1) must be forwarded!
+                    agentWs.sendControlFrame(
+                        EnvironmentControlFrame.TerminalExitedPush(
+                            generation = ConnectionGeneration(1L),
+                            agentId = AgentId(101),
+                            sessionId = 7,
+                            commandName = "gradle test",
+                            tailOutput = "BUILD SUCCESSFUL",
+                            exitCode = 0,
+                        ),
+                    )
+                    val fromFlow = withTimeout(5_000L) { flowEventDeferred.await() }
+                    val fromCallback = withTimeout(5_000L) { terminalExitSignal.await() }
+                    assertEquals(7, fromFlow.sessionId)
+                    assertEquals("gradle test", fromFlow.commandName)
+                    assertEquals(0, fromFlow.exitCode)
+                    assertEquals(fromFlow, fromCallback)
+                    assertEquals(1, receivedTerminalExits.size)
+                } finally {
+                    runCatching { agentWs.close() }
+                }
+            }
+        }
+    }
+
+    test("Socket drop, AgentDraining, and heartbeat timeout mid-call terminate with FAILED_DISCONNECTED_UNKNOWN_OUTCOME and zero replay") {
+        val env = loadStage404PgEnvOrNull() ?: return@test
+        withTimeout(90.seconds) {
+            withStage404LiveServer(
+                env = env,
+                hubConfig = EnvironmentHubConfig(
+                    heartbeatIntervalMillis = 120L,
+                    deadTimeoutMillis = 400L,
+                ),
+            ) { _, tokenStore, _, handle, httpClient, _, baseWs ->
+                val envId = EnvironmentId("env-disconnect")
+                val agentTok = tokenStore.createToken("disc-agent", TokenRole.EnvironmentAgent, envId)
+                val hello = EnvironmentControlFrame.AgentHello(
+                    protocolVersion = EnvironmentControlProtocolVersion,
+                    expectedBackendInstanceId = handle.backendInstanceId,
+                    environmentId = envId,
+                    displayName = "Flaky Box",
+                    osPlatform = OsPlatform.Macos,
+                    hostname = "flaky-mac",
+                    capabilities = EnvironmentCapabilities(setOf(EnvironmentCapability.Shell)),
+                )
+
+                // A. Abrupt socket drop mid-call -> FailedDisconnectedUnknownOutcome(SocketClosed), zero replay on reconnect
+                val (ws1, welcome1) = connectAgentAndWelcome(httpClient, baseWs, agentTok.plaintextToken, hello)
+                assertEquals(ConnectionGeneration(1L), welcome1.connectionGeneration)
+                val call1 = async {
+                    handle.environmentHub.dispatchCall(
+                        environmentId = envId,
+                        operation = EnvironmentOperation.ExecCommand("sleep 60", "/work"),
+                        callId = ExecutionCallId("call-socket-drop"),
+                    )
+                }
+                val dispatched1 = assertIs<EnvironmentControlFrame.DispatchCall>(ws1.receiveNextNonHeartbeatFrame())
+                assertEquals(ExecutionCallId("call-socket-drop"), dispatched1.callId)
+                ws1.close(CloseReason(CloseReason.Codes.INTERNAL_ERROR, "network drop"))
+
+                val state1 = assertIs<RemoteCallState.FailedDisconnectedUnknownOutcome>(call1.await())
+                assertEquals(ConnectionGeneration(1L), state1.generation)
+                assertEquals(DisconnectReason.SocketClosed, state1.reason)
+                assertTrue(state1.sideEffectsPossible)
+                assertTrue(state1.message.contains("side effects may have occurred", ignoreCase = true))
+
+                // B. Reconnect (G=2): verify call-socket-drop is NOT replayed, then test AgentDraining mid-call
+                val (ws2, welcome2) = connectAgentAndWelcome(httpClient, baseWs, agentTok.plaintextToken, hello)
+                try {
+                    assertEquals(ConnectionGeneration(2L), welcome2.connectionGeneration)
+                    assertNull(
+                        ws2.receiveNextNonHeartbeatFrameOrNull(200L),
+                        "Disconnected call must never be replayed upon reconnect",
+                    )
+
+                    val call2 = async {
+                        handle.environmentHub.dispatchCall(
+                            environmentId = envId,
+                            operation = EnvironmentOperation.ExecCommand("npm run build", "/work"),
+                            callId = ExecutionCallId("call-draining"),
+                        )
+                    }
+                    assertIs<EnvironmentControlFrame.DispatchCall>(ws2.receiveNextNonHeartbeatFrame())
+                    ws2.sendControlFrame(
+                        EnvironmentControlFrame.AgentDraining(
+                            generation = ConnectionGeneration(2L),
+                            reason = "SIGTERM received",
+                        ),
+                    )
+                    val state2 = assertIs<RemoteCallState.FailedDisconnectedUnknownOutcome>(call2.await())
+                    assertEquals(ConnectionGeneration(2L), state2.generation)
+                    assertEquals(DisconnectReason.AgentDraining, state2.reason)
+                    assertTrue(state2.sideEffectsPossible)
+                } finally {
+                    runCatching { ws2.close() }
+                }
+
+                // Wait briefly for G=2 cleanup before G=3
+                delay(100.milliseconds)
+
+                // C. Heartbeat timeout mid-call (deadTimeoutMillis = 400ms): Agent goes completely silent!
+                val (ws3, welcome3) = connectAgentAndWelcome(httpClient, baseWs, agentTok.plaintextToken, hello)
+                try {
+                    assertEquals(ConnectionGeneration(3L), welcome3.connectionGeneration)
+                    val call3 = async {
+                        handle.environmentHub.dispatchCall(
+                            environmentId = envId,
+                            operation = EnvironmentOperation.ExecCommand("hang-forever", "/work"),
+                            callId = ExecutionCallId("call-hb-timeout"),
+                        )
+                    }
+                    assertIs<EnvironmentControlFrame.DispatchCall>(ws3.receiveNextNonHeartbeatFrame())
+                    // Do NOT send any Heartbeat or CallResult -> watchdog fires after deadTimeoutMillis=400ms!
+                    val state3 = withTimeout(5_000L) {
+                        assertIs<RemoteCallState.FailedDisconnectedUnknownOutcome>(call3.await())
+                    }
+                    assertEquals(ConnectionGeneration(3L), state3.generation)
+                    assertEquals(DisconnectReason.HeartbeatTimeout, state3.reason)
+                    assertTrue(state3.sideEffectsPossible)
+                    assertNull(handle.environmentHub.activeGeneration(envId))
+                } finally {
+                    runCatching { ws3.close() }
+                }
+            }
+        }
+    }
+
+    test("Generation preemption closes G=1, terminates G=1 calls with GenerationSuperseded, and drops forged/late G=1 frames") {
+        val env = loadStage404PgEnvOrNull() ?: return@test
+        withTimeout(60.seconds) {
+            withStage404LiveServer(env) { _, tokenStore, _, handle, httpClient, _, baseWs ->
+                val envId = EnvironmentId("env-preempt")
+                val agentTok = tokenStore.createToken("preempt-agent", TokenRole.EnvironmentAgent, envId)
+                val hello = EnvironmentControlFrame.AgentHello(
+                    protocolVersion = EnvironmentControlProtocolVersion,
+                    expectedBackendInstanceId = handle.backendInstanceId,
+                    environmentId = envId,
+                    displayName = "Preempt Box",
+                    osPlatform = OsPlatform.Linux,
+                    hostname = "preempt-host",
+                    capabilities = EnvironmentCapabilities(setOf(EnvironmentCapability.Shell)),
+                )
+
+                val (ws1, welcome1) = connectAgentAndWelcome(httpClient, baseWs, agentTok.plaintextToken, hello)
+                val call1Id = ExecutionCallId("call-preempted-g1")
+                val call1Deferred = async {
+                    handle.environmentHub.dispatchCall(
+                        environmentId = envId,
+                        operation = EnvironmentOperation.ExecCommand("slow-cmd", "/work"),
+                        callId = call1Id,
+                    )
+                }
+                assertEquals(ConnectionGeneration(1L), welcome1.connectionGeneration)
+                assertIs<EnvironmentControlFrame.DispatchCall>(ws1.receiveNextNonHeartbeatFrame())
+
+                // Connect generation G=2 for the same environmentId -> preempts G=1 immediately!
+                val (ws2, welcome2) = connectAgentAndWelcome(httpClient, baseWs, agentTok.plaintextToken, hello)
+                try {
+                    assertEquals(ConnectionGeneration(2L), welcome2.connectionGeneration)
+
+                    // 1. In-flight call on G=1 terminates immediately with GenerationSuperseded
+                    val failed1 = withTimeout(3_000L) {
+                        assertIs<RemoteCallState.FailedDisconnectedUnknownOutcome>(call1Deferred.await())
+                    }
+                    assertEquals(ConnectionGeneration(1L), failed1.generation)
+                    assertEquals(DisconnectReason.GenerationSuperseded, failed1.reason)
+                    assertTrue(failed1.sideEffectsPossible)
+
+                    // 2. Old G=1 socket is closed by backend
+                    val oldSocketClosed = withTimeoutOrNull(3_000L) {
+                        while (true) {
+                            if (ws1.incoming.receiveCatching().isClosed) return@withTimeoutOrNull true
+                        }
+                        @Suppress("UNREACHABLE_CODE")
+                        false
+                    }
+                    assertEquals(true, oldSocketClosed, "Expected G=1 socket to be closed on preemption")
+
+                    // 3. Inject forged/late CallChunk & CallResult carrying generation=1 over G=2 -> silently dropped!
+                    ws2.sendControlFrame(
+                        EnvironmentControlFrame.CallChunk(
+                            callId = call1Id,
+                            generation = ConnectionGeneration(1L),
+                            sequence = 0L,
+                            stream = ChunkStream.Stdout,
+                            dataBase64 = Base64.getEncoder().encodeToString("forged".toByteArray()),
+                        ),
+                    )
+                    ws2.sendControlFrame(
+                        EnvironmentControlFrame.CallResult(
+                            callId = call1Id,
+                            generation = ConnectionGeneration(1L),
+                            outcome = EnvironmentCallOutcome.Succeeded(
+                                EnvironmentOperationResult.ShellOutput(
+                                    sessionId = null,
+                                    registrationNonce = null,
+                                    output = "forged success",
+                                    exitCode = 0,
+                                    running = false,
+                                ),
+                            ),
+                        ),
+                    )
+
+                    // 4. Subsequent legitimate call on G=2 succeeds cleanly, and call1Id state stays terminal!
+                    val call2Deferred = async {
+                        handle.environmentHub.dispatchCall(
+                            environmentId = envId,
+                            operation = EnvironmentOperation.ExecCommand("echo g2", "/work"),
+                            callId = ExecutionCallId("call-g2-ok"),
+                        )
+                    }
+                    val req2 = assertIs<EnvironmentControlFrame.DispatchCall>(ws2.receiveNextNonHeartbeatFrame())
+                    assertEquals(ConnectionGeneration(2L), req2.generation)
+                    ws2.sendControlFrame(
+                        EnvironmentControlFrame.CallResult(
+                            callId = req2.callId,
+                            generation = ConnectionGeneration(2L),
+                            outcome = EnvironmentCallOutcome.Succeeded(
+                                EnvironmentOperationResult.ShellOutput(
+                                    sessionId = null,
+                                    registrationNonce = null,
+                                    output = "g2 ok",
+                                    exitCode = 0,
+                                    running = false,
+                                ),
+                            ),
+                        ),
+                    )
+                    val ok2 = assertIs<RemoteCallState.Succeeded>(call2Deferred.await())
+                    assertEquals("g2 ok", assertIs<EnvironmentOperationResult.ShellOutput>(ok2.result).output)
+
+                    // Verify forged G=1 result NEVER overwrote call1Id's terminal state!
+                    val trackedState1 = assertIs<RemoteCallState.FailedDisconnectedUnknownOutcome>(
+                        handle.environmentHub.callState(call1Id),
+                    )
+                    assertEquals(DisconnectReason.GenerationSuperseded, trackedState1.reason)
+                } finally {
+                    runCatching { ws1.close() }
+                    runCatching { ws2.close() }
+                }
+            }
+        }
+    }
+
+    test("Cancelling backend caller coroutine propagates CancelCall(callId, G) to connected Agent") {
+        val env = loadStage404PgEnvOrNull() ?: return@test
+        withTimeout(60.seconds) {
+            withStage404LiveServer(env) { _, tokenStore, _, handle, httpClient, _, baseWs ->
+                val envId = EnvironmentId("env-cancel")
+                val agentTok = tokenStore.createToken("cancel-agent", TokenRole.EnvironmentAgent, envId)
+                val hello = EnvironmentControlFrame.AgentHello(
+                    protocolVersion = EnvironmentControlProtocolVersion,
+                    expectedBackendInstanceId = handle.backendInstanceId,
+                    environmentId = envId,
+                    displayName = "Cancel Box",
+                    osPlatform = OsPlatform.Linux,
+                    hostname = "cancel-host",
+                    capabilities = EnvironmentCapabilities(
+                        capabilities = setOf(EnvironmentCapability.Shell),
+                        maxConcurrentCalls = 1,
+                    ),
+                )
+                val (ws, _) = connectAgentAndWelcome(httpClient, baseWs, agentTok.plaintextToken, hello)
+                try {
+                    val callId = ExecutionCallId("call-to-cancel")
+                    val callerJob = launch {
+                        handle.environmentHub.dispatchCall(
+                            environmentId = envId,
+                            operation = EnvironmentOperation.ExecCommand("sleep 300", "/work"),
+                            callId = callId,
+                        )
+                    }
+                    val dispatch = assertIs<EnvironmentControlFrame.DispatchCall>(ws.receiveNextNonHeartbeatFrame())
+                    assertEquals(callId, dispatch.callId)
+
+                    // Cancel backend caller coroutine -> CancelCall must be sent to Agent!
+                    callerJob.cancelAndJoin()
+                    val cancelFrame = assertIs<EnvironmentControlFrame.CancelCall>(ws.receiveNextNonHeartbeatFrame())
+                    assertEquals(callId, cancelFrame.callId)
+                    assertEquals(ConnectionGeneration(1L), cancelFrame.generation)
+                    assertIs<RemoteCallState.Cancelling>(handle.environmentHub.callState(callId))
+
+                    // Agent acknowledges cancellation -> state transitions to CancelledByBackend and frees slot!
+                    ws.sendControlFrame(
+                        EnvironmentControlFrame.CallResult(
+                            callId = callId,
+                            generation = ConnectionGeneration(1L),
+                            outcome = EnvironmentCallOutcome.Cancelled("terminated process group"),
+                        ),
+                    )
+                    // Wait until state reflects CancelledByBackend
+                    withTimeout(3_000L) {
+                        while (handle.environmentHub.callState(callId) !is RemoteCallState.CancelledByBackend) {
+                            delay(20.milliseconds)
+                        }
+                    }
+                    val cancelledState = assertIs<RemoteCallState.CancelledByBackend>(
+                        handle.environmentHub.callState(callId),
+                    )
+                    assertEquals("terminated process group", cancelledState.reason)
+                } finally {
+                    runCatching { ws.close() }
+                }
+            }
+        }
+    }
+
+    test("POST /api/v1/environments/{id}/revoke disconnects active Agent, fails in-flight calls, and rejects reconnect") {
+        val env = loadStage404PgEnvOrNull() ?: return@test
+        withTimeout(60.seconds) {
+            withStage404LiveServer(env) { _, tokenStore, _, handle, httpClient, baseHttp, baseWs ->
+                val envId = EnvironmentId("env-revoke-live")
+                val frontendTok = tokenStore.createToken("rev-fe", TokenRole.FrontendClient)
+                val agentTok = tokenStore.createToken("rev-agent", TokenRole.EnvironmentAgent, envId)
+                val hello = EnvironmentControlFrame.AgentHello(
+                    protocolVersion = EnvironmentControlProtocolVersion,
+                    expectedBackendInstanceId = handle.backendInstanceId,
+                    environmentId = envId,
+                    displayName = "Revoke Box",
+                    osPlatform = OsPlatform.Windows,
+                    hostname = "win-box",
+                    capabilities = EnvironmentCapabilities(setOf(EnvironmentCapability.Shell)),
+                )
+                val (ws, _) = connectAgentAndWelcome(httpClient, baseWs, agentTok.plaintextToken, hello)
+                try {
+                    val inFlight = async {
+                        handle.environmentHub.dispatchCall(
+                            environmentId = envId,
+                            operation = EnvironmentOperation.ExecCommand("dir", "C:\\work"),
+                            callId = ExecutionCallId("call-revoked"),
+                        )
+                    }
+                    assertIs<EnvironmentControlFrame.DispatchCall>(ws.receiveNextNonHeartbeatFrame())
+
+                    // Revoke environment via authenticated HTTP API
+                    val revokeResp = httpClient.post("$baseHttp/api/v1/environments/${envId.value}/revoke") {
+                        header(HttpHeaders.Authorization, "Bearer ${frontendTok.plaintextToken}")
+                    }
+                    assertEquals(HttpStatusCode.OK, revokeResp.status)
+                    val revokeJson = Stage404Json.parseToJsonElement(revokeResp.bodyAsText()).jsonObject
+                    assertTrue(revokeJson["revoked"]!!.jsonPrimitive.boolean)
+
+                    // 1. In-flight call immediately fails with EnvironmentRevoked
+                    val failed = withTimeout(3_000L) {
+                        assertIs<RemoteCallState.FailedDisconnectedUnknownOutcome>(inFlight.await())
+                    }
+                    assertEquals(DisconnectReason.EnvironmentRevoked, failed.reason)
+                    assertTrue(failed.sideEffectsPossible)
+
+                    // 2. Active Agent socket is closed immediately
+                    val closed = withTimeoutOrNull(3_000L) {
+                        while (true) {
+                            if (ws.incoming.receiveCatching().isClosed) return@withTimeoutOrNull true
+                        }
+                        @Suppress("UNREACHABLE_CODE")
+                        false
+                    }
+                    assertEquals(true, closed, "Expected revoked Agent socket to close immediately")
+
+                    // 3. GET /api/v1/environments shows Revoked status
+                    val envListResp = httpClient.get("$baseHttp/api/v1/environments") {
+                        header(HttpHeaders.Authorization, "Bearer ${frontendTok.plaintextToken}")
+                    }
+                    val listed = EnvironmentControlJson.decodeFromString(
+                        ListSerializer(EnvironmentDescriptor.serializer()),
+                        envListResp.bodyAsText(),
+                    )
+                    assertEquals(EnvironmentStatus.Revoked, listed.single { it.environmentId == envId }.status)
+
+                    // 4. Reconnect with the old revoked token -> 401 Unauthorized
+                    assertEquals(
+                        HttpStatusCode.Unauthorized,
+                        httpClient.get("$baseHttp$AgentConnectWebSocketPath") {
+                            header(HttpHeaders.Authorization, "Bearer ${agentTok.plaintextToken}")
+                        }.status,
+                    )
+
+                    // 5. Even if a fresh EnvironmentAgent token is minted for the revoked envId -> HandshakeRejected(ENVIRONMENT_REVOKED)
+                    val freshTok = tokenStore.createToken("rev-agent-2", TokenRole.EnvironmentAgent, envId)
+                    val ws2 = httpClient.webSocketSession(
+                        urlString = "$baseWs$AgentConnectWebSocketPath",
+                        block = { header(HttpHeaders.Authorization, "Bearer ${freshTok.plaintextToken}") },
+                    )
+                    try {
+                        ws2.sendControlFrame(hello)
+                        val rejected = assertIs<EnvironmentControlFrame.HandshakeRejected>(ws2.receiveControlFrame())
+                        assertEquals(HandshakeErrorCode.ENVIRONMENT_REVOKED, rejected.code)
+                    } finally {
+                        runCatching { ws2.close() }
+                    }
+                } finally {
+                    runCatching { ws.close() }
+                }
+            }
+        }
+    }
+
+    test("Frontend /rpc/v1 disconnect does not stop Agent or in-flight calls, and single-session routing never fails over to another environment") {
+        val env = loadStage404PgEnvOrNull() ?: return@test
+        withTimeout(60.seconds) {
+            withStage404LiveServer(env) { _, tokenStore, _, handle, httpClient, _, baseWs ->
+                val envA = EnvironmentId("env-session-a")
+                val envB = EnvironmentId("env-session-b")
+                val frontendTok = tokenStore.createToken("fe-indep", TokenRole.FrontendClient)
+                val tokA = tokenStore.createToken("agent-a", TokenRole.EnvironmentAgent, envA)
+                val tokB = tokenStore.createToken("agent-b", TokenRole.EnvironmentAgent, envB)
+
+                val helloA = EnvironmentControlFrame.AgentHello(
+                    protocolVersion = EnvironmentControlProtocolVersion,
+                    expectedBackendInstanceId = handle.backendInstanceId,
+                    environmentId = envA,
+                    displayName = "Env A",
+                    osPlatform = OsPlatform.Linux,
+                    hostname = "host-a",
+                    capabilities = EnvironmentCapabilities(
+                        setOf(EnvironmentCapability.Shell, EnvironmentCapability.Directory),
+                    ),
+                )
+                val helloB = helloA.copy(
+                    environmentId = envB,
+                    displayName = "Env B",
+                    hostname = "host-b",
+                )
+
+                val (wsA, _) = connectAgentAndWelcome(httpClient, baseWs, tokA.plaintextToken, helloA)
+                val (wsB, _) = connectAgentAndWelcome(httpClient, baseWs, tokB.plaintextToken, helloB)
+                try {
+                    // Connect a Frontend /rpc/v1 client
+                    val feWs = httpClient.webSocketSession(
+                        urlString = "$baseWs/rpc/v1?protocol=$BackendBusinessProtocol",
+                        block = { header(HttpHeaders.Authorization, "Bearer ${frontendTok.plaintextToken}") },
+                    )
+                    val feTransport = WebSocketRpcTransport(feWs, currentCoroutineContext())
+                    val feClient = object : InitializedKrpcClient(
+                        rpcClientConfig { serialization { json { serializersModule = RpcWireSerializers } } },
+                        feTransport,
+                    ) {}
+                    val global = RestoringRpcClient(feClient).withService<GlobalRpc>()
+                    val sessionId = global.createSession(Path("/work/a"))
+
+                    val gatewayA = RemoteEnvironmentExecutionGateway(handle.environmentHub, envA, sessionId)
+                    val inFlightA = async {
+                        gatewayA.execCommand(EnvironmentOperation.ExecCommand("echo still-alive", "/work/a"))
+                    }
+                    val reqA = assertIs<EnvironmentControlFrame.DispatchCall>(wsA.receiveNextNonHeartbeatFrame())
+
+                    // Abruptly disconnect the Frontend /rpc/v1 WebSocket while env-A call is in flight!
+                    feTransport.shutdown()
+                    feWs.close(CloseReason(CloseReason.Codes.GOING_AWAY, "frontend closed"))
+                    delay(100.milliseconds)
+
+                    // Agent env-A MUST remain connected and complete the in-flight call!
+                    assertEquals(ConnectionGeneration(1L), handle.environmentHub.activeGeneration(envA))
+                    wsA.sendControlFrame(
+                        EnvironmentControlFrame.CallResult(
+                            callId = reqA.callId,
+                            generation = ConnectionGeneration(1L),
+                            outcome = EnvironmentCallOutcome.Succeeded(
+                                EnvironmentOperationResult.ShellOutput(
+                                    sessionId = null,
+                                    registrationNonce = null,
+                                    output = "still-alive\n",
+                                    exitCode = 0,
+                                    running = false,
+                                ),
+                            ),
+                        ),
+                    )
+                    val completedA = assertIs<RemoteExecutionResult.Success<EnvironmentOperationResult.ShellOutput>>(
+                        inFlightA.await(),
+                    )
+                    assertEquals("still-alive\n", completedA.value.output)
+
+                    // Now disconnect env-A while env-B remains ONLINE!
+                    wsA.close()
+                    withTimeout(3_000L) {
+                        while (handle.environmentHub.activeGeneration(envA) != null) {
+                            delay(20.milliseconds)
+                        }
+                    }
+                    assertEquals(ConnectionGeneration(1L), handle.environmentHub.activeGeneration(envB))
+                    assertNotEquals(envA, envB)
+
+                    // Dispatching on gatewayA MUST immediately fail with EnvironmentOffline — NEVER route to env-B or local host!
+                    val offlineDir = assertIs<RemoteExecutionResult.Failure>(
+                        gatewayA.validateDirectory(EnvironmentOperation.ValidateDirectory("/tmp")),
+                    )
+                    assertEquals(
+                        NotDispatchedReason.EnvironmentOffline,
+                        assertIs<RemoteCallState.FailedNotDispatched>(offlineDir.state).reason,
+                    )
+                    assertFalse(offlineDir.sideEffectsPossible)
+                    assertNull(
+                        wsB.receiveNextNonHeartbeatFrameOrNull(200L),
+                        "Single-session routing must NEVER fail over from offline env-A to online env-B",
+                    )
+                } finally {
+                    runCatching { wsA.close() }
+                    runCatching { wsB.close() }
+                }
+            }
+        }
+    }
+}

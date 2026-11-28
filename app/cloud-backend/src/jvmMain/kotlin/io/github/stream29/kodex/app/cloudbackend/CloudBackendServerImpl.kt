@@ -5,6 +5,13 @@ package io.github.stream29.kodex.app.cloudbackend
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.backend.BackendBusinessProtocol
+import io.github.stream29.kodex.env.protocol.AgentConnectWebSocketPath
+import io.github.stream29.kodex.env.protocol.AuthenticatedTokenContext
+import io.github.stream29.kodex.env.protocol.EnvironmentControlJson
+import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
+import io.github.stream29.kodex.env.protocol.EnvironmentId
+import io.github.stream29.kodex.env.protocol.TokenRole
+import io.github.stream29.kodex.env.protocol.validateFrontendRole
 import io.github.stream29.kodex.rpc.client.RpcWireSerializers
 import io.github.stream29.kodex.rpc.server.BackendServices
 import io.github.stream29.kodex.rpc.websocket.WebSocketRpcTransport
@@ -68,6 +75,7 @@ import kotlinx.rpc.krpc.rpcServerConfig
 import kotlinx.rpc.krpc.serialization.json.json
 import kotlinx.rpc.krpc.server.KrpcServer
 import kotlinx.serialization.ExperimentalSerializationApi
+import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -92,11 +100,23 @@ private val WireJson: Json = Json {
 }
 
 private data class AuthenticatedPrincipal(
-    val record: DeviceTokenRecord,
+    val tokenId: String,
+    val label: String?,
+    val role: TokenRole,
+    val boundEnvironmentId: EnvironmentId?,
     val viaCookie: Boolean,
-)
+    val allowAgentSql: Boolean,
+) {
+    fun toTokenContext(): AuthenticatedTokenContext = AuthenticatedTokenContext(
+        tokenId = tokenId,
+        role = role,
+        boundEnvironmentId = boundEnvironmentId,
+        revoked = false,
+    )
+}
 
 private val PrincipalKey = AttributeKey<AuthenticatedPrincipal>("KodexCloudPrincipal")
+private val AgentTokenContextKey = AttributeKey<AuthenticatedTokenContext>("KodexAgentTokenContext")
 
 public actual suspend fun <R> withCloudBackendServer(
     config: CloudBackendServerConfig,
@@ -107,10 +127,18 @@ public actual suspend fun <R> withCloudBackendServer(
     checkRedisReady: suspend () -> Boolean,
     checkRabbitMqReady: suspend () -> Boolean,
     openAiDeviceAuthGateway: OpenAiDeviceAuthGateway?,
+    environmentHub: EnvironmentConnectionHub?,
     block: suspend CoroutineScope.(CloudBackendHandle) -> R,
 ): R = coroutineScope {
     val trustedProxies = validateTransportConfig(config)
     val loadedTls = config.tls?.let(::loadPemKeyStore)
+
+    var resolvedBackendUrl = config.publicBaseUrl?.trimEnd('/').orEmpty()
+    val activeHub = environmentHub ?: EnvironmentConnectionHub(
+        tokenStore = tokenStore,
+        config = config.environmentHub,
+        backendUrlProvider = { resolvedBackendUrl },
+    )
 
     val ownedOpenAiHttpClient = if (openAiDeviceAuthGateway == null) {
         HttpClient(CIO) { followRedirects = false }
@@ -224,12 +252,30 @@ public actual suspend fun <R> withCloudBackendServer(
                 ?.trim()
             if (!bearer.isNullOrEmpty()) {
                 val record = withContext(Dispatchers.IO) { tokenStore.verifyDeviceToken(bearer) }
-                return record?.let { AuthenticatedPrincipal(it, viaCookie = false) }
+                return record?.let {
+                    AuthenticatedPrincipal(
+                        tokenId = it.tokenId,
+                        label = it.label,
+                        role = it.role,
+                        boundEnvironmentId = it.boundEnvironmentId,
+                        viaCookie = false,
+                        allowAgentSql = it.role == TokenRole.FrontendClient || it.role == TokenRole.AgentCli,
+                    )
+                }
             }
             val cookie = request.cookies[CloudSessionCookieName]
             if (!cookie.isNullOrBlank()) {
                 val record = withContext(Dispatchers.IO) { tokenStore.verifyBrowserSession(cookie) }
-                return record?.let { AuthenticatedPrincipal(it, viaCookie = true) }
+                return record?.let {
+                    AuthenticatedPrincipal(
+                        tokenId = it.tokenId,
+                        label = it.label,
+                        role = it.role,
+                        boundEnvironmentId = it.boundEnvironmentId,
+                        viaCookie = true,
+                        allowAgentSql = false,
+                    )
+                }
             }
             return null
         }
@@ -240,6 +286,13 @@ public actual suspend fun <R> withCloudBackendServer(
                 respondJson(
                     HttpStatusCode.Unauthorized,
                     buildJsonObject { put("error", "Authentication required.") }.toString(),
+                )
+                return null
+            }
+            if (!validateFrontendRole(principal.toTokenContext(), allowAgentSql = true)) {
+                respondJson(
+                    HttpStatusCode.Forbidden,
+                    buildJsonObject { put("error", "Token role ${principal.role} is not permitted on frontend APIs.") }.toString(),
                 )
                 return null
             }
@@ -257,6 +310,7 @@ public actual suspend fun <R> withCloudBackendServer(
         }
 
         suspend fun DefaultWebSocketServerSession.serveKrpc() {
+            val principal = call.attributes[PrincipalKey]
             val transport = WebSocketRpcTransport(this, coroutineContext)
             try {
                 val admitted = connectionsMutex.withLock {
@@ -276,7 +330,7 @@ public actual suspend fun <R> withCloudBackendServer(
                     },
                     transport,
                 ) {}
-                services.register(rpcServer, allowAgentSql = true)
+                services.register(rpcServer, allowAgentSql = principal.allowAgentSql)
                 transport.awaitClosed()
             } finally {
                 withContext(NonCancellable) {
@@ -290,7 +344,48 @@ public actual suspend fun <R> withCloudBackendServer(
         }
 
         intercept(ApplicationCallPipeline.Plugins) {
-            if (call.request.path() != "/rpc/v1") return@intercept
+            val requestPath = call.request.path()
+            if (requestPath == AgentConnectWebSocketPath) {
+                val bearer = call.request.headers.getAll(HttpHeaders.Authorization)
+                    ?.singleOrNull()
+                    ?.takeIf { it.startsWith("Bearer ") }
+                    ?.removePrefix("Bearer ")
+                    ?.trim()
+                if (bearer.isNullOrEmpty()) {
+                    call.response.header(HttpHeaders.CacheControl, "no-store")
+                    call.respondJson(
+                        HttpStatusCode.Unauthorized,
+                        buildJsonObject { put("error", "EnvironmentAgent Bearer token is required.") }.toString(),
+                    )
+                    finish()
+                    return@intercept
+                }
+                val tokenContext = withContext(Dispatchers.IO) { tokenStore.verifyTokenContext(bearer) }
+                if (tokenContext == null || tokenContext.revoked) {
+                    call.response.header(HttpHeaders.CacheControl, "no-store")
+                    call.respondJson(
+                        HttpStatusCode.Unauthorized,
+                        buildJsonObject { put("error", "Invalid or revoked EnvironmentAgent token.") }.toString(),
+                    )
+                    finish()
+                    return@intercept
+                }
+                if (tokenContext.role != TokenRole.EnvironmentAgent) {
+                    call.response.header(HttpHeaders.CacheControl, "no-store")
+                    call.respondJson(
+                        HttpStatusCode.Forbidden,
+                        buildJsonObject {
+                            put("error", "Token role ${tokenContext.role} is forbidden on $AgentConnectWebSocketPath.")
+                        }.toString(),
+                    )
+                    finish()
+                    return@intercept
+                }
+                call.attributes.put(AgentTokenContextKey, tokenContext)
+                return@intercept
+            }
+
+            if (requestPath != "/rpc/v1") return@intercept
 
             val queryProtocol = call.request.queryParameters["protocol"]
             val headerProtocol = call.request.headers.getAll("X-Kodex-Protocol")?.singleOrNull()
@@ -317,8 +412,8 @@ public actual suspend fun <R> withCloudBackendServer(
                 ?.removePrefix("Bearer ")
                 ?.trim()
             if (!bearer.isNullOrEmpty()) {
-                val record = withContext(Dispatchers.IO) { tokenStore.verifyDeviceToken(bearer) }
-                if (record == null) {
+                val tokenContext = withContext(Dispatchers.IO) { tokenStore.verifyTokenContext(bearer) }
+                if (tokenContext == null || tokenContext.revoked) {
                     call.response.header(HttpHeaders.CacheControl, "no-store")
                     call.respondJson(
                         HttpStatusCode.Unauthorized,
@@ -327,7 +422,28 @@ public actual suspend fun <R> withCloudBackendServer(
                     finish()
                     return@intercept
                 }
-                call.attributes.put(PrincipalKey, AuthenticatedPrincipal(record, viaCookie = false))
+                if (!validateFrontendRole(tokenContext, allowAgentSql = true)) {
+                    call.response.header(HttpHeaders.CacheControl, "no-store")
+                    call.respondJson(
+                        HttpStatusCode.Forbidden,
+                        buildJsonObject {
+                            put("error", "Token role ${tokenContext.role} is forbidden on /rpc/v1.")
+                        }.toString(),
+                    )
+                    finish()
+                    return@intercept
+                }
+                call.attributes.put(
+                    PrincipalKey,
+                    AuthenticatedPrincipal(
+                        tokenId = tokenContext.tokenId,
+                        label = null,
+                        role = tokenContext.role,
+                        boundEnvironmentId = tokenContext.boundEnvironmentId,
+                        viaCookie = false,
+                        allowAgentSql = true,
+                    ),
+                )
                 return@intercept
             }
 
@@ -355,7 +471,26 @@ public actual suspend fun <R> withCloudBackendServer(
                     finish()
                     return@intercept
                 }
-                call.attributes.put(PrincipalKey, AuthenticatedPrincipal(record, viaCookie = true))
+                if (record.role == TokenRole.EnvironmentAgent) {
+                    call.response.header(HttpHeaders.CacheControl, "no-store")
+                    call.respondJson(
+                        HttpStatusCode.Forbidden,
+                        buildJsonObject { put("error", "EnvironmentAgent tokens are forbidden on /rpc/v1.") }.toString(),
+                    )
+                    finish()
+                    return@intercept
+                }
+                call.attributes.put(
+                    PrincipalKey,
+                    AuthenticatedPrincipal(
+                        tokenId = record.tokenId,
+                        label = record.label,
+                        role = record.role,
+                        boundEnvironmentId = record.boundEnvironmentId,
+                        viaCookie = true,
+                        allowAgentSql = false,
+                    ),
+                )
                 return@intercept
             }
 
@@ -375,6 +510,7 @@ public actual suspend fun <R> withCloudBackendServer(
                     buildJsonObject {
                         put("status", "ok")
                         put("business_protocol", BackendBusinessProtocol)
+                        put("backend_instance_id", activeHub.backendInstanceId.value)
                     }.toString(),
                 )
             }
@@ -405,12 +541,20 @@ public actual suspend fun <R> withCloudBackendServer(
             get("/api/v1/auth/session") {
                 call.response.header(HttpHeaders.CacheControl, "no-store")
                 val principal = call.authenticateRequest()
+                if (principal != null && principal.role == TokenRole.EnvironmentAgent) {
+                    call.respondJson(
+                        HttpStatusCode.Forbidden,
+                        buildJsonObject { put("error", "EnvironmentAgent tokens are forbidden on frontend endpoints.") }.toString(),
+                    )
+                    return@get
+                }
                 val payload = if (principal != null) {
                     CloudSessionAuthInfo(
                         authenticated = true,
                         businessProtocol = BackendBusinessProtocol,
                         workingDirectory = config.workingDirectory,
-                        tokenLabel = principal.record.label,
+                        tokenLabel = principal.label,
+                        backendInstanceId = activeHub.backendInstanceId.value,
                     )
                 } else {
                     CloudSessionAuthInfo(
@@ -418,6 +562,7 @@ public actual suspend fun <R> withCloudBackendServer(
                         businessProtocol = BackendBusinessProtocol,
                         workingDirectory = null,
                         tokenLabel = null,
+                        backendInstanceId = null,
                     )
                 }
                 call.respondJson(HttpStatusCode.OK, WireJson.encodeToString(CloudSessionAuthInfo.serializer(), payload))
@@ -442,6 +587,15 @@ public actual suspend fun <R> withCloudBackendServer(
                     )
                     return@post
                 }
+                if (record.role != TokenRole.FrontendClient) {
+                    call.respondJson(
+                        HttpStatusCode.Forbidden,
+                        buildJsonObject {
+                            put("error", "Token role ${record.role} is not permitted for browser login.")
+                        }.toString(),
+                    )
+                    return@post
+                }
                 val sessionId = withContext(Dispatchers.IO) {
                     tokenStore.createBrowserSession(record.tokenId, config.sessionTtlSeconds)
                 }
@@ -462,6 +616,7 @@ public actual suspend fun <R> withCloudBackendServer(
                     businessProtocol = BackendBusinessProtocol,
                     workingDirectory = config.workingDirectory,
                     tokenLabel = record.label,
+                    backendInstanceId = activeHub.backendInstanceId.value,
                 )
                 call.respondJson(HttpStatusCode.OK, WireJson.encodeToString(CloudSessionAuthInfo.serializer(), payload))
             }
@@ -601,9 +756,52 @@ public actual suspend fun <R> withCloudBackendServer(
                 }
             }
 
+            get("/api/v1/environments") {
+                call.response.header(HttpHeaders.CacheControl, "no-store")
+                val effectiveOrigin = resolveEffectiveOrigin(call, config, trustedProxies)
+                if (call.requireAuthenticatedApi(effectiveOrigin) == null) return@get
+                val descriptors = withContext(Dispatchers.IO) { activeHub.refreshEnvironments() }
+                call.respondJson(
+                    HttpStatusCode.OK,
+                    EnvironmentControlJson.encodeToString(
+                        ListSerializer(EnvironmentDescriptor.serializer()),
+                        descriptors,
+                    ),
+                )
+            }
+
+            post("/api/v1/environments/{id}/revoke") {
+                call.response.header(HttpHeaders.CacheControl, "no-store")
+                val effectiveOrigin = resolveEffectiveOrigin(call, config, trustedProxies)
+                if (call.requireAuthenticatedApi(effectiveOrigin) == null) return@post
+                val rawId = call.parameters["id"]?.trim()
+                if (rawId.isNullOrEmpty()) {
+                    call.respondJson(
+                        HttpStatusCode.BadRequest,
+                        buildJsonObject { put("error", "Environment ID is required.") }.toString(),
+                    )
+                    return@post
+                }
+                val revoked = activeHub.revokeEnvironment(EnvironmentId(rawId))
+                call.respondJson(
+                    HttpStatusCode.OK,
+                    buildJsonObject {
+                        put("environment_id", rawId)
+                        put("revoked", revoked)
+                    }.toString(),
+                )
+            }
+
             route("/rpc/v1") {
                 webSocket {
                     serveKrpc()
+                }
+            }
+
+            route(AgentConnectWebSocketPath) {
+                webSocket {
+                    val tokenContext = call.attributes[AgentTokenContextKey]
+                    activeHub.handleAgentWebSocket(this, tokenContext)
                 }
             }
 
@@ -635,7 +833,18 @@ public actual suspend fun <R> withCloudBackendServer(
     try {
         engine.startSuspend(wait = false)
         val boundPort = engine.engine.resolvedConnectors().single().port
-        block(CloudBackendHandle(boundPort = boundPort, isTls = loadedTls != null))
+        if (resolvedBackendUrl.isEmpty()) {
+            val scheme = if (loadedTls != null) "https" else "http"
+            resolvedBackendUrl = "$scheme://${config.host}:$boundPort"
+        }
+        block(
+            CloudBackendHandle(
+                boundPort = boundPort,
+                isTls = loadedTls != null,
+                backendInstanceId = activeHub.backendInstanceId,
+                environmentHub = activeHub,
+            ),
+        )
     } catch (failure: Throwable) {
         primaryError = failure
         throw failure
@@ -647,7 +856,11 @@ public actual suspend fun <R> withCloudBackendServer(
                     activeTransports.toList()
                 }
                 try {
-                    coroutineScope { toClose.map { async { it.shutdown() } }.awaitAll() }
+                    coroutineScope {
+                        val rpcClosers = toClose.map { async { it.shutdown() } }
+                        val hubCloser = async { activeHub.closeAll() }
+                        (rpcClosers + hubCloser).awaitAll()
+                    }
                 } finally {
                     try {
                         engine.stopSuspend(gracePeriodMillis = 200, timeoutMillis = 2_000)
@@ -665,6 +878,7 @@ public actual suspend fun <R> withCloudBackendServer(
 private fun isStaticWebPath(path: String): Boolean =
     !path.startsWith("/api/") &&
         !path.startsWith("/rpc/") &&
+        !path.startsWith("/agent/") &&
         !path.startsWith("/oauth/") &&
         path != "/healthz" &&
         path != "/readyz"

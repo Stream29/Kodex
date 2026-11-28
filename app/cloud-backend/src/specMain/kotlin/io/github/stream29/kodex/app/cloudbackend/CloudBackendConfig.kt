@@ -2,6 +2,13 @@
 
 package io.github.stream29.kodex.app.cloudbackend
 
+import io.github.stream29.kodex.env.protocol.BackendInstanceId
+import io.github.stream29.kodex.env.protocol.DefaultEnvironmentDeadTimeoutMillis
+import io.github.stream29.kodex.env.protocol.DefaultEnvironmentHeartbeatIntervalMillis
+import io.github.stream29.kodex.env.protocol.EnvironmentCapabilities
+import io.github.stream29.kodex.env.protocol.EnvironmentId
+import io.github.stream29.kodex.env.protocol.OsPlatform
+import io.github.stream29.kodex.env.protocol.TokenRole
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlin.time.Instant
@@ -48,6 +55,25 @@ public data class CloudOAuthOpenAiConfig(
     }
 }
 
+/** Heartbeat and liveness watchdog configuration for Environment Agent WebSocket connections. */
+public data class EnvironmentHubConfig(
+    public val heartbeatIntervalMillis: Long = DefaultEnvironmentHeartbeatIntervalMillis,
+    public val deadTimeoutMillis: Long = DefaultEnvironmentDeadTimeoutMillis,
+    public val agentCliTokenTtlSeconds: Long = DefaultAgentCliTokenTtlSeconds,
+) {
+    init {
+        require(heartbeatIntervalMillis > 0L) { "heartbeatIntervalMillis must be positive: $heartbeatIntervalMillis" }
+        require(deadTimeoutMillis > heartbeatIntervalMillis) {
+            "deadTimeoutMillis ($deadTimeoutMillis) must be greater than heartbeatIntervalMillis ($heartbeatIntervalMillis)"
+        }
+        require(agentCliTokenTtlSeconds > 0L) { "agentCliTokenTtlSeconds must be positive: $agentCliTokenTtlSeconds" }
+    }
+
+    public companion object {
+        public const val DefaultAgentCliTokenTtlSeconds: Long = 15L * 60L
+    }
+}
+
 /** Server transport, static hosting, and session configuration for [withCloudBackendServer]. */
 public data class CloudBackendServerConfig(
     public val host: String = "127.0.0.1",
@@ -60,6 +86,7 @@ public data class CloudBackendServerConfig(
     public val workingDirectory: String,
     public val sessionTtlSeconds: Long = DefaultBrowserSessionTtlSeconds,
     public val openAiOAuth: CloudOAuthOpenAiConfig = CloudOAuthOpenAiConfig(),
+    public val environmentHub: EnvironmentHubConfig = EnvironmentHubConfig(),
 ) {
     init {
         require(host.isNotBlank()) { "Bind host must not be blank." }
@@ -80,10 +107,25 @@ public data class CloudBackendServerConfig(
 public data class DeviceTokenRecord(
     @SerialName("token_id") public val tokenId: String,
     public val label: String,
+    public val role: TokenRole = TokenRole.FrontendClient,
+    @SerialName("bound_environment_id") public val boundEnvironmentId: EnvironmentId? = null,
     @SerialName("created_at") public val createdAt: Instant,
     @SerialName("expires_at") public val expiresAt: Instant? = null,
     @SerialName("revoked_at") public val revokedAt: Instant? = null,
     @SerialName("last_used_at") public val lastUsedAt: Instant? = null,
+)
+
+/** Persisted metadata for one registered execution environment in `cloud_environments`. */
+@Serializable
+public data class PersistedEnvironmentRecord(
+    @SerialName("environment_id") public val environmentId: EnvironmentId,
+    @SerialName("display_name") public val displayName: String,
+    @SerialName("os_platform") public val osPlatform: OsPlatform,
+    public val hostname: String,
+    public val capabilities: EnvironmentCapabilities,
+    @SerialName("revoked_at") public val revokedAt: Instant? = null,
+    @SerialName("last_heartbeat_at") public val lastHeartbeatAt: Instant? = null,
+    @SerialName("created_at") public val createdAt: Instant,
 )
 
 /** One-time issuance response carrying [plaintextToken] (redacted in [toString]). */
@@ -102,6 +144,7 @@ public data class CloudSessionAuthInfo(
     @SerialName("business_protocol") public val businessProtocol: String,
     @SerialName("working_directory") public val workingDirectory: String? = null,
     @SerialName("token_label") public val tokenLabel: String? = null,
+    @SerialName("backend_instance_id") public val backendInstanceId: String? = null,
 )
 
 /** Response payload for `POST /api/v1/oauth/openai/probe`. */
@@ -132,4 +175,6 @@ public data class OpenAiDeviceAuthPollResponse(
 public data class CloudBackendHandle(
     public val boundPort: Int,
     public val isTls: Boolean,
+    public val backendInstanceId: BackendInstanceId,
+    public val environmentHub: EnvironmentConnectionHub,
 )

@@ -4,8 +4,15 @@
 package io.github.stream29.kodex.app.cloudbackend
 
 import io.github.stream29.kodex.agentsession.contract.KodexAgentDependencies
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.postgres.DefaultSessionEnvironmentId
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
+import io.github.stream29.kodex.env.protocol.AuthenticatedTokenContext
+import io.github.stream29.kodex.env.protocol.BackendInstanceId
+import io.github.stream29.kodex.env.protocol.EnvironmentCapabilities
+import io.github.stream29.kodex.env.protocol.EnvironmentId
+import io.github.stream29.kodex.env.protocol.OsPlatform
+import io.github.stream29.kodex.env.protocol.TokenRole
 import io.github.stream29.kodex.rpc.models.OAuthTarget
 import io.github.stream29.kodex.rpc.server.BackendPersistence
 import io.github.stream29.kodex.rpc.server.BackendServices
@@ -16,9 +23,14 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
 import kotlin.time.Clock
+import kotlin.time.Duration
+import kotlin.time.Duration.Companion.minutes
 import kotlin.time.Instant
 
-/** Idempotently ensures `cloud_device_tokens` and `cloud_browser_sessions` tables exist in PostgreSQL. */
+/**
+ * Idempotently ensures `cloud_backend_metadata`, `cloud_environments`, `cloud_device_tokens`,
+ * and `cloud_browser_sessions` tables (including role/environment columns) exist in PostgreSQL.
+ */
 public expect fun ensureCloudAuthSchema(database: PostgresDatabase): Unit
 
 /**
@@ -27,15 +39,76 @@ public expect fun ensureCloudAuthSchema(database: PostgresDatabase): Unit
  */
 public expect fun ensureKodexCloudPostgresSchema(database: PostgresDatabase): Unit
 
-/** PostgreSQL-backed store for device tokens and browser cookie sessions (SHA-256 hashes only). */
+/**
+ * PostgreSQL-backed store for backend instance identity, role-scoped device tokens, browser
+ * cookie sessions (SHA-256 hashes only), and registered execution environments.
+ */
 public expect class PostgresDeviceTokenStore(
     database: PostgresDatabase,
     clock: Clock = Clock.System,
 ) {
-    public fun createToken(label: String, expiresAt: Instant? = null): IssuedDeviceToken
+    /** Returns the immutable UUIDv4 [BackendInstanceId] persisted in `cloud_backend_metadata`. */
+    public fun getBackendInstanceId(): BackendInstanceId
+
+    public fun createToken(
+        label: String,
+        role: TokenRole = TokenRole.FrontendClient,
+        boundEnvironmentId: EnvironmentId? = null,
+        expiresAt: Instant? = null,
+    ): IssuedDeviceToken
+
     public fun listTokens(): List<DeviceTokenRecord>
     public fun revokeToken(tokenId: String): Boolean
     public fun verifyDeviceToken(plaintextToken: String): DeviceTokenRecord?
+
+    /**
+     * Verifies [rawToken] and returns its role-scoped [AuthenticatedTokenContext].
+     *
+     * Returns `null` when unknown or expired; returns a context with `revoked = true` when the
+     * token exists and has been revoked.
+     */
+    public fun verifyTokenContext(rawToken: String): AuthenticatedTokenContext?
+
+    /**
+     * Issues a short-lived [TokenRole.AgentCli] token bound to [environmentId] for injection into
+     * remote Agent PTY environments.
+     */
+    public fun issueShortLivedAgentCliToken(
+        agentId: AgentId,
+        environmentId: EnvironmentId,
+        ttl: Duration = 15.minutes,
+    ): IssuedDeviceToken
+
+    /** Inserts or updates environment registration metadata in `cloud_environments`. */
+    public fun upsertEnvironment(
+        environmentId: EnvironmentId,
+        displayName: String,
+        osPlatform: OsPlatform,
+        hostname: String,
+        capabilities: EnvironmentCapabilities,
+    ): PersistedEnvironmentRecord
+
+    /** Updates `last_heartbeat_at` for [environmentId] in `cloud_environments`. */
+    public fun updateEnvironmentHeartbeat(
+        environmentId: EnvironmentId,
+        heartbeatAt: Instant? = null,
+    ): Boolean
+
+    /** Returns whether [environmentId] has been revoked in `cloud_environments`. */
+    public fun isEnvironmentRevoked(environmentId: EnvironmentId): Boolean
+
+    /** Lists all persisted execution environment records from `cloud_environments`. */
+    public fun listEnvironments(): List<PersistedEnvironmentRecord>
+
+    /** Loads a single persisted execution environment record, or `null` if unregistered. */
+    public fun getEnvironment(environmentId: EnvironmentId): PersistedEnvironmentRecord?
+
+    /**
+     * Marks [environmentId] as revoked in `cloud_environments` and revokes all tokens bound to
+     * [environmentId].
+     */
+    public fun revokeEnvironment(environmentId: EnvironmentId): Boolean
+
     public fun createBrowserSession(tokenId: String, ttlSeconds: Long): String
     public fun verifyBrowserSession(sessionId: String): DeviceTokenRecord?
     public fun revokeBrowserSession(sessionId: String): Boolean
@@ -80,8 +153,9 @@ public expect class CloudOAuthCallbackHub() {
 
 /**
  * Starts the Ktor Netty Cloud Backend server serving static pre-compressed Wasm assets,
- * health/readiness probes, device-token / cookie authentication, same-origin kRPC WebSocket
- * (`/rpc/v1`), and Cloud OAuth endpoints, and stops it cleanly when [block] completes.
+ * health/readiness probes, role-scoped device-token / cookie authentication, same-origin kRPC
+ * WebSocket (`/rpc/v1`), Environment Agent execution control WebSocket (`/agent/v1/connect`),
+ * environment management APIs, and Cloud OAuth endpoints, and stops it cleanly when [block] completes.
  */
 public expect suspend fun <R> withCloudBackendServer(
     config: CloudBackendServerConfig,
@@ -92,5 +166,6 @@ public expect suspend fun <R> withCloudBackendServer(
     checkRedisReady: suspend () -> Boolean,
     checkRabbitMqReady: suspend () -> Boolean,
     openAiDeviceAuthGateway: OpenAiDeviceAuthGateway? = null,
+    environmentHub: EnvironmentConnectionHub? = null,
     block: suspend CoroutineScope.(CloudBackendHandle) -> R,
 ): R

@@ -169,6 +169,7 @@ abstract class MergeServiceFilesTask : DefaultTask() {
 kotlin {
     sourceSets {
         named("specMain").dependencies {
+            api(project(":env-control-protocol"))
             api(project(":rpc-server"))
             api(project(":agent-storage-postgres"))
             api(project(":agent-session-postgres"))
@@ -221,6 +222,7 @@ kotlin {
         }
         jvmTest.dependencies {
             implementation(project(":agent-session-test"))
+            implementation(project(":app-client-agent"))
             implementation(project(":openai-client-test"))
             implementation(project(":rpc-in-memory"))
             implementation(libs.kotlinx.coroutines.test)
