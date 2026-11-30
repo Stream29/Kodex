@@ -10,6 +10,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCreatedEvent
 import io.github.stream29.kodex.agentstorage.contract.ext.initialize
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAtOrNull
+import io.github.stream29.kodex.env.protocol.BuiltInLocalEnvironmentIdValue
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.ModelInfo
 import io.github.stream29.kodex.rpc.models.DirectoryQuery
@@ -55,7 +56,7 @@ internal class BackendSubagentSpawner(
             directoryOverride = request.workingDirectory,
             models = models,
             resolveDirectory = { value, mustBeAbsolute ->
-                if (sessionEnvId != null) {
+                if (sessionEnvId != null && sessionEnvId != BuiltInLocalEnvironmentIdValue) {
                     val remoteResult = validateEnvironmentDirectory(
                         sessionEnvId,
                         DirectoryQuery(

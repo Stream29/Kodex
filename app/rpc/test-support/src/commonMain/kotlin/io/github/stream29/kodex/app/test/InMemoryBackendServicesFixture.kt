@@ -18,16 +18,21 @@ import io.github.stream29.kodex.agentsession.contract.KodexSessionEntry
 import io.github.stream29.kodex.agentsession.contract.KodexSessionRepository
 import io.github.stream29.kodex.agentsession.contract.StoredAgent
 import io.github.stream29.kodex.agentsession.inmemory.InMemoryKodexSessionRepository
+import io.github.stream29.kodex.agentsession.inmemory.InMemorySessionGroupKey
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
 import io.github.stream29.kodex.agentstorage.contract.getCommitExact
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAtOrNull
+import io.github.stream29.kodex.env.protocol.BuiltInLocalEnvironmentIdValue
 import io.github.stream29.kodex.openai.client.contract.OpenAiAuthStore
 import io.github.stream29.kodex.openai.client.contract.OpenAiClient as ModelClient
 import io.github.stream29.kodex.openai.client.contract.OpenAiLoginClient as LoginClient
 import io.github.stream29.kodex.rpc.models.BackendSettings
+import io.github.stream29.kodex.rpc.models.DirectoryQuery
+import io.github.stream29.kodex.rpc.models.DirectoryQueryFailure
+import io.github.stream29.kodex.rpc.models.DirectoryValidationResult
 import io.github.stream29.kodex.rpc.models.Notification
 import io.github.stream29.kodex.rpc.server.BackendAgentSqlService
 import io.github.stream29.kodex.rpc.server.BackendPersistence
@@ -205,7 +210,7 @@ private class TestInMemoryBackendPersistence(
     override val scheduleRepository: ScheduleRepository = schedules
 
     private val groupsNonceFlow = MutableStateFlow(1L)
-    private val perGroupNonces = MutableStateFlow<Map<String?, Long>>(emptyMap())
+    private val perGroupNonces = MutableStateFlow<Map<InMemorySessionGroupKey, Long>>(emptyMap())
 
     private val sessions: InMemoryKodexSessionRepository = persistenceScope.InMemoryKodexSessionRepository(
         dependencies = dependencies,
@@ -219,12 +224,12 @@ private class TestInMemoryBackendPersistence(
             }
             broker.publishNotification(signal)
         },
-        onSessionGroupsChanged = { affectedCwds ->
+        onSessionGroupsChanged = { affectedGroups ->
             groupsNonceFlow.update { it + 1L }
             perGroupNonces.update { current ->
                 val updated = current.toMutableMap()
-                for (cwd in affectedCwds) {
-                    updated[cwd] = (updated[cwd] ?: 0L) + 1L
+                for (group in affectedGroups) {
+                    updated[group] = (updated[group] ?: 0L) + 1L
                 }
                 updated
             }
@@ -267,11 +272,12 @@ private class TestInMemoryBackendPersistence(
 
     override val sessionGroupsNonce: Flow<Long> = groupsNonceFlow.asStateFlow()
 
-    override fun sessionGroupNonce(cwd: String?): Flow<Long> = flow {
+    override fun sessionGroupNonce(cwd: String?, environmentId: String): Flow<Long> = flow {
+        val normalizedEnv = environmentId.trim().ifEmpty { BuiltInLocalEnvironmentIdValue }
+        val key = InMemorySessionGroupKey(normalizedEnv, cwd)
         var last: Long? = null
-        combine(groupsNonceFlow, perGroupNonces) { global, map ->
-            (map[cwd] ?: 0L) + global
-        }.collect { value ->
+        perGroupNonces.collect { map ->
+            val value = map[key] ?: 0L
             if (value != last) {
                 last = value
                 emit(value)
@@ -282,24 +288,28 @@ private class TestInMemoryBackendPersistence(
     override suspend fun listSessionGroups(): List<BackendSessionGroupSummary> {
         ensureAdmission()
         val entries = sessions.listEntries(includeArchived = true)
-        val grouped = linkedMapOf<String?, MutableList<KodexSessionEntry>>()
+        val grouped = linkedMapOf<InMemorySessionGroupKey, MutableList<KodexSessionEntry>>()
         for (entry in entries) {
             val storage = sessions.storageOrNull(entry.rootAgentId)
             val latest = storage?.latestIndex() ?: -1
             val cwd = if (latest >= 0) storage?.getSettingsAtOrNull(latest)?.cwd?.toString() else null
-            grouped.getOrPut(cwd) { mutableListOf() }.add(entry)
+            val envId = entry.environmentId?.trim()?.takeIf(String::isNotEmpty) ?: BuiltInLocalEnvironmentIdValue
+            grouped.getOrPut(InMemorySessionGroupKey(envId, cwd)) { mutableListOf() }.add(entry)
         }
         val nonces = perGroupNonces.value
-        return grouped.entries.map { (cwd, groupEntries) ->
+        return grouped.entries.map { (groupKey, groupEntries) ->
             BackendSessionGroupSummary(
-                cwd = cwd,
-                groupNonce = nonces[cwd] ?: 0L,
+                cwd = groupKey.cwd,
+                groupNonce = nonces[groupKey] ?: 0L,
                 latestUpdatedAt = groupEntries.mapNotNull { it.lastActivityAt }.maxOrNull(),
                 hasRunning = groupEntries.any { it.running },
                 hasUnarchived = groupEntries.any { !it.archived },
+                environmentId = groupKey.environmentId,
             )
         }.sortedWith(
-            compareByDescending<BackendSessionGroupSummary> { it.latestUpdatedAt }
+            compareBy<BackendSessionGroupSummary> { it.cwd == null }
+                .thenByDescending { it.latestUpdatedAt }
+                .thenBy { it.environmentId }
                 .thenBy { it.cwd ?: "" },
         )
     }
@@ -308,9 +318,14 @@ private class TestInMemoryBackendPersistence(
         cwd: String?,
         includeArchived: Boolean,
         limit: Int?,
+        environmentId: String,
     ): BackendSessionGroupPage {
         ensureAdmission()
+        val normalizedEnv = environmentId.trim().ifEmpty { BuiltInLocalEnvironmentIdValue }
+        val groupKey = InMemorySessionGroupKey(normalizedEnv, cwd)
         val entries = sessions.listEntries(includeArchived = includeArchived).filter { entry ->
+            val entryEnv = entry.environmentId?.trim()?.takeIf(String::isNotEmpty) ?: BuiltInLocalEnvironmentIdValue
+            if (entryEnv != normalizedEnv) return@filter false
             val storage = sessions.storageOrNull(entry.rootAgentId)
             val latest = storage?.latestIndex() ?: -1
             val entryCwd = if (latest >= 0) storage?.getSettingsAtOrNull(latest)?.cwd?.toString() else null
@@ -322,9 +337,10 @@ private class TestInMemoryBackendPersistence(
         val shown = if (limit != null && limit >= 0) entries.take(limit) else entries
         val hidden = (entries.size - shown.size).coerceAtLeast(0)
         return BackendSessionGroupPage(
-            groupNonce = perGroupNonces.value[cwd] ?: 0L,
+            groupNonce = perGroupNonces.value[groupKey] ?: 0L,
             entries = shown,
             hiddenCount = hidden,
+            environmentId = normalizedEnv,
         )
     }
 
@@ -457,6 +473,29 @@ private class TestInMemoryBackendPersistence(
         scheduleRunnerJob?.join()
         awaitDeadlineRunnerJob?.join()
         sessions.closeAllSessions()
+    }
+
+    override suspend fun validateEnvironmentDirectory(
+        environmentId: String,
+        query: DirectoryQuery,
+    ): DirectoryValidationResult? {
+        ensureAdmission()
+        val norm = environmentId.trim().ifEmpty { BuiltInLocalEnvironmentIdValue }
+        if (norm == BuiltInLocalEnvironmentIdValue) return null
+        if (norm.endsWith("-offline")) {
+            return DirectoryValidationResult.Failure(DirectoryQueryFailure.FileSystem)
+        }
+        val raw = query.path.trim()
+        if (raw.isEmpty() || '\u0000' in raw) {
+            return DirectoryValidationResult.Failure(DirectoryQueryFailure.InvalidPath)
+        }
+        val resolved = when {
+            raw == "~" -> "/home/$norm"
+            raw.startsWith("~/") -> "/home/$norm/${raw.removePrefix("~/")}"
+            raw == "." -> query.launchBaseDirectory.trim().ifEmpty { "/home/$norm" }
+            else -> raw
+        }
+        return DirectoryValidationResult.Directory(resolved)
     }
 
     override suspend fun closeAndDrain(): Unit = withContext(NonCancellable) {

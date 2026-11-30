@@ -5,9 +5,16 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.WorkCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
+import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupPage
+import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupSummary
 import io.github.stream29.kodex.app.settings.contract.SettingsAccountUsageState
 import io.github.stream29.kodex.app.settings.contract.SettingsAuthenticationState
 import io.github.stream29.kodex.cli.settings.KodexAuthSource
+import io.github.stream29.kodex.env.protocol.EnvironmentCapabilities
+import io.github.stream29.kodex.env.protocol.EnvironmentCapability
+import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
+import io.github.stream29.kodex.env.protocol.EnvironmentStatus
+import io.github.stream29.kodex.env.protocol.OsPlatform
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.ResponsesStreamEvent
 import io.github.stream29.kodex.openai.accountusage.CodexRateLimitResetOutcome
@@ -60,4 +67,11 @@ public actual val RpcWireSerializers: SerializersModule = SerializersModule {
     contextual(PendingRecord::class, PendingRecord.serializer())
     contextual(KodexAuthSource::class, KodexAuthSource.serializer())
     contextual(CodexRateLimitResetOutcome::class, CodexRateLimitResetOutcome.serializer())
+    contextual(EnvironmentDescriptor::class, EnvironmentDescriptor.serializer())
+    contextual(EnvironmentCapabilities::class, EnvironmentCapabilities.serializer())
+    contextual(EnvironmentCapability::class, EnvironmentCapability.serializer())
+    contextual(EnvironmentStatus::class, EnvironmentStatus.serializer())
+    contextual(OsPlatform::class, OsPlatform.serializer())
+    contextual(SessionGroupSummary::class, SessionGroupSummary.serializer())
+    contextual(SessionGroupPage::class, SessionGroupPage.serializer())
 }

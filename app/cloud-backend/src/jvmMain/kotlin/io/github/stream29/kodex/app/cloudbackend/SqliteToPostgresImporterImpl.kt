@@ -5,7 +5,9 @@ package io.github.stream29.kodex.app.cloudbackend
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.agentstorage.postgres.PostgresSqlSession
+import io.github.stream29.kodex.agentstorage.postgres.ensureKodexPostgresSchema
 import io.github.stream29.kodex.agentstorage.postgres.requireKodexPostgresSchema
+import io.github.stream29.kodex.agentstorage.postgres.sessionGroupCwdKey
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.sqlite.JDBC as SqliteJdbcDriver
@@ -205,7 +207,7 @@ public actual suspend fun importSqliteV5ToPostgres(
             insertAgentsBatched(tx, schemaIdent, snapshot.agents)
             insertCommitsBatched(tx, schemaIdent, snapshot.commits)
             insertCatalogBatched(tx, schemaIdent, config.environmentId, snapshot.catalogEntries)
-            insertSessionGroupsBatched(tx, schemaIdent, snapshot.sessionGroups)
+            insertSessionGroupsBatched(tx, schemaIdent, config.environmentId, snapshot.sessionGroups)
             insertSchedulesBatched(tx, schemaIdent, snapshot.schedules)
 
             tx.execute("SET CONSTRAINTS ALL IMMEDIATE")
@@ -921,6 +923,7 @@ private fun prepareAndValidateTargetSchema(database: PostgresDatabase) {
         }
         existingBusinessTables == KodexBusinessTablesSet -> {
             try {
+                ensureKodexPostgresSchema(database)
                 requireKodexPostgresSchema(database)
             } catch (error: Throwable) {
                 throw SqliteImportException(
@@ -1020,19 +1023,21 @@ private fun insertCatalogBatched(
 private fun insertSessionGroupsBatched(
     tx: PostgresSqlSession,
     schemaIdent: String,
+    environmentId: String,
     rows: List<ValidatedSessionGroupRow>,
 ) {
     for (chunk in rows.chunked(BatchChunkSize)) {
-        val placeholders = chunk.joinToString(", ") { "(?, ?, ?)" }
-        val params = ArrayList<Any?>(chunk.size * 3)
+        val placeholders = chunk.joinToString(", ") { "(?, ?, ?, ?)" }
+        val params = ArrayList<Any?>(chunk.size * 4)
         for (row in chunk) {
-            params.add(row.cwdKey)
+            params.add(environmentId)
+            params.add(sessionGroupCwdKey(row.cwd))
             params.add(row.cwd)
             params.add(row.groupNonce)
         }
         tx.execute(
             """
-            INSERT INTO $schemaIdent."session_groups" (cwd_key, cwd, group_nonce)
+            INSERT INTO $schemaIdent."session_groups" (environment_id, cwd_key, cwd, group_nonce)
             VALUES $placeholders
             """.trimIndent(),
             params,

@@ -6,9 +6,16 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.WorkCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
+import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupPage
+import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupSummary
 import io.github.stream29.kodex.app.settings.contract.SettingsAccountUsageState
 import io.github.stream29.kodex.app.settings.contract.SettingsAuthenticationState
 import io.github.stream29.kodex.cli.settings.KodexAuthSource
+import io.github.stream29.kodex.env.protocol.EnvironmentCapabilities
+import io.github.stream29.kodex.env.protocol.EnvironmentCapability
+import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
+import io.github.stream29.kodex.env.protocol.EnvironmentStatus
+import io.github.stream29.kodex.env.protocol.OsPlatform
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.ResponsesStreamEvent
@@ -68,6 +75,13 @@ val rpcWireSerializersTest by testSuite {
         checkLookup<PendingRecord>(PendingRecord.serializer())
         checkLookup<KodexAuthSource>(KodexAuthSource.serializer())
         checkLookup<CodexRateLimitResetOutcome>(CodexRateLimitResetOutcome.serializer())
+        checkLookup<EnvironmentDescriptor>(EnvironmentDescriptor.serializer())
+        checkLookup<EnvironmentCapabilities>(EnvironmentCapabilities.serializer())
+        checkLookup<EnvironmentCapability>(EnvironmentCapability.serializer())
+        checkLookup<EnvironmentStatus>(EnvironmentStatus.serializer())
+        checkLookup<OsPlatform>(OsPlatform.serializer())
+        checkLookup<SessionGroupSummary>(SessionGroupSummary.serializer())
+        checkLookup<SessionGroupPage>(SessionGroupPage.serializer())
     }
 
     test("runtime interface lookup preserves the original authentication wire bytes") {

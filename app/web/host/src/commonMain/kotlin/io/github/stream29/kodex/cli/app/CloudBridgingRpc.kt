@@ -17,6 +17,8 @@ import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupSummary
 import io.github.stream29.kodex.app.settings.contract.SettingsAccountUsageState
 import io.github.stream29.kodex.app.settings.contract.SettingsAuthenticationState
 import io.github.stream29.kodex.cli.settings.KodexAuthSource
+import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
+import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.mcp.contract.McpCatalogTool
 import io.github.stream29.kodex.mcp.contract.McpCodexImportCandidate
 import io.github.stream29.kodex.mcp.contract.McpManagedServerState
@@ -163,6 +165,18 @@ internal class CloudBridgingGlobalRpc(
     override suspend fun getCodexMcpSettings(): List<McpCodexImportCandidate> =
         service.getCodexMcpSettings()
 
+    override suspend fun getEnvironments(): List<EnvironmentDescriptor> =
+        service.getEnvironments()
+
+    override fun getEnvironmentsFlow(): Flow<List<EnvironmentDescriptor>> =
+        service.getEnvironmentsFlow()
+
+    override suspend fun revokeEnvironment(environmentId: EnvironmentId): Boolean =
+        oneShot().revokeEnvironment(environmentId)
+
+    override suspend fun getSessionEnvironmentId(rootAgentId: AgentId): String =
+        service.getSessionEnvironmentId(rootAgentId)
+
     override suspend fun getSessionCatalog(includeArchived: Boolean): List<SessionCatalogEntry> =
         service.getSessionCatalog(includeArchived)
 
@@ -172,20 +186,21 @@ internal class CloudBridgingGlobalRpc(
     override suspend fun listSessionGroups(): List<SessionGroupSummary> =
         service.listSessionGroups()
 
-    override fun getSessionGroupNonceFlow(cwd: String?): Flow<Long> =
-        service.getSessionGroupNonceFlow(cwd)
+    override fun getSessionGroupNonceFlow(cwd: String?, environmentId: String): Flow<Long> =
+        service.getSessionGroupNonceFlow(cwd, environmentId)
 
     override suspend fun listSessionsInGroup(
         cwd: String?,
         includeArchived: Boolean,
         limit: Int?,
-    ): SessionGroupPage = service.listSessionsInGroup(cwd, includeArchived, limit)
+        environmentId: String,
+    ): SessionGroupPage = service.listSessionsInGroup(cwd, includeArchived, limit, environmentId)
 
     override suspend fun isRootAgent(agentId: AgentId): Boolean =
         service.isRootAgent(agentId)
 
-    override suspend fun createSession(cwd: Path): AgentId =
-        oneShot().createSession(cwd)
+    override suspend fun createSession(cwd: Path, environmentId: String): AgentId =
+        oneShot().createSession(cwd, environmentId)
 
     override suspend fun spawnSession(request: SessionSpawnRequest): SessionSpawnResult =
         oneShot().spawnSession(request)

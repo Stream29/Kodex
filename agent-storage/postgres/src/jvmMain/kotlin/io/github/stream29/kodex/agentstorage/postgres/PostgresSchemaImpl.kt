@@ -49,9 +49,12 @@ private val PostgresSchemaStatements: List<String> = listOf(
     "CREATE INDEX idx_session_catalog_view_env_cwd_updated ON session_catalog_view(environment_id, cwd, updated_at DESC NULLS LAST, root_agent_id DESC)",
     """
     CREATE TABLE session_groups (
-        cwd_key TEXT PRIMARY KEY,
-        cwd TEXT UNIQUE,
-        group_nonce BIGINT NOT NULL DEFAULT 1 CHECK (group_nonce >= 1)
+        environment_id TEXT NOT NULL DEFAULT '$DefaultSessionEnvironmentId',
+        cwd_key TEXT NOT NULL,
+        cwd TEXT,
+        group_nonce BIGINT NOT NULL DEFAULT 1 CHECK (group_nonce >= 1),
+        PRIMARY KEY (environment_id, cwd_key),
+        UNIQUE (environment_id, cwd)
     )
     """.trimIndent(),
     """
@@ -102,6 +105,7 @@ private val ExpectedColumnTypes: Map<Pair<String, String>, String> = mapOf(
     ("session_catalog_view" to "cwd") to "text",
     ("session_catalog_view" to "created_at") to "timestamptz",
     ("session_catalog_view" to "updated_at") to "timestamptz",
+    ("session_groups" to "environment_id") to "text",
     ("session_groups" to "cwd_key") to "text",
     ("session_groups" to "cwd") to "text",
     ("session_groups" to "group_nonce") to "int8",
@@ -118,6 +122,21 @@ internal fun quotePostgresIdentifier(identifier: String): String {
     require('\u0000' !in identifier) { "PostgreSQL identifier must not contain NUL bytes." }
     return "\"" + identifier.replace("\"", "\"\"") + "\""
 }
+
+private fun querySessionGroupsPrimaryKeyColumns(session: PostgresSqlSession, schema: String): List<String> =
+    session.query(
+        """
+        SELECT a.attname
+        FROM pg_catalog.pg_constraint AS con
+        JOIN pg_catalog.pg_class AS c ON c.oid = con.conrelid
+        JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace
+        JOIN LATERAL unnest(con.conkey) WITH ORDINALITY AS k(attnum, ord) ON TRUE
+        JOIN pg_catalog.pg_attribute AS a ON a.attrelid = c.oid AND a.attnum = k.attnum
+        WHERE n.nspname = ? AND c.relname = 'session_groups' AND con.contype = 'p'
+        ORDER BY k.ord ASC
+        """.trimIndent(),
+        listOf(schema),
+    ).map { it[0] as String }
 
 public actual fun initializeKodexPostgresSchema(database: PostgresDatabase) {
     val schema = database.config.schema
@@ -138,6 +157,91 @@ public actual fun initializeKodexPostgresSchema(database: PostgresDatabase) {
             tx.execute(ddl)
         }
     }
+}
+
+public actual fun ensureKodexPostgresSchema(database: PostgresDatabase) {
+    val schema = database.config.schema
+    val schemaIdent = quotePostgresIdentifier(schema)
+    val existingTables = database.withConnection { conn ->
+        conn.query(
+            """
+            SELECT c.relname
+            FROM pg_catalog.pg_class AS c
+            JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace
+            WHERE n.nspname = ? AND c.relkind IN ('r', 'p')
+            """.trimIndent(),
+            listOf(schema),
+        ).map { it[0] as String }.toSet()
+    }
+    if (existingTables.intersect(RequiredTables).isEmpty()) {
+        initializeKodexPostgresSchema(database)
+        requireKodexPostgresSchema(database)
+        return
+    }
+    database.transaction { tx ->
+        if ("session_catalog_view" in existingTables) {
+            tx.execute(
+                "ALTER TABLE $schemaIdent.session_catalog_view ADD COLUMN IF NOT EXISTS environment_id TEXT NOT NULL DEFAULT '$DefaultSessionEnvironmentId'",
+            )
+            tx.execute(
+                "CREATE INDEX IF NOT EXISTS idx_session_catalog_view_env_cwd_updated ON $schemaIdent.session_catalog_view(environment_id, cwd, updated_at DESC NULLS LAST, root_agent_id DESC)",
+            )
+        }
+        if ("session_groups" in existingTables) {
+            val groupColumns = tx.query(
+                """
+                SELECT a.attname
+                FROM pg_catalog.pg_class AS c
+                JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace
+                JOIN pg_catalog.pg_attribute AS a ON a.attrelid = c.oid
+                WHERE n.nspname = ? AND c.relname = 'session_groups' AND c.relkind = 'r'
+                  AND a.attnum > 0 AND NOT a.attisdropped
+                """.trimIndent(),
+                listOf(schema),
+            ).map { it[0] as String }.toSet()
+            val pkColumns = querySessionGroupsPrimaryKeyColumns(tx, schema)
+            val needsUpgrade = "environment_id" !in groupColumns || pkColumns != listOf("environment_id", "cwd_key")
+            if (needsUpgrade) {
+                val readOnlyGrantees = tx.query(
+                    """
+                    SELECT DISTINCT g.grantee::text
+                    FROM information_schema.role_table_grants AS g
+                    WHERE g.table_schema = ? AND g.table_name = 'agents'
+                      AND g.grantee <> current_user AND g.grantee <> 'PUBLIC'
+                    """.trimIndent(),
+                    listOf(schema),
+                ).mapNotNull { it[0] as? String }
+                tx.execute("DROP TABLE $schemaIdent.session_groups")
+                tx.execute(
+                    """
+                    CREATE TABLE $schemaIdent.session_groups (
+                        environment_id TEXT NOT NULL DEFAULT '$DefaultSessionEnvironmentId',
+                        cwd_key TEXT NOT NULL,
+                        cwd TEXT,
+                        group_nonce BIGINT NOT NULL DEFAULT 1 CHECK (group_nonce >= 1),
+                        PRIMARY KEY (environment_id, cwd_key),
+                        UNIQUE (environment_id, cwd)
+                    )
+                    """.trimIndent(),
+                )
+                tx.execute("REVOKE ALL PRIVILEGES ON TABLE $schemaIdent.session_groups FROM PUBLIC")
+                for (grantee in readOnlyGrantees) {
+                    val granteeIdent = quotePostgresIdentifier(grantee)
+                    tx.execute("REVOKE ALL PRIVILEGES ON TABLE $schemaIdent.session_groups FROM $granteeIdent")
+                }
+                if ("session_catalog_view" in existingTables) {
+                    tx.execute(
+                        """
+                        INSERT INTO $schemaIdent.session_groups (environment_id, cwd_key, cwd, group_nonce)
+                        SELECT DISTINCT environment_id, COALESCE('p:' || cwd, 'null'), cwd, 1
+                        FROM $schemaIdent.session_catalog_view
+                        """.trimIndent(),
+                    )
+                }
+            }
+        }
+    }
+    requireKodexPostgresSchema(database)
 }
 
 public actual fun requireKodexPostgresSchema(database: PostgresDatabase) {
@@ -197,6 +301,10 @@ public actual fun requireKodexPostgresSchema(database: PostgresDatabase) {
         ).map { it[0] as String }.toSet()
         check(indexes.containsAll(RequiredIndexes)) {
             "Incomplete Kodex PostgreSQL schema '$schema': missing indexes ${(RequiredIndexes - indexes).sorted()}."
+        }
+        val sessionGroupsPk = querySessionGroupsPrimaryKeyColumns(conn, schema)
+        check(sessionGroupsPk == listOf("environment_id", "cwd_key")) {
+            "Unexpected primary key on $schema.session_groups: expected [environment_id, cwd_key], found $sessionGroupsPk."
         }
     }
 }

@@ -21,6 +21,8 @@ import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
 import io.github.stream29.kodex.agentstorage.postgres.DefaultSessionEnvironmentId
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.env.protocol.DiscoveredContextFile
+import io.github.stream29.kodex.env.protocol.BuiltInLocalEnvironmentId
+import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentOperation
 import io.github.stream29.kodex.env.protocol.EnvironmentOperationResult
@@ -71,10 +73,14 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -113,6 +119,7 @@ internal class CloudEnvironmentRuntimeBridge(
 ) {
     private val hubState: MutableStateFlow<EnvironmentConnectionHub?> = MutableStateFlow(initialHub)
     private val contextCache: ConcurrentHashMap<String, CachedRemoteContextEntry> = ConcurrentHashMap()
+    private val fallbackLocalDescriptor: EnvironmentDescriptor = buildHostLocalEnvironmentDescriptor()
 
     fun attachHub(hub: EnvironmentConnectionHub) {
         hubState.value = hub
@@ -120,6 +127,22 @@ internal class CloudEnvironmentRuntimeBridge(
 
     fun detachHub(hub: EnvironmentConnectionHub) {
         hubState.compareAndSet(hub, null)
+    }
+
+    suspend fun getEnvironments(): List<EnvironmentDescriptor> {
+        val hub = hubState.value ?: return listOf(fallbackLocalDescriptor)
+        return withContext(Dispatchers.IO) { hub.refreshEnvironments() }
+    }
+
+    fun getEnvironmentsFlow(): Flow<List<EnvironmentDescriptor>> =
+        hubState.flatMapLatest { hub ->
+            hub?.environments ?: flowOf(listOf(fallbackLocalDescriptor))
+        }.distinctUntilChanged()
+
+    suspend fun revokeEnvironment(environmentId: EnvironmentId): Boolean {
+        if (environmentId == BuiltInLocalEnvironmentId) return false
+        val hub = hubState.value ?: return false
+        return hub.revokeEnvironment(environmentId)
     }
 
     fun wrapDependencies(base: KodexAgentDependencies): KodexAgentDependencies = KodexAgentDependencies(

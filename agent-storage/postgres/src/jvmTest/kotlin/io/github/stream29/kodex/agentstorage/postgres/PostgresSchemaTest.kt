@@ -190,6 +190,58 @@ val postgresSchemaTest by testSuite {
         }
     }
 
+    test("ensureKodexPostgresSchema idempotently upgrades legacy single-column session_groups and preserves read-only denial") {
+        withIsolatedPostgresDatabaseSuspend(withReadOnlyPool = true) { db ->
+            db.transaction { tx ->
+                tx.execute("INSERT INTO agents(agent_id, root_agent_id, parent_agent_id) VALUES (1, 1, NULL), (2, 2, NULL), (3, 3, NULL)")
+                tx.execute(
+                    """
+                    INSERT INTO session_catalog_view(root_agent_id, environment_id, name, cwd) VALUES
+                        (1, 'env-a', 'Alpha Repo', '/workspace/repo'),
+                        (2, 'env-b', 'Beta Repo', '/workspace/repo'),
+                        (3, 'local', 'Unset Local', NULL)
+                    """.trimIndent(),
+                )
+                // Simulate a legacy database whose session_groups lacked environment_id and merged /workspace/repo.
+                tx.execute("DROP TABLE session_groups")
+                tx.execute(
+                    """
+                    CREATE TABLE session_groups (
+                        cwd_key TEXT PRIMARY KEY,
+                        cwd TEXT UNIQUE,
+                        group_nonce BIGINT NOT NULL DEFAULT 1 CHECK (group_nonce >= 1)
+                    )
+                    """.trimIndent(),
+                )
+                tx.execute("INSERT INTO session_groups (cwd_key, cwd, group_nonce) VALUES ('/workspace/repo', '/workspace/repo', 9), ('', NULL, 3)")
+            }
+
+            // Unmigrated legacy table must be rejected by requireKodexPostgresSchema
+            assertFailsWith<IllegalStateException> { requireKodexPostgresSchema(db) }
+
+            // ensureKodexPostgresSchema migrates legacy session_groups cleanly and repopulates per-(environment_id, cwd) rows
+            ensureKodexPostgresSchema(db)
+            // Calling ensureKodexPostgresSchema a second time is a clean idempotent no-op
+            ensureKodexPostgresSchema(db)
+
+            val migratedRows = db.withConnection { conn ->
+                conn.query("SELECT environment_id, cwd_key, cwd, group_nonce FROM session_groups ORDER BY environment_id, cwd_key")
+            }
+            assertEquals(
+                listOf(
+                    listOf("env-a", "p:/workspace/repo", "/workspace/repo", 1L),
+                    listOf("env-b", "p:/workspace/repo", "/workspace/repo", 1L),
+                    listOf("local", "null", null, 1L),
+                ),
+                migratedRows,
+            )
+
+            // Recreated session_groups remains private and denied to kodex_sql_ro
+            val sqlEngine = PostgresAgentSql(db)
+            assertEquals(PostgresAgentSqlError.DENIED, sqlEngine.query("SELECT * FROM session_groups").error?.code)
+        }
+    }
+
     test("catalog exact zero, latest settings, archive, revert, and child isolation semantics") {
         withIsolatedPostgresDatabase { db ->
             db.withConnection { conn ->

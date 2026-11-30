@@ -13,6 +13,7 @@ kotlin {
     sourceSets {
         named("specMain").dependencies {
             api(project(":app-rpc-protocol"))
+            api(project(":env-control-protocol"))
             api(project(":rpc-models"))
             api(project(":agent-schedule-contract"))
             api(project(":mcp-contract"))

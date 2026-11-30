@@ -495,7 +495,7 @@ val inMemoryKodexSessionRepositoryTest by testSuite {
         }
 
         test("listUndeliveredAskUserAnswers scans root and child agents with limit and tracks delivery and revert") {
-            val groupChanges = mutableListOf<Set<String?>>()
+            val groupChanges = mutableListOf<Set<InMemorySessionGroupKey>>()
             val repository = InMemoryKodexSessionRepository(
                 dependencies = testKodexAgentDependencies(),
                 onSessionGroupsChanged = { groupChanges += it },

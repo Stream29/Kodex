@@ -12,6 +12,10 @@ import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupSummary
 import io.github.stream29.kodex.app.settings.contract.SettingsAccountUsageState
 import io.github.stream29.kodex.app.settings.contract.SettingsAuthenticationState
 import io.github.stream29.kodex.cli.settings.KodexAuthSource
+import io.github.stream29.kodex.env.protocol.BuiltInLocalEnvironmentId
+import io.github.stream29.kodex.env.protocol.BuiltInLocalEnvironmentIdValue
+import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
+import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.mcp.contract.McpCatalogTool
 import io.github.stream29.kodex.mcp.contract.McpCodexImportCandidate
 import io.github.stream29.kodex.mcp.contract.McpManagedServerState
@@ -152,6 +156,27 @@ internal class BackendGlobalRpc(
     override suspend fun getCodexMcpSettings(): List<McpCodexImportCandidate> =
         inBackend { settings.getCodexMcpSettings() }
 
+    override suspend fun getEnvironments(): List<EnvironmentDescriptor> {
+        ensureAdmission()
+        return persistence.getEnvironments()
+    }
+
+    override fun getEnvironmentsFlow(): Flow<List<EnvironmentDescriptor>> = flow {
+        ensureAdmission()
+        emitAll(persistence.getEnvironmentsFlow())
+    }
+
+    override suspend fun revokeEnvironment(environmentId: EnvironmentId): Boolean = inBackend {
+        if (environmentId == BuiltInLocalEnvironmentId || environmentId.value.trim() == BuiltInLocalEnvironmentIdValue) {
+            false
+        } else {
+            persistence.revokeEnvironment(environmentId)
+        }
+    }
+
+    override suspend fun getSessionEnvironmentId(rootAgentId: AgentId): String =
+        sessions.getSessionEnvironmentId(rootAgentId)
+
     override suspend fun getSessionCatalog(includeArchived: Boolean): List<SessionCatalogEntry> =
         sessions.getSessionCatalog(includeArchived)
 
@@ -163,22 +188,43 @@ internal class BackendGlobalRpc(
     override suspend fun listSessionGroups(): List<SessionGroupSummary> {
         ensureAdmission()
         return persistence.listSessionGroups().map {
-            SessionGroupSummary(it.cwd, it.groupNonce, it.latestUpdatedAt, it.hasRunning, it.hasUnarchived)
+            SessionGroupSummary(
+                cwd = it.cwd,
+                groupNonce = it.groupNonce,
+                latestUpdatedAt = it.latestUpdatedAt,
+                hasRunning = it.hasRunning,
+                hasUnarchived = it.hasUnarchived,
+                environmentId = it.environmentId,
+            )
         }
     }
 
-    override fun getSessionGroupNonceFlow(cwd: String?): Flow<Long> = flow {
+    override fun getSessionGroupNonceFlow(cwd: String?, environmentId: String): Flow<Long> = flow {
         ensureAdmission()
-        emitAll(persistence.sessionGroupNonce(cwd))
+        val normalizedEnv = environmentId.trim().ifEmpty { BuiltInLocalEnvironmentIdValue }
+        emitAll(persistence.sessionGroupNonce(cwd, normalizedEnv))
     }
 
-    override suspend fun listSessionsInGroup(cwd: String?, includeArchived: Boolean, limit: Int?): SessionGroupPage {
+    override suspend fun listSessionsInGroup(
+        cwd: String?,
+        includeArchived: Boolean,
+        limit: Int?,
+        environmentId: String,
+    ): SessionGroupPage {
         ensureAdmission()
-        val page = persistence.listSessionsInGroup(cwd, includeArchived, limit)
-        return SessionGroupPage(cwd, page.groupNonce, page.entries.map { it.toCatalogEntry() }, page.hiddenCount)
+        val normalizedEnv = environmentId.trim().ifEmpty { BuiltInLocalEnvironmentIdValue }
+        val page = persistence.listSessionsInGroup(cwd, includeArchived, limit, normalizedEnv)
+        return SessionGroupPage(
+            cwd = cwd,
+            groupNonce = page.groupNonce,
+            entries = page.entries.map { it.toCatalogEntry() },
+            hiddenCount = page.hiddenCount,
+            environmentId = normalizedEnv,
+        )
     }
 
-    override suspend fun createSession(cwd: Path): AgentId = sessions.createSession(cwd)
+    override suspend fun createSession(cwd: Path, environmentId: String): AgentId =
+        sessions.createSession(cwd, environmentId)
 
     override suspend fun spawnSession(request: SessionSpawnRequest): SessionSpawnResult =
         sessions.spawnSession(request) { settings.models.value }

@@ -25,6 +25,12 @@ import kotlin.coroutines.CoroutineContext
 import kotlin.time.Duration
 import kotlin.time.TimeSource
 
+/** Composite `(environmentId, cwd)` key identifying a session group in [InMemoryKodexSessionRepository]. */
+public data class InMemorySessionGroupKey(
+    public val environmentId: String = "local",
+    public val cwd: String?,
+)
+
 /** Shareable in-memory backing store for [InMemoryKodexSessionRepository] across restarts or peer graphs. */
 public expect class InMemorySessionStore()
 
@@ -75,5 +81,5 @@ public expect fun CoroutineScope.InMemoryKodexSessionRepository(
     store: InMemorySessionStore = InMemorySessionStore(),
     onDelete: suspend (Set<AgentId>) -> Unit = {},
     onStopEvent: suspend (StoredAgent, AgentStopEvent) -> Unit = { _, _ -> },
-    onSessionGroupsChanged: suspend (Set<String?>) -> Unit = {},
+    onSessionGroupsChanged: suspend (Set<InMemorySessionGroupKey>) -> Unit = {},
 ): InMemoryKodexSessionRepository

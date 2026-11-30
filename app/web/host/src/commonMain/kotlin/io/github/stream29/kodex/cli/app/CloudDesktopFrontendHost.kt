@@ -31,6 +31,7 @@ import io.ktor.server.websocket.webSocket
 import io.ktor.websocket.CloseReason
 import io.ktor.websocket.Frame
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -372,7 +373,7 @@ public actual suspend fun <R> withCloudDesktopFrontendHost(
         }
     }
 
-    val failureWatcher = launch {
+    val failureWatcher = launch(Dispatchers.Default) {
         connection.state.first { it == BackendConnectionState.Failed }
         val reason = sanitizeHostFailureReason(connection.failureReason.value)
         closeActiveSessions(reason)

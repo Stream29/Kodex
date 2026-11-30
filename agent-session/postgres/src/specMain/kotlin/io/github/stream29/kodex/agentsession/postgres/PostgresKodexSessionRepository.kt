@@ -37,6 +37,7 @@ public data class StoredSessionGroup(
     public val latestUpdatedAt: Instant?,
     public val hasRunning: Boolean,
     public val hasUnarchived: Boolean,
+    public val environmentId: String = DefaultSessionEnvironmentId,
 )
 
 public data class StoredSessionGroupPage(
@@ -77,9 +78,17 @@ public expect class PostgresKodexSessionRepository : KodexSessionRepository, Cor
     override suspend fun listEntries(includeArchived: Boolean): List<KodexSessionEntry>
 
     public val sessionGroupsNonce: Flow<Long>
-    public fun sessionGroupNonce(cwd: String?): Flow<Long>
+    public fun sessionGroupNonce(
+        cwd: String?,
+        environmentId: String = DefaultSessionEnvironmentId,
+    ): Flow<Long>
     public suspend fun listSessionGroups(): List<StoredSessionGroup>
-    public suspend fun listSessionsInGroup(cwd: String?, includeArchived: Boolean, limit: Int?): StoredSessionGroupPage
+    public suspend fun listSessionsInGroup(
+        cwd: String?,
+        includeArchived: Boolean,
+        limit: Int?,
+        environmentId: String = DefaultSessionEnvironmentId,
+    ): StoredSessionGroupPage
 
     override suspend fun getEntry(rootAgentId: AgentId): KodexSessionEntry
     override suspend fun create(): AgentId

@@ -18,6 +18,13 @@ public const val DefaultSessionEnvironmentId: String = "local"
 public expect fun initializeKodexPostgresSchema(database: PostgresDatabase)
 
 /**
+ * Ensures the Kodex PostgreSQL schema is initialized on fresh schemas, idempotently upgrades
+ * legacy single-key `session_groups` tables to composite `(environment_id, cwd_key)` keys, and
+ * validates the resulting schema via [requireKodexPostgresSchema].
+ */
+public expect fun ensureKodexPostgresSchema(database: PostgresDatabase)
+
+/**
  * Verifies that all required Kodex tables, key column types, `payload_json` LZ4 compression,
  * and indexes exist in [database]'s configured schema without issuing writes.
  *

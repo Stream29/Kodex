@@ -585,6 +585,7 @@ val cloudRemoteToolExecutionEndToEndTest by testSuite(compartment = { TestCompar
                                         cwd = remoteWorkspace.canonicalPath,
                                         includeArchived = true,
                                         limit = 20,
+                                        environmentId = remoteEnvId.value,
                                     )
                                     val catalogEntry = groupPage.entries.single { it.rootAgentId == rootAgentId }
                                     assertEquals(remoteEnvId.value, catalogEntry.environmentId)

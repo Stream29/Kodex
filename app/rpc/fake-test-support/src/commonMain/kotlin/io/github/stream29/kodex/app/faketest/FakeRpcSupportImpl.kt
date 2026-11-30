@@ -42,6 +42,13 @@ import io.github.stream29.kodex.cli.rpc.RpcSessionViews
 import io.github.stream29.kodex.cli.settings.KodexAuthSource
 import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
 import io.github.stream29.kodex.cli.settings.SessionTitleSettings
+import io.github.stream29.kodex.env.protocol.BuiltInLocalEnvironmentId
+import io.github.stream29.kodex.env.protocol.BuiltInLocalEnvironmentIdValue
+import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
+import io.github.stream29.kodex.env.protocol.EnvironmentId
+import io.github.stream29.kodex.env.protocol.EnvironmentStatus
+import io.github.stream29.kodex.env.protocol.OsPlatform
+import io.github.stream29.kodex.env.protocol.createBuiltInLocalEnvironmentDescriptor
 import io.github.stream29.kodex.mcp.contract.McpCatalogTool
 import io.github.stream29.kodex.mcp.contract.McpCodexImportCandidate
 import io.github.stream29.kodex.mcp.contract.McpManagedServerState
@@ -171,6 +178,11 @@ public actual suspend fun fakeDeleteTestDirectory(path: Path) {
     SystemCoroutineFileSystem.delete(path, mustExist = false)
 }
 
+private data class FakeSessionGroupKey(
+    val environmentId: String,
+    val cwd: String?,
+)
+
 private class FakeAgent(
     val agentId: AgentId,
     val rootAgentId: AgentId,
@@ -178,6 +190,7 @@ private class FakeAgent(
     val invocationId: String,
     val storage: InMemoryKodexAgentStorage,
     val createdAt: Instant,
+    val environmentId: String = BuiltInLocalEnvironmentIdValue,
 ) {
     val turnMutex = Mutex()
     var archived: Boolean = false
@@ -198,6 +211,7 @@ public actual class FakeBackendServices internal constructor(
     models: List<ModelInfo>,
     private val response: suspend FlowCollector<ResponsesStreamEvent>.() -> Unit,
     private val search: suspend (SearchCommands) -> SearchResponse,
+    private val home: Path? = null,
 ) {
     private val mutex = Mutex()
     private var nextAgentId = 1
@@ -213,7 +227,11 @@ public actual class FakeBackendServices internal constructor(
     )
     private val usageFlow = MutableStateFlow<SettingsAccountUsageState>(SettingsAccountUsageState.Unavailable)
     private val mcpFlow = MutableStateFlow<List<McpManagedServerState>>(emptyList())
+    private val environmentsFlow = MutableStateFlow(
+        listOf(createBuiltInLocalEnvironmentDescriptor(OsPlatform.Linux, "localhost")),
+    )
     private val groupsNonce = MutableStateFlow(1L)
+    private val perGroupNonces = linkedMapOf<FakeSessionGroupKey, MutableStateFlow<Long>>()
 
     public actual val global: GlobalRpc = FakeGlobalRpc()
     public actual val runtime: AgentRuntimeRpc = FakeAgentRuntimeRpc()
@@ -223,11 +241,32 @@ public actual class FakeBackendServices internal constructor(
         server.registerService(AgentRuntimeRpc::class) { runtime }
     }
 
+    public actual fun upsertEnvironment(descriptor: EnvironmentDescriptor) {
+        check(descriptor.environmentId != BuiltInLocalEnvironmentId) {
+            "Built-in 'local' environment cannot be overwritten."
+        }
+        environmentsFlow.update { current ->
+            val withoutTarget = current.filterNot { it.environmentId == descriptor.environmentId }
+            withoutTarget + descriptor
+        }
+    }
+
+    private fun groupNonceStateLocked(key: FakeSessionGroupKey): MutableStateFlow<Long> =
+        perGroupNonces.getOrPut(key) { MutableStateFlow(0L) }
+
+    private fun bumpGroupLocked(environmentId: String, cwd: String?) {
+        val normEnv = environmentId.trim().ifEmpty { BuiltInLocalEnvironmentIdValue }
+        groupNonceStateLocked(FakeSessionGroupKey(normEnv, cwd)).update { it + 1L }
+        groupsNonce.update { it + 1L }
+    }
+
     public actual suspend fun seedHistory(
         cwd: Path,
         name: String,
         events: Map<Int, IndexCommit>,
+        environmentId: String,
     ): AgentId = mutex.withLock {
+        val normEnv = environmentId.trim().ifEmpty { BuiltInLocalEnvironmentIdValue }
         val id = AgentId(nextAgentId++)
         val storage = InMemoryKodexAgentStorage.empty(id)
         val now = Clock.System.now()
@@ -239,10 +278,10 @@ public actual class FakeBackendServices internal constructor(
             val committed = storage.commit(listOf(event))
             check(committed == at) { "Expected event to commit at $at, but committed at $committed." }
         }
-        val agent = FakeAgent(id, id, null, "inv-${id.value}", storage, now)
+        val agent = FakeAgent(id, id, null, "inv-${id.value}", storage, now, normEnv)
         agent.state.value = deriveState(storage)
         agents[id] = agent
-        groupsNonce.update { it + 1L }
+        bumpGroupLocked(normEnv, cwd.toString())
         id
     }
 
@@ -268,13 +307,17 @@ public actual class FakeBackendServices internal constructor(
     private suspend fun requireRootAgent(agentId: AgentId): FakeAgent =
         mutex.withLock { agents[agentId]?.takeIf { it.agentId == it.rootAgentId } } ?: throw SessionNotFound()
 
-    private suspend fun createRootLocked(settings: KodexAgentSettings): FakeAgent {
+    private suspend fun createRootLocked(
+        settings: KodexAgentSettings,
+        environmentId: String = BuiltInLocalEnvironmentIdValue,
+    ): FakeAgent {
+        val normEnv = environmentId.trim().ifEmpty { BuiltInLocalEnvironmentIdValue }
         val id = AgentId(nextAgentId++)
         val resolvedName = settings.name.ifBlank { "Session $id" }
         val storage = InMemoryKodexAgentStorage(settings.copy(name = resolvedName), id)
-        val agent = FakeAgent(id, id, null, "inv-${id.value}", storage, Clock.System.now())
+        val agent = FakeAgent(id, id, null, "inv-${id.value}", storage, Clock.System.now(), normEnv)
         agents[id] = agent
-        groupsNonce.update { it + 1L }
+        bumpGroupLocked(normEnv, settings.cwd.toString())
         return agent
     }
 
@@ -340,6 +383,7 @@ public actual class FakeBackendServices internal constructor(
             archived = agent.archived,
             running = agent.running.value,
             isActive = true,
+            environmentId = agent.environmentId,
         )
     }
 
@@ -410,6 +454,29 @@ public actual class FakeBackendServices internal constructor(
         override suspend fun logoutMcpServer(serverName: String) = Unit
         override suspend fun getCodexMcpSettings(): List<McpCodexImportCandidate> = emptyList()
 
+        override suspend fun getEnvironments(): List<EnvironmentDescriptor> = environmentsFlow.value
+        override fun getEnvironmentsFlow(): Flow<List<EnvironmentDescriptor>> = environmentsFlow.asStateFlow()
+        override suspend fun revokeEnvironment(environmentId: EnvironmentId): Boolean {
+            if (environmentId == BuiltInLocalEnvironmentId || environmentId.value.trim() == BuiltInLocalEnvironmentIdValue) {
+                return false
+            }
+            var changed = false
+            environmentsFlow.update { current ->
+                current.map { desc ->
+                    if (desc.environmentId == environmentId && desc.status != EnvironmentStatus.Revoked) {
+                        changed = true
+                        desc.copy(status = EnvironmentStatus.Revoked, connectionGeneration = null)
+                    } else {
+                        desc
+                    }
+                }
+            }
+            return changed
+        }
+
+        override suspend fun getSessionEnvironmentId(rootAgentId: AgentId): String =
+            requireRootAgent(rootAgentId).environmentId
+
         override suspend fun getSessionCatalog(includeArchived: Boolean): List<SessionCatalogEntry> {
             val roots = mutex.withLock {
                 agents.values.filter { it.agentId == it.rootAgentId && (includeArchived || !it.archived) }
@@ -420,47 +487,65 @@ public actual class FakeBackendServices internal constructor(
 
         override fun getSessionGroupsNonceFlow(): Flow<Long> = groupsNonce.asStateFlow()
         override suspend fun listSessionGroups(): List<SessionGroupSummary> {
-            val roots = mutex.withLock { agents.values.filter { it.agentId == it.rootAgentId } }
-            val byCwd = linkedMapOf<String?, MutableList<FakeAgent>>()
+            val (roots, groupNoncesSnapshot) = mutex.withLock {
+                agents.values.filter { it.agentId == it.rootAgentId } to
+                    perGroupNonces.mapValues { (_, state) -> state.value }
+            }
+            val byGroup = linkedMapOf<FakeSessionGroupKey, MutableList<FakeAgent>>()
             for (agent in roots) {
                 val latest = agent.storage.latestIndex()
                 val cwd = if (latest >= 0) agent.storage.getSettingsAtOrNull(latest)?.cwd?.toString() else null
-                byCwd.getOrPut(cwd) { mutableListOf() }.add(agent)
+                byGroup.getOrPut(FakeSessionGroupKey(agent.environmentId, cwd)) { mutableListOf() }.add(agent)
             }
-            return byCwd.entries.map { (cwd, group) ->
+            return byGroup.entries.map { (key, group) ->
                 SessionGroupSummary(
-                    cwd = cwd,
-                    groupNonce = groupsNonce.value,
+                    cwd = key.cwd,
+                    groupNonce = groupNoncesSnapshot[key] ?: groupsNonce.value,
                     latestUpdatedAt = group.maxOfOrNull { it.updatedAt },
                     hasRunning = group.any { it.running.value },
                     hasUnarchived = group.any { !it.archived },
+                    environmentId = key.environmentId,
                 )
             }
         }
 
-        override fun getSessionGroupNonceFlow(cwd: String?): Flow<Long> = groupsNonce.asStateFlow()
+        override fun getSessionGroupNonceFlow(cwd: String?, environmentId: String): Flow<Long> = flow {
+            val normEnv = environmentId.trim().ifEmpty { BuiltInLocalEnvironmentIdValue }
+            val state = mutex.withLock { groupNonceStateLocked(FakeSessionGroupKey(normEnv, cwd)) }
+            state.collect { emit(it) }
+        }
+
         override suspend fun listSessionsInGroup(
             cwd: String?,
             includeArchived: Boolean,
             limit: Int?,
+            environmentId: String,
         ): SessionGroupPage {
-            val roots = mutex.withLock {
-                agents.values.filter { it.agentId == it.rootAgentId && (includeArchived || !it.archived) }
-            }.filter { agent ->
+            val normEnv = environmentId.trim().ifEmpty { BuiltInLocalEnvironmentIdValue }
+            val (roots, groupNonce) = mutex.withLock {
+                val matchingRoots = agents.values.filter {
+                    it.agentId == it.rootAgentId &&
+                        it.environmentId == normEnv &&
+                        (includeArchived || !it.archived)
+                }
+                val nonce = perGroupNonces[FakeSessionGroupKey(normEnv, cwd)]?.value ?: 0L
+                matchingRoots to nonce
+            }
+            val filtered = roots.filter { agent ->
                 val latest = agent.storage.latestIndex()
                 val entryCwd = if (latest >= 0) agent.storage.getSettingsAtOrNull(latest)?.cwd?.toString() else null
                 entryCwd == cwd
             }
-            val entries = roots.map { catalogEntry(it) }
+            val entries = filtered.map { catalogEntry(it) }
                 .sortedWith(compareByDescending<SessionCatalogEntry> { it.updatedAt }.thenByDescending { it.rootAgentId })
             val shown = if (limit != null && limit >= 0) entries.take(limit) else entries
-            return SessionGroupPage(cwd, groupsNonce.value, shown, (entries.size - shown.size).coerceAtLeast(0))
+            return SessionGroupPage(cwd, groupNonce, shown, (entries.size - shown.size).coerceAtLeast(0), normEnv)
         }
 
         override suspend fun isRootAgent(agentId: AgentId): Boolean =
             mutex.withLock { agents[agentId]?.let { it.agentId == it.rootAgentId } == true }
 
-        override suspend fun createSession(cwd: Path): AgentId = mutex.withLock {
+        override suspend fun createSession(cwd: Path, environmentId: String): AgentId = mutex.withLock {
             val defaults = backendSettings.value.newSession
             val settings = KodexAgentSettings(
                 model = defaults.model,
@@ -469,7 +554,7 @@ public actual class FakeBackendServices internal constructor(
                 requestUserInputMode = defaults.requestUserInputMode,
                 cwd = cwd,
             )
-            createRootLocked(settings).rootAgentId
+            createRootLocked(settings, environmentId).rootAgentId
         }
 
         override suspend fun spawnSession(request: SessionSpawnRequest): SessionSpawnResult = mutex.withLock {
@@ -489,7 +574,8 @@ public actual class FakeBackendServices internal constructor(
                 requestUserInputMode = request.requestUserInputMode ?: defaults.requestUserInputMode,
                 cwd = dir,
             )
-            val created = createRootLocked(settings)
+            val targetEnv = request.environmentId?.trim()?.takeIf(String::isNotEmpty) ?: BuiltInLocalEnvironmentIdValue
+            val created = createRootLocked(settings, targetEnv)
             SessionSpawnResult.Created(created.rootAgentId, created.invocationId)
         }
 
@@ -543,18 +629,27 @@ public actual class FakeBackendServices internal constructor(
 
         override suspend fun archiveSession(rootAgentId: AgentId) {
             val root = requireRootAgent(rootAgentId)
-            root.archived = true
-            groupsNonce.update { it + 1L }
+            val latest = root.storage.latestIndex()
+            val cwd = if (latest >= 0) root.storage.getSettingsAtOrNull(latest)?.cwd?.toString() else null
+            mutex.withLock {
+                root.archived = true
+                bumpGroupLocked(root.environmentId, cwd)
+            }
         }
 
         override suspend fun unarchiveSession(rootAgentId: AgentId) {
             val root = requireRootAgent(rootAgentId)
-            root.archived = false
-            groupsNonce.update { it + 1L }
+            val latest = root.storage.latestIndex()
+            val cwd = if (latest >= 0) root.storage.getSettingsAtOrNull(latest)?.cwd?.toString() else null
+            mutex.withLock {
+                root.archived = false
+                bumpGroupLocked(root.environmentId, cwd)
+            }
         }
 
         override suspend fun forkAgent(agentId: AgentId): AgentId {
             val source = requireAgent(agentId)
+            val rootEnv = requireRootAgent(source.rootAgentId).environmentId
             val latest = source.storage.latestIndex()
             val commits = if (latest >= 0) {
                 source.storage.getFirstCommitsIn(0..latest, AgentCommitType.All, Int.MAX_VALUE)
@@ -562,10 +657,12 @@ public actual class FakeBackendServices internal constructor(
             return mutex.withLock {
                 val id = AgentId(nextAgentId++)
                 val forkedStorage = InMemoryKodexAgentStorage.importCommits(id, commits)
-                val forked = FakeAgent(id, id, null, "inv-${id.value}", forkedStorage, Clock.System.now())
+                val forkedLatest = forkedStorage.latestIndex()
+                val cwd = if (forkedLatest >= 0) forkedStorage.getSettingsAtOrNull(forkedLatest)?.cwd?.toString() else null
+                val forked = FakeAgent(id, id, null, "inv-${id.value}", forkedStorage, Clock.System.now(), rootEnv)
                 forked.state.value = deriveState(forkedStorage)
                 agents[id] = forked
-                groupsNonce.update { it + 1L }
+                bumpGroupLocked(rootEnv, cwd)
                 id
             }
         }
@@ -576,16 +673,19 @@ public actual class FakeBackendServices internal constructor(
             expectedCacheNonce: Long,
         ): AgentId {
             val source = requireAgent(agentId)
+            val rootEnv = requireRootAgent(source.rootAgentId).environmentId
             if (source.storage.cacheNonce() != expectedCacheNonce) throw CacheNonceMismatch()
             val upper = (untilExclusive - 1).coerceAtLeast(0)
             val commits = source.storage.getFirstCommitsIn(0..upper, AgentCommitType.All, Int.MAX_VALUE)
             return mutex.withLock {
                 val id = AgentId(nextAgentId++)
                 val forkedStorage = InMemoryKodexAgentStorage.importCommits(id, commits)
-                val forked = FakeAgent(id, id, null, "inv-${id.value}", forkedStorage, Clock.System.now())
+                val forkedLatest = forkedStorage.latestIndex()
+                val cwd = if (forkedLatest >= 0) forkedStorage.getSettingsAtOrNull(forkedLatest)?.cwd?.toString() else null
+                val forked = FakeAgent(id, id, null, "inv-${id.value}", forkedStorage, Clock.System.now(), rootEnv)
                 forked.state.value = deriveState(forkedStorage)
                 agents[id] = forked
-                groupsNonce.update { it + 1L }
+                bumpGroupLocked(rootEnv, cwd)
                 id
             }
         }
@@ -597,7 +697,9 @@ public actual class FakeBackendServices internal constructor(
                 agents.remove(rootAgentId)
             } ?: return false
             existing.turnJob?.cancelAndJoin()
-            groupsNonce.update { it + 1L }
+            val latest = existing.storage.latestIndex()
+            val cwd = if (latest >= 0) existing.storage.getSettingsAtOrNull(latest)?.cwd?.toString() else null
+            mutex.withLock { bumpGroupLocked(existing.environmentId, cwd) }
             return true
         }
     }
@@ -891,7 +993,13 @@ public actual class FakeBackendServices internal constructor(
     }
 
     private suspend fun resolvePath(raw: String, launchBase: String): Path? {
-        val candidate = if (raw.startsWith("/")) Path(raw) else Path(Path(launchBase), raw)
+        val candidate = when {
+            raw == "~" -> home ?: return null
+            raw.startsWith("~/") -> home?.let { Path(it, raw.removePrefix("~/")) } ?: return null
+            raw.startsWith("/") -> Path(raw)
+            launchBase.isNotBlank() -> Path(Path(launchBase), raw)
+            else -> return null
+        }
         return runCatching { SystemCoroutineFileSystem.resolve(candidate) }.getOrElse { candidate }
     }
 }
@@ -907,7 +1015,7 @@ public actual suspend fun <R> withFakeBackendServices(
 ): R = coroutineScope {
     val backendJob = SupervisorJob(coroutineContext[Job])
     val backendScope = CoroutineScope(coroutineContext + backendJob)
-    val backend = FakeBackendServices(backendScope, defaults, models, response, search)
+    val backend = FakeBackendServices(backendScope, defaults, models, response, search, home)
     try {
         seed(backend)
         block(backend)
@@ -983,6 +1091,7 @@ public actual suspend fun startFakeRpcFrontendFixture(
                                 services,
                                 models,
                                 reportUnhandledError = { error -> failures.update { it + error } },
+                                environments = global.environments,
                             )
                             val drafts = DefaultNewSessionViewModelFactory(views, views, global, frontendScope)
                             try {

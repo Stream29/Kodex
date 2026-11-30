@@ -13,6 +13,7 @@ kotlin {
         api(project(":agent-storage-core"))
         api(project(":app-component-application-viewmodel"))
         api(project(":app-rpc"))
+        api(project(":env-control-protocol"))
         api(project(":mcp-contract"))
         api(project(":openai-models"))
         api(project(":rpc-client"))

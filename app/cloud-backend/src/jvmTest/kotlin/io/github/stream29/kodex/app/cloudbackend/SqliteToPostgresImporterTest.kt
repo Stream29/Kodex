@@ -435,9 +435,9 @@ val sqliteToPostgresImporterTest by testSuite(compartment = { TestCompartment.Re
 
                         // Derived session_groups when SQLite v5 omitted session_groups
                         val groups = conn.query(
-                            """SELECT cwd_key, cwd, group_nonce FROM "$schemaName"."session_groups"""",
+                            """SELECT environment_id, cwd_key, cwd, group_nonce FROM "$schemaName"."session_groups"""",
                         )
-                        assertEquals(listOf(listOf("/workspace/fixture1", "/workspace/fixture1", 1L)), groups)
+                        assertEquals(listOf(listOf("eu-west-1", "p:/workspace/fixture1", "/workspace/fixture1", 1L)), groups)
                     }
                 }
 
@@ -749,16 +749,36 @@ val sqliteToPostgresImporterTest by testSuite(compartment = { TestCompartment.Re
                                 // Verify session groups preserved custom group_nonce & archive filtering
                                 val groupsByCwd = repo.listSessionGroups().associateBy { it.cwd }
                                 assertEquals(11L, groupsByCwd["/repo/alpha"]?.groupNonce)
+                                assertEquals("cloud-us-east", groupsByCwd["/repo/alpha"]?.environmentId)
                                 assertEquals(22L, groupsByCwd["/repo/beta"]?.groupNonce)
+                                assertEquals("cloud-us-east", groupsByCwd["/repo/beta"]?.environmentId)
                                 assertEquals(5L, groupsByCwd[null]?.groupNonce)
-                                assertTrue(repo.listSessionsInGroup("/repo/alpha", includeArchived = false, limit = 10).entries.isEmpty())
+                                assertEquals("cloud-us-east", groupsByCwd[null]?.environmentId)
+                                assertTrue(
+                                    repo.listSessionsInGroup(
+                                        cwd = "/repo/alpha",
+                                        includeArchived = false,
+                                        limit = 10,
+                                        environmentId = "cloud-us-east",
+                                    ).entries.isEmpty(),
+                                )
                                 assertEquals(
                                     listOf(AgentId(90)),
-                                    repo.listSessionsInGroup("/repo/alpha", includeArchived = true, limit = 10).entries.map { it.rootAgentId },
+                                    repo.listSessionsInGroup(
+                                        cwd = "/repo/alpha",
+                                        includeArchived = true,
+                                        limit = 10,
+                                        environmentId = "cloud-us-east",
+                                    ).entries.map { it.rootAgentId },
                                 )
                                 assertEquals(
                                     listOf(AgentId(12)),
-                                    repo.listSessionsInGroup("/repo/beta", includeArchived = false, limit = 10).entries.map { it.rootAgentId },
+                                    repo.listSessionsInGroup(
+                                        cwd = "/repo/beta",
+                                        includeArchived = false,
+                                        limit = 10,
+                                        environmentId = "cloud-us-east",
+                                    ).entries.map { it.rootAgentId },
                                 )
 
                                 // 2. Verify sequence watermarks: next root is AgentId(301), next schedule is 51!

@@ -43,6 +43,7 @@ import io.github.stream29.kodex.agentstorage.postgres.DefaultSessionEnvironmentI
 import io.github.stream29.kodex.agentstorage.postgres.PostgresAgentStorage
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.agentstorage.postgres.PostgresSqlSession
+import io.github.stream29.kodex.agentstorage.postgres.SessionCatalogGroup
 import io.github.stream29.kodex.agentstorage.postgres.recomputeSessionCatalog
 import io.github.stream29.kodex.agentstorage.postgres.recordSessionGroupMutation
 import io.github.stream29.kodex.agentstorage.postgres.requireKodexPostgresSchema
@@ -288,7 +289,8 @@ public actual class PostgresKodexSessionRepository internal constructor(
         }
     }
 
-    public actual fun sessionGroupNonce(cwd: String?): Flow<Long> = groupNonces.group(cwd)
+    public actual fun sessionGroupNonce(cwd: String?, environmentId: String): Flow<Long> =
+        groupNonces.group(cwd, environmentId)
 
     public actual suspend fun listSessionGroups(): List<StoredSessionGroup> = projectionMutex.withLock {
         requireOpen()
@@ -298,7 +300,15 @@ public actual class PostgresKodexSessionRepository internal constructor(
             database.withConnection { conn ->
                 val running = runningGroups(conn, activeTurnIds).values.toSet()
                 conn.readSessionGroupHeads().map { row ->
-                    StoredSessionGroup(row.cwd, row.nonce, row.latestUpdatedAt, row.cwd in running, row.hasUnarchived)
+                    val groupKey = SessionCatalogGroup(cwd = row.cwd, environmentId = row.environmentId)
+                    StoredSessionGroup(
+                        cwd = row.cwd,
+                        groupNonce = row.nonce,
+                        latestUpdatedAt = row.latestUpdatedAt,
+                        hasRunning = groupKey in running,
+                        hasUnarchived = row.hasUnarchived,
+                        environmentId = row.environmentId,
+                    )
                 }
             }
         }
@@ -308,13 +318,14 @@ public actual class PostgresKodexSessionRepository internal constructor(
         cwd: String?,
         includeArchived: Boolean,
         limit: Int?,
+        environmentId: String,
     ): StoredSessionGroupPage = projectionMutex.withLock {
         requireOpen()
         val active = openSessions.value
         val activeTurnIds = queryActiveTurnIds()
         withContext(dispatcher) {
             requireOpen()
-            val page = database.withConnection { it.readSessionGroupPage(cwd, includeArchived, limit) }
+            val page = database.withConnection { it.readSessionGroupPage(cwd, includeArchived, limit, environmentId) }
             StoredSessionGroupPage(page.nonce, page.rows.map { entry(it, active, activeTurnIds) }, page.hiddenCount)
         }
     }
@@ -322,7 +333,7 @@ public actual class PostgresKodexSessionRepository internal constructor(
     private fun runningGroups(
         session: PostgresSqlSession,
         activeTurnIds: Set<AgentId> = lastKnownActiveTurnIds,
-    ): Map<AgentId, String?> = buildMap {
+    ): Map<AgentId, SessionCatalogGroup> = buildMap {
         val runningAgentIds = buildSet {
             addAll(activeTurnIds)
             for ((id, owner) in openSessions.value) {
@@ -335,7 +346,7 @@ public actual class PostgresKodexSessionRepository internal constructor(
         val placeholders = runningAgentIds.joinToString(",") { "?" }
         val rows = session.query(
             """
-            SELECT DISTINCT a.root_agent_id, c.cwd
+            SELECT DISTINCT a.root_agent_id, c.cwd, c.environment_id
             FROM agents AS a
             JOIN session_catalog_view AS c ON c.root_agent_id = a.root_agent_id
             WHERE a.agent_id IN ($placeholders)
@@ -343,19 +354,20 @@ public actual class PostgresKodexSessionRepository internal constructor(
             runningAgentIds.map { it.value },
         )
         for (row in rows) {
-            put(AgentId((row[0] as Number).toInt()), row[1] as String?)
+            val envId = (row[2] as String?)?.takeIf(String::isNotBlank) ?: DefaultSessionEnvironmentId
+            put(AgentId((row[0] as Number).toInt()), SessionCatalogGroup(cwd = row[1] as String?, environmentId = envId))
         }
     }
 
     private fun publishGroupsCommitted(
-        changes: Map<String?, Boolean>,
+        changes: Map<SessionCatalogGroup, Boolean>,
         activeTurnIds: Set<AgentId> = lastKnownActiveTurnIds,
     ) {
         if (changes.isNotEmpty()) {
             database.withConnection { conn ->
                 groupNonces.committed(
-                    changes.mapValues { (cwd, exists) ->
-                        if (exists) conn.readSessionGroupNonce(cwd) else null
+                    changes.mapValues { (group, exists) ->
+                        if (exists) conn.readSessionGroupNonce(group) else null
                     },
                     runningGroups(conn, activeTurnIds),
                 )
@@ -463,7 +475,7 @@ public actual class PostgresKodexSessionRepository internal constructor(
     ): KodexSessionEntry {
         val rootId = AgentId((row[0] as Number).toInt())
         val owner = activeSessions[rootId]?.takeIf { it.coroutineContext[Job]?.isActive == true }
-        val rawEnvId = (row.getOrNull(6) as String?)?.takeIf { it != DefaultSessionEnvironmentId }
+        val resolvedEnvId = (row.getOrNull(6) as String?)?.takeIf(String::isNotBlank) ?: DefaultSessionEnvironmentId
         return object : KodexSessionEntry {
             override val rootAgentId = rootId
             override val archived = row[1] as Boolean
@@ -472,7 +484,7 @@ public actual class PostgresKodexSessionRepository internal constructor(
             override val lastActivityAt = row[5] as Instant?
             override val isActive = owner != null
             override val running = (owner?.runtime?.runningTurn?.value != null) || (rootId in activeTurnIds)
-            override val environmentId = rawEnvId
+            override val environmentId = resolvedEnvId
             override suspend fun archive() = archive(rootId, true)
             override suspend fun unarchive() = archive(rootId, false)
         }
@@ -592,7 +604,7 @@ public actual class PostgresKodexSessionRepository internal constructor(
         window: IntRange?,
         signals: AfterCommitSignals,
         environmentIdOverride: String? = null,
-    ): Pair<AgentId, Map<String?, Boolean>> {
+    ): Pair<AgentId, Map<SessionCatalogGroup, Boolean>> {
         val resolvedEnvironmentId = environmentIdOverride?.trim()?.takeIf(String::isNotEmpty)
             ?: sourceAgent?.let { queryAgentEnvironmentId(tx, it) }
             ?: environmentId
@@ -1016,7 +1028,7 @@ private val RepositoryBindings = setOf(
 internal data class RepositoryInventory(
     val entries: List<AgentId>,
     val deadlines: Map<AgentId, PendingAwaitDeadline>,
-    val groupNonces: Map<String?, Long>,
+    val groupNonces: Map<SessionCatalogGroup, Long>,
 )
 
 private fun readInventory(session: PostgresSqlSession): RepositoryInventory = RepositoryInventory(

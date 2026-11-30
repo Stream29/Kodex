@@ -434,4 +434,35 @@ val postgresRepositoryTest by testSuite(compartment = { TestCompartment.RealTime
             }
         }
     }
+
+    test("identical cwd on distinct environments produces separate StoredSessionGroup rows and isolated pages") {
+        pgFixture { db ->
+            testKodexAgentDependencies().use { dependencies ->
+                PostgresKodexSessionRepository(db, dependencies, InMemoryMqBroker()).use { repo ->
+                    val sharedPath = kotlinx.io.files.Path("/workspace/repo")
+                    val rootEnvA = repo.create(environmentId = "env-a")
+                    repo.open(rootEnvA).runtime.modify { it.initialize(settings("alpha").copy(cwd = sharedPath)) }
+
+                    val rootEnvB = repo.create(environmentId = "env-b")
+                    repo.open(rootEnvB).runtime.modify { it.initialize(settings("beta").copy(cwd = sharedPath)) }
+
+                    val groups = repo.listSessionGroups()
+                    assertEquals(2, groups.size)
+                    assertEquals(
+                        setOf("env-a" to "/workspace/repo", "env-b" to "/workspace/repo"),
+                        groups.map { it.environmentId to it.cwd }.toSet(),
+                    )
+
+                    val pageA = repo.listSessionsInGroup("/workspace/repo", includeArchived = true, limit = 10, environmentId = "env-a")
+                    val pageB = repo.listSessionsInGroup("/workspace/repo", includeArchived = true, limit = 10, environmentId = "env-b")
+                    val pageLocal = repo.listSessionsInGroup("/workspace/repo", includeArchived = true, limit = 10, environmentId = "local")
+
+                    assertEquals(listOf(rootEnvA), pageA.entries.map { it.rootAgentId })
+                    assertEquals(listOf(rootEnvB), pageB.entries.map { it.rootAgentId })
+                    assertTrue(pageLocal.entries.isEmpty())
+                    assertEquals(0L, pageLocal.groupNonce)
+                }
+            }
+        }
+    }
 }

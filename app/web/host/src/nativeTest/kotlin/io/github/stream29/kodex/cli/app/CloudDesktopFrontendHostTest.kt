@@ -23,6 +23,13 @@ import io.github.stream29.kodex.backend.BackendBusinessProtocol
 import io.github.stream29.kodex.cli.settings.KodexAuthSource
 import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
 import io.github.stream29.kodex.cli.settings.SessionTitleSettings
+import io.github.stream29.kodex.env.protocol.BuiltInLocalEnvironmentId
+import io.github.stream29.kodex.env.protocol.EnvironmentCapabilities
+import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
+import io.github.stream29.kodex.env.protocol.EnvironmentId
+import io.github.stream29.kodex.env.protocol.EnvironmentStatus
+import io.github.stream29.kodex.env.protocol.OsPlatform
+import io.github.stream29.kodex.env.protocol.createBuiltInLocalEnvironmentDescriptor
 import io.github.stream29.kodex.mcp.contract.McpCatalogTool
 import io.github.stream29.kodex.mcp.contract.McpCodexImportCandidate
 import io.github.stream29.kodex.mcp.contract.McpManagedServerState
@@ -146,8 +153,22 @@ private fun sampleSettings(authSource: KodexAuthSource = KodexAuthSource.Codex):
 
 private class FakeUpstreamGlobalRpc : GlobalRpc {
     val settingsFlow = MutableStateFlow(sampleSettings(KodexAuthSource.Codex))
-    val createdPaths = mutableListOf<Path>()
+    val createdSessions = mutableListOf<Pair<Path, String>>()
+    val environmentsFlow = MutableStateFlow(
+        listOf(
+            createBuiltInLocalEnvironmentDescriptor(OsPlatform.Linux, "cloud-host"),
+            EnvironmentDescriptor(
+                environmentId = EnvironmentId("mac-laptop"),
+                displayName = "MacBook Pro",
+                osPlatform = OsPlatform.Macos,
+                hostname = "mbp.local",
+                capabilities = EnvironmentCapabilities(capabilities = emptySet()),
+                status = EnvironmentStatus.Online,
+            ),
+        ),
+    )
     var nextAgentId = 10
+    private val sessionEnvs = mutableMapOf<AgentId, String>()
     val groups = mutableListOf(
         SessionGroupSummary(
             cwd = "/workspace/demo",
@@ -155,16 +176,60 @@ private class FakeUpstreamGlobalRpc : GlobalRpc {
             latestUpdatedAt = Instant.fromEpochMilliseconds(1_700_000_000_000L),
             hasRunning = false,
             hasUnarchived = true,
+            environmentId = "local",
+        ),
+        SessionGroupSummary(
+            cwd = "/workspace/demo",
+            groupNonce = 3L,
+            latestUpdatedAt = Instant.fromEpochMilliseconds(1_700_000_050_000L),
+            hasRunning = false,
+            hasUnarchived = true,
+            environmentId = "mac-laptop",
         ),
     )
 
     override suspend fun getSettings(): BackendSettings = settingsFlow.value
     override fun getSettingsFlow(): Flow<BackendSettings> = settingsFlow.asStateFlow()
-    override suspend fun createSession(cwd: Path): AgentId {
-        createdPaths += cwd
-        return AgentId(nextAgentId++)
+    override suspend fun getEnvironments(): List<EnvironmentDescriptor> = environmentsFlow.value
+    override fun getEnvironmentsFlow(): Flow<List<EnvironmentDescriptor>> = environmentsFlow.asStateFlow()
+    override suspend fun revokeEnvironment(environmentId: EnvironmentId): Boolean {
+        if (environmentId == BuiltInLocalEnvironmentId) return false
+        var changed = false
+        environmentsFlow.value = environmentsFlow.value.map { desc ->
+            if (desc.environmentId == environmentId && desc.status != EnvironmentStatus.Revoked) {
+                changed = true
+                desc.copy(status = EnvironmentStatus.Revoked)
+            } else {
+                desc
+            }
+        }
+        return changed
+    }
+    override suspend fun getSessionEnvironmentId(rootAgentId: AgentId): String =
+        sessionEnvs[rootAgentId] ?: "local"
+    override suspend fun createSession(cwd: Path, environmentId: String): AgentId {
+        val id = AgentId(nextAgentId++)
+        createdSessions += cwd to environmentId
+        sessionEnvs[id] = environmentId
+        return id
     }
     override suspend fun listSessionGroups(): List<SessionGroupSummary> = groups.toList()
+    override fun getSessionGroupNonceFlow(cwd: String?, environmentId: String): Flow<Long> =
+        MutableStateFlow(if (environmentId == "mac-laptop") 3L else 7L)
+    override suspend fun listSessionsInGroup(
+        cwd: String?,
+        includeArchived: Boolean,
+        limit: Int?,
+        environmentId: String,
+    ): SessionGroupPage = SessionGroupPage(
+        cwd = cwd,
+        groupNonce = if (environmentId == "mac-laptop") 3L else 7L,
+        entries = sessionEnvs.entries
+            .filter { (_, env) -> env == environmentId }
+            .map { (id, env) -> SessionCatalogEntry(rootAgentId = id, environmentId = env) },
+        hiddenCount = 0,
+        environmentId = environmentId,
+    )
 
     override suspend fun validateDirectory(query: DirectoryQuery): DirectoryValidationResult = error("unused")
     override suspend fun listDirectories(query: DirectoryQuery): DirectoryListResult = error("unused")
@@ -192,8 +257,6 @@ private class FakeUpstreamGlobalRpc : GlobalRpc {
     override suspend fun getCodexMcpSettings(): List<McpCodexImportCandidate> = error("unused")
     override suspend fun getSessionCatalog(includeArchived: Boolean): List<SessionCatalogEntry> = error("unused")
     override fun getSessionGroupsNonceFlow(): Flow<Long> = error("unused")
-    override fun getSessionGroupNonceFlow(cwd: String?): Flow<Long> = error("unused")
-    override suspend fun listSessionsInGroup(cwd: String?, includeArchived: Boolean, limit: Int?): SessionGroupPage = error("unused")
     override suspend fun isRootAgent(agentId: AgentId): Boolean = error("unused")
     override suspend fun spawnSession(request: SessionSpawnRequest): SessionSpawnResult = error("unused")
     override suspend fun queryAgentSql(sql: String): AgentSqlQueryResult = error("unused")
@@ -594,12 +657,20 @@ val cloudDesktopFrontendHostTest by testSuite {
 
                         // Suspend RPCs across both hops
                         assertEquals(KodexAuthSource.Codex, global.getSettings().authSource)
-                        val createdId = global.createSession(Path("/workspace/demo/sub"))
+                        val envs = global.getEnvironments()
+                        assertEquals(listOf(BuiltInLocalEnvironmentId, EnvironmentId("mac-laptop")), envs.map { it.environmentId })
+                        assertFalse(global.revokeEnvironment(BuiltInLocalEnvironmentId))
+                        val createdId = global.createSession(Path("/workspace/demo/sub"), environmentId = "mac-laptop")
                         assertEquals(AgentId(10), createdId)
-                        assertEquals(listOf(Path("/workspace/demo/sub")), upstreamGlobal.createdPaths)
+                        assertEquals(listOf(Path("/workspace/demo/sub") to "mac-laptop"), upstreamGlobal.createdSessions)
+                        assertEquals("mac-laptop", global.getSessionEnvironmentId(createdId))
                         val groups = global.listSessionGroups()
-                        assertEquals(1, groups.size)
-                        assertEquals("/workspace/demo", groups.single().cwd)
+                        assertEquals(2, groups.size)
+                        assertEquals(listOf("local", "mac-laptop"), groups.map { it.environmentId })
+                        val remotePage = global.listSessionsInGroup("/workspace/demo", includeArchived = true, limit = 10, environmentId = "mac-laptop")
+                        assertEquals("mac-laptop", remotePage.environmentId)
+                        assertEquals(listOf(createdId), remotePage.entries.map { it.rootAgentId })
+                        assertTrue(global.revokeEnvironment(EnvironmentId("mac-laptop")))
                         val initialSteers = runtime.getPendingSteer(createdId)
                         assertEquals(1, initialSteers.size)
 
@@ -668,6 +739,74 @@ val cloudDesktopFrontendHostTest by testSuite {
                 http.close()
             }
         }
+        }
+    }
+
+    test("failureWatcher closes active loopback WebSocket even when caller thread is blocked in native GUI loop") {
+        @OptIn(kotlinx.coroutines.DelicateCoroutinesApi::class, kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+        kotlinx.coroutines.newSingleThreadContext("simulated-gui-main").use { mainThread ->
+            val upstreamGlobal = FakeUpstreamGlobalRpc()
+            val upstreamRuntime = FakeUpstreamAgentRuntimeRpc()
+            withContext(Dispatchers.Default) {
+                withFakeUpstreamConnection(upstreamGlobal, upstreamRuntime) { upstreamConnection ->
+                    withContext(mainThread) {
+                        withCloudDesktopFrontendHost(
+                            connection = upstreamConnection,
+                            workingDirectory = "/workspace/demo",
+                            backendLabel = "kodex.example.com:8443",
+                            openResource = ::openSampleAsset,
+                            newSecret = ::newDesktopSecret,
+                        ) { launchUrl ->
+                            val unparkMain = kotlin.concurrent.AtomicInt(0)
+                            val mainBlocked = CompletableDeferred<Unit>()
+                            val verifier = async(Dispatchers.Default) {
+                                mainBlocked.await()
+                                val http = HttpClient(ClientCIO) {
+                                    followRedirects = false
+                                    install(ClientWebSockets)
+                                }
+                                try {
+                                    val (origin, port) = parseOriginFromLaunchUrl(launchUrl)
+                                    val launchReply = http.get(launchUrl)
+                                    val cookieHeader = extractDesktopCookieHeader(
+                                        launchReply.headers.getAll(HttpHeaders.SetCookie).orEmpty(),
+                                    )
+                                    val wsSocket = http.webSocketSession(
+                                        "ws://127.0.0.1:$port/rpc/v1?protocol=$BackendBusinessProtocol",
+                                    ) {
+                                        header(HttpHeaders.Cookie, cookieHeader)
+                                        header(HttpHeaders.Origin, origin)
+                                    }
+                                    val transport = WebSocketRpcTransport(wsSocket, currentCoroutineContext())
+                                    try {
+                                        val localClient = object : InitializedKrpcClient(
+                                            rpcClientConfig { serialization { json { serializersModule = RpcWireSerializers } } },
+                                            transport,
+                                        ) {}
+                                        assertEquals(KodexAuthSource.Codex, localClient.withService<GlobalRpc>().getSettings().authSource)
+                                        upstreamConnection.fail("Upstream dropped while GUI main thread blocked.")
+                                        withTimeout(5_000) { transport.awaitClosed() }
+                                        assertFalse(transport.alive)
+                                    } finally {
+                                        withContext(NonCancellable) {
+                                            transport.shutdown()
+                                            wsSocket.close()
+                                        }
+                                    }
+                                } finally {
+                                    http.close()
+                                    unparkMain.value = 1
+                                }
+                            }
+                            mainBlocked.complete(Unit)
+                            while (unparkMain.value == 0) {
+                                platform.posix.usleep(10_000u)
+                            }
+                            verifier.await()
+                        }
+                    }
+                }
+            }
         }
     }
 }

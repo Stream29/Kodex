@@ -25,3 +25,24 @@ kotlin {
         }
     }
 }
+
+val pgTestEnvNames = listOf(
+    "KODEX_TEST_PG_HOST",
+    "KODEX_TEST_PG_PORT",
+    "KODEX_TEST_PG_DB",
+    "KODEX_TEST_PG_USER",
+    "KODEX_TEST_PG_PASSWORD",
+    "KODEX_TEST_PG_RO_USER",
+    "KODEX_TEST_PG_RO_PASSWORD",
+    "KODEX_TEST_PG_TLS_PORT",
+    "KODEX_TEST_PG_TLS_CA",
+    "KODEX_TEST_PG_TLS_WRONG_CA",
+)
+
+tasks.withType<org.gradle.api.tasks.testing.Test>().configureEach {
+    for (envName in pgTestEnvNames) {
+        providers.environmentVariable(envName).orNull?.let { value ->
+            environment(envName, value)
+        }
+    }
+}

@@ -2,6 +2,23 @@
 
 package io.github.stream29.kodex.env.protocol
 
+public actual fun createBuiltInLocalEnvironmentDescriptor(
+    osPlatform: OsPlatform,
+    hostname: String,
+): EnvironmentDescriptor {
+    val resolvedHostname = hostname.trim().ifEmpty { "localhost" }
+    return EnvironmentDescriptor(
+        environmentId = BuiltInLocalEnvironmentId,
+        displayName = "local ($resolvedHostname)",
+        osPlatform = osPlatform,
+        hostname = resolvedHostname,
+        capabilities = EnvironmentCapabilities(capabilities = EnvironmentCapability.entries.toSet()),
+        status = EnvironmentStatus.Online,
+        connectionGeneration = null,
+        lastHeartbeatEpochMillis = null,
+    )
+}
+
 public actual fun validateAgentHandshake(
     hello: EnvironmentControlFrame.AgentHello,
     token: AuthenticatedTokenContext,

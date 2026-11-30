@@ -39,7 +39,7 @@ public actual class PostgresAgentStorage actual constructor(
     private val dispatcher: CoroutineDispatcher,
     private val requireAccess: () -> Unit,
     private val onHistoryChanged: ((Set<AgentCommitType>?) -> Unit)?,
-    private val onSessionGroupsChanged: ((Map<String?, Boolean>) -> Unit)?,
+    private val onSessionGroupsChanged: ((Map<SessionCatalogGroup, Boolean>) -> Unit)?,
 ) : MutableObservableKodexAgentStorage {
     init {
         require(agentId.value >= 0) { "Agent ID must be non-negative: $agentId" }

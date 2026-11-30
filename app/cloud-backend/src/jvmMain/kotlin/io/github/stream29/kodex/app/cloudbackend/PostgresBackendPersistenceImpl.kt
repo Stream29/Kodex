@@ -45,6 +45,8 @@ import io.github.stream29.kodex.agentturn.contract.TurnControlReply
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.agentturn.contract.TurnStore
 import io.github.stream29.kodex.agentturn.core.TurnAgentSnapshot
+import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
+import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.rpc.models.AgentSqlColumn
 import io.github.stream29.kodex.rpc.models.AgentSqlDiagnostic
 import io.github.stream29.kodex.rpc.models.AgentSqlError
@@ -217,7 +219,10 @@ internal class PostgresBackendPersistence(
     override val sessionGroupsNonce: Flow<Long>
         get() = sessions.sessionGroupsNonce
 
-    override fun sessionGroupNonce(cwd: String?): Flow<Long> = sessions.sessionGroupNonce(cwd)
+    override fun sessionGroupNonce(
+        cwd: String?,
+        environmentId: String,
+    ): Flow<Long> = sessions.sessionGroupNonce(cwd, environmentId)
 
     override suspend fun listSessionGroups(): List<BackendSessionGroupSummary> {
         ensureAdmission()
@@ -228,6 +233,7 @@ internal class PostgresBackendPersistence(
                 latestUpdatedAt = group.latestUpdatedAt,
                 hasRunning = group.hasRunning,
                 hasUnarchived = group.hasUnarchived,
+                environmentId = group.environmentId,
             )
         }
     }
@@ -236,14 +242,29 @@ internal class PostgresBackendPersistence(
         cwd: String?,
         includeArchived: Boolean,
         limit: Int?,
+        environmentId: String,
     ): BackendSessionGroupPage {
         ensureAdmission()
-        val page = sessions.listSessionsInGroup(cwd, includeArchived, limit)
+        val page = sessions.listSessionsInGroup(cwd, includeArchived, limit, environmentId)
         return BackendSessionGroupPage(
             groupNonce = page.groupNonce,
             entries = page.entries,
             hiddenCount = page.hiddenCount,
+            environmentId = environmentId,
         )
+    }
+
+    override suspend fun getEnvironments(): List<EnvironmentDescriptor> {
+        ensureAdmission()
+        return environmentBridge.getEnvironments()
+    }
+
+    override fun getEnvironmentsFlow(): Flow<List<EnvironmentDescriptor>> =
+        environmentBridge.getEnvironmentsFlow()
+
+    override suspend fun revokeEnvironment(environmentId: EnvironmentId): Boolean {
+        ensureAdmission()
+        return environmentBridge.revokeEnvironment(environmentId)
     }
 
     override suspend fun projectNotification(signal: AgentNotificationSignal): Notification? = when (signal) {

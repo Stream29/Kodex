@@ -10,6 +10,7 @@ import io.github.stream29.kodex.agentturn.core.TurnWatchdog
 import io.github.stream29.kodex.backend.BackendBusinessProtocol
 import io.github.stream29.kodex.env.protocol.AgentConnectWebSocketPath
 import io.github.stream29.kodex.env.protocol.AuthenticatedTokenContext
+import io.github.stream29.kodex.env.protocol.BuiltInLocalEnvironmentIdValue
 import io.github.stream29.kodex.env.protocol.EnvironmentControlJson
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentId
@@ -793,6 +794,17 @@ public actual suspend fun <R> withCloudBackendServer(
                     call.respondJson(
                         HttpStatusCode.BadRequest,
                         buildJsonObject { put("error", "Environment ID is required.") }.toString(),
+                    )
+                    return@post
+                }
+                if (rawId == BuiltInLocalEnvironmentIdValue) {
+                    call.respondJson(
+                        HttpStatusCode.BadRequest,
+                        buildJsonObject {
+                            put("environment_id", rawId)
+                            put("revoked", false)
+                            put("error", "Built-in 'local' environment cannot be revoked.")
+                        }.toString(),
                     )
                     return@post
                 }

@@ -5,10 +5,11 @@ package io.github.stream29.kodex.app.cloudbackend
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
-import io.github.stream29.kodex.agentstorage.postgres.initializeKodexPostgresSchema
-import io.github.stream29.kodex.agentstorage.postgres.requireKodexPostgresSchema
+import io.github.stream29.kodex.agentstorage.postgres.ensureKodexPostgresSchema
 import io.github.stream29.kodex.env.protocol.AuthenticatedTokenContext
 import io.github.stream29.kodex.env.protocol.BackendInstanceId
+import io.github.stream29.kodex.env.protocol.BuiltInLocalEnvironmentId
+import io.github.stream29.kodex.env.protocol.BuiltInLocalEnvironmentIdValue
 import io.github.stream29.kodex.env.protocol.EnvironmentCapabilities
 import io.github.stream29.kodex.env.protocol.EnvironmentControlJson
 import io.github.stream29.kodex.env.protocol.EnvironmentId
@@ -27,14 +28,6 @@ import kotlin.time.Instant
 private val TokenRandom = SecureRandom()
 private val HexFormatter: HexFormat = HexFormat.of()
 private val UrlSafeBase64: Base64.Encoder = Base64.getUrlEncoder().withoutPadding()
-
-private val KodexCoreTables: Set<String> = setOf(
-    "agents",
-    "agent_commits",
-    "session_catalog_view",
-    "session_groups",
-    "schedules",
-)
 
 public actual fun ensureCloudAuthSchema(database: PostgresDatabase) {
     val initialBackendInstanceId = UUID.randomUUID().toString()
@@ -113,20 +106,7 @@ public actual fun ensureCloudAuthSchema(database: PostgresDatabase) {
 }
 
 public actual fun ensureKodexCloudPostgresSchema(database: PostgresDatabase) {
-    val existingTables = database.withConnection { conn ->
-        conn.query(
-            """
-            SELECT table_name
-            FROM information_schema.tables
-            WHERE table_schema = ? AND table_type = 'BASE TABLE'
-            """.trimIndent(),
-            listOf(database.config.schema),
-        ).mapNotNull { it.firstOrNull() as? String }.toSet()
-    }
-    if (existingTables.none { it in KodexCoreTables }) {
-        initializeKodexPostgresSchema(database)
-    }
-    requireKodexPostgresSchema(database)
+    ensureKodexPostgresSchema(database)
     ensureCloudAuthSchema(database)
 }
 
@@ -446,6 +426,9 @@ public actual class PostgresDeviceTokenStore actual constructor(
         }
 
     public actual fun revokeEnvironment(environmentId: EnvironmentId): Boolean {
+        if (environmentId == BuiltInLocalEnvironmentId || environmentId.value.trim() == BuiltInLocalEnvironmentIdValue) {
+            return false
+        }
         val now = clock.now()
         return database.transaction { tx ->
             val envRow = tx.query(

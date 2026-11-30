@@ -7,6 +7,8 @@ import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.env.protocol.AuthenticatedTokenContext
 import io.github.stream29.kodex.env.protocol.BackendInstanceId
+import io.github.stream29.kodex.env.protocol.BuiltInLocalEnvironmentId
+import io.github.stream29.kodex.env.protocol.BuiltInLocalEnvironmentIdValue
 import io.github.stream29.kodex.env.protocol.ConnectionGeneration
 import io.github.stream29.kodex.env.protocol.DisconnectReason
 import io.github.stream29.kodex.env.protocol.EnvironmentCallTracker
@@ -22,7 +24,9 @@ import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.env.protocol.ExecutionCallId
 import io.github.stream29.kodex.env.protocol.HandshakeErrorCode
 import io.github.stream29.kodex.env.protocol.NotDispatchedReason
+import io.github.stream29.kodex.env.protocol.OsPlatform
 import io.github.stream29.kodex.env.protocol.RemoteCallState
+import io.github.stream29.kodex.env.protocol.createBuiltInLocalEnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.validateAgentHandshake
 import io.ktor.server.websocket.DefaultWebSocketServerSession
 import io.ktor.websocket.CloseReason
@@ -49,11 +53,27 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import java.net.InetAddress
 import java.util.UUID
 import kotlin.time.Clock
 import kotlin.time.Duration.Companion.seconds
 
 private val hubLogger = KotlinLogging.logger {}
+
+internal fun buildHostLocalEnvironmentDescriptor(): EnvironmentDescriptor {
+    val rawOs = System.getProperty("os.name").orEmpty().lowercase()
+    val osPlatform = when {
+        "mac" in rawOs || "darwin" in rawOs -> OsPlatform.Macos
+        "win" in rawOs -> OsPlatform.Windows
+        else -> OsPlatform.Linux
+    }
+    val hostname = runCatching { InetAddress.getLocalHost().hostName }
+        .getOrNull()
+        ?.trim()
+        ?.takeIf { it.isNotEmpty() }
+        ?: "localhost"
+    return createBuiltInLocalEnvironmentDescriptor(osPlatform = osPlatform, hostname = hostname)
+}
 
 private const val HandshakeTimeoutMillis: Long = 10_000L
 private const val OutgoingChannelCapacity: Int = 256
@@ -97,6 +117,7 @@ public actual class EnvironmentConnectionHub actual constructor(
     private val tracker: EnvironmentCallTracker = EnvironmentCallTracker()
     private val liveSessions: MutableMap<EnvironmentId, LiveAgentSession> = mutableMapOf()
     private val pendingCalls: MutableMap<ExecutionCallId, PendingCallHandle> = mutableMapOf()
+    private val localEnvironmentDescriptor: EnvironmentDescriptor = buildHostLocalEnvironmentDescriptor()
 
     public actual val backendInstanceId: BackendInstanceId = tokenStore.getBackendInstanceId()
 
@@ -128,29 +149,35 @@ public actual class EnvironmentConnectionHub actual constructor(
                 .filterValues { !it.closed }
                 .mapValues { (_, live) -> live.capabilities }
         }
-        val descriptors = persisted.map { record ->
-            val liveInfo = liveSnapshot[record.environmentId]
-            val status = when {
-                record.revokedAt != null -> EnvironmentStatus.Revoked
-                liveInfo != null -> EnvironmentStatus.Online
-                else -> EnvironmentStatus.Offline
+        val descriptors = buildList(persisted.size + 1) {
+            add(localEnvironmentDescriptor)
+            for (record in persisted) {
+                if (record.environmentId == BuiltInLocalEnvironmentId) continue
+                val liveInfo = liveSnapshot[record.environmentId]
+                val status = when {
+                    record.revokedAt != null -> EnvironmentStatus.Revoked
+                    liveInfo != null -> EnvironmentStatus.Online
+                    else -> EnvironmentStatus.Offline
+                }
+                val persistedHeartbeat = record.lastHeartbeatAt?.toEpochMilliseconds()
+                val lastHeartbeat = when {
+                    liveInfo != null && persistedHeartbeat != null -> maxOf(liveInfo.second, persistedHeartbeat)
+                    liveInfo != null -> liveInfo.second
+                    else -> persistedHeartbeat
+                }
+                add(
+                    EnvironmentDescriptor(
+                        environmentId = record.environmentId,
+                        displayName = record.displayName,
+                        osPlatform = record.osPlatform,
+                        hostname = record.hostname,
+                        capabilities = liveCapsSnapshot[record.environmentId] ?: record.capabilities,
+                        status = status,
+                        connectionGeneration = if (status == EnvironmentStatus.Online) liveInfo?.first else null,
+                        lastHeartbeatEpochMillis = lastHeartbeat,
+                    ),
+                )
             }
-            val persistedHeartbeat = record.lastHeartbeatAt?.toEpochMilliseconds()
-            val lastHeartbeat = when {
-                liveInfo != null && persistedHeartbeat != null -> maxOf(liveInfo.second, persistedHeartbeat)
-                liveInfo != null -> liveInfo.second
-                else -> persistedHeartbeat
-            }
-            EnvironmentDescriptor(
-                environmentId = record.environmentId,
-                displayName = record.displayName,
-                osPlatform = record.osPlatform,
-                hostname = record.hostname,
-                capabilities = liveCapsSnapshot[record.environmentId] ?: record.capabilities,
-                status = status,
-                connectionGeneration = if (status == EnvironmentStatus.Online) liveInfo?.first else null,
-                lastHeartbeatEpochMillis = lastHeartbeat,
-            )
         }
         _environments.value = descriptors
         return descriptors
@@ -296,6 +323,9 @@ public actual class EnvironmentConnectionHub actual constructor(
     }
 
     public actual suspend fun revokeEnvironment(environmentId: EnvironmentId): Boolean {
+        if (environmentId == BuiltInLocalEnvironmentId || environmentId.value.trim() == BuiltInLocalEnvironmentIdValue) {
+            return false
+        }
         val revokedInDb = withContext(Dispatchers.IO) {
             tokenStore.revokeEnvironment(environmentId)
         }
@@ -346,6 +376,16 @@ public actual class EnvironmentConnectionHub actual constructor(
                 session = session,
                 code = HandshakeErrorCode.INVALID_HELLO,
                 message = "Expected agent_hello as initial frame, got ${decodedFirst::class.simpleName}.",
+            )
+            return
+        }
+        if (hello.environmentId == BuiltInLocalEnvironmentId ||
+            hello.environmentId.value.trim() == BuiltInLocalEnvironmentIdValue
+        ) {
+            sendHandshakeRejection(
+                session = session,
+                code = HandshakeErrorCode.INVALID_HELLO,
+                message = "Built-in 'local' environment ID is reserved and cannot be registered by a remote daemon.",
             )
             return
         }

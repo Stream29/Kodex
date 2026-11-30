@@ -14,6 +14,7 @@ import io.github.stream29.kodex.cli.sessiontitle.SessionTitleGenerator
 import io.github.stream29.kodex.cli.sessiontitle.attachSessionTitleGeneration
 import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
 import io.github.stream29.kodex.cli.settings.SessionTitleSettings
+import io.github.stream29.kodex.env.protocol.BuiltInLocalEnvironmentIdValue
 import io.github.stream29.kodex.openai.Reasoning
 import io.github.stream29.kodex.openai.ModelInfo
 import io.github.stream29.kodex.rpc.models.DirectoryQuery
@@ -69,18 +70,57 @@ internal class BackendSessionManagement(
         }
     }
 
-    suspend fun createSession(cwd: Path): AgentId = inBackend {
+    suspend fun createSession(
+        cwd: Path,
+        environmentId: String = BuiltInLocalEnvironmentIdValue,
+    ): AgentId = inBackend {
         commands.withLock {
+            val normalizedEnvId = environmentId.trim().ifEmpty { BuiltInLocalEnvironmentIdValue }
+            val resolvedCwd = if (normalizedEnvId == BuiltInLocalEnvironmentIdValue) {
+                cwd
+            } else {
+                val remoteValidated = validateEnvironmentDirectory(
+                    normalizedEnvId,
+                    DirectoryQuery(
+                        path = cwd.toString(),
+                        launchBaseDirectory = "",
+                        environmentId = normalizedEnvId,
+                    ),
+                )
+                when (remoteValidated) {
+                    is DirectoryValidationResult.Directory -> Path(remoteValidated.path)
+                    is DirectoryValidationResult.Failure ->
+                        throw IllegalArgumentException(
+                            "Invalid working directory '$cwd' on environment '$normalizedEnvId': ${remoteValidated.reason}",
+                        )
+                    null ->
+                        throw IllegalArgumentException(
+                            "Environment '$normalizedEnvId' is unavailable or cannot validate working directory '$cwd'.",
+                        )
+                }
+            }
             val defaults = newSessionDefaults()
             val initialSettings = KodexAgentSettings(
                 model = defaults.model,
                 reasoning = Reasoning(effort = defaults.reasoningEffort),
                 serviceTier = defaults.serviceTier,
                 requestUserInputMode = defaults.requestUserInputMode,
-                cwd = cwd,
+                cwd = resolvedCwd,
             )
-            create(initialSettings, attachAutoTitle = true) { "Session $it" }.first
+            create(
+                initialSettings = initialSettings,
+                attachAutoTitle = true,
+                environmentId = normalizedEnvId,
+            ) { "Session $it" }.first
         }
+    }
+
+    suspend fun getSessionEnvironmentId(rootAgentId: AgentId): String = inBackend {
+        requireRootSession(rootAgentId)
+        repository.getSessionEnvironmentId(rootAgentId)
+            ?.trim()
+            ?.takeIf(String::isNotEmpty)
+            ?: BuiltInLocalEnvironmentIdValue
     }
 
     suspend fun spawnSession(request: SessionSpawnRequest, models: () -> List<ModelInfo>): SessionSpawnResult = inBackend {
@@ -100,7 +140,7 @@ internal class BackendSessionManagement(
             val effectiveEnvironmentId = requestedEnvironmentId?.trim()
                 ?: request.source?.let { source -> repository.getSessionEnvironmentId(source.agentId) }
             val localRawDirectory = request.workingDirectory ?: inherited?.cwd?.toString() ?: request.launchDirectory
-            val cwd = if (effectiveEnvironmentId != null) {
+            val cwd = if (effectiveEnvironmentId != null && effectiveEnvironmentId != BuiltInLocalEnvironmentIdValue) {
                 val remoteTargetPath = request.workingDirectory ?: inherited?.cwd?.toString() ?: "."
                 val remoteValidated = validateEnvironmentDirectory(
                     effectiveEnvironmentId,

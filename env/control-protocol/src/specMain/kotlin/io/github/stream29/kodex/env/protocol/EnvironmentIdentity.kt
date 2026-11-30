@@ -34,6 +34,16 @@ public const val DefaultEnvironmentDeadTimeoutMillis: Long = 40_000L
 public const val AgentConnectWebSocketPath: String = "/agent/v1/connect"
 
 /**
+ * Reserved identifier string for the Cloud Backend's built-in host environment.
+ */
+public const val BuiltInLocalEnvironmentIdValue: String = "local"
+
+/**
+ * Reserved [EnvironmentId] for the Cloud Backend's built-in host environment.
+ */
+public val BuiltInLocalEnvironmentId: EnvironmentId = EnvironmentId(BuiltInLocalEnvironmentIdValue)
+
+/**
  * Stable identifier of a single Kodex Backend database instance.
  *
  * Used during handshake verification to prevent connecting an Agent or Frontend to the wrong backend.
@@ -182,3 +192,12 @@ public data class EnvironmentDescriptor(
     public val connectionGeneration: ConnectionGeneration? = null,
     public val lastHeartbeatEpochMillis: Long? = null,
 )
+
+/**
+ * Builds the canonical [EnvironmentDescriptor] for the Cloud Backend's built-in `"local"` host
+ * environment (`status = Online`, `connectionGeneration = null`, `lastHeartbeatEpochMillis = null`).
+ */
+public expect fun createBuiltInLocalEnvironmentDescriptor(
+    osPlatform: OsPlatform,
+    hostname: String = "localhost",
+): EnvironmentDescriptor

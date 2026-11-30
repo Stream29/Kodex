@@ -14,14 +14,25 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
+import kotlin.test.assertTrue
 
 val sessionCreationValuesTest by testSuite {
-    test("generated GlobalRpc creation descriptor has only a required serialized cwd") {
-        val creation = assertNotNull(serviceDescriptorOf<GlobalRpc>().getCallable("createSession"))
-        val cwd = creation.parameters.single()
+    test("generated GlobalRpc creation and multi-env descriptors expose required cwd and optional environmentId") {
+        val descriptor = serviceDescriptorOf<GlobalRpc>()
+        val creation = assertNotNull(descriptor.getCallable("createSession"))
+        assertEquals(2, creation.parameters.size)
+        val cwd = creation.parameters[0]
         assertEquals("cwd", cwd.name)
         assertFalse(cwd.isOptional)
         assertEquals(PathAsStringSerializer::class, cwd.type.annotations.filterIsInstance<Serializable>().single().with)
+        val environmentId = creation.parameters[1]
+        assertEquals("environmentId", environmentId.name)
+        assertTrue(environmentId.isOptional)
+
+        assertNotNull(descriptor.getCallable("getEnvironments"))
+        assertNotNull(descriptor.getCallable("getEnvironmentsFlow"))
+        assertNotNull(descriptor.getCallable("revokeEnvironment"))
+        assertNotNull(descriptor.getCallable("getSessionEnvironmentId"))
     }
 
     test("creation path serializer round trips Unicode spaces and quoted path text as a JSON string") {

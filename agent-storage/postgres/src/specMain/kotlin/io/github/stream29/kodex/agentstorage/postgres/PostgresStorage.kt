@@ -25,7 +25,7 @@ import kotlin.time.Instant
  * [onHistoryChanged] runs after commit and after publishing observable state, for appends and
  * reverts that actually changed history. It receives changed types or `null` for a revert.
  * [onSessionGroupsChanged] has the same after-commit boundary and is called only for roots
- * with a catalog change; the map reports affected cwd keys and whether each still exists.
+ * with a catalog change; the map reports affected `(environmentId, cwd)` group keys and whether each still exists.
  */
 public expect class PostgresAgentStorage(
     database: PostgresDatabase,
@@ -33,7 +33,7 @@ public expect class PostgresAgentStorage(
     dispatcher: CoroutineDispatcher = Dispatchers.IO,
     requireAccess: () -> Unit = {},
     onHistoryChanged: ((Set<AgentCommitType>?) -> Unit)? = null,
-    onSessionGroupsChanged: ((Map<String?, Boolean>) -> Unit)? = null,
+    onSessionGroupsChanged: ((Map<SessionCatalogGroup, Boolean>) -> Unit)? = null,
 ) : MutableObservableKodexAgentStorage {
     override val agentId: AgentId
     override val cacheNonce: StateFlow<Long>
