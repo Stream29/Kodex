@@ -345,6 +345,7 @@ val cliToolExecutionTest by testSuite(compartment = { TestCompartment.RealTime }
         assertEquals(AgentId(7), envelope.error?.agentId)
     }
     test("resolveCloudBackendConfig combines CLI flags with KODEX_BACKEND_URL and KODEX_BACKEND_TOKEN") {
+        val isolatedHome = Path(SystemTemporaryDirectory, "kodex-cli-env-test-${Random.nextLong().toULong()}")
         val fromEnv = resolveCloudBackendConfig(
             target = null,
             env = { name ->
@@ -354,6 +355,7 @@ val cliToolExecutionTest by testSuite(compartment = { TestCompartment.RealTime }
                     else -> null
                 }
             },
+            defaultHome = { isolatedHome },
         )
         assertEquals("https://cloud.example.com", fromEnv.backendUrl)
         assertEquals("env-secret-token", fromEnv.token)
@@ -367,6 +369,7 @@ val cliToolExecutionTest by testSuite(compartment = { TestCompartment.RealTime }
                     else -> null
                 }
             },
+            defaultHome = { isolatedHome },
         )
         assertEquals("http://127.0.0.1:8080/base", overridden.backendUrl)
         assertEquals("flag-token", overridden.token)
@@ -806,6 +809,8 @@ val cliToolExecutionTest by testSuite(compartment = { TestCompartment.RealTime }
                     assertTrue(toolLines.any { it.startsWith("kodex search\t") })
                     assertTrue(toolLines.any { it.startsWith("kodex image\t") })
                     assertTrue(toolLines.any { it.startsWith("kodex mcp list\t") })
+                    assertTrue(toolLines.none { it.startsWith("kodex config") })
+                    assertTrue(toolLines.none { it.startsWith("kodex daemon") })
                 }
             }
         } finally {

@@ -7,6 +7,9 @@ import io.github.stream29.kodex.rpc.local.BackendConnectionState
 import io.github.stream29.kodex.rpc.local.FrontendRpcConnection
 import io.github.stream29.kodex.rpc.local.ManagedFrontendRpcConnection
 import io.github.stream29.kodex.rpc.websocket.WebSocketRpcTransport
+import io.github.stream29.kodex.utils.kodexhome.KodexHome
+import io.github.stream29.kodex.utils.kotlinxiocoroutines.CoroutineFileSystem
+import io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSystem
 import io.github.stream29.kodex.utils.osenvironment.environmentVariable
 import io.ktor.client.HttpClient
 import io.ktor.client.plugins.HttpTimeout
@@ -19,6 +22,7 @@ import io.ktor.websocket.close
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.coroutineScope
@@ -28,6 +32,7 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import kotlinx.io.files.Path
 import kotlinx.rpc.krpc.client.InitializedKrpcClient
 import kotlinx.rpc.krpc.rpcClientConfig
 import kotlinx.rpc.krpc.serialization.json.json
@@ -43,20 +48,42 @@ internal const val CloudRpcEndpointPath: String = "/rpc/v1"
 private val CloudPortPattern = Regex("[1-9][0-9]{0,4}")
 private val CloudIpv6AuthorityPattern = Regex("""^\[([0-9A-Fa-f:]+)\](?::([1-9][0-9]{0,4}))?$""")
 
-internal fun resolveCloudBackendConfig(
+internal class MissingCloudBackendConfigurationException(message: String) : IllegalStateException(message)
+
+internal suspend fun resolveCloudBackendConfig(
     target: CliBackendTarget?,
     env: (String) -> String? = ::environmentVariable,
+    defaultHome: () -> Path = { KodexHome },
+    fileSystem: CoroutineFileSystem = SystemCoroutineFileSystem,
 ): CloudBackendConfig {
-    val rawUrl = target?.backendUrl
+    val flagOrEnvUrl = target?.backendUrl
         ?: env(KodexBackendUrlEnvironmentVariable)?.trim()?.takeIf { it.isNotEmpty() }
-        ?: error(
-            "Missing cloud backend URL: pass --backend-url <url> or set $KodexBackendUrlEnvironmentVariable.",
+    val flagOrEnvToken = target?.token
+        ?: env(KodexBackendTokenEnvironmentVariable)?.trim()?.takeIf { it.isNotEmpty() }
+
+    val savedConfig = if (flagOrEnvUrl == null || flagOrEnvToken == null) {
+        val configPath = resolveClientConfigPath(explicitPath = null, env = env, defaultHome = defaultHome)
+        if (fileSystem.exists(configPath)) {
+            ClientConfigStore.load(configPath, fileSystem)
+        } else {
+            null
+        }
+    } else {
+        null
+    }
+
+    val rawUrl = flagOrEnvUrl
+        ?: savedConfig?.backendUrl
+        ?: throw MissingCloudBackendConfigurationException(
+            "Missing cloud backend URL: run 'kodex config login --backend-url <url> --token <token>', " +
+                "pass --backend-url <url>, or set $KodexBackendUrlEnvironmentVariable.",
         )
     val url = parseCloudBackendUrl(rawUrl)
-    val rawToken = target?.token
-        ?: env(KodexBackendTokenEnvironmentVariable)?.trim()?.takeIf { it.isNotEmpty() }
-        ?: error(
-            "Missing cloud backend token: pass --token <token> or set $KodexBackendTokenEnvironmentVariable.",
+    val rawToken = flagOrEnvToken
+        ?: savedConfig?.token
+        ?: throw MissingCloudBackendConfigurationException(
+            "Missing cloud backend token: run 'kodex config login --backend-url <url> --token <token>', " +
+                "pass --token <token>, or set $KodexBackendTokenEnvironmentVariable.",
         )
     val token = validateBackendTokenValue(rawToken)
     return CloudBackendConfig(backendUrl = url, token = token)
@@ -171,7 +198,10 @@ internal suspend fun <R> withCloudRpcClient(
     val connection = ManagedFrontendRpcConnection()
     val initial = CompletableDeferred<Unit>()
 
-    val loop = launch connectionLoop@{
+    // Always run the upstream WebSocket transport and kRPC client off any caller-owned
+    // runBlocking main-thread EventLoop so native desktop WebViewWindow.run() pumps
+    // (GTK main loop, AppKit NSApp.run, Win32 message loop) never starve RPC traffic.
+    val loop = launch(Dispatchers.Default) connectionLoop@{
         while (true) {
             if (connection.state.value == BackendConnectionState.Failed) return@connectionLoop
             var transport: WebSocketRpcTransport? = null

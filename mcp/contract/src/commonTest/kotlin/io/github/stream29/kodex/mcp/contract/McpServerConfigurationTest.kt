@@ -66,6 +66,8 @@ val mcpServerConfigurationTest by testSuite {
     }
 
     test("validatedName rejects blank and reserved CLI domain names while allowing punctuation") {
+        assertTrue("config" in ReservedMcpServerNames)
+        assertTrue("daemon" in ReservedMcpServerNames)
         ReservedMcpServerNames.forEach { reserved ->
             assertFailsWith<IllegalArgumentException> {
                 McpServerDraft.Stdio(

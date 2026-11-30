@@ -38,7 +38,8 @@ private suspend fun runLeafCommand(
     invokeTool: suspend (KodexToolLeafCommand) -> Int,
 ): Int {
     var result = 0
-    val outputHandler: (String) -> Unit = if (command.isToolCommand) {
+    val errorToStderr = command.isToolCommand || command is ConfigLeafCommand || command is DaemonLeafCommand
+    val outputHandler: (String) -> Unit = if (errorToStderr) {
         { message -> printCliMessage(message, true) }
     } else {
         ::println
@@ -52,7 +53,7 @@ private suspend fun runLeafCommand(
         when (command) {
             is TuiCommand -> {
                 val cwd = SystemCoroutineFileSystem.resolve(Path("."))
-                val config = resolveCloudBackendConfig(command.backend.resolve())
+                val config = resolveCloudBackendConfig(command.backend.resolve(), defaultHome = { home })
                 if (SystemCoroutineFileSystem.exists(home)) {
                     initializeTuiLogging(resolveCliLoggingHome(home)) { it == processId() }
                 }
@@ -78,7 +79,7 @@ private suspend fun runLeafCommand(
                     is AppCommand -> command.backend.resolve()
                 }
                 val cwd = SystemCoroutineFileSystem.resolve(Path("."))
-                val config = resolveCloudBackendConfig(target)
+                val config = resolveCloudBackendConfig(target, defaultHome = { home })
                 val backendLabel = cloudBackendDisplayLabel(config.backendUrl)
                 installDesktopSignals()
                 withCloudRpcClient(config.backendUrl, config.token) { connection ->
@@ -97,6 +98,12 @@ private suspend fun runLeafCommand(
                         )
                     }
                 }
+            }
+            is ConfigLeafCommand -> {
+                result = executeCliConfigCommand(command, defaultHome = { home })
+            }
+            is DaemonLeafCommand -> {
+                result = executeCliDaemonCommand(command, output = ::printCliMessage)
             }
             is KodexToolLeafCommand -> {
                 result = invokeTool(command)

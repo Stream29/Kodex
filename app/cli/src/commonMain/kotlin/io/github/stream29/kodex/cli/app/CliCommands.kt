@@ -19,8 +19,8 @@ public actual fun parseCloudBackendUrl(value: String): String = normalizeCloudBa
 private fun retiredCommandDiagnostic(token: String): String? = when (token) {
     "backend" ->
         "Command 'kodex backend' has been retired: the local Native SQLite backend has been removed in favor of 'kodex-cloud-backend'. " +
-            "Run kodex-cloud-backend and connect with 'kodex tui --backend-url <url> --token <token>' " +
-            "(or set $KodexBackendUrlEnvironmentVariable and $KodexBackendTokenEnvironmentVariable)."
+            "Run kodex-cloud-backend and configure credentials with 'kodex config login --backend-url <url> --token <token>', " +
+            "pass '--backend-url <url> --token <token>', or set $KodexBackendUrlEnvironmentVariable and $KodexBackendTokenEnvironmentVariable."
     else -> null
 }
 

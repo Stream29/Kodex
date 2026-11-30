@@ -55,17 +55,11 @@ Run from the `Kodex/` root directory:
   ./gradlew :app-cloud-backend:cloudBackendFatJar
   # Output: app/cloud-backend/build/libs/kodex-cloud-backend-<version>-all.jar
   ```
-- **Native CLI/TUI Frontend (`kodex`)**:
+- **Unified Native Client & Daemon (`kodex`)**:
   ```bash
-  # Replace <Target> with LinuxX64, MacosArm64, MacosX64, or MingwX64
+  # Replace <Target> with LinuxX64, LinuxArm64, MacosArm64, or MingwX64
   ./gradlew :app-cli:linkReleaseExecutableLinuxX64
-  # Output: app/cli/build/bin/linuxX64/releaseExecutable/kodex.kexe
-  ```
-- **Native Client Agent Daemon (`kodex-agent`)**:
-  ```bash
-  # Replace <Target> with LinuxX64, MacosArm64, MacosX64, or MingwX64
-  ./gradlew :app-client-agent:linkReleaseExecutableLinuxX64
-  # Output: app/client-agent/build/bin/linuxX64/releaseExecutable/kodex-agent.kexe
+  # Output: app/cli/build/bin/linuxX64/releaseExecutable/kodex-cli.kexe
   ```
 
 ---
@@ -192,26 +186,26 @@ Authenticated frontend clients can also inspect or revoke environments over HTTP
 
 ## 6. Connecting Clients
 
-### A. Native Client Agent Daemon (`kodex-agent`)
+### A. Native Client Agent Daemon (`kodex daemon`)
 
 On each machine hosting local workspace execution (outbound-only WSS; no inbound ports required on the workstation):
 
 ```bash
-# Optional: persist registration to ~/.kodex-agent/agent.yml (0600 permissions)
-kodex-agent register \
+# Optional: persist registration to ~/.kodex/daemon.yml (0600 permissions; override path via --config or KODEX_DAEMON_CONFIG)
+kodex daemon register \
   --backend-url https://kodex.example.com:8443 \
   --token "$ENV_AGENT_TOKEN" \
   --env-id env-workstation-linux \
   --name "Linux Workstation" \
   --backend-id "<backend_instance_id from /healthz>"
 
-# Start outbound daemon (reads saved agent.yml or explicit flags / KODEX_AGENT_* env vars)
-kodex-agent run
+# Start outbound daemon (reads ~/.kodex/daemon.yml, KODEX_DAEMON_CONFIG / --config, or KODEX_AGENT_* env vars)
+kodex daemon run
 ```
 
 Or run directly without a config file:
 ```bash
-kodex-agent run \
+kodex daemon run \
   --backend-url https://kodex.example.com:8443 \
   --token "$ENV_AGENT_TOKEN" \
   --env-id env-workstation-linux \
@@ -221,27 +215,28 @@ kodex-agent run \
 
 ### B. Native CLI / TUI & Desktop Kauri Frontend (`kodex`)
 
-Connect from any terminal or desktop device using a `FrontendClient` token:
+Connect from any terminal or desktop device using a `FrontendClient` token (effective precedence per field: `CLI flag > Env var > ~/.kodex/client.yml`):
 
 ```bash
-# Terminal UI
-kodex tui \
+# Persist client credentials once to ~/.kodex/client.yml (0600; verifies /rpc/v1 unless --no-verify is passed)
+kodex config login \
   --backend-url https://kodex.example.com:8443 \
   --token "$FRONTEND_TOKEN"
+kodex config status
 
-# Desktop application window (Kauri WebView / Chrome app mode) or local browser loopback bridge
-kodex app \
-  --backend-url https://kodex.example.com:8443 \
-  --token "$FRONTEND_TOKEN"
-# Or open the embedded Wasm UI in the system browser via the main-process loopback bridge:
-kodex web \
-  --backend-url https://kodex.example.com:8443 \
-  --token "$FRONTEND_TOKEN"
+# Launch TUI, desktop window, local browser bridge, or CLI tools using saved client.yml
+kodex tui
+kodex app
+kodex web
+kodex session list
 
-# Or export environment variables once:
+# Remove saved credentials when done
+kodex config logout
+
+# Or override per invocation / via environment variables without writing client.yml:
 export KODEX_BACKEND_URL="https://kodex.example.com:8443"
 export KODEX_BACKEND_TOKEN="$FRONTEND_TOKEN"
-kodex session list
+kodex tui --backend-url https://kodex.example.com:8443 --token "$FRONTEND_TOKEN"
 ```
 
 In `kodex app` / `kodex web` mode, all external Cloud Backend networking, TLS, Bearer device tokens, and reconnection stay strictly inside the native main process; the embedded Wasm WebView only talks to a scoped `127.0.0.1` loopback kRPC bridge protected by a single-use launch ticket, `HttpOnly; SameSite=Strict` cookie, strict `Host`/`Origin` validation, and a loopback-only CSP (`connect-src 'self' ws://127.0.0.1:<port>`).
@@ -263,7 +258,7 @@ Inside remote shell commands executed on a Client Agent, the Cloud Backend autom
 
 - **Strict Role Separation**: `EnvironmentAgent` tokens are rejected (`403`) on `/rpc/v1`, `/api/v1/auth/login`, and `/api/v1/environments`. `FrontendClient` and `AgentCli` tokens are rejected (`403`) on `/agent/v1/connect`.
 - **No Silent Failover or Auto-Replay**: Each session is bound to one `environment_id`. If an agent drops mid-call, the backend returns `FAILED_DISCONNECTED_UNKNOWN_OUTCOME` (`sideEffectsPossible = true`) and never replays the call on reconnect or fails over to another environment.
-- **Credential Hygiene**: Always replace default passwords in `docker/init-postgres-roles.sql` and `docker-compose.yml` before exposing the service beyond loopback. Protect `agent.yml` (`0600`) and TLS private keys.
+- **Credential Hygiene**: Always replace default passwords in `docker/init-postgres-roles.sql` and `docker-compose.yml` before exposing the service beyond loopback. Protect `~/.kodex/client.yml` (`0600`), `~/.kodex/daemon.yml` (`0600`), and TLS private keys.
 - **Trusted Proxies**: Restrict `--trusted-proxies` strictly to your actual ingress proxy IP/CIDR; otherwise spoofed `X-Forwarded-*` headers could affect OAuth callback URLs or cookie `Secure` flags.
 - **Database Transport**: For non-loopback PostgreSQL deployments, enable `--pg-ssl-mode verify-full` with `--pg-ssl-root-cert`.
 
@@ -274,6 +269,6 @@ Inside remote shell commands executed on a Client Agent, the Cloud Backend autom
 Before marking cross-device acceptance complete, verify on **at least two physical devices** across a real network boundary:
 
 1. Deploy `kodex-cloud-backend` over real HTTPS/WSS with a public CA certificate (for example via Caddy reverse proxy forwarding `X-Forwarded-Proto: https` with `--trusted-proxies` and `--public-base-url https://...`, or Direct TLS).
-2. Connect physical **Device A** (`kodex-agent run`) and physical **Device B** (`kodex-agent run`) and verify both appear `Online` in `GET /api/v1/environments` with distinct hostnames, workspaces, and context files.
+2. Connect physical **Device A** (`kodex daemon run`) and physical **Device B** (`kodex daemon run`) and verify both appear `Online` in `GET /api/v1/environments` with distinct hostnames, workspaces, and context files.
 3. Open the Browser Wasm UI from one device and Native `kodex tui` from another device simultaneously; verify session persistence continuity and independence when one frontend disconnects.
 4. Exercise real shell execution, file patching, media read, `kodex agent sql` via injected `AgentCliToken`, cancellation (`CancelCall`), mid-command network drop (no failover / no auto-replay), and live environment revocation (`POST /api/v1/environments/<id>/revoke`).

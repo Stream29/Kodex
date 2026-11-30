@@ -165,13 +165,13 @@ public class CloudBackendOptions : OptionGroup() {
     public val backendUrl: String? by option(
         "--backend-url",
         metavar = "URL",
-        help = "Cloud backend base URL (https://<host>[:port][/base] or http://...; defaults to $KodexBackendUrlEnvironmentVariable).",
+        help = "Cloud backend base URL (https://<host>[:port][/base] or http://...; defaults to $KodexBackendUrlEnvironmentVariable or ~/.kodex/client.yml).",
     ).convert { parseCloudBackendUrl(it) }
 
     public val token: String? by option(
         "--token",
         metavar = "TOKEN",
-        help = "Device Bearer token for the cloud backend (defaults to $KodexBackendTokenEnvironmentVariable).",
+        help = "Device Bearer token for the cloud backend (defaults to $KodexBackendTokenEnvironmentVariable or ~/.kodex/client.yml).",
     ).convert { validateBackendTokenValue(it) }
 
     public fun resolve(): CliBackendTarget? {
@@ -201,10 +201,12 @@ public class KodexCommand(
     mcpDomains: List<McpServerDomainCommand> = emptyList(),
 ) : KodexGroupCommand(
     "kodex",
-    "Kodex CLI: connect the terminal, desktop, or browser UI, or invoke Agent and MCP tool commands against a Kodex Cloud Backend.",
+    "Kodex CLI: connect the terminal, desktop, or browser UI, run the local daemon, or invoke Agent and MCP tool commands against a Kodex Cloud Backend.",
     TuiCommand(),
     WebCommand(),
     AppCommand(),
+    ConfigCommand(),
+    DaemonCommand(),
     TerminalCommand(),
     AskCommand(),
     ScheduleCommand(),

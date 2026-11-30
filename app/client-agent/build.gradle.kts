@@ -1,5 +1,3 @@
-import org.jetbrains.kotlin.gradle.plugin.mpp.KotlinNativeTarget
-
 plugins {
     id("kodex.spec-api-module")
     id("kodex.kmp-spec-impl")
@@ -11,13 +9,6 @@ plugins {
 }
 
 kotlin {
-    targets.withType<KotlinNativeTarget>().configureEach {
-        binaries.executable {
-            baseName = "kodex-agent"
-            entryPoint = "io.github.stream29.kodex.clientagent.main"
-        }
-    }
-
     sourceSets {
         named("specMain").dependencies {
             api(project(":env-control-protocol"))

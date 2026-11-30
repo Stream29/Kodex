@@ -14,7 +14,9 @@ Give your coding agent this prompt:
 
 - `kodex tui` opens the terminal interface.
 - `kodex web` opens the browser interface; `kodex app` opens the system WebView.
-- `kodex --help` shows the command tree; `kodex backend --help` shows backend controls.
+- `kodex config login --backend-url <url> --token <token>` verifies `/rpc/v1` authentication (pass `--no-verify` to skip) and saves client credentials to `~/.kodex/client.yml` (`0600`); `kodex config status` shows effective configuration (`CLI flag > Env var > ~/.kodex/client.yml`) without printing tokens; `kodex config logout` removes `~/.kodex/client.yml`.
+- `kodex daemon register` saves local Client Agent settings to `~/.kodex/daemon.yml` (`0600`), and `kodex daemon run` connects the outbound local execution daemon to `kodex-cloud-backend`.
+- `kodex --help` shows the command tree.
 
 The next release changes the terminal entry point: update scripts and aliases from
 `kodex` to `kodex tui`, and replace `kodex help` with `kodex --help`. Running

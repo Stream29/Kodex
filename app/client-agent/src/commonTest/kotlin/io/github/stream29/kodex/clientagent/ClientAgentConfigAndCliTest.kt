@@ -7,6 +7,8 @@ import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.OsPlatform
 import io.github.stream29.kodex.mcp.contract.McpSecret
 import io.github.stream29.kodex.mcp.contract.McpServerConfiguration
+import io.github.stream29.kodex.utils.kotlinxiocoroutines.CoroutineFileSystem
+import io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSystem
 import kotlinx.coroutines.runBlocking
 import kotlinx.io.files.Path
 import kotlin.test.Test
@@ -104,9 +106,16 @@ class ClientAgentConfigAndCliTest {
 
     @Test
     fun cliRegisterCommandSavesConfigWithoutLeakingToken() = runBlocking {
-        val tempDir = createTempTestDirectory("kodex-agent-cli")
-        val configFile = Path(tempDir, "agent.yml")
+        val tempDir = createTempTestDirectory("kodex-daemon-cli")
+        val configFile = Path(tempDir, "daemon.yml")
+        val envOverrideFile = Path(tempDir, "env-daemon.yml")
         try {
+            assertEquals(".kodex/daemon.yml", DefaultClientAgentConfigRelativePath)
+            assertEquals(
+                envOverrideFile,
+                defaultClientAgentConfigFile(env = mapOf(KodexDaemonConfigEnvironmentVariable to envOverrideFile.toString())::get),
+            )
+
             val messages = mutableListOf<Pair<String, Boolean>>()
             val secretToken = "cli-register-secret-token"
             val exitCode = runClientAgentCli(
@@ -120,10 +129,15 @@ class ClientAgentConfigAndCliTest {
                     "--config", configFile.toString(),
                 ),
                 output = { msg, err -> messages += msg to err },
+                env = { null },
             )
             assertEquals(0, exitCode)
             assertTrue(messages.none { (msg, _) -> secretToken in msg }, "CLI output leaked token!")
             assertTrue(messages.any { (msg, err) -> !err && "env-cli-01" in msg })
+            assertTrue(
+                SystemCoroutineFileSystem.list(tempDir).none { it.name.endsWith(".tmp") },
+                "Atomic save left temporary file behind",
+            )
 
             val loaded = ClientAgentConfigStore.load(configFile)
             assertEquals("https://backend.example.com", loaded.backendUrl)
@@ -132,6 +146,37 @@ class ClientAgentConfigAndCliTest {
             assertEquals("CLI Registered Node", loaded.displayName)
             assertEquals(BackendInstanceId("backend-01"), loaded.expectedBackendInstanceId)
             assertEquals(configFile, loaded.agentConfigFile)
+
+            // Verify KODEX_DAEMON_CONFIG env var override when --config is omitted.
+            val envExitCode = executeClientAgentRegister(
+                options = ClientAgentDaemonOptions(
+                    backendUrl = "https://backend.example.com",
+                    token = secretToken,
+                    envId = "env-from-daemon-env",
+                    displayName = "Env Override Node",
+                ),
+                output = { msg, _ -> assertFalse(secretToken in msg) },
+                env = mapOf(KodexDaemonConfigEnvironmentVariable to envOverrideFile.toString())::get,
+            )
+            assertEquals(0, envExitCode)
+            val envLoaded = ClientAgentConfigStore.load(envOverrideFile)
+            assertEquals(EnvironmentId("env-from-daemon-env"), envLoaded.environmentId)
+
+            // Verify atomic write cleans up temp file and preserves existing daemon.yml on move failure.
+            val failingFs = object : CoroutineFileSystem by SystemCoroutineFileSystem {
+                override suspend fun atomicMove(source: Path, destination: Path) {
+                    throw IllegalStateException("Simulated atomicMove failure")
+                }
+            }
+            assertFailsWith<IllegalStateException> {
+                ClientAgentConfigStore.saveToFileSystem(
+                    configFile,
+                    loaded.copy(displayName = "Should Not Persist"),
+                    failingFs,
+                )
+            }
+            assertTrue(SystemCoroutineFileSystem.list(tempDir).none { it.name.endsWith(".tmp") })
+            assertEquals("CLI Registered Node", ClientAgentConfigStore.load(configFile).displayName)
         } finally {
             deleteRecursively(tempDir)
         }

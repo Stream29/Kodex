@@ -5,17 +5,25 @@ package io.github.stream29.kodex.clientagent
 import kotlinx.io.files.Path
 
 /**
- * Default relative path under the user's home directory for Client Agent registration YAML.
+ * Environment variable overriding the default Client Agent daemon configuration file path.
  */
-public const val DefaultClientAgentConfigRelativePath: String = ".kodex-agent/agent.yml"
+public const val KodexDaemonConfigEnvironmentVariable: String = "KODEX_DAEMON_CONFIG"
 
 /**
- * Returns the default local YAML config file path (`~/.kodex-agent/agent.yml`).
+ * Default relative path under the user's home directory for Client Agent daemon registration YAML.
  */
-public expect fun defaultClientAgentConfigFile(): Path
+public const val DefaultClientAgentConfigRelativePath: String = ".kodex/daemon.yml"
 
 /**
- * Loads and saves Client Agent registration YAML (`agent.yml`) without storing business data
+ * Returns the default local YAML config file path ([KodexDaemonConfigEnvironmentVariable] when set,
+ * otherwise `~/.kodex/daemon.yml`).
+ */
+public expect fun defaultClientAgentConfigFile(
+    env: ((String) -> String?)? = null,
+): Path
+
+/**
+ * Loads and saves Client Agent daemon registration YAML (`daemon.yml`) without storing business data
  * or logging credentials.
  */
 public expect object ClientAgentConfigStore {
@@ -25,7 +33,7 @@ public expect object ClientAgentConfigStore {
     public suspend fun load(path: Path): ClientAgentConfig
 
     /**
-     * Persists [config] to [path], creating parent directories and restricting permissions
+     * Atomically persists [config] to [path], creating parent directories and restricting permissions
      * to owner-only (`0600`) where supported by the host OS.
      */
     public suspend fun save(path: Path, config: ClientAgentConfig)

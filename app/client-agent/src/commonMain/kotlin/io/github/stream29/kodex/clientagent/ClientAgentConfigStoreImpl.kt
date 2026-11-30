@@ -16,12 +16,28 @@ import io.github.stream29.kodex.env.protocol.OsPlatform
 import io.github.stream29.kodex.mcp.contract.McpServerConfiguration
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.CoroutineFileSystem
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSystem
+import io.github.stream29.kodex.utils.osenvironment.environmentVariable
 import io.github.stream29.kodex.utils.osenvironment.userHomeDirectory
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import kotlinx.io.files.Path
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlin.time.Duration.Companion.seconds
+import kotlin.uuid.ExperimentalUuidApi
+import kotlin.uuid.Uuid
 
-public actual fun defaultClientAgentConfigFile(): Path {
+public actual fun defaultClientAgentConfigFile(
+    env: ((String) -> String?)?,
+): Path {
+    val effectiveEnv = env ?: ::environmentVariable
+    val overridePath = effectiveEnv(KodexDaemonConfigEnvironmentVariable)?.trim()?.takeIf(String::isNotEmpty)
+    if (overridePath != null) {
+        return Path(overridePath)
+    }
     val home = userHomeDirectory() ?: Path(".")
     return Path(home, DefaultClientAgentConfigRelativePath)
 }
@@ -61,14 +77,12 @@ public actual object ClientAgentConfigStore {
         )
     }
 
+    @OptIn(ExperimentalUuidApi::class)
     internal suspend fun saveToFileSystem(
         path: Path,
         config: ClientAgentConfig,
         fileSystem: CoroutineFileSystem,
     ) {
-        path.parent?.let { parent ->
-            fileSystem.createDirectories(parent, mustCreate = false)
-        }
         val payload = ClientAgentYamlFile(
             backendUrl = config.backendUrl,
             token = config.token,
@@ -85,7 +99,33 @@ public actual object ClientAgentConfigStore {
             localMcpServers = config.localMcpServers,
         )
         val encoded = ClientAgentYaml.encodeToString(ClientAgentYamlFile.serializer(), payload)
-        fileSystem.writePrivateString(path, encoded)
+        val contents = if (encoded.endsWith("\n")) encoded else "$encoded\n"
+        val directory = path.parent ?: Path(".")
+        val temporary = Path(directory, ".${path.name}.${Uuid.generateV7()}.tmp")
+        var primaryFailure: Throwable? = null
+        try {
+            if (path.parent != null) {
+                fileSystem.createDirectories(directory, mustCreate = false)
+            }
+            fileSystem.writePrivateString(temporary, contents, mustCreate = true)
+            currentCoroutineContext().ensureActive()
+            fileSystem.atomicMove(temporary, path)
+        } catch (failure: Throwable) {
+            primaryFailure = failure
+            throw failure
+        } finally {
+            try {
+                withContext(NonCancellable) {
+                    withTimeout(10.seconds) {
+                        fileSystem.delete(temporary, mustExist = false)
+                    }
+                }
+            } catch (cleanupFailure: Throwable) {
+                val primary = primaryFailure
+                if (primary == null) throw cleanupFailure
+                primary.addSuppressed(cleanupFailure)
+            }
+        }
     }
 }
 

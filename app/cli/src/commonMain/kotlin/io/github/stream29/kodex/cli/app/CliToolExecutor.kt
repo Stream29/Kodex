@@ -138,7 +138,7 @@ internal suspend fun dispatchCliWithToolRpc(
     arguments: List<String>,
     output: (message: String, error: Boolean) -> Unit,
     env: (String) -> String? = ::environmentVariable,
-    resolveBackend: (CliBackendTarget?) -> CloudBackendConfig = { target ->
+    resolveBackend: suspend (CliBackendTarget?) -> CloudBackendConfig = { target ->
         resolveCloudBackendConfig(target, env)
     },
     mcpConnectTimeout: Duration = DefaultCliMcpConnectTimeout,
@@ -216,7 +216,8 @@ internal suspend fun dispatchCliWithToolRpc(
                         currentCoroutineContext().ensureActive()
                         exitCode?.let { return@invokeTool it } // A known reply survives connection teardown failure.
                         if (entered) throw failure
-                        val reason = "Could not connect to the selected backend."
+                        val reason = (failure as? MissingCloudBackendConfigurationException)?.message
+                            ?: "Could not connect to the selected backend."
                         if (toolLeaf is AgentSqlCommand) return@invokeTool writeAgentSqlError(
                             AgentSqlError.UNAVAILABLE, reason,
                         ) { output(it, false) }

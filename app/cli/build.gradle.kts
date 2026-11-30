@@ -97,6 +97,7 @@ kotlin {
             api(libs.kotlinx.serialization.json)
         }
         commonMain.dependencies {
+            implementation(libs.kaml)
             implementation(libs.kotlin.logging)
             implementation(libs.kotlinx.coroutines.core)
             implementation(libs.kotlinx.datetime)
@@ -108,6 +109,7 @@ kotlin {
             implementation(libs.ktor.client.websockets)
             implementation(project(":agent-schedule-contract"))
             implementation(project(":agent-storage-clean-models"))
+            implementation(project(":app-client-agent"))
             implementation(project(":app-rpc"))
             implementation(project(":app-tui-host"))
             implementation(project(":app-web-host"))

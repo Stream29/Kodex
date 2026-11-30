@@ -4,8 +4,11 @@ import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.backend.BackendBusinessProtocol
 import io.github.stream29.kodex.mcp.contract.McpCatalogTool
+import kotlinx.io.files.Path
+import kotlinx.io.files.SystemTemporaryDirectory
 import kotlinx.schema.json.ObjectPropertyDefinition
 import kotlinx.schema.json.StringPropertyDefinition
+import kotlin.random.Random
 import kotlin.test.assertContains
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -72,23 +75,33 @@ val cliCommandsTest by testSuite {
         assertFalse(target.toString().contains("secret-device-token"))
         assertContains(target.toString(), "<redacted>")
 
+        val isolatedHome = Path(SystemTemporaryDirectory, "kodex-cli-isolated-${Random.nextLong().toULong()}")
         val config = resolveCloudBackendConfig(
             target = CliBackendTarget(token = "cli-token"),
-            env = { key -> if (key == KodexBackendUrlEnvironmentVariable) "https://env.example.com/" else "env-token" },
+            env = { key -> if (key == KodexBackendUrlEnvironmentVariable) "https://env.example.com/" else null },
+            defaultHome = { isolatedHome },
         )
         assertEquals("https://env.example.com", config.backendUrl)
         assertEquals("cli-token", config.token)
         assertFalse(config.toString().contains("cli-token"))
 
-        assertFailsWith<IllegalStateException> {
-            resolveCloudBackendConfig(target = null, env = { null })
+        val missingUrlError = assertFailsWith<IllegalStateException> {
+            resolveCloudBackendConfig(target = null, env = { null }, defaultHome = { isolatedHome })
         }
-        assertFailsWith<IllegalStateException> {
+        assertContains(missingUrlError.message.orEmpty(), "kodex config login")
+        assertContains(missingUrlError.message.orEmpty(), "--backend-url")
+        assertContains(missingUrlError.message.orEmpty(), KodexBackendUrlEnvironmentVariable)
+
+        val missingTokenError = assertFailsWith<IllegalStateException> {
             resolveCloudBackendConfig(
                 target = CliBackendTarget(backendUrl = "https://kodex.example.com"),
                 env = { null },
+                defaultHome = { isolatedHome },
             )
         }
+        assertContains(missingTokenError.message.orEmpty(), "kodex config login")
+        assertContains(missingTokenError.message.orEmpty(), "--token")
+        assertContains(missingTokenError.message.orEmpty(), KodexBackendTokenEnvironmentVariable)
     }
 
     test("valid TUI, web, app, and cloud options select the exact leaf command after parsing") {
@@ -162,6 +175,8 @@ val cliCommandsTest by testSuite {
             listOf("tui"),
             listOf("web"),
             listOf("app"),
+            listOf("config"), listOf("config", "login"), listOf("config", "status"), listOf("config", "logout"),
+            listOf("daemon"), listOf("daemon", "register"), listOf("daemon", "run"),
             listOf("terminal"), listOf("terminal", "read"), listOf("terminal", "write"),
             listOf("ask"), listOf("ask", "create"), listOf("ask", "answer"),
             listOf("schedule"), listOf("schedule", "create"),
@@ -176,6 +191,8 @@ val cliCommandsTest by testSuite {
         )
         val cases = paths.flatMap { path -> listOf(path + "-h", path + "--help") } + listOf(
             emptyList(),
+            listOf("config"),
+            listOf("daemon"),
             listOf("terminal"),
             listOf("ask"),
             listOf("schedule"),
@@ -271,6 +288,16 @@ val cliCommandsTest by testSuite {
             listOf("web", "extra"),
             listOf("app", "--engine", "invalid"),
             listOf("app", "extra"),
+            listOf("config", "login"),
+            listOf("config", "login", "--backend-url", "https://kodex.example.com"),
+            listOf("config", "login", "--token", "secret"),
+            listOf("config", "login", "--backend-url", "https://kodex.example.com", "--token", "has space"),
+            listOf("config", "login", "--backend-url", "ws://kodex.example.com", "--token", "secret"),
+            listOf("config", "status", "--config", "   "),
+            listOf("config", "logout", "--config", ""),
+            listOf("daemon", "register", "--config", "   "),
+            listOf("daemon", "run", "--reconnect-delay-ms", "0"),
+            listOf("daemon", "run", "--reconnect-delay-ms", "-10"),
             listOf("terminal", "write", "1"),
             listOf("terminal", "write", "1", "hello", "--stdin"),
             listOf("ask", "get", "0"),
@@ -361,12 +388,26 @@ val cliCommandsTest by testSuite {
                 description = "Must never shadow built-in kodex search.",
                 inputSchema = ObjectPropertyDefinition(),
             ),
+            McpCatalogTool(
+                serverName = "config",
+                toolName = "shadow",
+                description = "Must never shadow built-in kodex config.",
+                inputSchema = ObjectPropertyDefinition(),
+            ),
+            McpCatalogTool(
+                serverName = "daemon",
+                toolName = "shadow",
+                description = "Must never shadow built-in kodex daemon.",
+                inputSchema = ObjectPropertyDefinition(),
+            ),
         )
         val withMcp: suspend (CliBackendTarget?, suspend (List<McpServerDomainCommand>) -> Int) -> Int = { _, block ->
             block(
                 listOf(
                     McpServerDomainCommand("github", "GitHub repository tools.", githubTools),
-                    McpServerDomainCommand("search", "", conflictingTools),
+                    McpServerDomainCommand("search", "", listOf(conflictingTools[0])),
+                    McpServerDomainCommand("config", "", listOf(conflictingTools[1])),
+                    McpServerDomainCommand("daemon", "", listOf(conflictingTools[2])),
                 ),
             )
         }
@@ -424,6 +465,27 @@ val cliCommandsTest by testSuite {
             0
         })
         assertEquals(listOf("kotlin"), assertNotNull(invokedSearch).queries)
+
+        // Built-in config and daemon commands NEVER enter withMcpDomains so they work completely offline.
+        assertEquals(0, dispatchCli(
+            listOf("config", "status", "--config", "/tmp/isolated-client.yml"),
+            { _, _ -> fail("Unexpected output") },
+            withMcpDomains = { _, _ -> fail("Built-in config must NEVER query MCP domains") },
+        ) { leaf ->
+            val status = assertIs<ConfigStatusCommand>(leaf)
+            assertEquals("/tmp/isolated-client.yml", status.configPath)
+            0
+        })
+        assertEquals(0, dispatchCli(
+            listOf("daemon", "register", "--backend-url", "https://kodex.example.com", "--token", "tok", "--env-id", "env-1", "--name", "Node 1", "--config", "/tmp/isolated-daemon.yml"),
+            { _, _ -> fail("Unexpected output") },
+            withMcpDomains = { _, _ -> fail("Built-in daemon must NEVER query MCP domains") },
+        ) { leaf ->
+            val reg = assertIs<DaemonRegisterCommand>(leaf)
+            assertEquals("env-1", reg.daemon.envId)
+            assertEquals("/tmp/isolated-daemon.yml", reg.daemon.configPath)
+            0
+        })
     }
 
     test("runtime failures propagate rather than becoming parser errors") {
