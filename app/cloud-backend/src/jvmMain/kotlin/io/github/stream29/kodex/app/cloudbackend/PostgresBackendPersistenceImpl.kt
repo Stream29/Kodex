@@ -52,6 +52,9 @@ import io.github.stream29.kodex.rpc.models.AgentSqlExample
 import io.github.stream29.kodex.rpc.models.AgentSqlQueryResult
 import io.github.stream29.kodex.rpc.models.AgentSqlRelation
 import io.github.stream29.kodex.rpc.models.AgentSqlSchemaResult
+import io.github.stream29.kodex.rpc.models.DirectoryListResult
+import io.github.stream29.kodex.rpc.models.DirectoryQuery
+import io.github.stream29.kodex.rpc.models.DirectoryValidationResult
 import io.github.stream29.kodex.rpc.models.Notification
 import io.github.stream29.kodex.rpc.server.BackendAgentSqlService
 import io.github.stream29.kodex.rpc.server.BackendPersistence
@@ -99,13 +102,20 @@ public actual suspend fun createPostgresBackendPersistence(
     checkAdmission: () -> Unit,
     environmentId: String,
     dispatcher: CoroutineDispatcher,
+    environmentHub: EnvironmentConnectionHub?,
 ): BackendPersistence {
     val persistenceScope = CoroutineScope(owner.coroutineContext.minusKey(Job) + SupervisorJob())
+    val environmentBridge = CloudEnvironmentRuntimeBridge(
+        database = database,
+        defaultEnvironmentId = environmentId,
+        initialHub = environmentHub,
+    )
+    val effectiveDependencies = environmentBridge.wrapDependencies(dependencies)
     lateinit var schedules: PostgresScheduleRepository
     val sessions = try {
         persistenceScope.PostgresKodexSessionRepository(
             database = database,
-            dependencies = dependencies,
+            dependencies = effectiveDependencies,
             broker = broker,
             environmentId = environmentId,
             dispatcher = dispatcher,
@@ -134,15 +144,17 @@ public actual suspend fun createPostgresBackendPersistence(
         }
         throw failure
     }
+    CloudEnvironmentBridgeRegistry.register(sessions, environmentBridge)
     return PostgresBackendPersistence(
         persistenceScope = persistenceScope,
         database = database,
-        dependencies = dependencies,
+        dependencies = effectiveDependencies,
         broker = broker,
         sessions = sessions,
         schedules = schedules,
         checkAdmission = checkAdmission,
         dispatcher = dispatcher,
+        environmentBridge = environmentBridge,
     )
 }
 
@@ -155,6 +167,7 @@ internal class PostgresBackendPersistence(
     private val schedules: PostgresScheduleRepository,
     private val checkAdmission: () -> Unit,
     private val dispatcher: CoroutineDispatcher,
+    private val environmentBridge: CloudEnvironmentRuntimeBridge,
 ) : BackendPersistence {
     private val runnerMutex = Mutex()
     private val drainMutex = Mutex()
@@ -381,6 +394,22 @@ internal class PostgresBackendPersistence(
         )
     }
 
+    override suspend fun validateEnvironmentDirectory(
+        environmentId: String,
+        query: DirectoryQuery,
+    ): DirectoryValidationResult? {
+        ensureAdmission()
+        return environmentBridge.validateEnvironmentDirectory(environmentId, query)
+    }
+
+    override suspend fun listEnvironmentDirectories(
+        environmentId: String,
+        query: DirectoryQuery,
+    ): DirectoryListResult? {
+        ensureAdmission()
+        return environmentBridge.listEnvironmentDirectories(environmentId, query)
+    }
+
     @OptIn(ExperimentalCoroutinesApi::class)
     override fun startScheduleRunner(eventBus: AgentEventBus) {
         scheduleRunnerJob = persistenceScope.launchRunner("cloud-schedule", { stopping }, runnerFailure) {
@@ -571,6 +600,7 @@ internal class PostgresBackendPersistence(
                 runStep { schedJob?.join() }
                 runStep { awaitJob?.join() }
                 runStep { sessions.closeAndJoin() }
+                runStep { CloudEnvironmentBridgeRegistry.unregister(sessions) }
                 runStep { persistenceScope.cancelAndJoin() }
                 firstError?.let { throw it }
                 Unit

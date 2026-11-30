@@ -21,6 +21,7 @@ import io.github.stream29.kodex.agentstorage.postgres.PostgresConfig
 import io.github.stream29.kodex.agentstorage.postgres.PostgresCredentials
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.agentstorage.postgres.PostgresSslMode
+import io.github.stream29.kodex.agentstorage.postgres.grantReadOnlySqlRole
 import io.github.stream29.kodex.agentturn.redis.RedisTurnStore
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.TokenRole
@@ -318,6 +319,9 @@ internal class ServeCommand : PostgresCliCommand(name = "serve") {
         try {
             openPostgresDatabase().use { database ->
                 ensureKodexCloudPostgresSchema(database)
+                pgRoUser?.takeIf { it.isNotBlank() }?.let { roUser ->
+                    grantReadOnlySqlRole(database, roUser, enforceReadOnlyRole = false)
+                }
                 val tokenStore = PostgresDeviceTokenStore(database)
                 val oauthHub = CloudOAuthCallbackHub()
                 SharedRedisClient.open(redisConnectionConfig).use { sharedRedis ->
@@ -553,6 +557,9 @@ internal class ImportSqliteCommand : PostgresCliCommand(name = "import-sqlite") 
             openPostgresDatabase(includeReadOnly = false).use { database ->
                 val report = runBlocking {
                     importSqliteV5ToPostgres(importConfig, database)
+                }
+                pgRoUser?.takeIf { it.isNotBlank() }?.let { roUser ->
+                    grantReadOnlySqlRole(database, roUser, enforceReadOnlyRole = false)
                 }
                 echo(ImportReportJson.encodeToString(SqliteImportReport.serializer(), report))
             }

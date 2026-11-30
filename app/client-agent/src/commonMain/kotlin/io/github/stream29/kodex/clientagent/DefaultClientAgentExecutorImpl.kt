@@ -269,6 +269,9 @@ public actual class DefaultClientAgentExecutor internal constructor(
         if (operation.chars.isNotEmpty()) {
             session.process.stdin.send(operation.chars)
         }
+        if (operation.closeInput) {
+            session.process.stdin.close()
+        }
         val yieldMillis = operation.yieldTimeMillis.coerceIn(0L, UnifiedExecMaximumYieldTimeMillis)
         val completedExitCode = session.exitCode ?: if (yieldMillis == 0L) {
             if (session.process.exitCode.isCompleted) session.process.exitCode.await() else null

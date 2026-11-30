@@ -556,9 +556,9 @@ val cloudOrchestrationEndToEndTest by testSuite(compartment = { TestCompartment.
                         osPlatform = OsPlatform.Linux,
                         allowInsecureLoopback = false,
                         reconnectDelayMillis = 150L,
-                        tlsCaCertPath = Path(ctx.certFile.absolutePath),
                     ),
                     executor = alphaExecutor,
+                    httpClient = ctx.httpClient,
                 )
                 val daemonBeta = ClientAgentDaemon(
                     config = ClientAgentConfig(
@@ -571,9 +571,9 @@ val cloudOrchestrationEndToEndTest by testSuite(compartment = { TestCompartment.
                         osPlatform = OsPlatform.Linux,
                         allowInsecureLoopback = false,
                         reconnectDelayMillis = 150L,
-                        tlsCaCertPath = Path(ctx.certFile.absolutePath),
                     ),
                     executor = betaExecutor,
+                    httpClient = ctx.httpClient,
                 )
 
                 daemonAlpha.start()
@@ -914,9 +914,9 @@ val cloudOrchestrationEndToEndTest by testSuite(compartment = { TestCompartment.
                         expectedBackendInstanceId = ctx.handle.backendInstanceId,
                         hostname = "mf-alpha.local",
                         reconnectDelayMillis = 150L,
-                        tlsCaCertPath = Path(ctx.certFile.absolutePath),
                     ),
                     executor = alphaExec,
+                    httpClient = ctx.httpClient,
                 )
                 val daemonBeta = ClientAgentDaemon(
                     config = ClientAgentConfig(
@@ -927,9 +927,9 @@ val cloudOrchestrationEndToEndTest by testSuite(compartment = { TestCompartment.
                         expectedBackendInstanceId = ctx.handle.backendInstanceId,
                         hostname = "mf-beta.local",
                         reconnectDelayMillis = 150L,
-                        tlsCaCertPath = Path(ctx.certFile.absolutePath),
                     ),
                     executor = betaExec,
+                    httpClient = ctx.httpClient,
                 )
 
                 daemonAlpha.start()
@@ -1047,9 +1047,12 @@ val cloudOrchestrationEndToEndTest by testSuite(compartment = { TestCompartment.
                     expectedBackendInstanceId = ctx.handle.backendInstanceId,
                     hostname = "reg-alpha.local",
                     reconnectDelayMillis = 120L,
-                    tlsCaCertPath = Path(ctx.certFile.absolutePath),
                 )
-                val daemonAlpha1 = ClientAgentDaemon(config = alphaConfig, executor = alphaExec1)
+                val daemonAlpha1 = ClientAgentDaemon(
+                    config = alphaConfig,
+                    executor = alphaExec1,
+                    httpClient = ctx.httpClient,
+                )
                 val daemonBeta = ClientAgentDaemon(
                     config = ClientAgentConfig(
                         backendUrl = ctx.baseHttps,
@@ -1059,9 +1062,9 @@ val cloudOrchestrationEndToEndTest by testSuite(compartment = { TestCompartment.
                         expectedBackendInstanceId = ctx.handle.backendInstanceId,
                         hostname = "reg-beta.local",
                         reconnectDelayMillis = 120L,
-                        tlsCaCertPath = Path(ctx.certFile.absolutePath),
                     ),
                     executor = betaExec,
+                    httpClient = ctx.httpClient,
                 )
 
                 var daemonAlpha2: ClientAgentDaemon? = null
@@ -1180,7 +1183,11 @@ val cloudOrchestrationEndToEndTest by testSuite(compartment = { TestCompartment.
                     alphaExec1.close()
 
                     alphaExec2 = DefaultClientAgentExecutor(defaultWorkingDirectory = Path(alphaWork.absolutePath))
-                    daemonAlpha2 = ClientAgentDaemon(config = alphaConfig, executor = alphaExec2)
+                    daemonAlpha2 = ClientAgentDaemon(
+                        config = alphaConfig,
+                        executor = alphaExec2,
+                        httpClient = ctx.httpClient,
+                    )
                     daemonAlpha2.start()
 
                     val reconnectedState = withTimeout(15.seconds) {

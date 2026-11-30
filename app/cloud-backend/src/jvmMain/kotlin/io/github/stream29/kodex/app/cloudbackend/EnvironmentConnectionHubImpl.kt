@@ -168,6 +168,7 @@ public actual class EnvironmentConnectionHub actual constructor(
         agentId: AgentId?,
         callId: ExecutionCallId?,
         onChunk: RemoteCallChunkListener?,
+        invocationId: String?,
     ): RemoteCallState {
         val effectiveCallId = callId ?: ExecutionCallId("call_${UUID.randomUUID()}")
         val registration = synchronized(stateLock) {
@@ -221,6 +222,9 @@ public actual class EnvironmentConnectionHub actual constructor(
                 }
                 put("KODEX_BACKEND_ID", backendInstanceId.value)
                 put("KODEX_AGENT_ID", agentId.value.toString())
+                if (!invocationId.isNullOrBlank()) {
+                    put("KODEX_INVOCATION_ID", invocationId)
+                }
                 put("KODEX_BACKEND_TOKEN", issuedCliToken.plaintextToken)
             }
         } else {
@@ -788,6 +792,7 @@ public actual class RemoteEnvironmentExecutionGateway actual constructor(
     private val hub: EnvironmentConnectionHub,
     public actual val environmentId: EnvironmentId,
     public actual val agentId: AgentId?,
+    public actual val invocationId: String?,
 ) {
     public actual suspend fun execCommand(
         operation: EnvironmentOperation.ExecCommand,
@@ -882,6 +887,7 @@ public actual class RemoteEnvironmentExecutionGateway actual constructor(
             operation = operation,
             agentId = agentId,
             onChunk = onChunk,
+            invocationId = invocationId,
         )
         return when (state) {
             is RemoteCallState.Succeeded -> {

@@ -176,11 +176,16 @@ public actual class InMemoryKodexSessionRepository internal constructor(
         }
     }
 
-    actual override suspend fun create(): AgentId {
+    actual override suspend fun create(): AgentId = create(environmentId = null)
+
+    actual override suspend fun create(environmentId: String?): AgentId {
         val rootAgentId = entriesMutex.withLock {
             requireOpen()
             val id = nextAgentId()
-            check(sessions.put(id, SessionNode(id, id, null, InMemoryKodexAgentStorage.empty(id))) == null)
+            val node = SessionNode(id, id, null, InMemoryKodexAgentStorage.empty(id)).also {
+                it.environmentId = environmentId?.trim()?.takeIf(String::isNotEmpty)
+            }
+            check(sessions.put(id, node) == null)
             store.entries.value = (store.entries.value + id).sorted()
             id
         }
@@ -188,14 +193,23 @@ public actual class InMemoryKodexSessionRepository internal constructor(
         return rootAgentId
     }
 
+    actual override suspend fun getSessionEnvironmentId(agentId: AgentId): String? = entriesMutex.withLock {
+        requireOpen()
+        val node = sessions[agentId] ?: return@withLock null
+        sessions[node.rootAgentId]?.environmentId
+    }
+
     actual override suspend fun createFork(sourceRootAgentId: AgentId): AgentId {
         val (rootAgentId, cwd) = entriesMutex.withLock {
             requireOpen()
-            val source = requireRootSession(sourceRootAgentId).storage
+            val sourceNode = requireRootSession(sourceRootAgentId)
+            val source = sourceNode.storage
             val id = nextAgentId()
             val commits = source.getCommitsIn(0..source.latestIndex())
             val forked = forkStorage(id, commits)
-            sessions[id] = SessionNode(id, id, null, forked)
+            sessions[id] = SessionNode(id, id, null, forked).also {
+                it.environmentId = sourceNode.environmentId
+            }
             store.entries.value = (store.entries.value + id).sorted()
             val latest = forked.latestIndex()
             val cwd = if (latest >= 0) forked.getSettingsAtOrNull(latest)?.cwd?.toString() else null
@@ -237,7 +251,10 @@ public actual class InMemoryKodexSessionRepository internal constructor(
                 }
             }
             val rootAgentId = nextAgentId()
-            sessions[rootAgentId] = SessionNode(rootAgentId, rootAgentId, null, forkStorage(rootAgentId, commits))
+            val sourceRootEnv = sessions[sourceAgentId]?.let { sessions[it.rootAgentId]?.environmentId }
+            sessions[rootAgentId] = SessionNode(rootAgentId, rootAgentId, null, forkStorage(rootAgentId, commits)).also {
+                it.environmentId = sourceRootEnv
+            }
             store.entries.value = (store.entries.value + rootAgentId).sorted()
             AgentForkCopy(rootAgentId, settings)
         }
@@ -299,6 +316,7 @@ public actual class InMemoryKodexSessionRepository internal constructor(
                 contextSettings = dependencies.contextSettings,
                 clock = dependencies.clock,
                 turnStore = effectiveTurnStore,
+                remoteContextProvider = dependencies.remoteContextProvider,
             ).buildMasterAgentRuntime(
                 dependencies = dependencies,
                 turnStore = effectiveTurnStore,
@@ -619,6 +637,7 @@ internal class SessionNode(
     val deleted = MutableStateFlow(false)
     var archived: Boolean = false
     var completed: Boolean = false
+    var environmentId: String? = null
 
     fun toStoredAgent(): StoredAgent = StoredAgent(agentId, rootAgentId, parentAgentId, completed)
 
@@ -645,6 +664,7 @@ private suspend fun SessionNode.toEntry(
         override val archived: Boolean = this@toEntry.archived
         override val isActive: Boolean = owner != null
         override val running: Boolean = (owner?.runtime?.runningTurn?.value != null) || remoteRunning
+        override val environmentId: String? = this@toEntry.environmentId
         override suspend fun archive(): Unit = updateArchived(true)
         override suspend fun unarchive(): Unit = updateArchived(false)
     }

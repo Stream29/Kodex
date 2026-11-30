@@ -21,6 +21,7 @@ public data class SessionSpawnRequest(
     public val reasoningEffort: ReasoningEffort? = null,
     public val serviceTier: ServiceTier? = null,
     public val requestUserInputMode: RequestUserInputMode? = null,
+    public val environmentId: String? = null,
 )
 
 @Serializable

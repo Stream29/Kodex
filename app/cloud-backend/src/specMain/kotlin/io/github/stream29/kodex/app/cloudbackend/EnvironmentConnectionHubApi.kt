@@ -84,6 +84,7 @@ public expect class EnvironmentConnectionHub(
         agentId: AgentId? = null,
         callId: ExecutionCallId? = null,
         onChunk: RemoteCallChunkListener? = null,
+        invocationId: String? = null,
     ): RemoteCallState
 
     /**
@@ -137,9 +138,11 @@ public expect class RemoteEnvironmentExecutionGateway(
     hub: EnvironmentConnectionHub,
     environmentId: EnvironmentId,
     agentId: AgentId? = null,
+    invocationId: String? = null,
 ) {
     public val environmentId: EnvironmentId
     public val agentId: AgentId?
+    public val invocationId: String?
 
     public suspend fun execCommand(
         operation: EnvironmentOperation.ExecCommand,

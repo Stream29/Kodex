@@ -136,4 +136,23 @@ class ClientAgentConfigAndCliTest {
             deleteRecursively(tempDir)
         }
     }
+
+    @Test
+    fun shellEnvironmentInjectsBackendUrlFallbackAndExecutableDirOnPath() {
+        val enriched = buildClientAgentShellEnvironment(
+            frameInjectedEnv = mapOf(
+                "KODEX_BACKEND_URL" to "https://0.0.0.0:8443",
+                "KODEX_BACKEND_TOKEN" to "short-lived-cli-token",
+                "KODEX_AGENT_ID" to "7",
+                "KODEX_INVOCATION_ID" to "inv-123",
+            ),
+            backendUrl = "https://192.168.10.20:8443",
+            osPlatform = OsPlatform.Macos,
+            executableDir = "/Users/stream/kodex-bin",
+            hostPath = "/usr/local/bin:/usr/bin:/bin",
+        )
+        assertEquals("https://192.168.10.20:8443", enriched["KODEX_BACKEND_URL"])
+        assertEquals("/Users/stream/kodex-bin:/usr/local/bin:/usr/bin:/bin", enriched["PATH"])
+        assertEquals("inv-123", enriched["KODEX_INVOCATION_ID"])
+    }
 }

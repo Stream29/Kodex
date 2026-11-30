@@ -87,6 +87,7 @@ public class AgentSpawnCommand : SessionAgentOperation("spawn", "Delegate one ta
 
 public class SessionSpawnCommand : SessionAgentOperation("spawn", "Create an independent Session, optionally submitting its first message.") {
     public val cwd: String? by option("--cwd", metavar = "DIR", help = "Initial working directory, relative to this CLI process if needed.")
+    public val envId: String? by option("--env-id", metavar = "ENV_ID", help = "Bind the new Session to a registered execution environment ID.")
     public val model: OpenAiModelId? by option("--model", metavar = "MODEL", help = "Override the initial model.")
         .convert { require(it.isNotBlank()) { "Model must not be blank." }; OpenAiModelId(it) }
     public val reasoningEffort: ReasoningEffort? by option("--reasoning-effort", metavar = "EFFORT", help = "Override the initial reasoning effort.")
@@ -103,6 +104,7 @@ public class SessionSpawnCommand : SessionAgentOperation("spawn", "Create an ind
 
     override fun validate() {
         if (cwd?.isBlank() == true) throw UsageError("Working directory must not be blank.", paramName = "--cwd")
+        if (envId?.isBlank() == true) throw UsageError("Environment ID must not be blank.", paramName = "--env-id")
     }
 }
 

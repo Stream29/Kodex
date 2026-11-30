@@ -46,7 +46,7 @@ import io.github.stream29.kodex.openai.CompactionTrigger
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventOutput
 import io.github.stream29.kodex.tool.contract.Tool
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
-import io.github.stream29.kodex.tool.unifiedexec.UnifiedExecToolClient
+import io.github.stream29.kodex.tool.unifiedexec.UnifiedExecClient
 import io.github.stream29.kodex.utils.logging.agent
 import io.github.stream29.kodex.utils.logging.global
 import io.github.stream29.kodex.utils.logging.session
@@ -174,7 +174,7 @@ private interface ActiveTurnLease {
 @OptIn(ExperimentalAtomicApi::class, kotlin.uuid.ExperimentalUuidApi::class)
 private class AgentRuntimeImpl(
     private val delegate: ResumableAgentLayer,
-    override val unifiedExecToolClient: UnifiedExecToolClient,
+    override val unifiedExecToolClient: UnifiedExecClient,
     private val logger: KLogger,
     private val clock: Clock,
     override val invocationId: String,

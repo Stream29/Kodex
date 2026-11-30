@@ -12,6 +12,8 @@ import io.github.stream29.kodex.agentstorage.contract.ext.initialize
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAtOrNull
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.ModelInfo
+import io.github.stream29.kodex.rpc.models.DirectoryQuery
+import io.github.stream29.kodex.rpc.models.DirectoryValidationResult
 import io.github.stream29.kodex.rpc.models.SubagentSpawnRejection
 import io.github.stream29.kodex.rpc.models.SubagentSpawnRequest
 import io.github.stream29.kodex.rpc.models.SubagentSpawnResult
@@ -20,6 +22,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.job
+import kotlinx.io.files.Path
 
 internal class BackendSubagentSpawner(
     private val repository: KodexSessionRepository,
@@ -28,6 +31,7 @@ internal class BackendSubagentSpawner(
     private val discardUninitialized: suspend (AgentId) -> Boolean,
     private val record: suspend (KodexAgentSession, StableSubagentCreatedEvent) -> Unit,
     private val submit: suspend (KodexAgentSession, List<ContentItem>) -> Unit,
+    private val validateEnvironmentDirectory: suspend (String, DirectoryQuery) -> DirectoryValidationResult? = { _, _ -> null },
 ) {
     suspend fun spawn(parent: KodexAgentSession, request: SubagentSpawnRequest): SubagentSpawnResult {
         val parentId = request.source.agentId
@@ -43,8 +47,32 @@ internal class BackendSubagentSpawner(
         val name = request.name.trim()
         val parentSettings = parent.storage.getSettingsAtOrNull(Int.MAX_VALUE)
             ?: return SubagentSpawnResult.Rejected(SubagentSpawnRejection.InvalidSource)
-        val settings = when (val decision = decideSubagentCreation(
-            parentSettings, request.model, request.reasoningEffort, request.workingDirectory, models,
+        val sessionEnvId = repository.getSessionEnvironmentId(parentId)
+        val settings = when (val decision = decideSubagentCreationWithResolver(
+            parent = parentSettings,
+            modelOverride = request.model,
+            effortOverride = request.reasoningEffort,
+            directoryOverride = request.workingDirectory,
+            models = models,
+            resolveDirectory = { value, mustBeAbsolute ->
+                if (sessionEnvId != null) {
+                    val remoteResult = validateEnvironmentDirectory(
+                        sessionEnvId,
+                        DirectoryQuery(
+                            path = value,
+                            launchBaseDirectory = parentSettings.cwd.toString(),
+                            environmentId = sessionEnvId,
+                        ),
+                    )
+                    when (remoteResult) {
+                        is DirectoryValidationResult.Directory -> Path(remoteResult.path)
+                        is DirectoryValidationResult.Failure -> null
+                        null -> resolveSpawnDirectory(value, mustBeAbsolute)
+                    }
+                } else {
+                    resolveSpawnDirectory(value, mustBeAbsolute)
+                }
+            },
         )) {
             is SubagentCreationDecision.Allowed -> decision.settings
             SubagentCreationDecision.Rejected.CreationRejected ->

@@ -109,6 +109,15 @@ val cliCommandsTest by testSuite {
             0
         })
         assertEquals(0, dispatchCli(
+            listOf("session", "spawn", "--env-id", "env-macbook", "--cwd", "/Users/stream/work", "--message", "hi"),
+            { _, _ -> fail("Unexpected output") },
+        ) { leaf ->
+            val spawn = assertIs<SessionSpawnCommand>(leaf)
+            assertEquals("env-macbook", spawn.envId)
+            assertEquals("/Users/stream/work", spawn.cwd)
+            0
+        })
+        assertEquals(0, dispatchCli(
             listOf("web", "--backend-url=https://kodex.example.com:8443/api/", "--token=my-device-token"),
             { _, _ -> fail("Unexpected output") },
         ) { leaf ->

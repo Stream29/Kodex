@@ -151,6 +151,8 @@ public actual suspend fun <R> withCloudBackendServer(
         config = config.environmentHub,
         backendUrlProvider = { resolvedBackendUrl },
     )
+    val boundEnvironmentBridge = CloudEnvironmentBridgeRegistry.get(services.sessionRepository)
+    boundEnvironmentBridge?.attachHub(activeHub)
 
     val ownedOpenAiHttpClient = if (openAiDeviceAuthGateway == null) {
         HttpClient(CIO) { followRedirects = false }
@@ -918,6 +920,7 @@ public actual suspend fun <R> withCloudBackendServer(
                     try {
                         turnWorkerScope?.cancelAndJoin()
                     } finally {
+                        boundEnvironmentBridge?.detachHub(activeHub)
                         coroutineScope {
                             val rpcClosers = toClose.map { async { it.shutdown() } }
                             val hubCloser = async { activeHub.closeAll() }

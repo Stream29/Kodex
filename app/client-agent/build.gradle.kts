@@ -26,6 +26,7 @@ kotlin {
             api(libs.kotlinx.coroutines.core)
             api(libs.kotlinx.io.core)
             api(libs.kotlinx.serialization.json)
+            api(libs.ktor.client.core)
         }
         commonMain.dependencies {
             implementation(project(":agent-context"))

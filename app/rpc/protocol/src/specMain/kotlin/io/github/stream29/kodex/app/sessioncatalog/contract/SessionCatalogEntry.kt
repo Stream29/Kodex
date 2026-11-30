@@ -38,6 +38,8 @@ public data class SessionCatalogEntry(
      * This snapshot is not a keepalive or permission for later live access.
      */
     public val isActive: Boolean = false,
+    /** Optional bound execution environment identifier for this root Session. */
+    public val environmentId: String? = null,
 ) {
     init {
         require(name == null || name.isNotBlank()) {

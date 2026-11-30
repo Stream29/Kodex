@@ -84,11 +84,19 @@ internal class BackendGlobalRpc(
 
     override suspend fun validateDirectory(query: DirectoryQuery): DirectoryValidationResult {
         ensureAdmission()
+        val envId = query.environmentId?.trim()?.takeIf(String::isNotEmpty)
+        if (envId != null) {
+            persistence.validateEnvironmentDirectory(envId, query)?.let { return it }
+        }
         return paths.validateDirectory(query)
     }
 
     override suspend fun listDirectories(query: DirectoryQuery): DirectoryListResult {
         ensureAdmission()
+        val envId = query.environmentId?.trim()?.takeIf(String::isNotEmpty)
+        if (envId != null) {
+            persistence.listEnvironmentDirectories(envId, query)?.let { return it }
+        }
         return paths.listDirectories(query)
     }
 
@@ -264,6 +272,7 @@ internal fun KodexSessionEntry.toCatalogEntry(): SessionCatalogEntry = SessionCa
     archived = archived,
     running = running,
     isActive = isActive,
+    environmentId = environmentId,
 )
 
 private suspend fun CallToolResult.materializeImageBlocks(

@@ -125,6 +125,7 @@ public expect suspend fun createPostgresBackendPersistence(
     checkAdmission: () -> Unit = {},
     environmentId: String = DefaultSessionEnvironmentId,
     dispatcher: CoroutineDispatcher = Dispatchers.IO,
+    environmentHub: EnvironmentConnectionHub? = null,
 ): BackendPersistence
 
 /** Gateway abstraction for OpenAI Device Code Auth so production HTTP and test mocks share one contract. */

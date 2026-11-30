@@ -14,6 +14,7 @@ kotlin {
                 api(project(":agent-turn-contract"))
                 api(project(":openai-client"))
                 api(project(":openai-model-catalog"))
+                api(project(":tool-core"))
                 api(project(":utils-shell-client"))
                 api(libs.kotlinx.coroutines.core)
             }

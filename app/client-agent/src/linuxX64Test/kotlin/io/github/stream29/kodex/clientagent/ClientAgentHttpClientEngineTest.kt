@@ -8,7 +8,7 @@ import kotlin.test.assertTrue
 
 val clientAgentHttpClientEngineTest by testSuite(compartment = { TestCompartment.RealTime }) {
     test("linuxX64ClientAgentHttpClientUsesKodexCurlWithWebSocketSupport") {
-        val client = createClientAgentHttpClient(maxFrameBytes = 1024L * 1024L, tlsCaCertPath = null)
+        val client = createClientAgentHttpClient(maxFrameBytes = 1024L * 1024L)
         try {
             assertEquals("KodexCurlClientEngine", client.engine::class.simpleName)
             assertTrue(WebSocketCapability in client.engine.supportedCapabilities)

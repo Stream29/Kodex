@@ -13,6 +13,7 @@ import io.github.stream29.kodex.tool.readmedia.ReadMediaTools
 import io.github.stream29.kodex.tool.unifiedexec.KodexAgentIdEnvironmentVariable
 import io.github.stream29.kodex.tool.unifiedexec.KodexHomeEnvironmentVariable
 import io.github.stream29.kodex.tool.unifiedexec.KodexInvocationIdEnvironmentVariable
+import io.github.stream29.kodex.tool.unifiedexec.UnifiedExecClient
 import io.github.stream29.kodex.tool.unifiedexec.UnifiedExecToolClient
 import io.github.stream29.kodex.tool.unifiedexec.UnifiedExecTools
 import io.github.stream29.kodex.utils.coroutines.closeOnFailure
@@ -20,13 +21,19 @@ import kotlinx.io.files.Path
 
 internal data class KodexAgentFixedTools(
     val tools: List<Tool>,
-    val unifiedExecToolClient: UnifiedExecToolClient,
+    val unifiedExecToolClient: UnifiedExecClient,
 )
 
 internal fun KodexAgentState.fixedTools(
     dependencies: KodexAgentDependencies,
     invocationId: String,
 ): KodexAgentFixedTools {
+    dependencies.toolSetFactory?.invoke(this, dependencies, invocationId)?.let { (customTools, customExecClient) ->
+        return KodexAgentFixedTools(
+            tools = customTools,
+            unifiedExecToolClient = customExecClient,
+        )
+    }
     val agentSettingsProvider: suspend () -> KodexAgentSettings = {
         storage.getSettingsAt(storage.latestIndex())
     }

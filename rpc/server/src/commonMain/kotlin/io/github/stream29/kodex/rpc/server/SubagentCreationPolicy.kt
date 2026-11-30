@@ -29,14 +29,33 @@ internal suspend fun decideSubagentCreation(
     effortOverride: ReasoningEffort?,
     directoryOverride: String?,
     models: () -> List<ModelInfo>,
+): SubagentCreationDecision = decideSubagentCreationWithResolver(
+    parent = parent,
+    modelOverride = modelOverride,
+    effortOverride = effortOverride,
+    directoryOverride = directoryOverride,
+    models = models,
+    resolveDirectory = null,
+)
+
+internal suspend fun decideSubagentCreationWithResolver(
+    parent: KodexAgentSettings,
+    modelOverride: OpenAiModelId?,
+    effortOverride: ReasoningEffort?,
+    directoryOverride: String?,
+    models: () -> List<ModelInfo>,
+    resolveDirectory: (suspend (value: String, mustBeAbsolute: Boolean) -> Path?)?,
 ): SubagentCreationDecision {
     if (parent.subagentCreationMode == SubagentCreationMode.Reject) {
         return SubagentCreationDecision.Rejected.CreationRejected
     }
-    val cwd = resolveSpawnDirectory(
-        directoryOverride ?: parent.cwd.toString(),
-        mustBeAbsolute = directoryOverride != null,
-    ) ?: return SubagentCreationDecision.Rejected.InvalidDirectory
+    val rawTarget = directoryOverride ?: parent.cwd.toString()
+    val mustBeAbsolute = directoryOverride != null
+    val cwd = (if (resolveDirectory != null) {
+        resolveDirectory(rawTarget, mustBeAbsolute)
+    } else {
+        resolveSpawnDirectory(rawTarget, mustBeAbsolute)
+    }) ?: return SubagentCreationDecision.Rejected.InvalidDirectory
     val model = modelOverride ?: parent.model
     val effort = effortOverride ?: parent.reasoning.effort
     if (!supportsSpawnConfiguration(models(), model, modelOverride != null, effort, parent.serviceTier)) {

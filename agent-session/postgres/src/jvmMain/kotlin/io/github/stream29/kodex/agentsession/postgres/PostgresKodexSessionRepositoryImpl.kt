@@ -39,6 +39,7 @@ import io.github.stream29.kodex.agentturn.inmemory.InMemoryTurnStore
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.decodePayloadJson
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.encodePayloadJson
 import io.github.stream29.kodex.agentstorage.contract.UndeliveredAskUserAnswer
+import io.github.stream29.kodex.agentstorage.postgres.DefaultSessionEnvironmentId
 import io.github.stream29.kodex.agentstorage.postgres.PostgresAgentStorage
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.agentstorage.postgres.PostgresSqlSession
@@ -462,6 +463,7 @@ public actual class PostgresKodexSessionRepository internal constructor(
     ): KodexSessionEntry {
         val rootId = AgentId((row[0] as Number).toInt())
         val owner = activeSessions[rootId]?.takeIf { it.coroutineContext[Job]?.isActive == true }
+        val rawEnvId = (row.getOrNull(6) as String?)?.takeIf { it != DefaultSessionEnvironmentId }
         return object : KodexSessionEntry {
             override val rootAgentId = rootId
             override val archived = row[1] as Boolean
@@ -470,6 +472,7 @@ public actual class PostgresKodexSessionRepository internal constructor(
             override val lastActivityAt = row[5] as Instant?
             override val isActive = owner != null
             override val running = (owner?.runtime?.runningTurn?.value != null) || (rootId in activeTurnIds)
+            override val environmentId = rawEnvId
             override suspend fun archive() = archive(rootId, true)
             override suspend fun unarchive() = archive(rootId, false)
         }
@@ -490,9 +493,15 @@ public actual class PostgresKodexSessionRepository internal constructor(
         publishGroupsCommitted(groupChanges)
     }
 
-    public actual override suspend fun create(): AgentId = withProjectionLock {
+    public actual override suspend fun create(): AgentId = create(environmentId = null)
+
+    public actual override suspend fun create(environmentId: String?): AgentId = withProjectionLock {
         requireOpen()
-        createCopyLocked(sourceAgent = null)
+        createCopyLocked(sourceAgent = null, environmentIdOverride = environmentId)
+    }
+
+    public actual override suspend fun getSessionEnvironmentId(agentId: AgentId): String? = withDb {
+        database.withConnection { queryAgentEnvironmentId(it, agentId) }
     }
 
     public actual override suspend fun createFork(sourceRootAgentId: AgentId): AgentId = withProjectionLock {
@@ -561,13 +570,14 @@ public actual class PostgresKodexSessionRepository internal constructor(
     private fun createCopyLocked(
         sourceAgent: AgentId?,
         window: IntRange? = null,
+        environmentIdOverride: String? = null,
     ): AgentId {
         val (targetAgent, groups) = broker.publishAfterCommit(originHeaders) { signals ->
             database.transaction { tx ->
                 if (sourceAgent != null) {
                     PostgresAgentRecords.lockAgent(tx, sourceAgent)
                 }
-                createCopyInTransaction(tx, sourceAgent, window, signals)
+                createCopyInTransaction(tx, sourceAgent, window, signals, environmentIdOverride)
             }
         }
         publishGroupsCommitted(groups)
@@ -581,8 +591,12 @@ public actual class PostgresKodexSessionRepository internal constructor(
         sourceAgent: AgentId?,
         window: IntRange?,
         signals: AfterCommitSignals,
+        environmentIdOverride: String? = null,
     ): Pair<AgentId, Map<String?, Boolean>> {
-        val targetAgent = PostgresAgentRecords.createRoot(tx, environmentId)
+        val resolvedEnvironmentId = environmentIdOverride?.trim()?.takeIf(String::isNotEmpty)
+            ?: sourceAgent?.let { queryAgentEnvironmentId(tx, it) }
+            ?: environmentId
+        val targetAgent = PostgresAgentRecords.createRoot(tx, resolvedEnvironmentId)
         if (sourceAgent != null) {
             val source = sourceAgent.value
             val target = targetAgent.value
@@ -728,6 +742,7 @@ public actual class PostgresKodexSessionRepository internal constructor(
                 contextSettings = dependencies.contextSettings,
                 clock = dependencies.clock,
                 turnStore = effectiveTurnStore,
+                remoteContextProvider = dependencies.remoteContextProvider,
             )
             val runtime = state.buildMasterAgentRuntime(
                 dependencies = dependencies,
@@ -1011,10 +1026,21 @@ private fun readInventory(session: PostgresSqlSession): RepositoryInventory = Re
 )
 
 private const val RootCatalog = """
-    SELECT root.agent_id, root.completed, c.name, c.cwd, c.created_at, c.updated_at
+    SELECT root.agent_id, root.completed, c.name, c.cwd, c.created_at, c.updated_at, c.environment_id
     FROM agents AS root JOIN session_catalog_view AS c ON c.root_agent_id = root.agent_id
     WHERE root.parent_agent_id IS NULL
 """
+
+private fun queryAgentEnvironmentId(session: PostgresSqlSession, agentId: AgentId): String? =
+    session.query(
+        """
+        SELECT scv.environment_id
+        FROM agents AS a
+        JOIN session_catalog_view AS scv ON scv.root_agent_id = a.root_agent_id
+        WHERE a.agent_id = ?
+        """.trimIndent(),
+        listOf(agentId.value),
+    ).singleOrNull()?.get(0) as String?
 
 internal fun rootCatalogQuery(includeArchived: Boolean): String =
     "$RootCatalog " + (if (includeArchived) "" else "AND root.completed = FALSE ") + "ORDER BY root.agent_id ASC"

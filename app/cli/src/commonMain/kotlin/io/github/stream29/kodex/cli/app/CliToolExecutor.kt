@@ -661,16 +661,21 @@ private suspend fun executeSessionAgentOperation(
                 val message = command.message?.readText(readStdin)
                 val source = readInvocationSource(env)
                 val launch = SystemCoroutineFileSystem.resolve(Path("."))
-                val absoluteOverride = command.cwd?.let { raw ->
+                val targetEnvId = command.envId?.trim()
+                val overrideDir = command.cwd?.let { raw ->
                     require('\u0000' !in raw)
-                    val path = Path(raw)
-                    if (path.isAbsolute) path else Path(launch, raw)
+                    if (targetEnvId != null) {
+                        raw
+                    } else {
+                        val path = Path(raw)
+                        (if (path.isAbsolute) path else Path(launch, raw)).toString()
+                    }
                 }
                 phase = "create"
                 mutationStarted = true
                 val response = services.global.spawnSession(SessionSpawnRequest(
-                    launch.toString(), absoluteOverride?.toString(), source, command.model, command.reasoningEffort,
-                    command.serviceTier, command.requestUserInputMode,
+                    launch.toString(), overrideDir, source, command.model, command.reasoningEffort,
+                    command.serviceTier, command.requestUserInputMode, targetEnvId,
                 ))
                 val created = when (response) {
                     is SessionSpawnResult.Created -> response

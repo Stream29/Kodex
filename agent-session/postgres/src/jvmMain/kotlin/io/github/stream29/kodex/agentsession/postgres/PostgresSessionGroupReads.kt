@@ -66,7 +66,7 @@ internal fun PostgresSqlSession.readSessionGroupPage(
     val from = "FROM session_catalog_view AS c JOIN agents AS root ON root.agent_id = c.root_agent_id"
     val rows = query(
         """
-        SELECT root.agent_id, root.completed, c.name, c.cwd, c.created_at, c.updated_at
+        SELECT root.agent_id, root.completed, c.name, c.cwd, c.created_at, c.updated_at, c.environment_id
         $from WHERE $filter ORDER BY c.updated_at DESC NULLS LAST, c.root_agent_id DESC
         ${if (limit == null) "" else "LIMIT ?"}
         """.trimIndent(),

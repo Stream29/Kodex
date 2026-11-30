@@ -206,15 +206,15 @@ private data class CachedSkillMetadata(
     val frontmatter: SkillFrontmatter,
 )
 
-private data class SkillFrontmatter(
+internal data class SkillFrontmatter(
     val name: String,
     val description: String,
 )
 
-private fun parseFrontmatter(
+internal fun parseFrontmatter(
     contents: String,
     source: Path,
-    warnings: MutableList<SkillWarning>,
+    warnings: MutableList<SkillWarning> = mutableListOf(),
 ): SkillFrontmatter? {
     val lines = contents.lineSequence().toList()
     if (lines.firstOrNull()?.trim() != "---") {
@@ -280,7 +280,7 @@ private inline fun <T> List<T>.indexOfFirstFrom(start: Int, predicate: (T) -> Bo
     return -1
 }
 
-private val SkillScope.rank: Int
+internal val SkillScope.rank: Int
     get() = when (this) {
         SkillScope.Repo -> 0
         SkillScope.User -> 1

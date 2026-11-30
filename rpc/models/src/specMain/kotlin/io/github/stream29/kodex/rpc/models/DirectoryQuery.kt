@@ -14,6 +14,7 @@ import kotlinx.serialization.Serializable
 public data class DirectoryQuery(
     public val path: String,
     public val launchBaseDirectory: String,
+    public val environmentId: String? = null,
 )
 
 /** Safe classification only; no exception text, file contents or stack traces cross this boundary. */

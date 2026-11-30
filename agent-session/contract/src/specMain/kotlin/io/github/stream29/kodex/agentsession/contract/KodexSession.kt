@@ -65,6 +65,10 @@ public interface KodexSessionEntry {
     /** Root runtime runningTurn presence sampled from that owner, not a live subscription. */
     public val running: Boolean
 
+    /** Bound execution environment identifier for this root Session, or `null` when unspecified. */
+    public val environmentId: String?
+        get() = null
+
     /** Creates the idempotent archive marker for this root Session. */
     public suspend fun archive()
 
@@ -133,6 +137,18 @@ public interface KodexSessionRepository : CoroutineScope {
 
     /** Creates one uninitialized root Agent, then returns its root [AgentId]. */
     public suspend fun create(): AgentId
+
+    /**
+     * Creates one uninitialized root Agent bound to [environmentId] (defaulting to the
+     * repository's default environment when `null`), returning its root [AgentId].
+     */
+    public suspend fun create(environmentId: String?): AgentId = create()
+
+    /**
+     * Returns the persisted Session `environment_id` governing [agentId] (for both root and
+     * descendant subagent records), or `null` when unknown or unsupported.
+     */
+    public suspend fun getSessionEnvironmentId(agentId: AgentId): String? = null
 
     /** Internal full-entry copy used by storage operations; not the Agent fork command. */
     public suspend fun createFork(sourceRootAgentId: AgentId): AgentId

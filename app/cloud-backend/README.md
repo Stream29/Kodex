@@ -273,7 +273,7 @@ Inside remote shell commands executed on a Client Agent, the Cloud Backend autom
 
 Before marking cross-device acceptance complete, verify on **at least two physical devices** across a real network boundary:
 
-1. Deploy `kodex-cloud-backend` over real HTTPS/WSS (valid CA certificate or trusted private CA).
+1. Deploy `kodex-cloud-backend` over real HTTPS/WSS with a public CA certificate (for example via Caddy reverse proxy forwarding `X-Forwarded-Proto: https` with `--trusted-proxies` and `--public-base-url https://...`, or Direct TLS).
 2. Connect physical **Device A** (`kodex-agent run`) and physical **Device B** (`kodex-agent run`) and verify both appear `Online` in `GET /api/v1/environments` with distinct hostnames, workspaces, and context files.
 3. Open the Browser Wasm UI from one device and Native `kodex tui` from another device simultaneously; verify session persistence continuity and independence when one frontend disconnects.
 4. Exercise real shell execution, file patching, media read, `kodex agent sql` via injected `AgentCliToken`, cancellation (`CancelCall`), mid-command network drop (no failover / no auto-replay), and live environment revocation (`POST /api/v1/environments/<id>/revoke`).

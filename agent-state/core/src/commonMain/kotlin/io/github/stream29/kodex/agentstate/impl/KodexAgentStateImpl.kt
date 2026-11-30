@@ -1,6 +1,7 @@
 package io.github.stream29.kodex.agentstate.impl
 
 import io.github.stream29.kodex.agentcontext.contract.AgentContextSettings
+import io.github.stream29.kodex.agentcontext.contract.RemoteContextDocument
 import io.github.stream29.kodex.agentcontext.prefix.impl.AgentContextPrefixResolver
 import io.github.stream29.kodex.agentcontext.prefix.render.render
 import io.github.stream29.kodex.agentstate.contract.KodexAgentState
@@ -96,6 +97,7 @@ import kotlinx.coroutines.job
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.io.files.Path
 import kotlin.time.Clock
 import kotlin.time.Instant
 import kotlin.uuid.ExperimentalUuidApi
@@ -126,6 +128,7 @@ public actual suspend fun CoroutineScope.KodexAgentState(
     contextSettings: StateFlow<AgentContextSettings>,
     clock: Clock,
     turnStore: TurnStore?,
+    remoteContextProvider: (suspend (agentId: AgentId, cwd: Path) -> List<RemoteContextDocument>?)?,
 ): KodexAgentState {
     val stateScope = supervisorChildScope()
     var ownedTurnStore: TurnStore? = null
@@ -141,6 +144,7 @@ public actual suspend fun CoroutineScope.KodexAgentState(
             storage = storage,
             turnStore = effectiveTurnStore,
             contextSettings = contextSettings,
+            remoteContextProvider = remoteContextProvider,
             clock = clock,
             fallbackThreadId = Uuid.random().toString(),
             loadedLatestIndex = loadedLatestIndex,
@@ -167,12 +171,18 @@ private class KodexAgentStateImpl(
     override val storage: MutableKodexAgentStorage,
     override val turnStore: TurnStore,
     contextSettings: StateFlow<AgentContextSettings>,
+    remoteContextProvider: (suspend (agentId: AgentId, cwd: Path) -> List<RemoteContextDocument>?)?,
     private val clock: Clock,
     private val fallbackThreadId: String,
     loadedLatestIndex: Int,
     initialState: KodexAgentStateValue,
 ) : KodexAgentState, CoroutineScope by scope {
-    private val contextPrefixResolver = AgentContextPrefixResolver(contextSettings)
+    private val contextPrefixResolver = AgentContextPrefixResolver(
+        contextSettings = contextSettings,
+        remoteContextProvider = remoteContextProvider?.let { provider ->
+            { agentId, cwd -> agentId?.let { id -> provider(id, cwd) } }
+        },
+    )
     private val writeMutex = Mutex()
     private val turnAgentId: AgentId = storage.agentId ?: AgentId(0)
     private val modifyStorage: MutableKodexAgentStorage = RevertPruningStorage(storage, turnStore, turnAgentId)

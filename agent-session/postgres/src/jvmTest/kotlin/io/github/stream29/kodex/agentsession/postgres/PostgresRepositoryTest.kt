@@ -412,4 +412,26 @@ val postgresRepositoryTest by testSuite(compartment = { TestCompartment.RealTime
             }
         }
     }
+
+    test("create persists environmentId and resolves getSessionEnvironmentId across subagents and forks") {
+        pgFixture { db ->
+            testKodexAgentDependencies().use { dependencies ->
+                PostgresKodexSessionRepository(db, dependencies, InMemoryMqBroker()).use { repo ->
+                    val boundRoot = repo.create(environmentId = "env-macbook-arm64")
+                    repo.open(boundRoot).runtime.modify { it.initialize(settings("remote-root")) }
+
+                    assertEquals("env-macbook-arm64", repo.getSessionEnvironmentId(boundRoot))
+                    assertEquals("env-macbook-arm64", repo.getEntry(boundRoot).environmentId)
+
+                    val child = repo.createChild(boundRoot)
+                    repo.openAgent(child.agentId)!!.runtime.modify { it.initialize(settings("remote-child")) }
+                    assertEquals("env-macbook-arm64", repo.getSessionEnvironmentId(child.agentId))
+
+                    val forkedRoot = repo.createFork(boundRoot)
+                    assertEquals("env-macbook-arm64", repo.getSessionEnvironmentId(forkedRoot))
+                    assertEquals("env-macbook-arm64", repo.getEntry(forkedRoot).environmentId)
+                }
+            }
+        }
+    }
 }

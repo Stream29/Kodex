@@ -16,6 +16,8 @@ import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
 import io.github.stream29.kodex.cli.settings.SessionTitleSettings
 import io.github.stream29.kodex.openai.Reasoning
 import io.github.stream29.kodex.openai.ModelInfo
+import io.github.stream29.kodex.rpc.models.DirectoryQuery
+import io.github.stream29.kodex.rpc.models.DirectoryValidationResult
 import io.github.stream29.kodex.rpc.models.SessionSpawnRequest
 import io.github.stream29.kodex.rpc.models.SessionSpawnResult
 import io.github.stream29.kodex.rpc.models.SessionSpawnRejection
@@ -44,6 +46,7 @@ internal class BackendSessionManagement(
     private val titleSettings: () -> SessionTitleSettings,
     private val titleGenerator: SessionTitleGenerator,
     private val checkAdmission: () -> Unit = {},
+    private val validateEnvironmentDirectory: suspend (String, DirectoryQuery) -> DirectoryValidationResult? = { _, _ -> null },
 ) {
     private val operations: CoroutineScope = repository.supervisorChildScope()
     private val commands = Mutex()
@@ -82,6 +85,10 @@ internal class BackendSessionManagement(
 
     suspend fun spawnSession(request: SessionSpawnRequest, models: () -> List<ModelInfo>): SessionSpawnResult = inBackend {
         commands.withLock {
+            val requestedEnvironmentId = request.environmentId
+            if (requestedEnvironmentId != null && requestedEnvironmentId.isBlank()) {
+                return@withLock SessionSpawnResult.Rejected(SessionSpawnRejection.InvalidConfiguration)
+            }
             val inherited = request.source?.let { source ->
                 val owner = repository.openSessions.value[source.agentId]
                 if (owner == null || !owner.coroutineContext.job.isActive || owner.runtime.invocationId != source.invocationId) {
@@ -90,9 +97,30 @@ internal class BackendSessionManagement(
                 owner.storage.getSettingsAtOrNull(Int.MAX_VALUE)
                     ?: return@withLock SessionSpawnResult.Rejected(SessionSpawnRejection.InvalidSource)
             }
-            val rawDirectory = request.workingDirectory ?: inherited?.cwd?.toString() ?: request.launchDirectory
-            val cwd = resolveSpawnDirectory(rawDirectory)
-                ?: return@withLock SessionSpawnResult.Rejected(SessionSpawnRejection.InvalidDirectory)
+            val effectiveEnvironmentId = requestedEnvironmentId?.trim()
+                ?: request.source?.let { source -> repository.getSessionEnvironmentId(source.agentId) }
+            val localRawDirectory = request.workingDirectory ?: inherited?.cwd?.toString() ?: request.launchDirectory
+            val cwd = if (effectiveEnvironmentId != null) {
+                val remoteTargetPath = request.workingDirectory ?: inherited?.cwd?.toString() ?: "."
+                val remoteValidated = validateEnvironmentDirectory(
+                    effectiveEnvironmentId,
+                    DirectoryQuery(
+                        path = remoteTargetPath,
+                        launchBaseDirectory = request.launchDirectory,
+                        environmentId = effectiveEnvironmentId,
+                    ),
+                )
+                when (remoteValidated) {
+                    is DirectoryValidationResult.Directory -> Path(remoteValidated.path)
+                    is DirectoryValidationResult.Failure ->
+                        return@withLock SessionSpawnResult.Rejected(SessionSpawnRejection.InvalidDirectory)
+                    null -> resolveSpawnDirectory(localRawDirectory)
+                        ?: return@withLock SessionSpawnResult.Rejected(SessionSpawnRejection.InvalidDirectory)
+                }
+            } else {
+                resolveSpawnDirectory(localRawDirectory)
+                    ?: return@withLock SessionSpawnResult.Rejected(SessionSpawnRejection.InvalidDirectory)
+            }
             val defaults = newSessionDefaults()
             val model = request.model ?: inherited?.model ?: defaults.model
             val effort = request.reasoningEffort ?: inherited?.reasoning?.effort ?: defaults.reasoningEffort
@@ -104,7 +132,7 @@ internal class BackendSessionManagement(
                 model = model, reasoning = Reasoning(effort = effort), serviceTier = tier, cwd = cwd,
                 requestUserInputMode = request.requestUserInputMode ?: inherited?.requestUserInputMode ?: defaults.requestUserInputMode,
             )
-            val (rootAgentId, created) = create(initial, attachAutoTitle = true) { "Session $it" }
+            val (rootAgentId, created) = create(initial, attachAutoTitle = true, environmentId = effectiveEnvironmentId) { "Session $it" }
             SessionSpawnResult.Created(rootAgentId, created.runtime.invocationId)
         }
     }
@@ -212,9 +240,10 @@ internal class BackendSessionManagement(
     private suspend fun create(
         initialSettings: KodexAgentSettings,
         attachAutoTitle: Boolean,
+        environmentId: String? = null,
         name: (AgentId) -> String,
     ): Pair<AgentId, KodexAgentSession> {
-        val rootAgentId = repository.create()
+        val rootAgentId = repository.create(environmentId)
         try {
             val session = repository.open(rootAgentId)
             session.runtime.modify { it.initialize(initialSettings.copy(name = name(rootAgentId))) }

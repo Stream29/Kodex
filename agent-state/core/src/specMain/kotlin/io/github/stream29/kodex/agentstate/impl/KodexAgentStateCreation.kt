@@ -1,12 +1,15 @@
 package io.github.stream29.kodex.agentstate.impl
 
 import io.github.stream29.kodex.agentcontext.contract.AgentContextSettings
+import io.github.stream29.kodex.agentcontext.contract.RemoteContextDocument
 import io.github.stream29.kodex.agentstate.contract.KodexAgentState
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.contract.MutableKodexAgentStorage
 import io.github.stream29.kodex.agentturn.contract.TurnStore
 import io.github.stream29.kodex.openai.client.contract.OpenAiClient
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.io.files.Path
 import kotlin.time.Clock
 
 /**
@@ -35,4 +38,5 @@ public expect suspend fun CoroutineScope.KodexAgentState(
     contextSettings: StateFlow<AgentContextSettings>,
     clock: Clock = Clock.System,
     turnStore: TurnStore? = null,
+    remoteContextProvider: (suspend (agentId: AgentId, cwd: Path) -> List<RemoteContextDocument>?)? = null,
 ): KodexAgentState

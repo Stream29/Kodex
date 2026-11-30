@@ -57,7 +57,6 @@ public data class ClientAgentConfig(
     public val reconnectDelayMillis: Long = 1_000L,
     public val localMcpServers: Map<String, McpServerConfiguration> = emptyMap(),
     public val agentConfigFile: Path? = null,
-    public val tlsCaCertPath: Path? = null,
 ) {
     init {
         validateRemoteBackendUrl(backendUrl, allowInsecureLoopback)
@@ -84,7 +83,6 @@ public data class ClientAgentConfig(
             "allowInsecureLoopback=$allowInsecureLoopback, " +
             "reconnectDelayMillis=$reconnectDelayMillis, " +
             "localMcpServers=${localMcpServers.keys.sorted()}, " +
-            "agentConfigFile=$agentConfigFile, " +
-            "tlsCaCertPath=$tlsCaCertPath" +
+            "agentConfigFile=$agentConfigFile" +
             ")"
 }

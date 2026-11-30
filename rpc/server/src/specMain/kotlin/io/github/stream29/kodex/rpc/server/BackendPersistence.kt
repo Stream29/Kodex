@@ -13,6 +13,9 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.contract.StorageFrontier
 import io.github.stream29.kodex.rpc.models.AgentSqlQueryResult
 import io.github.stream29.kodex.rpc.models.AgentSqlSchemaResult
+import io.github.stream29.kodex.rpc.models.DirectoryListResult
+import io.github.stream29.kodex.rpc.models.DirectoryQuery
+import io.github.stream29.kodex.rpc.models.DirectoryValidationResult
 import io.github.stream29.kodex.rpc.models.Notification
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 import kotlinx.coroutines.Deferred
@@ -82,6 +85,14 @@ public interface BackendPersistence {
         expectedCacheNonce: Long,
     ): Long? = null
     public suspend fun clearPendingDirect(agentId: AgentId): Int? = null
+    public suspend fun validateEnvironmentDirectory(
+        environmentId: String,
+        query: DirectoryQuery,
+    ): DirectoryValidationResult? = null
+    public suspend fun listEnvironmentDirectories(
+        environmentId: String,
+        query: DirectoryQuery,
+    ): DirectoryListResult? = null
     public suspend fun shutdownSessions(): Unit
     public suspend fun closeAndDrain(): Unit
 }

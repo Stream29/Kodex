@@ -83,6 +83,8 @@ public expect class PostgresKodexSessionRepository : KodexSessionRepository, Cor
 
     override suspend fun getEntry(rootAgentId: AgentId): KodexSessionEntry
     override suspend fun create(): AgentId
+    override suspend fun create(environmentId: String?): AgentId
+    override suspend fun getSessionEnvironmentId(agentId: AgentId): String?
     override suspend fun createFork(sourceRootAgentId: AgentId): AgentId
     override suspend fun createAgentFork(
         sourceAgentId: AgentId,

@@ -58,7 +58,6 @@ public actual object ClientAgentConfigStore {
             reconnectDelayMillis = parsed.reconnectDelayMillis,
             localMcpServers = parsed.localMcpServers,
             agentConfigFile = path,
-            tlsCaCertPath = parsed.tlsCaCertPath?.let(::Path),
         )
     }
 
@@ -84,7 +83,6 @@ public actual object ClientAgentConfigStore {
             maxConcurrentCalls = config.capabilities.maxConcurrentCalls,
             capabilities = config.capabilities.capabilities,
             localMcpServers = config.localMcpServers,
-            tlsCaCertPath = config.tlsCaCertPath?.toString(),
         )
         val encoded = ClientAgentYaml.encodeToString(ClientAgentYamlFile.serializer(), payload)
         fileSystem.writePrivateString(path, encoded)
@@ -116,8 +114,6 @@ private data class ClientAgentYamlFile(
     val capabilities: Set<EnvironmentCapability>? = null,
     @SerialName("local_mcp_servers")
     val localMcpServers: Map<String, McpServerConfiguration> = emptyMap(),
-    @SerialName("tls_ca_cert_path")
-    val tlsCaCertPath: String? = null,
 )
 
 private val ClientAgentYaml: Yaml = Yaml(

@@ -2,17 +2,7 @@ package io.github.stream29.kodex.clientagent
 
 import io.github.stream29.kodex.env.protocol.OsPlatform
 import io.github.stream29.kodex.utils.osenvironment.environmentVariable
-import io.ktor.client.HttpClient
-import io.ktor.client.engine.cio.CIO
-import io.ktor.client.plugins.websocket.WebSockets
-import kotlinx.io.files.Path
-import java.io.ByteArrayInputStream
-import java.io.File
 import java.net.InetAddress
-import java.security.KeyStore
-import java.security.cert.CertificateFactory
-import javax.net.ssl.TrustManagerFactory
-import javax.net.ssl.X509TrustManager
 
 public actual fun currentOsPlatform(): OsPlatform {
     val name = System.getProperty("os.name").orEmpty().lowercase()
@@ -34,41 +24,4 @@ public actual fun defaultHostname(): String {
         ?: "localhost"
 }
 
-internal actual fun createClientAgentHttpClient(
-    maxFrameBytes: Long,
-    tlsCaCertPath: Path?,
-): HttpClient {
-    val customTrustManager = tlsCaCertPath?.let(::loadPemTrustManager)
-    return HttpClient(CIO) {
-        followRedirects = false
-        install(WebSockets) {
-            maxFrameSize = maxFrameBytes
-        }
-        if (customTrustManager != null) {
-            engine {
-                https {
-                    trustManager = customTrustManager
-                }
-            }
-        }
-    }
-}
-
-private fun loadPemTrustManager(caCertPath: Path): X509TrustManager {
-    val certFile = File(caCertPath.toString())
-    require(certFile.isFile) { "TLS CA certificate file does not exist: $caCertPath" }
-    val certs = ByteArrayInputStream(certFile.readBytes()).use { stream ->
-        CertificateFactory.getInstance("X.509").generateCertificates(stream)
-    }
-    require(certs.isNotEmpty()) { "TLS CA certificate file contains no X.509 certificates: $caCertPath" }
-    val trustStore = KeyStore.getInstance(KeyStore.getDefaultType()).apply {
-        load(null, null)
-        certs.forEachIndexed { index, cert ->
-            setCertificateEntry("kodex-ca-$index", cert)
-        }
-    }
-    val factory = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm()).apply {
-        init(trustStore)
-    }
-    return factory.trustManagers.filterIsInstance<X509TrustManager>().first()
-}
+internal actual fun currentExecutableDirectory(): String? = null

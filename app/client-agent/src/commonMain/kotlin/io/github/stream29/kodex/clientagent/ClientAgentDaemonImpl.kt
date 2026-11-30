@@ -10,14 +10,18 @@ import io.github.stream29.kodex.env.protocol.EnvironmentCallOutcome
 import io.github.stream29.kodex.env.protocol.EnvironmentControlFrame
 import io.github.stream29.kodex.env.protocol.EnvironmentControlJson
 import io.github.stream29.kodex.env.protocol.EnvironmentControlProtocolVersion
+import io.github.stream29.kodex.env.protocol.EnvironmentOperation
 import io.github.stream29.kodex.env.protocol.ExecutionCallId
 import io.github.stream29.kodex.env.protocol.HandshakeErrorCode
 import io.github.stream29.kodex.env.protocol.LifecycleCallDeduplicator
+import io.github.stream29.kodex.env.protocol.OsPlatform
 import io.github.stream29.kodex.utils.coroutines.cancelAndJoin
 import io.github.stream29.kodex.utils.coroutines.supervisorChildScope
+import io.github.stream29.kodex.utils.osenvironment.environmentVariable
 import io.ktor.client.HttpClient
 import io.ktor.client.plugins.ResponseException
 import io.ktor.client.plugins.websocket.DefaultClientWebSocketSession
+import io.ktor.client.plugins.websocket.WebSockets
 import io.ktor.client.plugins.websocket.webSocketSession
 import io.ktor.client.request.header
 import io.ktor.http.HttpHeaders
@@ -44,21 +48,27 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
-import kotlinx.io.files.Path
 import kotlin.coroutines.CoroutineContext
 import kotlin.io.encoding.Base64
 import kotlin.time.Clock
 import kotlin.time.TimeSource
 
-internal expect fun createClientAgentHttpClient(
+internal expect fun currentExecutableDirectory(): String?
+
+internal fun createClientAgentHttpClient(
     maxFrameBytes: Long,
-    tlsCaCertPath: Path?,
-): HttpClient
+): HttpClient = HttpClient {
+    followRedirects = false
+    install(WebSockets) {
+        maxFrameSize = maxFrameBytes
+    }
+}
 
 public actual class ClientAgentDaemon internal constructor(
     parentScope: CoroutineScope,
     public actual val config: ClientAgentConfig,
     suppliedExecutor: ClientAgentExecutor?,
+    suppliedHttpClient: HttpClient?,
 ) : CoroutineScope, AutoCloseable {
     private val daemonScope: CoroutineScope = parentScope.supervisorChildScope()
     public actual override val coroutineContext: CoroutineContext = daemonScope.coroutineContext
@@ -73,9 +83,9 @@ public actual class ClientAgentDaemon internal constructor(
         backendUrl = config.backendUrl,
         allowInsecureLoopback = config.allowInsecureLoopback,
     )
-    private val httpClient: HttpClient = createClientAgentHttpClient(
+    private val ownsHttpClient: Boolean = suppliedHttpClient == null
+    private val httpClient: HttpClient = suppliedHttpClient ?: createClientAgentHttpClient(
         maxFrameBytes = config.capabilities.maxFrameBytes.toLong(),
-        tlsCaCertPath = config.tlsCaCertPath,
     )
 
     private val lifecycleMutex: Mutex = Mutex()
@@ -125,7 +135,9 @@ public actual class ClientAgentDaemon internal constructor(
             activeSessionJob?.cancel(CancellationException("Daemon closed"))
         }
         if (supervisorJob == null || supervisorJob?.isCompleted == true) {
-            runCatching { httpClient.close() }
+            if (ownsHttpClient) {
+                runCatching { httpClient.close() }
+            }
             if (ownsExecutor) {
                 runCatching { executor.close() }
             }
@@ -144,7 +156,9 @@ public actual class ClientAgentDaemon internal constructor(
         if (ownsExecutor) {
             runCatching { executor.close() }
         }
-        runCatching { httpClient.close() }
+        if (ownsHttpClient) {
+            runCatching { httpClient.close() }
+        }
         mutableState.value = ClientAgentSessionState.Closed
         daemonScope.cancel()
     }
@@ -476,11 +490,25 @@ public actual class ClientAgentDaemon internal constructor(
         val job = callsScope.launch {
             var chunkSequence = 0L
             try {
+                val effectiveInjectedEnv = if (
+                    frame.operation is EnvironmentOperation.ExecCommand ||
+                    frame.operation is EnvironmentOperation.InvokeEnvironmentHook
+                ) {
+                    buildClientAgentShellEnvironment(
+                        frameInjectedEnv = frame.injectedEnv,
+                        backendUrl = config.backendUrl,
+                        osPlatform = config.osPlatform,
+                        executableDir = currentExecutableDirectory(),
+                        hostPath = environmentVariable("PATH"),
+                    )
+                } else {
+                    frame.injectedEnv
+                }
                 val result = executor.execute(
                     callId = frame.callId,
                     agentId = frame.agentId,
                     operation = frame.operation,
-                    injectedEnv = frame.injectedEnv,
+                    injectedEnv = effectiveInjectedEnv,
                 ) { stream: ChunkStream, bytes: ByteArray ->
                     if (bytes.isNotEmpty()) {
                         sendFrame(
@@ -572,10 +600,12 @@ public actual class ClientAgentDaemon internal constructor(
 public actual fun CoroutineScope.ClientAgentDaemon(
     config: ClientAgentConfig,
     executor: ClientAgentExecutor?,
+    httpClient: HttpClient?,
 ): ClientAgentDaemon = ClientAgentDaemon(
     parentScope = this,
     config = config,
     suppliedExecutor = executor,
+    suppliedHttpClient = httpClient,
 )
 
 private class ActiveCallHandle {
@@ -633,6 +663,44 @@ private fun classifyHttpUpgradeRejection(failure: Throwable): ClientAgentSession
         current = current.cause?.takeIf { it !== current }
     }
     return null
+}
+
+internal fun buildClientAgentShellEnvironment(
+    frameInjectedEnv: Map<String, String>,
+    backendUrl: String,
+    osPlatform: OsPlatform,
+    executableDir: String?,
+    hostPath: String?,
+): Map<String, String> = buildMap {
+    putAll(frameInjectedEnv)
+    if ("KODEX_BACKEND_TOKEN" in frameInjectedEnv) {
+        val currentBackendUrl = this["KODEX_BACKEND_URL"].orEmpty()
+        if (currentBackendUrl.isBlank() || "://0.0.0.0" in currentBackendUrl || "://[::]" in currentBackendUrl) {
+            httpBaseUrlFromAgentBackendUrl(backendUrl)?.let { derived ->
+                put("KODEX_BACKEND_URL", derived)
+            }
+        }
+    }
+    val nonBlankExeDir = executableDir?.trim()?.takeIf(String::isNotEmpty)
+    if (nonBlankExeDir != null) {
+        val separator = if (osPlatform == OsPlatform.Windows) ";" else ":"
+        val basePath = this["PATH"] ?: hostPath.orEmpty()
+        val entries = basePath.split(separator).filter(String::isNotEmpty)
+        if (nonBlankExeDir !in entries) {
+            put("PATH", if (basePath.isEmpty()) nonBlankExeDir else "$nonBlankExeDir$separator$basePath")
+        }
+    }
+}
+
+internal fun httpBaseUrlFromAgentBackendUrl(backendUrl: String): String? {
+    val trimmed = backendUrl.trim().trimEnd('/')
+    val httpNormalized = when {
+        trimmed.startsWith("https://") || trimmed.startsWith("http://") -> trimmed
+        trimmed.startsWith("wss://") -> "https://" + trimmed.removePrefix("wss://")
+        trimmed.startsWith("ws://") -> "http://" + trimmed.removePrefix("ws://")
+        else -> return null
+    }
+    return httpNormalized.removeSuffix("/agent/v1/connect").trimEnd('/')
 }
 
 private val DaemonLogger = KotlinLogging.logger {}

@@ -223,6 +223,7 @@ internal suspend fun <R> withBackendServicesCore(
                     titleSettings = { store.settings.value.sessionTitle },
                     titleGenerator = createTitleGenerator(api),
                     checkAdmission = activePersistence::ensureAdmission,
+                    validateEnvironmentDirectory = activePersistence::validateEnvironmentDirectory,
                 )
                 val runtime = BackendAgentRuntimeRpc(
                     repository = activePersistence.sessionRepository,
@@ -238,6 +239,7 @@ internal suspend fun <R> withBackendServicesCore(
                         discardUninitialized = activePersistence::discardUninitializedChild,
                         record = eventBus::recordSubagentCreation,
                         submit = eventBus::submitUserMessage,
+                        validateEnvironmentDirectory = activePersistence::validateEnvironmentDirectory,
                     ),
                     archiveSession = management::archiveSession,
                     markChildCompleted = activePersistence::markChildCompleted,

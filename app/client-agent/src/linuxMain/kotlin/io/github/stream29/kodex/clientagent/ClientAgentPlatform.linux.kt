@@ -4,15 +4,13 @@ package io.github.stream29.kodex.clientagent
 
 import io.github.stream29.kodex.env.protocol.OsPlatform
 import io.github.stream29.kodex.utils.osenvironment.environmentVariable
-import io.ktor.client.HttpClient
-import io.ktor.client.plugins.websocket.WebSockets
 import kotlinx.cinterop.ByteVar
 import kotlinx.cinterop.allocArray
 import kotlinx.cinterop.convert
 import kotlinx.cinterop.memScoped
 import kotlinx.cinterop.toKString
-import kotlinx.io.files.Path
 import platform.posix.gethostname
+import platform.posix.readlink
 
 public actual fun currentOsPlatform(): OsPlatform = OsPlatform.Linux
 
@@ -30,19 +28,11 @@ public actual fun defaultHostname(): String {
         ?: "localhost"
 }
 
-internal actual fun createClientAgentHttpClient(
-    maxFrameBytes: Long,
-    tlsCaCertPath: Path?,
-): HttpClient {
-    if (tlsCaCertPath != null) {
-        throw UnsupportedOperationException(
-            "Custom tlsCaCertPath ($tlsCaCertPath) is currently supported on JVM only; install the CA certificate into the OS trust store on native targets.",
-        )
-    }
-    return HttpClient {
-        followRedirects = false
-        install(WebSockets) {
-            maxFrameSize = maxFrameBytes
-        }
-    }
+internal actual fun currentExecutableDirectory(): String? = memScoped {
+    val buffer = allocArray<ByteVar>(4096)
+    val length = readlink("/proc/self/exe", buffer, 4095.convert()).toInt()
+    if (length <= 0) return@memScoped null
+    val exePath = buffer.toKString().substring(0, minOf(length, buffer.toKString().length))
+    val lastSlash = exePath.lastIndexOf('/')
+    if (lastSlash > 0) exePath.substring(0, lastSlash) else null
 }

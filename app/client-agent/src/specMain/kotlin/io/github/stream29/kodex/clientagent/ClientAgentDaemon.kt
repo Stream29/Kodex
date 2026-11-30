@@ -5,6 +5,7 @@ package io.github.stream29.kodex.clientagent
 import io.github.stream29.kodex.env.protocol.BackendInstanceId
 import io.github.stream29.kodex.env.protocol.ConnectionGeneration
 import io.github.stream29.kodex.env.protocol.HandshakeErrorCode
+import io.ktor.client.HttpClient
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.StateFlow
 import kotlin.coroutines.CoroutineContext
@@ -81,8 +82,13 @@ public expect class ClientAgentDaemon : CoroutineScope, AutoCloseable {
  * When [executor] is `null`, the daemon creates and owns a [DefaultClientAgentExecutor] configured
  * from [config]. When a custom [executor] is supplied, the caller retains ownership of its lifetime
  * while the daemon invokes `cleanupDisconnected()` on disconnect and shutdown.
+ *
+ * When [httpClient] is `null`, the daemon creates and owns a default WebSocket-capable [HttpClient].
+ * When a custom [httpClient] is supplied (must have `WebSockets` installed), the caller retains
+ * ownership of its lifetime.
  */
 public expect fun CoroutineScope.ClientAgentDaemon(
     config: ClientAgentConfig,
     executor: ClientAgentExecutor? = null,
+    httpClient: HttpClient? = null,
 ): ClientAgentDaemon

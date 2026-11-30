@@ -200,6 +200,7 @@ public sealed interface EnvironmentOperation {
         public val chars: String = "",
         public val yieldTimeMillis: Long = 250L,
         public val maxOutputTokens: Int? = null,
+        public val closeInput: Boolean = false,
     ) : EnvironmentOperation {
         override val requiredCapability: EnvironmentCapability
             get() = EnvironmentCapability.Shell

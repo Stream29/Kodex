@@ -40,6 +40,8 @@ public expect class InMemoryKodexSessionRepository : KodexSessionRepository {
     override suspend fun listEntries(includeArchived: Boolean): List<KodexSessionEntry>
     override suspend fun getEntry(rootAgentId: AgentId): KodexSessionEntry
     override suspend fun create(): AgentId
+    override suspend fun create(environmentId: String?): AgentId
+    override suspend fun getSessionEnvironmentId(agentId: AgentId): String?
     override suspend fun createFork(sourceRootAgentId: AgentId): AgentId
     override suspend fun createAgentFork(sourceAgentId: AgentId, expectedOwner: KodexAgentSession?, untilExclusive: Int?): AgentForkCopy?
     override suspend fun open(rootAgentId: AgentId): KodexAgentSession
