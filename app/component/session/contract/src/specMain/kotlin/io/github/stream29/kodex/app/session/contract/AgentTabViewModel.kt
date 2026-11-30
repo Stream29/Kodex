@@ -2,6 +2,7 @@ package io.github.stream29.kodex.app.session.contract
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.app.agent.contract.AgentViewModel
+import io.github.stream29.kodex.app.agent.contract.defaultAgentEnvironmentIdState
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.flowOf
@@ -12,6 +13,9 @@ public interface AgentTabViewModel : AutoCloseable {
     public val name: StateFlow<String>
     public val agent: StateFlow<AgentViewModel?>
     public val lifecycle: StateFlow<PersistedSessionLifecycleState>
+    /** Bound execution environment identifier for this tab's root Session (defaults to `"local"`). */
+    public val environmentId: StateFlow<String>
+        get() = defaultAgentEnvironmentIdState()
 
     /** Borrows this already-open page's current binding; never opens or renews another page. */
     public fun observeCompletionAnchor(childAgentId: AgentId): Flow<Boolean> = flowOf(false)

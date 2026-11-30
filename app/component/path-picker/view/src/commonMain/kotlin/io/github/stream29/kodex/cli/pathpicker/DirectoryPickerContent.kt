@@ -8,6 +8,7 @@ import kotlinx.io.files.Path
 public actual fun DirectoryPickerContent(
     viewModel: DirectoryPickerViewModel, renderer: DirectoryPickerRenderer,
     onDismissRequest: () -> Unit, onDirectorySelected: (Path) -> Unit, closeOnDispose: Boolean,
+    environmentLabel: String?,
 ) {
     val state = viewModel.state.collectAsState().value
     val currentSelected by rememberUpdatedState(onDirectorySelected)
@@ -45,10 +46,19 @@ public actual fun DirectoryPickerContent(
                 }
             }
         }
+        val envId = viewModel.environmentId.trim().ifEmpty { "local" }
+        val resolvedEnvLabel = environmentLabel?.takeIf(String::isNotBlank)
+        val title = if (envId == "local" && resolvedEnvLabel == null) {
+            "Select directory"
+        } else if (envId == "local") {
+            "Select directory"
+        } else {
+            "Select directory (${resolvedEnvLabel ?: envId})"
+        }
         renderer.Dialog(
             DirectoryPickerPresentation(
-                "Select directory", state.currentDirectory.toString(), (state.loadState as? DirectoryPickerLoadState.Ready)?.directory,
-                query, rows, "Select", "Cancel",
+                title, state.currentDirectory.toString(), (state.loadState as? DirectoryPickerLoadState.Ready)?.directory,
+                query, rows, "Select", "Cancel", envId, resolvedEnvLabel,
             ),
             onDismiss = onDismissRequest,
             onEscape = { if (viewModel.state.value.filterQuery.isEmpty()) onDismissRequest() else viewModel.clearFilter() },

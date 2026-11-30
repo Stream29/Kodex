@@ -291,6 +291,32 @@ val offscreenDirectoryPickerTest by testSuite {
             owner.coroutineContext.job.cancelAndJoin()
         }
     } }
+
+    test("directory picker displays target environment badge in modal header") { offscreenTest {
+        val remoteDirectory = Path("/Users/stream/ACodeSpace")
+        val picker = object : DirectoryPickerViewModel by ControlledPicker(
+            DirectoryPickerState(loadState = fixtureReady(remoteDirectory, listOf("Kodex"))),
+        ) {
+            override val environmentId: String = "macbook"
+            override val environmentLabel: String = "MacBook Pro"
+        }
+        val scene = OffscreenScene.create(width = 480, height = 380) {
+            DirectoryPickerContent(
+                viewModel = picker,
+                renderer = rememberComposeDirectoryPickerRenderer(),
+                onDismissRequest = {},
+                onDirectorySelected = {},
+            )
+        }
+        try {
+            scene.settle {
+                scene.hasText("Select directory") &&
+                    scene.hasText("MacBook Pro") &&
+                    scene.hasDescription("Target environment: MacBook Pro") &&
+                    scene.hasText("Kodex/")
+            }
+        } finally { scene.close() }
+    } }
 }
 
 private fun OffscreenScene.editDirectoryFilter(value: String) {

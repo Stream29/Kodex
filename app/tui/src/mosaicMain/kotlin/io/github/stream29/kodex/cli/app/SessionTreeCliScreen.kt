@@ -307,11 +307,13 @@ public actual fun SessionTreeCliScreen(
                                     else {
                                         val selectedTab = navigation.selectedTab
                                         val focus = if (selectedAgent != null && selectedTab != null) {
-                                            key(selectedAgent.settings) {
+                                            key(selectedAgent.settings, selectedAgent.environmentId) {
                                                 val agentSettings by selectedAgent.settings.collectAsState()
+                                                val agentEnvId by selectedAgent.environmentId.collectAsState()
                                                 SessionGroupFocus(
                                                     cwd = agentSettings.cwd.toString(),
                                                     agentId = selectedTab.agentId,
+                                                    environmentId = agentEnvId,
                                                 )
                                             }
                                         } else null
@@ -319,10 +321,11 @@ public actual fun SessionTreeCliScreen(
                                             viewModel = catalog,
                                             focus = focus,
                                             renderer = groupsRenderer,
-                                            onNewInGroup = { cwd ->
+                                            onNewInGroup = { group ->
                                                 overlays.clear()
-                                                if (cwd == null) viewModel.selectNewSession()
-                                                else viewModel.selectNewSessionInDirectory(Path(cwd))
+                                                val groupCwd = group.cwd
+                                                if (groupCwd == null) viewModel.selectNewSessionInEnvironment(group.environmentId)
+                                                else viewModel.selectNewSessionInDirectory(Path(groupCwd), group.environmentId)
                                             },
                                             onCollapse = { collapseWindow(ToolWindowSide.Left) },
                                             onFailure = onOperationFailure,
@@ -336,12 +339,21 @@ public actual fun SessionTreeCliScreen(
                                 viewModel, navigation, onOperationFailure,
                                 newSession = { draft, submit ->
                                     val draftSettings by draft.settings.collectAsState()
+                                    val selectedEnvId by draft.environmentId.collectAsState()
+                                    val availableEnvironments by draft.environments.collectAsState()
                                     NewSessionScreen(
                                         viewModel = draft,
                                         columns = contentColumns,
                                         rows = contentRows,
                                         newLineKey = currentNewLineKey,
-                                        statusBarRows = { width -> newSessionStatusBarRows(width, draftSettings) },
+                                        statusBarRows = { width ->
+                                            newSessionStatusBarRows(
+                                                columns = width,
+                                                settings = draftSettings,
+                                                selectedEnvironmentId = selectedEnvId,
+                                                environments = availableEnvironments,
+                                            )
+                                        },
                                         onSubmit = submit,
                                         statusBar = { width ->
                                             NewSessionStatusBar(
@@ -354,6 +366,11 @@ public actual fun SessionTreeCliScreen(
                                                 },
                                                 onOpenSettings = {
                                                     rootActions.openSettings(null)
+                                                },
+                                                selectedEnvironmentId = selectedEnvId,
+                                                environments = availableEnvironments,
+                                                onSelectEnvironment = { envId ->
+                                                    runWindowCommand { draft.selectEnvironment(envId) }
                                                 },
                                             )
                                         },
@@ -511,6 +528,19 @@ public actual fun SessionTreeCliScreen(
                 RuntimeConfigurationMenus(
                     viewModel = runtimeConfiguration,
                     dropdowns = runtimeDropdowns,
+                )
+            }
+            if (navigation.selection == ApplicationTabSelection.NewSession) {
+                val draft = viewModel.newSession
+                val selectedEnvId by draft.environmentId.collectAsState()
+                val availableEnvironments by draft.environments.collectAsState()
+                NewSessionEnvironmentMenu(
+                    selectedEnvironmentId = selectedEnvId,
+                    environments = availableEnvironments,
+                    dropdowns = runtimeDropdowns,
+                    onSelectEnvironment = { envId ->
+                        runWindowCommand { draft.selectEnvironment(envId) }
+                    },
                 )
             }
 

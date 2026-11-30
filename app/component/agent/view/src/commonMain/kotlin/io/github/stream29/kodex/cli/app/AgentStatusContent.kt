@@ -7,6 +7,9 @@ import io.github.stream29.kodex.cli.agent.AgentRuntimeControl
 import io.github.stream29.kodex.cli.agent.canCompact
 import io.github.stream29.kodex.cli.agent.label
 import io.github.stream29.kodex.cli.agent.runtimeControl
+import io.github.stream29.kodex.env.protocol.BuiltInLocalEnvironmentIdValue
+import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
+import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.rpc.models.AgentStateValue
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
@@ -22,7 +25,19 @@ public actual fun AgentRuntimeStatusContent(
     renderer: AgentStatusRenderer,
     onBrowseWorkingDirectory: () -> Unit,
     onOpenSettings: () -> Unit,
+    environmentId: String,
+    environment: EnvironmentDescriptor?,
 ) {
+    val resolvedEnvironmentId = environmentId.trim().ifEmpty { BuiltInLocalEnvironmentIdValue }
+    val environmentStatus = AgentEnvironmentStatus(
+        environmentId = resolvedEnvironmentId,
+        displayName = environment?.displayName?.takeIf(String::isNotBlank) ?: resolvedEnvironmentId,
+        status = environment?.status ?: if (resolvedEnvironmentId == BuiltInLocalEnvironmentIdValue) {
+            EnvironmentStatus.Online
+        } else {
+            null
+        },
+    )
     renderer.Frame(
         regular = {
             tokenCount?.let { renderer.Text("${it}t") }
@@ -38,6 +53,7 @@ public actual fun AgentRuntimeStatusContent(
                 renderer.Action("Compact", state.canCompact(running), viewModel::forceCompact)
             }
             renderer.Configuration(viewModel.runtimeConfiguration)
+            renderer.Environment(environmentStatus)
             renderer.Directory(settings.cwd, onBrowseWorkingDirectory)
         },
         settings = { renderer.Settings(onOpenSettings) },

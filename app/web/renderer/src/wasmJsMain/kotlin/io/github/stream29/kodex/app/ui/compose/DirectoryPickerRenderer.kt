@@ -115,7 +115,32 @@ private class ComposeDirectoryPicker : DirectoryPickerRenderer {
                     Modifier.widthIn(min = 360.dp, max = 400.dp).heightIn(max = 640.dp).padding(12.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    UiText(presentation.title, UiTextRole.Title)
+                    val envBadge = presentation.environmentLabel?.takeIf(String::isNotBlank)
+                        ?: presentation.environmentId.takeIf(String::isNotBlank)
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        UiText("Select directory", UiTextRole.Title)
+                        if (envBadge != null) {
+                            Surface(
+                                shape = RoundedCornerShape(4.dp),
+                                color = MaterialTheme.colorScheme.secondaryContainer,
+                            ) {
+                                Text(
+                                    text = envBadge,
+                                    modifier = Modifier
+                                        .padding(horizontal = 6.dp, vertical = 2.dp)
+                                        .semantics { contentDescription = "Target environment: $envBadge" },
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                    }
                     // Top Bar: Current Path Box + Right-aligned Select button (Plan B)
                     Row(
                         Modifier.fillMaxWidth(),

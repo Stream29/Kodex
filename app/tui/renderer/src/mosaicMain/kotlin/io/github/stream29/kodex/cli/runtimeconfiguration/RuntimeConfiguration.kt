@@ -33,13 +33,15 @@ import io.github.stream29.kodex.openai.ServiceTier
 public actual class RuntimeConfigurationDropdowns private constructor(
     public actual val model: TuiDropdownState,
     public actual val requestUserInputMode: TuiDropdownState,
+    public actual val environment: TuiDropdownState,
 ) {
     public actual companion object {
         @Composable
         public actual fun remember(owner: Any?): RuntimeConfigurationDropdowns = key(owner) {
             val model = rememberTuiDropdownState()
             val mode = rememberTuiDropdownState()
-            remember(model, mode) { RuntimeConfigurationDropdowns(model, mode) }
+            val environment = rememberTuiDropdownState()
+            remember(model, mode, environment) { RuntimeConfigurationDropdowns(model, mode, environment) }
         }
     }
 }

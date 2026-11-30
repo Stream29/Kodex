@@ -15,6 +15,7 @@ import io.github.stream29.kodex.app.agent.contract.ComposerViewModel
 import io.github.stream29.kodex.app.applicationpreferences.ApplicationPreferencesViewModel
 import io.github.stream29.kodex.app.authenticationsettings.AuthenticationSettingsViewModel
 import io.github.stream29.kodex.app.contextsourcesettings.ContextSourceSettingsViewModel
+import io.github.stream29.kodex.app.environmentsettings.EnvironmentSettingsViewModel
 import io.github.stream29.kodex.app.hooksettings.HookSettingsViewModel
 import io.github.stream29.kodex.app.mcpsettings.McpSettingsViewModel
 import io.github.stream29.kodex.app.session.contract.AgentTabViewModel
@@ -23,6 +24,7 @@ import io.github.stream29.kodex.app.session.contract.PersistedSessionViewModel
 import io.github.stream29.kodex.app.session.contract.PersistedSessionViewModelRegistry
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionCatalogDependencies
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionCatalogEntry
+import io.github.stream29.kodex.app.sessioncatalog.contract.defaultSessionCatalogEnvironmentsState
 import io.github.stream29.kodex.app.sessiontitlesettings.SessionTitleSettingsViewModel
 import io.github.stream29.kodex.app.settings.contract.GlobalSettingsEffect
 import io.github.stream29.kodex.app.settings.contract.GlobalSettingsViewModel
@@ -35,6 +37,8 @@ import io.github.stream29.kodex.app.settings.contract.SettingsAuthenticationStat
 import io.github.stream29.kodex.app.usagereset.contract.UsageResetViewModel
 import io.github.stream29.kodex.cli.newsession.NewSessionDraftPort
 import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
+import io.github.stream29.kodex.env.protocol.BuiltInLocalEnvironmentIdValue
+import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.mcp.contract.McpManagedServerState
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.ModelInfo
@@ -70,6 +74,7 @@ public expect class RpcGlobalSettings : AutoCloseable {
     public val authentication: StateFlow<SettingsAuthenticationState>
     public val usage: StateFlow<SettingsAccountUsageState>
     public val mcp: StateFlow<List<McpManagedServerState>>
+    public val environments: StateFlow<List<EnvironmentDescriptor>>
     public val sidebarWidths: StateFlow<Pair<Int, Int>>
     public fun ensureActive(): Unit
 
@@ -95,6 +100,7 @@ public expect class RpcGlobalEditor(
     launchBaseDirectory: String,
     oauthRpc: () -> GlobalRpc = { rpc },
 ) : GlobalSettingsViewModel {
+    override val environmentSettings: EnvironmentSettingsViewModel
     override val contextSourceSettings: ContextSourceSettingsViewModel
     override val sessionTitleSettings: SessionTitleSettingsViewModel
     override val applicationPreferences: ApplicationPreferencesViewModel
@@ -178,8 +184,10 @@ public expect class RpcSessionViews(
     models: StateFlow<List<ModelInfo>>,
     reportUnhandledError: (Throwable) -> Unit,
     connectionAvailable: () -> Boolean = { true },
+    environments: StateFlow<List<EnvironmentDescriptor>> = defaultSessionCatalogEnvironmentsState(),
 ) : PersistedSessionViewModelRegistry, AutoCloseable {
     public val services: RpcServices
+    public val environments: StateFlow<List<EnvironmentDescriptor>>
     override suspend fun open(rootAgentId: AgentId): RpcSessionView
     override suspend fun openAgent(agentId: AgentId): AgentTabViewModel
     override suspend fun releaseAgent(target: AgentTabViewModel): Unit
@@ -212,6 +220,7 @@ public expect class RpcSessionView : PersistedSessionViewModel {
     override val agent: StateFlow<AgentViewModel?>
     override val settings: StateFlow<KodexAgentSettings>
     override val models: StateFlow<List<ModelInfo>>
+    override val environmentId: StateFlow<String>
     override val name: StateFlow<String>
     override val lifecycle: StateFlow<PersistedSessionLifecycleState>
 
@@ -247,9 +256,12 @@ public expect class RpcSessionDraft(
     views: RpcSessionViews,
     global: RpcGlobalSettings,
     ownerScope: CoroutineScope,
+    initialEnvironmentId: String = BuiltInLocalEnvironmentIdValue,
 ) : NewSessionDraftPort {
     override val settings: StateFlow<KodexAgentSettings>
     override val composer: ComposerViewModel
+    override val environmentId: StateFlow<String>
+    override val environments: StateFlow<List<EnvironmentDescriptor>>
 
     /** Freeze only this intent's target fields, preserving unrelated fields on CAS retry. */
     override suspend fun <F> editDefaults(
@@ -258,6 +270,8 @@ public expect class RpcSessionDraft(
     ): Unit
 
     override fun updateWorkingDirectory(path: Path): Unit
+    override fun updateEnvironmentAndDirectory(environmentId: String, path: Path): Unit
+    override suspend fun selectEnvironment(environmentId: String): Unit
 
     /**
      * [open] opens the host's stable persisted handle before any submit; RPC-only consumers may

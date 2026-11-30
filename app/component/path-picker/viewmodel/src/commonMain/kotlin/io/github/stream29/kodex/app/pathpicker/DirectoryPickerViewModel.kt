@@ -27,6 +27,8 @@ internal class DirectoryPickerViewModelImpl(
     initialDirectory: Path,
     private val dependencies: DirectoryPickerDependencies,
     parentScope: CoroutineScope,
+    override val environmentId: String = "local",
+    override val environmentLabel: String? = null,
 ) : DirectoryPickerViewModel {
     private val browser: DirectoryPickerBrowser = dependencies.browser
     private val scope = parentScope.supervisorChildScope()
@@ -196,5 +198,7 @@ public actual fun createDirectoryPickerViewModel(
     initialDirectory: Path,
     dependencies: DirectoryPickerDependencies,
     ownerScope: CoroutineScope,
+    environmentId: String,
+    environmentLabel: String?,
 ): DirectoryPickerViewModel =
-    DirectoryPickerViewModelImpl(initialDirectory, dependencies, ownerScope)
+    DirectoryPickerViewModelImpl(initialDirectory, dependencies, ownerScope, environmentId, environmentLabel)

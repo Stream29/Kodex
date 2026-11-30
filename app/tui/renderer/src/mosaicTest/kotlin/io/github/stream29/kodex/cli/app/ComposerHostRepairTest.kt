@@ -328,6 +328,7 @@ val composerHostRepairTest by testSuite(compartment = { TestCompartment.RealTime
                 sendKeyEvent(KeyboardEvent(13))
                 awaitSnapshot()
                 entered.await()
+                agent.composer.state.first { it.text.isEmpty() }
                 assertEquals("", agent.composer.state.value.text)
                 visible = false
                 snapshotContaining("renderer removed")

@@ -41,6 +41,16 @@ val sessionCatalogVisualTest by testSuite {
         assertTrue(label.spanStyles.isNotEmpty())
         assertTrue(running.sessionBrowserLabel(3, now).text.terminalCellWidth() <= 3)
         assertEquals("title now", SessionCatalogEntry(AgentId(0), "title", updatedAt = now).sessionBrowserLabel(80, now).text)
+        assertEquals(
+            "Deploy [macbook] now",
+            SessionCatalogEntry(AgentId(0), "Deploy", updatedAt = now, environmentId = "macbook")
+                .sessionBrowserLabel(80, now, showEnvironmentTag = true).text,
+        )
+        assertEquals(
+            "Deploy",
+            SessionCatalogEntry(AgentId(0), "Deploy", environmentId = "macbook")
+                .sessionBrowserLabel(80, now, showEnvironmentTag = false).text,
+        )
     }
 
     test("menu dates retain second resolution, system-offset syntax and null omission") {

@@ -7,6 +7,7 @@ import io.github.stream29.kodex.app.agent.contract.AgentSettingsViewModel
 import io.github.stream29.kodex.app.agent.contract.ComposerViewModel
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationViewModel
 import io.github.stream29.kodex.app.session.contract.*
+import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.openai.*
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
@@ -37,6 +38,8 @@ private class RpcNewSessionViewModel(
     private val local = CoroutineScope(scope.coroutineContext + owner)
     private val draft: NewSessionDraftPort = createDraft(arguments, local)
     override val settings: StateFlow<KodexAgentSettings> = draft.settings
+    override val environmentId: StateFlow<String> = draft.environmentId
+    override val environments: StateFlow<List<EnvironmentDescriptor>> = draft.environments
     override val runtimeConfiguration: RuntimeConfigurationViewModel =
         createRuntimeConfiguration(this, local)
     override val composer: ComposerViewModel = draft.composer
@@ -46,7 +49,12 @@ private class RpcNewSessionViewModel(
 
     override suspend fun updateModel(model: OpenAiModelId): Unit =
         draft.editDefaults({ it.model }, { it.copy(model = model) })
-    override suspend fun updateWorkingDirectory(workingDirectory: Path): Unit = draft.updateWorkingDirectory(workingDirectory)
+    override suspend fun updateWorkingDirectory(workingDirectory: Path): Unit =
+        draft.updateWorkingDirectory(workingDirectory)
+    override suspend fun updateEnvironmentAndDirectory(environmentId: String, workingDirectory: Path): Unit =
+        draft.updateEnvironmentAndDirectory(environmentId, workingDirectory)
+    override suspend fun selectEnvironment(environmentId: String): Unit =
+        draft.selectEnvironment(environmentId)
     override suspend fun updateReasoningEffort(reasoningEffort: ReasoningEffort): Unit =
         draft.editDefaults({ it.reasoningEffort }, { it.copy(reasoningEffort = reasoningEffort) })
     override suspend fun updateServiceTier(serviceTier: ServiceTier): Unit =

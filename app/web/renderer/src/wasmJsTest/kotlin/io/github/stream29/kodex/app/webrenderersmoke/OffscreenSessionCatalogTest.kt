@@ -367,6 +367,34 @@ val offscreenSessionCatalogTest by testSuite {
             } finally { scene.close() }
         }
     } }
+
+    test("catalog popup rows and context menu display bound environmentId badge") { offscreenTest {
+        val ports = CatalogPorts().apply {
+            entries = listOf(
+                SessionCatalogEntry(AgentId(31), "Cloud session", environmentId = "local"),
+                SessionCatalogEntry(AgentId(32), "Mac daemon session", environmentId = "macbook"),
+            )
+        }
+        withCatalogFixture(ports) { vm ->
+            val scene = OffscreenScene.create(width = 520, height = 360) {
+                SessionCatalogContent(vm, rememberComposeSessionCatalogRenderer(), { throw it })
+            }
+            try {
+                scene.settle {
+                    scene.hasText("Cloud session") &&
+                        scene.hasText("env: local") &&
+                        scene.hasText("Mac daemon session") &&
+                        scene.hasText("env: macbook")
+                }
+                scene.openCatalogMenu(32)
+                scene.settle {
+                    scene.hasText("Index: 32") && scene.hasText("Environment: macbook")
+                }
+                scene.escape()
+                scene.settle { !scene.hasText("Index: 32") }
+            } finally { scene.close() }
+        }
+    } }
 }
 
 private data class CapturedCatalogMenu(

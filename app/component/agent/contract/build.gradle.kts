@@ -14,6 +14,7 @@ kotlin {
             api(project(":app-component-request-user-input-viewmodel"))
             api(project(":agent-storage-clean-models"))
             api(project(":app-component-history-viewmodel"))
+            api(project(":env-control-protocol"))
             api(project(":openai-models"))
             api(project(":rpc-models"))
             api(project(":tool-unified-exec-contract"))

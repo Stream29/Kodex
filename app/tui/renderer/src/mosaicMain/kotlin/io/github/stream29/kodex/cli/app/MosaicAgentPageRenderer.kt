@@ -116,7 +116,15 @@ private fun measureAgentPage(inputs: AgentPageMeasureInputs, columns: Int, rows:
         width = columns, firstLinePrefix = "> ", continuationLinePrefix = "  ", softWrap = true,
     )
     val composerStatusRows = if (composerStatusLine(inputs.composer) == null) 0 else 1
-    val statusBarRows = agentRuntimeStatusBarRows(columns, inputs.state, inputs.running, inputs.settings, inputs.tokenCount)
+    val statusBarRows = agentRuntimeStatusBarRows(
+        columns = columns,
+        state = inputs.state,
+        running = inputs.running,
+        settings = inputs.settings,
+        tokenCount = inputs.tokenCount,
+        environmentId = inputs.environmentId,
+        environment = inputs.environment,
+    )
     val flexibleRows =
         (rows - HistoryComposerSeparatorRows - statusBarRows - composerStatusRows).coerceAtLeast(0)
     val minimumComposerRows = minOf(1, flexibleRows)

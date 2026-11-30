@@ -5,8 +5,16 @@ import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.app.agent.contract.ComposerLifecycle
 import io.github.stream29.kodex.app.application.contract.ApplicationPopupState
 import io.github.stream29.kodex.app.application.contract.ApplicationTabSelection
+import io.github.stream29.kodex.app.pathpicker.contract.DirectoryPickerDependencies
+import io.github.stream29.kodex.app.pathpicker.contract.DirectoryPickerLoadResult
+import io.github.stream29.kodex.app.pathpicker.contract.DirectoryPickerValidationResult
+import io.github.stream29.kodex.app.pathpicker.createDirectoryPickerViewModel
+import io.github.stream29.kodex.app.session.contract.NewSessionViewModelArguments
+import io.github.stream29.kodex.app.settings.contract.OpenAiLoginViewModelFactory
 import io.github.stream29.kodex.app.settings.contract.SessionSettingsState
 import io.github.stream29.kodex.app.settings.contract.SettingsPage
+import io.github.stream29.kodex.app.settings.contract.SettingsViewModelFactory
+import io.github.stream29.kodex.app.test.withRpcFrontend
 import io.github.stream29.kodex.openai.*
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.first
@@ -82,6 +90,65 @@ val applicationNewSessionTest by testSuite(compartment = { TestCompartment.RealT
             assertEquals(target, created.settings.value.cwd)
             // The same draft resets to the launch directory, not the selected group's directory.
             draft.settings.first { it.cwd == Fs.resolve(home) }
+        }
+    }
+    test("selecting a sidebar group with remote environmentId prefills both environmentId and cwd then resets on submit") {
+        withRpcFrontend {
+            val pickedEnvs = mutableListOf<Pair<Path, String>>()
+            val noopBrowser = object : io.github.stream29.kodex.app.pathpicker.contract.DirectoryPickerBrowser {
+                override suspend fun validate(directory: Path) = DirectoryPickerValidationResult.Success(directory)
+                override suspend fun load(directory: Path) = DirectoryPickerLoadResult.Failure(
+                    io.github.stream29.kodex.app.pathpicker.contract.DirectoryPickerFailure.HomeDirectoryUnavailable,
+                )
+            }
+            val vm = createApplicationViewModel(
+                sessions = sessions,
+                newSessionFactory = drafts,
+                settingsFactory = SettingsViewModelFactory { error("Unused") },
+                loginFactory = OpenAiLoginViewModelFactory { error("Unused") },
+                createDirectoryPicker = { dir, envId ->
+                    pickedEnvs += dir to envId
+                    createDirectoryPickerViewModel(
+                        dir,
+                        object : DirectoryPickerDependencies { override val browser = noopBrowser },
+                        this,
+                        environmentId = envId,
+                    )
+                },
+                newSessionArguments = NewSessionViewModelArguments(root),
+                ownerScope = this,
+            )
+            try {
+                val draft = vm.newSession
+                val target = Path("/remote/workspace/repo")
+                draft.composer.update("remote group prompt")
+                val input = draft.composer.state.value
+
+                vm.selectNewSessionInDirectory(target, "remote-linux")
+                assertEquals("remote-linux", draft.environmentId.value)
+                draft.settings.first { it.cwd == target }
+                assertEquals(ApplicationTabSelection.NewSession, vm.navigation.value.selection)
+
+                // Opening directory picker for the draft forwards the draft's selected remote environmentId!
+                val pickerPopup = vm.openWorkingDirectoryPopup(draft)
+                assertEquals(listOf(target to "remote-linux"), pickedEnvs)
+                assertEquals("remote-linux", pickerPopup.viewModel.picker.environmentId)
+                assertTrue(vm.dismissPopup(pickerPopup))
+
+                val created = assertNotNull(vm.submitNewSession(input.revision))
+                assertEquals("remote-linux", created.environmentId.value)
+                assertEquals(target, created.settings.value.cwd)
+
+                draft.environmentId.first { it == "local" }
+                draft.settings.first { it.cwd == root }
+
+                // selectNewSessionInEnvironment resolves the remote environment's home directory!
+                vm.selectNewSessionInEnvironment("remote-mac")
+                assertEquals("remote-mac", draft.environmentId.value)
+                draft.settings.first { it.cwd == Path("/home/remote-mac") }
+            } finally {
+                vm.shutdown()
+            }
         }
     }
     test("no-target Settings stays unavailable through later selection close and Login returnTo") {

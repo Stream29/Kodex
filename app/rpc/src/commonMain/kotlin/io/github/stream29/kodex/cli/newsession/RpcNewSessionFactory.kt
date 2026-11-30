@@ -13,7 +13,15 @@ public actual fun DefaultNewSessionViewModelFactory(
     global: RpcGlobalSettings,
     scope: CoroutineScope,
 ): DefaultNewSessionViewModelFactory = DefaultNewSessionViewModelFactory(
-    createDraft = { arguments, owner -> RpcSessionDraft(arguments.initialWorkingDirectory, views, global, owner) },
+    createDraft = { arguments, owner ->
+        RpcSessionDraft(
+            arguments.initialWorkingDirectory,
+            views,
+            global,
+            owner,
+            arguments.initialEnvironmentId,
+        )
+    },
     models = global.models,
     sessions = sessions,
     createRuntimeConfiguration = ::createBoundRuntimeConfigurationViewModel,

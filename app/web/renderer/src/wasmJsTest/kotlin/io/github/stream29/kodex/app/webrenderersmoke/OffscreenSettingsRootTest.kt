@@ -22,6 +22,7 @@ import io.github.stream29.kodex.app.accountusage.*
 import io.github.stream29.kodex.app.applicationpreferences.createApplicationPreferencesViewModel
 import io.github.stream29.kodex.app.authenticationsettings.createAuthenticationSettingsViewModel
 import io.github.stream29.kodex.app.contextsourcesettings.*
+import io.github.stream29.kodex.app.environmentsettings.*
 import io.github.stream29.kodex.app.hooksettings.*
 import io.github.stream29.kodex.app.mcpsettings.*
 import io.github.stream29.kodex.app.sessionrename.contract.SessionRenameViewModel
@@ -38,6 +39,12 @@ import io.github.stream29.kodex.app.ui.compose.rememberComposeSettingsRootRender
 import io.github.stream29.kodex.app.usagereset.createUsageResetViewModel
 import io.github.stream29.kodex.app.usagereset.contract.UsageResetDependencies
 import io.github.stream29.kodex.cli.settings.*
+import io.github.stream29.kodex.env.protocol.EnvironmentCapabilities
+import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
+import io.github.stream29.kodex.env.protocol.EnvironmentId
+import io.github.stream29.kodex.env.protocol.EnvironmentStatus
+import io.github.stream29.kodex.env.protocol.OsPlatform
+import io.github.stream29.kodex.env.protocol.createBuiltInLocalEnvironmentDescriptor
 import io.github.stream29.kodex.openai.accountusage.CodexRateLimitResetOutcome
 import io.github.stream29.kodex.rpc.models.NotificationHookType
 import io.github.stream29.kodex.rpc.models.NotificationHook
@@ -552,7 +559,8 @@ val offscreenSettingsRootTest by testSuite {
             scene.settle { scene.hasText("Input") }
             assertEquals(SettingsPage.entries, capturedNavigation.map { it.page })
             val markers = linkedMapOf(
-                SettingsPage.General to "Input", SettingsPage.ContextSources to "Built-in sources",
+                SettingsPage.General to "Input", SettingsPage.Environments to "Execution environments",
+                SettingsPage.ContextSources to "Built-in sources",
                 SettingsPage.OpenAi to "OpenAI account", SettingsPage.Mcp to "MCP servers",
                 SettingsPage.Hooks to "Backend notifications", SettingsPage.CurrentSession to "Identity",
                 SettingsPage.NewSession to "Title generation",
@@ -718,6 +726,31 @@ val offscreenSettingsRootTest by testSuite {
             assertEquals(0, fixture.global.mcpPorts.logins.single().cancellations)
         } finally { scene.close() }
     } }
+
+    test("SettingsPage.Environments lists built-in local and remote daemon and triggers revokeEnvironment") { settingsRootScene { fixture ->
+        val scene = OffscreenScene.create(width = 960, height = 640) {
+            SettingsContent(fixture.root, rememberComposeSettingsRootRenderer(), { fixture.dismissals++ }, {})
+        }
+        try {
+            scene.settle { scene.hasText("Input") }
+            scene.selectSettingsPage(SettingsPage.Environments)
+            scene.settle {
+                scene.hasText("Execution environments") &&
+                    scene.hasText("local (localhost) · Online") &&
+                    scene.hasText("Built-in") &&
+                    scene.hasText("Remote Mac (remote-mac) · Online") &&
+                    scene.hasText("macOS · mac.local · Heartbeat: 1970-01-01T00:00:05Z") &&
+                    scene.hasText("Revoke")
+            }
+            assertEquals(1, scene.textCount("Revoke"), "Built-in local environment must not expose a Revoke button")
+            scene.click("Revoke")
+            scene.settle {
+                fixture.global.revokedEnvironmentIds == listOf(EnvironmentId("remote-mac")) &&
+                    scene.hasText("Remote Mac (remote-mac) · Revoked") &&
+                    !scene.hasText("Revoke")
+            }
+        } finally { scene.close() }
+    } }
 }
 
 private fun OffscreenScene.selectSettingsPage(page: SettingsPage) {
@@ -763,6 +796,21 @@ internal class RootGlobalFixture(owner: CoroutineScope) : GlobalSettingsViewMode
         ))
     }
     val mcpPorts = McpPorts()
+    val environmentsState = MutableStateFlow(
+        listOf(
+            createBuiltInLocalEnvironmentDescriptor(OsPlatform.Linux, "localhost"),
+            EnvironmentDescriptor(
+                environmentId = EnvironmentId("remote-mac"),
+                displayName = "Remote Mac",
+                osPlatform = OsPlatform.Macos,
+                hostname = "mac.local",
+                capabilities = EnvironmentCapabilities(emptySet()),
+                status = EnvironmentStatus.Online,
+                lastHeartbeatEpochMillis = 5_000L,
+            ),
+        ),
+    )
+    val revokedEnvironmentIds = mutableListOf<EnvironmentId>()
     override val applicationPreferences = createApplicationPreferencesViewModel(preferencesPorts, owner)
     override val sessionTitleSettings = createSessionTitleSettingsViewModel(titlePorts, owner)
     override val authenticationSettings = createAuthenticationSettingsViewModel(authPorts, owner)
@@ -771,6 +819,19 @@ internal class RootGlobalFixture(owner: CoroutineScope) : GlobalSettingsViewMode
     override val frontendErrorHooks = createHookSettingsViewModel(frontendHookPorts, owner)
     override val mcpSettings = createMcpSettingsViewModel(mcpPorts, owner)
     override val operationFailure = MutableStateFlow(false)
+    override val environmentSettings = createEnvironmentSettingsViewModel(object : EnvironmentSettingsDependencies {
+        override val environments = environmentsState
+        override val operationFailure = this@RootGlobalFixture.operationFailure
+        override suspend fun revoke(environmentId: EnvironmentId): Boolean {
+            revokedEnvironmentIds += environmentId
+            environmentsState.value = environmentsState.value.map {
+                if (it.environmentId == environmentId) it.copy(status = EnvironmentStatus.Revoked) else it
+            }
+            return true
+        }
+        override fun reportFailure(failure: Throwable) { operationFailure.value = true }
+        override fun dismissFailure() { operationFailure.value = false }
+    }, owner)
     private val usage = MutableStateFlow<SettingsAccountUsageState>(SettingsAccountUsageState.Unavailable)
     var usageRefreshes = 0
     override val usageReset = createUsageResetViewModel(object : UsageResetDependencies {
@@ -793,7 +854,7 @@ internal class RootGlobalFixture(owner: CoroutineScope) : GlobalSettingsViewMode
     override fun close() {
         if (closes != 0) return
         closes++
-        contextSourceSettings.close(); sessionTitleSettings.close(); applicationPreferences.close()
+        environmentSettings.close(); contextSourceSettings.close(); sessionTitleSettings.close(); applicationPreferences.close()
         authenticationSettings.close(); accountUsage.close(); usageReset.close()
         mcpSettings.close(); hookSettings.close(); frontendErrorHooks.close(); intents.close()
     }

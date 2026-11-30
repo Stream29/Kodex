@@ -21,6 +21,14 @@ public interface DirectoryPickerViewModel : AutoCloseable {
     /** State that the renderer must treat as an atomic snapshot. */
     public val state: StateFlow<DirectoryPickerState>
 
+    /** Bound execution environment identifier being browsed (defaults to `"local"`). */
+    public val environmentId: String
+        get() = "local"
+
+    /** Optional human-readable label for [environmentId] displayed in the picker header. */
+    public val environmentLabel: String?
+        get() = null
+
     /**
      * One-shot component outputs. A [DirectoryPickerEffect.DirectorySelected]
      * effect means the caller should accept the resolved directory and dismiss

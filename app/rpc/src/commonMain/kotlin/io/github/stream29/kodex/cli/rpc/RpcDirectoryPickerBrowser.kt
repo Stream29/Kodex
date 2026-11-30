@@ -5,20 +5,52 @@ import io.github.stream29.kodex.app.pathpicker.contract.DirectoryPickerFailure
 import io.github.stream29.kodex.app.pathpicker.contract.DirectoryPickerListing
 import io.github.stream29.kodex.app.pathpicker.contract.DirectoryPickerLoadResult
 import io.github.stream29.kodex.app.pathpicker.contract.DirectoryPickerValidationResult
+import io.github.stream29.kodex.env.protocol.BuiltInLocalEnvironmentIdValue
 import io.github.stream29.kodex.rpc.contract.GlobalRpc
 import io.github.stream29.kodex.rpc.models.DirectoryListResult
 import io.github.stream29.kodex.rpc.models.DirectoryQuery
 import io.github.stream29.kodex.rpc.models.DirectoryQueryFailure
 import io.github.stream29.kodex.rpc.models.DirectoryValidationResult
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.io.files.Path
 
 /** No state machine or OS parsing: names, parents and ordering come from the captured backend. */
 internal class RpcDirectoryPickerBrowser(
     private val rpc: GlobalRpc,
     private val launchBaseDirectory: String,
+    environmentId: String = BuiltInLocalEnvironmentIdValue,
 ) : DirectoryPickerBrowser {
+    private val normalizedEnvironmentId: String = environmentId.trim().ifEmpty { BuiltInLocalEnvironmentIdValue }
+    private val isRemoteEnvironment: Boolean = normalizedEnvironmentId != BuiltInLocalEnvironmentIdValue
+    private val effectiveLaunchBaseDirectory: String = if (isRemoteEnvironment) "" else launchBaseDirectory
+    private val carrierToRemoteSpelling = MutableStateFlow<Map<Path, String>>(emptyMap())
+
+    private fun toQueryPath(directory: Path): String =
+        if (isRemoteEnvironment) carrierToRemoteSpelling.value[directory] ?: directory.toString()
+        else directory.toString()
+
+    private fun String.asBackendPath(): Path {
+        if (isEmpty()) throw UnrepresentableBackendPath()
+        val path = try {
+            Path(this)
+        } catch (_: IllegalArgumentException) {
+            throw UnrepresentableBackendPath()
+        }
+        if (!isRemoteEnvironment) {
+            if (path.toString() != this) throw UnrepresentableBackendPath()
+        } else {
+            carrierToRemoteSpelling.update { current ->
+                if (current[path] == this) current else current + (path to this)
+            }
+        }
+        return path
+    }
+
     override suspend fun validate(directory: Path): DirectoryPickerValidationResult {
-        val result = rpc.validateDirectory(DirectoryQuery(directory.toString(), launchBaseDirectory))
+        val result = rpc.validateDirectory(
+            DirectoryQuery(toQueryPath(directory), effectiveLaunchBaseDirectory, normalizedEnvironmentId),
+        )
         return try {
             when (result) {
                 is DirectoryValidationResult.Directory ->
@@ -34,7 +66,9 @@ internal class RpcDirectoryPickerBrowser(
     }
 
     override suspend fun load(directory: Path): DirectoryPickerLoadResult {
-        val result = rpc.listDirectories(DirectoryQuery(directory.toString(), launchBaseDirectory))
+        val result = rpc.listDirectories(
+            DirectoryQuery(toQueryPath(directory), effectiveLaunchBaseDirectory, normalizedEnvironmentId),
+        )
         return try {
             when (result) {
                 is DirectoryListResult.Directories -> {
@@ -57,17 +91,6 @@ internal class RpcDirectoryPickerBrowser(
             DirectoryPickerLoadResult.Failure(unsupportedPathSpelling())
         }
     }
-}
-
-// Path is only the existing component carrier, never the authority for backend spelling.
-private fun String.asBackendPath(): Path {
-    val path = try {
-        Path(this)
-    } catch (_: IllegalArgumentException) {
-        throw UnrepresentableBackendPath()
-    }
-    if (path.toString() != this) throw UnrepresentableBackendPath()
-    return path
 }
 
 private class UnrepresentableBackendPath : Exception()

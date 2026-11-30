@@ -67,7 +67,51 @@ val rpcPathAdaptersTest by testSuite {
             assertEquals(parent, listing.parentDirectory.toString())
             assertEquals(listOf(child), listing.children.map { it.toString() })
             assertEquals("backend DISPLAY 名称", listing.childNames.getValue(listing.children.single()))
-            assertEquals(List(2) { DirectoryQuery(spelling, "C:\\captured-launch-not-browser-cwd") }, requests)
+            assertEquals(List(2) { DirectoryQuery(spelling, "C:\\captured-launch-not-browser-cwd", "local") }, requests)
+        }
+    }
+
+    test("remote environment browser passes environmentId with empty launchBaseDirectory and round-trips cross-OS paths") {
+        val requests = mutableListOf<DirectoryQuery>()
+        val crossOsFixtures = listOf(
+            "C:/",
+            "C:/Users/Alice/",
+            "C:\\Users\\Alice\\projects",
+            "/Users/alice/trailing/",
+            "/Users/alice/projects",
+            "\\\\server\\share\\folder\\",
+        )
+        val rpc = pathTestRpc { call ->
+            val query = call.parameters.single() as DirectoryQuery
+            requests += query
+            when (call.callableName) {
+                "listDirectories" -> DirectoryListResult.Directories(
+                    directory = query.path,
+                    parentDirectory = "C:/",
+                    children = crossOsFixtures.mapIndexed { idx, path -> BackendChildDirectory(path, "dir-$idx") },
+                )
+                "validateDirectory" -> DirectoryValidationResult.Directory(query.path)
+                else -> error("Unexpected call")
+            }
+        }
+        runTest {
+            val browser = RpcDirectoryPickerBrowser(
+                rpc = rpc,
+                launchBaseDirectory = "/local/cli/cwd-must-not-leak-to-remote",
+                environmentId = "remote-win",
+            )
+            val loaded = assertIs<DirectoryPickerLoadResult.Success>(browser.load(Path("~"))).listing
+            assertEquals(DirectoryQuery("~", "", "remote-win"), requests.single())
+            assertEquals(crossOsFixtures.size, loaded.children.size)
+
+            // Every cross-OS child carrier must round-trip its exact remote spelling without UnrepresentableBackendPath!
+            for ((index, childCarrier) in loaded.children.withIndex()) {
+                val expectedRemoteSpelling = crossOsFixtures[index]
+                requests.clear()
+                val validated = assertIs<DirectoryPickerValidationResult.Success>(browser.validate(childCarrier))
+                assertEquals(DirectoryQuery(expectedRemoteSpelling, "", "remote-win"), requests.single())
+                assertEquals(childCarrier, validated.directory)
+            }
         }
     }
 

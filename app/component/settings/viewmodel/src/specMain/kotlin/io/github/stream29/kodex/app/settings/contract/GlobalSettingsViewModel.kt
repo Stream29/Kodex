@@ -4,6 +4,7 @@ import io.github.stream29.kodex.app.accountusage.AccountUsageViewModel
 import io.github.stream29.kodex.app.applicationpreferences.ApplicationPreferencesViewModel
 import io.github.stream29.kodex.app.authenticationsettings.AuthenticationSettingsViewModel
 import io.github.stream29.kodex.app.contextsourcesettings.ContextSourceSettingsViewModel
+import io.github.stream29.kodex.app.environmentsettings.EnvironmentSettingsViewModel
 import io.github.stream29.kodex.app.hooksettings.HookSettingsViewModel
 import io.github.stream29.kodex.app.mcpsettings.McpSettingsViewModel
 import io.github.stream29.kodex.app.sessiontitlesettings.SessionTitleSettingsViewModel
@@ -57,6 +58,8 @@ public interface GlobalSettingsViewModel : AutoCloseable {
     /** Local notification configuration; does not execute Hook commands. */
     public val hookSettings: HookSettingsViewModel
     public val frontendErrorHooks: HookSettingsViewModel
+    /** Execution environment inventory and non-local revocation commands. */
+    public val environmentSettings: EnvironmentSettingsViewModel
 
     /**
      * Single Settings-host consumer for buffered overlay intents; never broadcasts credentials

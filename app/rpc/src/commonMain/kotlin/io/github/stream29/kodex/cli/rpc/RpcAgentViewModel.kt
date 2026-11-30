@@ -14,11 +14,15 @@ import io.github.stream29.kodex.app.agent.contract.HistoryIndexDependencies
 import io.github.stream29.kodex.app.agent.contract.HistoryIndexViewModel
 import io.github.stream29.kodex.app.agent.contract.RequestUserInputDependencies
 import io.github.stream29.kodex.app.agent.contract.RequestUserInputViewModel
+import io.github.stream29.kodex.app.agent.contract.defaultAgentEnvironmentIdState
 import io.github.stream29.kodex.app.history.contract.AgentHistoryViewModel
+import io.github.stream29.kodex.app.sessioncatalog.contract.defaultSessionCatalogEnvironmentsState
 import io.github.stream29.kodex.cli.agent.createHistoryIndexViewModel
 import io.github.stream29.kodex.cli.agent.createRequestUserInputViewModel
 import io.github.stream29.kodex.cli.history.AgentHistorySource
 import io.github.stream29.kodex.cli.history.createAgentHistoryViewModel
+import io.github.stream29.kodex.env.protocol.BuiltInLocalEnvironmentIdValue
+import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.ModelInfo
 import io.github.stream29.kodex.openai.OpenAiModelId
@@ -39,8 +43,11 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.io.files.Path
 
@@ -49,7 +56,9 @@ internal fun createRpcAgentViewModel(
     scope: CoroutineScope,
     models: StateFlow<List<ModelInfo>>,
     reportUnhandledError: (Throwable) -> Unit,
-): RpcAgentViewModel = RpcAgentViewModel(binding, scope, models, reportUnhandledError)
+    environmentId: StateFlow<String> = defaultAgentEnvironmentIdState(),
+    environments: StateFlow<List<EnvironmentDescriptor>> = defaultSessionCatalogEnvironmentsState(),
+): RpcAgentViewModel = RpcAgentViewModel(binding, scope, models, reportUnhandledError, environmentId, environments)
 
 /** Original Agent behavior and children share one disposable, binding-scoped owner. */
 internal class RpcAgentViewModel(
@@ -57,9 +66,21 @@ internal class RpcAgentViewModel(
     scope: CoroutineScope,
     override val models: StateFlow<List<ModelInfo>>,
     private val reportUnhandledError: (Throwable) -> Unit,
+    override val environmentId: StateFlow<String> = defaultAgentEnvironmentIdState(),
+    environments: StateFlow<List<EnvironmentDescriptor>> = defaultSessionCatalogEnvironmentsState(),
 ) : AgentViewModel {
     private val owner = Job(scope.coroutineContext[Job])
     private val local = CoroutineScope(scope.coroutineContext + owner)
+    override val environment: StateFlow<EnvironmentDescriptor?> = combine(environmentId, environments) { id, list ->
+        val normalized = id.trim().ifEmpty { BuiltInLocalEnvironmentIdValue }
+        list.firstOrNull { it.environmentId.value == normalized }
+    }.stateIn(
+        local,
+        SharingStarted.Eagerly,
+        environments.value.firstOrNull {
+            it.environmentId.value == environmentId.value.trim().ifEmpty { BuiltInLocalEnvironmentIdValue }
+        },
+    )
     override val settings = binding.settings
     override val state = binding.state
     override val running = binding.running

@@ -16,8 +16,13 @@ import io.github.stream29.kodex.app.agent.contract.ComposerViewModel
 import io.github.stream29.kodex.cli.agent.createComposerViewModel
 import io.github.stream29.kodex.cli.newsession.NewSessionDraftPort
 import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
+import io.github.stream29.kodex.env.protocol.BuiltInLocalEnvironmentIdValue
+import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.Reasoning
+import io.github.stream29.kodex.rpc.models.DirectoryQuery
+import io.github.stream29.kodex.rpc.models.DirectoryValidationResult
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
@@ -38,16 +43,21 @@ public actual class RpcSessionDraft actual constructor(
     private val views: RpcSessionViews,
     private val global: RpcGlobalSettings,
     ownerScope: CoroutineScope,
+    initialEnvironmentId: String,
 ) : NewSessionDraftPort {
+    private val normalizedInitialEnvironmentId: String =
+        initialEnvironmentId.trim().ifEmpty { BuiltInLocalEnvironmentIdValue }
     private val submission = Mutex()
-    private data class WorkingDirectory(val path: Path, val revision: Long)
-    private val directory = MutableStateFlow(WorkingDirectory(initialWorkingDirectory, 0))
+    private data class DraftLocation(val environmentId: String, val path: Path, val revision: Long)
+    private val location = MutableStateFlow(DraftLocation(normalizedInitialEnvironmentId, initialWorkingDirectory, 0))
     private val owner = SupervisorJob(requireNotNull(ownerScope.coroutineContext[Job]) {
         "A draft requires an explicit coroutine owner."
     })
     private val composerScope = CoroutineScope(ownerScope.coroutineContext + owner)
+    actual override val environmentId: StateFlow<String> = location.projectState { it.environmentId }
+    actual override val environments: StateFlow<List<EnvironmentDescriptor>> = global.environments
     actual override val settings: StateFlow<KodexAgentSettings> =
-        combine(global.settings.projectState { it.newSession }, directory) { defaults, cwd -> project(defaults, cwd.path) }
+        combine(global.settings.projectState { it.newSession }, location) { defaults, loc -> project(defaults, loc.path) }
             .stateIn(composerScope, SharingStarted.Eagerly, project(global.settings.value.newSession, initialWorkingDirectory))
 
     private fun project(defaults: KodexNewSessionSettings, cwd: Path): KodexAgentSettings =
@@ -102,9 +112,59 @@ public actual class RpcSessionDraft actual constructor(
 
     actual override fun updateWorkingDirectory(path: Path) {
         checkOpen()
-        directory.update {
+        location.update {
             check(it.revision < Long.MAX_VALUE) { "Working directory revisions exhausted." }
-            WorkingDirectory(path, it.revision + 1)
+            DraftLocation(it.environmentId, path, it.revision + 1)
+        }
+    }
+
+    actual override fun updateEnvironmentAndDirectory(environmentId: String, path: Path) {
+        checkOpen()
+        val normalized = environmentId.trim().ifEmpty { BuiltInLocalEnvironmentIdValue }
+        location.update {
+            check(it.revision < Long.MAX_VALUE) { "Working directory revisions exhausted." }
+            DraftLocation(normalized, path, it.revision + 1)
+        }
+    }
+
+    actual override suspend fun selectEnvironment(environmentId: String) {
+        checkOpen()
+        val normalized = environmentId.trim().ifEmpty { BuiltInLocalEnvironmentIdValue }
+        if (location.value.environmentId == normalized) return
+        if (normalized == normalizedInitialEnvironmentId && normalized == BuiltInLocalEnvironmentIdValue) {
+            location.update {
+                check(it.revision < Long.MAX_VALUE) { "Working directory revisions exhausted." }
+                DraftLocation(normalized, initialWorkingDirectory, it.revision + 1)
+            }
+            return
+        }
+        var pendingLocation: DraftLocation? = null
+        location.update {
+            check(it.revision < Long.MAX_VALUE) { "Working directory revisions exhausted." }
+            DraftLocation(normalized, Path("~"), it.revision + 1).also { next -> pendingLocation = next }
+        }
+        val expected = requireNotNull(pendingLocation)
+        val launchBase = if (normalized == BuiltInLocalEnvironmentIdValue) initialWorkingDirectory.toString() else ""
+        val validated = try {
+            views.services.global.validateDirectory(
+                DirectoryQuery(path = "~", launchBaseDirectory = launchBase, environmentId = normalized),
+            )
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Throwable) {
+            null
+        }
+        if (validated is DirectoryValidationResult.Directory && validated.path.isNotBlank()) {
+            val resolved = runCatching { Path(validated.path) }.getOrNull()
+            if (resolved != null && !closed && owner.isActive) {
+                location.update { current ->
+                    if (current != expected) current
+                    else {
+                        check(current.revision < Long.MAX_VALUE) { "Working directory revisions exhausted." }
+                        DraftLocation(normalized, resolved, current.revision + 1)
+                    }
+                }
+            }
         }
     }
 
@@ -119,8 +179,8 @@ public actual class RpcSessionDraft actual constructor(
             if (captured.lifecycle != ComposerLifecycle.Open ||
                 captured.revision != expectedRevision || captured.text.length == 0
             ) return null
-            val cwd = directory.value
-            val index = views.services.global.createSession(cwd.path)
+            val capturedLocation = location.value
+            val index = views.services.global.createSession(capturedLocation.path, capturedLocation.environmentId)
             checkOpen()
             val persisted = open(index)
             checkOpen()
@@ -130,8 +190,11 @@ public actual class RpcSessionDraft actual constructor(
             currentCoroutineContext().ensureActive()
             checkOpen()
             composer.clear(captured.revision)
-            // Compare revisions as well as paths: A -> B -> A is still a later directory edit.
-            directory.compareAndSet(cwd, WorkingDirectory(initialWorkingDirectory, cwd.revision))
+            // Compare revisions as well as paths/environments: A -> B -> A is still a later edit.
+            location.compareAndSet(
+                capturedLocation,
+                DraftLocation(normalizedInitialEnvironmentId, initialWorkingDirectory, capturedLocation.revision),
+            )
             return persisted
         } finally {
             submission.unlock()

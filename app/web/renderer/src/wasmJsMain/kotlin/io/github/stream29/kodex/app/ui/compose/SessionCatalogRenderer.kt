@@ -78,7 +78,9 @@ private class ComposeCatalogRenderer(private val restoration: RowMenuFocusRestor
                             SessionCatalogRows.Loading -> item { UiText("Loading sessions…") }
                             SessionCatalogRows.Empty -> item { UiText("No persisted sessions") }
                             is SessionCatalogRows.Entries -> items(rows.entries, key = { it.rootAgentId.value }) { entry ->
-                                CatalogRow(entry, fallback, { onOpen(entry) }) { onContextMenu(entry, it) }
+                                CatalogRow(entry, fallback, { onOpen(entry) }, showEnvironmentBadge = true) {
+                                    onContextMenu(entry, it)
+                                }
                             }
                         }
                     }
@@ -129,6 +131,7 @@ internal fun CatalogContextMenu(
         CatalogMenuPopup(origin, bounds, graphical.point, onDismiss = { run(onDismiss) }) { first ->
             UiText(entry.name ?: "Session ${entry.rootAgentId}")
             UiText("Index: ${entry.rootAgentId}")
+            entry.environmentId?.takeIf(String::isNotBlank)?.let { UiText("Environment: $it") }
             val zone = TimeZone.currentSystemDefault()
             entry.createdAt?.let { UiText("Created at: ${formatPopupTimestamp(it, zone)}") }
             entry.updatedAt?.let { UiText("Updated at: ${formatPopupTimestamp(it, zone)}") }
@@ -200,6 +203,7 @@ internal fun CatalogRow(
     fallback: FocusRequester,
     onOpen: () -> Unit,
     selected: Boolean? = null,
+    showEnvironmentBadge: Boolean = false,
     onMenu: (SessionCatalogMenuOrigin) -> Unit,
 ) {
     val anchor = remember(entry.rootAgentId, fallback) { CatalogRowAnchor(entry, fallback) }
@@ -252,12 +256,13 @@ internal fun CatalogRow(
                 null -> ButtonDefaults.textButtonColors()
             },
         ) {
+            val envBadge = entry.environmentId?.takeIf { showEnvironmentBadge && it.isNotBlank() }
             Column(Modifier.fillMaxWidth()) {
                 Text(entry.name ?: "Session ${entry.rootAgentId}", maxLines = 1, overflow = TextOverflow.Ellipsis,
                     style = MaterialTheme.typography.labelLarge)
-                if (entry.running || selected != null && entry.archived) {
+                if (entry.running || (selected != null && entry.archived) || envBadge != null) {
                     Row(
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         if (entry.running) {
@@ -265,6 +270,15 @@ internal fun CatalogRow(
                             Text("Running", style = MaterialTheme.typography.bodySmall)
                         }
                         if (selected != null && entry.archived) Text("Archived", style = MaterialTheme.typography.bodySmall)
+                        if (envBadge != null) {
+                            Text(
+                                text = "env: $envBadge",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = colors.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
                     }
                 }
                 entry.updatedAt?.let {

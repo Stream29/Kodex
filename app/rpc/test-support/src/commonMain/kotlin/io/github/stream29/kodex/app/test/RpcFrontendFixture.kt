@@ -111,8 +111,13 @@ public actual suspend fun startRpcFrontendFixture(
                         try {
                             val models = global.models
                             val failures = MutableStateFlow<List<Throwable>>(emptyList())
-                            val views = RpcSessionViews(frontendScope, services, models,
-                                reportUnhandledError = { error -> failures.update { it + error } })
+                            val views = RpcSessionViews(
+                                frontendScope,
+                                services,
+                                models,
+                                reportUnhandledError = { error -> failures.update { it + error } },
+                                environments = global.environments,
+                            )
                             val drafts = DefaultNewSessionViewModelFactory(views, views, global, frontendScope)
                             try {
                                 ready.complete(RpcFrontendFixture(

@@ -206,14 +206,16 @@ private fun GraphicalApplication(
                             if (catalog != null) {
                                 val focus = frame.selectedAgent?.let { agent ->
                                     val cwd = agent.settings.collectAsState().value.cwd.toString()
-                                    frame.navigation.selectedTab?.let { SessionGroupFocus(cwd, it.agentId) }
+                                    val envId = agent.environmentId.collectAsState().value
+                                    frame.navigation.selectedTab?.let { SessionGroupFocus(cwd, it.agentId, envId) }
                                 }
                                 SessionGroupsContent(
                                     catalog, focus, rememberComposeSessionGroupsRenderer(),
                                     onNewInGroup = { group ->
                                         overlays.clear()
-                                        if (group == null) viewModel.selectNewSession()
-                                        else viewModel.selectNewSessionInDirectory(Path(group))
+                                        val groupCwd = group.cwd
+                                        if (groupCwd == null) viewModel.selectNewSessionInEnvironment(group.environmentId)
+                                        else viewModel.selectNewSessionInDirectory(Path(groupCwd), group.environmentId)
                                     },
                                     onCollapse = { collapsePanel(ToolWindowSide.Left) },
                                     onFailure = onOperationFailure,
@@ -271,6 +273,8 @@ private fun GraphicalApplication(
                                 viewModel, frame.navigation, onOperationFailure,
                                 newSession = { draft, submit ->
                                     val settings = draft.settings.collectAsState().value
+                                    val selectedEnvId = draft.environmentId.collectAsState().value
+                                    val availableEnvironments = draft.environments.collectAsState().value
                                     Box(Modifier.fillMaxSize().padding(8.dp), contentAlignment = Alignment.Center) {
                                         Column(
                                             Modifier.widthIn(max = 800.dp).fillMaxWidth().verticalScroll(rememberScrollState()),
@@ -292,6 +296,9 @@ private fun GraphicalApplication(
                                                     ApplicationDraftStatusContent(
                                                         settings, draft.runtimeConfiguration, rememberComposeAgentStatusRenderer(),
                                                         { actions.browseWorkingDirectory(draft) }, { actions.openSettings(null) },
+                                                        selectedEnvironmentId = selectedEnvId,
+                                                        environments = availableEnvironments,
+                                                        onSelectEnvironment = { envId -> command { draft.selectEnvironment(envId) } },
                                                     )
                                                 }
                                             }

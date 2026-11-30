@@ -6,12 +6,15 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.app.agent.contract.AgentSettingsViewModel
 import io.github.stream29.kodex.app.agent.contract.ComposerViewModel
+import io.github.stream29.kodex.app.agent.contract.defaultAgentEnvironmentIdState
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationViewModel
 import io.github.stream29.kodex.app.session.contract.NewSessionViewModel
 import io.github.stream29.kodex.app.session.contract.NewSessionViewModelArguments
 import io.github.stream29.kodex.app.session.contract.NewSessionViewModelFactory
 import io.github.stream29.kodex.app.session.contract.PersistedSessionViewModelRegistry
+import io.github.stream29.kodex.app.sessioncatalog.contract.defaultSessionCatalogEnvironmentsState
 import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
+import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.openai.ModelInfo
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.StateFlow
@@ -34,11 +37,19 @@ public expect class DefaultNewSessionViewModelFactory(
 public interface NewSessionDraftPort : AutoCloseable {
     public val settings: StateFlow<KodexAgentSettings>
     public val composer: ComposerViewModel
+    public val environmentId: StateFlow<String>
+        get() = defaultAgentEnvironmentIdState()
+    public val environments: StateFlow<List<EnvironmentDescriptor>>
+        get() = defaultSessionCatalogEnvironmentsState()
     public suspend fun <F> editDefaults(
         select: (KodexNewSessionSettings) -> F,
         replace: (KodexNewSessionSettings) -> KodexNewSessionSettings,
     )
     public fun updateWorkingDirectory(path: Path)
+    public fun updateEnvironmentAndDirectory(environmentId: String, path: Path) {
+        updateWorkingDirectory(path)
+    }
+    public suspend fun selectEnvironment(environmentId: String): Unit = Unit
     public suspend fun <T> submit(expectedRevision: Long, open: suspend (AgentId) -> T): T?
     override fun close()
 }

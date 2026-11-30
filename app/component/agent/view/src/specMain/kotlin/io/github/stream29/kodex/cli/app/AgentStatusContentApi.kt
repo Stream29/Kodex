@@ -4,9 +4,18 @@ import androidx.compose.runtime.Composable
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.app.agent.contract.AgentViewModel
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationViewModel
+import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
+import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.rpc.models.AgentStateValue
 import kotlinx.io.files.Path
 import kotlin.time.Duration
+
+/** Read-only status bar snapshot of an Agent's bound execution environment. */
+public data class AgentEnvironmentStatus(
+    public val environmentId: String,
+    public val displayName: String,
+    public val status: EnvironmentStatus?,
+)
 
 /** Geometry and widgets only; the common composition owns control admission and commands. */
 public interface AgentStatusRenderer {
@@ -14,6 +23,12 @@ public interface AgentStatusRenderer {
     @Composable public fun Text(value: String)
     @Composable public fun Action(label: String, enabled: Boolean, onClick: () -> Unit)
     @Composable public fun Configuration(viewModel: RuntimeConfigurationViewModel)
+    @Composable public fun Environment(environment: AgentEnvironmentStatus)
+    @Composable public fun EnvironmentSelector(
+        selectedEnvironmentId: String,
+        environments: List<EnvironmentDescriptor>,
+        onSelectEnvironment: (String) -> Unit,
+    )
     @Composable public fun Directory(directory: Path, onBrowse: () -> Unit)
     @Composable public fun Settings(onOpen: () -> Unit)
 }
@@ -29,6 +44,8 @@ public expect fun AgentRuntimeStatusContent(
     renderer: AgentStatusRenderer,
     onBrowseWorkingDirectory: () -> Unit,
     onOpenSettings: () -> Unit,
+    environmentId: String = viewModel.environmentId.value,
+    environment: EnvironmentDescriptor? = viewModel.environment.value,
 ): Unit
 
 public expect fun compactVisible(running: Boolean): Boolean

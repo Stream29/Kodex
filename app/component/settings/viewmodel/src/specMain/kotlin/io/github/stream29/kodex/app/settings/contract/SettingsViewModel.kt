@@ -15,6 +15,7 @@ import kotlinx.coroutines.flow.StateFlow
  */
 public enum class SettingsPage {
     General,
+    Environments,
     ContextSources,
     OpenAi,
     Mcp,

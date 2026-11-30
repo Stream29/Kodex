@@ -77,6 +77,7 @@ private class MosaicCatalogRenderer(private val box: BoxScope) : SessionCatalogR
                                     entry = entry,
                                     maximumLabelColumns = SessionCatalogWidth - 2,
                                     runningIndicatorFrame = runningFrame,
+                                    showEnvironmentTag = true,
                                     onClick = { onOpen(entry) },
                                     onOpenContextMenu = { anchor, clickPosition ->
                                         onContextMenu(entry, MosaicCatalogOrigin(anchor, clickPosition))
@@ -152,13 +153,18 @@ internal fun SessionCatalogRow(
     runningIndicatorFrame: String = RunningIndicatorFrames.first(),
     indentColumns: Int = 0,
     selected: Boolean = false,
+    showEnvironmentTag: Boolean = false,
     onClick: () -> Unit,
     onOpenContextMenu: (TuiPopupAnchor, IntOffset?) -> Unit,
 ) {
     val anchor = rememberTuiPopupAnchor()
     val colors = TuiTheme.colorScheme
     TuiButton(
-        label = entry.sessionBrowserLabel(maximumLabelColumns, runningFrame = runningIndicatorFrame),
+        label = entry.sessionBrowserLabel(
+            maximumColumns = maximumLabelColumns,
+            runningFrame = runningIndicatorFrame,
+            showEnvironmentTag = showEnvironmentTag,
+        ),
         modifier = Modifier.fillMaxWidth()
             .background(if (selected) colors.secondaryContainer else colors.surfaceContainer)
             .then(if (indentColumns != 0) Modifier.height(1) else Modifier)
@@ -199,6 +205,7 @@ internal fun BoxScope.SessionCatalogContextMenuPopup(
         TuiPopupMenuItem(key = "session-index-information", onClick = {}, enabled = false) {
             Column {
                 Text("Index: ${entry.rootAgentId}")
+                if (!entry.environmentId.isNullOrBlank()) Text("Environment: ${entry.environmentId}")
                 if (createdAt != null) Text("Created at: $createdAt")
                 if (updatedAt != null) Text("Updated at: $updatedAt")
             }

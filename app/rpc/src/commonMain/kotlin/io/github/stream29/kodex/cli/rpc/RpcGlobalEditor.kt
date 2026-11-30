@@ -6,6 +6,7 @@ import io.github.stream29.kodex.app.accountusage.*
 import io.github.stream29.kodex.app.applicationpreferences.*
 import io.github.stream29.kodex.app.authenticationsettings.*
 import io.github.stream29.kodex.app.contextsourcesettings.*
+import io.github.stream29.kodex.app.environmentsettings.*
 import io.github.stream29.kodex.app.hooksettings.*
 import io.github.stream29.kodex.app.mcpsettings.*
 import io.github.stream29.kodex.app.sessiontitlesettings.*
@@ -14,6 +15,7 @@ import io.github.stream29.kodex.app.settings.contract.*
 import io.github.stream29.kodex.app.usagereset.contract.*
 import io.github.stream29.kodex.app.usagereset.createUsageResetViewModel
 import io.github.stream29.kodex.cli.settings.KodexAuthSource
+import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.openai.accountusage.CodexRateLimitResetOutcome
 import io.github.stream29.kodex.rpc.contract.GlobalRpc
 import kotlinx.coroutines.*
@@ -38,6 +40,17 @@ public actual class RpcGlobalEditor actual constructor(
     actual override val operationFailure: StateFlow<Boolean> = global.operationFailure
     actual override fun dismissOperationFailure() { global.dismissOperationFailure() }
 
+    actual override val environmentSettings: EnvironmentSettingsViewModel = createEnvironmentSettingsViewModel(
+        object : EnvironmentSettingsDependencies {
+            override val environments = global.environments
+            override val operationFailure = global.operationFailure
+            override suspend fun revoke(environmentId: EnvironmentId): Boolean =
+                rpc.revokeEnvironment(environmentId)
+            override fun reportFailure(failure: Throwable) { global.reportOperationFailure(failure) }
+            override fun dismissFailure() { global.dismissOperationFailure() }
+        },
+        scope,
+    )
     actual override val contextSourceSettings: ContextSourceSettingsViewModel = createContextSourceSettingsViewModel(
         RpcContextSourceSettingsDependencies(
             global,
@@ -112,6 +125,7 @@ public actual class RpcGlobalEditor actual constructor(
     actual override fun close() {
         if (closed) return
         closed = true
+        environmentSettings.close()
         contextSourceSettings.close()
         sessionTitleSettings.close()
         applicationPreferences.close()

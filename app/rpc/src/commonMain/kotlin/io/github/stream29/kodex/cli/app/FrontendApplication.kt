@@ -13,6 +13,7 @@ import io.github.stream29.kodex.app.settings.createSessionSettingsViewModel
 import io.github.stream29.kodex.app.settings.createSettingsViewModel
 import io.github.stream29.kodex.cli.newsession.DefaultNewSessionViewModelFactory
 import io.github.stream29.kodex.cli.rpc.*
+import io.github.stream29.kodex.env.protocol.BuiltInLocalEnvironmentIdValue
 import io.github.stream29.kodex.rpc.client.RestoringRpcClient
 import io.github.stream29.kodex.rpc.local.FrontendRpcConnection
 import io.github.stream29.kodex.rpc.models.FrontendErrorAdmission
@@ -38,9 +39,6 @@ public actual suspend fun <R> withFrontendApplication(
     try {
         val services = RpcServices(RestoringRpcClient(connection))
         val oauthRpc = { RpcServices(RestoringRpcClient(connection.bindOperation())).global }
-        val pickerDependencies = object : DirectoryPickerDependencies {
-            override val browser = RpcDirectoryPickerBrowser(services.global, cwd.toString())
-        }
         val unhandledErrors = MutableSharedFlow<String?>(
             extraBufferCapacity = 64,
             onBufferOverflow = BufferOverflow.DROP_OLDEST,
@@ -57,13 +55,23 @@ public actual suspend fun <R> withFrontendApplication(
         val sessionViews = RpcSessionViews(
             frontendScope, services, settings.models, reportUnhandledError,
             connectionAvailable = { connection.available },
+            environments = settings.environments,
         ).also { views = it }
         connection.onReconnection { client, isConnected ->
             sessionViews.reactivate(RpcServices(RestoringRpcClient(client)), isConnected)
         }
         val draftFactory = DefaultNewSessionViewModelFactory(sessionViews, sessionViews, settings, frontendScope)
-        val directoryPicker = { path: Path ->
-            createDirectoryPickerViewModel(path, pickerDependencies, frontendScope)
+        val directoryPicker = { path: Path, environmentId: String ->
+            val normalizedEnv = environmentId.trim().ifEmpty { BuiltInLocalEnvironmentIdValue }
+            val envDescriptor = settings.environments.value.firstOrNull { it.environmentId.value == normalizedEnv }
+            val envLabel = if (normalizedEnv == BuiltInLocalEnvironmentIdValue) null
+            else envDescriptor?.displayName?.takeIf(String::isNotBlank)
+                ?: envDescriptor?.hostname?.takeIf(String::isNotBlank)
+                ?: normalizedEnv
+            val deps = object : DirectoryPickerDependencies {
+                override val browser = RpcDirectoryPickerBrowser(services.global, cwd.toString(), normalizedEnv)
+            }
+            createDirectoryPickerViewModel(path, deps, frontendScope, normalizedEnv, envLabel)
         }
         root = createApplicationViewModel(
             sessionViews, draftFactory,
@@ -79,11 +87,33 @@ public actual suspend fun <R> withFrontendApplication(
                     null -> UnavailableSessionSettingsDataSource
                     else -> error("Unknown frontend Session view.")
                 }
+                val targetEnvId = arguments.agent?.environmentId?.value?.trim()
+                    ?.takeIf { it.isNotEmpty() && it != BuiltInLocalEnvironmentIdValue }
+                    ?: arguments.target?.environmentId?.value?.trim()
+                        ?.takeIf { it.isNotEmpty() && it != BuiltInLocalEnvironmentIdValue }
+                    ?: run {
+                        val nav = root.navigation.value
+                        val tab = nav.tabs.firstOrNull { it.agent.value === arguments.agent }
+                        var ancestor = tab?.let { nav.parentAgentIds[it.agentId] }
+                        val visited = mutableSetOf<io.github.stream29.kodex.agentstorage.cleanmodels.AgentId>()
+                        var found: String? = null
+                        while (ancestor != null && visited.add(ancestor) && found == null) {
+                            found = nav.tabs.firstOrNull { it.agentId == ancestor }
+                                ?.environmentId?.value?.trim()
+                                ?.takeIf { it.isNotEmpty() && it != BuiltInLocalEnvironmentIdValue }
+                            ancestor = nav.parentAgentIds[ancestor]
+                        }
+                        found ?: BuiltInLocalEnvironmentIdValue
+                    }
                 createSettingsViewModel(
                     arguments.initialPage,
                     RpcGlobalEditor(settings, services.global, frontendScope, cwd.toString(), oauthRpc),
                     createSessionSettingsViewModel(
-                        SessionSettingsDependencies(source, settings.models, directoryPicker),
+                        SessionSettingsDependencies(
+                            source,
+                            settings.models,
+                            createDirectoryPicker = { path -> directoryPicker(path, targetEnvId) },
+                        ),
                         frontendScope,
                     ),
                     RpcNewSessionSettings(settings, frontendScope),
@@ -103,7 +133,7 @@ public actual suspend fun <R> withFrontendApplication(
             CoroutineScope(frontendScope.coroutineContext + CoroutineExceptionHandler { _, error ->
                 reportUnhandledError(error)
             }),
-            sessionGroups = RpcApplicationSessionCatalog(services, sessionViews),
+            sessionGroups = RpcApplicationSessionCatalog(services, sessionViews, settings.environments),
         )
         application = root
         frontendScope.launch(start = CoroutineStart.UNDISPATCHED) {

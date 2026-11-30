@@ -3,6 +3,7 @@ package io.github.stream29.kodex.cli.app
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.app.application.contract.ApplicationPopupState
 import io.github.stream29.kodex.app.application.contract.ApplicationTabSelection
+import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupKey
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupTarget
 import kotlinx.coroutines.flow.first
 import kotlin.test.*
@@ -15,8 +16,9 @@ val sessionTreeCliSessionDeletionTest by testSuite {
             vm.openDeleteSessionPopup(session.rootAgentId)
             vm.withMountedCatalog { catalog ->
                 val cwd = session.settings.value.cwd.toString()
-                val row = catalog.state.first { it.pages[cwd]?.entries?.size == 1 }.pages.getValue(cwd).entries.single()
-                val delete = assertNotNull(catalog.requestDelete(SessionGroupTarget(cwd, row)))
+                val key = SessionGroupKey(cwd = cwd)
+                val row = catalog.state.first { it.pages[key]?.entries?.size == 1 }.pages.getValue(key).entries.single()
+                val delete = assertNotNull(catalog.requestDelete(SessionGroupTarget(key, row)))
                 assertTrue(delete.viewModel.delete())
                 assertNull(catalog.deleteTarget.value)
                 catalog.state.first { it.groups?.isEmpty() == true }

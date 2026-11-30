@@ -3,6 +3,9 @@ package io.github.stream29.kodex.app.sessioncatalog.contract
 import io.github.stream29.kodex.app.sessioncatalog.SessionGroupFeed
 import io.github.stream29.kodex.app.sessiondelete.contract.SessionDeleteDependencies
 import io.github.stream29.kodex.app.sessiondelete.createSessionDeleteViewModel
+import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
+import io.github.stream29.kodex.env.protocol.OsPlatform
+import io.github.stream29.kodex.env.protocol.createBuiltInLocalEnvironmentDescriptor
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancel
@@ -10,10 +13,17 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+
+private val DefaultSessionCatalogEnvironmentsFlow: StateFlow<List<EnvironmentDescriptor>> =
+    MutableStateFlow(listOf(createBuiltInLocalEnvironmentDescriptor(OsPlatform.Linux))).asStateFlow()
+
+public actual fun defaultSessionCatalogEnvironmentsState(): StateFlow<List<EnvironmentDescriptor>> =
+    DefaultSessionCatalogEnvironmentsFlow
 
 public actual fun createSessionGroupsViewModel(
     scope: CoroutineScope, reads: SessionGroupReads, actions: SessionGroupActions,
@@ -27,6 +37,7 @@ private class GroupedSessionCatalogViewModel(
     private val commands = Mutex()
     private val feed = SessionGroupFeed(reads)
     override val state = feed.state
+    override val environments = reads.environments
     private val pendingDelete = MutableStateFlow<SessionCatalogDeleteHandle?>(null)
     override val deleteTarget = pendingDelete.asStateFlow()
 
@@ -36,9 +47,9 @@ private class GroupedSessionCatalogViewModel(
 
     override fun refresh() = feed.refresh()
     override fun toggleArchivedDirectories() = feed.toggleArchivedDirectories()
-    override fun toggleGroup(cwd: String?, focus: SessionGroupFocus?) = feed.toggleGroup(cwd, focus)
-    override fun toggleArchived(cwd: String?) = feed.toggleArchived(cwd)
-    override fun toggleLimit(cwd: String?) = feed.toggleLimit(cwd)
+    override fun toggleGroup(key: SessionGroupKey, focus: SessionGroupFocus?) = feed.toggleGroup(key, focus)
+    override fun toggleArchived(key: SessionGroupKey) = feed.toggleArchived(key)
+    override fun toggleLimit(key: SessionGroupKey) = feed.toggleLimit(key)
 
     override suspend fun requestOpen(target: SessionGroupTarget) = command {
         if (contains(target)) actions.open(target.entry)
@@ -82,7 +93,7 @@ private class GroupedSessionCatalogViewModel(
 
     private fun contains(target: SessionGroupTarget): Boolean {
         val snapshot = state.value
-        return target.entry in snapshot.visibleEntries(target.cwd)
+        return target.entry in snapshot.visibleEntries(target.key)
     }
 
     private suspend fun <T> command(action: suspend () -> T): T = owned {

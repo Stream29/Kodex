@@ -5,6 +5,7 @@ package io.github.stream29.kodex.cli.rpc
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.app.settings.contract.SettingsAccountUsageState
 import io.github.stream29.kodex.app.settings.contract.SettingsAuthenticationState
+import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.mcp.contract.McpManagedServerState
 import io.github.stream29.kodex.openai.ModelInfo
 import io.github.stream29.kodex.rpc.client.asSuspendMutableStateFlow
@@ -50,6 +51,7 @@ public actual class RpcGlobalSettings private constructor(
     public actual val authentication: StateFlow<SettingsAuthenticationState>,
     public actual val usage: StateFlow<SettingsAccountUsageState>,
     public actual val mcp: StateFlow<List<McpManagedServerState>>,
+    public actual val environments: StateFlow<List<EnvironmentDescriptor>>,
     internal val frontend: RpcFrontendSettings,
     public actual val sidebarWidths: StateFlow<Pair<Int, Int>>,
     private val widths: MutableStateFlow<Pair<Int, Int>>,
@@ -90,12 +92,13 @@ public actual class RpcGlobalSettings private constructor(
                 val auth = local.rpcStateIn(rpc::getAuthentication) { rpc.getAuthenticationFlow().required() }
                 val usage = local.rpcStateIn(rpc::getAccountUsage) { rpc.getAccountUsageFlow().required() }
                 val mcp = local.rpcStateIn(rpc::getMcpServers) { rpc.getMcpServersFlow().required() }
+                val environments = local.rpcStateIn(rpc::getEnvironments) { rpc.getEnvironmentsFlow().required() }
                 val widths = MutableStateFlow(applicationWidth / 4 to applicationWidth / 4)
                 return RpcGlobalSettings(
                     settings.asSuspendMutableStateFlow { expect, update ->
                         owner.ensureActive()
                         rpc.compareAndSetSettings(expect, update)
-                    }, models, auth, usage, mcp, RpcFrontendSettings.open(rpc, local), widths, widths, owner,
+                    }, models, auth, usage, mcp, environments, RpcFrontendSettings.open(rpc, local), widths, widths, owner,
                 )
             } catch (error: Throwable) {
                 owner.cancel()

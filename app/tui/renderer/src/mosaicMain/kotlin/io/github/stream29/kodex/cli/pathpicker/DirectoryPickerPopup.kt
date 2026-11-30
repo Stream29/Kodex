@@ -56,8 +56,12 @@ private fun BoxScope.DirectoryDialog(
             },
     ) {
         Column(Modifier.fillMaxWidth().background(DirectoryBackground)) {
+            val envBadge = presentation.environmentLabel?.takeIf(String::isNotBlank)
+                ?: presentation.environmentId.takeIf(String::isNotBlank)
+            val headerTitle = if (envBadge != null) "Select directory [$envBadge]" else presentation.title
             Text(
-                presentation.title, Modifier.fillMaxWidth().background(TuiTheme.colorScheme.primary),
+                headerTitle.ellipsizeToTerminalWidth(width),
+                Modifier.fillMaxWidth().background(TuiTheme.colorScheme.primary),
                 color = TuiTheme.colorScheme.onPrimary, textStyle = TuiTheme.typography.headline,
             )
             Text(presentation.directory.ellipsizeToTerminalWidth(width), Modifier.fillMaxWidth().background(DirectoryBackground), color = DirectoryForeground)

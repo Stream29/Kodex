@@ -28,3 +28,17 @@ public expect fun createApplicationViewModel(
     ownerScope: CoroutineScope,
     sessionGroups: ApplicationSessionCatalog? = null,
 ): ApplicationViewModel
+
+/**
+ * Multi-environment overload passing `(initialDirectory, environmentId)` when opening a directory picker.
+ */
+public expect fun createApplicationViewModel(
+    sessions: PersistedSessionViewModelRegistry,
+    newSessionFactory: NewSessionViewModelFactory,
+    settingsFactory: SettingsViewModelFactory,
+    loginFactory: OpenAiLoginViewModelFactory,
+    createDirectoryPicker: (initialDirectory: Path, environmentId: String) -> DirectoryPickerViewModel,
+    newSessionArguments: NewSessionViewModelArguments,
+    ownerScope: CoroutineScope,
+    sessionGroups: ApplicationSessionCatalog? = null,
+): ApplicationViewModel

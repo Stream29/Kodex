@@ -27,10 +27,13 @@ import androidx.compose.ui.semantics.toggleableState
 import androidx.compose.ui.state.ToggleableState
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupKey
 import io.github.stream29.kodex.app.sessiondelete.contract.SessionDeleteViewModel
 import io.github.stream29.kodex.cli.sessioncatalog.SessionCatalogMenuOrigin
 import io.github.stream29.kodex.cli.sessioncatalog.SessionGroupRow
 import io.github.stream29.kodex.cli.sessioncatalog.SessionGroupsRenderer
+import io.github.stream29.kodex.env.protocol.BuiltInLocalEnvironmentIdValue
+import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 
 @Composable
 internal fun rememberComposeSessionGroupsRenderer(): SessionGroupsRenderer {
@@ -46,10 +49,10 @@ private class ComposeSessionGroupsRenderer(private val restoration: RowMenuFocus
         onToggleArchivedDirectories: () -> Unit,
         onRefresh: () -> Unit,
         onCollapse: () -> Unit,
-        onToggleGroup: (String?) -> Unit,
-        onNewInGroup: (String?) -> Unit,
-        onToggleArchived: (String?) -> Unit,
-        onToggleLimit: (String?) -> Unit,
+        onToggleGroup: (SessionGroupKey) -> Unit,
+        onNewInGroup: (SessionGroupKey) -> Unit,
+        onToggleArchived: (SessionGroupKey) -> Unit,
+        onToggleLimit: (SessionGroupKey) -> Unit,
         onOpen: (SessionGroupRow.Entry) -> Unit,
         onContextMenu: (SessionGroupRow.Entry, SessionCatalogMenuOrigin) -> Unit,
     ) {
@@ -95,7 +98,7 @@ private class ComposeSessionGroupsRenderer(private val restoration: RowMenuFocus
                             }
                         }
                         is SessionGroupRow.Limit -> CompactTextButton(
-                            { onToggleLimit(row.cwd) }, Modifier.fillMaxWidth().padding(start = 16.dp),
+                            { onToggleLimit(row.key) }, Modifier.fillMaxWidth().padding(start = 16.dp),
                         ) {
                             Text(row.hiddenCount?.let { "Show more ($it)" } ?: "Show less", Modifier.weight(1f))
                         }
@@ -135,26 +138,53 @@ private fun SessionGroupHeader(
     header: SessionGroupRow.Header,
     fallback: FocusRequester,
     restoration: RowMenuFocusRestoration,
-    onToggleGroup: (String?) -> Unit,
-    onNewInGroup: (String?) -> Unit,
-    onToggleArchived: (String?) -> Unit,
+    onToggleGroup: (SessionGroupKey) -> Unit,
+    onNewInGroup: (SessionGroupKey) -> Unit,
+    onToggleArchived: (SessionGroupKey) -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
-    val fullPath = header.cwd ?: header.title
+    val headerCwd = header.cwd
+    val showEnvironmentContext = header.environmentId != BuiltInLocalEnvironmentIdValue || header.environmentLabel != null
+    val envTag = header.environmentLabel?.takeIf(String::isNotBlank) ?: header.environmentId
+    val baseTarget = headerCwd ?: header.title
+    val fullPath = if (showEnvironmentContext) {
+        "$baseTarget ($envTag)"
+    } else {
+        baseTarget
+    }
+    val resolvedStatus = header.environmentStatus
+        ?: if (showEnvironmentContext && header.environmentId == BuiltInLocalEnvironmentIdValue) {
+            EnvironmentStatus.Online
+        } else {
+            null
+        }
+    val isWarningStatus = resolvedStatus == EnvironmentStatus.Offline || resolvedStatus == EnvironmentStatus.Revoked
+    val subtitleText = header.subtitle ?: if (showEnvironmentContext) {
+        when (resolvedStatus) {
+            EnvironmentStatus.Offline -> "$envTag (offline)"
+            EnvironmentStatus.Revoked -> "$envTag (revoked)"
+            else -> envTag
+        }
+    } else {
+        null
+    }
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
         Box(Modifier.weight(1f)) {
             ToolWindowTooltip(fullPath) {
                 CompactTextButton(
-                    { onToggleGroup(header.cwd) },
+                    { onToggleGroup(header.key) },
                     Modifier.fillMaxWidth().semantics {
                         contentDescription = fullPath
                         heading()
-                        stateDescription = when {
-                            header.expanded && header.hasRunning -> "Expanded; Running"
-                            header.hasRunning -> "Collapsed; Running"
-                            header.expanded -> "Expanded"
-                            else -> "Collapsed"
-                        }
+                        stateDescription = buildList {
+                            add(if (header.expanded) "Expanded" else "Collapsed")
+                            if (header.hasRunning) add("Running")
+                            when (resolvedStatus) {
+                                EnvironmentStatus.Offline -> add("Offline")
+                                EnvironmentStatus.Revoked -> add("Revoked")
+                                else -> Unit
+                            }
+                        }.joinToString("; ")
                     },
                     colors = ButtonDefaults.textButtonColors(contentColor = colors.onSurface),
                 ) {
@@ -172,20 +202,33 @@ private fun SessionGroupHeader(
                             header.title, Modifier.fillMaxWidth(), style = MaterialTheme.typography.labelLarge,
                             maxLines = 1, overflow = TextOverflow.Ellipsis,
                         )
-                        header.subtitle?.let {
-                            Text(
-                                it, Modifier.fillMaxWidth(), color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodySmall,
-                                maxLines = 1, overflow = TextOverflow.Ellipsis,
-                            )
+                        subtitleText?.let { subtitle ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                if (resolvedStatus != null) {
+                                    EnvironmentStatusDot(environmentStatusDotColor(resolvedStatus, colors))
+                                }
+                                Text(
+                                    subtitle,
+                                    Modifier.weight(1f),
+                                    color = if (isWarningStatus) colors.error else colors.onSurfaceVariant,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
                         }
                     }
                 }
             }
         }
-        ToolWindowIconButton("New session in $fullPath", ToolWindowIcon.New, { onNewInGroup(header.cwd) })
+        ToolWindowIconButton("New session in $fullPath", ToolWindowIcon.New, { onNewInGroup(header.key) })
         if (header.canToggleArchived) {
             SessionArchiveOptions("Options for $fullPath", "Show archived", header.showArchived, fallback, restoration) {
-                onToggleArchived(header.cwd)
+                onToggleArchived(header.key)
             }
         }
     }
@@ -246,14 +289,14 @@ private fun SessionArchiveOptions(
 }
 
 private fun SessionGroupRow.lazyKey(): String {
-    fun groupKey(cwd: String?) = if (cwd == null) "unset" else "path:$cwd"
+    fun groupKey(key: SessionGroupKey) = "${key.environmentId}:${if (key.cwd == null) "unset" else "path:${key.cwd}"}"
     return when (this) {
         SessionGroupRow.Loading -> "loading"
         SessionGroupRow.Empty -> "empty"
         SessionGroupRow.OnlyArchived -> "onlyArchived"
-        is SessionGroupRow.Header -> "header:${groupKey(cwd)}"
-        is SessionGroupRow.LoadingEntries -> "loadingEntries:${groupKey(cwd)}"
-        is SessionGroupRow.Limit -> "limit:${groupKey(cwd)}"
-        is SessionGroupRow.Entry -> "entry:${entry.rootAgentId}:${groupKey(cwd)}"
+        is SessionGroupRow.Header -> "header:${groupKey(key)}"
+        is SessionGroupRow.LoadingEntries -> "loadingEntries:${groupKey(key)}"
+        is SessionGroupRow.Limit -> "limit:${groupKey(key)}"
+        is SessionGroupRow.Entry -> "entry:${entry.rootAgentId}:${groupKey(key)}"
     }
 }

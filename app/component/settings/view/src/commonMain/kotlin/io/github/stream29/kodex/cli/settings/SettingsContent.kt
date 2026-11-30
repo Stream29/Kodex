@@ -36,6 +36,7 @@ public actual fun SettingsContent(
         ) {
             when (selectedPage) {
                 SettingsPage.General -> ApplicationPreferencesContent(viewModel.global.applicationPreferences, fields.preferences)
+                SettingsPage.Environments -> EnvironmentSettingsPage(viewModel.global.environmentSettings, fields.preferences)
                 SettingsPage.ContextSources -> if (capabilities.contextPathEditing) {
                     ContextSourceSettingsContent(viewModel.global.contextSourceSettings, fields.preferences)
                 } else UiText("Context source path editing is unavailable in this host.")
@@ -86,7 +87,7 @@ public actual fun SettingsContent(
                 renderer.Menus(SettingsFieldGroup.Defaults)
                 renderer.Menus(SettingsFieldGroup.Title)
             }
-            SettingsPage.Mcp, SettingsPage.Hooks -> Unit
+            SettingsPage.Mcp, SettingsPage.Hooks, SettingsPage.Environments -> Unit
         }
         McpSettingsDialogHost(viewModel.global.mcpSettings, renderer.mcp)
         HookSettingsDialogHost(viewModel.global.hookSettings, renderer.hooks)
@@ -96,6 +97,7 @@ public actual fun SettingsContent(
 
 public actual fun SettingsPage.settingsLabel(): String = when (this) {
     SettingsPage.General -> "General"
+    SettingsPage.Environments -> "Environments"
     SettingsPage.ContextSources -> "Context sources"
     SettingsPage.OpenAi -> "OpenAI"
     SettingsPage.Mcp -> "MCP"

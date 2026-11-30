@@ -7,8 +7,12 @@ import io.github.stream29.kodex.app.agent.contract.ComposerLifecycle
 import io.github.stream29.kodex.app.agent.contract.ComposerSubmissionState
 import io.github.stream29.kodex.app.session.contract.NewSessionViewModelArguments
 import io.github.stream29.kodex.cli.rpc.RpcNewSessionSettings
+import io.github.stream29.kodex.env.protocol.BuiltInLocalEnvironmentIdValue
+import io.github.stream29.kodex.rpc.models.DirectoryQuery
+import io.github.stream29.kodex.rpc.models.DirectoryValidationResult
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.first
+import kotlinx.io.files.Path
 import kotlinx.io.files.SystemTemporaryDirectory
 import kotlin.test.*
 import kotlin.time.Duration.Companion.seconds
@@ -141,6 +145,47 @@ val newSessionViewModelTest by testSuite {
                 assertEquals(root, second.settings.value.cwd)
                 assertEquals(2, services.global.getSessionCatalog(true).size)
             } finally { draft.close() }
+        }
+    }
+    test("selectEnvironment and updateEnvironmentAndDirectory bind remote environment on submit and reset to local") {
+        withRpcFrontend {
+            val draft = draft()
+            try {
+                assertEquals(BuiltInLocalEnvironmentIdValue, draft.environmentId.value)
+                assertTrue(draft.environments.value.any { it.environmentId.value == BuiltInLocalEnvironmentIdValue })
+
+                // Selecting online remote environment transitions environmentId and resolves "~" on backend,
+                // offline remote falls back safely to Path("~"), and switching back to local restores root.
+                draft.selectEnvironment("remote-mac")
+                assertEquals("remote-mac", draft.environmentId.value)
+                draft.settings.first { it.cwd == Path("/home/remote-mac") }
+
+                draft.selectEnvironment("remote-offline")
+                assertEquals("remote-offline", draft.environmentId.value)
+                assertEquals(Path("~"), draft.settings.value.cwd)
+
+                draft.selectEnvironment(BuiltInLocalEnvironmentIdValue)
+                assertEquals(BuiltInLocalEnvironmentIdValue, draft.environmentId.value)
+                draft.settings.first { it.cwd == root }
+
+                // Atomically pre-selecting (environmentId, cwd) submits to that exact environment and resets to local.
+                draft.updateEnvironmentAndDirectory("remote-mac", SystemTemporaryDirectory)
+                assertEquals("remote-mac", draft.environmentId.value)
+                draft.settings.first { it.cwd == SystemTemporaryDirectory }
+
+                val rev = draft.composer.update("run on remote mac")
+                val created = assertNotNull(draft.submit(rev))
+                assertEquals("remote-mac", services.global.getSessionEnvironmentId(created.rootAgentId))
+                assertEquals("remote-mac", created.environmentId.value)
+                assertEquals("remote-mac", assertNotNull(created.rootAgent.value).environmentId.value)
+                assertEquals(SystemTemporaryDirectory, created.settings.value.cwd)
+
+                // Singleton resets both environmentId and cwd back to initial defaults ("local", root).
+                draft.environmentId.first { it == BuiltInLocalEnvironmentIdValue }
+                draft.settings.first { it.cwd == root }
+            } finally {
+                draft.close()
+            }
         }
     }
 }

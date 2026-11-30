@@ -17,7 +17,9 @@ import com.jakewharton.mosaic.ui.unit.IntOffset
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionCatalogEntry
+import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupKey
 import io.github.stream29.kodex.cli.components.TuiPopupHost
+import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -45,8 +47,8 @@ val mosaicSessionGroupsRendererTest by testSuite {
                                 onRefresh = { panelActions += "refresh" },
                                 onCollapse = { panelActions += "collapse" },
                                 onToggleGroup = {},
-                                onNewInGroup = { created += it },
-                                onToggleArchived = { toggled += it; archived = !archived },
+                                onNewInGroup = { created += it.cwd },
+                                onToggleArchived = { toggled += it.cwd; archived = !archived },
                                 onToggleLimit = {},
                                 onOpen = {},
                                 onContextMenu = { _, _ -> },
@@ -189,6 +191,90 @@ val mosaicSessionGroupsRendererTest by testSuite {
             assertTrue("Session entry 1]" in screen, screen)
             assertTrue(accessCount in 1..500, "Viewport read $accessCount rows from ${rows.size}")
         }
+    }
+
+    test("same cwd across local and macbook environments renders distinct non-merged group rows and + keys") {
+        val sharedCwd = "/workspace/app"
+        val createdInGroups = mutableListOf<SessionGroupKey>()
+        val toggledGroups = mutableListOf<SessionGroupKey>()
+        val rows = listOf(
+            SessionGroupRow.Header(
+                cwd = sharedCwd,
+                title = "app",
+                subtitle = "local",
+                expanded = true,
+                showArchived = false,
+                hasRunning = false,
+                environmentId = "local",
+                environmentLabel = "local",
+                environmentStatus = EnvironmentStatus.Online,
+            ),
+            SessionGroupRow.Entry(
+                cwd = sharedCwd,
+                entry = SessionCatalogEntry(AgentId(10), name = "Local session", environmentId = "local"),
+                selected = false,
+                environmentId = "local",
+            ),
+            SessionGroupRow.Header(
+                cwd = sharedCwd,
+                title = "app",
+                subtitle = "macbook (offline)",
+                expanded = true,
+                showArchived = false,
+                hasRunning = false,
+                environmentId = "macbook",
+                environmentLabel = "macbook",
+                environmentStatus = EnvironmentStatus.Offline,
+            ),
+            SessionGroupRow.Entry(
+                cwd = sharedCwd,
+                entry = SessionCatalogEntry(AgentId(20), name = "Mac session", environmentId = "macbook"),
+                selected = true,
+                environmentId = "macbook",
+            ),
+        )
+        runMosaicTest {
+            val screen = setContentAndSnapshot {
+                TuiPopupHost(Modifier.width(60).height(10)) {
+                    val renderer = rememberMosaicSessionGroupsRenderer(columns = 34)
+                    renderer.Panel(
+                        rows = rows,
+                        showArchivedDirectories = false,
+                        onToggleArchivedDirectories = {},
+                        onRefresh = {},
+                        onCollapse = {},
+                        onToggleGroup = { toggledGroups += it },
+                        onNewInGroup = { createdInGroups += it },
+                        onToggleArchived = {},
+                        onToggleLimit = {},
+                        onOpen = {},
+                        onContextMenu = { _, _ -> },
+                    )
+                    renderer.Overlays()
+                }
+            }
+            val lines = screen.lines()
+            assertTrue("[local]" in lines[1], screen)
+            assertTrue("  [Local session]" in lines[2], screen)
+            assertTrue("[macbook offline]" in lines[3], screen)
+            assertTrue("  [Mac session]" in lines[4], screen)
+            assertTrue(lines.all { it.length <= 34 }, screen)
+
+            val plusColLocal = lines[1].indexOf("[+]") + 1
+            val plusColMac = lines[3].indexOf("[+]") + 1
+            click(plusColLocal, 1)
+            click(plusColMac, 3)
+            click(2, 3)
+            awaitText("[macbook offline]")
+        }
+        assertEquals(
+            listOf(
+                SessionGroupKey(environmentId = "local", cwd = sharedCwd),
+                SessionGroupKey(environmentId = "macbook", cwd = sharedCwd),
+            ),
+            createdInGroups,
+        )
+        assertEquals(listOf(SessionGroupKey(environmentId = "macbook", cwd = sharedCwd)), toggledGroups)
     }
 }
 

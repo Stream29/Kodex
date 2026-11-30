@@ -21,8 +21,10 @@ import com.jakewharton.mosaic.layout.width
 import com.jakewharton.mosaic.modifier.Modifier
 import com.jakewharton.mosaic.ui.BoxScope
 import com.jakewharton.mosaic.ui.Column
+import com.jakewharton.mosaic.ui.Layout
 import com.jakewharton.mosaic.ui.Row
 import com.jakewharton.mosaic.ui.Text
+import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupKey
 import io.github.stream29.kodex.app.sessiondelete.contract.SessionDeleteViewModel
 import io.github.stream29.kodex.cli.components.EllipsizedText
 import io.github.stream29.kodex.cli.components.LazyColumn
@@ -45,6 +47,9 @@ import io.github.stream29.kodex.cli.components.tuiInteractionTextStyle
 import io.github.stream29.kodex.cli.components.tuiPopupAnchor
 import io.github.stream29.kodex.cli.components.wrapToTerminalWidth
 import io.github.stream29.kodex.cli.sessiondelete.SessionDeletePopup
+import io.github.stream29.kodex.env.protocol.BuiltInLocalEnvironmentIdValue
+import io.github.stream29.kodex.env.protocol.EnvironmentStatus
+import io.github.stream29.kodex.utils.terminaltext.terminalCellWidth
 import kotlinx.coroutines.delay
 import kotlinx.datetime.TimeZone
 
@@ -75,10 +80,10 @@ private class MosaicSessionGroupsRendererImpl(
         onToggleArchivedDirectories: () -> Unit,
         onRefresh: () -> Unit,
         onCollapse: () -> Unit,
-        onToggleGroup: (String?) -> Unit,
-        onNewInGroup: (String?) -> Unit,
-        onToggleArchived: (String?) -> Unit,
-        onToggleLimit: (String?) -> Unit,
+        onToggleGroup: (SessionGroupKey) -> Unit,
+        onNewInGroup: (SessionGroupKey) -> Unit,
+        onToggleArchived: (SessionGroupKey) -> Unit,
+        onToggleLimit: (SessionGroupKey) -> Unit,
         onOpen: (SessionGroupRow.Entry) -> Unit,
         onContextMenu: (SessionGroupRow.Entry, SessionCatalogMenuOrigin) -> Unit,
     ) {
@@ -151,7 +156,7 @@ private class MosaicSessionGroupsRendererImpl(
                             val label = row.hiddenCount?.let { "Show more ($it)" } ?: "Show less"
                             TuiPressable(
                                 modifier = Modifier.fillMaxWidth().height(1).padding(left = SessionGroupIndent),
-                                onClick = { onToggleLimit(row.cwd) },
+                                onClick = { onToggleLimit(row.key) },
                             ) { _, hovered, pressed ->
                                 EllipsizedText(
                                     value = label,
@@ -172,26 +177,35 @@ private class MosaicSessionGroupsRendererImpl(
         width: Int,
         runningFrame: State<String>,
         listState: LazyListState,
-        onToggleArchived: State<(String?) -> Unit>,
-        onToggleGroup: (String?) -> Unit,
-        onNewInGroup: (String?) -> Unit,
+        onToggleArchived: State<(SessionGroupKey) -> Unit>,
+        onToggleGroup: (SessionGroupKey) -> Unit,
+        onNewInGroup: (SessionGroupKey) -> Unit,
     ) {
         val colors = TuiTheme.colorScheme
         val menuAnchor = rememberTuiPopupAnchor()
         val pathAnchor = rememberTuiPopupAnchor()
         val showArchived = rememberUpdatedState(row.showArchived)
         val canToggleArchived = rememberUpdatedState(row.canToggleArchived)
+        val showEnvironmentTag = row.environmentId != BuiltInLocalEnvironmentIdValue || row.environmentLabel != null
+        val envName = row.environmentLabel?.takeIf(String::isNotBlank) ?: row.environmentId
+        val statusSuffix = when (row.environmentStatus) {
+            EnvironmentStatus.Offline -> " offline"
+            EnvironmentStatus.Revoked -> " revoked"
+            EnvironmentStatus.Online, null -> ""
+        }
+        val envTag = if (showEnvironmentTag) "[${envName.visiblePathText()}$statusSuffix]" else null
         fun isVisible(): Boolean = listState.contains(row)
         fun clearHover() {
             if (pathHover?.anchor === pathAnchor) pathHover = null
         }
         var hovered by remember { mutableStateOf(false) }
-        LaunchedEffect(hovered, row.cwd) {
+        LaunchedEffect(hovered, row.cwd, envTag) {
             val cwd = row.cwd
             if (hovered && cwd != null) {
                 delay(350)
                 if (pathAnchor.isPlaced && isVisible()) {
-                    pathHover = GroupPathHover(pathAnchor, cwd, ::isVisible)
+                    val hoverText = if (envTag != null) "$envTag $cwd" else cwd
+                    pathHover = GroupPathHover(pathAnchor, hoverText, ::isVisible)
                 }
             }
         }
@@ -206,33 +220,75 @@ private class MosaicSessionGroupsRendererImpl(
                     onPointerExit = { hovered = false; clearHover() },
                 ),
                 enabled = titleFits,
-                onClick = { onToggleGroup(row.cwd) },
+                onClick = { onToggleGroup(row.key) },
             ) { _, over, pressed ->
-                val subtitle = row.subtitle
                 val title = (if (row.expanded) "▾ " else "▸ ") + runningIndicatorLabel(
                     name = row.title.visiblePathText(),
                     running = row.hasRunning,
                     frame = if (row.hasRunning) runningFrame.value else "",
                 )
-                Row {
-                    EllipsizedText(
-                        value = title,
-                        modifier = Modifier.weight(2f, fill = false),
-                        color = colors.onSurface,
-                        textStyle = tuiInteractionTextStyle(hovered = over, pressed = pressed),
-                    )
-                    if (subtitle != null) {
+                val extraPathSubtitle = row.subtitle?.let { raw ->
+                    if (envTag == null) {
+                        raw
+                    } else {
+                        val separator = raw.indexOf(" · ")
+                        if (separator >= 0) raw.substring(separator + 3) else null
+                    }
+                }
+                val trailingLabel = when {
+                    envTag != null && extraPathSubtitle != null -> " $envTag ${extraPathSubtitle.visiblePathText()}"
+                    envTag != null -> " $envTag"
+                    extraPathSubtitle != null -> " ${extraPathSubtitle.visiblePathText()}"
+                    else -> null
+                }
+                val isWarningStatus = row.environmentStatus == EnvironmentStatus.Offline ||
+                    row.environmentStatus == EnvironmentStatus.Revoked
+                Layout(
+                    content = {
                         EllipsizedText(
-                            value = " ${subtitle.visiblePathText()}",
-                            modifier = Modifier.weight(1f, fill = false),
-                            color = colors.onSurfaceVariant,
-                            textStyle = TuiTheme.typography.supporting,
+                            value = title,
+                            color = colors.onSurface,
+                            textStyle = tuiInteractionTextStyle(hovered = over, pressed = pressed),
                         )
+                        if (trailingLabel != null) {
+                            EllipsizedText(
+                                value = trailingLabel,
+                                color = if (isWarningStatus) colors.error else colors.onSurfaceVariant,
+                                textStyle = TuiTheme.typography.supporting,
+                            )
+                        }
+                    },
+                ) { measurables, constraints ->
+                    val maxWidth = constraints.maxWidth.coerceAtLeast(0)
+                    if (measurables.size == 1) {
+                        val titlePlaceable = measurables[0].measure(constraints.copy(minWidth = 0, maxWidth = maxWidth))
+                        layout(titlePlaceable.width, titlePlaceable.height) {
+                            titlePlaceable.place(0, 0)
+                        }
+                    } else {
+                        val titleDesired = title.terminalCellWidth()
+                        val trailingDesired = trailingLabel!!.terminalCellWidth()
+                        val titleMax = if (titleDesired + trailingDesired <= maxWidth) {
+                            titleDesired
+                        } else {
+                            val reservedForTrailing = minOf(trailingDesired, maxWidth / 2)
+                            (maxWidth - reservedForTrailing).coerceAtLeast(0)
+                        }
+                        val titlePlaceable = measurables[0].measure(constraints.copy(minWidth = 0, maxWidth = titleMax))
+                        val trailingMax = (maxWidth - titlePlaceable.width).coerceAtLeast(0)
+                        val trailingPlaceable = measurables[1].measure(constraints.copy(minWidth = 0, maxWidth = trailingMax))
+                        layout(
+                            width = titlePlaceable.width + trailingPlaceable.width,
+                            height = maxOf(titlePlaceable.height, trailingPlaceable.height),
+                        ) {
+                            titlePlaceable.place(0, 0)
+                            trailingPlaceable.place(titlePlaceable.width, 0)
+                        }
                     }
                 }
             }
             if (newFits) {
-                TuiButton(label = "+", color = colors.onSurface, onClick = { onNewInGroup(row.cwd) })
+                TuiButton(label = "+", color = colors.onSurface, onClick = { onNewInGroup(row.key) })
             }
             if (menuFits) {
                 TuiButton(label = "…", modifier = Modifier.tuiPopupAnchor(menuAnchor), color = colors.onSurface) {
@@ -241,7 +297,7 @@ private class MosaicSessionGroupsRendererImpl(
                         archiveMenu = ArchiveMenu(menuAnchor, "Show archived", showArchived, {
                             canToggleArchived.value && isVisible()
                         }) {
-                            onToggleArchived.value(row.cwd)
+                            onToggleArchived.value(row.key)
                         }
                     }
                 }
@@ -408,7 +464,7 @@ private const val SessionGroupIndent = 2
 
 private enum class GroupRowType { Loading, Empty, OnlyArchived, Header, LoadingEntries, Entry, Limit }
 
-private data class CwdRowKey(val type: GroupRowType, val cwd: String?)
+private data class CwdRowKey(val type: GroupRowType, val key: SessionGroupKey)
 
 private fun SessionGroupRow.mosaicType(): GroupRowType = when (this) {
     SessionGroupRow.Loading -> GroupRowType.Loading
@@ -422,10 +478,10 @@ private fun SessionGroupRow.mosaicType(): GroupRowType = when (this) {
 
 private fun SessionGroupRow.mosaicKey(): Any = when (this) {
     SessionGroupRow.Loading, SessionGroupRow.Empty, SessionGroupRow.OnlyArchived -> mosaicType()
-    is SessionGroupRow.Header -> CwdRowKey(GroupRowType.Header, cwd)
-    is SessionGroupRow.LoadingEntries -> CwdRowKey(GroupRowType.LoadingEntries, cwd)
+    is SessionGroupRow.Header -> CwdRowKey(GroupRowType.Header, key)
+    is SessionGroupRow.LoadingEntries -> CwdRowKey(GroupRowType.LoadingEntries, key)
     is SessionGroupRow.Entry -> entry.rootAgentId
-    is SessionGroupRow.Limit -> CwdRowKey(GroupRowType.Limit, cwd)
+    is SessionGroupRow.Limit -> CwdRowKey(GroupRowType.Limit, key)
 }
 
 private fun LazyListState.contains(row: SessionGroupRow): Boolean {

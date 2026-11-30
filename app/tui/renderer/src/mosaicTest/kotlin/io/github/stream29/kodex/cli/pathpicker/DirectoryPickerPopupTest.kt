@@ -303,6 +303,32 @@ val directoryPickerPopupTest by testSuite {
             viewModels.close()
         }
     }
+
+    test("header displays target environment label when browsing local or remote machine") {
+        val remoteDir = Path("/Users/stream/ACodeSpace")
+        val viewModel = object : DirectoryPickerViewModel by ControlledDirectoryPickerViewModel(remoteDir) {
+            override val environmentId: String = "macbook"
+            override val environmentLabel: String = "MacBook Pro"
+        }
+        runMosaicTest {
+            setContentAndSnapshot {
+                io.github.stream29.kodex.app.ui.WithMosaicComponentRenderers {
+                    Box {
+                        TuiPopupHost(modifier = Modifier.width(80).height(24)) {
+                            DirectoryPickerContent(
+                                viewModel = viewModel,
+                                renderer = MosaicDirectoryPickerRenderer(this),
+                                onDismissRequest = {},
+                                onDirectorySelected = {},
+                            )
+                        }
+                    }
+                }
+            }
+            val snapshot = awaitSnapshotContaining("Select directory [MacBook Pro]")
+            assertTrue("/Users/stream/ACodeSpace" in snapshot, snapshot)
+        }
+    }
 }
 
 private class DirectoryPickerViewModels {

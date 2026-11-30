@@ -3,6 +3,7 @@ package io.github.stream29.kodex.cli.app
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.app.agent.contract.AgentLifecycleState
 import io.github.stream29.kodex.app.agent.contract.AgentSettingsViewModel
+import io.github.stream29.kodex.app.agent.contract.AgentViewModel
 import io.github.stream29.kodex.app.application.contract.AgentPageActionTarget
 import io.github.stream29.kodex.app.application.contract.ApplicationNavigationState
 import io.github.stream29.kodex.app.application.contract.ApplicationTabSelection
@@ -33,6 +34,7 @@ import io.github.stream29.kodex.app.settings.contract.SettingsPage
 import io.github.stream29.kodex.app.settings.contract.SettingsViewModelArguments
 import io.github.stream29.kodex.app.settings.contract.SettingsViewModelFactory
 import io.github.stream29.kodex.app.settings.contract.OpenAiLoginViewModelFactory
+import io.github.stream29.kodex.env.protocol.BuiltInLocalEnvironmentIdValue
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -47,6 +49,21 @@ public actual fun createApplicationViewModel(
     settingsFactory: SettingsViewModelFactory,
     loginFactory: OpenAiLoginViewModelFactory,
     createDirectoryPicker: (Path) -> DirectoryPickerViewModel,
+    newSessionArguments: NewSessionViewModelArguments,
+    ownerScope: CoroutineScope,
+    sessionGroups: ApplicationSessionCatalog?,
+): ApplicationViewModel = ApplicationViewModelImpl(
+    sessions, newSessionFactory,
+    settingsFactory, loginFactory, { path, _ -> createDirectoryPicker(path) }, newSessionArguments,
+    ownerScope, sessionGroups,
+)
+
+public actual fun createApplicationViewModel(
+    sessions: PersistedSessionViewModelRegistry,
+    newSessionFactory: NewSessionViewModelFactory,
+    settingsFactory: SettingsViewModelFactory,
+    loginFactory: OpenAiLoginViewModelFactory,
+    createDirectoryPicker: (initialDirectory: Path, environmentId: String) -> DirectoryPickerViewModel,
     newSessionArguments: NewSessionViewModelArguments,
     ownerScope: CoroutineScope,
     sessionGroups: ApplicationSessionCatalog?,
@@ -68,11 +85,25 @@ internal class ApplicationViewModelImpl(
     newSessionFactory: NewSessionViewModelFactory,
     private val settingsFactory: SettingsViewModelFactory,
     private val loginFactory: OpenAiLoginViewModelFactory,
-    private val createDirectoryPicker: (Path) -> DirectoryPickerViewModel,
+    private val createDirectoryPicker: (Path, String) -> DirectoryPickerViewModel,
     newSessionArguments: NewSessionViewModelArguments,
     ownerScope: CoroutineScope,
     private val sessionGroups: ApplicationSessionCatalog? = null,
 ) : ApplicationViewModel {
+    constructor(
+        sessions: PersistedSessionViewModelRegistry,
+        newSessionFactory: NewSessionViewModelFactory,
+        settingsFactory: SettingsViewModelFactory,
+        loginFactory: OpenAiLoginViewModelFactory,
+        createDirectoryPicker: (Path) -> DirectoryPickerViewModel,
+        newSessionArguments: NewSessionViewModelArguments,
+        ownerScope: CoroutineScope,
+        sessionGroups: ApplicationSessionCatalog? = null,
+    ) : this(
+        sessions, newSessionFactory, settingsFactory, loginFactory,
+        { path, _ -> createDirectoryPicker(path) },
+        newSessionArguments, ownerScope, sessionGroups,
+    )
     private val commandMutex = Mutex()
     private val historyMutex = Mutex()
     private val submissionGate = Mutex()
@@ -282,9 +313,18 @@ internal class ApplicationViewModelImpl(
         mutableNavigation.value = mutableNavigation.value.copy(selection = ApplicationTabSelection.NewSession)
     }
 
-    override suspend fun selectNewSessionInDirectory(cwd: Path): Unit = commandMutex.withLock {
+    override suspend fun selectNewSessionInDirectory(cwd: Path): Unit =
+        selectNewSessionInDirectory(cwd, BuiltInLocalEnvironmentIdValue)
+
+    override suspend fun selectNewSessionInDirectory(cwd: Path, environmentId: String): Unit = commandMutex.withLock {
         ensureOpen()
-        newSession.updateWorkingDirectory(cwd)
+        newSession.updateEnvironmentAndDirectory(environmentId, cwd)
+        mutableNavigation.value = mutableNavigation.value.copy(selection = ApplicationTabSelection.NewSession)
+    }
+
+    override suspend fun selectNewSessionInEnvironment(environmentId: String): Unit = commandMutex.withLock {
+        ensureOpen()
+        newSession.selectEnvironment(environmentId)
         mutableNavigation.value = mutableNavigation.value.copy(selection = ApplicationTabSelection.NewSession)
     }
 
@@ -380,8 +420,9 @@ internal class ApplicationViewModelImpl(
             ensureOpen()
             if (!isCurrentPage(target)) return@withLock null
             val agent = target.agent
+            val envId = resolveEnvironmentId(target.tab, agent)
             val created = ApplicationPopupState.WorkingDirectory(createWorkingDirectoryViewModel(
-                picker = createDirectoryPicker(agent.settings.value.cwd),
+                picker = createDirectoryPicker(agent.settings.value.cwd, envId),
                 dependencies = WorkingDirectoryDependencies { cwd ->
                     if (isCurrentPage(target)) agent.updateWorkingDirectory(cwd)
                 },
@@ -458,14 +499,40 @@ internal class ApplicationViewModelImpl(
     ): ApplicationPopupState.WorkingDirectory = commandMutex.withLock {
         ensureOpen()
         val sessionOwner = requireOwned(target)
+        val envId = when {
+            target === newSession -> newSession.environmentId.value
+            sessionOwner != null -> resolveEnvironmentId(sessionOwner, target as? AgentViewModel)
+            target is AgentViewModel -> target.environmentId.value
+            target is AgentTabViewModel -> target.environmentId.value
+            else -> BuiltInLocalEnvironmentIdValue
+        }
         val created = ApplicationPopupState.WorkingDirectory(
             createWorkingDirectoryViewModel(
-                picker = createDirectoryPicker(target.settings.value.cwd),
+                picker = createDirectoryPicker(target.settings.value.cwd, envId),
                 dependencies = WorkingDirectoryDependencies(target::updateWorkingDirectory),
             ),
         )
         workingDirectoryOwner = sessionOwner?.let { created to it }
         installPopup(created)
+    }
+
+    private fun resolveEnvironmentId(tab: AgentTabViewModel, agent: AgentViewModel?): String {
+        val agentEnv = agent?.environmentId?.value?.trim()?.takeIf { it.isNotEmpty() && it != BuiltInLocalEnvironmentIdValue }
+        if (agentEnv != null) return agentEnv
+        val tabEnv = tab.environmentId.value.trim().ifEmpty { BuiltInLocalEnvironmentIdValue }
+        if (tabEnv != BuiltInLocalEnvironmentIdValue) return tabEnv
+        val parents = mutableNavigation.value.parentAgentIds
+        var ancestor = parents[tab.agentId]
+        val visited = mutableSetOf<AgentId>()
+        while (ancestor != null && visited.add(ancestor)) {
+            val ancestorTab = mutableNavigation.value.tabs.firstOrNull { it.agentId == ancestor }
+            if (ancestorTab != null) {
+                val ancestorEnv = ancestorTab.environmentId.value.trim().ifEmpty { BuiltInLocalEnvironmentIdValue }
+                if (ancestorEnv != BuiltInLocalEnvironmentIdValue) return ancestorEnv
+            }
+            ancestor = parents[ancestor]
+        }
+        return tabEnv
     }
 
     override fun dismissPopup(expected: ApplicationPopupState.Open): Boolean {

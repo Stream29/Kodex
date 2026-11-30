@@ -1,42 +1,87 @@
 package io.github.stream29.kodex.app.sessioncatalog.contract
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.env.protocol.BuiltInLocalEnvironmentIdValue
+import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.StateFlow
+
+/**
+ * Composite session-group identifier combining the bound [environmentId] and working directory [cwd].
+ *
+ * Ensures identical directory paths on different execution environments never collide in UI state.
+ */
+public data class SessionGroupKey(
+    public val environmentId: String = BuiltInLocalEnvironmentIdValue,
+    public val cwd: String?,
+)
+
+public inline val SessionGroupSummary.key: SessionGroupKey
+    get() = SessionGroupKey(environmentId = environmentId, cwd = cwd)
+
+public inline val SessionGroupPage.key: SessionGroupKey
+    get() = SessionGroupKey(environmentId = environmentId, cwd = cwd)
+
+/** Shared constant fallback state flow for non-RPC catalog readers. */
+public expect fun defaultSessionCatalogEnvironmentsState(): StateFlow<List<EnvironmentDescriptor>>
 
 /** Only catalog reads; no Agent runtime is acquired to populate the panel. */
 public interface SessionGroupReads {
+    public val environments: StateFlow<List<EnvironmentDescriptor>>
+        get() = defaultSessionCatalogEnvironmentsState()
     public fun getSessionGroupsNonceFlow(): Flow<Long>
     public suspend fun listSessionGroups(): List<SessionGroupSummary>
-    public fun getSessionGroupNonceFlow(cwd: String?): Flow<Long>
-    public suspend fun listSessionsInGroup(cwd: String?, includeArchived: Boolean, limit: Int?): SessionGroupPage
+    public fun getSessionGroupNonceFlow(
+        cwd: String?,
+        environmentId: String = BuiltInLocalEnvironmentIdValue,
+    ): Flow<Long>
+    public suspend fun listSessionsInGroup(
+        cwd: String?,
+        includeArchived: Boolean,
+        limit: Int?,
+        environmentId: String = BuiltInLocalEnvironmentIdValue,
+    ): SessionGroupPage
 }
 
 /** Null focus (no Agent) is distinct from a focused Agent whose cwd is unset. */
-public data class SessionGroupFocus(public val cwd: String?, public val agentId: AgentId)
+public data class SessionGroupFocus(
+    public val cwd: String?,
+    public val agentId: AgentId,
+    public val environmentId: String = BuiltInLocalEnvironmentIdValue,
+) {
+    public val key: SessionGroupKey
+        get() = SessionGroupKey(environmentId = environmentId, cwd = cwd)
+}
 
 /** Local choices and loaded snapshots survive panel unmount; subscriptions do not. */
 public data class SessionGroupsState(
     public val groups: List<SessionGroupSummary>? = null,
-    public val pages: Map<String?, SessionGroupPage> = emptyMap(),
-    public val manualExpansion: Map<String?, Boolean> = emptyMap(),
-    public val expandedLimitGroups: Set<String?> = emptySet(),
-    public val showArchivedGroups: Set<String?> = emptySet(),
+    public val pages: Map<SessionGroupKey, SessionGroupPage> = emptyMap(),
+    public val manualExpansion: Map<SessionGroupKey, Boolean> = emptyMap(),
+    public val expandedLimitGroups: Set<SessionGroupKey> = emptySet(),
+    public val showArchivedGroups: Set<SessionGroupKey> = emptySet(),
     public val showArchivedDirectories: Boolean = false,
 ) {
     public val visibleGroups: List<SessionGroupSummary>? =
         if (showArchivedDirectories) groups else groups?.filter { it.hasUnarchived }
 
     public fun includesArchived(group: SessionGroupSummary): Boolean =
-        if (group.hasUnarchived) group.cwd in showArchivedGroups else showArchivedDirectories
+        if (group.hasUnarchived) group.key in showArchivedGroups else showArchivedDirectories
+
+    public fun isExpanded(key: SessionGroupKey, focus: SessionGroupFocus?): Boolean =
+        manualExpansion[key]
+            ?: ((focus != null && focus.key == key) || visibleGroups.orEmpty().take(2).any { it.key == key })
 
     public fun isExpanded(cwd: String?, focus: SessionGroupFocus?): Boolean =
-        manualExpansion[cwd]
-            ?: ((focus != null && focus.cwd == cwd) || visibleGroups.orEmpty().take(2).any { it.cwd == cwd })
+        isExpanded(SessionGroupKey(cwd = cwd), focus)
 
-    public fun visibleEntries(cwd: String?): List<SessionCatalogEntry> {
-        val group = visibleGroups?.firstOrNull { it.cwd == cwd } ?: return emptyList()
-        val entries = pages[cwd]?.entries.orEmpty()
+    public fun visibleEntries(key: SessionGroupKey): List<SessionCatalogEntry> {
+        val group = visibleGroups?.firstOrNull { it.key == key } ?: return emptyList()
+        val entries = pages[key]?.entries.orEmpty()
         val visible = if (includesArchived(group)) entries else entries.filterNot { it.archived }
-        return if (cwd in expandedLimitGroups) visible else visible.take(5)
+        return if (key in expandedLimitGroups) visible else visible.take(5)
     }
+
+    public fun visibleEntries(cwd: String?): List<SessionCatalogEntry> =
+        visibleEntries(SessionGroupKey(cwd = cwd))
 }

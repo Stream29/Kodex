@@ -7,6 +7,11 @@ import io.github.stream29.kodex.app.agent.contract.AgentViewModel
 import io.github.stream29.kodex.app.faketest.startFakeRpcFrontendFixture as startRpcFrontendFixture
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingReadMedia
 import io.github.stream29.kodex.cli.runtimeconfiguration.RuntimeConfigurationDropdowns
+import io.github.stream29.kodex.env.protocol.EnvironmentCapabilities
+import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
+import io.github.stream29.kodex.env.protocol.EnvironmentId
+import io.github.stream29.kodex.env.protocol.EnvironmentStatus
+import io.github.stream29.kodex.env.protocol.OsPlatform
 import io.github.stream29.kodex.rpc.models.AgentStateValue
 import io.github.stream29.kodex.tool.readmedia.ReadMediaToolArguments
 import kotlin.test.assertEquals
@@ -53,7 +58,10 @@ val agentRuntimeStatusBarTest by testSuite {
                         }
                         assertTrue("123t" in snapshot, snapshot)
                         assertEquals(
-                            agentRuntimeStatusBarRows(columns, state, running, settings, 123L),
+                            agentRuntimeStatusBarRows(
+                                columns, state, running, settings, 123L,
+                                agent.environmentId.value, agent.environment.value,
+                            ),
                             snapshot.lines().size,
                             snapshot,
                         )
@@ -71,6 +79,67 @@ val agentRuntimeStatusBarTest by testSuite {
                             awaitSnapshot()
                             assertEquals(before + 1, commands.size)
                             assertEquals(command, commands.last())
+                        }
+                    }
+                }
+            }
+        } finally { fixture.closeAndJoin() }
+    }
+
+    test("active Agent renders Online Offline and Revoked environment badges with exact row measurement parity") {
+        val fixture = startRpcFrontendFixture(this)
+        try {
+            val agent = requireNotNull(fixture.create().rootAgent.value)
+            val settings = agent.settings.value
+            for (status in listOf(EnvironmentStatus.Online, EnvironmentStatus.Offline, EnvironmentStatus.Revoked)) {
+                val descriptor = EnvironmentDescriptor(
+                    environmentId = EnvironmentId("macbook"),
+                    displayName = "MacBook Pro",
+                    osPlatform = OsPlatform.Macos,
+                    hostname = "mac.local",
+                    capabilities = EnvironmentCapabilities(emptySet()),
+                    status = status,
+                )
+                for (columns in listOf(40, 60, 80, 120)) {
+                    runMosaicTest {
+                        val snapshot = setContentAndSnapshot {
+                            io.github.stream29.kodex.app.ui.WithMosaicComponentRenderers {
+                                AgentRuntimeStatusContent(
+                                    viewModel = agent,
+                                    state = AgentStateValue.AssistantMessage,
+                                    running = false,
+                                    settings = settings,
+                                    tokenCount = 256L,
+                                    renderer = MosaicAgentStatusRenderer(columns, RuntimeConfigurationDropdowns.remember(agent)),
+                                    onBrowseWorkingDirectory = {},
+                                    onOpenSettings = {},
+                                    environmentId = "macbook",
+                                    environment = descriptor,
+                                )
+                            }
+                        }
+                        assertEquals(
+                            agentRuntimeStatusBarRows(
+                                columns = columns,
+                                state = AgentStateValue.AssistantMessage,
+                                running = false,
+                                settings = settings,
+                                tokenCount = 256L,
+                                environmentId = "macbook",
+                                environment = descriptor,
+                            ),
+                            snapshot.lines().size,
+                            "Row count parity failed for columns=$columns status=$status:\n$snapshot",
+                        )
+                        val expectedLabel = if (columns < 72) "env: macbook" else "env: MacBook Pro"
+                        assertTrue(expectedLabel in snapshot, snapshot)
+                        when (status) {
+                            EnvironmentStatus.Online -> {
+                                assertFalse("(offline)" in snapshot, snapshot)
+                                assertFalse("(revoked)" in snapshot, snapshot)
+                            }
+                            EnvironmentStatus.Offline -> assertTrue("(offline)" in snapshot, snapshot)
+                            EnvironmentStatus.Revoked -> assertTrue("(revoked)" in snapshot, snapshot)
                         }
                     }
                 }

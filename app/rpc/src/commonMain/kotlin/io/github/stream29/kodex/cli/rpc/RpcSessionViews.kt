@@ -11,6 +11,8 @@ import io.github.stream29.kodex.app.session.contract.AgentTabViewModel
 import io.github.stream29.kodex.app.session.contract.PersistedSessionLifecycleState
 import io.github.stream29.kodex.app.session.contract.PersistedSessionViewModel
 import io.github.stream29.kodex.app.session.contract.PersistedSessionViewModelRegistry
+import io.github.stream29.kodex.env.protocol.BuiltInLocalEnvironmentIdValue
+import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.openai.ModelInfo
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.ReasoningEffort
@@ -56,6 +58,7 @@ public actual class RpcSessionViews actual constructor(
     private val models: StateFlow<List<ModelInfo>>,
     private val reportUnhandledError: (Throwable) -> Unit,
     private val connectionAvailable: () -> Boolean,
+    public actual val environments: StateFlow<List<EnvironmentDescriptor>>,
 ) : PersistedSessionViewModelRegistry, AutoCloseable {
     private val owner = SupervisorJob(scope.coroutineContext[Job])
     private val localScope = CoroutineScope(scope.coroutineContext + owner)
@@ -129,7 +132,7 @@ public actual class RpcSessionViews actual constructor(
     }
 
     private fun newTab(isRoot: Boolean, agentId: AgentId, unarchive: Boolean) =
-        RpcAgentTab(isRoot, agentId, unarchive, services, localScope, models, reportUnhandledError, connectionAvailable)
+        RpcAgentTab(isRoot, agentId, unarchive, services, localScope, models, environments, reportUnhandledError, connectionAvailable)
 
     actual override suspend fun releaseAgent(target: AgentTabViewModel) {
         when (target) {
@@ -213,6 +216,7 @@ internal class RpcAgentTab(
     private val services: RpcServices,
     scope: CoroutineScope,
     private val models: StateFlow<List<ModelInfo>>,
+    private val environments: StateFlow<List<EnvironmentDescriptor>>,
     private val reportUnhandledError: (Throwable) -> Unit,
     private val connectionAvailable: () -> Boolean,
 ) : AgentTabViewModel {
@@ -225,6 +229,8 @@ internal class RpcAgentTab(
     val status: StateFlow<SessionViewStatus> = mutableStatus.asStateFlow()
     private val mutableAgent = MutableStateFlow<AgentViewModel?>(null)
     override val agent: StateFlow<AgentViewModel?> = mutableAgent.asStateFlow()
+    private val mutableEnvironmentId = MutableStateFlow(BuiltInLocalEnvironmentIdValue)
+    override val environmentId: StateFlow<String> = mutableEnvironmentId.asStateFlow()
     // Last-known read cache: recovery can withdraw the Agent/binding before publishing
     // the replacement. It must not blank the tab name or become a writable second truth.
     private val mutableSettings = MutableStateFlow(KodexAgentSettings(model = OpenAiModelId("placeholder")))
@@ -282,6 +288,16 @@ internal class RpcAgentTab(
                 }
                 owner.ensureActive()
                 bindingJob.ensureActive()
+                if (isRoot) {
+                    val resolvedEnv = try {
+                        services.global.getSessionEnvironmentId(agentId).trim().ifEmpty { BuiltInLocalEnvironmentIdValue }
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: Throwable) {
+                        mutableEnvironmentId.value
+                    }
+                    mutableEnvironmentId.value = resolvedEnv
+                }
                 mutableSettings.value = next.settings.value
                 bindingScope.launch(start = CoroutineStart.UNDISPATCHED) {
                     next.settings.collect { mutableSettings.value = it }
@@ -292,6 +308,8 @@ internal class RpcAgentTab(
                     bindingScope,
                     models,
                     reportUnhandledError,
+                    mutableEnvironmentId,
+                    environments,
                 )
                 owner.ensureActive()
                 mutableAgent.value = nextAgent
@@ -406,6 +424,7 @@ public actual class RpcSessionView internal constructor(
     public actual val status: StateFlow<SessionViewStatus> = tab.status
     actual override val rootAgent: StateFlow<AgentViewModel?> = tab.agent
     actual override val settings: StateFlow<KodexAgentSettings> = tab.settings
+    actual override val environmentId: StateFlow<String> = tab.environmentId
     actual override val name: StateFlow<String> = tab.name
     actual override val lifecycle: StateFlow<PersistedSessionLifecycleState> = tab.lifecycle
     actual override val agent: StateFlow<AgentViewModel?> get() = rootAgent

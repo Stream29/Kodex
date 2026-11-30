@@ -2,7 +2,10 @@ package io.github.stream29.kodex.cli.sessioncatalog
 
 import androidx.compose.runtime.Composable
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionCatalogEntry
+import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupKey
 import io.github.stream29.kodex.app.sessiondelete.contract.SessionDeleteViewModel
+import io.github.stream29.kodex.env.protocol.BuiltInLocalEnvironmentIdValue
+import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 
 /** Flat rows let both renderers virtualize the whole list, including a single large expanded group. */
 public sealed interface SessionGroupRow {
@@ -19,18 +22,41 @@ public sealed interface SessionGroupRow {
         public val showArchived: Boolean,
         public val hasRunning: Boolean,
         public val canToggleArchived: Boolean = true,
-    ) : SessionGroupRow
+        public val environmentId: String = BuiltInLocalEnvironmentIdValue,
+        public val environmentLabel: String? = null,
+        public val environmentStatus: EnvironmentStatus? = null,
+    ) : SessionGroupRow {
+        public val key: SessionGroupKey
+            get() = SessionGroupKey(environmentId = environmentId, cwd = cwd)
+    }
 
-    public data class LoadingEntries(public val cwd: String?) : SessionGroupRow
+    public data class LoadingEntries(
+        public val cwd: String?,
+        public val environmentId: String = BuiltInLocalEnvironmentIdValue,
+    ) : SessionGroupRow {
+        public val key: SessionGroupKey
+            get() = SessionGroupKey(environmentId = environmentId, cwd = cwd)
+    }
 
     public data class Entry(
         public val cwd: String?,
         public val entry: SessionCatalogEntry,
         public val selected: Boolean,
-    ) : SessionGroupRow
+        public val environmentId: String = BuiltInLocalEnvironmentIdValue,
+    ) : SessionGroupRow {
+        public val key: SessionGroupKey
+            get() = SessionGroupKey(environmentId = environmentId, cwd = cwd)
+    }
 
     /** Null [hiddenCount] denotes Show less, otherwise this is the exact omitted count. */
-    public data class Limit(public val cwd: String?, public val hiddenCount: Int?) : SessionGroupRow
+    public data class Limit(
+        public val cwd: String?,
+        public val hiddenCount: Int?,
+        public val environmentId: String = BuiltInLocalEnvironmentIdValue,
+    ) : SessionGroupRow {
+        public val key: SessionGroupKey
+            get() = SessionGroupKey(environmentId = environmentId, cwd = cwd)
+    }
 }
 
 public interface SessionGroupsRenderer {
@@ -41,10 +67,10 @@ public interface SessionGroupsRenderer {
         onToggleArchivedDirectories: () -> Unit,
         onRefresh: () -> Unit,
         onCollapse: () -> Unit,
-        onToggleGroup: (String?) -> Unit,
-        onNewInGroup: (String?) -> Unit,
-        onToggleArchived: (String?) -> Unit,
-        onToggleLimit: (String?) -> Unit,
+        onToggleGroup: (SessionGroupKey) -> Unit,
+        onNewInGroup: (SessionGroupKey) -> Unit,
+        onToggleArchived: (SessionGroupKey) -> Unit,
+        onToggleLimit: (SessionGroupKey) -> Unit,
         onOpen: (SessionGroupRow.Entry) -> Unit,
         onContextMenu: (SessionGroupRow.Entry, SessionCatalogMenuOrigin) -> Unit,
     )

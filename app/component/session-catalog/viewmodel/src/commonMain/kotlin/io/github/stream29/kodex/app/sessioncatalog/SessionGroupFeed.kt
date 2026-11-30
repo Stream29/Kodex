@@ -1,9 +1,12 @@
 package io.github.stream29.kodex.app.sessioncatalog
 
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupFocus
+import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupKey
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupReads
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupSummary
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupsState
+import io.github.stream29.kodex.app.sessioncatalog.contract.key
+import io.github.stream29.kodex.env.protocol.BuiltInLocalEnvironmentIdValue
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
@@ -38,40 +41,43 @@ internal class SessionGroupFeed(private val reads: SessionGroupReads) {
     fun toggleArchivedDirectories() =
         mutableState.update { it.copy(showArchivedDirectories = !it.showArchivedDirectories) }
 
-    fun toggleGroup(cwd: String?, focus: SessionGroupFocus?) = mutableState.update { state ->
-        if (state.visibleGroups.orEmpty().none { it.cwd == cwd }) state
-        else state.copy(manualExpansion = state.manualExpansion + (cwd to !state.isExpanded(cwd, focus)))
+    fun toggleGroup(key: SessionGroupKey, focus: SessionGroupFocus?) = mutableState.update { state ->
+        if (state.visibleGroups.orEmpty().none { it.key == key }) state
+        else state.copy(manualExpansion = state.manualExpansion + (key to !state.isExpanded(key, focus)))
     }
 
-    fun toggleArchived(cwd: String?) = mutableState.update { state ->
-        if (state.visibleGroups.orEmpty().none { it.cwd == cwd && it.hasUnarchived }) state
-        else state.copy(showArchivedGroups = state.showArchivedGroups.toggled(cwd))
+    fun toggleArchived(key: SessionGroupKey) = mutableState.update { state ->
+        if (state.visibleGroups.orEmpty().none { it.key == key && it.hasUnarchived }) state
+        else state.copy(showArchivedGroups = state.showArchivedGroups.toggled(key))
     }
 
-    fun toggleLimit(cwd: String?) = mutableState.update { state ->
-        if (state.visibleGroups.orEmpty().none { it.cwd == cwd }) state
-        else state.copy(expandedLimitGroups = state.expandedLimitGroups.toggled(cwd))
+    fun toggleLimit(key: SessionGroupKey) = mutableState.update { state ->
+        if (state.visibleGroups.orEmpty().none { it.key == key }) state
+        else state.copy(expandedLimitGroups = state.expandedLimitGroups.toggled(key))
     }
 
     suspend fun observe(focus: Flow<SessionGroupFocus?>, onFailure: (Throwable) -> Unit): Unit =
         mounted.withLock {
             coroutineScope {
                 launch { observeSummaries(onFailure) }
-                val jobs = mutableMapOf<String?, Job>()
+                val jobs = mutableMapOf<SessionGroupKey, Job>()
                 val expansion = state.distinctUntilChanged { old, new ->
                     old.groups === new.groups && old.manualExpansion === new.manualExpansion &&
                         old.showArchivedDirectories == new.showArchivedDirectories
                 }
                 combine(expansion, focus) { state, focused ->
-                    state.visibleGroups.orEmpty().filter { state.isExpanded(it.cwd, focused) }.map { it.cwd }.toSet()
+                    state.visibleGroups.orEmpty()
+                        .filter { state.isExpanded(it.key, focused) }
+                        .map { it.key }
+                        .toSet()
                 }.distinctUntilChanged().collect { expanded ->
                     // Retained pages can outlive their jobs, and focus can change between mounts.
-                    (jobs.keys + state.value.pages.keys - expanded).forEach { cwd ->
-                        jobs.remove(cwd)?.cancelAndJoin()
-                        mutableState.update { it.copy(pages = it.pages - cwd) }
+                    (jobs.keys + state.value.pages.keys - expanded).forEach { key ->
+                        jobs.remove(key)?.cancelAndJoin()
+                        mutableState.update { it.copy(pages = it.pages - key) }
                     }
-                    for (cwd in expanded) {
-                        if (cwd !in jobs) jobs[cwd] = launch { observePage(cwd, onFailure) }
+                    for (key in expanded) {
+                        if (key !in jobs) jobs[key] = launch { observePage(key, onFailure) }
                     }
                 }
             }
@@ -88,19 +94,22 @@ internal class SessionGroupFeed(private val reads: SessionGroupReads) {
         }
     }
 
-    private suspend fun observePage(cwd: String?, onFailure: (Throwable) -> Unit): Unit = coroutineScope {
-        val invalidations = invalidations({ reads.getSessionGroupNonceFlow(cwd) }, onFailure)
-        state.map { it.pageQuery(cwd) }.distinctUntilChanged().collectLatest { query ->
+    private suspend fun observePage(key: SessionGroupKey, onFailure: (Throwable) -> Unit): Unit = coroutineScope {
+        val invalidations = invalidations(
+            { reads.getSessionGroupNonceFlow(key.cwd, key.environmentId) },
+            onFailure,
+        )
+        state.map { it.pageQuery(key) }.distinctUntilChanged().collectLatest { query ->
             if (query == null) return@collectLatest
             // Only a change in query parameters cancels a read. A burst of nonces
             // conflates to one follow-up read rather than starving an ongoing read.
             invalidations.conflate().collect {
                 report(onFailure) {
-                    val page = reads.listSessionsInGroup(cwd, query.includeArchived, query.limit)
-                    check(page.cwd == cwd) { "The catalog returned a page for a different group." }
+                    val page = reads.listSessionsInGroup(key.cwd, query.includeArchived, query.limit, key.environmentId)
+                    check(page.key == key) { "The catalog returned a page for a different group." }
                     currentCoroutineContext().ensureActive()
                     mutableState.update { state ->
-                        if (state.pageQuery(cwd) == query) state.copy(pages = state.pages + (cwd to page))
+                        if (state.pageQuery(key) == query) state.copy(pages = state.pages + (key to page))
                         else state
                     }
                 }
@@ -133,13 +142,15 @@ internal class SessionGroupFeed(private val reads: SessionGroupReads) {
 private data class Invalidation(val nonce: Long?, val refreshEpoch: Long)
 private data class PageQuery(val includeArchived: Boolean, val limit: Int?)
 
-private fun SessionGroupsState.pageQuery(cwd: String?) =
-    visibleGroups?.firstOrNull { it.cwd == cwd }?.let { group ->
-        PageQuery(includesArchived(group), if (cwd in expandedLimitGroups) null else 5)
+private fun SessionGroupsState.pageQuery(key: SessionGroupKey) =
+    visibleGroups?.firstOrNull { it.key == key }?.let { group ->
+        PageQuery(includesArchived(group), if (key in expandedLimitGroups) null else 5)
     }
 
 private fun <T> Set<T>.toggled(value: T): Set<T> = if (value in this) this - value else this + value
 
 private val GroupOrder = compareBy<SessionGroupSummary> { it.cwd == null }
     .thenByDescending { it.latestUpdatedAt }
+    .thenBy { it.environmentId != BuiltInLocalEnvironmentIdValue }
+    .thenBy { it.environmentId }
     .thenBy { it.cwd }

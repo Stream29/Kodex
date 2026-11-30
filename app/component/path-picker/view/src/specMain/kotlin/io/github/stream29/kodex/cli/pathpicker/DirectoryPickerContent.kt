@@ -23,6 +23,8 @@ public data class DirectoryPickerPresentation(
     public val rows: List<DirectoryPickerRow>,
     public val selectLabel: String,
     public val cancelLabel: String,
+    public val environmentId: String = "local",
+    public val environmentLabel: String? = null,
 )
 
 /** Owns list geometry, selection/focus, filter input and modal mounting, not the browser capability. */
@@ -43,4 +45,5 @@ public expect fun DirectoryPickerContent(
     onDismissRequest: () -> Unit,
     onDirectorySelected: (Path) -> Unit,
     closeOnDispose: Boolean = true,
+    environmentLabel: String? = viewModel.environmentLabel,
 ): Unit

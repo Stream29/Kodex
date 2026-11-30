@@ -4,15 +4,20 @@ import androidx.compose.runtime.Composable
 import io.github.stream29.kodex.app.application.contract.SidebarSettingsViewModel
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationViewModel
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
+import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 
 @Composable
 public actual fun ApplicationDraftStatusContent(
     settings: KodexAgentSettings, runtimeConfiguration: RuntimeConfigurationViewModel,
     renderer: AgentStatusRenderer, onBrowseWorkingDirectory: () -> Unit, onOpenSettings: () -> Unit,
+    selectedEnvironmentId: String,
+    environments: List<EnvironmentDescriptor>,
+    onSelectEnvironment: (String) -> Unit,
 ) {
     renderer.Frame(
         regular = {
             renderer.Configuration(runtimeConfiguration)
+            renderer.EnvironmentSelector(selectedEnvironmentId, environments, onSelectEnvironment)
             renderer.Directory(settings.cwd, onBrowseWorkingDirectory)
         },
         settings = { renderer.Settings(onOpenSettings) },

@@ -1,11 +1,24 @@
 package io.github.stream29.kodex.app.sessioncatalog.contract
 
+import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
 
-/** The exact directory and persisted row captured when the action was requested. */
-public data class SessionGroupTarget(public val cwd: String?, public val entry: SessionCatalogEntry)
+/** The exact `(environmentId, cwd)` group and persisted row captured when the action was requested. */
+public data class SessionGroupTarget(
+    public val key: SessionGroupKey,
+    public val entry: SessionCatalogEntry,
+) {
+    public constructor(cwd: String?, entry: SessionCatalogEntry) :
+        this(SessionGroupKey(cwd = cwd), entry)
+
+    public val cwd: String?
+        get() = key.cwd
+
+    public val environmentId: String
+        get() = key.environmentId
+}
 
 /** Application navigation and existing Session management commands. */
 public interface SessionGroupActions {
@@ -18,14 +31,22 @@ public interface SessionGroupActions {
 /** Application-owned; observing one mounted panel is the only source of group subscriptions. */
 public interface SessionGroupsViewModel : AutoCloseable {
     public val state: StateFlow<SessionGroupsState>
+    public val environments: StateFlow<List<EnvironmentDescriptor>>
+        get() = defaultSessionCatalogEnvironmentsState()
     public val deleteTarget: StateFlow<SessionCatalogDeleteHandle?>
     public suspend fun observeGroups(focus: Flow<SessionGroupFocus?>, onFailure: (Throwable) -> Unit)
     public fun refresh()
     /** Show or hide archive-only groups without changing the per-group archive filters. */
     public fun toggleArchivedDirectories()
-    public fun toggleGroup(cwd: String?, focus: SessionGroupFocus?)
-    public fun toggleArchived(cwd: String?)
-    public fun toggleLimit(cwd: String?)
+    public fun toggleGroup(key: SessionGroupKey, focus: SessionGroupFocus?)
+    public fun toggleGroup(cwd: String?, focus: SessionGroupFocus?): Unit =
+        toggleGroup(SessionGroupKey(cwd = cwd), focus)
+    public fun toggleArchived(key: SessionGroupKey)
+    public fun toggleArchived(cwd: String?): Unit =
+        toggleArchived(SessionGroupKey(cwd = cwd))
+    public fun toggleLimit(key: SessionGroupKey)
+    public fun toggleLimit(cwd: String?): Unit =
+        toggleLimit(SessionGroupKey(cwd = cwd))
     public suspend fun requestOpen(target: SessionGroupTarget)
     public suspend fun requestRename(target: SessionGroupTarget)
     public suspend fun requestArchive(target: SessionGroupTarget)

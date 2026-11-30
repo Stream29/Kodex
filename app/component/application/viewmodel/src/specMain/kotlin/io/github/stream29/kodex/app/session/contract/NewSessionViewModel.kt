@@ -2,30 +2,57 @@ package io.github.stream29.kodex.app.session.contract
 
 import io.github.stream29.kodex.app.agent.contract.AgentSettingsViewModel
 import io.github.stream29.kodex.app.agent.contract.ComposerViewModel
+import io.github.stream29.kodex.app.agent.contract.defaultAgentEnvironmentIdState
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationViewModel
+import io.github.stream29.kodex.app.sessioncatalog.contract.defaultSessionCatalogEnvironmentsState
+import io.github.stream29.kodex.env.protocol.BuiltInLocalEnvironmentIdValue
+import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.io.files.Path
 
 /**
  * Application-owned, reusable New Session surface, independent of persisted tabs.
  *
- * Only Composer and working directory are local drafts. The four model configuration fields
- * read and edit the shared backend New Session defaults; settings is their read-only projection
- * with the local directory. Selecting another surface or unmounting the renderer closes nothing.
- * The Application closes this child at shutdown, without closing borrowed global/session services.
+ * Only Composer, selected execution environment, and working directory are local drafts. The four
+ * model configuration fields read and edit the shared backend New Session defaults; settings is
+ * their read-only projection with the local directory. Selecting another surface or unmounting the
+ * renderer closes nothing. The Application closes this child at shutdown, without closing borrowed
+ * global/session services.
  */
 public interface NewSessionViewModel : AgentSettingsViewModel, AutoCloseable {
     public val composer: ComposerViewModel
     /** Stable configuration child, owned by this singleton rather than its renderer. */
     public val runtimeConfiguration: RuntimeConfigurationViewModel
+    /** Currently selected execution environment identifier for this draft (defaults to `"local"`). */
+    public val environmentId: StateFlow<String>
+        get() = defaultAgentEnvironmentIdState()
+    /** Live inventory of execution environments from the connected Backend. */
+    public val environments: StateFlow<List<EnvironmentDescriptor>>
+        get() = defaultSessionCatalogEnvironmentsState()
+
+    /**
+     * Switches the draft's selected execution environment to [environmentId] and resolves that
+     * environment's home/default directory when changing away from the previous environment.
+     */
+    public suspend fun selectEnvironment(environmentId: String): Unit = Unit
+
+    /**
+     * Atomically updates both [environmentId] and [workingDirectory] for this draft without
+     * overwriting [workingDirectory] with the target environment's home directory.
+     */
+    public suspend fun updateEnvironmentAndDirectory(environmentId: String, workingDirectory: Path): Unit {
+        updateWorkingDirectory(workingDirectory)
+    }
 
     /**
      * Admits the exact Composer revision, creates/opens a Session, appends the unmodified text
      * and admits its resume. Empty (length zero), stale and in-flight duplicate calls return null
      * without queueing another creation. Nonzero whitespace is valid input.
      *
-     * Success clears only the consumed revision and resets only an unedited working directory.
-     * This child remains usable for another creation. Later edits are never consumed by an old
-     * callback. Failure propagates, without replay, compensation, deletion or forced navigation.
+     * Success clears only the consumed revision and resets only an unedited working directory
+     * and environment selection. This child remains usable for another creation. Later edits are
+     * never consumed by an old callback. Failure propagates, without replay, compensation,
+     * deletion or forced navigation.
      *
      * The host must call this from its surviving frontend command owner, not a renderer Job.
      * Cancelling a renderer's wait must not cancel that accepted command or lose its error outlet.
@@ -40,9 +67,10 @@ public interface NewSessionViewModel : AgentSettingsViewModel, AutoCloseable {
     public suspend fun submit(expectedRevision: Long): PersistedSessionViewModel?
 }
 
-/** The CLI startup directory, restored after each successfully consumed directory draft. */
+/** The CLI startup directory and environment, restored after each successfully consumed draft. */
 public data class NewSessionViewModelArguments(
     public val initialWorkingDirectory: Path,
+    public val initialEnvironmentId: String = BuiltInLocalEnvironmentIdValue,
 )
 
 /** Creates stable Composer/configuration children without allocating backend storage. */

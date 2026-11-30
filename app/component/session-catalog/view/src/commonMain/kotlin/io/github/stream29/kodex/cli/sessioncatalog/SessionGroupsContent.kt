@@ -2,17 +2,27 @@ package io.github.stream29.kodex.cli.sessioncatalog
 
 import androidx.compose.runtime.*
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupFocus
+import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupKey
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupTarget
+import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupsState
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupsViewModel
+import io.github.stream29.kodex.app.sessioncatalog.contract.key
+import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
+
+public actual fun sessionGroupRows(
+    state: SessionGroupsState,
+    focus: SessionGroupFocus?,
+    environments: List<EnvironmentDescriptor>,
+): List<SessionGroupRow> = state.rows(focus, environments)
 
 @Composable
 public actual fun SessionGroupsContent(
     viewModel: SessionGroupsViewModel,
     focus: SessionGroupFocus?,
     renderer: SessionGroupsRenderer,
-    onNewInGroup: suspend (String?) -> Unit,
+    onNewInGroup: suspend (SessionGroupKey) -> Unit,
     onCollapse: () -> Unit,
     onFailure: (Throwable) -> Unit,
 ) {
@@ -22,6 +32,7 @@ public actual fun SessionGroupsContent(
         val failure = rememberUpdatedState(onFailure)
         val requestNew = rememberUpdatedState(onNewInGroup)
         val state by viewModel.state.collectAsState()
+        val environments by viewModel.environments.collectAsState()
         val delete by viewModel.deleteTarget.collectAsState()
         var menu by remember { mutableStateOf<SessionGroupMenu?>(null) }
         LaunchedEffect(viewModel) {
@@ -42,18 +53,20 @@ public actual fun SessionGroupsContent(
             }
         }
         fun contains(row: SessionGroupRow.Entry): Boolean = viewModel.state.value.let {
-            it.isExpanded(row.cwd, focused.value) && row.entry in it.visibleEntries(row.cwd)
+            it.isExpanded(row.key, focused.value) && row.entry in it.visibleEntries(row.key)
         }
         renderer.Panel(
-            rows = remember(state, focus) { state.rows(focus) },
+            rows = remember(state, focus, environments) { state.rows(focus, environments) },
             showArchivedDirectories = state.showArchivedDirectories,
             onToggleArchivedDirectories = viewModel::toggleArchivedDirectories,
             onRefresh = viewModel::refresh,
             onCollapse = onCollapse,
             onToggleGroup = { viewModel.toggleGroup(it, focused.value) },
-            onNewInGroup = { cwd ->
+            onNewInGroup = { groupKey ->
                 runCommand {
-                    if (viewModel.state.value.visibleGroups.orEmpty().any { it.cwd == cwd }) requestNew.value(cwd)
+                    if (viewModel.state.value.visibleGroups.orEmpty().any { it.key == groupKey }) {
+                        requestNew.value(groupKey)
+                    }
                 }
             },
             onToggleArchived = viewModel::toggleArchived,
@@ -71,8 +84,8 @@ public actual fun SessionGroupsContent(
             },
         )
         menu?.let { captured ->
-            val valid = state.isExpanded(captured.row.cwd, focus) &&
-                captured.row.entry in state.visibleEntries(captured.row.cwd) && captured.origin.isPlaced
+            val valid = state.isExpanded(captured.row.key, focus) &&
+                captured.row.entry in state.visibleEntries(captured.row.key) && captured.origin.isPlaced
             fun dismiss() { if (menu === captured) menu = null }
             LaunchedEffect(captured, valid) { if (!valid) dismiss() }
             if (valid) {
@@ -96,4 +109,4 @@ public actual fun SessionGroupsContent(
 
 private class SessionGroupMenu(val row: SessionGroupRow.Entry, val origin: SessionCatalogMenuOrigin)
 
-private fun SessionGroupRow.Entry.target() = SessionGroupTarget(cwd, entry)
+private fun SessionGroupRow.Entry.target() = SessionGroupTarget(key, entry)

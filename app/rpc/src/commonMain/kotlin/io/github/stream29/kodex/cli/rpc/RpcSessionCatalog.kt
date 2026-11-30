@@ -8,7 +8,9 @@ import io.github.stream29.kodex.app.sessioncatalog.contract.SessionCatalogEntry
 import io.github.stream29.kodex.app.application.contract.ApplicationSessionCatalog
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
+import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.rpc.contract.GlobalRpc
+import kotlinx.coroutines.flow.StateFlow
 
 public actual class RpcSessionCatalogDependencies actual constructor(
     private val global: GlobalRpc,
@@ -28,13 +30,20 @@ public actual class RpcSessionCatalogDependencies actual constructor(
 }
 
 internal class RpcApplicationSessionCatalog(
-    private val services: RpcServices, private val views: RpcSessionViews,
+    private val services: RpcServices,
+    private val views: RpcSessionViews,
+    override val environments: StateFlow<List<EnvironmentDescriptor>> = views.environments,
 ) : ApplicationSessionCatalog {
     override fun getSessionGroupsNonceFlow() = services.global.getSessionGroupsNonceFlow()
     override suspend fun listSessionGroups() = services.global.listSessionGroups()
-    override fun getSessionGroupNonceFlow(cwd: String?) = services.global.getSessionGroupNonceFlow(cwd)
-    override suspend fun listSessionsInGroup(cwd: String?, includeArchived: Boolean, limit: Int?) =
-        services.global.listSessionsInGroup(cwd, includeArchived, limit)
+    override fun getSessionGroupNonceFlow(cwd: String?, environmentId: String) =
+        services.global.getSessionGroupNonceFlow(cwd, environmentId)
+    override suspend fun listSessionsInGroup(
+        cwd: String?,
+        includeArchived: Boolean,
+        limit: Int?,
+        environmentId: String,
+    ) = services.global.listSessionsInGroup(cwd, includeArchived, limit, environmentId)
 
     override suspend fun isCurrentRoot(entry: SessionCatalogEntry): Boolean =
         services.global.isRootAgent(entry.rootAgentId)

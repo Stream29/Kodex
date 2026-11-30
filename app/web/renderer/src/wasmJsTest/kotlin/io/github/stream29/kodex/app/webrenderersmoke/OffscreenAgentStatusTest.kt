@@ -2,6 +2,9 @@ package io.github.stream29.kodex.app.webrenderersmoke
 
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.width
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.darkColorScheme
+import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.key.Key
@@ -16,6 +19,11 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingReadMed
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationViewModel
 import io.github.stream29.kodex.app.ui.compose.*
 import io.github.stream29.kodex.cli.app.*
+import io.github.stream29.kodex.env.protocol.EnvironmentCapabilities
+import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
+import io.github.stream29.kodex.env.protocol.EnvironmentId
+import io.github.stream29.kodex.env.protocol.EnvironmentStatus
+import io.github.stream29.kodex.env.protocol.OsPlatform
 import io.github.stream29.kodex.rpc.models.AgentStateValue
 import io.github.stream29.kodex.tool.readmedia.ReadMediaToolArguments
 import kotlinx.io.files.Path
@@ -199,6 +207,55 @@ val offscreenAgentStatusTest by testSuite {
                 assertTrue(scene.hasDescription("Scroll to latest"))
                 showLatest = false
                 scene.settle { !scene.hasDescription("Scroll to latest") }
+            } finally { scene.close() }
+        } }
+    }
+
+    for (dark in listOf(false, true)) {
+        test("active Agent renders bound environment status pill across Online Offline and Revoked dark=$dark") { runtimeScene { _, child, _ ->
+            val agent = StatusTestAgent(child)
+            var status by mutableStateOf(EnvironmentStatus.Online)
+            val scene = OffscreenScene.create(width = 900, height = 160) {
+                MaterialTheme(colorScheme = if (dark) darkColorScheme() else lightColorScheme()) {
+                    AgentRuntimeStatusContent(
+                        viewModel = agent,
+                        state = AgentStateValue.AssistantMessage,
+                        running = false,
+                        settings = KodexAgentSettings(model = child.state.value.configuration.model, cwd = Path("/workspace/app")),
+                        tokenCount = 42L,
+                        renderer = rememberComposeAgentStatusRenderer(),
+                        onBrowseWorkingDirectory = {},
+                        onOpenSettings = {},
+                        environmentId = "macbook",
+                        environment = EnvironmentDescriptor(
+                            environmentId = EnvironmentId("macbook"),
+                            displayName = "MacBook Pro",
+                            osPlatform = OsPlatform.Macos,
+                            hostname = "macbook.local",
+                            capabilities = EnvironmentCapabilities(emptySet()),
+                            status = status,
+                        ),
+                    )
+                }
+            }
+            try {
+                scene.settle {
+                    scene.hasText("env: MacBook Pro") &&
+                        scene.hasDescription("Environment: MacBook Pro (Online)")
+                }
+                val onlineRaster = scene.frame()
+                status = EnvironmentStatus.Offline
+                scene.settle {
+                    scene.hasText("env: MacBook Pro · Offline") &&
+                        scene.hasDescription("Environment: MacBook Pro (Offline)")
+                }
+                val offlineRaster = scene.frame()
+                assertFalse(onlineRaster.contentEquals(offlineRaster), "Offline environment badge must change visible rendering")
+                status = EnvironmentStatus.Revoked
+                scene.settle {
+                    scene.hasText("env: MacBook Pro · Revoked") &&
+                        scene.hasDescription("Environment: MacBook Pro (Revoked)")
+                }
             } finally { scene.close() }
         } }
     }

@@ -17,6 +17,12 @@ import com.jakewharton.mosaic.testing.runMosaicTest
 import com.jakewharton.mosaic.ui.Row
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.cli.components.TuiPopupHost
+import io.github.stream29.kodex.env.protocol.EnvironmentCapabilities
+import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
+import io.github.stream29.kodex.env.protocol.EnvironmentId
+import io.github.stream29.kodex.env.protocol.EnvironmentStatus
+import io.github.stream29.kodex.env.protocol.OsPlatform
+import io.github.stream29.kodex.env.protocol.createBuiltInLocalEnvironmentDescriptor
 import io.github.stream29.kodex.openai.ModelInfo
 import io.github.stream29.kodex.openai.ModelServiceTier
 import io.github.stream29.kodex.openai.OpenAiModelId
@@ -303,6 +309,109 @@ val newSessionStatusBarTest by testSuite {
                 try { awaitSnapshot(100.milliseconds) } catch (_: TimeoutCancellationException) { }
                 assertEquals(0, settingsClicks)
                 assertFalse(snapshot.lines().any { it.length > columns }, snapshot)
+            }
+        }
+    }
+
+    test("environmentSelectorOpensMenuSelectsRemoteEnvironmentAndPreservesRowMeasurementParity") {
+        val localEnv = createBuiltInLocalEnvironmentDescriptor(OsPlatform.Linux, "cloud-box")
+        val remoteMac = EnvironmentDescriptor(
+            environmentId = EnvironmentId("macbook"),
+            displayName = "MacBook Pro",
+            osPlatform = OsPlatform.Macos,
+            hostname = "mac.local",
+            capabilities = EnvironmentCapabilities(emptySet()),
+            status = EnvironmentStatus.Online,
+        )
+        val remoteOffline = EnvironmentDescriptor(
+            environmentId = EnvironmentId("xiaoxin"),
+            displayName = "Xiaoxin Ubuntu",
+            osPlatform = OsPlatform.Linux,
+            hostname = "xiaoxin.lan",
+            capabilities = EnvironmentCapabilities(emptySet()),
+            status = EnvironmentStatus.Offline,
+        )
+        val environments = listOf(localEnv, remoteMac, remoteOffline)
+        var selectedEnvId by mutableStateOf("local")
+        val selectedCalls = mutableListOf<String>()
+
+        runMosaicTest {
+            val settings = testSettings(Path("/workspace"))
+            val initial = setContentAndSnapshot {
+                io.github.stream29.kodex.app.ui.WithMosaicComponentRenderers {
+                    val dropdowns = RuntimeConfigurationDropdowns.remember(owner = Unit)
+                    TuiPopupHost(modifier = Modifier.width(100).height(12)) {
+                        NewSessionStatusBar(
+                            columns = 100,
+                            settings = settings,
+                            runtimeConfiguration = configurationViewModel(settings),
+                            dropdowns = dropdowns,
+                            onBrowseWorkingDirectory = {},
+                            onOpenSettings = {},
+                            selectedEnvironmentId = selectedEnvId,
+                            environments = environments,
+                            onSelectEnvironment = { envId ->
+                                selectedCalls += envId
+                                selectedEnvId = envId
+                            },
+                        )
+                        NewSessionEnvironmentMenu(
+                            selectedEnvironmentId = selectedEnvId,
+                            environments = environments,
+                            dropdowns = dropdowns,
+                            onSelectEnvironment = { envId ->
+                                selectedCalls += envId
+                                selectedEnvId = envId
+                            },
+                        )
+                    }
+                }
+            }
+            val triggerText = "[env: local (cloud-box)]"
+            assertTrue(triggerText in initial, initial)
+            val triggerRow = initial.lines().indexOfFirst { triggerText in it }
+            assertTrue(triggerRow >= 0, initial)
+            val triggerCol = initial.lines()[triggerRow].indexOf(triggerText) + 1
+
+            sendMouseEvent(MouseEvent(triggerCol, triggerRow, MouseEvent.Type.Press, MouseEvent.Button.Left))
+            awaitSnapshot()
+            sendMouseEvent(MouseEvent(triggerCol, triggerRow, MouseEvent.Type.Release))
+            val menu = awaitSnapshotContaining("MacBook Pro · macOS · mac.local · Online")
+            assertTrue("Xiaoxin Ubuntu · Linux · xiaoxin.lan · Offline" in menu, menu)
+
+            sendKeyEvent(KeyboardEvent(KeyboardEvent.Down))
+            sendKeyEvent(KeyboardEvent(codepoint = 13))
+            awaitSnapshotContaining("[env: MacBook Pro]")
+        }
+
+        assertEquals(listOf("macbook"), selectedCalls)
+        assertEquals("macbook", selectedEnvId)
+
+        // Verify newSessionStatusBarRows measurement parity across narrow and wide viewports & statuses
+        for (envId in listOf("local", "macbook", "xiaoxin")) {
+            for (columns in listOf(40, 60, 80, 120)) {
+                runMosaicTest {
+                    val settings = testSettings(Path("/Users/stream/proj"))
+                    val snapshot = setContentAndSnapshot {
+                        io.github.stream29.kodex.app.ui.WithMosaicComponentRenderers {
+                            NewSessionStatusBar(
+                                columns = columns,
+                                settings = settings,
+                                runtimeConfiguration = configurationViewModel(settings),
+                                dropdowns = RuntimeConfigurationDropdowns.remember(owner = columns),
+                                onBrowseWorkingDirectory = {},
+                                onOpenSettings = {},
+                                selectedEnvironmentId = envId,
+                                environments = environments,
+                            )
+                        }
+                    }
+                    assertEquals(
+                        newSessionStatusBarRows(columns, settings, envId, environments),
+                        snapshot.lines().size,
+                        "Row count parity failed for columns=$columns env=$envId:\n$snapshot",
+                    )
+                }
             }
         }
     }

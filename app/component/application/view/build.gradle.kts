@@ -14,6 +14,7 @@ kotlin {
             api(project(":app-component-composer-view"))
             api(project(":app-component-history-index-view"))
             api(project(":app-component-widgets"))
+            api(project(":env-control-protocol"))
             api(libs.kotlinx.datetime)
             api(compose.runtime)
         }

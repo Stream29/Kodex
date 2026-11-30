@@ -102,6 +102,14 @@ public interface ApplicationViewModel : AutoCloseable {
     /** Selects the existing draft and changes only its own working directory. */
     public suspend fun selectNewSessionInDirectory(cwd: Path): Unit
 
+    /** Selects the existing draft and changes its bound environment and working directory. */
+    public suspend fun selectNewSessionInDirectory(cwd: Path, environmentId: String): Unit =
+        selectNewSessionInDirectory(cwd)
+
+    /** Selects the existing draft and changes its bound environment, resolving its default directory. */
+    public suspend fun selectNewSessionInEnvironment(environmentId: String): Unit =
+        selectNewSession()
+
     /**
      * Closes one child handle without deleting persisted Session data.
      *

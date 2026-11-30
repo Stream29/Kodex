@@ -16,12 +16,16 @@ internal fun SessionCatalogEntry.sessionBrowserLabel(
     maximumColumns: Int,
     now: Instant = Clock.System.now(),
     runningFrame: String = RunningIndicatorFrames.first(),
+    showEnvironmentTag: Boolean = false,
 ): AnnotatedString {
     val label = name ?: "Session $rootAgentId"
     val title = if (running) runningFrame + label else label
-    val lastActivity = updatedAt?.relativeTimeFrom(now)
-        ?: return buildAnnotatedString { append(title.ellipsizeToTerminalWidth(maximumColumns)) }
-    val suffix = " $lastActivity"
+    val envPart = environmentId?.takeIf { showEnvironmentTag && it.isNotBlank() }?.let { " [$it]" }.orEmpty()
+    val timePart = updatedAt?.relativeTimeFrom(now)?.let { " $it" }.orEmpty()
+    val suffix = envPart + timePart
+    if (suffix.isEmpty()) {
+        return buildAnnotatedString { append(title.ellipsizeToTerminalWidth(maximumColumns)) }
+    }
     val titleColumns = maximumColumns - suffix.terminalCellWidth()
     val displayedTitle = if (titleColumns > 0) {
         title.ellipsizeToTerminalWidth(titleColumns)

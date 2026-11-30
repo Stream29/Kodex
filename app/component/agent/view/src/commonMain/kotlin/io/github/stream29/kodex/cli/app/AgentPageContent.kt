@@ -23,6 +23,8 @@ public actual fun AgentPageContent(
         val composer = viewModel.composer.state.collectAsState().value
         val duration = viewModel.history.activeTurnDuration.collectAsState().value
         val followsLatest = viewModel.history.followsLatest.collectAsState().value
+        val environmentId = viewModel.environmentId.collectAsState().value
+        val environment = viewModel.environment.collectAsState().value
         val inputs = AgentPageMeasureInputs(
             composer = composer,
             pendingSteer = pendingSteer,
@@ -31,6 +33,8 @@ public actual fun AgentPageContent(
             settings = settings,
             tokenCount = tokenCount,
             pendingToolPanelCount = if (pendingRequest != null) 1 else 0,
+            environmentId = environmentId,
+            environment = environment,
         )
         renderer.Frame(inputs) { slots ->
             slots.History(viewModel.history, viewModel.shellSessions, state.canEditHistory(running))
@@ -41,6 +45,8 @@ public actual fun AgentPageContent(
             AgentRuntimeStatusContent(
                 viewModel, state, running, settings, tokenCount, renderer.status,
                 onBrowseWorkingDirectory, onOpenSettings,
+                environmentId = environmentId,
+                environment = environment,
             )
         }
     }

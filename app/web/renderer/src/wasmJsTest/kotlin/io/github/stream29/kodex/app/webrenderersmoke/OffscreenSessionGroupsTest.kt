@@ -26,6 +26,7 @@ import androidx.compose.ui.state.ToggleableState
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionCatalogEntry
+import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupKey
 import io.github.stream29.kodex.app.sessiondelete.contract.SessionDeleteViewModel
 import io.github.stream29.kodex.app.sessiondelete.createSessionDeleteViewModel
 import io.github.stream29.kodex.app.ui.compose.ComposeToolWindowRail
@@ -35,6 +36,7 @@ import io.github.stream29.kodex.cli.sessioncatalog.SessionCatalogMenuOrigin
 import io.github.stream29.kodex.cli.sessioncatalog.SessionGroupRow
 import io.github.stream29.kodex.cli.settings.ToolWindowId
 import io.github.stream29.kodex.cli.settings.ToolWindowSide
+import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import kotlinx.datetime.TimeZone
 import kotlin.test.*
 import kotlin.time.Instant
@@ -128,10 +130,10 @@ val offscreenSessionGroupsTest by testSuite {
                 onToggleArchivedDirectories = { archivedDirectories = !archivedDirectories },
                 onRefresh = { events += "refresh" to null },
                 onCollapse = { events += "collapse" to null },
-                onToggleGroup = { if (it == path) expanded = !expanded },
-                onNewInGroup = { events += "new" to it },
-                onToggleArchived = { archived = if (it in archived) archived - it else archived + it },
-                onToggleLimit = { if (it == path) showAll = !showAll },
+                onToggleGroup = { if (it.cwd == path) expanded = !expanded },
+                onNewInGroup = { events += "new" to it.cwd },
+                onToggleArchived = { archived = if (it.cwd in archived) archived - it.cwd else archived + it.cwd },
+                onToggleLimit = { if (it.cwd == path) showAll = !showAll },
                 onOpen = { events += "open" to it.cwd },
                 onContextMenu = { _, _ -> error("Primary click must not open a context menu") },
             )
@@ -308,6 +310,88 @@ val offscreenSessionGroupsTest by testSuite {
                 scene.click("Cancel")
                 scene.settle { !scene.hasText("Delete Replacement?") }
                 assertEquals(expected, commands)
+            } finally { scene.close() }
+        }
+    }
+
+    test("identical cwd across local and macbook environments renders distinct non-merged groups and + targets") {
+        offscreenTest {
+            val sharedPath = "/workspace/app"
+            val createdInGroups = mutableListOf<SessionGroupKey>()
+            val toggledGroups = mutableListOf<SessionGroupKey>()
+            val rows = listOf(
+                SessionGroupRow.Header(
+                    cwd = sharedPath,
+                    title = "app",
+                    subtitle = "local (localhost)",
+                    expanded = true,
+                    showArchived = false,
+                    hasRunning = false,
+                    environmentId = "local",
+                    environmentLabel = "local (localhost)",
+                    environmentStatus = EnvironmentStatus.Online,
+                ),
+                SessionGroupRow.Entry(
+                    cwd = sharedPath,
+                    entry = SessionCatalogEntry(AgentId(101), "Local build", environmentId = "local"),
+                    selected = false,
+                    environmentId = "local",
+                ),
+                SessionGroupRow.Header(
+                    cwd = sharedPath,
+                    title = "app",
+                    subtitle = "MacBook Pro (offline)",
+                    expanded = true,
+                    showArchived = false,
+                    hasRunning = false,
+                    environmentId = "macbook",
+                    environmentLabel = "MacBook Pro",
+                    environmentStatus = EnvironmentStatus.Offline,
+                ),
+                SessionGroupRow.Entry(
+                    cwd = sharedPath,
+                    entry = SessionCatalogEntry(AgentId(202), "Mac iOS test", environmentId = "macbook"),
+                    selected = true,
+                    environmentId = "macbook",
+                ),
+            )
+            val scene = OffscreenScene.create(width = 280, height = 360) {
+                rememberComposeSessionGroupsRenderer().Panel(
+                    rows = rows,
+                    showArchivedDirectories = false,
+                    onToggleArchivedDirectories = {},
+                    onRefresh = {},
+                    onCollapse = {},
+                    onToggleGroup = { toggledGroups += it },
+                    onNewInGroup = { createdInGroups += it },
+                    onToggleArchived = {},
+                    onToggleLimit = {},
+                    onOpen = {},
+                    onContextMenu = { _, _ -> },
+                )
+            }
+            try {
+                scene.settle {
+                    scene.hasText("Local build") &&
+                        scene.hasText("Mac iOS test") &&
+                        scene.hasText("local (localhost)") &&
+                        scene.hasText("MacBook Pro (offline)")
+                }
+                assertEquals(
+                    "Expanded; Offline",
+                    scene.control("$sharedPath (MacBook Pro)").config.getOrNull(SemanticsProperties.StateDescription),
+                )
+                scene.clickDescription("New session in $sharedPath (local (localhost))")
+                scene.clickDescription("New session in $sharedPath (MacBook Pro)")
+                assertEquals(
+                    listOf(
+                        SessionGroupKey(environmentId = "local", cwd = sharedPath),
+                        SessionGroupKey(environmentId = "macbook", cwd = sharedPath),
+                    ),
+                    createdInGroups,
+                )
+                scene.clickDescription("$sharedPath (macbook)".let { "$sharedPath (MacBook Pro)" })
+                assertEquals(listOf(SessionGroupKey(environmentId = "macbook", cwd = sharedPath)), toggledGroups)
             } finally { scene.close() }
         }
     }

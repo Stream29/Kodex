@@ -8,17 +8,33 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.app.agent.contract.ComposerLifecycle
+import io.github.stream29.kodex.app.session.contract.NewSessionViewModelArguments
 import io.github.stream29.kodex.app.settings.contract.*
 import io.github.stream29.kodex.app.settings.createSessionSettingsViewModel
+import io.github.stream29.kodex.cli.newsession.DefaultNewSessionViewModelFactory
+import io.github.stream29.kodex.env.protocol.EnvironmentCapabilities
+import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
+import io.github.stream29.kodex.env.protocol.EnvironmentId
+import io.github.stream29.kodex.env.protocol.EnvironmentStatus
+import io.github.stream29.kodex.env.protocol.OsPlatform
+import io.github.stream29.kodex.env.protocol.createBuiltInLocalEnvironmentDescriptor
 import io.github.stream29.kodex.openai.*
+import io.github.stream29.kodex.rpc.client.RestoringRpcClient
+import io.github.stream29.kodex.rpc.contract.AgentRuntimeRpc
 import io.github.stream29.kodex.rpc.contract.GlobalRpc
+import io.github.stream29.kodex.rpc.inmemory.withInMemoryRpc
 import io.github.stream29.kodex.rpc.models.BackendSettings
+import io.github.stream29.kodex.rpc.models.DirectoryQuery
+import io.github.stream29.kodex.rpc.models.DirectoryQueryFailure
+import io.github.stream29.kodex.rpc.models.DirectoryValidationResult
 import io.github.stream29.kodex.utils.rpcexception.CacheNonceMismatch
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
+import kotlinx.io.files.Path
 import kotlinx.io.files.SystemTemporaryDirectory
 import kotlinx.rpc.RpcCall
 import kotlinx.rpc.RpcClient
+import kotlinx.rpc.registerService
 import kotlin.test.*
 import kotlin.time.Duration.Companion.seconds
 
@@ -408,6 +424,109 @@ val draftAndSettingsBoundaryTest by testSuite(compartment = { TestCompartment.Re
                 assertEquals("retained", draft.composer.state.value.text)
                 assertEquals(1, services.global.getSessionCatalog(true).size)
             } finally { command.cancelAndJoin(); draft.close() }
+        }
+    }
+    test("NewSessionViewModel resolves remote ~ via GlobalRpc tracks live EnvironmentDescriptor and revokes via RpcGlobalEditor") {
+        frontend {
+            val remoteMac = EnvironmentDescriptor(
+                environmentId = EnvironmentId("remote-mac"),
+                displayName = "Alice MacBook",
+                osPlatform = OsPlatform.Macos,
+                hostname = "alice-mbp",
+                capabilities = EnvironmentCapabilities(emptySet()),
+                status = EnvironmentStatus.Online,
+            )
+            val remoteOffline = EnvironmentDescriptor(
+                environmentId = EnvironmentId("remote-offline"),
+                displayName = "Offline Linux",
+                osPlatform = OsPlatform.Linux,
+                hostname = "linux-box",
+                capabilities = EnvironmentCapabilities(emptySet()),
+                status = EnvironmentStatus.Offline,
+            )
+            val envsFlow = MutableStateFlow(
+                listOf(createBuiltInLocalEnvironmentDescriptor(OsPlatform.Linux, "localhost"), remoteMac, remoteOffline),
+            )
+            val validateQueries = mutableListOf<DirectoryQuery>()
+            val createdEnvs = mutableMapOf<AgentId, Pair<Path, String>>()
+            val customGlobal = object : GlobalRpc by services.global {
+                override suspend fun getEnvironments(): List<EnvironmentDescriptor> = envsFlow.value
+                override fun getEnvironmentsFlow(): Flow<List<EnvironmentDescriptor>> = envsFlow.asStateFlow()
+                override suspend fun revokeEnvironment(environmentId: EnvironmentId): Boolean {
+                    if (environmentId.value == "local") return false
+                    envsFlow.update { list ->
+                        list.map { if (it.environmentId == environmentId) it.copy(status = EnvironmentStatus.Revoked) else it }
+                    }
+                    return true
+                }
+                override suspend fun validateDirectory(query: DirectoryQuery): DirectoryValidationResult {
+                    validateQueries += query
+                    return when (query.environmentId) {
+                        "remote-mac" -> DirectoryValidationResult.Directory("/Users/alice")
+                        "remote-offline" -> DirectoryValidationResult.Failure(DirectoryQueryFailure.FileSystem)
+                        else -> services.global.validateDirectory(query)
+                    }
+                }
+                override suspend fun createSession(cwd: Path, environmentId: String): AgentId =
+                    services.global.createSession(home, "local").also { id ->
+                        createdEnvs[id] = cwd to environmentId
+                    }
+                override suspend fun getSessionEnvironmentId(rootAgentId: AgentId): String =
+                    createdEnvs[rootAgentId]?.second ?: services.global.getSessionEnvironmentId(rootAgentId)
+            }
+            withInMemoryRpc(registerServices = {
+                registerService<GlobalRpc> { customGlobal }
+                registerService<AgentRuntimeRpc> { services.runtime }
+            }) { raw ->
+                val customServices = RpcServices(RestoringRpcClient(raw))
+                val customSettings = RpcGlobalSettings.open(customServices.global, this, 80)
+                val customViews = RpcSessionViews(
+                    this, customServices, customSettings.models, {}, environments = customSettings.environments,
+                )
+                val factory = DefaultNewSessionViewModelFactory(customViews, customViews, customSettings, this)
+                val vm = factory.create(NewSessionViewModelArguments(home))
+                val editor = RpcGlobalEditor(customSettings, customServices.global, this, home.toString())
+                try {
+                    assertEquals(3, vm.environments.value.size)
+
+                    // 1. Selecting online remote resolves "~" via validateDirectory(launchBaseDirectory = "")
+                    vm.selectEnvironment("remote-mac")
+                    assertEquals("remote-mac", vm.environmentId.value)
+                    assertEquals(DirectoryQuery("~", "", "remote-mac"), validateQueries.last())
+                    vm.settings.first { it.cwd == Path("/Users/alice") }
+
+                    // 2. Selecting offline remote falls back safely to Path("~")
+                    vm.selectEnvironment("remote-offline")
+                    assertEquals("remote-offline", vm.environmentId.value)
+                    assertEquals(DirectoryQuery("~", "", "remote-offline"), validateQueries.last())
+                    assertEquals(Path("~"), vm.settings.value.cwd)
+
+                    // 3. Switching back to local restores initialWorkingDirectory (home)
+                    vm.selectEnvironment("local")
+                    assertEquals("local", vm.environmentId.value)
+                    vm.settings.first { it.cwd == home }
+
+                    // 4. Switch to remote-mac again, submit, and verify persisted AgentViewModel tracks live EnvironmentDescriptor!
+                    vm.selectEnvironment("remote-mac")
+                    vm.settings.first { it.cwd == Path("/Users/alice") }
+                    val rev = vm.composer.update("hello remote mac")
+                    val session = assertNotNull(vm.submit(rev))
+                    assertEquals(Path("/Users/alice") to "remote-mac", createdEnvs[session.rootAgentId])
+                    assertEquals("remote-mac", session.environmentId.value)
+                    val agent = assertNotNull(session.rootAgent.value)
+                    assertEquals("remote-mac", agent.environmentId.value)
+                    agent.environment.first { it?.status == EnvironmentStatus.Online }
+
+                    // 5. Revoking via RpcGlobalEditor.environmentSettings transitions live AgentViewModel.environment to Revoked!
+                    editor.environmentSettings.revokeEnvironment(EnvironmentId("remote-mac"))
+                    agent.environment.first { it?.status == EnvironmentStatus.Revoked }
+                } finally {
+                    editor.close()
+                    vm.close()
+                    customViews.shutdown()
+                    customSettings.close()
+                }
+            }
         }
     }
 }

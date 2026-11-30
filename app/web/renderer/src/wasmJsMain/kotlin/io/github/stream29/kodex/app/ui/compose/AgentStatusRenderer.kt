@@ -2,7 +2,10 @@ package io.github.stream29.kodex.app.ui.compose
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -13,16 +16,25 @@ import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.layoutId
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationViewModel
+import io.github.stream29.kodex.cli.app.AgentEnvironmentStatus
 import io.github.stream29.kodex.cli.app.AgentHistorySeparatorRenderer
 import io.github.stream29.kodex.cli.app.AgentStatusRenderer
 import io.github.stream29.kodex.cli.runtimeconfiguration.RuntimeConfigurationMenu
 import io.github.stream29.kodex.cli.runtimeconfiguration.RuntimeConfigurationMenuContent
 import io.github.stream29.kodex.cli.runtimeconfiguration.RuntimeMenuEntry
+import io.github.stream29.kodex.env.protocol.BuiltInLocalEnvironmentIdValue
+import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
+import io.github.stream29.kodex.env.protocol.EnvironmentStatus
+import io.github.stream29.kodex.env.protocol.OsPlatform
 import kotlinx.coroutines.launch
 import kotlinx.io.files.Path
 import androidx.compose.material3.Text as MaterialText
@@ -100,6 +112,146 @@ private class ComposeAgentStatusRenderer : AgentStatusRenderer {
     }
 
     @Composable
+    override fun Environment(environment: AgentEnvironmentStatus) {
+        val colors = MaterialTheme.colorScheme
+        val isOffline = environment.status == EnvironmentStatus.Offline
+        val isRevoked = environment.status == EnvironmentStatus.Revoked
+        val statusText = environment.status.statusLabel()
+        val containerColor = when {
+            isRevoked -> colors.errorContainer
+            isOffline -> colors.errorContainer.copy(alpha = 0.45f)
+            else -> colors.surfaceContainerHigh
+        }
+        val contentColor = when {
+            isRevoked || isOffline -> colors.onErrorContainer
+            else -> colors.onSurfaceVariant
+        }
+        val dotColor = environmentStatusDotColor(environment.status, colors)
+        val badgeText = when {
+            isOffline || isRevoked -> "env: ${environment.displayName} · $statusText"
+            else -> "env: ${environment.displayName}"
+        }
+        Surface(
+            shape = RoundedCornerShape(4.dp),
+            color = containerColor,
+            modifier = Modifier
+                .defaultMinSize(minHeight = 32.dp)
+                .semantics(mergeDescendants = true) {
+                    contentDescription = "Environment: ${environment.displayName} ($statusText)"
+                    stateDescription = statusText
+                },
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                EnvironmentStatusDot(dotColor)
+                MaterialText(
+                    text = badgeText,
+                    style = MaterialTheme.typography.labelLarge,
+                    color = contentColor,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+    }
+
+    @Composable
+    override fun EnvironmentSelector(
+        selectedEnvironmentId: String,
+        environments: List<EnvironmentDescriptor>,
+        onSelectEnvironment: (String) -> Unit,
+    ) {
+        val resolvedId = selectedEnvironmentId.trim().ifEmpty { BuiltInLocalEnvironmentIdValue }
+        val selectedDescriptor = environments.firstOrNull { it.environmentId.value == resolvedId }
+        val displayName = selectedDescriptor?.displayName?.takeIf(String::isNotBlank) ?: resolvedId
+        val status = selectedDescriptor?.status ?: if (resolvedId == BuiltInLocalEnvironmentIdValue) {
+            EnvironmentStatus.Online
+        } else {
+            null
+        }
+        val statusText = status.statusLabel()
+        val enabled = environments.isNotEmpty()
+        var expanded by remember { mutableStateOf(false) }
+        var mounted by remember { mutableStateOf(true) }
+        val currentEnvironments by rememberUpdatedState(environments)
+        val currentSelect by rememberUpdatedState(onSelectEnvironment)
+        val triggerFocus = remember { FocusRequester() }
+        val scope = rememberCoroutineScope()
+        DisposableEffect(Unit) { onDispose { mounted = false } }
+        LaunchedEffect(enabled) { if (!enabled) expanded = false }
+        fun restoreTrigger() {
+            scope.launch {
+                withFrameNanos { }
+                withFrameNanos { }
+                if (mounted && currentEnvironments.isNotEmpty() && !expanded) {
+                    try { triggerFocus.requestFocus() } catch (_: IllegalStateException) { }
+                }
+            }
+        }
+        val colors = MaterialTheme.colorScheme
+        Box {
+            CompactTextButton(
+                onClick = { expanded = true },
+                enabled = enabled,
+                modifier = Modifier.focusRequester(triggerFocus).semantics {
+                    contentDescription = "Environment: $displayName ($statusText)"
+                    stateDescription = statusText
+                },
+            ) {
+                EnvironmentStatusDot(environmentStatusDotColor(status, colors))
+                Spacer(Modifier.width(6.dp))
+                MaterialText(
+                    text = "$displayName · $statusText",
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            EditorDropdownMenu(
+                expanded = expanded,
+                onDismissRequest = {
+                    expanded = false
+                    restoreTrigger()
+                },
+            ) {
+                val initialFocusKey = (environments.firstOrNull { it.environmentId.value == resolvedId }
+                    ?: environments.firstOrNull())?.environmentId?.value
+                environments.forEach { env ->
+                    val envId = env.environmentId.value
+                    key(envId) {
+                        val isSelected = envId == resolvedId
+                        val optionName = env.displayName.ifBlank { envId }
+                        val optionStatus = env.status.statusLabel()
+                        val details = buildList {
+                            add(env.osPlatform.platformLabel())
+                            if (env.hostname.isNotBlank()) add(env.hostname)
+                            add(optionStatus)
+                        }.joinToString(" · ")
+                        EnvironmentDropdownItem(
+                            environmentId = envId,
+                            displayName = optionName,
+                            details = details,
+                            status = env.status,
+                            selected = isSelected,
+                            autoFocus = envId == initialFocusKey,
+                            enabled = enabled && expanded,
+                            onClick = {
+                                if (mounted && expanded && currentEnvironments.any { it.environmentId.value == envId }) {
+                                    expanded = false
+                                    currentSelect(envId)
+                                    restoreTrigger()
+                                }
+                            },
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    @Composable
     override fun Directory(directory: Path, onBrowse: () -> Unit) {
         CompactTextButton(
             onClick = onBrowse, enabled = LocalGraphicalHostCapabilities.current.directoryBrowsing,
@@ -147,6 +299,100 @@ private class ComposeAgentHistorySeparatorRenderer : AgentHistorySeparatorRender
                         .semantics { contentDescription = "Scroll to latest" },
                 ) { MaterialText("↓") }
             }
+        }
+    }
+}
+
+@Composable
+internal fun EnvironmentStatusDot(color: Color, modifier: Modifier = Modifier) {
+    Box(
+        modifier
+            .size(6.dp)
+            .background(color, CircleShape),
+    )
+}
+
+internal fun environmentStatusDotColor(status: EnvironmentStatus?, colors: ColorScheme): Color = when (status) {
+    EnvironmentStatus.Online -> colors.primary
+    EnvironmentStatus.Offline, EnvironmentStatus.Revoked -> colors.error
+    null -> colors.outline
+}
+
+internal fun EnvironmentStatus?.statusLabel(): String = when (this) {
+    EnvironmentStatus.Online -> "Online"
+    EnvironmentStatus.Offline -> "Offline"
+    EnvironmentStatus.Revoked -> "Revoked"
+    null -> "Unknown"
+}
+
+private fun OsPlatform.platformLabel(): String = when (this) {
+    OsPlatform.Linux -> "Linux"
+    OsPlatform.Macos -> "macOS"
+    OsPlatform.Windows -> "Windows"
+}
+
+@Composable
+private fun EnvironmentDropdownItem(
+    environmentId: String,
+    displayName: String,
+    details: String,
+    status: EnvironmentStatus,
+    selected: Boolean,
+    autoFocus: Boolean,
+    enabled: Boolean,
+    onClick: () -> Unit,
+) {
+    val admitted by rememberUpdatedState(enabled)
+    val invoke by rememberUpdatedState(onClick)
+    var focused by remember { mutableStateOf(false) }
+    var mounted by remember { mutableStateOf(true) }
+    DisposableEffect(Unit) { onDispose { mounted = false } }
+    val colors = MaterialTheme.colorScheme
+    val isWarning = status == EnvironmentStatus.Offline || status == EnvironmentStatus.Revoked
+    Row(
+        modifier = rememberInitialFocusModifier(autoFocus, enabled)
+            .fillMaxWidth()
+            .widthIn(min = 200.dp, max = 360.dp)
+            .defaultMinSize(minHeight = 36.dp)
+            .onFocusChanged { focused = it.isFocused }
+            .border(
+                width = 1.dp,
+                color = if (focused && enabled) colors.primary else Color.Transparent,
+                shape = RoundedCornerShape(4.dp),
+            )
+            .semantics {
+                this.contentDescription = "Select environment $environmentId: $displayName ($details)"
+                this.selected = selected
+            }
+            .clickable(enabled = enabled, role = Role.Button) { if (mounted && admitted) invoke() }
+            .padding(horizontal = 8.dp, vertical = 4.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        EnvironmentStatusDot(environmentStatusDotColor(status, colors))
+        Column(Modifier.weight(1f)) {
+            MaterialText(
+                text = displayName,
+                style = MaterialTheme.typography.bodyMedium,
+                fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+                color = if (enabled) colors.onSurface else colors.onSurface.copy(alpha = 0.38f),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            MaterialText(
+                text = details,
+                style = MaterialTheme.typography.bodySmall,
+                color = if (isWarning) colors.error else colors.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        if (selected) {
+            MaterialText(
+                text = "✓",
+                style = MaterialTheme.typography.labelLarge,
+                color = colors.primary,
+            )
         }
     }
 }

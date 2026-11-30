@@ -5,6 +5,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettin
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.app.history.contract.AgentHistoryViewModel
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationViewModel
+import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.ModelInfo
 import io.github.stream29.kodex.openai.OpenAiModelId
@@ -141,6 +142,12 @@ public interface AgentViewModel :
     public val pendingSteer: StateFlow<List<AgentCommit.Steerable>>
     public val historyAction: StateFlow<AgentHistoryActionState>
     public val lifecycle: StateFlow<AgentLifecycleState>
+    /** Bound execution environment identifier for this Agent's root Session (defaults to `"local"`). */
+    public val environmentId: StateFlow<String>
+        get() = defaultAgentEnvironmentIdState()
+    /** Live status snapshot for [environmentId] when present in the Backend's environment inventory. */
+    public val environment: StateFlow<EnvironmentDescriptor?>
+        get() = defaultAgentEnvironmentDescriptorState()
 
     /**
      * Submits content to this exact Agent address; accepted append is not replayed on recovery.

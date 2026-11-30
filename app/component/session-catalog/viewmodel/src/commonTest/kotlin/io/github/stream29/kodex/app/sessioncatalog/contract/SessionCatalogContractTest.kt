@@ -43,7 +43,7 @@ val sessionCatalogContractTest by testSuite {
         val encoded = json.encodeToJsonElement(serializer, entry)
 
         assertEquals(
-            setOf("rootAgentId", "name", "createdAt", "updatedAt", "archived", "running", "isActive"),
+            setOf("rootAgentId", "name", "createdAt", "updatedAt", "archived", "running", "isActive", "environmentId"),
             encoded.jsonObject.keys,
         )
         assertEquals(entry, json.decodeFromJsonElement(serializer, encoded))
