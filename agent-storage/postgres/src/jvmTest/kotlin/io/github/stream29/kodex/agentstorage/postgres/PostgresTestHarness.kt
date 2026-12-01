@@ -55,7 +55,7 @@ internal fun <T> withIsolatedPostgresDatabase(
         appPool = PostgresPoolConfig(poolName = "admin-$schemaName", maximumPoolSize = 2, minimumIdle = 0),
     )
     PostgresDatabase.open(adminConfig, env.appCredentials).use { admin ->
-        admin.withConnection { it.execute("CREATE SCHEMA \"$schemaName\"") }
+        admin.transaction { exec("CREATE SCHEMA \"$schemaName\"") }
         val testConfig = PostgresConfig(
             host = env.host,
             port = env.port,
@@ -82,7 +82,7 @@ internal fun <T> withIsolatedPostgresDatabase(
             }
         } finally {
             runCatching {
-                admin.withConnection { it.execute("DROP SCHEMA IF EXISTS \"$schemaName\" CASCADE") }
+                admin.transaction { exec("DROP SCHEMA IF EXISTS \"$schemaName\" CASCADE") }
             }
         }
     }
@@ -106,7 +106,7 @@ internal suspend fun <T> withIsolatedPostgresDatabaseSuspend(
         appPool = PostgresPoolConfig(poolName = "admin-$schemaName", maximumPoolSize = 2, minimumIdle = 0),
     )
     PostgresDatabase.open(adminConfig, env.appCredentials).use { admin ->
-        admin.withConnection { it.execute("CREATE SCHEMA \"$schemaName\"") }
+        admin.transaction { exec("CREATE SCHEMA \"$schemaName\"") }
         val testConfig = PostgresConfig(
             host = env.host,
             port = env.port,
@@ -133,7 +133,7 @@ internal suspend fun <T> withIsolatedPostgresDatabaseSuspend(
             }
         } finally {
             runCatching {
-                admin.withConnection { it.execute("DROP SCHEMA IF EXISTS \"$schemaName\" CASCADE") }
+                admin.transaction { exec("DROP SCHEMA IF EXISTS \"$schemaName\" CASCADE") }
             }
         }
     }

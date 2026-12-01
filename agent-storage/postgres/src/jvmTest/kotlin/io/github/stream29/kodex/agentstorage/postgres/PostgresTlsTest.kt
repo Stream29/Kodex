@@ -24,8 +24,11 @@ val postgresTlsTest by testSuite {
             appPool = PostgresPoolConfig(poolName = "tls-valid", maximumPoolSize = 2, minimumIdle = 0),
         )
         PostgresDatabase.open(validConfig, env.appCredentials).use { db ->
-            val sslActive = db.withConnection { conn ->
-                conn.query("SELECT ssl FROM pg_stat_ssl WHERE pid = pg_backend_pid()").single()[0] as Boolean
+            val sslActive = db.transaction {
+                exec("SELECT ssl FROM pg_stat_ssl WHERE pid = pg_backend_pid()") { rs ->
+                    check(rs.next())
+                    rs.getBoolean(1)
+                } ?: false
             }
             assertTrue(sslActive, "Expected active TLS session under sslmode=verify-full.")
         }

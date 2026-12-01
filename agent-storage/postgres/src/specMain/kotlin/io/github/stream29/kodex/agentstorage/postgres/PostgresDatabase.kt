@@ -2,37 +2,23 @@
 
 package io.github.stream29.kodex.agentstorage.postgres
 
-/**
- * One borrowed PostgreSQL connection handle scoped to a [PostgresDatabase.withConnection] or
- * [PostgresDatabase.transaction] block.
- *
- * Supported parameter types: `null`, [Int], [Long], [Double], [Boolean], [String], [ByteArray],
- * and [kotlin.time.Instant] (bound as `TIMESTAMPTZ`).
- *
- * Result cells decode PostgreSQL `TIMESTAMPTZ` values as [kotlin.time.Instant], integers as [Int]/[Long],
- * booleans as [Boolean], bytea as [ByteArray], and text as [String].
- */
-public interface PostgresSqlSession {
-    /** Executes a SQL statement returning rows. */
-    public fun query(sql: String, parameters: List<Any?> = emptyList()): List<List<Any?>>
-
-    /** Executes a SQL DDL/DML statement and returns the affected row count (or 0 for DDL). */
-    public fun execute(sql: String, parameters: List<Any?> = emptyList()): Int
-}
+import org.jetbrains.exposed.v1.jdbc.Database
+import org.jetbrains.exposed.v1.jdbc.JdbcTransaction
 
 /**
  * Dual-pool PostgreSQL database handle backed by HikariCP (`kodex_app` primary pool + optional
- * dedicated read-only `kodex_sql_ro` pool for `kodex agent sql`).
+ * dedicated read-only `kodex_sql_ro` pool for `kodex agent sql`) and JetBrains Exposed [Database].
  */
 public expect class PostgresDatabase : AutoCloseable {
     public val config: PostgresConfig
     public val hasReadOnlyPool: Boolean
+    public val exposedDatabase: Database
 
-    /** Runs [block] on a borrowed primary-pool connection with auto-commit enabled. */
-    public fun <T> withConnection(block: (PostgresSqlSession) -> T): T
-
-    /** Runs [block] inside one ACID PostgreSQL transaction on a borrowed primary-pool connection. */
-    public fun <T> transaction(block: (PostgresSqlSession) -> T): T
+    /**
+     * Runs [block] inside a top-level ACID PostgreSQL [JdbcTransaction] bound to [exposedDatabase],
+     * mapping PostgreSQL/JDBC failures to [PostgresFailure] with secret redaction.
+     */
+    public fun <T> transaction(block: JdbcTransaction.() -> T): T
 
     override fun close()
 

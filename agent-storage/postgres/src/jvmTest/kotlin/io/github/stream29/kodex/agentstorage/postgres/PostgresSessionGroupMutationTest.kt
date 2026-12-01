@@ -2,6 +2,13 @@ package io.github.stream29.kodex.agentstorage.postgres
 
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import org.jetbrains.exposed.v1.core.SortOrder
+import org.jetbrains.exposed.v1.core.eq
+import org.jetbrains.exposed.v1.jdbc.JdbcTransaction
+import org.jetbrains.exposed.v1.jdbc.deleteWhere
+import org.jetbrains.exposed.v1.jdbc.insert
+import org.jetbrains.exposed.v1.jdbc.selectAll
+import org.jetbrains.exposed.v1.jdbc.update
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertNull
@@ -9,34 +16,51 @@ import kotlin.test.assertNull
 val postgresSessionGroupMutationTest by testSuite {
     test("touches old and new cwd once, removes a deleted last member, and retains archived members") {
         withIsolatedPostgresDatabase { db ->
-            assertNull(db.withConnection { it.sessionCatalogGroup(AgentId(10)) })
+            assertNull(db.transaction { sessionCatalogGroup(AgentId(10)) })
             assertEquals(
                 mapOf(SessionCatalogGroup(null) to true),
-                db.changeRootGroup(AgentId(10)) { tx ->
-                    tx.execute("INSERT INTO agents (agent_id, root_agent_id) VALUES (10, 10)")
-                    tx.execute("INSERT INTO session_catalog_view (root_agent_id) VALUES (10)")
+                db.changeRootGroup(AgentId(10)) {
+                    AgentsTable.insert {
+                        it[agentId] = 10
+                        it[rootAgentId] = 10
+                    }
+                    SessionCatalogViewTable.insert {
+                        it[rootAgentId] = 10
+                    }
                 },
             )
-            assertEquals(SessionCatalogGroup(null), db.withConnection { it.sessionCatalogGroup(AgentId(10)) })
+            assertEquals(SessionCatalogGroup(null), db.transaction { sessionCatalogGroup(AgentId(10)) })
             assertEquals(listOf(listOf("local", "null", null, 1L)), db.groups())
 
             assertEquals(
                 mapOf(SessionCatalogGroup(null) to false, SessionCatalogGroup("/a") to true),
-                db.changeRootGroup(AgentId(10)) { tx ->
-                    tx.execute("UPDATE session_catalog_view SET cwd = '/a' WHERE root_agent_id = 10")
+                db.changeRootGroup(AgentId(10)) {
+                    SessionCatalogViewTable.update({ SessionCatalogViewTable.rootAgentId eq 10 }) {
+                        it[cwd] = "/a"
+                    }
                 },
             )
-            db.changeRootGroup(AgentId(11)) { tx ->
-                tx.execute("INSERT INTO agents (agent_id, root_agent_id) VALUES (11, 11)")
-                tx.execute("INSERT INTO session_catalog_view (root_agent_id, cwd) VALUES (11, '/a')")
+            db.changeRootGroup(AgentId(11)) {
+                AgentsTable.insert {
+                    it[agentId] = 11
+                    it[rootAgentId] = 11
+                }
+                SessionCatalogViewTable.insert {
+                    it[rootAgentId] = 11
+                    it[cwd] = "/a"
+                }
             }
-            db.changeRootGroup(AgentId(11)) { tx ->
-                tx.execute("UPDATE agents SET completed = TRUE WHERE agent_id = 11")
+            db.changeRootGroup(AgentId(11)) {
+                AgentsTable.update({ AgentsTable.agentId eq 11 }) {
+                    it[completed] = true
+                }
             }
             assertEquals(
                 mapOf(SessionCatalogGroup("/a") to true, SessionCatalogGroup("/b") to true),
-                db.changeRootGroup(AgentId(10)) { tx ->
-                    tx.execute("UPDATE session_catalog_view SET cwd = '/b' WHERE root_agent_id = 10")
+                db.changeRootGroup(AgentId(10)) {
+                    SessionCatalogViewTable.update({ SessionCatalogViewTable.rootAgentId eq 10 }) {
+                        it[cwd] = "/b"
+                    }
                 },
             )
             assertEquals(
@@ -49,8 +73,8 @@ val postgresSessionGroupMutationTest by testSuite {
 
             assertEquals(
                 mapOf(SessionCatalogGroup("/a") to false),
-                db.changeRootGroup(AgentId(11)) { tx ->
-                    tx.execute("DELETE FROM agents WHERE agent_id = 11")
+                db.changeRootGroup(AgentId(11)) {
+                    AgentsTable.deleteWhere { agentId eq 11 }
                 },
             )
             assertEquals(listOf(listOf("local", "p:/b", "/b", 1L)), db.groups())
@@ -64,23 +88,39 @@ val postgresSessionGroupMutationTest by testSuite {
 
             assertEquals(
                 mapOf(groupA to true),
-                db.changeRootGroup(AgentId(20)) { tx ->
-                    tx.execute("INSERT INTO agents (agent_id, root_agent_id) VALUES (20, 20)")
-                    tx.execute("INSERT INTO session_catalog_view (root_agent_id, environment_id, cwd) VALUES (20, 'env-a', '/workspace/repo')")
+                db.changeRootGroup(AgentId(20)) {
+                    AgentsTable.insert {
+                        it[agentId] = 20
+                        it[rootAgentId] = 20
+                    }
+                    SessionCatalogViewTable.insert {
+                        it[rootAgentId] = 20
+                        it[environmentId] = "env-a"
+                        it[cwd] = "/workspace/repo"
+                    }
                 },
             )
             assertEquals(
                 mapOf(groupB to true),
-                db.changeRootGroup(AgentId(21)) { tx ->
-                    tx.execute("INSERT INTO agents (agent_id, root_agent_id) VALUES (21, 21)")
-                    tx.execute("INSERT INTO session_catalog_view (root_agent_id, environment_id, cwd) VALUES (21, 'env-b', '/workspace/repo')")
+                db.changeRootGroup(AgentId(21)) {
+                    AgentsTable.insert {
+                        it[agentId] = 21
+                        it[rootAgentId] = 21
+                    }
+                    SessionCatalogViewTable.insert {
+                        it[rootAgentId] = 21
+                        it[environmentId] = "env-b"
+                        it[cwd] = "/workspace/repo"
+                    }
                 },
             )
             // Bump env-a nonce without touching env-b
             assertEquals(
                 mapOf(groupA to true),
-                db.changeRootGroup(AgentId(20)) { tx ->
-                    tx.execute("UPDATE session_catalog_view SET name = 'renamed' WHERE root_agent_id = 20")
+                db.changeRootGroup(AgentId(20)) {
+                    SessionCatalogViewTable.update({ SessionCatalogViewTable.rootAgentId eq 20 }) {
+                        it[name] = "renamed"
+                    }
                 },
             )
             assertEquals(
@@ -94,8 +134,8 @@ val postgresSessionGroupMutationTest by testSuite {
             // Deleting the sole session in env-a removes only env-a's group row; env-b stays intact
             assertEquals(
                 mapOf(groupA to false),
-                db.changeRootGroup(AgentId(20)) { tx ->
-                    tx.execute("DELETE FROM agents WHERE agent_id = 20")
+                db.changeRootGroup(AgentId(20)) {
+                    AgentsTable.deleteWhere { agentId eq 20 }
                 },
             )
             assertEquals(
@@ -107,20 +147,28 @@ val postgresSessionGroupMutationTest by testSuite {
 
     test("failed root and group writes roll back together; absent root is not the null group") {
         withIsolatedPostgresDatabase { db ->
-            db.changeRootGroup(AgentId(10)) { tx ->
-                tx.execute("INSERT INTO agents (agent_id, root_agent_id) VALUES (10, 10)")
-                tx.execute("INSERT INTO session_catalog_view (root_agent_id, cwd) VALUES (10, '/a')")
+            db.changeRootGroup(AgentId(10)) {
+                AgentsTable.insert {
+                    it[agentId] = 10
+                    it[rootAgentId] = 10
+                }
+                SessionCatalogViewTable.insert {
+                    it[rootAgentId] = 10
+                    it[cwd] = "/a"
+                }
             }
             assertFailsWith<IllegalStateException> {
-                db.transaction { tx ->
-                    val before = tx.sessionCatalogGroup(AgentId(10))
-                    tx.execute("UPDATE session_catalog_view SET cwd = '/b' WHERE root_agent_id = 10")
-                    tx.recordSessionGroupMutation(before, tx.sessionCatalogGroup(AgentId(10)))
+                db.transaction {
+                    val before = sessionCatalogGroup(AgentId(10))
+                    SessionCatalogViewTable.update({ SessionCatalogViewTable.rootAgentId eq 10 }) {
+                        it[cwd] = "/b"
+                    }
+                    recordSessionGroupMutation(before, sessionCatalogGroup(AgentId(10)))
                     error("Rollback")
                 }
             }
             assertEquals(listOf(listOf("local", "p:/a", "/a", 1L)), db.groups())
-            assertEquals(SessionCatalogGroup("/a"), db.withConnection { it.sessionCatalogGroup(AgentId(10)) })
+            assertEquals(SessionCatalogGroup("/a"), db.transaction { sessionCatalogGroup(AgentId(10)) })
             assertEquals(emptyMap(), db.changeRootGroup(AgentId(432)) {})
         }
     }
@@ -128,13 +176,26 @@ val postgresSessionGroupMutationTest by testSuite {
 
 private fun PostgresDatabase.changeRootGroup(
     agentId: AgentId,
-    write: (PostgresSqlSession) -> Unit,
-): Map<SessionCatalogGroup, Boolean> = transaction { tx ->
-    val before = tx.sessionCatalogGroup(agentId)
-    write(tx)
-    tx.recordSessionGroupMutation(before, tx.sessionCatalogGroup(agentId))
+    write: JdbcTransaction.() -> Unit,
+): Map<SessionCatalogGroup, Boolean> = transaction {
+    val before = sessionCatalogGroup(agentId)
+    write()
+    recordSessionGroupMutation(before, sessionCatalogGroup(agentId))
 }
 
-private fun PostgresDatabase.groups(): List<List<Any?>> = withConnection { conn ->
-    conn.query("SELECT environment_id, cwd_key, cwd, group_nonce FROM session_groups ORDER BY environment_id, cwd_key")
+private fun PostgresDatabase.groups(): List<List<Any?>> = transaction {
+    SessionGroupsTable
+        .selectAll()
+        .orderBy(
+            SessionGroupsTable.environmentId to SortOrder.ASC,
+            SessionGroupsTable.cwdKey to SortOrder.ASC,
+        )
+        .map { row ->
+            listOf(
+                row[SessionGroupsTable.environmentId],
+                row[SessionGroupsTable.cwdKey],
+                row[SessionGroupsTable.cwd],
+                row[SessionGroupsTable.groupNonce],
+            )
+        }
 }

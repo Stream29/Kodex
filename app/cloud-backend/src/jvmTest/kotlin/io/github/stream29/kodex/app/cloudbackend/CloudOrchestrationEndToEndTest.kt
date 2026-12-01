@@ -208,8 +208,8 @@ private suspend fun withLiveTlsCloudBackend(
     val appCreds = PostgresCredentials(env.pgUser, env.pgPassword)
     val roCreds = PostgresCredentials(env.pgRoUser, env.pgRoPassword)
     PostgresDatabase.open(adminConfig, appCreds).use { adminDb ->
-        adminDb.withConnection { conn ->
-            conn.execute("""CREATE SCHEMA "$schemaName"""")
+        adminDb.transaction {
+            exec("""CREATE SCHEMA "$schemaName"""")
         }
     }
 
@@ -310,8 +310,8 @@ private suspend fun withLiveTlsCloudBackend(
     } finally {
         runCatching {
             PostgresDatabase.open(adminConfig, appCreds).use { adminDb ->
-                adminDb.withConnection { conn ->
-                    conn.execute("""DROP SCHEMA IF EXISTS "$schemaName" CASCADE""")
+                adminDb.transaction {
+                    exec("""DROP SCHEMA IF EXISTS "$schemaName" CASCADE""")
                 }
             }
         }

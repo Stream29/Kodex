@@ -11,6 +11,8 @@ import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+import org.jetbrains.exposed.v1.core.VarCharColumnType
+import org.jetbrains.exposed.v1.jdbc.insert
 import kotlin.io.encoding.Base64
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -18,6 +20,7 @@ import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.Instant
 import kotlin.time.TimeSource
 
 val postgresAgentSqlTest by testSuite(compartment = { TestCompartment.RealTime }) {
@@ -39,21 +42,29 @@ val postgresAgentSqlTest by testSuite(compartment = { TestCompartment.RealTime }
 
     test("kodex_sql_ro allows public reads and rejects writes, DDL, private tables, multi-statement, and oversized SQL") {
         withIsolatedPostgresDatabaseSuspend(withReadOnlyPool = true) { db ->
-            db.withConnection { conn ->
-                conn.execute("INSERT INTO agents(agent_id, root_agent_id) VALUES (12, 12)")
-                conn.execute("INSERT INTO session_catalog_view(root_agent_id, name, cwd) VALUES (12, 'demo', '/work')")
-                conn.execute(
-                    """
-                    INSERT INTO agent_commits(agent_id, commit_index, type, created_at, payload_json)
-                    VALUES (12, 0, 'settings_snapshot', '2026-11-27T00:00:00Z', '{"model":"gpt-5","name":"demo","cwd":"/work"}')
-                    """.trimIndent(),
-                )
-                conn.execute(
-                    """
-                    INSERT INTO schedules(agent_id, trigger_at, description, created_at)
-                    VALUES (12, '2026-11-28T00:00:00Z', 'private-schedule', '2026-11-27T00:00:00Z')
-                    """.trimIndent(),
-                )
+            db.transaction {
+                AgentsTable.insert {
+                    it[agentId] = 12
+                    it[rootAgentId] = 12
+                }
+                SessionCatalogViewTable.insert {
+                    it[rootAgentId] = 12
+                    it[name] = "demo"
+                    it[cwd] = "/work"
+                }
+                AgentCommitsTable.insert {
+                    it[agentId] = 12
+                    it[commitIndex] = 0
+                    it[type] = "settings_snapshot"
+                    it[createdAt] = Instant.parse("2026-11-27T00:00:00Z")
+                    it[payloadJson] = """{"model":"gpt-5","name":"demo","cwd":"/work"}"""
+                }
+                SchedulesTable.insert {
+                    it[agentId] = 12
+                    it[triggerAt] = Instant.parse("2026-11-28T00:00:00Z")
+                    it[description] = "private-schedule"
+                    it[createdAt] = Instant.parse("2026-11-27T00:00:00Z")
+                }
             }
 
             val engine = PostgresAgentSql(db)
@@ -165,12 +176,15 @@ val postgresAgentSqlTest by testSuite(compartment = { TestCompartment.RealTime }
 
             // Verify the cancelled query is no longer active on PostgreSQL.
             delay(100.milliseconds)
-            val stillRunning = db.withConnection { conn ->
-                conn.query(
+            val stillRunning = db.transaction {
+                exec(
                     "SELECT count(*) FROM pg_stat_activity WHERE state = 'active' AND query LIKE ?",
-                    listOf("%$marker%"),
-                ).single()[0] as Number
-            }.toLong()
+                    listOf(VarCharColumnType() to "%$marker%"),
+                ) { rs ->
+                    check(rs.next())
+                    rs.getLong(1)
+                }
+            }
             assertEquals(0L, stillRunning, "Cancelled PG query must not remain active on server.")
 
             // Pool remains healthy after connection eviction.

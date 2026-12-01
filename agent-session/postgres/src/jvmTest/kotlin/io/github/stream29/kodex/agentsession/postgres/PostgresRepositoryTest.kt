@@ -17,8 +17,12 @@ import io.github.stream29.kodex.agentstorage.contract.ext.createAskUser
 import io.github.stream29.kodex.agentstorage.contract.ext.initialize
 import io.github.stream29.kodex.agentstorage.contract.getCommitAtOrBefore
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
+import io.github.stream29.kodex.agentstorage.postgres.AgentsTable
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.agentstorage.postgres.PostgresFailure
+import io.github.stream29.kodex.agentstorage.postgres.SessionCatalogViewTable
+import org.jetbrains.exposed.v1.jdbc.insert
+import org.jetbrains.exposed.v1.jdbc.selectAll
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputAnswer
@@ -186,9 +190,14 @@ val postgresRepositoryTest by testSuite(compartment = { TestCompartment.RealTime
 
     test("rollback leaves cache flows and catalog untouched") {
         pgFixture { db ->
-            db.withConnection { conn ->
-                conn.execute("INSERT INTO agents(agent_id, root_agent_id) VALUES (0, 0)")
-                conn.execute("INSERT INTO session_catalog_view(root_agent_id) VALUES (0)")
+            db.transaction {
+                AgentsTable.insert {
+                    it[agentId] = 0
+                    it[rootAgentId] = 0
+                }
+                SessionCatalogViewTable.insert {
+                    it[rootAgentId] = 0
+                }
             }
             testKodexAgentDependencies().use { dependencies ->
                 PostgresKodexSessionRepository(db, dependencies, InMemoryMqBroker()).use { repository ->
@@ -196,8 +205,8 @@ val postgresRepositoryTest by testSuite(compartment = { TestCompartment.RealTime
                     val observable = session.storage
                     val nonce = observable.cacheNonce.value
 
-                    db.withConnection { conn ->
-                        conn.execute(
+                    db.transaction {
+                        exec(
                             """
                             CREATE FUNCTION reject_init_fn() RETURNS trigger LANGUAGE plpgsql AS $$
                             BEGIN
@@ -209,20 +218,20 @@ val postgresRepositoryTest by testSuite(compartment = { TestCompartment.RealTime
                             $$
                             """.trimIndent(),
                         )
-                        conn.execute("CREATE TRIGGER reject_init BEFORE INSERT ON agent_commits FOR EACH ROW EXECUTE FUNCTION reject_init_fn()")
+                        exec("CREATE TRIGGER reject_init BEFORE INSERT ON agent_commits FOR EACH ROW EXECUTE FUNCTION reject_init_fn()")
                     }
                     assertFailsWith<PostgresFailure> { session.runtime.modify { it.initialize(settings("failed")) } }
                     assertEquals(-1, observable.latestIndexFlow.value)
                     assertEquals(nonce, observable.cacheNonce.value)
                     assertEquals(-1, session.storage.latestIndex())
                     assertNull(repository.getEntry(AgentId(0)).name)
-                    db.withConnection { it.execute("DROP TRIGGER reject_init ON agent_commits") }
+                    db.transaction { exec("DROP TRIGGER reject_init ON agent_commits") }
 
                     session.runtime.modify { it.initialize(settings("committed")) }
                     assertEquals(0, observable.latestIndexFlow.value)
 
-                    db.withConnection { conn ->
-                        conn.execute(
+                    db.transaction {
+                        exec(
                             """
                             CREATE FUNCTION reject_catalog_fn() RETURNS trigger LANGUAGE plpgsql AS $$
                             BEGIN
@@ -231,9 +240,21 @@ val postgresRepositoryTest by testSuite(compartment = { TestCompartment.RealTime
                             $$
                             """.trimIndent(),
                         )
-                        conn.execute("CREATE TRIGGER reject_catalog BEFORE UPDATE ON session_catalog_view FOR EACH ROW EXECUTE FUNCTION reject_catalog_fn()")
+                        exec("CREATE TRIGGER reject_catalog BEFORE UPDATE ON session_catalog_view FOR EACH ROW EXECUTE FUNCTION reject_catalog_fn()")
                     }
-                    val originalCatalog = db.withConnection { it.query("SELECT * FROM session_catalog_view") }
+                    fun readCatalogSnapshot() = db.transaction {
+                        SessionCatalogViewTable.selectAll().map { row ->
+                            listOf(
+                                row[SessionCatalogViewTable.rootAgentId],
+                                row[SessionCatalogViewTable.environmentId],
+                                row[SessionCatalogViewTable.name],
+                                row[SessionCatalogViewTable.cwd],
+                                row[SessionCatalogViewTable.createdAt],
+                                row[SessionCatalogViewTable.updatedAt],
+                            )
+                        }
+                    }
+                    val originalCatalog = readCatalogSnapshot()
                     val message = StableUserMessage(listOf(ContentItem.InputText("batch fixture")))
                     val renamed = settings("catalog batch").copy(cwd = Path("/batch/cwd"))
                     val timestamp = Instant.fromEpochSeconds(123)
@@ -241,13 +262,13 @@ val postgresRepositoryTest by testSuite(compartment = { TestCompartment.RealTime
                     assertEquals(0, session.storage.latestIndex())
                     assertEquals(0, observable.latestIndexFlow.value)
                     assertNull(session.storage.getCommitAtOrBefore(Int.MAX_VALUE, AgentCommitType.IndexTypes))
-                    assertEquals(originalCatalog, db.withConnection { it.query("SELECT * FROM session_catalog_view") })
-                    db.withConnection { it.execute("DROP TRIGGER reject_catalog ON session_catalog_view") }
+                    assertEquals(originalCatalog, readCatalogSnapshot())
+                    db.transaction { exec("DROP TRIGGER reject_catalog ON session_catalog_view") }
 
                     assertEquals(1, session.storage.commit(listOf(renamed, message), timestamp))
                     assertEquals("catalog batch", repository.getEntry(AgentId(0)).name)
                     session.storage.revert(1)
-                    assertEquals(originalCatalog, db.withConnection { it.query("SELECT * FROM session_catalog_view") })
+                    assertEquals(originalCatalog, readCatalogSnapshot())
                 }
             }
         }

@@ -33,7 +33,7 @@ internal suspend fun <T> withIsolatedSessionPostgres(
         appPool = PostgresPoolConfig(poolName = "admin-$schemaName", maximumPoolSize = 2, minimumIdle = 0),
     )
     PostgresDatabase.open(adminConfig, creds).use { admin ->
-        admin.withConnection { it.execute("CREATE SCHEMA \"$schemaName\"") }
+        admin.transaction { exec("CREATE SCHEMA \"$schemaName\"") }
         val testConfig = PostgresConfig(
             host = host,
             port = port,
@@ -50,7 +50,7 @@ internal suspend fun <T> withIsolatedSessionPostgres(
             }
         } finally {
             runCatching {
-                admin.withConnection { it.execute("DROP SCHEMA IF EXISTS \"$schemaName\" CASCADE") }
+                admin.transaction { exec("DROP SCHEMA IF EXISTS \"$schemaName\" CASCADE") }
             }
         }
     }

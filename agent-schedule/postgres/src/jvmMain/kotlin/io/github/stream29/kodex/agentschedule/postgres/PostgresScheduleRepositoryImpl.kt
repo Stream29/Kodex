@@ -12,8 +12,9 @@ import io.github.stream29.kodex.agentschedule.contract.ScheduleRecord
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRepository
 import io.github.stream29.kodex.agentschedule.contract.nextCronTriggerAt
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.postgres.AgentsTable
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
-import io.github.stream29.kodex.agentstorage.postgres.PostgresSqlSession
+import io.github.stream29.kodex.agentstorage.postgres.SchedulesTable
 import io.github.stream29.kodex.utils.mq.DefaultMqTopicBufferCapacity
 import io.github.stream29.kodex.utils.mq.MqBroker
 import io.github.stream29.kodex.utils.mq.MqHeaders
@@ -30,6 +31,18 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import org.jetbrains.exposed.v1.core.ResultRow
+import org.jetbrains.exposed.v1.core.SortOrder
+import org.jetbrains.exposed.v1.core.eq
+import org.jetbrains.exposed.v1.core.inSubQuery
+import org.jetbrains.exposed.v1.core.isNotNull
+import org.jetbrains.exposed.v1.core.lessEq
+import org.jetbrains.exposed.v1.jdbc.JdbcTransaction
+import org.jetbrains.exposed.v1.jdbc.deleteWhere
+import org.jetbrains.exposed.v1.jdbc.insertReturning
+import org.jetbrains.exposed.v1.jdbc.select
+import org.jetbrains.exposed.v1.jdbc.selectAll
+import org.jetbrains.exposed.v1.jdbc.update
 import kotlin.time.Instant
 import kotlin.uuid.Uuid
 
@@ -56,30 +69,30 @@ public actual class PostgresScheduleRepository internal constructor(
                 projectionMutex.withLock {
                     withContext(dispatcher) {
                         requireAccess()
-                        mutableNextTriggerAt.value = database.withConnection { queryEarliestTrigger(it) }
+                        mutableNextTriggerAt.value = database.transaction { queryEarliestTrigger() }
                     }
                 }
             }
         }
     }
 
-    private suspend fun <T> read(block: (PostgresSqlSession) -> T): T {
+    private suspend fun <T> read(block: JdbcTransaction.() -> T): T {
         currentCoroutineContext().ensureActive()
         return withContext(dispatcher) {
             requireAccess()
-            database.withConnection(block)
+            database.transaction(block)
         }
     }
 
-    private suspend fun <T : Any> write(block: (PostgresSqlSession) -> T?): T? {
+    private suspend fun <T : Any> write(block: JdbcTransaction.() -> T?): T? {
         currentCoroutineContext().ensureActive()
         return projectionMutex.withLock {
             withContext(NonCancellable) {
                 withContext(dispatcher) {
                     requireAccess()
                     broker.publishAfterCommit(originHeaders) { signals ->
-                        val update = database.transaction { tx ->
-                            block(tx)?.let { it to queryEarliestTrigger(tx) }
+                        val update = database.transaction {
+                            block()?.let { it to queryEarliestTrigger() }
                         }
                         update?.let { (result, earliest) ->
                             mutableNextTriggerAt.value = earliest
@@ -103,15 +116,14 @@ public actual class PostgresScheduleRepository internal constructor(
             nextCronTriggerAt(expr, createdAt)
         }
         return checkNotNull(
-            write { tx ->
-                val nextId = (tx.query(
-                    """
-                    INSERT INTO schedules (agent_id, trigger_at, cron, description, created_at)
-                    VALUES (?, ?, ?, ?, ?)
-                    RETURNING schedule_id
-                    """.trimIndent(),
-                    listOf(agentId.value, triggerAt, normalizedCron, description, createdAt),
-                ).single()[0] as Number).toLong()
+            write {
+                val nextId = SchedulesTable.insertReturning(listOf(SchedulesTable.scheduleId)) {
+                    it[SchedulesTable.agentId] = agentId.value
+                    it[SchedulesTable.triggerAt] = triggerAt
+                    it[SchedulesTable.cron] = normalizedCron
+                    it[SchedulesTable.description] = description
+                    it[SchedulesTable.createdAt] = createdAt
+                }.single()[SchedulesTable.scheduleId]
                 ScheduleRecord(
                     scheduleId = nextId,
                     agentId = agentId,
@@ -124,60 +136,56 @@ public actual class PostgresScheduleRepository internal constructor(
         )
     }
 
-    public actual override suspend fun list(agentId: AgentId): List<ScheduleRecord> = read { conn ->
-        conn.query(
-            """
-            SELECT schedule_id, agent_id, trigger_at, cron, description, created_at
-            FROM schedules
-            WHERE agent_id = ?
-            ORDER BY trigger_at ASC NULLS LAST, schedule_id ASC
-            """.trimIndent(),
-            listOf(agentId.value),
-        ).map(::decodeScheduleRow)
+    public actual override suspend fun list(agentId: AgentId): List<ScheduleRecord> = read {
+        SchedulesTable
+            .selectAll()
+            .where { SchedulesTable.agentId eq agentId.value }
+            .orderBy(
+                SchedulesTable.triggerAt to SortOrder.ASC_NULLS_LAST,
+                SchedulesTable.scheduleId to SortOrder.ASC,
+            )
+            .map(::decodeScheduleRow)
     }
 
-    public actual override suspend fun listDue(now: Instant): List<ScheduleRecord> = read { conn ->
-        conn.query(
-            """
-            SELECT schedule_id, agent_id, trigger_at, cron, description, created_at
-            FROM schedules
-            WHERE trigger_at <= ?
-            ORDER BY trigger_at ASC, schedule_id ASC
-            """.trimIndent(),
-            listOf(now),
-        ).map(::decodeScheduleRow)
+    public actual override suspend fun listDue(now: Instant): List<ScheduleRecord> = read {
+        SchedulesTable
+            .selectAll()
+            .where { SchedulesTable.triggerAt lessEq now }
+            .orderBy(
+                SchedulesTable.triggerAt to SortOrder.ASC,
+                SchedulesTable.scheduleId to SortOrder.ASC,
+            )
+            .map(::decodeScheduleRow)
     }
 
     public actual override suspend fun advance(
         scheduleId: Long,
         nextTriggerAt: Instant,
-    ): Boolean = write { tx ->
-        val updated = tx.execute(
-            "UPDATE schedules SET trigger_at = ? WHERE schedule_id = ?",
-            listOf(nextTriggerAt, scheduleId),
-        )
+    ): Boolean = write {
+        val updated = SchedulesTable.update({ SchedulesTable.scheduleId eq scheduleId }) {
+            it[triggerAt] = nextTriggerAt
+        }
         Unit.takeIf { updated != 0 }
     } != null
 
-    public actual override suspend fun delete(scheduleId: Long): Boolean = write { tx ->
-        val deleted = tx.execute(
-            "DELETE FROM schedules WHERE schedule_id = ?",
-            listOf(scheduleId),
-        )
+    public actual override suspend fun delete(scheduleId: Long): Boolean = write {
+        val deleted = SchedulesTable.deleteWhere { SchedulesTable.scheduleId eq scheduleId }
         Unit.takeIf { deleted != 0 }
     } != null
 
     public actual fun deleteForSessionInTransaction(
-        tx: PostgresSqlSession,
+        tx: JdbcTransaction,
         rootAgentId: AgentId,
-    ): () -> Unit {
-        val deleted = tx.execute(
-            "DELETE FROM schedules WHERE agent_id IN (SELECT agent_id FROM agents WHERE root_agent_id = ?)",
-            listOf(rootAgentId.value),
-        )
-        if (deleted == 0) return {}
-        val earliest = queryEarliestTrigger(tx)
-        return {
+    ): () -> Unit = with(tx) {
+        val sessionAgents = AgentsTable
+            .select(AgentsTable.agentId)
+            .where { AgentsTable.rootAgentId eq rootAgentId.value }
+        val deleted = SchedulesTable.deleteWhere {
+            agentId inSubQuery sessionAgents
+        }
+        if (deleted == 0) return@with {}
+        val earliest = queryEarliestTrigger()
+        return@with {
             mutableNextTriggerAt.value = earliest
             try {
                 broker.tryPublish(BackendMqExchanges.Broadcast, BackendSignalKeys.Schedules, byteArrayOf(), originHeaders)
@@ -197,7 +205,7 @@ public actual suspend fun CoroutineScope.PostgresScheduleRepository(
     currentCoroutineContext().ensureActive()
     return withContext(dispatcher) {
         requireAccess()
-        val initial = database.withConnection { queryEarliestTrigger(it) }
+        val initial = database.transaction { queryEarliestTrigger() }
         PostgresScheduleRepository(
             database = database,
             dispatcher = dispatcher,
@@ -209,22 +217,23 @@ public actual suspend fun CoroutineScope.PostgresScheduleRepository(
     }
 }
 
-private fun queryEarliestTrigger(session: PostgresSqlSession): Instant? =
-    session.query(
-        """
-        SELECT trigger_at
-        FROM schedules
-        WHERE trigger_at IS NOT NULL
-        ORDER BY trigger_at ASC, schedule_id ASC
-        LIMIT 1
-        """.trimIndent(),
-    ).firstOrNull()?.get(0) as Instant?
+private fun JdbcTransaction.queryEarliestTrigger(): Instant? =
+    SchedulesTable
+        .select(SchedulesTable.triggerAt)
+        .where { SchedulesTable.triggerAt.isNotNull() }
+        .orderBy(
+            SchedulesTable.triggerAt to SortOrder.ASC,
+            SchedulesTable.scheduleId to SortOrder.ASC,
+        )
+        .limit(1)
+        .firstOrNull()
+        ?.getOrNull(SchedulesTable.triggerAt)
 
-private fun decodeScheduleRow(row: List<Any?>): ScheduleRecord = ScheduleRecord(
-    scheduleId = (row[0] as Number).toLong(),
-    agentId = AgentId((row[1] as Number).toInt()),
-    triggerAt = checkNotNull(row[2] as Instant?) { "Schedule row ${row[0]} has null trigger_at." },
-    cron = row[3] as String?,
-    description = row[4] as String,
-    createdAt = row[5] as Instant,
+private fun decodeScheduleRow(row: ResultRow): ScheduleRecord = ScheduleRecord(
+    scheduleId = row[SchedulesTable.scheduleId],
+    agentId = AgentId(row[SchedulesTable.agentId]),
+    triggerAt = row[SchedulesTable.triggerAt],
+    cron = row[SchedulesTable.cron],
+    description = row[SchedulesTable.description],
+    createdAt = row[SchedulesTable.createdAt],
 )

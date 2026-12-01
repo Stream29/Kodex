@@ -198,8 +198,8 @@ val cloudRemoteToolExecutionEndToEndTest by testSuite(compartment = { TestCompar
             val appCreds = PostgresCredentials(pgEnv.user, pgEnv.password)
             val roCreds = PostgresCredentials(pgEnv.roUser, pgEnv.roPassword)
             PostgresDatabase.open(adminConfig, appCreds).use { adminDb ->
-                adminDb.withConnection { conn ->
-                    conn.execute("""CREATE SCHEMA "$schemaName"""")
+                adminDb.transaction {
+                    exec("""CREATE SCHEMA "$schemaName"""")
                 }
             }
 
@@ -789,8 +789,8 @@ val cloudRemoteToolExecutionEndToEndTest by testSuite(compartment = { TestCompar
             } finally {
                 runCatching {
                     PostgresDatabase.open(adminConfig, appCreds).use { adminDb ->
-                        adminDb.withConnection { conn ->
-                            conn.execute("""DROP SCHEMA IF EXISTS "$schemaName" CASCADE""")
+                        adminDb.transaction {
+                            exec("""DROP SCHEMA IF EXISTS "$schemaName" CASCADE""")
                         }
                     }
                 }

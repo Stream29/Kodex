@@ -33,12 +33,24 @@ import io.github.stream29.kodex.agentstorage.contract.StorageFrontier
 import io.github.stream29.kodex.agentstorage.contract.StorageFrontierMismatchException
 import io.github.stream29.kodex.agentstorage.contract.ext.answerAskUser
 import io.github.stream29.kodex.agentstorage.contract.getUnstableAtOrNull
+import io.github.stream29.kodex.agentstorage.postgres.AgentCommitsTable
+import io.github.stream29.kodex.agentstorage.postgres.AgentsTable
 import io.github.stream29.kodex.agentstorage.postgres.PostgresAgentSql
 import io.github.stream29.kodex.agentstorage.postgres.PostgresAgentSqlError
 import io.github.stream29.kodex.agentstorage.postgres.PostgresAgentSqlQueryResult
 import io.github.stream29.kodex.agentstorage.postgres.PostgresAgentSqlSchemaResult
 import io.github.stream29.kodex.agentstorage.postgres.PostgresAgentStorage
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
+import org.jetbrains.exposed.v1.core.SortOrder
+import org.jetbrains.exposed.v1.core.and
+import org.jetbrains.exposed.v1.core.coalesce
+import org.jetbrains.exposed.v1.core.eq
+import org.jetbrains.exposed.v1.core.inList
+import org.jetbrains.exposed.v1.core.innerJoin
+import org.jetbrains.exposed.v1.core.intLiteral
+import org.jetbrains.exposed.v1.core.leftJoin
+import org.jetbrains.exposed.v1.core.max
+import org.jetbrains.exposed.v1.jdbc.select
 import io.github.stream29.kodex.agentturn.contract.TurnAlreadyActiveException
 import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.agentturn.contract.TurnControlReply
@@ -270,16 +282,20 @@ internal class PostgresBackendPersistence(
     override suspend fun projectNotification(signal: AgentNotificationSignal): Notification? = when (signal) {
         is AgentNotificationSignal.AskUserCreated -> withContext(dispatcher) {
             if (stopping) return@withContext null
-            database.withConnection { conn ->
-                val payload = conn.query(
-                    """
-                    SELECT c.payload_json FROM agent_commits AS c
-                    JOIN agents AS a ON a.agent_id = c.agent_id
-                    WHERE a.agent_id = ? AND a.root_agent_id = ? AND c.type = ?
-                    ORDER BY c.commit_index DESC LIMIT 1
-                    """.trimIndent(),
-                    listOf(signal.agentId.value, signal.rootAgentId.value, AgentCommitType.AskUserSnapshot.wireName),
-                ).singleOrNull()?.single() as? String ?: return@withConnection null
+            database.transaction {
+                val payload = AgentCommitsTable
+                    .innerJoin(AgentsTable, { agentId }, { agentId })
+                    .select(AgentCommitsTable.payloadJson)
+                    .where {
+                        (AgentsTable.agentId eq signal.agentId.value) and
+                            (AgentsTable.rootAgentId eq signal.rootAgentId.value) and
+                            (AgentCommitsTable.type eq AgentCommitType.AskUserSnapshot.wireName)
+                    }
+                    .orderBy(AgentCommitsTable.commitIndex to SortOrder.DESC)
+                    .limit(1)
+                    .singleOrNull()
+                    ?.get(AgentCommitsTable.payloadJson)
+                    ?: return@transaction null
                 val snapshot = AgentCommitType.AskUserSnapshot.decodePayloadJson(payload) as AskUserSnapshot
                 snapshot.entries.firstOrNull { it.askId == signal.askId }
                     ?.let { Notification.AskUserCreated(signal.rootAgentId, it, signal.agentId) }
@@ -292,24 +308,23 @@ internal class PostgresBackendPersistence(
             } else {
                 withContext(dispatcher) {
                     if (stopping) return@withContext null
-                    database.withConnection { conn ->
-                        val row = conn.query(
-                            """
-                            SELECT c.type, c.payload_json FROM agent_commits AS c
-                            JOIN agents AS a ON a.agent_id = c.agent_id
-                            WHERE a.agent_id = ? AND a.root_agent_id = ? AND c.commit_index = ? AND c.type IN (?, ?)
-                            LIMIT 1
-                            """.trimIndent(),
-                            listOf(
-                                signal.agentId.value,
-                                signal.rootAgentId.value,
-                                signal.commitIndex,
-                                AgentCommitType.AssistantMessageCommentary.wireName,
-                                AgentCommitType.AssistantMessageFinal.wireName,
-                            ),
-                        ).singleOrNull() ?: return@withConnection null
-                        val message = AgentCommitType.fromWireName(row[0] as String)
-                            .decodePayloadJson(row[1] as String) as? StableAssistantMessage
+                    database.transaction {
+                        val row = AgentCommitsTable
+                            .innerJoin(AgentsTable, { agentId }, { agentId })
+                            .select(AgentCommitsTable.type, AgentCommitsTable.payloadJson)
+                            .where {
+                                (AgentsTable.agentId eq signal.agentId.value) and
+                                    (AgentsTable.rootAgentId eq signal.rootAgentId.value) and
+                                    (AgentCommitsTable.commitIndex eq signal.commitIndex) and
+                                    (AgentCommitsTable.type inList listOf(
+                                        AgentCommitType.AssistantMessageCommentary.wireName,
+                                        AgentCommitType.AssistantMessageFinal.wireName,
+                                    ))
+                            }
+                            .limit(1)
+                            .singleOrNull() ?: return@transaction null
+                        val message = AgentCommitType.fromWireName(row[AgentCommitsTable.type])
+                            .decodePayloadJson(row[AgentCommitsTable.payloadJson]) as? StableAssistantMessage
                         message?.let { Notification.Stop.AssistantMessage(signal.rootAgentId, it, signal.agentId) }
                     }
                 }
@@ -348,19 +363,17 @@ internal class PostgresBackendPersistence(
     override suspend fun readAgentFrontier(agentId: AgentId): StorageFrontier? {
         ensureAdmission()
         return withContext(dispatcher) {
-            database.withConnection { conn ->
-                val row = conn.query(
-                    """
-                    SELECT cache_nonce,
-                           (SELECT coalesce(max(commit_index), -1) FROM agent_commits WHERE agent_id = agents.agent_id)
-                    FROM agents
-                    WHERE agent_id = ?
-                    """.trimIndent(),
-                    listOf(agentId.value),
-                ).singleOrNull() ?: return@withConnection null
+            val latestExpr = coalesce(AgentCommitsTable.commitIndex.max(), intLiteral(-1))
+            database.transaction {
+                val row = AgentsTable
+                    .leftJoin(AgentCommitsTable, { AgentsTable.agentId }, { AgentCommitsTable.agentId })
+                    .select(AgentsTable.cacheNonce, latestExpr)
+                    .where { AgentsTable.agentId eq agentId.value }
+                    .groupBy(AgentsTable.agentId, AgentsTable.cacheNonce)
+                    .singleOrNull() ?: return@transaction null
                 StorageFrontier(
-                    epoch = (row[0] as Number).toLong(),
-                    latestIndex = (row[1] as Number).toInt(),
+                    epoch = row[AgentsTable.cacheNonce],
+                    latestIndex = row[latestExpr],
                 )
             }
         }

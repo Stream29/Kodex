@@ -18,8 +18,13 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingPatch
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingReadMedia
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingToolCall
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
+import io.github.stream29.kodex.agentstorage.postgres.AgentsTable
 import io.github.stream29.kodex.agentstorage.postgres.DefaultSessionEnvironmentId
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
+import io.github.stream29.kodex.agentstorage.postgres.SessionCatalogViewTable
+import org.jetbrains.exposed.v1.core.eq
+import org.jetbrains.exposed.v1.core.innerJoin
+import org.jetbrains.exposed.v1.jdbc.select
 import io.github.stream29.kodex.env.protocol.DiscoveredContextFile
 import io.github.stream29.kodex.env.protocol.BuiltInLocalEnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
@@ -163,16 +168,13 @@ internal class CloudEnvironmentRuntimeBridge(
     )
 
     private fun resolveAgentEnvironmentIdSync(agentId: AgentId): String? =
-        database.withConnection { conn ->
-            conn.query(
-                """
-                SELECT scv.environment_id
-                FROM agents AS a
-                JOIN session_catalog_view AS scv ON scv.root_agent_id = a.root_agent_id
-                WHERE a.agent_id = ?
-                """.trimIndent(),
-                listOf(agentId.value),
-            ).singleOrNull()?.get(0) as String?
+        database.transaction {
+            AgentsTable
+                .innerJoin(SessionCatalogViewTable, { rootAgentId }, { rootAgentId })
+                .select(SessionCatalogViewTable.environmentId)
+                .where { AgentsTable.agentId eq agentId.value }
+                .singleOrNull()
+                ?.get(SessionCatalogViewTable.environmentId)
         }
 
     fun createToolSetIfRemote(

@@ -7,17 +7,17 @@ import io.github.stream29.kodex.agentschedule.contract.ScheduleRecord
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRepository
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
-import io.github.stream29.kodex.agentstorage.postgres.PostgresSqlSession
 import io.github.stream29.kodex.utils.mq.MqBroker
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
 import kotlinx.coroutines.flow.StateFlow
+import org.jetbrains.exposed.v1.jdbc.JdbcTransaction
 import kotlin.time.Instant
 
 /**
- * PostgreSQL-backed [ScheduleRepository] persisting the `schedules` table.
+ * PostgreSQL-backed [ScheduleRepository] persisting the `schedules` table via Exposed DSL.
  */
 public expect class PostgresScheduleRepository : ScheduleRepository {
     override val nextTriggerAt: StateFlow<Instant?>
@@ -37,13 +37,13 @@ public expect class PostgresScheduleRepository : ScheduleRepository {
 
     /**
      * Deletes schedules targeting [rootAgentId] or any child `agents` row belonging to [rootAgentId]
-     * inside an already-open PostgreSQL transaction [tx] (before `DELETE FROM agents` cascades).
+     * inside an already-open Exposed [JdbcTransaction] [tx] (before `DELETE FROM agents` cascades).
      *
      * Returns an after-commit callback that updates local [nextTriggerAt] and publishes
      * `schedules` when at least one schedule was deleted (or a no-op otherwise). Call it only
      * after the enclosing transaction commits, never on rollback.
      */
-    public fun deleteForSessionInTransaction(tx: PostgresSqlSession, rootAgentId: AgentId): () -> Unit
+    public fun deleteForSessionInTransaction(tx: JdbcTransaction, rootAgentId: AgentId): () -> Unit
 }
 
 /**

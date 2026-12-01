@@ -42,13 +42,20 @@ internal fun findSqlException(error: Throwable): SQLException? {
     val visited = HashSet<Throwable>()
     while (current != null && visited.add(current)) {
         if (current is PSQLException) return current
-        if (current is SQLException && fallback == null) fallback = current
+        if (current is SQLException) {
+            if (fallback == null) fallback = current
+            var next = current.nextException
+            while (next != null && visited.add(next)) {
+                if (next is PSQLException) return next
+                next = next.nextException
+            }
+        }
         current = current.cause
     }
     return fallback
 }
 
-private fun hasConnectionCause(error: Throwable): Boolean {
+internal fun hasConnectionCause(error: Throwable): Boolean {
     var current: Throwable? = error
     val visited = HashSet<Throwable>()
     while (current != null && visited.add(current)) {

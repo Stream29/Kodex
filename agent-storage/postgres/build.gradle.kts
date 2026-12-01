@@ -10,6 +10,9 @@ kotlin {
     sourceSets {
         named("specMain").dependencies {
             api(project(":agent-storage-core"))
+            api(libs.exposed.core)
+            api(libs.exposed.jdbc)
+            api(libs.exposed.kotlin.datetime)
             api(libs.kotlinx.coroutines.core)
             api(libs.kotlinx.serialization.json)
         }

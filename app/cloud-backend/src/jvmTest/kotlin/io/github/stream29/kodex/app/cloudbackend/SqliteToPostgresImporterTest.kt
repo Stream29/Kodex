@@ -18,13 +18,22 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessag
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.encodePayloadJson
 import io.github.stream29.kodex.agentstorage.contract.getCommitAtOrBefore
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
+import io.github.stream29.kodex.agentstorage.postgres.AgentCommitsTable
+import io.github.stream29.kodex.agentstorage.postgres.AgentsTable
 import io.github.stream29.kodex.agentstorage.postgres.PostgresAgentSql
 import io.github.stream29.kodex.agentstorage.postgres.PostgresAgentSqlError
 import io.github.stream29.kodex.agentstorage.postgres.PostgresConfig
 import io.github.stream29.kodex.agentstorage.postgres.PostgresCredentials
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.agentstorage.postgres.PostgresSslMode
+import io.github.stream29.kodex.agentstorage.postgres.SessionGroupsTable
 import io.github.stream29.kodex.agentstorage.postgres.grantReadOnlySqlRole
+import org.jetbrains.exposed.v1.core.CustomFunction
+import org.jetbrains.exposed.v1.core.SortOrder
+import org.jetbrains.exposed.v1.core.VarCharColumnType
+import org.jetbrains.exposed.v1.core.eq
+import org.jetbrains.exposed.v1.jdbc.select
+import org.jetbrains.exposed.v1.jdbc.selectAll
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.MessagePhase
 import io.github.stream29.kodex.openai.OpenAiModelId
@@ -106,8 +115,8 @@ private suspend fun withIsolatedImporterSchema(
     val appCreds = PostgresCredentials(env.user, env.password)
     val roCreds = PostgresCredentials(env.roUser, env.roPassword)
     PostgresDatabase.open(adminConfig, appCreds).use { adminDb ->
-        adminDb.withConnection { conn ->
-            conn.execute("""CREATE SCHEMA "$schemaName"""")
+        adminDb.transaction {
+            exec("""CREATE SCHEMA "$schemaName"""")
         }
     }
     try {
@@ -118,8 +127,8 @@ private suspend fun withIsolatedImporterSchema(
     } finally {
         runCatching {
             PostgresDatabase.open(adminConfig, appCreds).use { adminDb ->
-                adminDb.withConnection { conn ->
-                    conn.execute("""DROP SCHEMA IF EXISTS "$schemaName" CASCADE""")
+                adminDb.transaction {
+                    exec("""DROP SCHEMA IF EXISTS "$schemaName" CASCADE""")
                 }
             }
         }
@@ -398,23 +407,33 @@ val sqliteToPostgresImporterTest by testSuite(compartment = { TestCompartment.Re
                     assertNull(report.scheduleIdSequenceWatermark)
                     assertEquals("eu-west-1", report.environmentId)
 
-                    database.withConnection { conn ->
-                        val rows = conn.query(
-                            """
-                            SELECT commit_index, type, payload_json, pg_column_compression(payload_json)
-                            FROM "$schemaName"."agent_commits"
-                            WHERE agent_id = 1
-                            ORDER BY commit_index ASC, type ASC
-                            """.trimIndent(),
+                    database.transaction {
+                        val compressionExpr = CustomFunction(
+                            "pg_column_compression",
+                            VarCharColumnType(),
+                            AgentCommitsTable.payloadJson,
                         )
+                        val rows = AgentCommitsTable
+                            .select(
+                                AgentCommitsTable.commitIndex,
+                                AgentCommitsTable.type,
+                                AgentCommitsTable.payloadJson,
+                                compressionExpr,
+                            )
+                            .where { AgentCommitsTable.agentId eq 1 }
+                            .orderBy(
+                                AgentCommitsTable.commitIndex to SortOrder.ASC,
+                                AgentCommitsTable.type to SortOrder.ASC,
+                            )
+                            .toList()
                         assertEquals(32, rows.size)
                         val actualMap = LinkedHashMap<Pair<Int, String>, String>()
                         var largeRowCompression: String? = null
                         for (row in rows) {
-                            val idx = (row[0] as Number).toInt()
-                            val type = row[1] as String
-                            val payload = row[2] as String
-                            val compression = row[3] as String?
+                            val idx = row[AgentCommitsTable.commitIndex]
+                            val type = row[AgentCommitsTable.type]
+                            val payload = row[AgentCommitsTable.payloadJson]
+                            val compression = row.getOrNull(compressionExpr)
                             assertTrue(type != "steer_snapshot" && type != "steer")
                             actualMap[idx to type] = payload
                             if (type == AgentCommitType.UserMessage.wireName) {
@@ -434,9 +453,14 @@ val sqliteToPostgresImporterTest by testSuite(compartment = { TestCompartment.Re
                         assertEquals("lz4", largeRowCompression, "Expected TOAST LZ4 compression on large payload_json")
 
                         // Derived session_groups when SQLite v5 omitted session_groups
-                        val groups = conn.query(
-                            """SELECT environment_id, cwd_key, cwd, group_nonce FROM "$schemaName"."session_groups"""",
-                        )
+                        val groups = SessionGroupsTable.selectAll().map { row ->
+                            listOf(
+                                row[SessionGroupsTable.environmentId],
+                                row[SessionGroupsTable.cwdKey],
+                                row[SessionGroupsTable.cwd],
+                                row[SessionGroupsTable.groupNonce],
+                            )
+                        }
                         assertEquals(listOf(listOf("eu-west-1", "p:/workspace/fixture1", "/workspace/fixture1", 1L)), groups)
                     }
                 }
@@ -456,15 +480,19 @@ val sqliteToPostgresImporterTest by testSuite(compartment = { TestCompartment.Re
                         importSqliteV5ToPostgres(SqliteImportConfig(illegalDb.absolutePath), database)
                     }
                     assertEquals(SqliteImportErrorCode.UNKNOWN_COMMIT_TYPE, err.code)
-                    val remainingTables = database.withConnection { conn ->
-                        conn.query(
+                    val remainingTables = database.transaction {
+                        exec(
                             """
                             SELECT c.relname FROM pg_catalog.pg_class AS c
                             JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace
                             WHERE n.nspname = ? AND c.relkind IN ('r', 'p')
                             """.trimIndent(),
-                            listOf(schemaName),
-                        )
+                            listOf(VarCharColumnType() to schemaName),
+                        ) { rs ->
+                            buildList {
+                                while (rs.next()) add(rs.getString(1))
+                            }
+                        }.orEmpty()
                     }
                     assertTrue(remainingTables.isEmpty(), "Expected PG schema to remain untouched/empty on illegal commit type")
                 }
@@ -884,17 +912,17 @@ val sqliteToPostgresImporterTest by testSuite(compartment = { TestCompartment.Re
                     }
                     assertEquals(SqliteImportErrorCode.TARGET_NOT_EMPTY, secondErr.code)
 
-                    val existingAgents = database.withConnection { conn ->
-                        conn.query("""SELECT agent_id, cache_nonce FROM "$schemaName"."agents"""")
-                            .map { (it[0] as Number).toInt() to (it[1] as Number).toLong() }
+                    val existingAgents = database.transaction {
+                        AgentsTable.select(AgentsTable.agentId, AgentsTable.cacheNonce)
+                            .map { it[AgentsTable.agentId] to it[AgentsTable.cacheNonce] }
                     }
                     assertEquals(listOf(7 to 2L), existingAgents)
                 }
 
                 // 3b. Incompatible targets: unknown table and partial Kodex schema
                 withIsolatedImporterSchema(env) { database, schemaName ->
-                    database.withConnection { conn ->
-                        conn.execute("""CREATE TABLE "$schemaName"."unrelated_app_table" (id INTEGER PRIMARY KEY)""")
+                    database.transaction {
+                        exec("""CREATE TABLE "$schemaName"."unrelated_app_table" (id INTEGER PRIMARY KEY)""")
                     }
                     val err = assertFailsWith<SqliteImportException> {
                         importSqliteV5ToPostgres(SqliteImportConfig(validDb.absolutePath), database)
@@ -903,8 +931,8 @@ val sqliteToPostgresImporterTest by testSuite(compartment = { TestCompartment.Re
                 }
 
                 withIsolatedImporterSchema(env) { database, schemaName ->
-                    database.withConnection { conn ->
-                        conn.execute("""CREATE TABLE "$schemaName"."agents" (agent_id INTEGER PRIMARY KEY)""")
+                    database.transaction {
+                        exec("""CREATE TABLE "$schemaName"."agents" (agent_id INTEGER PRIMARY KEY)""")
                     }
                     val err = assertFailsWith<SqliteImportException> {
                         importSqliteV5ToPostgres(SqliteImportConfig(validDb.absolutePath), database)
@@ -977,15 +1005,19 @@ val sqliteToPostgresImporterTest by testSuite(compartment = { TestCompartment.Re
                     )
 
                     // Confirm PG schema is STILL completely empty after all 4 failed imports!
-                    val tablesBeforeReentry = database.withConnection { conn ->
-                        conn.query(
+                    val tablesBeforeReentry = database.transaction {
+                        exec(
                             """
                             SELECT c.relname FROM pg_catalog.pg_class AS c
                             JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace
                             WHERE n.nspname = ? AND c.relkind IN ('r', 'p')
                             """.trimIndent(),
-                            listOf(schemaName),
-                        )
+                            listOf(VarCharColumnType() to schemaName),
+                        ) { rs ->
+                            buildList {
+                                while (rs.next()) add(rs.getString(1))
+                            }
+                        }.orEmpty()
                     }
                     assertTrue(tablesBeforeReentry.isEmpty())
 

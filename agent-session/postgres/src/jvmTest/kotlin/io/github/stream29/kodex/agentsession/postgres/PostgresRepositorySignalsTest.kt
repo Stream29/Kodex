@@ -101,9 +101,9 @@ val postgresRepositorySignalsTest by testSuite {
                             val writerOrigin = assertNotNull(changes.map { it.headers[MqHeaders.OriginId] }.distinct().single())
 
                             val writerEpoch = writer.sessionGroupsNonce.first()
-                            db.transaction { tx ->
-                                val group = checkNotNull(tx.sessionCatalogGroup(id))
-                                tx.recordSessionGroupMutation(group, group)
+                            db.transaction {
+                                val group = checkNotNull(sessionCatalogGroup(id))
+                                recordSessionGroupMutation(group, group)
                             }
                             broker.publishSignal(BackendSignalKeys.SessionGroups, mapOf(MqHeaders.OriginId to writerOrigin))
                             runCurrent()

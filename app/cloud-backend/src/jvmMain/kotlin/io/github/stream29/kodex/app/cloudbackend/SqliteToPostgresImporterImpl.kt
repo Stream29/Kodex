@@ -3,13 +3,27 @@
 package io.github.stream29.kodex.app.cloudbackend
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
+import io.github.stream29.kodex.agentstorage.postgres.AgentCommitsTable
+import io.github.stream29.kodex.agentstorage.postgres.AgentsTable
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
-import io.github.stream29.kodex.agentstorage.postgres.PostgresSqlSession
+import io.github.stream29.kodex.agentstorage.postgres.SchedulesTable
+import io.github.stream29.kodex.agentstorage.postgres.SessionCatalogViewTable
+import io.github.stream29.kodex.agentstorage.postgres.SessionGroupsTable
+import io.github.stream29.kodex.agentstorage.postgres.alignAgentIdSequence
+import io.github.stream29.kodex.agentstorage.postgres.alignScheduleIdSequence
 import io.github.stream29.kodex.agentstorage.postgres.ensureKodexPostgresSchema
 import io.github.stream29.kodex.agentstorage.postgres.requireKodexPostgresSchema
 import io.github.stream29.kodex.agentstorage.postgres.sessionGroupCwdKey
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import org.jetbrains.exposed.v1.core.Table
+import org.jetbrains.exposed.v1.core.VarCharColumnType
+import org.jetbrains.exposed.v1.core.eq
+import org.jetbrains.exposed.v1.core.isNull
+import org.jetbrains.exposed.v1.jdbc.JdbcTransaction
+import org.jetbrains.exposed.v1.jdbc.batchInsert
+import org.jetbrains.exposed.v1.jdbc.batchUpsert
+import org.jetbrains.exposed.v1.jdbc.selectAll
 import org.sqlite.JDBC as SqliteJdbcDriver
 import org.sqlite.SQLiteConfig
 import org.sqlite.SQLiteOpenMode
@@ -53,22 +67,17 @@ private val RequiredSqliteColumns: Map<String, Set<String>> = mapOf(
 
 private val OptionalSessionGroupsColumns: Set<String> = setOf("cwd_key", "cwd", "group_nonce")
 
-private val KodexBusinessTables: List<String> = listOf(
-    "agents",
-    "agent_commits",
-    "session_catalog_view",
-    "session_groups",
-    "schedules",
+private val KodexBusinessTableObjects: List<Table> = listOf(
+    AgentsTable,
+    AgentCommitsTable,
+    SessionCatalogViewTable,
+    SessionGroupsTable,
+    SchedulesTable,
 )
 
-private val KodexBusinessTablesSet: Set<String> = KodexBusinessTables.toSet()
+private val KodexBusinessTablesSet: Set<String> = KodexBusinessTableObjects.mapTo(linkedSetOf()) { it.tableName }
 
-private val AllowedTargetTables: Set<String> = KodexBusinessTablesSet + setOf(
-    "cloud_backend_metadata",
-    "cloud_environments",
-    "cloud_device_tokens",
-    "cloud_browser_sessions",
-)
+private val AllowedTargetTables: Set<String> = KodexBusinessTablesSet + CloudAuthTables.map { it.tableName }
 
 /**
  * Exhaustive 32 -> 31 mapping from non-steer `v0.9.x` SQLite v5 `agent_commits.type` wire names
@@ -188,59 +197,33 @@ public actual suspend fun importSqliteV5ToPostgres(
     val schema = database.config.schema
     val schemaIdent = quotePgIdent(schema)
     try {
-        database.transaction { tx ->
-            val lockList = KodexBusinessTables.joinToString(", ") { "$schemaIdent.${quotePgIdent(it)}" }
-            tx.execute("LOCK TABLE $lockList IN SHARE ROW EXCLUSIVE MODE")
+        database.transaction {
+            val lockList = KodexBusinessTableObjects.joinToString(", ") { "$schemaIdent.${quotePgIdent(it.tableName)}" }
+            exec("LOCK TABLE $lockList IN SHARE ROW EXCLUSIVE MODE")
 
-            for (table in KodexBusinessTables) {
-                val hasRows = tx.query("SELECT 1 FROM $schemaIdent.${quotePgIdent(table)} LIMIT 1").isNotEmpty()
-                if (hasRows) {
+            for (table in KodexBusinessTableObjects) {
+                if (!table.selectAll().limit(1).empty()) {
                     throw SqliteImportException(
                         code = SqliteImportErrorCode.TARGET_NOT_EMPTY,
-                        message = "Target PostgreSQL table '$schema.$table' is not empty; refusing to overwrite or merge.",
+                        message = "Target PostgreSQL table '$schema.${table.tableName}' is not empty; refusing to overwrite or merge.",
                     )
                 }
             }
 
-            tx.execute("SET CONSTRAINTS ALL DEFERRED")
+            exec("SET CONSTRAINTS ALL DEFERRED")
 
-            insertAgentsBatched(tx, schemaIdent, snapshot.agents)
-            insertCommitsBatched(tx, schemaIdent, snapshot.commits)
-            insertCatalogBatched(tx, schemaIdent, config.environmentId, snapshot.catalogEntries)
-            insertSessionGroupsBatched(tx, schemaIdent, config.environmentId, snapshot.sessionGroups)
-            insertSchedulesBatched(tx, schemaIdent, snapshot.schedules)
+            insertAgentsBatched(snapshot.agents)
+            insertCommitsBatched(snapshot.commits)
+            insertCatalogBatched(config.environmentId, snapshot.catalogEntries)
+            insertSessionGroupsBatched(config.environmentId, snapshot.sessionGroups)
+            insertSchedulesBatched(snapshot.schedules)
 
-            tx.execute("SET CONSTRAINTS ALL IMMEDIATE")
+            exec("SET CONSTRAINTS ALL IMMEDIATE")
 
-            val qualifiedAgents = "$schemaIdent.${quotePgIdent("agents")}"
-            val agentWatermark = snapshot.agentIdSequenceWatermark
-            if (agentWatermark != null) {
-                tx.query(
-                    "SELECT setval(pg_get_serial_sequence(?, 'agent_id'), ?, true)",
-                    listOf(qualifiedAgents, agentWatermark),
-                )
-            } else {
-                tx.query(
-                    "SELECT setval(pg_get_serial_sequence(?, 'agent_id'), 1, false)",
-                    listOf(qualifiedAgents),
-                )
-            }
+            alignAgentIdSequence(snapshot.agentIdSequenceWatermark)
+            alignScheduleIdSequence(snapshot.scheduleIdSequenceWatermark)
 
-            val qualifiedSchedules = "$schemaIdent.${quotePgIdent("schedules")}"
-            val scheduleWatermark = snapshot.scheduleIdSequenceWatermark
-            if (scheduleWatermark != null) {
-                tx.query(
-                    "SELECT setval(pg_get_serial_sequence(?, 'schedule_id'), ?, true)",
-                    listOf(qualifiedSchedules, scheduleWatermark),
-                )
-            } else {
-                tx.query(
-                    "SELECT setval(pg_get_serial_sequence(?, 'schedule_id'), 1, false)",
-                    listOf(qualifiedSchedules),
-                )
-            }
-
-            verifyImportedCounts(tx, schemaIdent, snapshot)
+            verifyImportedCounts(snapshot)
         }
     } catch (error: SqliteImportException) {
         throw error
@@ -881,16 +864,20 @@ private fun validateAndBuildSnapshot(
 private fun prepareAndValidateTargetSchema(database: PostgresDatabase) {
     val schema = database.config.schema
     val existingTables = try {
-        database.withConnection { conn ->
-            conn.query(
+        database.transaction {
+            exec(
                 """
                 SELECT c.relname
                 FROM pg_catalog.pg_class AS c
                 JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace
                 WHERE n.nspname = ? AND c.relkind IN ('r', 'p')
                 """.trimIndent(),
-                listOf(schema),
-            ).map { it[0] as String }.toSet()
+                listOf(VarCharColumnType() to schema),
+            ) { rs ->
+                buildSet {
+                    while (rs.next()) add(rs.getString(1))
+                }
+            }.orEmpty()
         }
     } catch (error: Throwable) {
         throw SqliteImportException(
@@ -943,142 +930,81 @@ private fun prepareAndValidateTargetSchema(database: PostgresDatabase) {
     }
 }
 
-private fun insertAgentsBatched(
-    tx: PostgresSqlSession,
-    schemaIdent: String,
-    rows: List<ValidatedAgentRow>,
-) {
+private fun JdbcTransaction.insertAgentsBatched(rows: List<ValidatedAgentRow>) {
     for (chunk in rows.chunked(BatchChunkSize)) {
-        val placeholders = chunk.joinToString(", ") { "(?, ?, ?, ?, ?)" }
-        val params = ArrayList<Any?>(chunk.size * 5)
-        for (row in chunk) {
-            params.add(row.agentId)
-            params.add(row.rootAgentId)
-            params.add(row.parentAgentId)
-            params.add(row.completed)
-            params.add(row.cacheNonce)
+        AgentsTable.batchInsert(chunk, shouldReturnGeneratedValues = false) { row ->
+            this[AgentsTable.agentId] = row.agentId
+            this[AgentsTable.rootAgentId] = row.rootAgentId
+            this[AgentsTable.parentAgentId] = row.parentAgentId
+            this[AgentsTable.completed] = row.completed
+            this[AgentsTable.cacheNonce] = row.cacheNonce
         }
-        tx.execute(
-            """
-            INSERT INTO $schemaIdent."agents" (agent_id, root_agent_id, parent_agent_id, completed, cache_nonce)
-            VALUES $placeholders
-            """.trimIndent(),
-            params,
-        )
     }
 }
 
-private fun insertCommitsBatched(
-    tx: PostgresSqlSession,
-    schemaIdent: String,
-    rows: List<ValidatedCommitRow>,
-) {
+private fun JdbcTransaction.insertCommitsBatched(rows: List<ValidatedCommitRow>) {
     for (chunk in rows.chunked(BatchChunkSize)) {
-        val placeholders = chunk.joinToString(", ") { "(?, ?, ?, ?, ?)" }
-        val params = ArrayList<Any?>(chunk.size * 5)
-        for (row in chunk) {
-            params.add(row.agentId)
-            params.add(row.commitIndex)
-            params.add(row.mappedType.wireName)
-            params.add(row.createdAt)
-            params.add(row.payloadJson)
+        AgentCommitsTable.batchInsert(chunk, shouldReturnGeneratedValues = false) { row ->
+            this[AgentCommitsTable.agentId] = row.agentId
+            this[AgentCommitsTable.commitIndex] = row.commitIndex
+            this[AgentCommitsTable.type] = row.mappedType.wireName
+            this[AgentCommitsTable.createdAt] = row.createdAt
+            this[AgentCommitsTable.payloadJson] = row.payloadJson
         }
-        tx.execute(
-            """
-            INSERT INTO $schemaIdent."agent_commits" (agent_id, commit_index, type, created_at, payload_json)
-            VALUES $placeholders
-            """.trimIndent(),
-            params,
-        )
     }
 }
 
-private fun insertCatalogBatched(
-    tx: PostgresSqlSession,
-    schemaIdent: String,
+private fun JdbcTransaction.insertCatalogBatched(
     environmentId: String,
     rows: List<ValidatedCatalogRow>,
 ) {
     for (chunk in rows.chunked(BatchChunkSize)) {
-        val placeholders = chunk.joinToString(", ") { "(?, ?, ?, ?, ?, ?)" }
-        val params = ArrayList<Any?>(chunk.size * 6)
-        for (row in chunk) {
-            params.add(row.rootAgentId)
-            params.add(environmentId)
-            params.add(row.name)
-            params.add(row.cwd)
-            params.add(row.createdAt)
-            params.add(row.updatedAt)
+        SessionCatalogViewTable.batchInsert(chunk, shouldReturnGeneratedValues = false) { row ->
+            this[SessionCatalogViewTable.rootAgentId] = row.rootAgentId
+            this[SessionCatalogViewTable.environmentId] = environmentId
+            this[SessionCatalogViewTable.name] = row.name
+            this[SessionCatalogViewTable.cwd] = row.cwd
+            this[SessionCatalogViewTable.createdAt] = row.createdAt
+            this[SessionCatalogViewTable.updatedAt] = row.updatedAt
         }
-        tx.execute(
-            """
-            INSERT INTO $schemaIdent."session_catalog_view" (root_agent_id, environment_id, name, cwd, created_at, updated_at)
-            VALUES $placeholders
-            """.trimIndent(),
-            params,
-        )
     }
 }
 
-private fun insertSessionGroupsBatched(
-    tx: PostgresSqlSession,
-    schemaIdent: String,
+private fun JdbcTransaction.insertSessionGroupsBatched(
     environmentId: String,
     rows: List<ValidatedSessionGroupRow>,
 ) {
     for (chunk in rows.chunked(BatchChunkSize)) {
-        val placeholders = chunk.joinToString(", ") { "(?, ?, ?, ?)" }
-        val params = ArrayList<Any?>(chunk.size * 4)
-        for (row in chunk) {
-            params.add(environmentId)
-            params.add(sessionGroupCwdKey(row.cwd))
-            params.add(row.cwd)
-            params.add(row.groupNonce)
+        SessionGroupsTable.batchUpsert(
+            chunk,
+            SessionGroupsTable.environmentId,
+            SessionGroupsTable.cwdKey,
+            shouldReturnGeneratedValues = false,
+        ) { row ->
+            this[SessionGroupsTable.environmentId] = environmentId
+            this[SessionGroupsTable.cwdKey] = sessionGroupCwdKey(row.cwd)
+            this[SessionGroupsTable.cwd] = row.cwd
+            this[SessionGroupsTable.groupNonce] = row.groupNonce
         }
-        tx.execute(
-            """
-            INSERT INTO $schemaIdent."session_groups" (environment_id, cwd_key, cwd, group_nonce)
-            VALUES $placeholders
-            """.trimIndent(),
-            params,
-        )
     }
 }
 
-private fun insertSchedulesBatched(
-    tx: PostgresSqlSession,
-    schemaIdent: String,
-    rows: List<ValidatedScheduleRow>,
-) {
+private fun JdbcTransaction.insertSchedulesBatched(rows: List<ValidatedScheduleRow>) {
     for (chunk in rows.chunked(BatchChunkSize)) {
-        val placeholders = chunk.joinToString(", ") { "(?, ?, ?, ?, ?, ?)" }
-        val params = ArrayList<Any?>(chunk.size * 6)
-        for (row in chunk) {
-            params.add(row.scheduleId)
-            params.add(row.agentId)
-            params.add(row.triggerAt)
-            params.add(row.cron)
-            params.add(row.description)
-            params.add(row.createdAt)
+        SchedulesTable.batchInsert(chunk, shouldReturnGeneratedValues = false) { row ->
+            this[SchedulesTable.scheduleId] = row.scheduleId
+            this[SchedulesTable.agentId] = row.agentId
+            this[SchedulesTable.triggerAt] = row.triggerAt
+            this[SchedulesTable.cron] = row.cron
+            this[SchedulesTable.description] = row.description
+            this[SchedulesTable.createdAt] = row.createdAt
         }
-        tx.execute(
-            """
-            INSERT INTO $schemaIdent."schedules" (schedule_id, agent_id, trigger_at, cron, description, created_at)
-            VALUES $placeholders
-            """.trimIndent(),
-            params,
-        )
     }
 }
 
-private fun verifyImportedCounts(
-    tx: PostgresSqlSession,
-    schemaIdent: String,
-    snapshot: ValidatedSourceSnapshot,
-) {
-    fun assertCount(label: String, sql: String, expected: Int, params: List<Any?> = emptyList()) {
-        val actual = (tx.query(sql, params).single()[0] as Number).toInt()
-        if (actual != expected) {
+private fun JdbcTransaction.verifyImportedCounts(snapshot: ValidatedSourceSnapshot) {
+    fun assertCount(label: String, actual: Long, expected: Int) {
+        if (actual != expected.toLong()) {
             throw SqliteImportException(
                 code = SqliteImportErrorCode.VERIFICATION_FAILED,
                 message = "Post-import count mismatch for $label: expected $expected, found $actual.",
@@ -1086,30 +1012,23 @@ private fun verifyImportedCounts(
         }
     }
 
-    assertCount("agents", """SELECT count(*) FROM $schemaIdent."agents"""", snapshot.agents.size)
+    assertCount("agents", AgentsTable.selectAll().count(), snapshot.agents.size)
     assertCount(
         "root agents",
-        """SELECT count(*) FROM $schemaIdent."agents" WHERE parent_agent_id IS NULL""",
+        AgentsTable.selectAll().where { AgentsTable.parentAgentId.isNull() }.count(),
         snapshot.rootSessionsCount,
     )
-    assertCount("agent_commits", """SELECT count(*) FROM $schemaIdent."agent_commits"""", snapshot.commits.size)
+    assertCount("agent_commits", AgentCommitsTable.selectAll().count(), snapshot.commits.size)
     assertCount(
         "assistant_message_final commits",
-        """SELECT count(*) FROM $schemaIdent."agent_commits" WHERE type = ?""",
+        AgentCommitsTable.selectAll()
+            .where { AgentCommitsTable.type eq AgentCommitType.AssistantMessageFinal.wireName }
+            .count(),
         snapshot.expectedFinalAssistantCommitCount,
-        listOf(AgentCommitType.AssistantMessageFinal.wireName),
     )
-    assertCount(
-        "session_catalog_view",
-        """SELECT count(*) FROM $schemaIdent."session_catalog_view"""",
-        snapshot.catalogEntries.size,
-    )
-    assertCount(
-        "session_groups",
-        """SELECT count(*) FROM $schemaIdent."session_groups"""",
-        snapshot.sessionGroups.size,
-    )
-    assertCount("schedules", """SELECT count(*) FROM $schemaIdent."schedules"""", snapshot.schedules.size)
+    assertCount("session_catalog_view", SessionCatalogViewTable.selectAll().count(), snapshot.catalogEntries.size)
+    assertCount("session_groups", SessionGroupsTable.selectAll().count(), snapshot.sessionGroups.size)
+    assertCount("schedules", SchedulesTable.selectAll().count(), snapshot.schedules.size)
 }
 
 private fun buildReadOnlySqliteUri(file: File): String {

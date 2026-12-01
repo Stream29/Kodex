@@ -18,10 +18,15 @@ import io.github.stream29.kodex.agentstorage.contract.StorageFrontierMismatchExc
 import io.github.stream29.kodex.agentstorage.contract.ext.answerAskUser
 import io.github.stream29.kodex.agentstorage.contract.ext.createAskUser
 import io.github.stream29.kodex.agentstorage.contract.ext.initialize
+import io.github.stream29.kodex.agentstorage.postgres.AgentCommitsTable
+import io.github.stream29.kodex.agentstorage.postgres.AgentsTable
 import io.github.stream29.kodex.agentstorage.postgres.PostgresConfig
 import io.github.stream29.kodex.agentstorage.postgres.PostgresCredentials
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.agentstorage.postgres.PostgresSslMode
+import org.jetbrains.exposed.v1.core.eq
+import org.jetbrains.exposed.v1.jdbc.insertReturning
+import org.jetbrains.exposed.v1.jdbc.selectAll
 import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.agentturn.contract.TurnControlInterruptMode
 import io.github.stream29.kodex.agentturn.contract.TurnState
@@ -294,7 +299,7 @@ private suspend fun withDualCloudBackend(
     )
     val creds = PostgresCredentials(stack.pgUser, stack.pgPassword)
     PostgresDatabase.open(adminConfig, creds).use { adminDb ->
-        adminDb.withConnection { conn -> conn.execute("""CREATE SCHEMA "$schemaName"""") }
+        adminDb.transaction { exec("""CREATE SCHEMA "$schemaName"""") }
     }
 
     try {
@@ -437,7 +442,7 @@ private suspend fun withDualCloudBackend(
     } finally {
         runCatching {
             PostgresDatabase.open(adminConfig, creds).use { adminDb ->
-                adminDb.withConnection { conn -> conn.execute("""DROP SCHEMA IF EXISTS "$schemaName" CASCADE""") }
+                adminDb.transaction { exec("""DROP SCHEMA IF EXISTS "$schemaName" CASCADE""") }
             }
         }
         runCatching { tempRoot.deleteRecursively() }
@@ -461,8 +466,8 @@ private suspend fun createInitializedUnopenedRootAgent(
 }
 
 private suspend fun countSteerSnapshotRows(database: PostgresDatabase): Int = withContext(Dispatchers.IO) {
-    database.withConnection { conn ->
-        (conn.query("SELECT count(*) FROM agent_commits WHERE type = 'steer_snapshot'").single()[0] as Number).toInt()
+    database.transaction {
+        AgentCommitsTable.selectAll().where { AgentCommitsTable.type eq "steer_snapshot" }.count().toInt()
     }
 }
 
@@ -542,12 +547,12 @@ val cloudTurnControlEndToEndTest by testSuite(compartment = { TestCompartment.Re
 
                 // Cross-instance delete() check: seed an active Turn lease on a child subagent and verify Node A refuses deletion.
                 val childId = withContext(Dispatchers.IO) {
-                    ctx.database.transaction { tx ->
-                        val row = tx.query(
-                            "INSERT INTO agents (root_agent_id, parent_agent_id) VALUES (?, ?) RETURNING agent_id",
-                            listOf(agentId.value, agentId.value),
-                        ).single()
-                        AgentId((row[0] as Number).toInt())
+                    ctx.database.transaction {
+                        val nextId = AgentsTable.insertReturning(listOf(AgentsTable.agentId)) {
+                            it[rootAgentId] = agentId.value
+                            it[parentAgentId] = agentId.value
+                        }.single()[AgentsTable.agentId]
+                        AgentId(nextId)
                     }
                 }
                 ctx.nodeB.turnStore.startTurn(childId, "child-turn-b", TurnState.RequestLlm.Streaming(0L, 0))

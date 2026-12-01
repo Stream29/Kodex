@@ -1,6 +1,7 @@
 package io.github.stream29.kodex.agentstorage.postgres
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import org.jetbrains.exposed.v1.jdbc.JdbcTransaction
 
 /** Target PostgreSQL schema version for the Cloud JVM Backend store. */
 public const val PostgresSchemaVersion: Int = 1
@@ -53,11 +54,11 @@ public expect fun grantReadOnlySqlRole(
     enforceReadOnlyRole: Boolean = true,
 )
 
-/** Rebuilds one existing root's `session_catalog_view` projection inside an active transaction. */
-public expect fun PostgresSqlSession.recomputeSessionCatalog(rootAgentId: AgentId)
+/** Rebuilds one existing root's `session_catalog_view` projection inside an active Exposed transaction. */
+public expect fun JdbcTransaction.recomputeSessionCatalog(rootAgentId: AgentId)
 
 /** Aligns the `agents.agent_id` identity sequence watermark after explicit ID inserts or imports. */
-public expect fun PostgresSqlSession.alignAgentIdSequence()
+public expect fun JdbcTransaction.alignAgentIdSequence(minWatermark: Long? = null)
 
 /** Aligns the `schedules.schedule_id` identity sequence watermark after explicit ID inserts or imports. */
-public expect fun PostgresSqlSession.alignScheduleIdSequence()
+public expect fun JdbcTransaction.alignScheduleIdSequence(minWatermark: Long? = null)

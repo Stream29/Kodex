@@ -9,6 +9,7 @@ import io.github.stream29.kodex.agenteventbus.SignalDelivery
 import io.github.stream29.kodex.agenteventbus.publishSignal
 import io.github.stream29.kodex.agenteventbus.subscribeSignals
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.postgres.AgentsTable
 import io.github.stream29.kodex.agentstorage.postgres.PostgresChannelBinding
 import io.github.stream29.kodex.agentstorage.postgres.PostgresConfig
 import io.github.stream29.kodex.agentstorage.postgres.PostgresCredentials
@@ -16,6 +17,7 @@ import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.agentstorage.postgres.PostgresFailure
 import io.github.stream29.kodex.agentstorage.postgres.PostgresPoolConfig
 import io.github.stream29.kodex.agentstorage.postgres.PostgresSslMode
+import io.github.stream29.kodex.agentstorage.postgres.SchedulesTable
 import io.github.stream29.kodex.agentstorage.postgres.initializeKodexPostgresSchema
 import io.github.stream29.kodex.utils.mq.DefaultMqTopicBufferCapacity
 import io.github.stream29.kodex.utils.mq.InMemoryMqBroker
@@ -26,6 +28,10 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
+import org.jetbrains.exposed.v1.core.eq
+import org.jetbrains.exposed.v1.jdbc.deleteAll
+import org.jetbrains.exposed.v1.jdbc.deleteWhere
+import org.jetbrains.exposed.v1.jdbc.insert
 import kotlin.random.Random
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -55,7 +61,7 @@ private suspend fun <T> withIsolatedSchedulePostgres(block: suspend (PostgresDat
         appPool = PostgresPoolConfig(poolName = "admin-$schemaName", maximumPoolSize = 2, minimumIdle = 0),
     )
     PostgresDatabase.open(adminConfig, creds).use { admin ->
-        admin.withConnection { it.execute("CREATE SCHEMA \"$schemaName\"") }
+        admin.transaction { exec("CREATE SCHEMA \"$schemaName\"") }
         val testConfig = PostgresConfig(
             host = host,
             port = port,
@@ -72,7 +78,7 @@ private suspend fun <T> withIsolatedSchedulePostgres(block: suspend (PostgresDat
             }
         } finally {
             runCatching {
-                admin.withConnection { it.execute("DROP SCHEMA IF EXISTS \"$schemaName\" CASCADE") }
+                admin.transaction { exec("DROP SCHEMA IF EXISTS \"$schemaName\" CASCADE") }
             }
         }
     }
@@ -82,7 +88,12 @@ val postgresScheduleRepositoryTest by testSuite {
     test("persists schedules in PostgreSQL, preserves sub-second TIMESTAMPTZ ordering, and reloads earliest trigger on reopen") {
         runTest {
             withIsolatedSchedulePostgres { db ->
-                db.withConnection { it.execute("INSERT INTO agents (agent_id, root_agent_id) VALUES (7, 7)") }
+                db.transaction {
+                    AgentsTable.insert {
+                        it[agentId] = 7
+                        it[rootAgentId] = 7
+                    }
+                }
                 val broker = InMemoryMqBroker()
                 val dispatcher = StandardTestDispatcher(testScheduler)
                 val repo = backgroundScope.PostgresScheduleRepository(db, broker, dispatcher)
@@ -129,9 +140,23 @@ val postgresScheduleRepositoryTest by testSuite {
     test("deleteForSessionInTransaction and FK ON DELETE CASCADE remove root and child agent schedules cleanly") {
         runTest {
             withIsolatedSchedulePostgres { db ->
-                db.withConnection { conn ->
-                    conn.execute("INSERT INTO agents (agent_id, root_agent_id) VALUES (20, 20), (10, 10), (30, 30)")
-                    conn.execute("INSERT INTO agents (agent_id, root_agent_id, parent_agent_id) VALUES (11, 20, 20), (31, 30, 30)")
+                db.transaction {
+                    for (root in listOf(20, 10, 30)) {
+                        AgentsTable.insert {
+                            it[agentId] = root
+                            it[rootAgentId] = root
+                        }
+                    }
+                    AgentsTable.insert {
+                        it[agentId] = 11
+                        it[rootAgentId] = 20
+                        it[parentAgentId] = 20
+                    }
+                    AgentsTable.insert {
+                        it[agentId] = 31
+                        it[rootAgentId] = 30
+                        it[parentAgentId] = 30
+                    }
                 }
 
                 val dispatcher = StandardTestDispatcher(testScheduler)
@@ -146,9 +171,9 @@ val postgresScheduleRepositoryTest by testSuite {
                 val survivor = repo.create(agentId = AgentId(10), triggerAt = t3, cron = null, description = "other-session", createdAt = created)
                 assertEquals(t1, repo.nextTriggerAt.value)
 
-                val afterCommit = db.transaction { tx ->
-                    repo.deleteForSessionInTransaction(tx, AgentId(20)).also {
-                        tx.execute("DELETE FROM agents WHERE agent_id = 20")
+                val afterCommit = db.transaction {
+                    repo.deleteForSessionInTransaction(this, AgentId(20)).also {
+                        AgentsTable.deleteWhere { agentId eq 20 }
                     }
                 }
                 afterCommit()
@@ -161,7 +186,9 @@ val postgresScheduleRepositoryTest by testSuite {
                 // Direct DELETE FROM agents cascades to schedules via FK ON DELETE CASCADE.
                 repo.create(agentId = AgentId(30), triggerAt = t3, cron = null, description = "cascade-root", createdAt = created)
                 repo.create(agentId = AgentId(31), triggerAt = t3, cron = null, description = "cascade-child", createdAt = created)
-                db.withConnection { it.execute("DELETE FROM agents WHERE agent_id = 30") }
+                db.transaction {
+                    AgentsTable.deleteWhere { agentId eq 30 }
+                }
                 assertTrue(repo.list(AgentId(30)).isEmpty())
                 assertTrue(repo.list(AgentId(31)).isEmpty())
             }
@@ -171,9 +198,12 @@ val postgresScheduleRepositoryTest by testSuite {
     test("create, advance, and delete leave the projection and broker unchanged when COMMIT fails") {
         runTest {
             withIsolatedSchedulePostgres { db ->
-                db.withConnection { conn ->
-                    conn.execute("INSERT INTO agents (agent_id, root_agent_id) VALUES (7, 7)")
-                    conn.execute(
+                db.transaction {
+                    AgentsTable.insert {
+                        it[agentId] = 7
+                        it[rootAgentId] = 7
+                    }
+                    exec(
                         """
                         CREATE FUNCTION reject_sched_fn() RETURNS trigger LANGUAGE plpgsql AS $$
                         BEGIN
@@ -192,26 +222,26 @@ val postgresScheduleRepositoryTest by testSuite {
                 val first = Instant.fromEpochSeconds(10)
                 val changed = Instant.fromEpochSeconds(20)
 
-                db.withConnection { it.execute("CREATE TRIGGER reject_insert AFTER INSERT ON schedules FOR EACH ROW EXECUTE FUNCTION reject_sched_fn()") }
+                db.transaction { exec("CREATE TRIGGER reject_insert AFTER INSERT ON schedules FOR EACH ROW EXECUTE FUNCTION reject_sched_fn()") }
                 assertFailsWith<PostgresFailure> { repo.create(AgentId(7), first, null, "rollback", first) }
                 runCurrent()
                 assertNull(repo.nextTriggerAt.value)
                 assertTrue(observed.isEmpty())
                 assertTrue(repo.list(AgentId(7)).isEmpty())
 
-                db.withConnection { it.execute("DROP TRIGGER reject_insert ON schedules") }
+                db.transaction { exec("DROP TRIGGER reject_insert ON schedules") }
                 val saved = repo.create(AgentId(7), first, null, "saved", first)
                 runCurrent()
                 assertEquals(BackendSignalKeys.Schedules, (observed.single() as SignalDelivery.Signal).routingKey)
                 observed.clear()
 
-                db.withConnection { it.execute("CREATE TRIGGER reject_update AFTER UPDATE ON schedules FOR EACH ROW EXECUTE FUNCTION reject_sched_fn()") }
+                db.transaction { exec("CREATE TRIGGER reject_update AFTER UPDATE ON schedules FOR EACH ROW EXECUTE FUNCTION reject_sched_fn()") }
                 assertFailsWith<PostgresFailure> { repo.advance(saved.scheduleId, changed) }
                 runCurrent()
                 assertEquals(first, repo.nextTriggerAt.value)
                 assertTrue(observed.isEmpty())
 
-                db.withConnection { it.execute("CREATE TRIGGER reject_delete AFTER DELETE ON schedules FOR EACH ROW EXECUTE FUNCTION reject_sched_fn()") }
+                db.transaction { exec("CREATE TRIGGER reject_delete AFTER DELETE ON schedules FOR EACH ROW EXECUTE FUNCTION reject_sched_fn()") }
                 assertFailsWith<PostgresFailure> { repo.delete(saved.scheduleId) }
                 runCurrent()
                 assertEquals(first, repo.nextTriggerAt.value)
@@ -224,7 +254,12 @@ val postgresScheduleRepositoryTest by testSuite {
     test("shared broker refreshes scoped peers after schedule writes and session cleanup") {
         runTest {
             withIsolatedSchedulePostgres { db ->
-                db.withConnection { it.execute("INSERT INTO agents(agent_id, root_agent_id) VALUES (7, 7)") }
+                db.transaction {
+                    AgentsTable.insert {
+                        it[agentId] = 7
+                        it[rootAgentId] = 7
+                    }
+                }
                 val broker = InMemoryMqBroker()
                 val dispatcher = StandardTestDispatcher(testScheduler)
                 val writer = backgroundScope.PostgresScheduleRepository(db, broker, dispatcher)
@@ -244,8 +279,8 @@ val postgresScheduleRepositoryTest by testSuite {
                 writer.create(AgentId(7), first, null, "remove with session", first)
                 runCurrent()
                 assertFailsWith<IllegalStateException> {
-                    db.transaction { tx ->
-                        writer.deleteForSessionInTransaction(tx, AgentId(7))
+                    db.transaction {
+                        writer.deleteForSessionInTransaction(this, AgentId(7))
                         error("outer transaction rolls back")
                     }
                 }
@@ -256,7 +291,7 @@ val postgresScheduleRepositoryTest by testSuite {
                 backgroundScope.launch(start = CoroutineStart.UNDISPATCHED) {
                     broker.subscribeSignals(setOf(BackendSignalKeys.Schedules), DefaultMqTopicBufferCapacity).collect { observed += it }
                 }
-                val afterCommit = db.transaction { tx -> writer.deleteForSessionInTransaction(tx, AgentId(7)) }
+                val afterCommit = db.transaction { writer.deleteForSessionInTransaction(this, AgentId(7)) }
                 assertEquals(first, writer.nextTriggerAt.value, "Do not mutate before after-commit runs")
                 afterCommit()
                 assertNull(writer.nextTriggerAt.value, "Local projection updates synchronously after commit")
@@ -264,7 +299,7 @@ val postgresScheduleRepositoryTest by testSuite {
                 assertNull(reader.nextTriggerAt.value)
                 assertEquals(1, observed.size)
 
-                db.transaction { tx -> writer.deleteForSessionInTransaction(tx, AgentId(7)) }()
+                db.transaction { writer.deleteForSessionInTransaction(this, AgentId(7)) }()
                 runCurrent()
                 assertEquals(1, observed.size, "No signal when session has no schedules")
             }
@@ -274,7 +309,12 @@ val postgresScheduleRepositoryTest by testSuite {
     test("schedule overflow forces a reread even when the remaining hint is a loopback") {
         runTest {
             withIsolatedSchedulePostgres { db ->
-                db.withConnection { it.execute("INSERT INTO agents(agent_id, root_agent_id) VALUES (7, 7)") }
+                db.transaction {
+                    AgentsTable.insert {
+                        it[agentId] = 7
+                        it[rootAgentId] = 7
+                    }
+                }
                 val transport = InMemoryMqBroker()
                 val limited = object : MqBroker by transport {
                     override fun subscribeTopic(exchange: String, bindingKeys: Set<String>, bufferCapacity: Int) =
@@ -293,7 +333,7 @@ val postgresScheduleRepositoryTest by testSuite {
                 val self = assertNotNull(observed.single().headers[MqHeaders.OriginId])
                 val originHeaders = mapOf(MqHeaders.OriginId to self)
 
-                db.withConnection { it.execute("DELETE FROM schedules") }
+                db.transaction { SchedulesTable.deleteAll() }
                 transport.publishSignal(BackendSignalKeys.Schedules, originHeaders)
                 runCurrent()
                 assertEquals(first, repo.nextTriggerAt.value)

@@ -17,7 +17,14 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessag
 import io.github.stream29.kodex.agentstorage.contract.ext.initialize
 import io.github.stream29.kodex.agentstorage.contract.getCommitExact
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
+import io.github.stream29.kodex.agentstorage.postgres.AgentCommitsTable
+import io.github.stream29.kodex.agentstorage.postgres.AgentsTable
+import io.github.stream29.kodex.agentstorage.postgres.SessionCatalogViewTable
 import io.github.stream29.kodex.agentstorage.postgres.alignAgentIdSequence
+import org.jetbrains.exposed.v1.core.and
+import org.jetbrains.exposed.v1.core.eq
+import org.jetbrains.exposed.v1.jdbc.batchInsert
+import org.jetbrains.exposed.v1.jdbc.update
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
@@ -98,10 +105,15 @@ val postgresAgentIdStorageTest by testSuite(compartment = { TestCompartment.Real
 
     test("root lookup, fork, archive and child relations use unified root AgentId") {
         withIsolatedSessionPostgres { db ->
-            db.transaction { tx ->
-                tx.execute("INSERT INTO agents(agent_id, root_agent_id) VALUES (90, 90), (12, 12)")
-                tx.execute("INSERT INTO session_catalog_view(root_agent_id) VALUES (12), (90)")
-                tx.alignAgentIdSequence()
+            db.transaction {
+                AgentsTable.batchInsert(listOf(90, 12), shouldReturnGeneratedValues = false) { id ->
+                    this[AgentsTable.agentId] = id
+                    this[AgentsTable.rootAgentId] = id
+                }
+                SessionCatalogViewTable.batchInsert(listOf(12, 90), shouldReturnGeneratedValues = false) { id ->
+                    this[SessionCatalogViewTable.rootAgentId] = id
+                }
+                alignAgentIdSequence()
             }
             val scope = CoroutineScope(currentCoroutineContext() + SupervisorJob())
             try {
@@ -195,11 +207,12 @@ val postgresAgentIdStorageTest by testSuite(compartment = { TestCompartment.Real
                             it.commit(settings("beyond the boundary"))
                         }
                         repository.closeSession(agentId)
-                        db.withConnection { conn ->
-                            conn.execute(
-                                "UPDATE agent_commits SET commit_index = 5 WHERE agent_id = ? AND commit_index = 1",
-                                listOf(agentId.value),
-                            )
+                        db.transaction {
+                            AgentCommitsTable.update({
+                                (AgentCommitsTable.agentId eq agentId.value) and (AgentCommitsTable.commitIndex eq 1)
+                            }) {
+                                it[commitIndex] = 5
+                            }
                         }
                         val reopened = repository.open(agentId)
                         assertFailsWith<AgentForkSourceChanged> { repository.createAgentFork(agentId, source, 4) }

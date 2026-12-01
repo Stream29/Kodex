@@ -15,6 +15,22 @@ import io.github.stream29.kodex.env.protocol.EnvironmentControlJson
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.OsPlatform
 import io.github.stream29.kodex.env.protocol.TokenRole
+import org.jetbrains.exposed.v1.core.ResultRow
+import org.jetbrains.exposed.v1.core.SortOrder
+import org.jetbrains.exposed.v1.core.VarCharColumnType
+import org.jetbrains.exposed.v1.core.and
+import org.jetbrains.exposed.v1.core.eq
+import org.jetbrains.exposed.v1.core.inSubQuery
+import org.jetbrains.exposed.v1.core.innerJoin
+import org.jetbrains.exposed.v1.core.isNull
+import org.jetbrains.exposed.v1.jdbc.SchemaUtils
+import org.jetbrains.exposed.v1.jdbc.exists
+import org.jetbrains.exposed.v1.jdbc.insert
+import org.jetbrains.exposed.v1.jdbc.insertIgnore
+import org.jetbrains.exposed.v1.jdbc.select
+import org.jetbrains.exposed.v1.jdbc.selectAll
+import org.jetbrains.exposed.v1.jdbc.update
+import org.jetbrains.exposed.v1.jdbc.upsertReturning
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.Base64
@@ -32,76 +48,43 @@ private val UrlSafeBase64: Base64.Encoder = Base64.getUrlEncoder().withoutPaddin
 public actual fun ensureCloudAuthSchema(database: PostgresDatabase) {
     val initialBackendInstanceId = UUID.randomUUID().toString()
     val now = Clock.System.now()
-    database.transaction { tx ->
-        tx.execute(
+    val schema = database.config.schema
+    val schemaIdent = quotePgIdentifier(schema)
+    val tableList = CloudAuthTables.joinToString(", ") { "$schemaIdent.${quotePgIdentifier(it.tableName)}" }
+
+    database.transaction {
+        if (CloudDeviceTokensTable.exists()) {
+            exec("ALTER TABLE cloud_device_tokens ADD COLUMN IF NOT EXISTS role TEXT NOT NULL DEFAULT 'FrontendClient'")
+            exec("ALTER TABLE cloud_device_tokens ADD COLUMN IF NOT EXISTS bound_environment_id TEXT")
+        }
+        SchemaUtils.create(
+            CloudBackendMetadataTable,
+            CloudEnvironmentsTable,
+            CloudDeviceTokensTable,
+            CloudBrowserSessionsTable,
+        )
+        CloudBackendMetadataTable.insertIgnore {
+            it[singletonKey] = 1
+            it[backendInstanceId] = initialBackendInstanceId
+            it[createdAt] = now
+        }
+        exec("REVOKE ALL PRIVILEGES ON TABLE $tableList FROM PUBLIC")
+        val readOnlyGrantees = exec(
             """
-            CREATE TABLE IF NOT EXISTS cloud_backend_metadata (
-                singleton_key INTEGER PRIMARY KEY CHECK (singleton_key = 1),
-                backend_instance_id TEXT NOT NULL,
-                created_at TIMESTAMPTZ NOT NULL
-            )
+            SELECT DISTINCT g.grantee::text
+            FROM information_schema.role_table_grants AS g
+            WHERE g.table_schema = ? AND g.table_name = 'agents'
+              AND g.grantee <> current_user AND g.grantee <> 'PUBLIC'
             """.trimIndent(),
-        )
-        tx.execute(
-            """
-            INSERT INTO cloud_backend_metadata (singleton_key, backend_instance_id, created_at)
-            VALUES (1, ?, ?)
-            ON CONFLICT (singleton_key) DO NOTHING
-            """.trimIndent(),
-            listOf(initialBackendInstanceId, now),
-        )
-        tx.execute(
-            """
-            CREATE TABLE IF NOT EXISTS cloud_environments (
-                environment_id TEXT PRIMARY KEY,
-                display_name TEXT NOT NULL,
-                os_platform TEXT NOT NULL,
-                hostname TEXT NOT NULL,
-                capabilities_json TEXT NOT NULL,
-                revoked_at TIMESTAMPTZ,
-                last_heartbeat_at TIMESTAMPTZ,
-                created_at TIMESTAMPTZ NOT NULL
-            )
-            """.trimIndent(),
-        )
-        tx.execute(
-            """
-            CREATE TABLE IF NOT EXISTS cloud_device_tokens (
-                token_id TEXT PRIMARY KEY,
-                label TEXT NOT NULL,
-                token_hash TEXT NOT NULL UNIQUE,
-                role TEXT NOT NULL DEFAULT 'FrontendClient',
-                bound_environment_id TEXT,
-                created_at TIMESTAMPTZ NOT NULL,
-                expires_at TIMESTAMPTZ,
-                revoked_at TIMESTAMPTZ,
-                last_used_at TIMESTAMPTZ
-            )
-            """.trimIndent(),
-        )
-        tx.execute(
-            "ALTER TABLE cloud_device_tokens ADD COLUMN IF NOT EXISTS role TEXT NOT NULL DEFAULT 'FrontendClient'",
-        )
-        tx.execute(
-            "ALTER TABLE cloud_device_tokens ADD COLUMN IF NOT EXISTS bound_environment_id TEXT",
-        )
-        tx.execute(
-            "CREATE INDEX IF NOT EXISTS idx_cloud_device_tokens_bound_env ON cloud_device_tokens(bound_environment_id)",
-        )
-        tx.execute(
-            """
-            CREATE TABLE IF NOT EXISTS cloud_browser_sessions (
-                session_id_hash TEXT PRIMARY KEY,
-                token_id TEXT NOT NULL REFERENCES cloud_device_tokens(token_id) ON DELETE CASCADE,
-                created_at TIMESTAMPTZ NOT NULL,
-                expires_at TIMESTAMPTZ NOT NULL,
-                revoked_at TIMESTAMPTZ
-            )
-            """.trimIndent(),
-        )
-        tx.execute(
-            "CREATE INDEX IF NOT EXISTS idx_cloud_browser_sessions_token_id ON cloud_browser_sessions(token_id)",
-        )
+            listOf(VarCharColumnType() to schema),
+        ) { rs ->
+            buildList {
+                while (rs.next()) rs.getString(1)?.let(::add)
+            }
+        }.orEmpty()
+        for (grantee in readOnlyGrantees) {
+            exec("REVOKE ALL PRIVILEGES ON TABLE $tableList FROM ${quotePgIdentifier(grantee)}")
+        }
     }
 }
 
@@ -114,10 +97,13 @@ public actual class PostgresDeviceTokenStore actual constructor(
     private val database: PostgresDatabase,
     private val clock: Clock,
 ) {
-    public actual fun getBackendInstanceId(): BackendInstanceId = database.withConnection { conn ->
-        val raw = conn.query(
-            "SELECT backend_instance_id FROM cloud_backend_metadata WHERE singleton_key = 1 LIMIT 1",
-        ).singleOrNull()?.firstOrNull() as? String
+    public actual fun getBackendInstanceId(): BackendInstanceId = database.transaction {
+        val raw = CloudBackendMetadataTable
+            .select(CloudBackendMetadataTable.backendInstanceId)
+            .where { CloudBackendMetadataTable.singletonKey eq 1 }
+            .limit(1)
+            .singleOrNull()
+            ?.get(CloudBackendMetadataTable.backendInstanceId)
             ?: error("cloud_backend_metadata is not initialized; call ensureCloudAuthSchema(database) first.")
         BackendInstanceId(raw)
     }
@@ -146,15 +132,16 @@ public actual class PostgresDeviceTokenStore actual constructor(
         val tokenId = "tok_${randomHex(12)}"
         val plaintextToken = "kdx_${randomUrlSafeToken(32)}"
         val tokenHash = sha256Hex(plaintextToken)
-        database.transaction { tx ->
-            tx.execute(
-                """
-                INSERT INTO cloud_device_tokens (
-                    token_id, label, token_hash, role, bound_environment_id, created_at, expires_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?)
-                """.trimIndent(),
-                listOf(tokenId, trimmedLabel, tokenHash, role.name, boundEnvironmentId?.value, now, expiresAt),
-            )
+        database.transaction {
+            CloudDeviceTokensTable.insert {
+                it[CloudDeviceTokensTable.tokenId] = tokenId
+                it[CloudDeviceTokensTable.label] = trimmedLabel
+                it[CloudDeviceTokensTable.tokenHash] = tokenHash
+                it[CloudDeviceTokensTable.role] = role.name
+                it[CloudDeviceTokensTable.boundEnvironmentId] = boundEnvironmentId?.value
+                it[CloudDeviceTokensTable.createdAt] = now
+                it[CloudDeviceTokensTable.expiresAt] = expiresAt
+            }
         }
         return IssuedDeviceToken(
             record = DeviceTokenRecord(
@@ -171,49 +158,32 @@ public actual class PostgresDeviceTokenStore actual constructor(
         )
     }
 
-    public actual fun listTokens(): List<DeviceTokenRecord> = database.withConnection { conn ->
-        conn.query(
-            """
-            SELECT token_id, label, role, bound_environment_id, created_at, expires_at, revoked_at, last_used_at
-            FROM cloud_device_tokens
-            ORDER BY created_at DESC, token_id ASC
-            """.trimIndent(),
-        ).map { row ->
-            DeviceTokenRecord(
-                tokenId = row[0] as String,
-                label = row[1] as String,
-                role = parseTokenRoleColumn(row[2] as String),
-                boundEnvironmentId = (row[3] as String?)?.let(::EnvironmentId),
-                createdAt = row[4] as Instant,
-                expiresAt = row[5] as Instant?,
-                revokedAt = row[6] as Instant?,
-                lastUsedAt = row[7] as Instant?,
+    public actual fun listTokens(): List<DeviceTokenRecord> = database.transaction {
+        CloudDeviceTokensTable
+            .selectAll()
+            .orderBy(
+                CloudDeviceTokensTable.createdAt to SortOrder.DESC,
+                CloudDeviceTokensTable.tokenId to SortOrder.ASC,
             )
-        }
+            .map(::rowToDeviceTokenRecord)
     }
 
     public actual fun revokeToken(tokenId: String): Boolean {
         val trimmedId = tokenId.trim()
         if (trimmedId.isEmpty()) return false
         val now = clock.now()
-        return database.transaction { tx ->
-            val updated = tx.execute(
-                """
-                UPDATE cloud_device_tokens
-                SET revoked_at = ?
-                WHERE token_id = ? AND revoked_at IS NULL
-                """.trimIndent(),
-                listOf(now, trimmedId),
-            )
+        return database.transaction {
+            val updated = CloudDeviceTokensTable.update({
+                (CloudDeviceTokensTable.tokenId eq trimmedId) and CloudDeviceTokensTable.revokedAt.isNull()
+            }) {
+                it[revokedAt] = now
+            }
             if (updated > 0) {
-                tx.execute(
-                    """
-                    UPDATE cloud_browser_sessions
-                    SET revoked_at = ?
-                    WHERE token_id = ? AND revoked_at IS NULL
-                    """.trimIndent(),
-                    listOf(now, trimmedId),
-                )
+                CloudBrowserSessionsTable.update({
+                    (CloudBrowserSessionsTable.tokenId eq trimmedId) and CloudBrowserSessionsTable.revokedAt.isNull()
+                }) {
+                    it[revokedAt] = now
+                }
             }
             updated > 0
         }
@@ -223,42 +193,26 @@ public actual class PostgresDeviceTokenStore actual constructor(
         if (plaintextToken.isBlank()) return null
         val candidateHash = sha256Hex(plaintextToken)
         val now = clock.now()
-        return database.transaction { tx ->
-            val row = tx.query(
-                """
-                SELECT token_id, label, token_hash, role, bound_environment_id,
-                       created_at, expires_at, revoked_at, last_used_at
-                FROM cloud_device_tokens
-                WHERE token_hash = ?
-                LIMIT 1
-                """.trimIndent(),
-                listOf(candidateHash),
-            ).singleOrNull() ?: return@transaction null
+        return database.transaction {
+            val row = CloudDeviceTokensTable
+                .selectAll()
+                .where { CloudDeviceTokensTable.tokenHash eq candidateHash }
+                .limit(1)
+                .singleOrNull() ?: return@transaction null
 
-            val storedHash = row[2] as String
-            if (!constantTimeEquals(storedHash, candidateHash)) {
+            if (!constantTimeEquals(row[CloudDeviceTokensTable.tokenHash], candidateHash)) {
                 return@transaction null
             }
-            val expiresAt = row[6] as Instant?
-            val revokedAt = row[7] as Instant?
+            val expiresAt = row[CloudDeviceTokensTable.expiresAt]
+            val revokedAt = row[CloudDeviceTokensTable.revokedAt]
             if (revokedAt != null) return@transaction null
             if (expiresAt != null && expiresAt <= now) return@transaction null
 
-            val tokenId = row[0] as String
-            tx.execute(
-                "UPDATE cloud_device_tokens SET last_used_at = ? WHERE token_id = ?",
-                listOf(now, tokenId),
-            )
-            DeviceTokenRecord(
-                tokenId = tokenId,
-                label = row[1] as String,
-                role = parseTokenRoleColumn(row[3] as String),
-                boundEnvironmentId = (row[4] as String?)?.let(::EnvironmentId),
-                createdAt = row[5] as Instant,
-                expiresAt = expiresAt,
-                revokedAt = null,
-                lastUsedAt = now,
-            )
+            val id = row[CloudDeviceTokensTable.tokenId]
+            CloudDeviceTokensTable.update({ CloudDeviceTokensTable.tokenId eq id }) {
+                it[lastUsedAt] = now
+            }
+            rowToDeviceTokenRecord(row).copy(revokedAt = null, lastUsedAt = now)
         }
     }
 
@@ -266,26 +220,28 @@ public actual class PostgresDeviceTokenStore actual constructor(
         if (rawToken.isBlank()) return null
         val candidateHash = sha256Hex(rawToken)
         val now = clock.now()
-        return database.transaction { tx ->
-            val row = tx.query(
-                """
-                SELECT token_id, token_hash, role, bound_environment_id, expires_at, revoked_at
-                FROM cloud_device_tokens
-                WHERE token_hash = ?
-                LIMIT 1
-                """.trimIndent(),
-                listOf(candidateHash),
-            ).singleOrNull() ?: return@transaction null
+        return database.transaction {
+            val row = CloudDeviceTokensTable
+                .select(
+                    CloudDeviceTokensTable.tokenId,
+                    CloudDeviceTokensTable.tokenHash,
+                    CloudDeviceTokensTable.role,
+                    CloudDeviceTokensTable.boundEnvironmentId,
+                    CloudDeviceTokensTable.expiresAt,
+                    CloudDeviceTokensTable.revokedAt,
+                )
+                .where { CloudDeviceTokensTable.tokenHash eq candidateHash }
+                .limit(1)
+                .singleOrNull() ?: return@transaction null
 
-            val storedHash = row[1] as String
-            if (!constantTimeEquals(storedHash, candidateHash)) {
+            if (!constantTimeEquals(row[CloudDeviceTokensTable.tokenHash], candidateHash)) {
                 return@transaction null
             }
-            val tokenId = row[0] as String
-            val role = parseTokenRoleColumn(row[2] as String)
-            val boundEnv = (row[3] as String?)?.let(::EnvironmentId)
-            val expiresAt = row[4] as Instant?
-            val revokedAt = row[5] as Instant?
+            val tokenId = row[CloudDeviceTokensTable.tokenId]
+            val role = parseTokenRoleColumn(row[CloudDeviceTokensTable.role])
+            val boundEnv = row[CloudDeviceTokensTable.boundEnvironmentId]?.let(::EnvironmentId)
+            val expiresAt = row[CloudDeviceTokensTable.expiresAt]
+            val revokedAt = row[CloudDeviceTokensTable.revokedAt]
             if (expiresAt != null && expiresAt <= now) {
                 return@transaction null
             }
@@ -297,10 +253,9 @@ public actual class PostgresDeviceTokenStore actual constructor(
                     revoked = true,
                 )
             }
-            tx.execute(
-                "UPDATE cloud_device_tokens SET last_used_at = ? WHERE token_id = ?",
-                listOf(now, tokenId),
-            )
+            CloudDeviceTokensTable.update({ CloudDeviceTokensTable.tokenId eq tokenId }) {
+                it[lastUsedAt] = now
+            }
             AuthenticatedTokenContext(
                 tokenId = tokenId,
                 role = role,
@@ -341,41 +296,27 @@ public actual class PostgresDeviceTokenStore actual constructor(
             EnvironmentCapabilities.serializer(),
             capabilities,
         )
-        return database.transaction { tx ->
-            tx.execute(
-                """
-                INSERT INTO cloud_environments (
-                    environment_id, display_name, os_platform, hostname, capabilities_json,
-                    revoked_at, last_heartbeat_at, created_at
-                ) VALUES (?, ?, ?, ?, ?, NULL, ?, ?)
-                ON CONFLICT (environment_id) DO UPDATE SET
-                    display_name = EXCLUDED.display_name,
-                    os_platform = EXCLUDED.os_platform,
-                    hostname = EXCLUDED.hostname,
-                    capabilities_json = EXCLUDED.capabilities_json,
-                    last_heartbeat_at = EXCLUDED.last_heartbeat_at
-                """.trimIndent(),
-                listOf(
-                    environmentId.value,
-                    trimmedName,
-                    osPlatform.name,
-                    trimmedHost,
-                    capabilitiesJson,
-                    now,
-                    now,
-                ),
-            )
-            val row = tx.query(
-                """
-                SELECT environment_id, display_name, os_platform, hostname, capabilities_json,
-                       revoked_at, last_heartbeat_at, created_at
-                FROM cloud_environments
-                WHERE environment_id = ?
-                LIMIT 1
-                """.trimIndent(),
-                listOf(environmentId.value),
-            ).single()
-            rowToPersistedEnvironment(row)
+        return database.transaction {
+            CloudEnvironmentsTable.upsertReturning(
+                CloudEnvironmentsTable.environmentId,
+                returning = CloudEnvironmentsTable.columns,
+                onUpdate = {
+                    it[CloudEnvironmentsTable.displayName] = trimmedName
+                    it[CloudEnvironmentsTable.osPlatform] = osPlatform.name
+                    it[CloudEnvironmentsTable.hostname] = trimmedHost
+                    it[CloudEnvironmentsTable.capabilitiesJson] = capabilitiesJson
+                    it[CloudEnvironmentsTable.lastHeartbeatAt] = now
+                },
+            ) {
+                it[CloudEnvironmentsTable.environmentId] = environmentId.value
+                it[CloudEnvironmentsTable.displayName] = trimmedName
+                it[CloudEnvironmentsTable.osPlatform] = osPlatform.name
+                it[CloudEnvironmentsTable.hostname] = trimmedHost
+                it[CloudEnvironmentsTable.capabilitiesJson] = capabilitiesJson
+                it[CloudEnvironmentsTable.revokedAt] = null
+                it[CloudEnvironmentsTable.lastHeartbeatAt] = now
+                it[CloudEnvironmentsTable.createdAt] = now
+            }.single().let(::rowToPersistedEnvironment)
         }
     }
 
@@ -384,45 +325,42 @@ public actual class PostgresDeviceTokenStore actual constructor(
         heartbeatAt: Instant?,
     ): Boolean {
         val ts = heartbeatAt ?: clock.now()
-        return database.transaction { tx ->
-            tx.execute(
-                "UPDATE cloud_environments SET last_heartbeat_at = ? WHERE environment_id = ?",
-                listOf(ts, environmentId.value),
-            ) > 0
+        return database.transaction {
+            CloudEnvironmentsTable.update({
+                CloudEnvironmentsTable.environmentId eq environmentId.value
+            }) {
+                it[lastHeartbeatAt] = ts
+            } > 0
         }
     }
 
-    public actual fun isEnvironmentRevoked(environmentId: EnvironmentId): Boolean = database.withConnection { conn ->
-        val row = conn.query(
-            "SELECT revoked_at FROM cloud_environments WHERE environment_id = ? LIMIT 1",
-            listOf(environmentId.value),
-        ).singleOrNull() ?: return@withConnection false
-        row[0] != null
+    public actual fun isEnvironmentRevoked(environmentId: EnvironmentId): Boolean = database.transaction {
+        CloudEnvironmentsTable
+            .select(CloudEnvironmentsTable.revokedAt)
+            .where { CloudEnvironmentsTable.environmentId eq environmentId.value }
+            .limit(1)
+            .singleOrNull()
+            ?.get(CloudEnvironmentsTable.revokedAt) != null
     }
 
-    public actual fun listEnvironments(): List<PersistedEnvironmentRecord> = database.withConnection { conn ->
-        conn.query(
-            """
-            SELECT environment_id, display_name, os_platform, hostname, capabilities_json,
-                   revoked_at, last_heartbeat_at, created_at
-            FROM cloud_environments
-            ORDER BY created_at ASC, environment_id ASC
-            """.trimIndent(),
-        ).map(::rowToPersistedEnvironment)
+    public actual fun listEnvironments(): List<PersistedEnvironmentRecord> = database.transaction {
+        CloudEnvironmentsTable
+            .selectAll()
+            .orderBy(
+                CloudEnvironmentsTable.createdAt to SortOrder.ASC,
+                CloudEnvironmentsTable.environmentId to SortOrder.ASC,
+            )
+            .map(::rowToPersistedEnvironment)
     }
 
     public actual fun getEnvironment(environmentId: EnvironmentId): PersistedEnvironmentRecord? =
-        database.withConnection { conn ->
-            conn.query(
-                """
-                SELECT environment_id, display_name, os_platform, hostname, capabilities_json,
-                       revoked_at, last_heartbeat_at, created_at
-                FROM cloud_environments
-                WHERE environment_id = ?
-                LIMIT 1
-                """.trimIndent(),
-                listOf(environmentId.value),
-            ).singleOrNull()?.let(::rowToPersistedEnvironment)
+        database.transaction {
+            CloudEnvironmentsTable
+                .selectAll()
+                .where { CloudEnvironmentsTable.environmentId eq environmentId.value }
+                .limit(1)
+                .singleOrNull()
+                ?.let(::rowToPersistedEnvironment)
         }
 
     public actual fun revokeEnvironment(environmentId: EnvironmentId): Boolean {
@@ -430,32 +368,29 @@ public actual class PostgresDeviceTokenStore actual constructor(
             return false
         }
         val now = clock.now()
-        return database.transaction { tx ->
-            val envRow = tx.query(
-                "SELECT revoked_at FROM cloud_environments WHERE environment_id = ? LIMIT 1",
-                listOf(environmentId.value),
-            ).singleOrNull()
+        return database.transaction {
+            val envRow = CloudEnvironmentsTable
+                .select(CloudEnvironmentsTable.revokedAt)
+                .where { CloudEnvironmentsTable.environmentId eq environmentId.value }
+                .limit(1)
+                .singleOrNull()
 
-            val tokensRevoked = tx.execute(
-                """
-                UPDATE cloud_device_tokens
-                SET revoked_at = ?
-                WHERE bound_environment_id = ? AND revoked_at IS NULL
-                """.trimIndent(),
-                listOf(now, environmentId.value),
-            )
+            val tokensRevoked = CloudDeviceTokensTable.update({
+                (CloudDeviceTokensTable.boundEnvironmentId eq environmentId.value) and
+                    CloudDeviceTokensTable.revokedAt.isNull()
+            }) {
+                it[revokedAt] = now
+            }
             if (tokensRevoked > 0) {
-                tx.execute(
-                    """
-                    UPDATE cloud_browser_sessions
-                    SET revoked_at = ?
-                    WHERE revoked_at IS NULL
-                      AND token_id IN (
-                          SELECT token_id FROM cloud_device_tokens WHERE bound_environment_id = ?
-                      )
-                    """.trimIndent(),
-                    listOf(now, environmentId.value),
-                )
+                val boundTokensQuery = CloudDeviceTokensTable
+                    .select(CloudDeviceTokensTable.tokenId)
+                    .where { CloudDeviceTokensTable.boundEnvironmentId eq environmentId.value }
+                CloudBrowserSessionsTable.update({
+                    CloudBrowserSessionsTable.revokedAt.isNull() and
+                        (CloudBrowserSessionsTable.tokenId inSubQuery boundTokensQuery)
+                }) {
+                    it[revokedAt] = now
+                }
             }
 
             val envUpdated = when {
@@ -464,29 +399,25 @@ public actual class PostgresDeviceTokenStore actual constructor(
                         EnvironmentCapabilities.serializer(),
                         EnvironmentCapabilities(capabilities = emptySet()),
                     )
-                    tx.execute(
-                        """
-                        INSERT INTO cloud_environments (
-                            environment_id, display_name, os_platform, hostname, capabilities_json,
-                            revoked_at, last_heartbeat_at, created_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, NULL, ?)
-                        """.trimIndent(),
-                        listOf(
-                            environmentId.value,
-                            environmentId.value,
-                            OsPlatform.Linux.name,
-                            "revoked",
-                            emptyCapsJson,
-                            now,
-                            now,
-                        ),
-                    ) > 0
+                    CloudEnvironmentsTable.insert {
+                        it[CloudEnvironmentsTable.environmentId] = environmentId.value
+                        it[displayName] = environmentId.value
+                        it[osPlatform] = OsPlatform.Linux.name
+                        it[hostname] = "revoked"
+                        it[capabilitiesJson] = emptyCapsJson
+                        it[revokedAt] = now
+                        it[lastHeartbeatAt] = null
+                        it[createdAt] = now
+                    }
+                    true
                 }
-                envRow != null && envRow[0] == null -> {
-                    tx.execute(
-                        "UPDATE cloud_environments SET revoked_at = ? WHERE environment_id = ? AND revoked_at IS NULL",
-                        listOf(now, environmentId.value),
-                    ) > 0
+                envRow != null && envRow[CloudEnvironmentsTable.revokedAt] == null -> {
+                    CloudEnvironmentsTable.update({
+                        (CloudEnvironmentsTable.environmentId eq environmentId.value) and
+                            CloudEnvironmentsTable.revokedAt.isNull()
+                    }) {
+                        it[revokedAt] = now
+                    } > 0
                 }
                 else -> false
             }
@@ -501,14 +432,13 @@ public actual class PostgresDeviceTokenStore actual constructor(
         val expiresAt = now + ttlSeconds.seconds
         val sessionId = randomUrlSafeToken(32)
         val sessionIdHash = sha256Hex(sessionId)
-        database.transaction { tx ->
-            tx.execute(
-                """
-                INSERT INTO cloud_browser_sessions (session_id_hash, token_id, created_at, expires_at)
-                VALUES (?, ?, ?, ?)
-                """.trimIndent(),
-                listOf(sessionIdHash, tokenId, now, expiresAt),
-            )
+        database.transaction {
+            CloudBrowserSessionsTable.insert {
+                it[CloudBrowserSessionsTable.sessionIdHash] = sessionIdHash
+                it[CloudBrowserSessionsTable.tokenId] = tokenId
+                it[createdAt] = now
+                it[CloudBrowserSessionsTable.expiresAt] = expiresAt
+            }
         }
         return sessionId
     }
@@ -517,44 +447,28 @@ public actual class PostgresDeviceTokenStore actual constructor(
         if (sessionId.isBlank()) return null
         val candidateHash = sha256Hex(sessionId)
         val now = clock.now()
-        return database.withConnection { conn ->
-            val row = conn.query(
-                """
-                SELECT s.session_id_hash, s.expires_at, s.revoked_at,
-                       t.token_id, t.label, t.role, t.bound_environment_id,
-                       t.created_at, t.expires_at, t.revoked_at, t.last_used_at
-                FROM cloud_browser_sessions AS s
-                JOIN cloud_device_tokens AS t ON t.token_id = s.token_id
-                WHERE s.session_id_hash = ?
-                LIMIT 1
-                """.trimIndent(),
-                listOf(candidateHash),
-            ).singleOrNull() ?: return@withConnection null
+        return database.transaction {
+            val row = CloudBrowserSessionsTable
+                .innerJoin(CloudDeviceTokensTable, { tokenId }, { tokenId })
+                .selectAll()
+                .where { CloudBrowserSessionsTable.sessionIdHash eq candidateHash }
+                .limit(1)
+                .singleOrNull() ?: return@transaction null
 
-            val storedHash = row[0] as String
-            if (!constantTimeEquals(storedHash, candidateHash)) {
-                return@withConnection null
+            if (!constantTimeEquals(row[CloudBrowserSessionsTable.sessionIdHash], candidateHash)) {
+                return@transaction null
             }
-            val sessionExpiresAt = row[1] as Instant
-            val sessionRevokedAt = row[2] as Instant?
+            val sessionExpiresAt = row[CloudBrowserSessionsTable.expiresAt]
+            val sessionRevokedAt = row[CloudBrowserSessionsTable.revokedAt]
             if (sessionRevokedAt != null || sessionExpiresAt <= now) {
-                return@withConnection null
+                return@transaction null
             }
-            val tokenExpiresAt = row[8] as Instant?
-            val tokenRevokedAt = row[9] as Instant?
+            val tokenExpiresAt = row[CloudDeviceTokensTable.expiresAt]
+            val tokenRevokedAt = row[CloudDeviceTokensTable.revokedAt]
             if (tokenRevokedAt != null || (tokenExpiresAt != null && tokenExpiresAt <= now)) {
-                return@withConnection null
+                return@transaction null
             }
-            DeviceTokenRecord(
-                tokenId = row[3] as String,
-                label = row[4] as String,
-                role = parseTokenRoleColumn(row[5] as String),
-                boundEnvironmentId = (row[6] as String?)?.let(::EnvironmentId),
-                createdAt = row[7] as Instant,
-                expiresAt = tokenExpiresAt,
-                revokedAt = null,
-                lastUsedAt = row[10] as Instant?,
-            )
+            rowToDeviceTokenRecord(row).copy(revokedAt = null)
         }
     }
 
@@ -562,15 +476,13 @@ public actual class PostgresDeviceTokenStore actual constructor(
         if (sessionId.isBlank()) return false
         val sessionHash = sha256Hex(sessionId)
         val now = clock.now()
-        return database.transaction { tx ->
-            tx.execute(
-                """
-                UPDATE cloud_browser_sessions
-                SET revoked_at = ?
-                WHERE session_id_hash = ? AND revoked_at IS NULL
-                """.trimIndent(),
-                listOf(now, sessionHash),
-            ) > 0
+        return database.transaction {
+            CloudBrowserSessionsTable.update({
+                (CloudBrowserSessionsTable.sessionIdHash eq sessionHash) and
+                    CloudBrowserSessionsTable.revokedAt.isNull()
+            }) {
+                it[revokedAt] = now
+            } > 0
         }
     }
 }
@@ -583,19 +495,37 @@ private fun parseOsPlatformColumn(raw: String): OsPlatform =
     OsPlatform.entries.firstOrNull { it.name.equals(raw.trim(), ignoreCase = true) }
         ?: error("Unknown os_platform in cloud_environments: '$raw'")
 
-private fun rowToPersistedEnvironment(row: List<Any?>): PersistedEnvironmentRecord = PersistedEnvironmentRecord(
-    environmentId = EnvironmentId(row[0] as String),
-    displayName = row[1] as String,
-    osPlatform = parseOsPlatformColumn(row[2] as String),
-    hostname = row[3] as String,
+private fun rowToDeviceTokenRecord(row: ResultRow): DeviceTokenRecord = DeviceTokenRecord(
+    tokenId = row[CloudDeviceTokensTable.tokenId],
+    label = row[CloudDeviceTokensTable.label],
+    role = parseTokenRoleColumn(row[CloudDeviceTokensTable.role]),
+    boundEnvironmentId = row[CloudDeviceTokensTable.boundEnvironmentId]?.let(::EnvironmentId),
+    createdAt = row[CloudDeviceTokensTable.createdAt],
+    expiresAt = row[CloudDeviceTokensTable.expiresAt],
+    revokedAt = row[CloudDeviceTokensTable.revokedAt],
+    lastUsedAt = row[CloudDeviceTokensTable.lastUsedAt],
+)
+
+private fun rowToPersistedEnvironment(row: ResultRow): PersistedEnvironmentRecord = PersistedEnvironmentRecord(
+    environmentId = EnvironmentId(row[CloudEnvironmentsTable.environmentId]),
+    displayName = row[CloudEnvironmentsTable.displayName],
+    osPlatform = parseOsPlatformColumn(row[CloudEnvironmentsTable.osPlatform]),
+    hostname = row[CloudEnvironmentsTable.hostname],
     capabilities = EnvironmentControlJson.decodeFromString(
         EnvironmentCapabilities.serializer(),
-        row[4] as String,
+        row[CloudEnvironmentsTable.capabilitiesJson],
     ),
-    revokedAt = row[5] as Instant?,
-    lastHeartbeatAt = row[6] as Instant?,
-    createdAt = row[7] as Instant,
+    revokedAt = row[CloudEnvironmentsTable.revokedAt],
+    lastHeartbeatAt = row[CloudEnvironmentsTable.lastHeartbeatAt],
+    createdAt = row[CloudEnvironmentsTable.createdAt],
 )
+
+private fun quotePgIdentifier(identifier: String): String {
+    require(identifier.isNotBlank() && '\u0000' !in identifier) {
+        "Invalid PostgreSQL identifier: '$identifier'"
+    }
+    return "\"" + identifier.replace("\"", "\"\"") + "\""
+}
 
 internal fun sha256Hex(input: String): String {
     val digest = MessageDigest.getInstance("SHA-256").digest(input.toByteArray(Charsets.UTF_8))

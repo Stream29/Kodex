@@ -2,12 +2,45 @@ package io.github.stream29.kodex.agentsession.postgres
 
 import io.github.stream29.kodex.agentsession.contract.StoredAgent
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.postgres.AgentCommitsTable
+import io.github.stream29.kodex.agentstorage.postgres.AgentsTable
 import io.github.stream29.kodex.agentstorage.postgres.DefaultSessionEnvironmentId
-import io.github.stream29.kodex.agentstorage.postgres.PostgresSqlSession
+import io.github.stream29.kodex.agentstorage.postgres.SessionCatalogViewTable
+import org.jetbrains.exposed.v1.core.CustomFunction
+import org.jetbrains.exposed.v1.core.LongColumnType
+import org.jetbrains.exposed.v1.core.ResultRow
+import org.jetbrains.exposed.v1.core.Table
+import org.jetbrains.exposed.v1.core.VarCharColumnType
+import org.jetbrains.exposed.v1.core.alias
+import org.jetbrains.exposed.v1.core.and
+import org.jetbrains.exposed.v1.core.eq
+import org.jetbrains.exposed.v1.core.intLiteral
+import org.jetbrains.exposed.v1.core.isNotNull
+import org.jetbrains.exposed.v1.core.isNull
+import org.jetbrains.exposed.v1.core.neq
+import org.jetbrains.exposed.v1.core.notExists
+import org.jetbrains.exposed.v1.core.stringLiteral
+import org.jetbrains.exposed.v1.jdbc.JdbcTransaction
+import org.jetbrains.exposed.v1.jdbc.deleteWhere
+import org.jetbrains.exposed.v1.jdbc.insert
+import org.jetbrains.exposed.v1.jdbc.insertReturning
+import org.jetbrains.exposed.v1.jdbc.select
+import org.jetbrains.exposed.v1.jdbc.update
+
+private val NextAgentIdExpr = CustomFunction(
+    "nextval",
+    LongColumnType(),
+    CustomFunction(
+        "pg_get_serial_sequence",
+        VarCharColumnType(),
+        stringLiteral("agents"),
+        stringLiteral("agent_id"),
+    ),
+)
 
 internal object PostgresAgentRecords {
-    fun requireRoot(session: PostgresSqlSession, rootAgentId: AgentId): StoredAgent {
-        val record = get(session, rootAgentId)
+    fun JdbcTransaction.requireRoot(rootAgentId: AgentId): StoredAgent {
+        val record = get(rootAgentId)
         require(record != null && record.parentAgentId == null) {
             if (record == null) "Session $rootAgentId does not exist."
             else "Agent $rootAgentId is a child agent, not a root Session."
@@ -15,93 +48,127 @@ internal object PostgresAgentRecords {
         return record
     }
 
-    fun lockAgent(session: PostgresSqlSession, agentId: AgentId): Boolean =
-        session.query("SELECT cache_nonce FROM agents WHERE agent_id = ? FOR UPDATE", listOf(agentId.value)).isNotEmpty()
+    fun JdbcTransaction.lockAgent(agentId: AgentId): Boolean =
+        AgentsTable
+            .select(AgentsTable.cacheNonce)
+            .where { AgentsTable.agentId eq agentId.value }
+            .forUpdate()
+            .singleOrNull() != null
 
-    fun idsInSession(session: PostgresSqlSession, rootAgentId: AgentId): List<AgentId> = session.query(
-        "SELECT agent_id FROM agents WHERE root_agent_id = ?",
-        listOf(rootAgentId.value),
-    ).map { it[0].toAgentId() }
+    fun JdbcTransaction.idsInSession(rootAgentId: AgentId): List<AgentId> =
+        AgentsTable
+            .select(AgentsTable.agentId)
+            .where { AgentsTable.rootAgentId eq rootAgentId.value }
+            .map { AgentId(it[AgentsTable.agentId]) }
 
-    fun get(session: PostgresSqlSession, agentId: AgentId): StoredAgent? = session.query(
-        "SELECT agent_id, root_agent_id, parent_agent_id, completed FROM agents WHERE agent_id = ?",
-        listOf(agentId.value),
-    ).singleOrNull()?.toAgentRecord()
+    fun JdbcTransaction.get(agentId: AgentId): StoredAgent? =
+        AgentsTable
+            .select(
+                AgentsTable.agentId,
+                AgentsTable.rootAgentId,
+                AgentsTable.parentAgentId,
+                AgentsTable.completed,
+            )
+            .where { AgentsTable.agentId eq agentId.value }
+            .singleOrNull()
+            ?.toStoredAgent()
 
-    fun createRoot(
-        session: PostgresSqlSession,
+    fun JdbcTransaction.createRoot(
         environmentId: String = DefaultSessionEnvironmentId,
     ): AgentId {
-        val nextId = session.query(
-            """
-            WITH next_id AS (
-                SELECT nextval(pg_get_serial_sequence('agents', 'agent_id'))::integer AS id
-            )
-            INSERT INTO agents (agent_id, root_agent_id, parent_agent_id)
-            SELECT id, id, NULL FROM next_id
-            RETURNING agent_id
-            """.trimIndent(),
-        ).single()[0].toAgentId()
-        session.execute(
-            "INSERT INTO session_catalog_view (root_agent_id, environment_id) VALUES (?, ?)",
-            listOf(nextId.value, environmentId),
+        val nextId = Table.Dual.select(NextAgentIdExpr).single()[NextAgentIdExpr].toInt()
+        AgentsTable.insert {
+            it[agentId] = nextId
+            it[rootAgentId] = nextId
+            it[parentAgentId] = null
+        }
+        SessionCatalogViewTable.insert {
+            it[rootAgentId] = nextId
+            it[SessionCatalogViewTable.environmentId] = environmentId
+        }
+        return AgentId(nextId)
+    }
+
+    fun JdbcTransaction.archiveRoot(rootAgentId: AgentId, archived: Boolean): Boolean =
+        AgentsTable.update({
+            (AgentsTable.agentId eq rootAgentId.value) and
+                AgentsTable.parentAgentId.isNull() and
+                (AgentsTable.completed neq archived)
+        }) {
+            it[completed] = archived
+        } != 0
+
+    fun JdbcTransaction.createChild(parentAgentId: AgentId): StoredAgent {
+        val parentRootId = AgentsTable
+            .select(AgentsTable.rootAgentId)
+            .where { AgentsTable.agentId eq parentAgentId.value }
+            .forUpdate()
+            .singleOrNull()
+            ?.get(AgentsTable.rootAgentId)
+            ?: throw IllegalArgumentException("Parent Agent $parentAgentId does not exist.")
+        return AgentsTable.insertReturning(
+            listOf(
+                AgentsTable.agentId,
+                AgentsTable.rootAgentId,
+                AgentsTable.parentAgentId,
+                AgentsTable.completed,
+            ),
+        ) {
+            it[rootAgentId] = parentRootId
+            it[AgentsTable.parentAgentId] = parentAgentId.value
+        }.single().toStoredAgent()
+    }
+
+    fun JdbcTransaction.discardUninitializedChild(agentId: AgentId): AgentId? {
+        val locked = AgentsTable
+            .select(AgentsTable.rootAgentId, AgentsTable.parentAgentId, AgentsTable.completed)
+            .where { AgentsTable.agentId eq agentId.value }
+            .forUpdate()
+            .singleOrNull() ?: return null
+        if (locked[AgentsTable.parentAgentId] == null || locked[AgentsTable.completed]) return null
+        val childAlias = AgentsTable.alias("child")
+        val noCommits = notExists(
+            AgentCommitsTable.select(intLiteral(1)).where {
+                AgentCommitsTable.agentId eq AgentsTable.agentId
+            },
         )
-        return nextId
-    }
-
-    fun archiveRoot(session: PostgresSqlSession, rootAgentId: AgentId, archived: Boolean): Boolean {
-        val updated = session.execute(
-            "UPDATE agents SET completed = ? WHERE agent_id = ? AND parent_agent_id IS NULL AND completed <> ?",
-            listOf(archived, rootAgentId.value, archived),
+        val noChildren = notExists(
+            childAlias.select(intLiteral(1)).where {
+                childAlias[AgentsTable.parentAgentId] eq AgentsTable.agentId
+            },
         )
-        return updated != 0
+        val deleted = AgentsTable.deleteWhere {
+            (AgentsTable.agentId eq agentId.value) and
+                AgentsTable.parentAgentId.isNotNull() and
+                (AgentsTable.completed eq false) and
+                noCommits and
+                noChildren
+        }
+        return if (deleted != 0) AgentId(locked[AgentsTable.rootAgentId]) else null
     }
 
-    fun createChild(session: PostgresSqlSession, parentAgentId: AgentId): StoredAgent {
-        require(lockAgent(session, parentAgentId)) { "Parent Agent $parentAgentId does not exist." }
-        val row = session.query(
-            """
-            INSERT INTO agents (root_agent_id, parent_agent_id)
-            SELECT root_agent_id, agent_id FROM agents WHERE agent_id = ?
-            RETURNING agent_id, root_agent_id, parent_agent_id, completed
-            """.trimIndent(),
-            listOf(parentAgentId.value),
-        ).singleOrNull()
-        return requireNotNull(row) { "Parent Agent $parentAgentId does not exist." }.toAgentRecord()
-    }
-
-    fun discardUninitializedChild(session: PostgresSqlSession, agentId: AgentId): AgentId? {
-        if (!lockAgent(session, agentId)) return null
-        return session.query(
-            """
-            DELETE FROM agents AS target
-            WHERE target.agent_id = ? AND target.parent_agent_id IS NOT NULL AND target.completed = FALSE
-                AND NOT EXISTS (SELECT 1 FROM agent_commits AS c WHERE c.agent_id = target.agent_id)
-                AND NOT EXISTS (SELECT 1 FROM agents AS child WHERE child.parent_agent_id = target.agent_id)
-            RETURNING root_agent_id
-            """.trimIndent(),
-            listOf(agentId.value),
-        ).singleOrNull()?.get(0)?.toAgentId()
-    }
-
-    fun markChildCompleted(session: PostgresSqlSession, agentId: AgentId): AgentId? {
-        if (!lockAgent(session, agentId)) return null
-        return session.query(
-            """
-            UPDATE agents SET completed = TRUE
-            WHERE agent_id = ? AND parent_agent_id IS NOT NULL AND completed = FALSE
-            RETURNING parent_agent_id
-            """.trimIndent(),
-            listOf(agentId.value),
-        ).singleOrNull()?.get(0)?.toAgentId()
+    fun JdbcTransaction.markChildCompleted(agentId: AgentId): AgentId? {
+        val locked = AgentsTable
+            .select(AgentsTable.parentAgentId, AgentsTable.completed)
+            .where { AgentsTable.agentId eq agentId.value }
+            .forUpdate()
+            .singleOrNull() ?: return null
+        val parentId = locked[AgentsTable.parentAgentId] ?: return null
+        if (locked[AgentsTable.completed]) return null
+        val updated = AgentsTable.update({
+            (AgentsTable.agentId eq agentId.value) and
+                AgentsTable.parentAgentId.isNotNull() and
+                (AgentsTable.completed eq false)
+        }) {
+            it[completed] = true
+        }
+        return if (updated != 0) AgentId(parentId) else null
     }
 }
 
-private fun Any?.toAgentId(): AgentId = AgentId((this as Number).toInt())
-
-private fun List<Any?>.toAgentRecord(): StoredAgent = StoredAgent(
-    agentId = this[0].toAgentId(),
-    rootAgentId = this[1].toAgentId(),
-    parentAgentId = this[2]?.toAgentId(),
-    completed = this[3] as Boolean,
+private fun ResultRow.toStoredAgent(): StoredAgent = StoredAgent(
+    agentId = AgentId(this[AgentsTable.agentId]),
+    rootAgentId = AgentId(this[AgentsTable.rootAgentId]),
+    parentAgentId = this[AgentsTable.parentAgentId]?.let(::AgentId),
+    completed = this[AgentsTable.completed],
 )

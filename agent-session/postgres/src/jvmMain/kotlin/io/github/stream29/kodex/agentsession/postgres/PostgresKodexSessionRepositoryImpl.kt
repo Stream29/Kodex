@@ -28,26 +28,37 @@ import io.github.stream29.kodex.agentsession.contract.RunningSubagentsPreventDel
 import io.github.stream29.kodex.agentsession.contract.SessionResidencyTable
 import io.github.stream29.kodex.agentsession.contract.StoredAgent
 import io.github.stream29.kodex.agentsession.contract.pendingDeadline
+import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.archiveRoot
+import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.createChild
+import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.createRoot
+import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.discardUninitializedChild
+import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.get
+import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.idsInSession
+import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.lockAgent
+import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.markChildCompleted
+import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.requireRoot
 import io.github.stream29.kodex.agentstate.impl.KodexAgentState
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAskUserEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
-import io.github.stream29.kodex.agentturn.contract.TurnStore
-import io.github.stream29.kodex.agentturn.inmemory.InMemoryTurnStore
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.decodePayloadJson
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.encodePayloadJson
 import io.github.stream29.kodex.agentstorage.contract.UndeliveredAskUserAnswer
+import io.github.stream29.kodex.agentstorage.postgres.AgentCommitsTable
+import io.github.stream29.kodex.agentstorage.postgres.AgentsTable
 import io.github.stream29.kodex.agentstorage.postgres.DefaultSessionEnvironmentId
 import io.github.stream29.kodex.agentstorage.postgres.PostgresAgentStorage
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
-import io.github.stream29.kodex.agentstorage.postgres.PostgresSqlSession
 import io.github.stream29.kodex.agentstorage.postgres.SessionCatalogGroup
+import io.github.stream29.kodex.agentstorage.postgres.SessionCatalogViewTable
 import io.github.stream29.kodex.agentstorage.postgres.recomputeSessionCatalog
 import io.github.stream29.kodex.agentstorage.postgres.recordSessionGroupMutation
 import io.github.stream29.kodex.agentstorage.postgres.requireKodexPostgresSchema
 import io.github.stream29.kodex.agentstorage.postgres.sessionCatalogGroup
+import io.github.stream29.kodex.agentturn.contract.TurnStore
+import io.github.stream29.kodex.agentturn.inmemory.InMemoryTurnStore
 import io.github.stream29.kodex.openai.jsoncodec.OpenAiJsonCodec
 import io.github.stream29.kodex.utils.coroutines.CoroutineCloseable
 import io.github.stream29.kodex.utils.coroutines.cancelAndJoin
@@ -91,8 +102,31 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
+import org.jetbrains.exposed.v1.core.CustomFunction
+import org.jetbrains.exposed.v1.core.IntegerColumnType
+import org.jetbrains.exposed.v1.core.Op
+import org.jetbrains.exposed.v1.core.SortOrder
+import org.jetbrains.exposed.v1.core.and
+import org.jetbrains.exposed.v1.core.between
+import org.jetbrains.exposed.v1.core.eq
+import org.jetbrains.exposed.v1.core.greater
+import org.jetbrains.exposed.v1.core.inList
+import org.jetbrains.exposed.v1.core.innerJoin
+import org.jetbrains.exposed.v1.core.intLiteral
+import org.jetbrains.exposed.v1.core.isNull
+import org.jetbrains.exposed.v1.core.less
+import org.jetbrains.exposed.v1.core.lessEq
+import org.jetbrains.exposed.v1.core.max
+import org.jetbrains.exposed.v1.core.neq
+import org.jetbrains.exposed.v1.core.not
+import org.jetbrains.exposed.v1.core.or
+import org.jetbrains.exposed.v1.core.stringLiteral
+import org.jetbrains.exposed.v1.jdbc.JdbcTransaction
+import org.jetbrains.exposed.v1.jdbc.batchInsert
+import org.jetbrains.exposed.v1.jdbc.deleteWhere
+import org.jetbrains.exposed.v1.jdbc.insert
+import org.jetbrains.exposed.v1.jdbc.select
 import kotlin.time.Duration
-import kotlin.time.Instant
 import kotlin.time.TimeMark
 import kotlin.time.TimeSource
 import kotlin.uuid.Uuid
@@ -108,7 +142,7 @@ public actual class PostgresKodexSessionRepository internal constructor(
     origin: TimeMark,
     onTurnActiveRenewal: suspend () -> Unit,
     turnRenewalInterval: () -> Duration,
-    private val onDeleteInTransaction: (tx: PostgresSqlSession, rootAgentId: AgentId) -> () -> Unit,
+    private val onDeleteInTransaction: (tx: JdbcTransaction, rootAgentId: AgentId) -> () -> Unit,
     private val broker: MqBroker,
 ) : KodexSessionRepository, CoroutineCloseable, CoroutineScope by scope {
     private val ownedTurnStore: InMemoryTurnStore? = if (dependencies.turnStore == null) InMemoryTurnStore() else null
@@ -120,6 +154,7 @@ public actual class PostgresKodexSessionRepository internal constructor(
             scope.coroutineContext.job.invokeOnCompletion { owned.close() }
         }
     }
+
     private val originId = Uuid.random().toString()
     private val originHeaders = mapOf(MqHeaders.OriginId to originId)
     private val lifecycleMutex = Mutex()
@@ -172,8 +207,8 @@ public actual class PostgresKodexSessionRepository internal constructor(
                 val activeTurnIds = queryActiveTurnIds()
                 withContext(dispatcher) {
                     if (closed) return@withContext
-                    database.withConnection { conn ->
-                        groupNonces.runningChanged(runningGroups(conn, activeTurnIds))
+                    database.transaction {
+                        groupNonces.runningChanged(runningGroups(activeTurnIds))
                     }
                     val changed = (observedRunning - previouslyRunning) + (previouslyRunning - observedRunning)
                     previouslyRunning = observedRunning
@@ -232,7 +267,7 @@ public actual class PostgresKodexSessionRepository internal constructor(
     }
 
     public actual override suspend fun getAgentRecord(agentId: AgentId): StoredAgent? = withDb {
-        database.withConnection { PostgresAgentRecords.get(it, agentId) }
+        database.transaction { get(agentId) }
     }
 
     public actual suspend fun isRootAgent(agentId: AgentId): Boolean =
@@ -245,8 +280,8 @@ public actual class PostgresKodexSessionRepository internal constructor(
             }
             withDb {
                 broker.publishAfterCommit(originHeaders) { signals ->
-                    database.transaction { tx ->
-                        PostgresAgentRecords.createChild(tx, parentAgentId).also {
+                    database.transaction {
+                        createChild(parentAgentId).also {
                             signals.add(BackendSignalKeys.agentTimeline(it.agentId))
                         }
                     }
@@ -257,8 +292,8 @@ public actual class PostgresKodexSessionRepository internal constructor(
     public actual suspend fun discardUninitializedChild(agentId: AgentId): Boolean = lifecycleMutex.withLock {
         val discarded = withDb {
             val removed = broker.publishAfterCommit(originHeaders) { signals ->
-                database.transaction { tx ->
-                    (PostgresAgentRecords.discardUninitializedChild(tx, agentId) != null).also {
+                database.transaction {
+                    (discardUninitializedChild(agentId) != null).also {
                         if (it) signals.add(BackendSignalKeys.agentDeleted(agentId))
                     }
                 }
@@ -271,11 +306,11 @@ public actual class PostgresKodexSessionRepository internal constructor(
     }
 
     public actual suspend fun markChildCompleted(agentId: AgentId): AgentId? = withDb {
-        database.transaction { tx -> PostgresAgentRecords.markChildCompleted(tx, agentId) }
+        database.transaction { markChildCompleted(agentId) }
     }
 
     public actual override suspend fun list(): List<AgentId> = withDb {
-        database.withConnection { querySessionInventory(it) }
+        database.transaction { querySessionInventory() }
     }
 
     public actual override suspend fun listEntries(includeArchived: Boolean): List<KodexSessionEntry> {
@@ -283,8 +318,16 @@ public actual class PostgresKodexSessionRepository internal constructor(
         val activeSessions = openSessions.value
         val activeTurnIds = queryActiveTurnIds()
         return withDb {
-            database.withConnection { conn ->
-                conn.query(rootCatalogQuery(includeArchived)).map { row -> entry(row, activeSessions, activeTurnIds) }
+            database.transaction {
+                AgentsTable
+                    .innerJoin(SessionCatalogViewTable, { agentId }, { rootAgentId })
+                    .select(RootCatalogColumns)
+                    .where {
+                        AgentsTable.parentAgentId.isNull() and
+                            if (includeArchived) Op.TRUE else (AgentsTable.completed eq false)
+                    }
+                    .orderBy(AgentsTable.agentId to SortOrder.ASC)
+                    .map { row -> entry(decodeCatalogEntryRow(row), activeSessions, activeTurnIds) }
             }
         }
     }
@@ -297,9 +340,9 @@ public actual class PostgresKodexSessionRepository internal constructor(
         val activeTurnIds = queryActiveTurnIds()
         withContext(dispatcher) {
             requireOpen()
-            database.withConnection { conn ->
-                val running = runningGroups(conn, activeTurnIds).values.toSet()
-                conn.readSessionGroupHeads().map { row ->
+            database.transaction {
+                val running = runningGroups(activeTurnIds).values.toSet()
+                readSessionGroupHeads().map { row ->
                     val groupKey = SessionCatalogGroup(cwd = row.cwd, environmentId = row.environmentId)
                     StoredSessionGroup(
                         cwd = row.cwd,
@@ -325,15 +368,14 @@ public actual class PostgresKodexSessionRepository internal constructor(
         val activeTurnIds = queryActiveTurnIds()
         withContext(dispatcher) {
             requireOpen()
-            val page = database.withConnection { it.readSessionGroupPage(cwd, includeArchived, limit, environmentId) }
-            StoredSessionGroupPage(page.nonce, page.rows.map { entry(it, active, activeTurnIds) }, page.hiddenCount)
+            val page = database.transaction { readSessionGroupPage(cwd, includeArchived, limit, environmentId) }
+            StoredSessionGroupPage(page.nonce, page.entries.map { entry(it, active, activeTurnIds) }, page.hiddenCount)
         }
     }
 
-    private fun runningGroups(
-        session: PostgresSqlSession,
+    private fun JdbcTransaction.runningGroups(
         activeTurnIds: Set<AgentId> = lastKnownActiveTurnIds,
-    ): Map<AgentId, SessionCatalogGroup> = buildMap {
+    ): Map<AgentId, SessionCatalogGroup> {
         val runningAgentIds = buildSet {
             addAll(activeTurnIds)
             for ((id, owner) in openSessions.value) {
@@ -342,21 +384,23 @@ public actual class PostgresKodexSessionRepository internal constructor(
                 }
             }
         }
-        if (runningAgentIds.isEmpty()) return@buildMap
-        val placeholders = runningAgentIds.joinToString(",") { "?" }
-        val rows = session.query(
-            """
-            SELECT DISTINCT a.root_agent_id, c.cwd, c.environment_id
-            FROM agents AS a
-            JOIN session_catalog_view AS c ON c.root_agent_id = a.root_agent_id
-            WHERE a.agent_id IN ($placeholders)
-            """.trimIndent(),
-            runningAgentIds.map { it.value },
-        )
-        for (row in rows) {
-            val envId = (row[2] as String?)?.takeIf(String::isNotBlank) ?: DefaultSessionEnvironmentId
-            put(AgentId((row[0] as Number).toInt()), SessionCatalogGroup(cwd = row[1] as String?, environmentId = envId))
-        }
+        if (runningAgentIds.isEmpty()) return emptyMap()
+        return AgentsTable
+            .innerJoin(SessionCatalogViewTable, { rootAgentId }, { rootAgentId })
+            .select(
+                AgentsTable.rootAgentId,
+                SessionCatalogViewTable.cwd,
+                SessionCatalogViewTable.environmentId,
+            )
+            .withDistinct()
+            .where { AgentsTable.agentId inList runningAgentIds.map { it.value } }
+            .associate { row ->
+                val envId = row[SessionCatalogViewTable.environmentId].ifBlank { DefaultSessionEnvironmentId }
+                AgentId(row[AgentsTable.rootAgentId]) to SessionCatalogGroup(
+                    cwd = row[SessionCatalogViewTable.cwd],
+                    environmentId = envId,
+                )
+            }
     }
 
     private fun publishGroupsCommitted(
@@ -364,21 +408,21 @@ public actual class PostgresKodexSessionRepository internal constructor(
         activeTurnIds: Set<AgentId> = lastKnownActiveTurnIds,
     ) {
         if (changes.isNotEmpty()) {
-            database.withConnection { conn ->
+            database.transaction {
                 groupNonces.committed(
                     changes.mapValues { (group, exists) ->
-                        if (exists) conn.readSessionGroupNonce(group) else null
+                        if (exists) readSessionGroupNonce(group) else null
                     },
-                    runningGroups(conn, activeTurnIds),
+                    runningGroups(activeTurnIds),
                 )
             }
         }
     }
 
     private fun refreshGroupsLocked(activeTurnIds: Set<AgentId>) {
-        database.withConnection { conn ->
-            mutableEntries.value = querySessionInventory(conn)
-            groupNonces.reconcile(conn.readSessionGroupNonces(), runningGroups(conn, activeTurnIds))
+        database.transaction {
+            mutableEntries.value = querySessionInventory()
+            groupNonces.reconcile(readSessionGroupNonces(), runningGroups(activeTurnIds))
         }
     }
 
@@ -402,8 +446,8 @@ public actual class PostgresKodexSessionRepository internal constructor(
                 val activeTurnIds = queryActiveTurnIds()
                 withContext(dispatcher) {
                     if (!closed) {
-                        database.withConnection { conn ->
-                            groupNonces.runningChanged(runningGroups(conn, activeTurnIds))
+                        database.transaction {
+                            groupNonces.runningChanged(runningGroups(activeTurnIds))
                         }
                     }
                 }
@@ -422,10 +466,10 @@ public actual class PostgresKodexSessionRepository internal constructor(
                 val activeTurnIds = queryActiveTurnIds()
                 withContext(dispatcher) {
                     if (!closed) {
-                        database.withConnection { conn ->
-                            mutableAwaitDeadlines.value = queryAwaitDeadlines(conn)
-                            mutableEntries.value = querySessionInventory(conn)
-                            groupNonces.reconcile(conn.readSessionGroupNonces(), runningGroups(conn, activeTurnIds))
+                        database.transaction {
+                            mutableAwaitDeadlines.value = queryAwaitDeadlines()
+                            mutableEntries.value = querySessionInventory()
+                            groupNonces.reconcile(readSessionGroupNonces(), runningGroups(activeTurnIds))
                         }
                     }
                 }
@@ -439,7 +483,7 @@ public actual class PostgresKodexSessionRepository internal constructor(
             session.storage.refreshObservableState()
         } catch (error: NoSuchElementException) {
             val exists = withContext(dispatcher) {
-                database.withConnection { PostgresAgentRecords.get(it, agentId) != null }
+                database.transaction { get(agentId) != null }
             }
             if (exists) throw error
             evictDeletedLocked(agentId)
@@ -457,34 +501,34 @@ public actual class PostgresKodexSessionRepository internal constructor(
         val remoteRunning = effectiveTurnStore.getTurnState(rootAgentId).isActive
         val activeTurnIds = if (remoteRunning) setOf(rootAgentId) else emptySet()
         return withDb {
-            database.withConnection { conn ->
-                PostgresAgentRecords.requireRoot(conn, rootAgentId)
-                entry(
-                    conn.query("$RootCatalog AND root.agent_id = ?", listOf(rootAgentId.value)).single(),
-                    activeSessions,
-                    activeTurnIds,
-                )
+            database.transaction {
+                requireRoot(rootAgentId)
+                val row = AgentsTable
+                    .innerJoin(SessionCatalogViewTable, { AgentsTable.agentId }, { SessionCatalogViewTable.rootAgentId })
+                    .select(RootCatalogColumns)
+                    .where { AgentsTable.parentAgentId.isNull() and (AgentsTable.agentId eq rootAgentId.value) }
+                    .single()
+                entry(decodeCatalogEntryRow(row), activeSessions, activeTurnIds)
             }
         }
     }
 
     private fun entry(
-        row: List<Any?>,
+        row: CatalogEntryRow,
         activeSessions: Map<AgentId, KodexAgentSession>,
         activeTurnIds: Set<AgentId>,
     ): KodexSessionEntry {
-        val rootId = AgentId((row[0] as Number).toInt())
+        val rootId = row.rootAgentId
         val owner = activeSessions[rootId]?.takeIf { it.coroutineContext[Job]?.isActive == true }
-        val resolvedEnvId = (row.getOrNull(6) as String?)?.takeIf(String::isNotBlank) ?: DefaultSessionEnvironmentId
         return object : KodexSessionEntry {
             override val rootAgentId = rootId
-            override val archived = row[1] as Boolean
-            override val name = row[2] as String?
-            override val createdAt = row[4] as Instant?
-            override val lastActivityAt = row[5] as Instant?
+            override val archived = row.archived
+            override val name = row.name
+            override val createdAt = row.createdAt
+            override val lastActivityAt = row.updatedAt
             override val isActive = owner != null
             override val running = (owner?.runtime?.runningTurn?.value != null) || (rootId in activeTurnIds)
-            override val environmentId = resolvedEnvId
+            override val environmentId = row.environmentId
             override suspend fun archive() = archive(rootId, true)
             override suspend fun unarchive() = archive(rootId, false)
         }
@@ -493,13 +537,13 @@ public actual class PostgresKodexSessionRepository internal constructor(
     private suspend fun archive(rootAgentId: AgentId, value: Boolean): Unit = withProjectionLock {
         requireOpen()
         val groupChanges = broker.publishAfterCommit(originHeaders) { signals ->
-            database.transaction { tx ->
-                PostgresAgentRecords.lockAgent(tx, rootAgentId)
-                PostgresAgentRecords.requireRoot(tx, rootAgentId)
-                if (!PostgresAgentRecords.archiveRoot(tx, rootAgentId, value)) return@transaction emptyMap()
-                val group = checkNotNull(tx.sessionCatalogGroup(rootAgentId))
+            database.transaction {
+                lockAgent(rootAgentId)
+                requireRoot(rootAgentId)
+                if (!archiveRoot(rootAgentId, value)) return@transaction emptyMap()
+                val group = checkNotNull(sessionCatalogGroup(rootAgentId))
                 signals.add(BackendSignalKeys.SessionGroups)
-                tx.recordSessionGroupMutation(group, group)
+                recordSessionGroupMutation(group, group)
             }
         }
         publishGroupsCommitted(groupChanges)
@@ -513,12 +557,12 @@ public actual class PostgresKodexSessionRepository internal constructor(
     }
 
     public actual override suspend fun getSessionEnvironmentId(agentId: AgentId): String? = withDb {
-        database.withConnection { queryAgentEnvironmentId(it, agentId) }
+        database.transaction { queryAgentEnvironmentId(agentId) }
     }
 
     public actual override suspend fun createFork(sourceRootAgentId: AgentId): AgentId = withProjectionLock {
         requireOpen()
-        database.withConnection { PostgresAgentRecords.requireRoot(it, sourceRootAgentId) }
+        database.transaction { requireRoot(sourceRootAgentId) }
         createCopyLocked(sourceAgent = sourceRootAgentId)
     }
 
@@ -532,41 +576,54 @@ public actual class PostgresKodexSessionRepository internal constructor(
         withContext(dispatcher) {
             requireOpen()
             val activeOwner = openSessions.value[sourceAgentId]?.takeIf { it.coroutineContext.job.isActive }
+            val maxIdxExpr = AgentCommitsTable.commitIndex.max()
             val outcome = broker.publishAfterCommit(originHeaders) { signals ->
-                database.transaction { tx ->
-                    if (!PostgresAgentRecords.lockAgent(tx, sourceAgentId)) return@transaction null
+                database.transaction {
+                    if (!lockAgent(sourceAgentId)) return@transaction null
                     if (activeOwner !== expectedOwner) throw AgentForkSourceChanged()
                     require(activeOwner?.runtime?.runningTurn?.value == null && !remoteRunning) { "Cannot fork a running Agent." }
                     val source = sourceAgentId.value
-                    val latest = (tx.query(
-                        "SELECT max(commit_index) FROM agent_commits WHERE agent_id = ?",
-                        listOf(source),
-                    ).single()[0] as Number?)?.toInt()
+                    val latest = AgentCommitsTable
+                        .select(maxIdxExpr)
+                        .where { AgentCommitsTable.agentId eq source }
+                        .singleOrNull()
+                        ?.get(maxIdxExpr)
                     require(latest != null) { "Cannot fork an uninitialized Agent." }
                     val last = if (untilExclusive == null) latest else untilExclusive - 1
                     require(last in 0..latest) { "Invalid fork boundary." }
                     val settingsType = AgentCommitType.SettingsSnapshot.wireName
-                    require(
-                        tx.query(
-                            "SELECT 1 FROM agent_commits WHERE agent_id = ? AND type = ? AND commit_index = 0",
-                            listOf(source, settingsType),
-                        ).isNotEmpty(),
-                    ) { "Cannot fork an uninitialized Agent." }
-                    val payload = tx.query(
-                        """
-                        SELECT payload_json FROM agent_commits
-                        WHERE agent_id = ? AND type = ? AND commit_index <= ?
-                        ORDER BY commit_index DESC LIMIT 1
-                        """.trimIndent(),
-                        listOf(source, settingsType, last),
-                    ).single()[0] as String
+                    val hasInitSettings = AgentCommitsTable
+                        .select(intLiteral(1))
+                        .where {
+                            (AgentCommitsTable.agentId eq source) and
+                                (AgentCommitsTable.type eq settingsType) and
+                                (AgentCommitsTable.commitIndex eq 0)
+                        }
+                        .limit(1)
+                        .firstOrNull() != null
+                    require(hasInitSettings) { "Cannot fork an uninitialized Agent." }
+                    val payload = AgentCommitsTable
+                        .select(AgentCommitsTable.payloadJson)
+                        .where {
+                            (AgentCommitsTable.agentId eq source) and
+                                (AgentCommitsTable.type eq settingsType) and
+                                (AgentCommitsTable.commitIndex lessEq last)
+                        }
+                        .orderBy(AgentCommitsTable.commitIndex to SortOrder.DESC)
+                        .limit(1)
+                        .single()[AgentCommitsTable.payloadJson]
                     val settings = AgentCommitType.SettingsSnapshot.decodePayloadJson(payload) as KodexAgentSettings
-                    val checkpoint = (tx.query(
-                        "SELECT max(commit_index) FROM agent_commits WHERE agent_id = ? AND type = ? AND commit_index <= ?",
-                        listOf(source, AgentCommitType.CompactionReplay.wireName, last),
-                    ).single()[0] as Number?)?.toInt() ?: 0
+                    val checkpoint = AgentCommitsTable
+                        .select(maxIdxExpr)
+                        .where {
+                            (AgentCommitsTable.agentId eq source) and
+                                (AgentCommitsTable.type eq AgentCommitType.CompactionReplay.wireName) and
+                                (AgentCommitsTable.commitIndex lessEq last)
+                        }
+                        .singleOrNull()
+                        ?.get(maxIdxExpr) ?: 0
 
-                    val (targetAgent, groups) = createCopyInTransaction(tx, sourceAgentId, checkpoint..last, signals)
+                    val (targetAgent, groups) = createCopyInTransaction(sourceAgentId, checkpoint..last, signals)
                     Triple(targetAgent, settings, groups)
                 }
             } ?: return@withContext null
@@ -574,7 +631,7 @@ public actual class PostgresKodexSessionRepository internal constructor(
             val (targetAgent, settings, groups) = outcome
             publishGroupsCommitted(groups)
             refreshDeadlineLocked(targetAgent)
-            mutableEntries.value = database.withConnection { querySessionInventory(it) }
+            mutableEntries.value = database.transaction { querySessionInventory() }
             AgentForkCopy(targetAgent, settings)
         }
     }
@@ -585,126 +642,166 @@ public actual class PostgresKodexSessionRepository internal constructor(
         environmentIdOverride: String? = null,
     ): AgentId {
         val (targetAgent, groups) = broker.publishAfterCommit(originHeaders) { signals ->
-            database.transaction { tx ->
+            database.transaction {
                 if (sourceAgent != null) {
-                    PostgresAgentRecords.lockAgent(tx, sourceAgent)
+                    lockAgent(sourceAgent)
                 }
-                createCopyInTransaction(tx, sourceAgent, window, signals, environmentIdOverride)
+                createCopyInTransaction(sourceAgent, window, signals, environmentIdOverride)
             }
         }
         publishGroupsCommitted(groups)
         if (sourceAgent != null) refreshDeadlineLocked(targetAgent)
-        mutableEntries.value = database.withConnection { querySessionInventory(it) }
+        mutableEntries.value = database.transaction { querySessionInventory() }
         return targetAgent
     }
 
-    private fun createCopyInTransaction(
-        tx: PostgresSqlSession,
+    private fun JdbcTransaction.createCopyInTransaction(
         sourceAgent: AgentId?,
         window: IntRange?,
         signals: AfterCommitSignals,
         environmentIdOverride: String? = null,
     ): Pair<AgentId, Map<SessionCatalogGroup, Boolean>> {
         val resolvedEnvironmentId = environmentIdOverride?.trim()?.takeIf(String::isNotEmpty)
-            ?: sourceAgent?.let { queryAgentEnvironmentId(tx, it) }
+            ?: sourceAgent?.let { queryAgentEnvironmentId(it) }
             ?: environmentId
-        val targetAgent = PostgresAgentRecords.createRoot(tx, resolvedEnvironmentId)
+        val targetAgent = createRoot(resolvedEnvironmentId)
         if (sourceAgent != null) {
             val source = sourceAgent.value
             val target = targetAgent.value
-            val rangeFilter = if (window == null) "" else " AND (commit_index = 0 OR commit_index BETWEEN ? AND ?)"
-            copyForkRowsLocked(
-                tx,
-                target,
-                "SELECT type, commit_index, payload_json, created_at FROM agent_commits WHERE agent_id = ?$rangeFilter",
-                listOf(source) + if (window == null) emptyList() else listOf(window.first, window.last),
-            )
-            if (window != null && window.first > 0) {
-                carryForkSnapshotsLocked(tx, source, target, window.first)
+            val rangeFilter: Op<Boolean> = if (window == null) {
+                AgentCommitsTable.agentId eq source
+            } else {
+                (AgentCommitsTable.agentId eq source) and
+                    ((AgentCommitsTable.commitIndex eq 0) or AgentCommitsTable.commitIndex.between(window.first, window.last))
             }
-            tx.recomputeSessionCatalog(targetAgent)
+            copyForkRangeLocked(target, rangeFilter)
+            if (window != null && window.first > 0) {
+                carryForkSnapshotsLocked(source, target, window.first)
+            }
+            recomputeSessionCatalog(targetAgent)
             signals.add(BackendSignalKeys.agentAwaitDeadline(targetAgent))
         }
         signals.add(BackendSignalKeys.SessionGroups)
-        val group = checkNotNull(tx.sessionCatalogGroup(targetAgent))
-        return targetAgent to tx.recordSessionGroupMutation(null, group)
+        val group = checkNotNull(sessionCatalogGroup(targetAgent))
+        return targetAgent to recordSessionGroupMutation(null, group)
     }
 
-    private fun carryForkSnapshotsLocked(tx: PostgresSqlSession, source: Int, target: Int, checkpoint: Int) {
-        for (type in listOf(AgentCommitType.SettingsSnapshot, AgentCommitType.AskUserSnapshot, AgentCommitType.UnstableSnapshot)) {
-            copyForkRowsLocked(
-                tx,
-                target,
-                """
-                SELECT prior.type, ?::integer AS commit_index, prior.payload_json, checkpoint.created_at
-                FROM agent_commits AS prior
-                JOIN agent_commits AS checkpoint
-                    ON checkpoint.agent_id = prior.agent_id AND checkpoint.type = ? AND checkpoint.commit_index = ?
-                WHERE prior.agent_id = ? AND prior.type = ? AND prior.commit_index < ?
-                    AND NOT EXISTS (
-                        SELECT 1 FROM agent_commits AS own
-                        WHERE own.agent_id = prior.agent_id AND own.type = prior.type AND own.commit_index = ?
-                    )
-                ORDER BY prior.commit_index DESC
-                LIMIT 1
-                """.trimIndent(),
-                listOf(checkpoint, AgentCommitType.CompactionReplay.wireName, checkpoint, source, type.wireName, checkpoint, checkpoint),
+    private fun JdbcTransaction.copyForkRangeLocked(target: Int, rangeCondition: Op<Boolean>) {
+        val subagentCreatedWire = AgentCommitType.EventSubagentCreated.wireName
+        val unstableWire = AgentCommitType.UnstableSnapshot.wireName
+        val armedPos = CustomFunction(
+            "strpos",
+            IntegerColumnType(),
+            AgentCommitsTable.payloadJson,
+            stringLiteral("\"armed_for_agent_id\""),
+        )
+        val isArmedUnstable = (AgentCommitsTable.type eq unstableWire) and (armedPos greater 0)
+
+        AgentCommitsTable.insert(
+            AgentCommitsTable.select(
+                intLiteral(target),
+                AgentCommitsTable.commitIndex,
+                AgentCommitsTable.type,
+                AgentCommitsTable.createdAt,
+                AgentCommitsTable.payloadJson,
+            ).where {
+                rangeCondition and
+                    (AgentCommitsTable.type neq subagentCreatedWire) and
+                    not(isArmedUnstable)
+            },
+            columns = listOf(
+                AgentCommitsTable.agentId,
+                AgentCommitsTable.commitIndex,
+                AgentCommitsTable.type,
+                AgentCommitsTable.createdAt,
+                AgentCommitsTable.payloadJson,
+            ),
+        )
+
+        val armedRows = AgentCommitsTable
+            .select(
+                AgentCommitsTable.commitIndex,
+                AgentCommitsTable.createdAt,
+                AgentCommitsTable.payloadJson,
             )
+            .where { rangeCondition and isArmedUnstable }
+            .toList()
+        if (armedRows.isNotEmpty()) {
+            AgentCommitsTable.batchInsert(armedRows, shouldReturnGeneratedValues = false) { row ->
+                this[AgentCommitsTable.agentId] = target
+                this[AgentCommitsTable.commitIndex] = row[AgentCommitsTable.commitIndex]
+                this[AgentCommitsTable.type] = unstableWire
+                this[AgentCommitsTable.createdAt] = row[AgentCommitsTable.createdAt]
+                this[AgentCommitsTable.payloadJson] = stripArmedAgentIds(row[AgentCommitsTable.payloadJson])
+            }
         }
     }
 
-    private fun copyForkRowsLocked(
-        tx: PostgresSqlSession,
-        target: Int,
-        selection: String,
-        parameters: List<Any?>,
-    ) {
-        val subagentCreatedWire = AgentCommitType.EventSubagentCreated.wireName
+    private fun JdbcTransaction.carryForkSnapshotsLocked(source: Int, target: Int, checkpoint: Int) {
+        val checkpointCreatedAt = AgentCommitsTable
+            .select(AgentCommitsTable.createdAt)
+            .where {
+                (AgentCommitsTable.agentId eq source) and
+                    (AgentCommitsTable.type eq AgentCommitType.CompactionReplay.wireName) and
+                    (AgentCommitsTable.commitIndex eq checkpoint)
+            }
+            .singleOrNull()
+            ?.get(AgentCommitsTable.createdAt) ?: return
+
+        val snapshotTypes = listOf(
+            AgentCommitType.SettingsSnapshot.wireName,
+            AgentCommitType.AskUserSnapshot.wireName,
+            AgentCommitType.UnstableSnapshot.wireName,
+        )
+        val existingAtCheckpoint = AgentCommitsTable
+            .select(AgentCommitsTable.type)
+            .where {
+                (AgentCommitsTable.agentId eq source) and
+                    (AgentCommitsTable.commitIndex eq checkpoint) and
+                    (AgentCommitsTable.type inList snapshotTypes)
+            }
+            .mapTo(HashSet()) { it[AgentCommitsTable.type] }
+
         val unstableWire = AgentCommitType.UnstableSnapshot.wireName
+        for (wireType in snapshotTypes) {
+            if (wireType in existingAtCheckpoint) continue
+            val priorPayload = AgentCommitsTable
+                .select(AgentCommitsTable.payloadJson)
+                .where {
+                    (AgentCommitsTable.agentId eq source) and
+                        (AgentCommitsTable.type eq wireType) and
+                        (AgentCommitsTable.commitIndex less checkpoint)
+                }
+                .orderBy(AgentCommitsTable.commitIndex to SortOrder.DESC)
+                .limit(1)
+                .singleOrNull()
+                ?.get(AgentCommitsTable.payloadJson) ?: continue
 
-        tx.execute(
-            """
-            INSERT INTO agent_commits (agent_id, commit_index, type, created_at, payload_json)
-            SELECT ?, src.commit_index, src.type, src.created_at, src.payload_json
-            FROM ($selection) AS src
-            WHERE src.type <> ?
-              AND NOT (src.type = ? AND strpos(src.payload_json, '"armed_for_agent_id"') > 0)
-            """.trimIndent(),
-            listOf(target) + parameters + listOf(subagentCreatedWire, unstableWire),
-        )
-
-        val armedRows = tx.query(
-            """
-            SELECT src.commit_index, src.created_at, src.payload_json
-            FROM ($selection) AS src
-            WHERE src.type = ? AND strpos(src.payload_json, '"armed_for_agent_id"') > 0
-            """.trimIndent(),
-            parameters + listOf(unstableWire),
-        )
-        for (row in armedRows) {
-            val commitIndex = (row[0] as Number).toInt()
-            val createdAt = row[1] as Instant
-            val stripped = stripArmedAgentIds(row[2] as String)
-            tx.execute(
-                """
-                INSERT INTO agent_commits (agent_id, commit_index, type, created_at, payload_json)
-                VALUES (?, ?, ?, ?, ?)
-                """.trimIndent(),
-                listOf(target, commitIndex, unstableWire, createdAt, stripped),
-            )
+            val payload = if (wireType == unstableWire && "\"armed_for_agent_id\"" in priorPayload) {
+                stripArmedAgentIds(priorPayload)
+            } else {
+                priorPayload
+            }
+            AgentCommitsTable.insert {
+                it[agentId] = target
+                it[commitIndex] = checkpoint
+                it[type] = wireType
+                it[createdAt] = checkpointCreatedAt
+                it[payloadJson] = payload
+            }
         }
     }
 
     public actual override suspend fun open(rootAgentId: AgentId): KodexAgentSession = lifecycleMutex.withLock {
         val record = withDb {
-            database.withConnection { PostgresAgentRecords.requireRoot(it, rootAgentId) }
+            database.transaction { requireRoot(rootAgentId) }
         }
         openLocked(record)
     }
 
     public actual override suspend fun openAgent(agentId: AgentId): KodexAgentSession? = lifecycleMutex.withLock {
         val record = withDb {
-            database.withConnection { PostgresAgentRecords.get(it, agentId) }
+            database.transaction { get(agentId) }
         } ?: return@withLock null
         openLocked(record)
     }
@@ -717,7 +814,7 @@ public actual class PostgresKodexSessionRepository internal constructor(
         val record = withProjectionLock {
             requireOpen()
             if (mutableAwaitDeadlines.value[agentId] != expected) return@withProjectionLock null
-            database.withConnection { PostgresAgentRecords.get(it, agentId) }
+            database.transaction { get(agentId) }
         } ?: return@withLock null
         openLocked(record)
     }
@@ -813,7 +910,7 @@ public actual class PostgresKodexSessionRepository internal constructor(
     }
 
     public actual override suspend fun closeSession(rootAgentId: AgentId): Unit = lifecycleMutex.withLock {
-        val record = withDb { database.withConnection { PostgresAgentRecords.get(it, rootAgentId) } } ?: return@withLock
+        val record = withDb { database.transaction { get(rootAgentId) } } ?: return@withLock
         require(record.parentAgentId == null) { "Agent $rootAgentId is a child agent, not a root Session." }
         residency.closeLocked(rootAgentId)
     }
@@ -824,9 +921,9 @@ public actual class PostgresKodexSessionRepository internal constructor(
 
     public actual override suspend fun delete(rootAgentId: AgentId): Unit = lifecycleMutex.withLock {
         val agentIds = withDb {
-            database.withConnection { conn ->
-                PostgresAgentRecords.requireRoot(conn, rootAgentId)
-                PostgresAgentRecords.idsInSession(conn, rootAgentId)
+            database.transaction {
+                requireRoot(rootAgentId)
+                idsInSession(rootAgentId)
             }
         }
         val activeTurnIds = queryActiveTurnIds()
@@ -846,24 +943,24 @@ public actual class PostgresKodexSessionRepository internal constructor(
             withProjectionLock {
                 requireOpen()
                 val (groupChanges, deletedIds, onSchedulesDeleted) = broker.publishAfterCommit(originHeaders) { signals ->
-                    database.transaction { tx ->
-                        PostgresAgentRecords.lockAgent(tx, rootAgentId)
-                        val group = checkNotNull(tx.sessionCatalogGroup(rootAgentId))
-                        val deletedIds = PostgresAgentRecords.idsInSession(tx, rootAgentId)
-                        val onSchedulesDeleted = onDeleteInTransaction(tx, rootAgentId)
-                        tx.execute("DELETE FROM agents WHERE agent_id = ?", listOf(rootAgentId.value))
+                    database.transaction {
+                        lockAgent(rootAgentId)
+                        val group = checkNotNull(sessionCatalogGroup(rootAgentId))
+                        val deletedIds = idsInSession(rootAgentId)
+                        val onSchedulesDeleted = onDeleteInTransaction(this, rootAgentId)
+                        AgentsTable.deleteWhere { AgentsTable.agentId eq rootAgentId.value }
                         signals.add(BackendSignalKeys.SessionGroups)
                         for (id in deletedIds) {
                             signals.add(BackendSignalKeys.agentDeleted(id))
                             signals.add(BackendSignalKeys.agentAwaitDeadline(id))
                         }
-                        Triple(tx.recordSessionGroupMutation(group, null), deletedIds, onSchedulesDeleted)
+                        Triple(recordSessionGroupMutation(group, null), deletedIds, onSchedulesDeleted)
                     }
                 }
                 onSchedulesDeleted()
                 publishGroupsCommitted(groupChanges)
                 mutableAwaitDeadlines.value -= deletedIds.toSet()
-                mutableEntries.value = database.withConnection { querySessionInventory(it) }
+                mutableEntries.value = database.transaction { querySessionInventory() }
             }
         }
     }
@@ -872,51 +969,48 @@ public actual class PostgresKodexSessionRepository internal constructor(
         require(limit >= 0) { "Limit $limit must be non-negative." }
         return withDb {
             if (limit == 0) return@withDb emptyList()
-            database.withConnection { conn ->
-                val rows = conn.query(
-                    """
-                    WITH latest_snapshots AS (
-                        SELECT DISTINCT ON (agent_id)
-                            agent_id,
-                            payload_json
-                        FROM agent_commits
-                        WHERE type = ?
-                        ORDER BY agent_id ASC, commit_index DESC
-                    ),
-                    answered_entries AS (
-                        SELECT
-                            ls.agent_id,
-                            t.ord,
-                            (t.elem->>'ask_id')::integer AS ask_id,
-                            t.elem::text AS entry_json
-                        FROM latest_snapshots AS ls,
-                        LATERAL json_array_elements(ls.payload_json::json) WITH ORDINALITY AS t(elem, ord)
-                        WHERE t.elem->'answer' IS NOT NULL
-                          AND json_typeof(t.elem->'answer') <> 'null'
+            database.transaction {
+                val latestSnapshots = AgentCommitsTable
+                    .select(AgentCommitsTable.agentId, AgentCommitsTable.payloadJson)
+                    .withDistinctOn(AgentCommitsTable.agentId)
+                    .where { AgentCommitsTable.type eq AgentCommitType.AskUserSnapshot.wireName }
+                    .orderBy(
+                        AgentCommitsTable.agentId to SortOrder.ASC,
+                        AgentCommitsTable.commitIndex to SortOrder.DESC,
                     )
-                    SELECT ae.agent_id, ae.entry_json
-                    FROM answered_entries AS ae
-                    WHERE NOT EXISTS (
-                        SELECT 1
-                        FROM agent_commits AS ev
-                        WHERE ev.agent_id = ae.agent_id
-                          AND ev.type = ?
-                          AND (ev.payload_json::json->>'ask_id')::integer = ae.ask_id
-                    )
-                    ORDER BY ae.agent_id ASC, ae.ord ASC
-                    LIMIT ?
-                    """.trimIndent(),
-                    listOf(
-                        AgentCommitType.AskUserSnapshot.wireName,
-                        AgentCommitType.EventAskUser.wireName,
-                        limit,
-                    ),
-                )
-                rows.map { row ->
-                    val id = AgentId((row[0] as Number).toInt())
-                    val entry = OpenAiJsonCodec.decodeFromString(AskUserEntry.serializer(), row[1] as String)
-                    UndeliveredAskUserAnswer(agentId = id, entry = entry)
+                    .toList()
+
+                val results = ArrayList<UndeliveredAskUserAnswer>(minOf(limit, 16))
+                for (row in latestSnapshots) {
+                    val agentIdVal = row[AgentCommitsTable.agentId]
+                    val snapshot = AgentCommitType.AskUserSnapshot.decodePayloadJson(
+                        row[AgentCommitsTable.payloadJson],
+                        OpenAiJsonCodec,
+                    ) as AskUserSnapshot
+                    val answered = snapshot.entries.filter { it.answer != null }
+                    if (answered.isEmpty()) continue
+
+                    val deliveredAskIds = AgentCommitsTable
+                        .select(AgentCommitsTable.payloadJson)
+                        .where {
+                            (AgentCommitsTable.agentId eq agentIdVal) and
+                                (AgentCommitsTable.type eq AgentCommitType.EventAskUser.wireName)
+                        }
+                        .mapTo(HashSet()) { evRow ->
+                            (AgentCommitType.EventAskUser.decodePayloadJson(
+                                evRow[AgentCommitsTable.payloadJson],
+                                OpenAiJsonCodec,
+                            ) as StableAskUserEvent).askId
+                        }
+
+                    for (entry in answered) {
+                        if (entry.askId !in deliveredAskIds) {
+                            results.add(UndeliveredAskUserAnswer(agentId = AgentId(agentIdVal), entry = entry))
+                            if (results.size >= limit) return@transaction results
+                        }
+                    }
                 }
+                results
             }
         }
     }
@@ -925,19 +1019,23 @@ public actual class PostgresKodexSessionRepository internal constructor(
 
     private fun refreshDeadlineLocked(agentId: AgentId) {
         val deadline = try {
-            database.withConnection { conn ->
-                conn.query(
-                    """
-                    SELECT commit_index, payload_json
-                    FROM agent_commits
-                    WHERE agent_id = ? AND type = 'unstable_snapshot'
-                    ORDER BY commit_index DESC
-                    LIMIT 1
-                    """.trimIndent(),
-                    listOf(agentId.value),
-                ).singleOrNull()?.let { row ->
-                    decodeAwaitDeadline(agentId, (row[0] as Number).toInt(), row[1] as String)
-                }
+            database.transaction {
+                AgentCommitsTable
+                    .select(AgentCommitsTable.commitIndex, AgentCommitsTable.payloadJson)
+                    .where {
+                        (AgentCommitsTable.agentId eq agentId.value) and
+                            (AgentCommitsTable.type eq AgentCommitType.UnstableSnapshot.wireName)
+                    }
+                    .orderBy(AgentCommitsTable.commitIndex to SortOrder.DESC)
+                    .limit(1)
+                    .singleOrNull()
+                    ?.let { row ->
+                        decodeAwaitDeadline(
+                            agentId,
+                            row[AgentCommitsTable.commitIndex],
+                            row[AgentCommitsTable.payloadJson],
+                        )
+                    }
             }
         } catch (error: Exception) {
             AwaitProjectionLogger.error(error) { "Cannot refresh await_event deadline for Agent $agentId." }
@@ -976,14 +1074,14 @@ public actual suspend fun CoroutineScope.PostgresKodexSessionRepository(
     onTurnActiveRenewal: suspend () -> Unit,
     turnRenewalInterval: () -> Duration,
     dispatcher: CoroutineDispatcher,
-    onDeleteInTransaction: (tx: PostgresSqlSession, rootAgentId: AgentId) -> () -> Unit,
+    onDeleteInTransaction: (tx: JdbcTransaction, rootAgentId: AgentId) -> () -> Unit,
 ): PostgresKodexSessionRepository {
     require(sessionTtl.isPositive()) { "sessionTtl must be positive: $sessionTtl" }
     require(environmentId.isNotBlank()) { "environmentId must not be blank." }
     return supervisorChildScope().closeOnFailure(CoroutineScope::cancelAndJoin) { scope ->
         withContext(dispatcher) {
             requireKodexPostgresSchema(database)
-            val initialInventory = database.withConnection { readInventory(it) }
+            val initialInventory = database.transaction { readInventory() }
             currentCoroutineContext().ensureActive()
             scope.coroutineContext.ensureActive()
             PostgresKodexSessionRepository(
@@ -1031,64 +1129,57 @@ internal data class RepositoryInventory(
     val groupNonces: Map<SessionCatalogGroup, Long>,
 )
 
-private fun readInventory(session: PostgresSqlSession): RepositoryInventory = RepositoryInventory(
-    entries = querySessionInventory(session),
-    deadlines = queryAwaitDeadlines(session),
-    groupNonces = session.readSessionGroupNonces(),
+private fun JdbcTransaction.readInventory(): RepositoryInventory = RepositoryInventory(
+    entries = querySessionInventory(),
+    deadlines = queryAwaitDeadlines(),
+    groupNonces = readSessionGroupNonces(),
 )
 
-private const val RootCatalog = """
-    SELECT root.agent_id, root.completed, c.name, c.cwd, c.created_at, c.updated_at, c.environment_id
-    FROM agents AS root JOIN session_catalog_view AS c ON c.root_agent_id = root.agent_id
-    WHERE root.parent_agent_id IS NULL
-"""
+private fun JdbcTransaction.queryAgentEnvironmentId(agentId: AgentId): String? =
+    AgentsTable
+        .innerJoin(SessionCatalogViewTable, { rootAgentId }, { rootAgentId })
+        .select(SessionCatalogViewTable.environmentId)
+        .where { AgentsTable.agentId eq agentId.value }
+        .singleOrNull()
+        ?.get(SessionCatalogViewTable.environmentId)
 
-private fun queryAgentEnvironmentId(session: PostgresSqlSession, agentId: AgentId): String? =
-    session.query(
-        """
-        SELECT scv.environment_id
-        FROM agents AS a
-        JOIN session_catalog_view AS scv ON scv.root_agent_id = a.root_agent_id
-        WHERE a.agent_id = ?
-        """.trimIndent(),
-        listOf(agentId.value),
-    ).singleOrNull()?.get(0) as String?
+private fun JdbcTransaction.querySessionInventory(): List<AgentId> =
+    AgentsTable
+        .select(AgentsTable.agentId)
+        .where { AgentsTable.parentAgentId.isNull() }
+        .orderBy(AgentsTable.agentId to SortOrder.ASC)
+        .map { AgentId(it[AgentsTable.agentId]) }
 
-internal fun rootCatalogQuery(includeArchived: Boolean): String =
-    "$RootCatalog " + (if (includeArchived) "" else "AND root.completed = FALSE ") + "ORDER BY root.agent_id ASC"
-
-private fun querySessionInventory(session: PostgresSqlSession): List<AgentId> =
-    session.query("SELECT agent_id FROM agents WHERE parent_agent_id IS NULL ORDER BY agent_id ASC")
-        .map { AgentId((it[0] as Number).toInt()) }
-
-private fun queryAwaitDeadlines(session: PostgresSqlSession): Map<AgentId, PendingAwaitDeadline> = buildMap {
+private fun JdbcTransaction.queryAwaitDeadlines(): Map<AgentId, PendingAwaitDeadline> = buildMap {
     var after = -1
     while (true) {
-        val rows = session.query(
-            """
-            SELECT a.agent_id, c.commit_index, c.payload_json
-            FROM (SELECT agent_id FROM agents WHERE agent_id > ? ORDER BY agent_id ASC LIMIT 256) AS a
-            LEFT JOIN LATERAL (
-                SELECT u.commit_index, u.payload_json
-                FROM agent_commits AS u
-                WHERE u.agent_id = a.agent_id AND u.type = 'unstable_snapshot'
-                ORDER BY u.commit_index DESC
-                LIMIT 1
-            ) AS c ON TRUE
-            ORDER BY a.agent_id ASC
-            """.trimIndent(),
-            listOf(after),
-        )
-        for (row in rows) {
-            val agentId = AgentId((row[0] as Number).toInt())
-            val rawIndex = row[1] as Number?
-            val payload = row[2] as String?
-            if (rawIndex != null && payload != null) {
-                decodeAwaitDeadline(agentId, rawIndex.toInt(), payload)?.let { put(agentId, it) }
+        val rows = AgentCommitsTable
+            .select(
+                AgentCommitsTable.agentId,
+                AgentCommitsTable.commitIndex,
+                AgentCommitsTable.payloadJson,
+            )
+            .withDistinctOn(AgentCommitsTable.agentId)
+            .where {
+                (AgentCommitsTable.agentId greater after) and
+                    (AgentCommitsTable.type eq AgentCommitType.UnstableSnapshot.wireName)
             }
+            .orderBy(
+                AgentCommitsTable.agentId to SortOrder.ASC,
+                AgentCommitsTable.commitIndex to SortOrder.DESC,
+            )
+            .limit(256)
+            .toList()
+        for (row in rows) {
+            val agentId = AgentId(row[AgentCommitsTable.agentId])
+            decodeAwaitDeadline(
+                agentId,
+                row[AgentCommitsTable.commitIndex],
+                row[AgentCommitsTable.payloadJson],
+            )?.let { put(agentId, it) }
         }
         if (rows.size < 256) break
-        after = (rows.last()[0] as Number).toInt()
+        after = rows.last()[AgentCommitsTable.agentId]
     }
 }
 

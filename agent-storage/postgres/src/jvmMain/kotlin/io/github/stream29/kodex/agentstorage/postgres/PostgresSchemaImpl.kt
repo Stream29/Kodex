@@ -1,6 +1,14 @@
 package io.github.stream29.kodex.agentstorage.postgres
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
+import org.jetbrains.exposed.v1.core.LongColumnType
+import org.jetbrains.exposed.v1.core.VarCharColumnType
+import org.jetbrains.exposed.v1.core.count
+import org.jetbrains.exposed.v1.core.max
+import org.jetbrains.exposed.v1.jdbc.JdbcTransaction
+import org.jetbrains.exposed.v1.jdbc.select
+import org.jetbrains.exposed.v1.jdbc.selectAll
+import java.sql.ResultSet
 
 private val CommitTypeCheckValues: String =
     AgentCommitType.entries.joinToString(",\n            ") { "'${it.wireName}'" }
@@ -71,13 +79,15 @@ private val PostgresSchemaStatements: List<String> = listOf(
     "CREATE INDEX idx_schedules_agent_id ON schedules(agent_id, trigger_at ASC NULLS LAST, schedule_id ASC)",
 )
 
-private val RequiredTables: Set<String> = setOf(
-    "agents",
-    "agent_commits",
-    "session_catalog_view",
-    "session_groups",
-    "schedules",
+private val RequiredTableObjects = listOf(
+    AgentsTable,
+    AgentCommitsTable,
+    SessionCatalogViewTable,
+    SessionGroupsTable,
+    SchedulesTable,
 )
+
+private val RequiredTables: Set<String> = RequiredTableObjects.mapTo(linkedSetOf()) { it.tableName }
 
 private val RequiredIndexes: Set<String> = setOf(
     "idx_agents_root_agent",
@@ -123,8 +133,33 @@ internal fun quotePostgresIdentifier(identifier: String): String {
     return "\"" + identifier.replace("\"", "\"\"") + "\""
 }
 
-private fun querySessionGroupsPrimaryKeyColumns(session: PostgresSqlSession, schema: String): List<String> =
-    session.query(
+private fun <T> JdbcTransaction.querySchemaCatalog(
+    sql: String,
+    schema: String,
+    mapper: (ResultSet) -> T,
+): List<T> = exec(sql, listOf(VarCharColumnType() to schema)) { rs ->
+    buildList {
+        while (rs.next()) {
+            add(mapper(rs))
+        }
+    }
+}.orEmpty()
+
+private fun JdbcTransaction.queryExistingTables(schema: String, includePartitioned: Boolean): Set<String> {
+    val relkinds = if (includePartitioned) "('r', 'p')" else "('r')"
+    return querySchemaCatalog(
+        """
+        SELECT c.relname
+        FROM pg_catalog.pg_class AS c
+        JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace
+        WHERE n.nspname = ? AND c.relkind IN $relkinds
+        """.trimIndent(),
+        schema,
+    ) { it.getString(1) }.toSet()
+}
+
+private fun JdbcTransaction.querySessionGroupsPrimaryKeyColumns(schema: String): List<String> =
+    querySchemaCatalog(
         """
         SELECT a.attname
         FROM pg_catalog.pg_constraint AS con
@@ -135,26 +170,18 @@ private fun querySessionGroupsPrimaryKeyColumns(session: PostgresSqlSession, sch
         WHERE n.nspname = ? AND c.relname = 'session_groups' AND con.contype = 'p'
         ORDER BY k.ord ASC
         """.trimIndent(),
-        listOf(schema),
-    ).map { it[0] as String }
+        schema,
+    ) { it.getString(1) }
 
 public actual fun initializeKodexPostgresSchema(database: PostgresDatabase) {
     val schema = database.config.schema
-    database.transaction { tx ->
-        val existingTables = tx.query(
-            """
-            SELECT c.relname
-            FROM pg_catalog.pg_class AS c
-            JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace
-            WHERE n.nspname = ? AND c.relkind IN ('r', 'p')
-            """.trimIndent(),
-            listOf(schema),
-        ).map { it[0] as String }.toSet()
+    database.transaction {
+        val existingTables = queryExistingTables(schema, includePartitioned = true)
         check(existingTables.intersect(RequiredTables).isEmpty()) {
             "Cannot initialize PostgreSQL schema '$schema': Kodex tables already exist (${existingTables.intersect(RequiredTables).sorted()})."
         }
         for (ddl in PostgresSchemaStatements) {
-            tx.execute(ddl)
+            exec(ddl)
         }
     }
 }
@@ -162,33 +189,25 @@ public actual fun initializeKodexPostgresSchema(database: PostgresDatabase) {
 public actual fun ensureKodexPostgresSchema(database: PostgresDatabase) {
     val schema = database.config.schema
     val schemaIdent = quotePostgresIdentifier(schema)
-    val existingTables = database.withConnection { conn ->
-        conn.query(
-            """
-            SELECT c.relname
-            FROM pg_catalog.pg_class AS c
-            JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace
-            WHERE n.nspname = ? AND c.relkind IN ('r', 'p')
-            """.trimIndent(),
-            listOf(schema),
-        ).map { it[0] as String }.toSet()
+    val existingTables = database.transaction {
+        queryExistingTables(schema, includePartitioned = true)
     }
     if (existingTables.intersect(RequiredTables).isEmpty()) {
         initializeKodexPostgresSchema(database)
         requireKodexPostgresSchema(database)
         return
     }
-    database.transaction { tx ->
+    database.transaction {
         if ("session_catalog_view" in existingTables) {
-            tx.execute(
+            exec(
                 "ALTER TABLE $schemaIdent.session_catalog_view ADD COLUMN IF NOT EXISTS environment_id TEXT NOT NULL DEFAULT '$DefaultSessionEnvironmentId'",
             )
-            tx.execute(
+            exec(
                 "CREATE INDEX IF NOT EXISTS idx_session_catalog_view_env_cwd_updated ON $schemaIdent.session_catalog_view(environment_id, cwd, updated_at DESC NULLS LAST, root_agent_id DESC)",
             )
         }
         if ("session_groups" in existingTables) {
-            val groupColumns = tx.query(
+            val groupColumns = querySchemaCatalog(
                 """
                 SELECT a.attname
                 FROM pg_catalog.pg_class AS c
@@ -197,22 +216,22 @@ public actual fun ensureKodexPostgresSchema(database: PostgresDatabase) {
                 WHERE n.nspname = ? AND c.relname = 'session_groups' AND c.relkind = 'r'
                   AND a.attnum > 0 AND NOT a.attisdropped
                 """.trimIndent(),
-                listOf(schema),
-            ).map { it[0] as String }.toSet()
-            val pkColumns = querySessionGroupsPrimaryKeyColumns(tx, schema)
+                schema,
+            ) { it.getString(1) }.toSet()
+            val pkColumns = querySessionGroupsPrimaryKeyColumns(schema)
             val needsUpgrade = "environment_id" !in groupColumns || pkColumns != listOf("environment_id", "cwd_key")
             if (needsUpgrade) {
-                val readOnlyGrantees = tx.query(
+                val readOnlyGrantees = querySchemaCatalog(
                     """
                     SELECT DISTINCT g.grantee::text
                     FROM information_schema.role_table_grants AS g
                     WHERE g.table_schema = ? AND g.table_name = 'agents'
                       AND g.grantee <> current_user AND g.grantee <> 'PUBLIC'
                     """.trimIndent(),
-                    listOf(schema),
-                ).mapNotNull { it[0] as? String }
-                tx.execute("DROP TABLE $schemaIdent.session_groups")
-                tx.execute(
+                    schema,
+                ) { it.getString(1) }.filterNotNull()
+                exec("DROP TABLE $schemaIdent.session_groups")
+                exec(
                     """
                     CREATE TABLE $schemaIdent.session_groups (
                         environment_id TEXT NOT NULL DEFAULT '$DefaultSessionEnvironmentId',
@@ -224,13 +243,13 @@ public actual fun ensureKodexPostgresSchema(database: PostgresDatabase) {
                     )
                     """.trimIndent(),
                 )
-                tx.execute("REVOKE ALL PRIVILEGES ON TABLE $schemaIdent.session_groups FROM PUBLIC")
+                exec("REVOKE ALL PRIVILEGES ON TABLE $schemaIdent.session_groups FROM PUBLIC")
                 for (grantee in readOnlyGrantees) {
                     val granteeIdent = quotePostgresIdentifier(grantee)
-                    tx.execute("REVOKE ALL PRIVILEGES ON TABLE $schemaIdent.session_groups FROM $granteeIdent")
+                    exec("REVOKE ALL PRIVILEGES ON TABLE $schemaIdent.session_groups FROM $granteeIdent")
                 }
                 if ("session_catalog_view" in existingTables) {
-                    tx.execute(
+                    exec(
                         """
                         INSERT INTO $schemaIdent.session_groups (environment_id, cwd_key, cwd, group_nonce)
                         SELECT DISTINCT environment_id, COALESCE('p:' || cwd, 'null'), cwd, 1
@@ -244,22 +263,21 @@ public actual fun ensureKodexPostgresSchema(database: PostgresDatabase) {
     requireKodexPostgresSchema(database)
 }
 
+private data class PgColumnMeta(
+    val table: String,
+    val column: String,
+    val typeName: String,
+    val compression: String?,
+)
+
 public actual fun requireKodexPostgresSchema(database: PostgresDatabase) {
     val schema = database.config.schema
-    database.withConnection { conn ->
-        val tables = conn.query(
-            """
-            SELECT c.relname
-            FROM pg_catalog.pg_class AS c
-            JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace
-            WHERE n.nspname = ? AND c.relkind = 'r'
-            """.trimIndent(),
-            listOf(schema),
-        ).map { it[0] as String }.toSet()
+    database.transaction {
+        val tables = queryExistingTables(schema, includePartitioned = false)
         check(tables.containsAll(RequiredTables)) {
             "Incomplete Kodex PostgreSQL schema '$schema': missing tables ${(RequiredTables - tables).sorted()}."
         }
-        val columns = conn.query(
+        val columns = querySchemaCatalog(
             """
             SELECT c.relname, a.attname, t.typname, a.attcompression
             FROM pg_catalog.pg_class AS c
@@ -268,17 +286,21 @@ public actual fun requireKodexPostgresSchema(database: PostgresDatabase) {
             JOIN pg_catalog.pg_type AS t ON t.oid = a.atttypid
             WHERE n.nspname = ? AND c.relkind = 'r' AND a.attnum > 0 AND NOT a.attisdropped
             """.trimIndent(),
-            listOf(schema),
-        )
-        val columnTypes = HashMap<Pair<String, String>, String>()
+            schema,
+        ) { rs ->
+            PgColumnMeta(
+                table = rs.getString(1),
+                column = rs.getString(2),
+                typeName = rs.getString(3),
+                compression = rs.getString(4),
+            )
+        }
+        val columnTypes = HashMap<Pair<String, String>, String>(columns.size)
         var payloadCompression: String? = null
-        for (row in columns) {
-            val table = row[0] as String
-            val col = row[1] as String
-            val typ = row[2] as String
-            columnTypes[table to col] = typ
-            if (table == "agent_commits" && col == "payload_json") {
-                payloadCompression = row[3]?.toString()
+        for (meta in columns) {
+            columnTypes[meta.table to meta.column] = meta.typeName
+            if (meta.table == "agent_commits" && meta.column == "payload_json") {
+                payloadCompression = meta.compression
             }
         }
         for ((key, expectedType) in ExpectedColumnTypes) {
@@ -290,19 +312,19 @@ public actual fun requireKodexPostgresSchema(database: PostgresDatabase) {
         check(payloadCompression == "l") {
             "Expected agent_commits.payload_json TOAST compression 'l' (lz4) in schema '$schema', found '$payloadCompression'."
         }
-        val indexes = conn.query(
+        val indexes = querySchemaCatalog(
             """
             SELECT i.relname
             FROM pg_catalog.pg_class AS i
             JOIN pg_catalog.pg_namespace AS n ON n.oid = i.relnamespace
             WHERE n.nspname = ? AND i.relkind = 'i'
             """.trimIndent(),
-            listOf(schema),
-        ).map { it[0] as String }.toSet()
+            schema,
+        ) { it.getString(1) }.toSet()
         check(indexes.containsAll(RequiredIndexes)) {
             "Incomplete Kodex PostgreSQL schema '$schema': missing indexes ${(RequiredIndexes - indexes).sorted()}."
         }
-        val sessionGroupsPk = querySessionGroupsPrimaryKeyColumns(conn, schema)
+        val sessionGroupsPk = querySessionGroupsPrimaryKeyColumns(schema)
         check(sessionGroupsPk == listOf("environment_id", "cwd_key")) {
             "Unexpected primary key on $schema.session_groups: expected [environment_id, cwd_key], found $sessionGroupsPk."
         }
@@ -311,12 +333,10 @@ public actual fun requireKodexPostgresSchema(database: PostgresDatabase) {
 
 public actual fun requireEmptyKodexPostgresSchema(database: PostgresDatabase) {
     requireKodexPostgresSchema(database)
-    val schemaIdent = quotePostgresIdentifier(database.config.schema)
-    database.withConnection { conn ->
-        for (table in RequiredTables.sorted()) {
-            val tableIdent = quotePostgresIdentifier(table)
-            check(conn.query("SELECT 1 FROM $schemaIdent.$tableIdent LIMIT 1").isEmpty()) {
-                "PostgreSQL Kodex table '$table' is not empty."
+    database.transaction {
+        for (table in RequiredTableObjects.sortedBy { it.tableName }) {
+            check(table.selectAll().limit(1).empty()) {
+                "PostgreSQL Kodex table '${table.tableName}' is not empty."
             }
         }
     }
@@ -329,38 +349,48 @@ public actual fun grantReadOnlySqlRole(
 ) {
     val schemaIdent = quotePostgresIdentifier(database.config.schema)
     val roleIdent = quotePostgresIdentifier(roleName)
-    database.transaction { tx ->
-        tx.execute("REVOKE CREATE ON SCHEMA $schemaIdent FROM $roleIdent")
-        tx.execute("REVOKE ALL PRIVILEGES ON ALL TABLES IN SCHEMA $schemaIdent FROM $roleIdent")
-        tx.execute("REVOKE ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA $schemaIdent FROM $roleIdent")
-        tx.execute("GRANT USAGE ON SCHEMA $schemaIdent TO $roleIdent")
-        tx.execute(
+    database.transaction {
+        exec("REVOKE CREATE ON SCHEMA $schemaIdent FROM $roleIdent")
+        exec("REVOKE ALL PRIVILEGES ON ALL TABLES IN SCHEMA $schemaIdent FROM $roleIdent")
+        exec("REVOKE ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA $schemaIdent FROM $roleIdent")
+        exec("GRANT USAGE ON SCHEMA $schemaIdent TO $roleIdent")
+        exec(
             "GRANT SELECT ON TABLE $schemaIdent.agents, $schemaIdent.agent_commits, $schemaIdent.session_catalog_view TO $roleIdent",
         )
         if (enforceReadOnlyRole) {
-            tx.execute("ALTER ROLE $roleIdent SET default_transaction_read_only = on")
+            exec("ALTER ROLE $roleIdent SET default_transaction_read_only = on")
         }
     }
 }
 
-public actual fun PostgresSqlSession.alignAgentIdSequence() {
-    val row = query("SELECT max(agent_id), count(*) FROM agents").single()
-    val maxId = (row[0] as Number?)?.toLong()
-    val count = (row[1] as Number).toLong()
-    if (count == 0L || maxId == null) {
-        query("SELECT setval(pg_get_serial_sequence('agents', 'agent_id'), 1, false)")
+public actual fun JdbcTransaction.alignAgentIdSequence(minWatermark: Long?) {
+    val maxExpr = AgentsTable.agentId.max()
+    val countExpr = AgentsTable.agentId.count()
+    val row = AgentsTable.select(maxExpr, countExpr).single()
+    val maxId = if (row[countExpr] == 0L) null else row[maxExpr]?.toLong()
+    val watermark = listOfNotNull(maxId, minWatermark).maxOrNull()
+    if (watermark == null) {
+        exec("SELECT setval(pg_get_serial_sequence('agents', 'agent_id'), 1, false)")
     } else {
-        query("SELECT setval(pg_get_serial_sequence('agents', 'agent_id'), ?, true)", listOf(maxId))
+        exec(
+            "SELECT setval(pg_get_serial_sequence('agents', 'agent_id'), ?, true)",
+            listOf(LongColumnType() to watermark),
+        )
     }
 }
 
-public actual fun PostgresSqlSession.alignScheduleIdSequence() {
-    val row = query("SELECT max(schedule_id), count(*) FROM schedules").single()
-    val maxId = (row[0] as Number?)?.toLong()
-    val count = (row[1] as Number).toLong()
-    if (count == 0L || maxId == null) {
-        query("SELECT setval(pg_get_serial_sequence('schedules', 'schedule_id'), 1, false)")
+public actual fun JdbcTransaction.alignScheduleIdSequence(minWatermark: Long?) {
+    val maxExpr = SchedulesTable.scheduleId.max()
+    val countExpr = SchedulesTable.scheduleId.count()
+    val row = SchedulesTable.select(maxExpr, countExpr).single()
+    val maxId = if (row[countExpr] == 0L) null else row[maxExpr]
+    val watermark = listOfNotNull(maxId, minWatermark).maxOrNull()
+    if (watermark == null) {
+        exec("SELECT setval(pg_get_serial_sequence('schedules', 'schedule_id'), 1, false)")
     } else {
-        query("SELECT setval(pg_get_serial_sequence('schedules', 'schedule_id'), ?, true)", listOf(maxId))
+        exec(
+            "SELECT setval(pg_get_serial_sequence('schedules', 'schedule_id'), ?, true)",
+            listOf(LongColumnType() to watermark),
+        )
     }
 }

@@ -16,7 +16,6 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.contract.UndeliveredAskUserAnswer
 import io.github.stream29.kodex.agentstorage.postgres.DefaultSessionEnvironmentId
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
-import io.github.stream29.kodex.agentstorage.postgres.PostgresSqlSession
 import io.github.stream29.kodex.agentturn.contract.TurnStore
 import io.github.stream29.kodex.utils.coroutines.CoroutineCloseable
 import io.github.stream29.kodex.utils.mq.MqBroker
@@ -26,6 +25,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
+import org.jetbrains.exposed.v1.jdbc.JdbcTransaction
 import kotlin.coroutines.CoroutineContext
 import kotlin.time.Duration
 import kotlin.time.Instant
@@ -125,5 +125,5 @@ public expect suspend fun CoroutineScope.PostgresKodexSessionRepository(
     onTurnActiveRenewal: suspend () -> Unit = {},
     turnRenewalInterval: () -> Duration = { DefaultKodexSessionRenewalInterval },
     dispatcher: CoroutineDispatcher = Dispatchers.IO,
-    onDeleteInTransaction: (tx: PostgresSqlSession, rootAgentId: AgentId) -> () -> Unit = { _, _ -> {} },
+    onDeleteInTransaction: (tx: JdbcTransaction, rootAgentId: AgentId) -> () -> Unit = { _, _ -> {} },
 ): PostgresKodexSessionRepository

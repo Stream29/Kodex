@@ -38,6 +38,12 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import org.jetbrains.exposed.v1.core.SortOrder
+import org.jetbrains.exposed.v1.core.eq
+import org.jetbrains.exposed.v1.jdbc.insert
+import org.jetbrains.exposed.v1.jdbc.select
+import org.jetbrains.exposed.v1.jdbc.selectAll
+import org.jetbrains.exposed.v1.jdbc.update
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertNotNull
@@ -46,9 +52,14 @@ import kotlin.test.assertTrue
 import kotlin.time.Instant
 
 private fun PostgresDatabase.seedRootZero() {
-    withConnection { conn ->
-        conn.execute("INSERT INTO agents(agent_id, root_agent_id) VALUES (0, 0)")
-        conn.execute("INSERT INTO session_catalog_view(root_agent_id) VALUES (0)")
+    transaction {
+        AgentsTable.insert {
+            it[agentId] = 0
+            it[rootAgentId] = 0
+        }
+        SessionCatalogViewTable.insert {
+            it[rootAgentId] = 0
+        }
     }
 }
 
@@ -112,26 +123,29 @@ val postgresStorageTest by testSuite(compartment = { TestCompartment.RealTime })
         withIsolatedPostgresDatabaseSuspend { db ->
             val spawn = StableSubagentCreatedEvent(AgentId(92))
             val completion = StableSubagentCompletedEvent(AgentId(92))
-            db.withConnection { conn ->
-                conn.execute(
-                    """
-                    INSERT INTO agents(agent_id, root_agent_id, parent_agent_id)
-                    VALUES (90, 90, NULL), (91, 90, 90), (92, 90, 91), (12, 12, NULL)
-                    """.trimIndent(),
-                )
-                conn.execute("INSERT INTO session_catalog_view(root_agent_id) VALUES (12), (90)")
+            db.transaction {
+                for ((id, root, parent) in listOf(Triple(90, 90, null), Triple(91, 90, 90), Triple(92, 90, 91), Triple(12, 12, null))) {
+                    AgentsTable.insert {
+                        it[agentId] = id
+                        it[rootAgentId] = root
+                        it[parentAgentId] = parent
+                    }
+                }
+                for (root in listOf(12, 90)) {
+                    SessionCatalogViewTable.insert { it[rootAgentId] = root }
+                }
             }
             val directParent = PostgresAgentStorage(db, AgentId(91))
             assertEquals(0, directParent.commit(spawn))
             val oldPayload = """{"type":"event_subagent_completed","child_agent_id":92}"""
-            db.withConnection { conn ->
-                conn.execute(
-                    """
-                    INSERT INTO agent_commits (agent_id, commit_index, type, created_at, payload_json)
-                    VALUES (91, 1, 'event_subagent_completed', '2026-11-19T00:00:00Z', ?)
-                    """.trimIndent(),
-                    listOf(oldPayload),
-                )
+            db.transaction {
+                AgentCommitsTable.insert {
+                    it[agentId] = 91
+                    it[commitIndex] = 1
+                    it[type] = "event_subagent_completed"
+                    it[createdAt] = Instant.parse("2026-11-19T00:00:00Z")
+                    it[payloadJson] = oldPayload
+                }
             }
             val parent = PostgresAgentStorage(db, AgentId(91))
             assertEquals(spawn, parent.getCommitExact(0, AgentCommitType.IndexTypes)?.commit)
@@ -150,8 +164,11 @@ val postgresStorageTest by testSuite(compartment = { TestCompartment.RealTime })
             val seen = mutableListOf<Triple<Int, Boolean, Long>>()
             lateinit var store: PostgresAgentStorage
             store = PostgresAgentStorage(db, AgentId(0), onHistoryChanged = { types ->
-                val nonce = db.withConnection {
-                    (it.query("SELECT cache_nonce FROM agents WHERE agent_id = 0").single()[0] as Number).toLong()
+                val nonce = db.transaction {
+                    AgentsTable
+                        .select(AgentsTable.cacheNonce)
+                        .where { AgentsTable.agentId eq 0 }
+                        .single()[AgentsTable.cacheNonce]
                 }
                 seen += Triple(store.latestIndexFlow.value, types == null, nonce)
             })
@@ -193,7 +210,11 @@ val postgresStorageTest by testSuite(compartment = { TestCompartment.RealTime })
     test("a failed nonce overflow rolls back the timeline and emits no revert callback") {
         withIsolatedPostgresDatabaseSuspend { db ->
             db.seedRootZero()
-            db.withConnection { it.execute("UPDATE agents SET cache_nonce = ? WHERE agent_id = 0", listOf(Long.MAX_VALUE)) }
+            db.transaction {
+                AgentsTable.update({ AgentsTable.agentId eq 0 }) {
+                    it[cacheNonce] = Long.MAX_VALUE
+                }
+            }
             var callbacks = 0
             val store = PostgresAgentStorage(db, AgentId(0), onHistoryChanged = { callbacks++ })
             store.commit(UnstableSnapshot(emptyList()))
@@ -257,8 +278,15 @@ val postgresStorageTest by testSuite(compartment = { TestCompartment.RealTime })
             storage.commit(LlmRequestMeta.Response(4, elapsedNanoseconds = 1_000_000L, outputTokens = 1))
             storage.commit(StableAssistantMessage(listOf(ContentItem.OutputText("n")), phase = null))
 
-            val rows = db.withConnection {
-                it.query("SELECT commit_index, type FROM agent_commits WHERE agent_id = 0 ORDER BY commit_index, type")
+            val rows = db.transaction {
+                AgentCommitsTable
+                    .select(AgentCommitsTable.commitIndex, AgentCommitsTable.type)
+                    .where { AgentCommitsTable.agentId eq 0 }
+                    .orderBy(
+                        AgentCommitsTable.commitIndex to SortOrder.ASC,
+                        AgentCommitsTable.type to SortOrder.ASC,
+                    )
+                    .map { listOf(it[AgentCommitsTable.commitIndex], it[AgentCommitsTable.type]) }
             }
             assertEquals(
                 listOf(
@@ -280,8 +308,8 @@ val postgresStorageTest by testSuite(compartment = { TestCompartment.RealTime })
         withIsolatedPostgresDatabaseSuspend { db ->
             db.seedRootZero()
             val storage = PostgresAgentStorage(db, AgentId(0))
-            db.withConnection { conn ->
-                conn.execute(
+            db.transaction {
+                exec(
                     """
                     CREATE FUNCTION reject_init_fn() RETURNS trigger LANGUAGE plpgsql AS $$
                     BEGIN
@@ -293,20 +321,24 @@ val postgresStorageTest by testSuite(compartment = { TestCompartment.RealTime })
                     $$
                     """.trimIndent(),
                 )
-                conn.execute("CREATE TRIGGER reject_init BEFORE INSERT ON agent_commits FOR EACH ROW EXECUTE FUNCTION reject_init_fn()")
+                exec("CREATE TRIGGER reject_init BEFORE INSERT ON agent_commits FOR EACH ROW EXECUTE FUNCTION reject_init_fn()")
             }
             assertFailsWith<PostgresFailure> {
                 storage.initialize(KodexAgentSettings(model = OpenAiModelId("test")))
             }
             assertEquals(-1, storage.latestIndex())
-            assertTrue(db.withConnection { it.query("SELECT * FROM agent_commits WHERE agent_id = 0") }.isEmpty())
+            assertTrue(
+                db.transaction {
+                    AgentCommitsTable.selectAll().where { AgentCommitsTable.agentId eq 0 }.empty()
+                },
+            )
 
-            db.withConnection { it.execute("DROP TRIGGER reject_init ON agent_commits") }
+            db.transaction { exec("DROP TRIGGER reject_init ON agent_commits") }
             storage.initialize(KodexAgentSettings(model = OpenAiModelId("test")))
             assertEquals(0, storage.latestIndex())
 
-            db.withConnection { conn ->
-                conn.execute(
+            db.transaction {
+                exec(
                     """
                     CREATE FUNCTION reject_revert_fn() RETURNS trigger LANGUAGE plpgsql AS $$
                     BEGIN
@@ -318,7 +350,7 @@ val postgresStorageTest by testSuite(compartment = { TestCompartment.RealTime })
                     $$
                     """.trimIndent(),
                 )
-                conn.execute("CREATE TRIGGER reject_revert BEFORE DELETE ON agent_commits FOR EACH ROW EXECUTE FUNCTION reject_revert_fn()")
+                exec("CREATE TRIGGER reject_revert BEFORE DELETE ON agent_commits FOR EACH ROW EXECUTE FUNCTION reject_revert_fn()")
             }
             assertFailsWith<PostgresFailure> { storage.revert(0) }
             assertNotNull(storage.getCommitExact(0, AgentCommitType.SettingsTypes))
@@ -386,8 +418,8 @@ val postgresStorageTest by testSuite(compartment = { TestCompartment.RealTime })
 
             // Force-terminate one live backend connection in PostgreSQL.
             assertFailsWith<PostgresFailure> {
-                db.withConnection { conn ->
-                    conn.query("SELECT pg_terminate_backend(pg_backend_pid())")
+                db.transaction {
+                    exec("SELECT pg_terminate_backend(pg_backend_pid())") { rs -> rs.next() }
                 }
             }
 

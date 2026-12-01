@@ -10,6 +10,7 @@ import io.github.stream29.kodex.agentstorage.postgres.PostgresCredentials
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.agentstorage.postgres.PostgresSslMode
 import io.github.stream29.kodex.agentstorage.postgres.grantReadOnlySqlRole
+import org.jetbrains.exposed.v1.core.VarCharColumnType
 import io.github.stream29.kodex.backend.BackendBusinessProtocol
 import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
 import io.github.stream29.kodex.cli.settings.SessionTitleSettings
@@ -175,8 +176,8 @@ private suspend fun withIsolatedStage404Schema(
     val appCreds = PostgresCredentials(env.user, env.password)
     val roCreds = PostgresCredentials(env.roUser, env.roPassword)
     PostgresDatabase.open(adminConfig, appCreds).use { adminDb ->
-        adminDb.withConnection { conn ->
-            conn.execute("""CREATE SCHEMA "$schemaName"""")
+        adminDb.transaction {
+            exec("""CREATE SCHEMA "$schemaName"""")
         }
     }
     try {
@@ -189,8 +190,8 @@ private suspend fun withIsolatedStage404Schema(
     } finally {
         runCatching {
             PostgresDatabase.open(adminConfig, appCreds).use { adminDb ->
-                adminDb.withConnection { conn ->
-                    conn.execute("""DROP SCHEMA IF EXISTS "$schemaName" CASCADE""")
+                adminDb.transaction {
+                    exec("""DROP SCHEMA IF EXISTS "$schemaName" CASCADE""")
                 }
             }
         }
@@ -514,12 +515,12 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
             )
             val appCreds = PostgresCredentials(env.user, env.password)
             PostgresDatabase.open(adminConfig, appCreds).use { adminDb ->
-                adminDb.withConnection { conn -> conn.execute("""CREATE SCHEMA "$upgradeSchema"""") }
+                adminDb.transaction { exec("""CREATE SCHEMA "$upgradeSchema"""") }
             }
             try {
                 PostgresDatabase.open(adminConfig.copy(schema = upgradeSchema), appCreds).use { db ->
-                    db.transaction { tx ->
-                        tx.execute(
+                    db.transaction {
+                        exec(
                             """
                             CREATE TABLE cloud_device_tokens (
                                 token_id TEXT PRIMARY KEY,
@@ -532,12 +533,12 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                             )
                             """.trimIndent(),
                         )
-                        tx.execute(
+                        exec(
                             """
                             INSERT INTO cloud_device_tokens (token_id, label, token_hash, created_at)
                             VALUES ('tok_legacy', 'legacy-client', ?, NOW())
                             """.trimIndent(),
-                            listOf(sha256Hex("kdx_legacy_secret")),
+                            listOf(VarCharColumnType() to sha256Hex("kdx_legacy_secret")),
                         )
                     }
                     ensureCloudAuthSchema(db)
@@ -551,8 +552,8 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
             } finally {
                 runCatching {
                     PostgresDatabase.open(adminConfig, appCreds).use { adminDb ->
-                        adminDb.withConnection { conn ->
-                            conn.execute("""DROP SCHEMA IF EXISTS "$upgradeSchema" CASCADE""")
+                        adminDb.transaction {
+                            exec("""DROP SCHEMA IF EXISTS "$upgradeSchema" CASCADE""")
                         }
                     }
                 }
