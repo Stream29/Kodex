@@ -1,7 +1,6 @@
 import java.io.File
 import java.io.FileOutputStream
 import java.util.zip.GZIPOutputStream
-import java.util.zip.ZipFile
 import javax.inject.Inject
 import org.gradle.api.DefaultTask
 import org.gradle.api.file.ConfigurableFileCollection
@@ -13,15 +12,17 @@ import org.gradle.api.tasks.OutputDirectory
 import org.gradle.api.tasks.PathSensitive
 import org.gradle.api.tasks.PathSensitivity
 import org.gradle.api.tasks.TaskAction
-import org.gradle.jvm.tasks.Jar
 import org.gradle.process.ExecOperations
 
 plugins {
-    id("kodex.spec-api-module")
-    id("kodex.kmp-spec-impl")
-    id("kodex.kmp-jvm-only")
+    id("kodex.jvm")
     alias(libs.plugins.kotlin.serialization)
-    id("kodex.kmp-tests")
+    alias(libs.plugins.shadow)
+    id("kodex.jvm-tests")
+}
+
+configurations.configureEach {
+    exclude(group = "org.slf4j", module = "slf4j-simple")
 }
 
 val webDistribution = configurations.create("webDistribution") {
@@ -105,157 +106,95 @@ val precompressWebResources = tasks.register<PrecompressWebResourcesTask>("preco
     outputDirectory.set(layout.buildDirectory.dir("generated/web-static"))
 }
 
-abstract class MergeServiceFilesTask : DefaultTask() {
-    @get:InputFiles
-    @get:PathSensitive(PathSensitivity.NONE)
-    abstract val classpathFiles: ConfigurableFileCollection
-
-    @get:OutputDirectory
-    abstract val outputDirectory: DirectoryProperty
-
-    @TaskAction
-    fun mergeServices() {
-        val outRoot = outputDirectory.get().asFile
-        outRoot.deleteRecursively()
-        val servicesDir = File(outRoot, "META-INF/services")
-        servicesDir.mkdirs()
-
-        val merged = linkedMapOf<String, LinkedHashSet<String>>()
-
-        fun recordLines(serviceName: String, content: String) {
-            val bucket = merged.getOrPut(serviceName) { linkedSetOf() }
-            content.lineSequence()
-                .map { it.substringBefore('#').trim() }
-                .filter { it.isNotEmpty() }
-                .forEach { bucket.add(it) }
-        }
-
-        for (file in classpathFiles.files.sortedBy { it.name }) {
-            if (!file.exists()) continue
-            if (file.isDirectory) {
-                val dir = File(file, "META-INF/services")
-                if (dir.isDirectory) {
-                    dir.listFiles()?.filter { it.isFile }?.sortedBy { it.name }?.forEach { serviceFile ->
-                        recordLines(serviceFile.name, serviceFile.readText(Charsets.UTF_8))
-                    }
-                }
-            } else if (file.name.endsWith(".jar", ignoreCase = true)) {
-                ZipFile(file).use { zip ->
-                    val entries = zip.entries()
-                    while (entries.hasMoreElements()) {
-                        val entry = entries.nextElement()
-                        if (!entry.isDirectory && entry.name.startsWith("META-INF/services/")) {
-                            val serviceName = entry.name.removePrefix("META-INF/services/")
-                            if (serviceName.isNotEmpty() && '/' !in serviceName) {
-                                zip.getInputStream(entry).bufferedReader(Charsets.UTF_8).use { reader ->
-                                    recordLines(serviceName, reader.readText())
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        for ((serviceName, providers) in merged) {
-            if (providers.isNotEmpty()) {
-                File(servicesDir, serviceName).writeText(providers.joinToString("\n", postfix = "\n"), Charsets.UTF_8)
-            }
-        }
+sourceSets {
+    main {
+        resources.srcDir(precompressWebResources)
     }
 }
 
-kotlin {
-    sourceSets {
-        named("specMain").dependencies {
-            api(project(":env-control-protocol"))
-            api(project(":rpc-server"))
-            api(project(":agent-storage-postgres"))
-            api(project(":agent-session-postgres"))
-            api(project(":agent-schedule-postgres"))
-            api(project(":agent-turn-contract"))
-            api(project(":agent-turn-core"))
-            api(project(":agent-turn-redis"))
-            api(project(":utils-stream-redis"))
-            api(project(":utils-mq-rabbitmq"))
-            api(libs.kotlinx.coroutines.core)
-            api(libs.kotlinx.serialization.json)
-        }
-        jvmMain {
-            resources.srcDir(precompressWebResources)
-            dependencies {
-                implementation(project(":app-rpc-protocol"))
-                implementation(project(":agent-context-settings"))
-                implementation(project(":agent-eventbus"))
-                implementation(project(":agent-runtime-contract"))
-                implementation(project(":agent-schedule-contract"))
-                implementation(project(":agent-session-contract"))
-                implementation(project(":agent-state-contract"))
-                implementation(project(":agent-storage-clean-models"))
-                implementation(project(":agent-storage-core"))
-                implementation(project(":openai-client"))
-                implementation(project(":openai-models"))
-                implementation(project(":rpc-client"))
-                implementation(project(":rpc-models"))
-                implementation(project(":rpc-websocket"))
-                implementation(project(":tool-apply-patch"))
-                implementation(project(":tool-core"))
-                implementation(project(":tool-plan"))
-                implementation(project(":tool-read-media"))
-                implementation(project(":tool-read-media-contract"))
-                implementation(project(":tool-unified-exec"))
-                implementation(project(":tool-unified-exec-contract"))
-                implementation(project(":utils-coroutines"))
-                implementation(project(":utils-images"))
-                implementation(project(":utils-kotlinx-io-coroutines"))
-                implementation(project(":utils-oauth-loopback"))
-                implementation(project(":utils-patch"))
-                implementation(project(":utils-rpc-exception"))
-                implementation(project(":utils-shell-client"))
-                implementation(libs.clikt.core)
-                implementation(libs.kotlin.logging)
-                implementation(libs.kotlinx.rpc.krpc.server)
-                implementation(libs.kotlinx.rpc.krpc.serialization.json)
-                implementation(libs.ktor.client.cio)
-                implementation(libs.ktor.client.core)
-                implementation(libs.ktor.http)
-                implementation(libs.ktor.serialization.kotlinx.json)
-                implementation(libs.ktor.server.auth)
-                implementation(libs.ktor.server.body.limit)
-                implementation(libs.ktor.server.caching.headers)
-                implementation(libs.ktor.server.call.logging)
-                implementation(libs.ktor.server.conditional.headers)
-                implementation(libs.ktor.server.content.negotiation)
-                implementation(libs.ktor.server.core)
-                implementation(libs.ktor.server.default.headers)
-                implementation(libs.ktor.server.forwarded.header)
-                implementation(libs.ktor.server.netty)
-                implementation(libs.ktor.server.sessions)
-                implementation(libs.ktor.server.status.pages)
-                implementation(libs.ktor.server.websockets)
-                implementation(libs.postgresql)
-                implementation(libs.hikaricp)
-                implementation(libs.sqlite.jdbc)
-                runtimeOnly(libs.slf4j.simple)
-            }
-        }
-        jvmTest.dependencies {
-            implementation(project(":agent-session-test"))
-            implementation(project(":agent-turn-in-memory"))
-            implementation(project(":app-client-agent"))
-            implementation(project(":openai-client-test"))
-            implementation(project(":rpc-in-memory"))
-            implementation(libs.kotlinx.coroutines.test)
-            implementation(libs.ktor.client.mock)
-            implementation(libs.ktor.client.websockets)
-            implementation(libs.ktor.server.test.host)
-            implementation(libs.kotlinx.rpc.krpc.client)
-        }
-    }
+dependencies {
+    api(project(":env-control-protocol"))
+    api(project(":rpc-server"))
+    api(project(":agent-storage-postgres"))
+    api(project(":agent-session-postgres"))
+    api(project(":agent-schedule-postgres"))
+    api(project(":agent-turn-contract"))
+    api(project(":agent-turn-core"))
+    api(project(":agent-turn-redis"))
+    api(project(":utils-stream-redis"))
+    api(project(":utils-mq-rabbitmq"))
+    api(libs.kotlinx.coroutines.core)
+    api(libs.kotlinx.serialization.json)
+    implementation(project(":app-rpc-protocol"))
+    implementation(project(":agent-context-settings"))
+    implementation(project(":agent-eventbus"))
+    implementation(project(":agent-runtime-contract"))
+    implementation(project(":agent-schedule-contract"))
+    implementation(project(":agent-session-contract"))
+    implementation(project(":agent-state-contract"))
+    implementation(project(":agent-storage-clean-models"))
+    implementation(project(":agent-storage-core"))
+    implementation(project(":openai-client"))
+    implementation(project(":openai-models"))
+    implementation(project(":rpc-client"))
+    implementation(project(":rpc-models"))
+    implementation(project(":tool-apply-patch"))
+    implementation(project(":tool-core"))
+    implementation(project(":tool-plan"))
+    implementation(project(":tool-read-media"))
+    implementation(project(":tool-read-media-contract"))
+    implementation(project(":tool-unified-exec"))
+    implementation(project(":tool-unified-exec-contract"))
+    implementation(project(":utils-coroutines"))
+    implementation(project(":utils-images"))
+    implementation(project(":utils-kotlinx-io-coroutines"))
+    implementation(project(":utils-ktor-client-ext"))
+    implementation(project(":utils-oauth-loopback"))
+    implementation(project(":utils-patch"))
+    implementation(project(":utils-rpc-exception"))
+    implementation(project(":utils-shell-client"))
+    implementation(libs.bcpkix.jdk18on)
+    implementation(libs.clikt.core)
+    implementation(libs.kotlin.logging)
+    implementation(libs.kotlinx.rpc.krpc.ktor.server)
+    implementation(libs.kotlinx.rpc.krpc.server)
+    implementation(libs.kotlinx.rpc.krpc.serialization.json)
+    implementation(libs.ktor.client.core)
+    implementation(libs.ktor.client.java)
+    implementation(libs.ktor.http)
+    implementation(libs.ktor.serialization.kotlinx.json)
+    implementation(libs.ktor.server.auth)
+    implementation(libs.ktor.server.body.limit)
+    implementation(libs.ktor.server.caching.headers)
+    implementation(libs.ktor.server.call.id)
+    implementation(libs.ktor.server.call.logging)
+    implementation(libs.ktor.server.compression)
+    implementation(libs.ktor.server.conditional.headers)
+    implementation(libs.ktor.server.content.negotiation)
+    implementation(libs.ktor.server.core)
+    implementation(libs.ktor.server.default.headers)
+    implementation(libs.ktor.server.forwarded.header)
+    implementation(libs.ktor.server.netty)
+    implementation(libs.ktor.server.sessions)
+    implementation(libs.ktor.server.status.pages)
+    implementation(libs.ktor.server.websockets)
+    implementation(libs.postgresql)
+    implementation(libs.hikaricp)
+    implementation(libs.sqlite.jdbc)
+    runtimeOnly(libs.logback.classic)
+    testImplementation(project(":agent-session-test"))
+    testImplementation(project(":agent-turn-in-memory"))
+    testImplementation(project(":app-client-agent"))
+    testImplementation(project(":openai-client-test"))
+    testImplementation(project(":rpc-in-memory"))
+    testImplementation(project(":rpc-websocket"))
+    testImplementation(libs.kotlinx.coroutines.test)
+    testImplementation(libs.ktor.client.cio)
+    testImplementation(libs.ktor.client.mock)
+    testImplementation(libs.ktor.client.websockets)
+    testImplementation(libs.ktor.server.test.host)
+    testImplementation(libs.kotlinx.rpc.krpc.client)
 }
-
-val jvmJarTask = tasks.named<Jar>("jvmJar")
-val jvmRuntimeClasspathConfig = configurations.named("jvmRuntimeClasspath")
 
 val cloudE2eEnvNames = listOf(
     "KODEX_TEST_CLOUD_PG_HOST",
@@ -284,22 +223,22 @@ tasks.withType<org.gradle.api.tasks.testing.Test>().configureEach {
     }
 }
 
-val mergeServiceFiles = tasks.register<MergeServiceFilesTask>("mergeServiceFiles") {
-    dependsOn(jvmJarTask)
-    classpathFiles.from(jvmJarTask.map { it.archiveFile })
-    classpathFiles.from(jvmRuntimeClasspathConfig)
-    outputDirectory.set(layout.buildDirectory.dir("generated/merged-services"))
-}
-
-tasks.register<Jar>("cloudBackendFatJar") {
-    group = "distribution"
-    description = "Builds a runnable Fat JAR for kodex-cloud-backend with embedded pre-compressed Wasm assets."
-    dependsOn(mergeServiceFiles, jvmJarTask)
+tasks.shadowJar {
     archiveBaseName.set("kodex-cloud-backend")
     archiveClassifier.set("all")
-    duplicatesStrategy = DuplicatesStrategy.EXCLUDE
     isZip64 = true
-
+    duplicatesStrategy = DuplicatesStrategy.EXCLUDE
+    filesMatching("META-INF/services/**") {
+        duplicatesStrategy = DuplicatesStrategy.INCLUDE
+    }
+    mergeServiceFiles()
+    exclude(
+        "META-INF/*.SF",
+        "META-INF/*.DSA",
+        "META-INF/*.RSA",
+        "META-INF/*.EC",
+        "META-INF/INDEX.LIST",
+    )
     manifest {
         attributes(
             "Main-Class" to "io.github.stream29.kodex.app.cloudbackend.CloudBackendMainKt",
@@ -307,25 +246,10 @@ tasks.register<Jar>("cloudBackendFatJar") {
             "Implementation-Version" to project.version.toString(),
         )
     }
+}
 
-    from(mergeServiceFiles)
-    from(jvmJarTask.map { zipTree(it.archiveFile.get().asFile) }) {
-        exclude(
-            "META-INF/MANIFEST.MF",
-            "META-INF/services/**",
-            "META-INF/*.SF",
-            "META-INF/*.DSA",
-            "META-INF/*.RSA",
-        )
-    }
-    from(jvmRuntimeClasspathConfig.map { cfg -> cfg.files.map { if (it.isDirectory) it else zipTree(it) } }) {
-        exclude(
-            "META-INF/MANIFEST.MF",
-            "META-INF/services/**",
-            "META-INF/*.SF",
-            "META-INF/*.DSA",
-            "META-INF/*.RSA",
-            "META-INF/INDEX.LIST",
-        )
-    }
+tasks.register("cloudBackendFatJar") {
+    group = "distribution"
+    description = "Builds a runnable Fat JAR for kodex-cloud-backend with embedded pre-compressed Wasm assets."
+    dependsOn(tasks.shadowJar)
 }

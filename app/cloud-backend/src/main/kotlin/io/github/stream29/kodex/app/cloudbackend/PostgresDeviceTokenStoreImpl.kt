@@ -1,0 +1,707 @@
+@file:OptIn(kotlin.time.ExperimentalTime::class)
+
+package io.github.stream29.kodex.app.cloudbackend
+
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
+import io.github.stream29.kodex.agentstorage.postgres.ensureKodexPostgresSchema
+import io.github.stream29.kodex.env.protocol.AuthenticatedTokenContext
+import io.github.stream29.kodex.env.protocol.BackendInstanceId
+import io.github.stream29.kodex.env.protocol.BuiltInLocalEnvironmentId
+import io.github.stream29.kodex.env.protocol.BuiltInLocalEnvironmentIdValue
+import io.github.stream29.kodex.env.protocol.EnvironmentCapabilities
+import io.github.stream29.kodex.env.protocol.EnvironmentControlJson
+import io.github.stream29.kodex.env.protocol.EnvironmentId
+import io.github.stream29.kodex.env.protocol.OsPlatform
+import io.github.stream29.kodex.env.protocol.TokenRole
+import kotlinx.coroutines.CoroutineDispatcher
+import org.jetbrains.exposed.v1.core.ResultRow
+import org.jetbrains.exposed.v1.core.SortOrder
+import org.jetbrains.exposed.v1.core.VarCharColumnType
+import org.jetbrains.exposed.v1.core.and
+import org.jetbrains.exposed.v1.core.eq
+import org.jetbrains.exposed.v1.core.inSubQuery
+import org.jetbrains.exposed.v1.core.innerJoin
+import org.jetbrains.exposed.v1.core.isNotNull
+import org.jetbrains.exposed.v1.core.isNull
+import org.jetbrains.exposed.v1.core.lessEq
+import org.jetbrains.exposed.v1.core.neq
+import org.jetbrains.exposed.v1.core.or
+import org.jetbrains.exposed.v1.jdbc.SchemaUtils
+import org.jetbrains.exposed.v1.jdbc.deleteWhere
+import org.jetbrains.exposed.v1.jdbc.exists
+import org.jetbrains.exposed.v1.jdbc.insert
+import org.jetbrains.exposed.v1.jdbc.insertIgnore
+import org.jetbrains.exposed.v1.jdbc.select
+import org.jetbrains.exposed.v1.jdbc.selectAll
+import org.jetbrains.exposed.v1.jdbc.update
+import org.jetbrains.exposed.v1.jdbc.upsertReturning
+import java.security.MessageDigest
+import java.security.SecureRandom
+import java.util.Base64
+import java.util.HexFormat
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
+import kotlin.time.Clock
+import kotlin.time.Duration
+import kotlin.time.Duration.Companion.minutes
+import kotlin.time.Duration.Companion.seconds
+import kotlin.time.Instant
+
+private val TokenRandom = SecureRandom()
+private val HexFormatter: HexFormat = HexFormat.of()
+private val UrlSafeBase64: Base64.Encoder = Base64.getUrlEncoder().withoutPadding()
+internal const val DefaultTokenTouchMinIntervalMillis: Long = 60_000L
+private const val DefaultOpportunisticPruneIntervalMillis: Long = 60_000L
+
+/**
+ * Idempotently ensures `cloud_backend_metadata`, `cloud_environments`, `cloud_device_tokens`,
+ * and `cloud_browser_sessions` tables (including role/environment columns) exist in PostgreSQL.
+ */
+public fun ensureCloudAuthSchema(database: PostgresDatabase) {
+    val initialBackendInstanceId = UUID.randomUUID().toString()
+    val now = Clock.System.now()
+    val schema = database.config.schema
+    val schemaIdent = quotePgIdentifier(schema)
+    val tableList = CloudAuthTables.joinToString(", ") { "$schemaIdent.${quotePgIdentifier(it.tableName)}" }
+
+    database.transaction {
+        if (CloudDeviceTokensTable.exists()) {
+            exec("ALTER TABLE cloud_device_tokens ADD COLUMN IF NOT EXISTS role TEXT NOT NULL DEFAULT 'FrontendClient'")
+            exec("ALTER TABLE cloud_device_tokens ADD COLUMN IF NOT EXISTS bound_environment_id TEXT")
+        }
+        if (CloudBrowserSessionsTable.exists()) {
+            exec("ALTER TABLE cloud_browser_sessions ADD COLUMN IF NOT EXISTS last_seen_at TIMESTAMPTZ")
+            exec("CREATE INDEX IF NOT EXISTS idx_cloud_browser_sessions_expires_at ON cloud_browser_sessions(expires_at)")
+        }
+        SchemaUtils.create(
+            CloudBackendMetadataTable,
+            CloudEnvironmentsTable,
+            CloudDeviceTokensTable,
+            CloudBrowserSessionsTable,
+        )
+        CloudBackendMetadataTable.insertIgnore {
+            it[singletonKey] = 1
+            it[backendInstanceId] = initialBackendInstanceId
+            it[createdAt] = now
+        }
+        exec("REVOKE ALL PRIVILEGES ON TABLE $tableList FROM PUBLIC")
+        val readOnlyGrantees = exec(
+            """
+            SELECT DISTINCT g.grantee::text
+            FROM information_schema.role_table_grants AS g
+            WHERE g.table_schema = ? AND g.table_name = 'agents'
+              AND g.grantee <> current_user AND g.grantee <> 'PUBLIC'
+            """.trimIndent(),
+            listOf(VarCharColumnType() to schema),
+        ) { rs ->
+            buildList {
+                while (rs.next()) rs.getString(1)?.let(::add)
+            }
+        }.orEmpty()
+        for (grantee in readOnlyGrantees) {
+            exec("REVOKE ALL PRIVILEGES ON TABLE $tableList FROM ${quotePgIdentifier(grantee)}")
+        }
+    }
+}
+
+/**
+ * Ensures both the Kodex PostgreSQL storage schema (initializing on a fresh empty database or
+ * verifying an existing schema) and the cloud auth tables exist.
+ */
+public fun ensureKodexCloudPostgresSchema(database: PostgresDatabase) {
+    ensureKodexPostgresSchema(database)
+    ensureCloudAuthSchema(database)
+}
+
+/**
+ * PostgreSQL-backed store for backend instance identity, role-scoped device tokens, browser
+ * cookie sessions (SHA-256 hashes only), and registered execution environments.
+ */
+public class PostgresDeviceTokenStore(
+    private val database: PostgresDatabase,
+    private val clock: Clock = Clock.System,
+    private val touchMinIntervalMillis: Long = DefaultTokenTouchMinIntervalMillis,
+) {
+    private val lastTokenTouchEpochMs: ConcurrentHashMap<String, Long> = ConcurrentHashMap()
+    private val lastSessionTouchEpochMs: ConcurrentHashMap<String, Long> = ConcurrentHashMap()
+    private val lastOpportunisticPruneEpochMs: AtomicLong = AtomicLong(Long.MIN_VALUE)
+
+    /** Managed Java 25 Virtual Thread dispatcher shared with [database]. */
+    public val ioDispatcher: CoroutineDispatcher
+        get() = database.ioDispatcher
+
+    private fun shouldPersistTouch(
+        cache: ConcurrentHashMap<String, Long>,
+        key: String,
+        nowMs: Long,
+    ): Boolean {
+        if (touchMinIntervalMillis <= 0L) return true
+        var shouldWrite = false
+        cache.compute(key) { _, prev ->
+            if (prev == null || nowMs - prev >= touchMinIntervalMillis) {
+                shouldWrite = true
+                nowMs
+            } else {
+                prev
+            }
+        }
+        return shouldWrite
+    }
+
+    private fun shouldRunOpportunisticPrune(nowMs: Long): Boolean {
+        val prev = lastOpportunisticPruneEpochMs.get()
+        if (prev != Long.MIN_VALUE && nowMs - prev < DefaultOpportunisticPruneIntervalMillis) {
+            return false
+        }
+        return lastOpportunisticPruneEpochMs.compareAndSet(prev, nowMs)
+    }
+
+    public fun getBackendInstanceId(): BackendInstanceId = database.transaction {
+        val raw = CloudBackendMetadataTable
+            .select(CloudBackendMetadataTable.backendInstanceId)
+            .where { CloudBackendMetadataTable.singletonKey eq 1 }
+            .limit(1)
+            .singleOrNull()
+            ?.get(CloudBackendMetadataTable.backendInstanceId)
+            ?: error("cloud_backend_metadata is not initialized; call ensureCloudAuthSchema(database) first.")
+        BackendInstanceId(raw)
+    }
+
+    public fun createToken(
+        label: String,
+        role: TokenRole = TokenRole.FrontendClient,
+        boundEnvironmentId: EnvironmentId? = null,
+        expiresAt: Instant? = null,
+    ): IssuedDeviceToken {
+        val trimmedLabel = label.trim()
+        require(trimmedLabel.isNotEmpty()) { "Device token label must not be blank." }
+        when (role) {
+            TokenRole.EnvironmentAgent -> require(boundEnvironmentId != null) {
+                "boundEnvironmentId is required when creating an EnvironmentAgent token."
+            }
+            TokenRole.FrontendClient -> require(boundEnvironmentId == null) {
+                "boundEnvironmentId must be null when creating a FrontendClient token."
+            }
+            TokenRole.AgentCli -> Unit
+        }
+        val now = clock.now()
+        if (expiresAt != null) {
+            require(expiresAt > now) { "Device token expiration must be in the future." }
+        }
+        val tokenId = "tok_${randomHex(12)}"
+        val plaintextToken = "kdx_${randomUrlSafeToken(32)}"
+        val tokenHash = sha256Hex(plaintextToken)
+        database.transaction {
+            CloudDeviceTokensTable.insert {
+                it[CloudDeviceTokensTable.tokenId] = tokenId
+                it[CloudDeviceTokensTable.label] = trimmedLabel
+                it[CloudDeviceTokensTable.tokenHash] = tokenHash
+                it[CloudDeviceTokensTable.role] = role.name
+                it[CloudDeviceTokensTable.boundEnvironmentId] = boundEnvironmentId?.value
+                it[CloudDeviceTokensTable.createdAt] = now
+                it[CloudDeviceTokensTable.expiresAt] = expiresAt
+            }
+        }
+        return IssuedDeviceToken(
+            record = DeviceTokenRecord(
+                tokenId = tokenId,
+                label = trimmedLabel,
+                role = role,
+                boundEnvironmentId = boundEnvironmentId,
+                createdAt = now,
+                expiresAt = expiresAt,
+                revokedAt = null,
+                lastUsedAt = null,
+            ),
+            plaintextToken = plaintextToken,
+        )
+    }
+
+    public fun listTokens(): List<DeviceTokenRecord> = database.transaction {
+        CloudDeviceTokensTable
+            .selectAll()
+            .where { CloudDeviceTokensTable.role neq TokenRole.AgentCli.name }
+            .orderBy(
+                CloudDeviceTokensTable.createdAt to SortOrder.DESC,
+                CloudDeviceTokensTable.tokenId to SortOrder.ASC,
+            )
+            .map(::rowToDeviceTokenRecord)
+    }
+
+    /** Deletes an ephemeral [TokenRole.AgentCli] token row immediately after its `ExecCommand` finishes. */
+    public fun deleteAgentCliToken(tokenId: String): Boolean {
+        val trimmedId = tokenId.trim()
+        if (trimmedId.isEmpty()) return false
+        lastTokenTouchEpochMs.remove(trimmedId)
+        return database.transaction {
+            CloudDeviceTokensTable.deleteWhere {
+                (CloudDeviceTokensTable.tokenId eq trimmedId) and
+                    (CloudDeviceTokensTable.role eq TokenRole.AgentCli.name)
+            } > 0
+        }
+    }
+
+    /** Prunes expired or revoked rows from `cloud_browser_sessions`, returning the number of deleted rows. */
+    public fun pruneExpiredBrowserSessions(now: Instant = clock.now()): Int = database.transaction {
+        val deleted = CloudBrowserSessionsTable.deleteWhere {
+            (CloudBrowserSessionsTable.expiresAt lessEq now) or
+                CloudBrowserSessionsTable.revokedAt.isNotNull()
+        }
+        if (deleted > 0 && lastSessionTouchEpochMs.size > 1_024) {
+            lastSessionTouchEpochMs.clear()
+        }
+        deleted
+    }
+
+    private fun org.jetbrains.exposed.v1.jdbc.JdbcTransaction.pruneExpiredRowsInTransaction(now: Instant) {
+        CloudBrowserSessionsTable.deleteWhere {
+            (CloudBrowserSessionsTable.expiresAt lessEq now) or
+                CloudBrowserSessionsTable.revokedAt.isNotNull()
+        }
+        CloudDeviceTokensTable.deleteWhere {
+            (CloudDeviceTokensTable.role eq TokenRole.AgentCli.name) and
+                (
+                    (CloudDeviceTokensTable.expiresAt lessEq now) or
+                        CloudDeviceTokensTable.revokedAt.isNotNull()
+                    )
+        }
+    }
+
+    public fun revokeToken(tokenId: String): Boolean {
+        val trimmedId = tokenId.trim()
+        if (trimmedId.isEmpty()) return false
+        lastTokenTouchEpochMs.remove(trimmedId)
+        val now = clock.now()
+        return database.transaction {
+            val updated = CloudDeviceTokensTable.update({
+                (CloudDeviceTokensTable.tokenId eq trimmedId) and CloudDeviceTokensTable.revokedAt.isNull()
+            }) {
+                it[revokedAt] = now
+            }
+            if (updated > 0) {
+                CloudBrowserSessionsTable.update({
+                    (CloudBrowserSessionsTable.tokenId eq trimmedId) and CloudBrowserSessionsTable.revokedAt.isNull()
+                }) {
+                    it[revokedAt] = now
+                }
+            }
+            updated > 0
+        }
+    }
+
+    public fun verifyDeviceToken(plaintextToken: String): DeviceTokenRecord? {
+        if (plaintextToken.isBlank()) return null
+        val candidateHash = sha256Hex(plaintextToken)
+        val now = clock.now()
+        val nowMs = now.toEpochMilliseconds()
+        return database.transaction {
+            val row = CloudDeviceTokensTable
+                .selectAll()
+                .where { CloudDeviceTokensTable.tokenHash eq candidateHash }
+                .limit(1)
+                .singleOrNull() ?: return@transaction null
+
+            if (!constantTimeEquals(row[CloudDeviceTokensTable.tokenHash], candidateHash)) {
+                return@transaction null
+            }
+            val expiresAt = row[CloudDeviceTokensTable.expiresAt]
+            val revokedAt = row[CloudDeviceTokensTable.revokedAt]
+            if (revokedAt != null) return@transaction null
+            if (expiresAt != null && expiresAt <= now) return@transaction null
+
+            val id = row[CloudDeviceTokensTable.tokenId]
+            if (shouldPersistTouch(lastTokenTouchEpochMs, id, nowMs)) {
+                CloudDeviceTokensTable.update({ CloudDeviceTokensTable.tokenId eq id }) {
+                    it[lastUsedAt] = now
+                }
+            }
+            rowToDeviceTokenRecord(row).copy(revokedAt = null, lastUsedAt = now)
+        }
+    }
+
+    public fun verifyTokenContext(rawToken: String): AuthenticatedTokenContext? {
+        if (rawToken.isBlank()) return null
+        val candidateHash = sha256Hex(rawToken)
+        val now = clock.now()
+        val nowMs = now.toEpochMilliseconds()
+        return database.transaction {
+            val row = CloudDeviceTokensTable
+                .select(
+                    CloudDeviceTokensTable.tokenId,
+                    CloudDeviceTokensTable.tokenHash,
+                    CloudDeviceTokensTable.role,
+                    CloudDeviceTokensTable.boundEnvironmentId,
+                    CloudDeviceTokensTable.expiresAt,
+                    CloudDeviceTokensTable.revokedAt,
+                )
+                .where { CloudDeviceTokensTable.tokenHash eq candidateHash }
+                .limit(1)
+                .singleOrNull() ?: return@transaction null
+
+            if (!constantTimeEquals(row[CloudDeviceTokensTable.tokenHash], candidateHash)) {
+                return@transaction null
+            }
+            val tokenId = row[CloudDeviceTokensTable.tokenId]
+            val role = parseTokenRoleColumn(row[CloudDeviceTokensTable.role])
+            val boundEnv = row[CloudDeviceTokensTable.boundEnvironmentId]?.let(::EnvironmentId)
+            val expiresAt = row[CloudDeviceTokensTable.expiresAt]
+            val revokedAt = row[CloudDeviceTokensTable.revokedAt]
+            if (expiresAt != null && expiresAt <= now) {
+                return@transaction null
+            }
+            if (revokedAt != null) {
+                return@transaction AuthenticatedTokenContext(
+                    tokenId = tokenId,
+                    role = role,
+                    boundEnvironmentId = boundEnv,
+                    revoked = true,
+                )
+            }
+            if (shouldPersistTouch(lastTokenTouchEpochMs, tokenId, nowMs)) {
+                CloudDeviceTokensTable.update({ CloudDeviceTokensTable.tokenId eq tokenId }) {
+                    it[lastUsedAt] = now
+                }
+            }
+            AuthenticatedTokenContext(
+                tokenId = tokenId,
+                role = role,
+                boundEnvironmentId = boundEnv,
+                revoked = false,
+            )
+        }
+    }
+
+    public fun issueShortLivedAgentCliToken(
+        agentId: AgentId,
+        environmentId: EnvironmentId,
+        ttl: Duration = 15.minutes,
+    ): IssuedDeviceToken {
+        require(ttl.isPositive()) { "AgentCli token TTL must be positive: $ttl" }
+        val now = clock.now()
+        if (shouldRunOpportunisticPrune(now.toEpochMilliseconds())) {
+            database.transaction { pruneExpiredRowsInTransaction(now) }
+        }
+        val expiresAt = now + ttl
+        return createToken(
+            label = "agent-cli:${agentId.value}:${environmentId.value}",
+            role = TokenRole.AgentCli,
+            boundEnvironmentId = environmentId,
+            expiresAt = expiresAt,
+        )
+    }
+
+    public fun upsertEnvironment(
+        environmentId: EnvironmentId,
+        displayName: String,
+        osPlatform: OsPlatform,
+        hostname: String,
+        capabilities: EnvironmentCapabilities,
+    ): PersistedEnvironmentRecord {
+        val trimmedName = displayName.trim()
+        val trimmedHost = hostname.trim()
+        require(trimmedName.isNotEmpty()) { "Environment displayName must not be blank." }
+        require(trimmedHost.isNotEmpty()) { "Environment hostname must not be blank." }
+        val now = clock.now()
+        val capabilitiesJson = EnvironmentControlJson.encodeToString(
+            EnvironmentCapabilities.serializer(),
+            capabilities,
+        )
+        val rawRow = database.transaction {
+            CloudEnvironmentsTable.upsertReturning(
+                CloudEnvironmentsTable.environmentId,
+                returning = CloudEnvironmentsTable.columns,
+                onUpdate = {
+                    it[CloudEnvironmentsTable.displayName] = trimmedName
+                    it[CloudEnvironmentsTable.osPlatform] = osPlatform.name
+                    it[CloudEnvironmentsTable.hostname] = trimmedHost
+                    it[CloudEnvironmentsTable.capabilitiesJson] = capabilitiesJson
+                    it[CloudEnvironmentsTable.lastHeartbeatAt] = now
+                },
+            ) {
+                it[CloudEnvironmentsTable.environmentId] = environmentId.value
+                it[CloudEnvironmentsTable.displayName] = trimmedName
+                it[CloudEnvironmentsTable.osPlatform] = osPlatform.name
+                it[CloudEnvironmentsTable.hostname] = trimmedHost
+                it[CloudEnvironmentsTable.capabilitiesJson] = capabilitiesJson
+                it[CloudEnvironmentsTable.revokedAt] = null
+                it[CloudEnvironmentsTable.lastHeartbeatAt] = now
+                it[CloudEnvironmentsTable.createdAt] = now
+            }.single().let(::rowToRawPersistedEnvironment)
+        }
+        return decodePersistedEnvironment(rawRow)
+    }
+
+    public fun updateEnvironmentHeartbeat(
+        environmentId: EnvironmentId,
+        heartbeatAt: Instant? = null,
+    ): Boolean {
+        val ts = heartbeatAt ?: clock.now()
+        return database.transaction {
+            CloudEnvironmentsTable.update({
+                CloudEnvironmentsTable.environmentId eq environmentId.value
+            }) {
+                it[lastHeartbeatAt] = ts
+            } > 0
+        }
+    }
+
+    public fun isEnvironmentRevoked(environmentId: EnvironmentId): Boolean = database.transaction {
+        CloudEnvironmentsTable
+            .select(CloudEnvironmentsTable.revokedAt)
+            .where { CloudEnvironmentsTable.environmentId eq environmentId.value }
+            .limit(1)
+            .singleOrNull()
+            ?.get(CloudEnvironmentsTable.revokedAt) != null
+    }
+
+    public fun listEnvironments(): List<PersistedEnvironmentRecord> {
+        val rawRows = database.transaction {
+            CloudEnvironmentsTable
+                .selectAll()
+                .orderBy(
+                    CloudEnvironmentsTable.createdAt to SortOrder.ASC,
+                    CloudEnvironmentsTable.environmentId to SortOrder.ASC,
+                )
+                .map(::rowToRawPersistedEnvironment)
+        }
+        return rawRows.map(::decodePersistedEnvironment)
+    }
+
+    public fun getEnvironment(environmentId: EnvironmentId): PersistedEnvironmentRecord? {
+        val rawRow = database.transaction {
+            CloudEnvironmentsTable
+                .selectAll()
+                .where { CloudEnvironmentsTable.environmentId eq environmentId.value }
+                .limit(1)
+                .singleOrNull()
+                ?.let(::rowToRawPersistedEnvironment)
+        }
+        return rawRow?.let(::decodePersistedEnvironment)
+    }
+
+    public fun revokeEnvironment(environmentId: EnvironmentId): Boolean {
+        if (environmentId == BuiltInLocalEnvironmentId || environmentId.value.trim() == BuiltInLocalEnvironmentIdValue) {
+            return false
+        }
+        val now = clock.now()
+        return database.transaction {
+            val envRow = CloudEnvironmentsTable
+                .select(CloudEnvironmentsTable.revokedAt)
+                .where { CloudEnvironmentsTable.environmentId eq environmentId.value }
+                .limit(1)
+                .singleOrNull()
+
+            val tokensRevoked = CloudDeviceTokensTable.update({
+                (CloudDeviceTokensTable.boundEnvironmentId eq environmentId.value) and
+                    CloudDeviceTokensTable.revokedAt.isNull()
+            }) {
+                it[revokedAt] = now
+            }
+            if (tokensRevoked > 0) {
+                val boundTokensQuery = CloudDeviceTokensTable
+                    .select(CloudDeviceTokensTable.tokenId)
+                    .where { CloudDeviceTokensTable.boundEnvironmentId eq environmentId.value }
+                CloudBrowserSessionsTable.update({
+                    CloudBrowserSessionsTable.revokedAt.isNull() and
+                        (CloudBrowserSessionsTable.tokenId inSubQuery boundTokensQuery)
+                }) {
+                    it[revokedAt] = now
+                }
+            }
+
+            val envUpdated = when {
+                envRow == null && tokensRevoked > 0 -> {
+                    val emptyCapsJson = EnvironmentControlJson.encodeToString(
+                        EnvironmentCapabilities.serializer(),
+                        EnvironmentCapabilities(capabilities = emptySet()),
+                    )
+                    CloudEnvironmentsTable.insert {
+                        it[CloudEnvironmentsTable.environmentId] = environmentId.value
+                        it[displayName] = environmentId.value
+                        it[osPlatform] = OsPlatform.Linux.name
+                        it[hostname] = "revoked"
+                        it[capabilitiesJson] = emptyCapsJson
+                        it[revokedAt] = now
+                        it[lastHeartbeatAt] = null
+                        it[createdAt] = now
+                    }
+                    true
+                }
+                envRow != null && envRow[CloudEnvironmentsTable.revokedAt] == null -> {
+                    CloudEnvironmentsTable.update({
+                        (CloudEnvironmentsTable.environmentId eq environmentId.value) and
+                            CloudEnvironmentsTable.revokedAt.isNull()
+                    }) {
+                        it[revokedAt] = now
+                    } > 0
+                }
+                else -> false
+            }
+
+            envUpdated || tokensRevoked > 0
+        }
+    }
+
+    public fun createBrowserSession(tokenId: String, ttlSeconds: Long): String {
+        require(ttlSeconds > 0L) { "Session TTL must be positive: $ttlSeconds" }
+        val now = clock.now()
+        val expiresAt = now + ttlSeconds.seconds
+        val sessionId = randomUrlSafeToken(32)
+        val sessionIdHash = sha256Hex(sessionId)
+        database.transaction {
+            pruneExpiredRowsInTransaction(now)
+            CloudBrowserSessionsTable.insert {
+                it[CloudBrowserSessionsTable.sessionIdHash] = sessionIdHash
+                it[CloudBrowserSessionsTable.tokenId] = tokenId
+                it[createdAt] = now
+                it[CloudBrowserSessionsTable.expiresAt] = expiresAt
+                it[CloudBrowserSessionsTable.lastSeenAt] = now
+            }
+        }
+        lastSessionTouchEpochMs[sessionIdHash] = now.toEpochMilliseconds()
+        return sessionId
+    }
+
+    public fun verifyBrowserSession(sessionId: String): DeviceTokenRecord? {
+        if (sessionId.isBlank()) return null
+        val candidateHash = sha256Hex(sessionId)
+        val now = clock.now()
+        val nowMs = now.toEpochMilliseconds()
+        return database.transaction {
+            if (shouldRunOpportunisticPrune(nowMs)) {
+                pruneExpiredRowsInTransaction(now)
+            }
+            val row = CloudBrowserSessionsTable
+                .innerJoin(CloudDeviceTokensTable, { tokenId }, { tokenId })
+                .selectAll()
+                .where { CloudBrowserSessionsTable.sessionIdHash eq candidateHash }
+                .limit(1)
+                .singleOrNull() ?: return@transaction null
+
+            if (!constantTimeEquals(row[CloudBrowserSessionsTable.sessionIdHash], candidateHash)) {
+                return@transaction null
+            }
+            val sessionExpiresAt = row[CloudBrowserSessionsTable.expiresAt]
+            val sessionRevokedAt = row[CloudBrowserSessionsTable.revokedAt]
+            if (sessionRevokedAt != null || sessionExpiresAt <= now) {
+                return@transaction null
+            }
+            val tokenExpiresAt = row[CloudDeviceTokensTable.expiresAt]
+            val tokenRevokedAt = row[CloudDeviceTokensTable.revokedAt]
+            if (tokenRevokedAt != null || (tokenExpiresAt != null && tokenExpiresAt <= now)) {
+                return@transaction null
+            }
+            val tokenId = row[CloudDeviceTokensTable.tokenId]
+            if (shouldPersistTouch(lastSessionTouchEpochMs, candidateHash, nowMs)) {
+                CloudBrowserSessionsTable.update({ CloudBrowserSessionsTable.sessionIdHash eq candidateHash }) {
+                    it[lastSeenAt] = now
+                }
+            }
+            if (shouldPersistTouch(lastTokenTouchEpochMs, tokenId, nowMs)) {
+                CloudDeviceTokensTable.update({ CloudDeviceTokensTable.tokenId eq tokenId }) {
+                    it[lastUsedAt] = now
+                }
+            }
+            rowToDeviceTokenRecord(row).copy(revokedAt = null, lastUsedAt = now)
+        }
+    }
+
+    public fun revokeBrowserSession(sessionId: String): Boolean {
+        if (sessionId.isBlank()) return false
+        val sessionHash = sha256Hex(sessionId)
+        lastSessionTouchEpochMs.remove(sessionHash)
+        val now = clock.now()
+        return database.transaction {
+            CloudBrowserSessionsTable.update({
+                (CloudBrowserSessionsTable.sessionIdHash eq sessionHash) and
+                    CloudBrowserSessionsTable.revokedAt.isNull()
+            }) {
+                it[revokedAt] = now
+            } > 0
+        }
+    }
+}
+
+private fun parseTokenRoleColumn(raw: String): TokenRole =
+    TokenRole.entries.firstOrNull { it.name.equals(raw.trim(), ignoreCase = true) }
+        ?: error("Unknown token role in cloud_device_tokens: '$raw'")
+
+private fun parseOsPlatformColumn(raw: String): OsPlatform =
+    OsPlatform.entries.firstOrNull { it.name.equals(raw.trim(), ignoreCase = true) }
+        ?: error("Unknown os_platform in cloud_environments: '$raw'")
+
+private fun rowToDeviceTokenRecord(row: ResultRow): DeviceTokenRecord = DeviceTokenRecord(
+    tokenId = row[CloudDeviceTokensTable.tokenId],
+    label = row[CloudDeviceTokensTable.label],
+    role = parseTokenRoleColumn(row[CloudDeviceTokensTable.role]),
+    boundEnvironmentId = row[CloudDeviceTokensTable.boundEnvironmentId]?.let(::EnvironmentId),
+    createdAt = row[CloudDeviceTokensTable.createdAt],
+    expiresAt = row[CloudDeviceTokensTable.expiresAt],
+    revokedAt = row[CloudDeviceTokensTable.revokedAt],
+    lastUsedAt = row[CloudDeviceTokensTable.lastUsedAt],
+)
+
+private data class RawPersistedEnvironmentRow(
+    val environmentId: String,
+    val displayName: String,
+    val osPlatform: String,
+    val hostname: String,
+    val capabilitiesJson: String,
+    val revokedAt: Instant?,
+    val lastHeartbeatAt: Instant?,
+    val createdAt: Instant,
+)
+
+private fun rowToRawPersistedEnvironment(row: ResultRow): RawPersistedEnvironmentRow = RawPersistedEnvironmentRow(
+    environmentId = row[CloudEnvironmentsTable.environmentId],
+    displayName = row[CloudEnvironmentsTable.displayName],
+    osPlatform = row[CloudEnvironmentsTable.osPlatform],
+    hostname = row[CloudEnvironmentsTable.hostname],
+    capabilitiesJson = row[CloudEnvironmentsTable.capabilitiesJson],
+    revokedAt = row[CloudEnvironmentsTable.revokedAt],
+    lastHeartbeatAt = row[CloudEnvironmentsTable.lastHeartbeatAt],
+    createdAt = row[CloudEnvironmentsTable.createdAt],
+)
+
+private fun decodePersistedEnvironment(row: RawPersistedEnvironmentRow): PersistedEnvironmentRecord = PersistedEnvironmentRecord(
+    environmentId = EnvironmentId(row.environmentId),
+    displayName = row.displayName,
+    osPlatform = parseOsPlatformColumn(row.osPlatform),
+    hostname = row.hostname,
+    capabilities = EnvironmentControlJson.decodeFromString(
+        EnvironmentCapabilities.serializer(),
+        row.capabilitiesJson,
+    ),
+    revokedAt = row.revokedAt,
+    lastHeartbeatAt = row.lastHeartbeatAt,
+    createdAt = row.createdAt,
+)
+
+private fun quotePgIdentifier(identifier: String): String {
+    require(identifier.isNotBlank() && '\u0000' !in identifier) {
+        "Invalid PostgreSQL identifier: '$identifier'"
+    }
+    return "\"" + identifier.replace("\"", "\"\"") + "\""
+}
+
+internal fun sha256Hex(input: String): String {
+    val digest = MessageDigest.getInstance("SHA-256").digest(input.toByteArray(Charsets.UTF_8))
+    return HexFormatter.formatHex(digest)
+}
+
+internal fun constantTimeEquals(a: String, b: String): Boolean =
+    MessageDigest.isEqual(a.toByteArray(Charsets.UTF_8), b.toByteArray(Charsets.UTF_8))
+
+private fun randomUrlSafeToken(byteCount: Int): String {
+    val bytes = ByteArray(byteCount)
+    TokenRandom.nextBytes(bytes)
+    return UrlSafeBase64.encodeToString(bytes)
+}
+
+private fun randomHex(byteCount: Int): String {
+    val bytes = ByteArray(byteCount)
+    TokenRandom.nextBytes(bytes)
+    return HexFormatter.formatHex(bytes)
+}
