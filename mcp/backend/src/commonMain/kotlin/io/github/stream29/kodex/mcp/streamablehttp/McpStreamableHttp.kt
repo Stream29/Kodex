@@ -1,8 +1,10 @@
 package io.github.stream29.kodex.mcp.streamablehttp
 
 import io.github.stream29.kodex.mcp.contract.McpServerConfiguration
+import io.github.stream29.kodex.utils.ktorclientext.createPlatformHttpClient
 import io.ktor.client.HttpClient
 import io.ktor.client.plugins.HttpSend
+import io.ktor.client.plugins.HttpTimeout
 import io.ktor.client.plugins.plugin
 import io.ktor.client.plugins.sse.SSE
 import io.ktor.client.request.header
@@ -21,7 +23,7 @@ import kotlinx.coroutines.cancel
  * Creates one MCP Streamable HTTP client owned by this scope.
  *
  * The returned value is an ordinary Ktor [HttpClient]. Completing or cancelling
- * the owning scope cancels the client and all of its in-flight requests.
+ * the owning scope closes the client and cancels any in-flight requests.
  *
  * @throws IllegalArgumentException when the owning scope has no Job.
  */
@@ -29,11 +31,21 @@ internal fun CoroutineScope.McpStreamableHttpClient(): HttpClient {
     val ownerJob = requireNotNull(coroutineContext[Job]) {
         "McpStreamableHttpClient requires an owning CoroutineScope with a Job."
     }
-    return HttpClient {
+    return createPlatformHttpClient {
+        install(HttpTimeout) {
+            connectTimeoutMillis = 15_000
+            socketTimeoutMillis = 600_000
+        }
         install(SSE)
     }.also { client ->
-        ownerJob.invokeOnCompletion {
-            client.cancel()
+        ownerJob.invokeOnCompletion { cause ->
+            if (cause != null) {
+                client.cancel(
+                    cause as? CancellationException
+                        ?: CancellationException("MCP HTTP client scope cancelled.", cause),
+                )
+            }
+            client.close()
         }
     }
 }

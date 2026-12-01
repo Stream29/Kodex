@@ -1,31 +1,18 @@
 plugins {
-    id("kodex.spec-api-module")
-    id("kodex.kmp-spec-impl")
-    id("kodex.kmp-jvm-only")
-    id("kodex.kmp-tests")
+    id("kodex.jvm")
+    id("kodex.jvm-tests")
 }
 
-kotlin {
-    sourceSets {
-        named("specMain") {
-            dependencies {
-                api(project(":openai-models"))
-                api(project(":tool-core"))
-                api(project(":agent-state-contract"))
-                api(libs.kotlinx.schema.json)
-            }
-        }
-        commonMain.dependencies {
-            implementation(project(":tool-core"))
-            implementation(libs.kotlinx.serialization.json)
-        }
-        commonTest.dependencies {
-            implementation(project(":agent-state-core"))
-            implementation(project(":agent-state-test"))
-            implementation(project(":agent-storage-core"))
-            implementation(project(":openai-client-test"))
-            implementation(project(":openai-json-codec"))
-            implementation(project(":utils-coroutines"))
-        }
-    }
+dependencies {
+    api(project(":openai-models"))
+    api(project(":tool-core"))
+    api(project(":agent-state-contract"))
+    api(libs.kotlinx.schema.json)
+    implementation(libs.kotlinx.serialization.json)
+    testImplementation(project(":agent-state-core"))
+    testImplementation(project(":agent-state-test"))
+    testImplementation(project(":agent-storage-core"))
+    testImplementation(project(":openai-client-test"))
+    testImplementation(project(":openai-json-codec"))
+    testImplementation(project(":utils-coroutines"))
 }

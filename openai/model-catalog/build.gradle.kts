@@ -1,25 +1,12 @@
 plugins {
-    id("kodex.spec-api-module")
-    id("kodex.kmp-spec-impl")
-    id("kodex.kmp-jvm-only")
-    id("kodex.kmp-tests")
+    id("kodex.jvm")
+    id("kodex.jvm-tests")
 }
 
-kotlin {
-    sourceSets {
-        named("specMain") {
-            dependencies {
-                api(project(":openai-models"))
-                api(libs.kotlinx.coroutines.core)
-                api(project(":openai-client"))
-            }
-        }
-        commonMain.dependencies {
-            implementation(libs.kotlinx.coroutines.core)
-        }
-        commonTest.dependencies {
-            implementation(project(":openai-client-test"))
-            implementation(libs.kotlinx.coroutines.test)
-        }
-    }
+dependencies {
+    api(project(":openai-models"))
+    api(libs.kotlinx.coroutines.core)
+    api(project(":openai-client"))
+    testImplementation(project(":openai-client-test"))
+    testImplementation(libs.kotlinx.coroutines.test)
 }

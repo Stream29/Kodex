@@ -1,39 +1,25 @@
 plugins {
-    id("kodex.spec-api-module")
-    id("kodex.kmp-spec-impl")
-    id("kodex.kmp-jvm-only")
-    id("kodex.kmp-tests")
+    id("kodex.jvm")
+    id("kodex.jvm-tests")
     alias(libs.plugins.kotlin.serialization)
 }
 
-kotlin {
-    sourceSets {
-        named("specMain") {
-            dependencies {
-                api(project(":agent-session-contract"))
-                api(project(":agent-turn-contract"))
-                api(project(":openai-models"))
-                api(project(":tool-request-user-input"))
-                api(project(":utils-mq"))
-                api(libs.kotlinx.coroutines.core)
-                api(libs.kotlinx.serialization.core)
-            }
-        }
-        commonMain.dependencies {
-            implementation(project(":agent-turn-core"))
-            implementation(libs.kotlinx.serialization.json)
-        }
-        commonTest {
-            dependencies {
-                implementation(project(":agent-session-test"))
-                implementation(project(":agent-turn-in-memory"))
-                implementation(project(":openai-client-test"))
-                implementation(project(":openai-json-codec"))
-                implementation(project(":tool-await-event"))
-                implementation(project(":tool-unified-exec-contract"))
-                implementation(project(":utils-coroutines"))
-                implementation(libs.kotlinx.coroutines.test)
-            }
-        }
-    }
+dependencies {
+    api(project(":agent-session-contract"))
+    api(project(":agent-turn-contract"))
+    api(project(":openai-models"))
+    api(project(":tool-request-user-input"))
+    api(project(":utils-mq"))
+    api(libs.kotlinx.coroutines.core)
+    api(libs.kotlinx.serialization.core)
+    implementation(project(":agent-turn-core"))
+    implementation(libs.kotlinx.serialization.json)
+    testImplementation(project(":agent-session-test"))
+    testImplementation(project(":agent-turn-in-memory"))
+    testImplementation(project(":openai-client-test"))
+    testImplementation(project(":openai-json-codec"))
+    testImplementation(project(":tool-await-event"))
+    testImplementation(project(":tool-unified-exec-contract"))
+    testImplementation(project(":utils-coroutines"))
+    testImplementation(libs.kotlinx.coroutines.test)
 }

@@ -46,15 +46,33 @@ val mcpStreamableHttpTest by testSuite {
         }
     }
 
-    test("cancelling the owner cancels the HTTP client") {
+    test("cancelling the owner cancels the HTTP client and closes engine") {
         val ownerJob = Job()
         val client = CoroutineScope(ownerJob).McpStreamableHttpClient()
         val clientJob = requireNotNull(client.coroutineContext[Job])
+        val engineJob = requireNotNull(client.engine.coroutineContext[Job])
 
         ownerJob.cancelAndJoin()
         clientJob.join()
+        engineJob.join()
 
         assertTrue(clientJob.isCancelled)
+        assertTrue(engineJob.isCompleted)
+    }
+
+    test("completing the owner normally closes the HTTP client and engine") {
+        val ownerJob = Job()
+        val client = CoroutineScope(ownerJob).McpStreamableHttpClient()
+        val clientJob = requireNotNull(client.coroutineContext[Job])
+        val engineJob = requireNotNull(client.engine.coroutineContext[Job])
+
+        ownerJob.complete()
+        ownerJob.join()
+        clientJob.join()
+        engineJob.join()
+
+        assertTrue(clientJob.isCompleted)
+        assertTrue(engineJob.isCompleted)
     }
 
     test("authorization retries one 401 with a forced refresh") {

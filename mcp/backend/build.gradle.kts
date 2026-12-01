@@ -16,6 +16,7 @@ kotlin {
         }
         commonMain.dependencies {
             implementation(project(":utils-coroutines"))
+            implementation(project(":utils-ktor-client-ext"))
             implementation(project(":utils-logging-backend-scope"))
             implementation(project(":utils-oauth-loopback"))
             implementation(project(":utils-process-client"))
@@ -39,7 +40,7 @@ kotlin {
             implementation(libs.bundles.ktor.client.mingw.engines)
         }
         jvmMain.dependencies {
-            implementation(libs.ktor.client.cio)
+            implementation(libs.ktor.client.java)
         }
         commonTest.dependencies {
             implementation(project(":openai-json-codec"))

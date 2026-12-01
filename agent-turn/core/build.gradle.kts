@@ -1,27 +1,17 @@
 plugins {
-    id("kodex.spec-api-module")
-    id("kodex.kmp-spec-impl")
-    id("kodex.kmp-jvm-only")
-    id("kodex.kmp-tests")
+    id("kodex.jvm")
+    id("kodex.jvm-tests")
 }
 
-kotlin {
-    sourceSets {
-        named("specMain").dependencies {
-            api(project(":agent-turn-contract"))
-            api(project(":agent-storage-core"))
-            api(project(":agent-session-contract"))
-            api(project(":utils-mq"))
-        }
-        commonMain.dependencies {
-            implementation(libs.kotlin.logging)
-        }
-        commonTest.dependencies {
-            implementation(project(":agent-turn-in-memory"))
-            implementation(project(":agent-storage-in-memory"))
-            implementation(project(":agent-session-test"))
-            implementation(project(":utils-mq-test"))
-            implementation(libs.kotlinx.coroutines.test)
-        }
-    }
+dependencies {
+    api(project(":agent-turn-contract"))
+    api(project(":agent-storage-core"))
+    api(project(":agent-session-contract"))
+    api(project(":utils-mq"))
+    implementation(libs.kotlin.logging)
+    testImplementation(project(":agent-turn-in-memory"))
+    testImplementation(project(":agent-storage-in-memory"))
+    testImplementation(project(":agent-session-test"))
+    testImplementation(project(":utils-mq-test"))
+    testImplementation(libs.kotlinx.coroutines.test)
 }

@@ -1,18 +1,10 @@
 plugins {
-    id("kodex.spec-api-module")
-    id("kodex.kmp-spec-impl")
-    id("kodex.kmp-jvm-only")
-    id("kodex.kmp-tests")
+    id("kodex.jvm")
+    id("kodex.jvm-tests")
 }
 
-kotlin {
-    sourceSets {
-        named("specMain").dependencies {
-            api(project(":agent-turn-contract"))
-        }
-        commonTest.dependencies {
-            implementation(project(":agent-turn-test"))
-            implementation(libs.kotlinx.coroutines.test)
-        }
-    }
+dependencies {
+    api(project(":agent-turn-contract"))
+    testImplementation(project(":agent-turn-test"))
+    testImplementation(libs.kotlinx.coroutines.test)
 }
