@@ -5,14 +5,35 @@ package io.github.stream29.kodex.app.cloudbackend
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.postgres.PostgresSslMode
+import io.github.stream29.kodex.backend.BackendBusinessProtocol
 import io.github.stream29.kodex.rpc.models.OAuthTarget
 import io.ktor.client.HttpClient
+import io.ktor.client.engine.cio.CIO
 import io.ktor.client.engine.mock.MockEngine
 import io.ktor.client.engine.mock.respond
+import io.ktor.client.request.get
+import io.ktor.client.request.header
+import io.ktor.client.request.post
+import io.ktor.client.request.setBody
+import io.ktor.client.statement.bodyAsText
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
+import io.ktor.http.contentType
 import io.ktor.http.headersOf
+import io.ktor.server.application.install
+import io.ktor.server.engine.connector
+import io.ktor.server.engine.embeddedServer
+import io.ktor.server.netty.Netty
+import io.ktor.server.plugins.bodylimit.RequestBodyLimit
+import io.ktor.server.plugins.origin
+import io.ktor.server.request.receiveNullable
+import io.ktor.server.response.respond
+import io.ktor.server.routing.get
+import io.ktor.server.routing.post
+import io.ktor.server.routing.route
+import io.ktor.server.routing.routing
+import io.ktor.server.testing.testApplication
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withTimeout
@@ -341,6 +362,141 @@ val cloudBackendUnitTest by testSuite(compartment = { TestCompartment.RealTime }
 
         val cli = buildCloudBackendCli()
         assertEquals("kodex-cloud-backend", cli.commandName)
+    }
+
+    test("Ktor XForwardedHeaders + ForwardedHeaders update call.request.origin only for trusted proxy peers") {
+        withTimeout(15.seconds) {
+            // 1. Trusted loopback peer (127.0.0.1/32): X-Forwarded-* and RFC 7239 Forwarded populate call.request.origin
+            val trustedCfg = CloudBackendServerConfig(
+                host = "127.0.0.1",
+                port = 0,
+                trustedProxies = listOf("127.0.0.1/32"),
+                workingDirectory = "/tmp",
+            )
+            val trustedAllowlist = validateTransportConfig(trustedCfg)
+            val trustedEngine = embeddedServer(Netty, configure = { connector { host = "127.0.0.1"; port = 0 } }) {
+                installTrustedForwardedHeaders(trustedAllowlist)
+                routing {
+                    get("/origin") {
+                        val eff = resolveEffectiveOrigin(call, trustedCfg, trustedAllowlist)
+                        call.respond(
+                            HttpStatusCode.OK,
+                            "${call.request.origin.scheme}|${call.request.origin.serverHost}|${call.request.origin.serverPort}|${eff.origin}|${eff.viaTrustedProxy}",
+                        )
+                    }
+                }
+            }
+            // 2. Untrusted peer (allowlist 10.99.0.0/16): spoofed X-Forwarded-* and Forwarded headers must NOT touch call.request.origin
+            val untrustedCfg = CloudBackendServerConfig(
+                host = "127.0.0.1",
+                port = 0,
+                trustedProxies = listOf("10.99.0.0/16"),
+                workingDirectory = "/tmp",
+            )
+            val untrustedAllowlist = validateTransportConfig(untrustedCfg)
+            val untrustedEngine = embeddedServer(Netty, configure = { connector { host = "127.0.0.1"; port = 0 } }) {
+                installTrustedForwardedHeaders(untrustedAllowlist)
+                routing {
+                    get("/origin") {
+                        val eff = resolveEffectiveOrigin(call, untrustedCfg, untrustedAllowlist)
+                        call.respond(
+                            HttpStatusCode.OK,
+                            "${call.request.origin.scheme}|${call.request.origin.serverHost}|${eff.origin}|${eff.viaTrustedProxy}",
+                        )
+                    }
+                }
+            }
+            val client = HttpClient(CIO)
+            try {
+                trustedEngine.startSuspend(wait = false)
+                untrustedEngine.startSuspend(wait = false)
+                val trustedPort = trustedEngine.engine.resolvedConnectors().single().port
+                val untrustedPort = untrustedEngine.engine.resolvedConnectors().single().port
+
+                val xfwd = client.get("http://127.0.0.1:$trustedPort/origin") {
+                    header(HttpHeaders.XForwardedProto, "https")
+                    header(HttpHeaders.XForwardedHost, "kodex.example.com")
+                }.bodyAsText()
+                assertEquals("https|kodex.example.com|443|https://kodex.example.com|true", xfwd)
+
+                val rfc7239 = client.get("http://127.0.0.1:$trustedPort/origin") {
+                    header(HttpHeaders.Forwarded, """proto=https;host="kodex.example.com:8443"""")
+                }.bodyAsText()
+                assertEquals("https|kodex.example.com|8443|https://kodex.example.com:8443|true", rfc7239)
+
+                val spoofed = client.get("http://127.0.0.1:$untrustedPort/origin") {
+                    header(HttpHeaders.XForwardedProto, "https")
+                    header(HttpHeaders.XForwardedHost, "evil.example")
+                    header(HttpHeaders.Forwarded, "proto=https;host=evil.example")
+                }.bodyAsText()
+                assertEquals(
+                    "http|127.0.0.1|http://127.0.0.1:$untrustedPort|false",
+                    spoofed,
+                )
+            } finally {
+                client.close()
+                trustedEngine.stopSuspend(100, 1_000)
+                untrustedEngine.stopSuspend(100, 1_000)
+            }
+        }
+    }
+
+    test("ContentNegotiation, RequestBodyLimit, NoStoreHeadersPlugin, and RpcProtocolVersionPlugin enforce wire contracts") {
+        testApplication {
+            application {
+                installCloudJsonAndStatusPages()
+                routing {
+                    route("/api/v1") {
+                        install(NoStoreHeadersPlugin)
+                        install(RequestBodyLimit) {
+                            bodyLimit { MaxJsonBodyBytes.toLong() }
+                        }
+                        post("/login") {
+                            val req = call.receiveNullable<LoginRequest>()
+                            val tok = req?.token?.trim()
+                            if (tok.isNullOrEmpty()) {
+                                call.respond(HttpStatusCode.BadRequest, CloudErrorResponse("Device token is required."))
+                                return@post
+                            }
+                            call.respond(HttpStatusCode.OK, CloudErrorResponse("ok:$tok"))
+                        }
+                    }
+                    route("/rpc/v1") {
+                        install(NoStoreHeadersPlugin)
+                        install(RpcProtocolVersionPlugin)
+                        get {
+                            call.respond(HttpStatusCode.OK, CloudErrorResponse("ok"))
+                        }
+                    }
+                }
+            }
+
+            val malformed = client.post("/api/v1/login") {
+                contentType(ContentType.Application.Json)
+                setBody("{not-valid-json")
+            }
+            assertEquals(HttpStatusCode.BadRequest, malformed.status)
+            assertEquals("no-store", malformed.headers[HttpHeaders.CacheControl])
+
+            val oversized = client.post("/api/v1/login") {
+                contentType(ContentType.Application.Json)
+                setBody("""{"token":"${"x".repeat(MaxJsonBodyBytes + 256)}"}""")
+            }
+            assertEquals(HttpStatusCode.PayloadTooLarge, oversized.status)
+            assertEquals("no-store", oversized.headers[HttpHeaders.CacheControl])
+
+            val badProtoQuery = client.get("/rpc/v1?protocol=0.0.1")
+            assertEquals(HttpStatusCode.UpgradeRequired, badProtoQuery.status)
+            assertEquals("no-store", badProtoQuery.headers[HttpHeaders.CacheControl])
+
+            val badProtoHeader = client.get("/rpc/v1") {
+                header("X-Kodex-Protocol", "0.0.1")
+            }
+            assertEquals(HttpStatusCode.UpgradeRequired, badProtoHeader.status)
+
+            val okProto = client.get("/rpc/v1?protocol=$BackendBusinessProtocol")
+            assertEquals(HttpStatusCode.OK, okProto.status)
+        }
     }
 }
 

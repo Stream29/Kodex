@@ -271,6 +271,18 @@ val cloudBackendEndToEndTest by testSuite(compartment = { TestCompartment.RealTi
                                         }
                                         assertEquals(HttpStatusCode.Unauthorized, badLogin.status)
 
+                                        val malformedLogin = client.post("$baseHttps/api/v1/auth/login") {
+                                            contentType(ContentType.Application.Json)
+                                            setBody("{malformed-json")
+                                        }
+                                        assertEquals(HttpStatusCode.BadRequest, malformedLogin.status)
+
+                                        val oversizedLogin = client.post("$baseHttps/api/v1/auth/login") {
+                                            contentType(ContentType.Application.Json)
+                                            setBody("""{"token":"${"a".repeat(20_000)}"}""")
+                                        }
+                                        assertEquals(HttpStatusCode.PayloadTooLarge, oversizedLogin.status)
+
                                         val goodLogin = client.post("$baseHttps/api/v1/auth/login") {
                                             contentType(ContentType.Application.Json)
                                             setBody(buildJsonObject { put("token", issued.plaintextToken) }.toString())
@@ -742,6 +754,13 @@ val cloudBackendEndToEndTest by testSuite(compartment = { TestCompartment.RealTi
                                         assertEquals("dev-e2e-01", startJson["device_auth_id"]?.jsonPrimitive?.content)
                                         assertEquals("KDX9-4242", startJson["user_code"]?.jsonPrimitive?.content)
 
+                                        val malformedPoll = client.post("$baseHttps/api/v1/oauth/openai/device/poll") {
+                                            header(HttpHeaders.Authorization, "Bearer ${issued.plaintextToken}")
+                                            contentType(ContentType.Application.Json)
+                                            setBody("{malformed-poll")
+                                        }
+                                        assertEquals(HttpStatusCode.BadRequest, malformedPoll.status)
+
                                         val poll1 = client.post("$baseHttps/api/v1/oauth/openai/device/poll") {
                                             header(HttpHeaders.Authorization, "Bearer ${issued.plaintextToken}")
                                             contentType(ContentType.Application.Json)
@@ -793,8 +812,8 @@ private suspend fun withIsolatedCloudSchema(
     val appCreds = PostgresCredentials(env.pgUser, env.pgPassword)
     val roCreds = PostgresCredentials(env.pgRoUser, env.pgRoPassword)
     PostgresDatabase.open(adminConfig, appCreds).use { adminDb ->
-        adminDb.withConnection { conn ->
-            conn.execute("""CREATE SCHEMA "$schemaName"""")
+        adminDb.transaction {
+            exec("""CREATE SCHEMA "$schemaName"""")
         }
     }
     try {
@@ -807,8 +826,8 @@ private suspend fun withIsolatedCloudSchema(
     } finally {
         runCatching {
             PostgresDatabase.open(adminConfig, appCreds).use { adminDb ->
-                adminDb.withConnection { conn ->
-                    conn.execute("""DROP SCHEMA IF EXISTS "$schemaName" CASCADE""")
+                adminDb.transaction {
+                    exec("""DROP SCHEMA IF EXISTS "$schemaName" CASCADE""")
                 }
             }
         }

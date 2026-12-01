@@ -1,7 +1,14 @@
 package io.github.stream29.kodex.app.cloudbackend
 
 import io.ktor.http.HttpHeaders
+import io.ktor.http.RequestConnectionPoint
+import io.ktor.server.application.Application
 import io.ktor.server.application.ApplicationCall
+import io.ktor.server.application.install
+import io.ktor.server.plugins.MutableOriginConnectionPoint
+import io.ktor.server.plugins.forwardedheaders.ForwardedHeaders
+import io.ktor.server.plugins.forwardedheaders.XForwardedHeaders
+import io.ktor.server.plugins.origin
 import java.net.InetAddress
 
 internal data class CidrRange(
@@ -38,6 +45,9 @@ internal class TrustedProxyAllowlist(entries: List<String>) {
         val bytes = parseIpLiteralBytesOrNull(remoteAddress) ?: return false
         return ranges.any { it.matches(bytes) }
     }
+
+    fun isTrustedPeer(point: RequestConnectionPoint): Boolean =
+        isTrusted(point.remoteAddress) || isTrusted(point.remoteHost)
 }
 
 internal data class EffectiveRequestOrigin(
@@ -81,38 +91,87 @@ internal fun validateTransportConfig(config: CloudBackendServerConfig): TrustedP
     return allowlist
 }
 
+internal fun Application.installTrustedForwardedHeaders(trustedProxies: TrustedProxyAllowlist) {
+    install(XForwardedHeaders) {
+        extractEdgeProxy { connectionPoint, headers ->
+            if (!trustedProxies.isTrustedPeer(connectionPoint)) return@extractEdgeProxy
+            applyForwardedOrigin(
+                connectionPoint = connectionPoint,
+                rawProto = firstHeaderToken(headers.protoHeader),
+                rawHost = firstHeaderToken(headers.hostHeader),
+                rawPort = firstHeaderToken(headers.portHeader),
+            )
+        }
+    }
+    install(ForwardedHeaders) {
+        extractValue { connectionPoint, values ->
+            if (!trustedProxies.isTrustedPeer(connectionPoint)) return@extractValue
+            val first = values.firstOrNull() ?: return@extractValue
+            applyForwardedOrigin(
+                connectionPoint = connectionPoint,
+                rawProto = first.proto,
+                rawHost = first.host,
+                rawPort = null,
+            )
+        }
+    }
+}
+
+private fun applyForwardedOrigin(
+    connectionPoint: MutableOriginConnectionPoint,
+    rawProto: String?,
+    rawHost: String?,
+    rawPort: String?,
+) {
+    val previousScheme = connectionPoint.scheme.lowercase()
+    val normalizedScheme = when {
+        rawProto.equals("https", ignoreCase = true) -> "https"
+        rawProto.equals("http", ignoreCase = true) -> "http"
+        else -> null
+    }
+    if (normalizedScheme != null) {
+        val oldDefaultPort = if (previousScheme == "https") 443 else 80
+        val newDefaultPort = if (normalizedScheme == "https") 443 else 80
+        connectionPoint.scheme = normalizedScheme
+        if (connectionPoint.serverPort == oldDefaultPort) {
+            connectionPoint.serverPort = newDefaultPort
+        }
+    }
+    val activeScheme = if (connectionPoint.scheme.equals("https", ignoreCase = true)) "https" else "http"
+    val parsedHost = rawHost?.let { parseNormalizedOrigin("$activeScheme://$it") }
+    if (parsedHost != null) {
+        val explicitPort = if (':' in rawHost.substringAfter(']', rawHost)) {
+            parsedHost.port
+        } else {
+            rawPort?.toIntOrNull()?.takeIf { it in 1..65535 } ?: parsedHost.port
+        }
+        connectionPoint.serverHost = parsedHost.host
+        connectionPoint.serverPort = explicitPort
+    } else if (rawPort != null) {
+        rawPort.toIntOrNull()?.takeIf { it in 1..65535 }?.let { port ->
+            connectionPoint.serverPort = port
+        }
+    }
+}
+
 internal fun resolveEffectiveOrigin(
     call: ApplicationCall,
     config: CloudBackendServerConfig,
     trustedProxies: TrustedProxyAllowlist,
 ): EffectiveRequestOrigin {
-    val peerIp = call.request.local.remoteAddress
-    val trusted = trustedProxies.isTrusted(peerIp)
-
-    val forwarded = if (trusted) parseForwardedHeader(call.request.headers[HttpHeaders.Forwarded]) else null
-    val rawForwardedProto = if (trusted) {
-        forwarded?.proto ?: firstHeaderToken(call.request.headers[HttpHeaders.XForwardedProto])
-    } else {
-        null
-    }
-    val rawForwardedHost = if (trusted) {
-        forwarded?.host ?: firstHeaderToken(call.request.headers[HttpHeaders.XForwardedHost])
-    } else {
-        null
-    }
-
+    val trusted = trustedProxies.isTrustedPeer(call.request.local)
+    val originPoint = call.request.origin
     val scheme = when {
         config.tls != null -> "https"
-        trusted && rawForwardedProto.equals("https", ignoreCase = true) -> "https"
-        trusted && rawForwardedProto.equals("http", ignoreCase = true) -> "http"
+        trusted && originPoint.scheme.equals("https", ignoreCase = true) -> "https"
         else -> "http"
     }
-
-    val validatedForwardedHost = rawForwardedHost?.takeIf(::isValidAuthority)
-    val directHost = call.request.headers[HttpHeaders.Host]?.trim()?.takeIf(::isValidAuthority)
-        ?: formatHostPort(call.request.local.localHost, call.request.local.localPort, scheme)
-
-    val host = if (trusted && validatedForwardedHost != null) validatedForwardedHost else directHost
+    val host = if (trusted && originPoint !== call.request.local) {
+        formatHostPort(originPoint.serverHost, originPoint.serverPort, scheme)
+    } else {
+        call.request.headers[HttpHeaders.Host]?.trim()?.takeIf(::isValidAuthority)
+            ?: formatHostPort(call.request.local.localHost, call.request.local.localPort, scheme)
+    }
     val origin = "$scheme://$host"
     val effectivePublicBaseUrl = config.publicBaseUrl?.trimEnd('/') ?: origin
 
@@ -184,29 +243,6 @@ private fun formatHostPort(host: String, port: Int, scheme: String): String {
     val formattedHost = if (':' in host && !host.startsWith("[")) "[$host]" else host
     val isDefault = (scheme == "https" && port == 443) || (scheme == "http" && port == 80)
     return if (isDefault) formattedHost else "$formattedHost:$port"
-}
-
-private data class ForwardedValues(
-    val proto: String?,
-    val host: String?,
-)
-
-private fun parseForwardedHeader(header: String?): ForwardedValues? {
-    if (header.isNullOrBlank()) return null
-    val firstElement = header.substringBefore(',')
-    var proto: String? = null
-    var host: String? = null
-    for (part in firstElement.split(';')) {
-        val eq = part.indexOf('=')
-        if (eq <= 0) continue
-        val key = part.substring(0, eq).trim().lowercase()
-        val rawValue = part.substring(eq + 1).trim().removeSurrounding("\"")
-        when (key) {
-            "proto" -> if (proto == null && rawValue.isNotEmpty()) proto = rawValue
-            "host" -> if (host == null && rawValue.isNotEmpty()) host = rawValue
-        }
-    }
-    return if (proto != null || host != null) ForwardedValues(proto, host) else null
 }
 
 private fun firstHeaderToken(header: String?): String? =
