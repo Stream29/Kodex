@@ -1,23 +1,13 @@
 plugins {
-    id("kodex.spec-api-module")
-    id("kodex.kmp-spec-impl")
-    id("kodex.kmp-jvm-only")
-    id("kodex.kmp-tests")
+    id("kodex.jvm")
+    id("kodex.jvm-tests")
 }
 
-kotlin {
-    sourceSets {
-        named("specMain").dependencies {
-            api(project(":utils-mq"))
-            api(libs.kotlinx.coroutines.core)
-            api(libs.test.balloon.framework.core)
-        }
-        commonMain.dependencies {
-            implementation(kotlin("test"))
-            implementation(libs.kotlinx.coroutines.test)
-        }
-        commonTest.dependencies {
-            implementation(libs.kotlinx.coroutines.test)
-        }
-    }
+dependencies {
+    api(project(":utils-mq"))
+    api(libs.kotlinx.coroutines.core)
+    api(libs.test.balloon.framework.core)
+    implementation(kotlin("test"))
+    implementation(libs.kotlinx.coroutines.test)
+    testImplementation(libs.kotlinx.coroutines.test)
 }

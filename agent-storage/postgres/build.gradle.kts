@@ -1,32 +1,22 @@
 plugins {
-    id("kodex.spec-api-module")
-    id("kodex.kmp-spec-impl")
-    id("kodex.kmp-jvm-only")
+    id("kodex.jvm")
     alias(libs.plugins.kotlin.serialization)
-    id("kodex.kmp-tests")
+    id("kodex.jvm-tests")
 }
 
-kotlin {
-    sourceSets {
-        named("specMain").dependencies {
-            api(project(":agent-storage-core"))
-            api(libs.exposed.core)
-            api(libs.exposed.jdbc)
-            api(libs.exposed.kotlin.datetime)
-            api(libs.kotlinx.coroutines.core)
-            api(libs.kotlinx.serialization.json)
-        }
-        jvmMain.dependencies {
-            implementation(project(":openai-json-codec"))
-            implementation(libs.postgresql)
-            implementation(libs.hikaricp)
-            implementation(libs.kotlin.logging)
-        }
-        jvmTest.dependencies {
-            implementation(libs.kotlinx.coroutines.test)
-            runtimeOnly(libs.slf4j.simple)
-        }
-    }
+dependencies {
+    api(project(":agent-storage-core"))
+    api(libs.exposed.core)
+    api(libs.exposed.jdbc)
+    api(libs.exposed.kotlin.datetime)
+    api(libs.kotlinx.coroutines.core)
+    api(libs.kotlinx.serialization.json)
+    implementation(project(":openai-json-codec"))
+    implementation(libs.postgresql)
+    implementation(libs.hikaricp)
+    implementation(libs.kotlin.logging)
+    testImplementation(libs.kotlinx.coroutines.test)
+    testRuntimeOnly(libs.slf4j.simple)
 }
 
 val pgTestEnvNames = listOf(
