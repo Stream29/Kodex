@@ -98,7 +98,7 @@ public actual class DefaultClientAgentExecutor internal constructor(
         generation: ConnectionGeneration,
         sendState: suspend (EnvironmentControlFrame.McpStdioStatePush) -> Unit,
     ): ClientAgentStdioMcpHost =
-        ClientAgentStdioMcpHost(sessionScope, environmentId, generation, pathResolver, sendState)
+        ClientAgentStdioMcpHost(sessionScope, environmentId, generation, pathResolver.effectiveUserHomePhysical(), sendState)
 
     public actual override suspend fun execute(
         callId: ExecutionCallId,

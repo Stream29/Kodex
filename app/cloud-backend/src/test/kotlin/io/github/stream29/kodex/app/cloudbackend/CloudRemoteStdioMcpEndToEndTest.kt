@@ -20,7 +20,7 @@ import io.github.stream29.kodex.env.protocol.RemoteCallState
 import io.github.stream29.kodex.env.protocol.TokenRole
 import io.github.stream29.kodex.mcp.contract.McpClientState
 import io.github.stream29.kodex.mcp.contract.McpServerConfiguration
-import io.github.stream29.kodex.mcp.contract.PlatformPath
+import io.github.stream29.kodex.mcp.contract.McpManagedServerState
 import io.github.stream29.kodex.openai.CallToolResult
 import io.github.stream29.kodex.rpc.contract.GlobalRpc
 import io.ktor.client.HttpClient
@@ -63,12 +63,12 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertNotEquals
-import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.seconds
 
 private const val StdioServer = "remote-stdio"
 private const val HttpServerName = "local-http"
+private const val FixtureCommandMarker = "fixture-inline-command-marker"
 private val EnvironmentA = EnvironmentId("mcp-env-a")
 private val EnvironmentB = EnvironmentId("mcp-env-b")
 private val Caller = AgentId(101)
@@ -148,20 +148,29 @@ val cloudRemoteStdioMcpEndToEndTest by testSuite(compartment = { TestCompartment
         check(executable.canExecute()) { "KODEX_TEST_CLOUD_CLI must point to a built native kodex executable" }
         withMcpFixture(pg) { fixture ->
             fixture.withEnvironmentB { _, _ ->
-                val output = assertIs<RemoteExecutionResult.Success<EnvironmentOperationResult.ShellOutput>>(
-                    fixture.gateway.execCommand(
-                        EnvironmentOperation.ExecCommand(
-                            command = "KODEX_HOME=\"\$PWD\" exec ${shellQuote(executable.path)} $StdioServer probe " +
-                                "--json ${shellQuote(arguments("native-cli").toString())}",
-                            workingDirectory = fixture.aHome.absolutePath,
-                            tty = false,
-                            yieldTimeMillis = 10_000L,
+                suspend fun runCli(args: String): String {
+                    val output = assertIs<RemoteExecutionResult.Success<EnvironmentOperationResult.ShellOutput>>(
+                        fixture.gateway.execCommand(
+                            EnvironmentOperation.ExecCommand(
+                                command = "KODEX_HOME=\"\$PWD\" exec ${shellQuote(executable.path)} $args",
+                                workingDirectory = fixture.aHome.absolutePath,
+                                tty = false,
+                                yieldTimeMillis = 10_000L,
+                            ),
                         ),
-                    ),
-                ).value
-                assertFalse(output.running, "Native CLI did not exit")
-                assertEquals(0, output.exitCode, output.output)
-                val result = Json.decodeFromString<CallToolResult>(output.output.trim())
+                    ).value
+                    assertFalse(output.running, "Native CLI did not exit")
+                    assertEquals(0, output.exitCode, output.output)
+                    return output.output.trim()
+                }
+                for (args in listOf("mcp list", "mcp status $StdioServer")) {
+                    val summary = runCli(args)
+                    assertTrue(StdioServer in summary && EnvironmentB.value in summary)
+                    assertFalse(FixtureCommandMarker in summary)
+                }
+                val result = Json.decodeFromString<CallToolResult>(
+                    runCli("$StdioServer probe --json ${shellQuote(arguments("native-cli").toString())}"),
+                )
                 assertEquals("environment-b:native-cli", result.content.first().jsonObject.getValue("text").jsonPrimitive.content)
                 val image = result.content.last().jsonObject
                 assertEquals("image_file", image.getValue("type").jsonPrimitive.content)
@@ -246,7 +255,8 @@ private class McpFixture(
                 val projection = cli.awaitMcpState(StdioServer, McpClientState.Initializing)
                 assertEquals("Fixture on B", projection.description)
                 assertEquals(EnvironmentB.value, projection.stdioEnvironmentId)
-                assertNull(projection.stdioWorkingDirectory, "AgentCli must not see B's process details")
+                assertFalse(FixtureCommandMarker in Json.encodeToString(McpManagedServerState.serializer(), projection))
+                assertFalse(FixtureCommandMarker in sync.toString())
                 wire.publish.complete(Unit)
                 cli.awaitMcpState(StdioServer, McpClientState.Healthy)
                 block(wire, state.generation)
@@ -282,16 +292,17 @@ private suspend fun withMcpFixture(
             val settings = global.getSettings()
             assertTrue(global.compareAndSetSettings(settings, settings.copy(mcpServers = mapOf(
                 StdioServer to McpServerConfiguration.Stdio(
-                    command = "python3",
+                    command = "cd ${shellQuote(bHome.absolutePath)} && export MCP_FIXTURE='$FixtureCommandMarker' && exec python3 ${shellQuote(script.name)}",
                     environmentId = EnvironmentB.value,
-                    args = listOf(script.absolutePath),
-                    workingDirectory = PlatformPath(bHome.absolutePath),
                     description = "Fixture on B",
                 ),
                 HttpServerName to McpServerConfiguration.StreamableHttp(
                     url = "http://127.0.0.1:${httpMcp.address.port}/mcp",
                 ),
             ))))
+            val persisted = assertIs<McpServerConfiguration.Stdio>(global.getSettings().mcpServers.getValue(StdioServer))
+            assertTrue(FixtureCommandMarker in persisted.command)
+            assertFalse(FixtureCommandMarker in Json.encodeToString(global.getMcpServers()))
             val daemon = ClientAgentDaemon(
                 ClientAgentConfig(baseHttp, aToken.plaintextToken, EnvironmentA, "Environment A", allowInsecureLoopback = true),
                 httpClient = httpClient,

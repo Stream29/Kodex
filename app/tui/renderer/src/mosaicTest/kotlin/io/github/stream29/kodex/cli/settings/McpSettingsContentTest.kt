@@ -43,8 +43,7 @@ val mcpSettingsContentTest by testSuite {
                                 status = McpServerSettingsStatus.Failed(
                                     McpClientFailureReason.ConnectionLost,
                                 ),
-                                stdioCommand = "lost-server",
-                                stdioArguments = listOf("--headless"),
+                                stdioEnvironmentId = "dev-workstation",
                             ),
                             McpServerSettingsState(
                                 serverName = "disabled",
@@ -69,7 +68,7 @@ val mcpSettingsContentTest by testSuite {
             assertTrue("[disabled · Disabled]" in snapshot, snapshot)
             assertFalse("https://healthy.example.test/mcp" in snapshot, snapshot)
             assertFalse("Headers:" in snapshot, snapshot)
-            assertFalse("lost-server --headless" in snapshot, snapshot)
+            assertFalse("dev-workstation" in snapshot, snapshot)
             assertFalse("[Reconnect]" in snapshot, snapshot)
             assertFalse("[Edit]" in snapshot, snapshot)
             assertFalse("[Delete]" in snapshot, snapshot)

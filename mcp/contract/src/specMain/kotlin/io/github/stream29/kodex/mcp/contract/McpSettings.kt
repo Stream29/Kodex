@@ -4,11 +4,6 @@ import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlin.jvm.JvmInline
 
-/** An opaque path interpreted only on the platform that owns it. */
-@JvmInline
-@Serializable
-public value class PlatformPath(public val value: String)
-
 /** Settings required to maintain the application-wide MCP server set. */
 public interface McpSettings {
     public val mcpServers: Map<String, McpServerConfiguration>
@@ -144,25 +139,30 @@ public sealed interface McpServerConfiguration {
         }
     }
 
-    /** An MCP server launched as a child process in its configured environment. */
+    /** An MCP server launched by a shell in its configured environment. [command] may contain secrets. */
     @Serializable
     @SerialName("stdio")
     public data class Stdio(
         public val command: String,
         @SerialName("environment_id")
         public val environmentId: String,
-        public val args: List<String> = emptyList(),
-        public val environment: Map<String, McpSecret> = emptyMap(),
-        /** `PlatformPath(".")` uses the launching process's working directory. */
-        @SerialName("working_directory")
-        public val workingDirectory: PlatformPath = PlatformPath("."),
         override val enabled: Boolean = true,
         override val description: String = "",
     ) : McpServerConfiguration {
         init {
-            require(command.isNotBlank()) { "An MCP stdio command must not be blank." }
+            validateStdioShellCommand(command)
             require(environmentId.isNotBlank()) { "An MCP stdio environment id must not be blank." }
         }
+
+        override fun toString(): String =
+            "Stdio(command=$RedactedMcpSecret, environmentId=$environmentId, enabled=$enabled, description=$description)"
+    }
+}
+
+internal fun validateStdioShellCommand(command: String) {
+    require(command.isNotBlank()) { "An MCP stdio command must not be blank." }
+    require(command.none { it == '\r' || it == '\n' || it == '\u0000' }) {
+        "An MCP stdio command must be a single line and contain no NUL characters."
     }
 }
 

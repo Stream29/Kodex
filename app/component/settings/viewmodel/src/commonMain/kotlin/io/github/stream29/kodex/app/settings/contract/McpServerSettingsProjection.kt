@@ -24,12 +24,8 @@ public actual fun McpManagedServerState.asMcpServerSettingsState(): McpServerSet
             }
         },
         headerNames = headerNames,
-        environmentNames = environmentNames,
         oauth = oauth,
         streamableHttpUrl = streamableHttpUrl,
-        stdioCommand = stdioCommand,
-        stdioArguments = stdioArguments,
-        stdioWorkingDirectory = stdioWorkingDirectory,
         description = description,
         stdioEnvironmentId = stdioEnvironmentId,
     )

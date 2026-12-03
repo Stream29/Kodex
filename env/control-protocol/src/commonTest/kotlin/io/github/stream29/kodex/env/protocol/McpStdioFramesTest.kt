@@ -3,8 +3,6 @@ package io.github.stream29.kodex.env.protocol
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.mcp.contract.McpCatalogTool
 import io.github.stream29.kodex.mcp.contract.McpClientState
-import io.github.stream29.kodex.mcp.contract.McpSecret
-import io.github.stream29.kodex.mcp.contract.PlatformPath
 import io.github.stream29.kodex.openai.CallToolResult
 import kotlinx.schema.json.ObjectPropertyDefinition
 import kotlinx.schema.json.StringPropertyDefinition
@@ -31,21 +29,16 @@ val mcpStdioFramesTest by testSuite {
         assertTrue(json.decodeFromString<EnvironmentCapabilities>(json.encodeToString(supported)).mcpStdio)
     }
 
-    test("config sync uses an opaque path and redacts secrets from diagnostics, not from the wire") {
-        val path = """C:\Workspace\docs"""
+    test("config sync sends the shell command verbatim but redacts it from diagnostics") {
+        val command = "cd 'workspace docs' && TOKEN='fixture-secret' fixture-mcp --stdio"
         val frame = EnvironmentControlFrame.McpStdioConfigSync(
-            generation, 8, mapOf(
-                "docs" to StdioMcpSpec(
-                    "fixture-mcp", listOf("--stdio"), mapOf("TOKEN" to McpSecret("fixture-secret")), PlatformPath(path),
-                ),
-            ),
+            generation, 8, mapOf("docs" to StdioMcpSpec(command)),
         )
         val wire = roundTripMcpFrame(frame)
         assertEquals(JsonPrimitive("mcp_stdio_config_sync"), wire["frame_type"])
         val spec = wire.getValue("servers").jsonObject.getValue("docs").jsonObject
-        assertEquals(setOf("command", "args", "environment", "workingDirectory"), spec.keys)
-        assertEquals(JsonPrimitive(path), spec["workingDirectory"])
-        assertEquals(JsonPrimitive("fixture-secret"), spec.getValue("environment").jsonObject["TOKEN"])
+        assertEquals(setOf("command"), spec.keys)
+        assertEquals(JsonPrimitive(command), spec["command"])
         assertFalse("fixture-secret" in frame.toString())
     }
 

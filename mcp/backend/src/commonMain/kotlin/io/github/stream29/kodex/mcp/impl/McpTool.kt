@@ -48,7 +48,7 @@ internal class McpToolImpl(
             is McpClientCallResult.Success -> call.value.toOpenAiResult()
             is McpClientCallResult.Failure -> {
                 if (call.cause !is Exception) throw call.cause
-                mcpToolLogger.error(call.cause) {
+                mcpToolLogger.error(owner.diagnosticCause(call.cause)) {
                     "MCP tool execution failed for ${owner.serverName}/${tool.name}."
                 }
                 failureResult(call.cause.toMcpFailureMessage(owner.serverName))

@@ -6,7 +6,6 @@ import io.github.stream29.kodex.app.faketest.fakeDefaultBackendSettings
 import io.github.stream29.kodex.app.faketest.fakeDeleteTestDirectory
 import io.github.stream29.kodex.app.faketest.withFakeBackendServices
 import io.github.stream29.kodex.cli.rpc.RpcServices
-import io.github.stream29.kodex.mcp.contract.McpSecret
 import io.github.stream29.kodex.mcp.contract.McpServerConfiguration
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.rpc.client.RestoringRpcClient
@@ -36,7 +35,10 @@ val cliSettingsTest by testSuite(compartment = { TestCompartment.RealTime }) {
             assertContains(CliToolJson.parseToJsonElement(json).jsonObject.keys, "hooks")
             assertContains(json, "fixture-embedded-credential")
 
-            val inlineUpdate = initial.copy(newSession = initial.newSession.copy(model = OpenAiModelId("inline-model")))
+            val stdio = assertIs<McpServerConfiguration.Stdio>(initial.mcpServers.getValue("fixture"))
+            val inlineUpdate = initial.copy(
+                mcpServers = mapOf("fixture" to stdio.copy(command = "cd 'new dir' && TOKEN='new fixture token' fixture --stdio")),
+            )
             val inline = services.runSettings("set", "--json", CliToolJson.encodeToString(inlineUpdate))
             inline.assertSuccess()
             assertTrue(inline.stdout.isEmpty())
@@ -137,9 +139,8 @@ private suspend fun withSettingsBackend(block: suspend (SettingsBackendProbe, Rp
     val initial = fakeDefaultBackendSettings().copy(
         mcpServers = mapOf(
             "fixture" to McpServerConfiguration.Stdio(
-                command = "fixture",
+                command = "TOKEN='fixture-embedded-credential' fixture",
                 environmentId = "execution-host",
-                environment = mapOf("TOKEN" to McpSecret("fixture-embedded-credential")),
                 description = "Example stdio MCP server.",
             ),
         ),

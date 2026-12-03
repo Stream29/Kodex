@@ -9,7 +9,7 @@ import io.github.stream29.kodex.rpc.models.OAuthTarget
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.StateFlow
 
-/** Credentials and full settings baselines are private to this RPC adapter, not renderer state. */
+/** Full settings baselines are private to this adapter. Only the Operator editor sees the stdio command. */
 internal class RpcMcpSettingsDependencies(
     private val global: RpcGlobalSettings,
     private val oauthRpc: () -> GlobalRpc,
@@ -96,7 +96,7 @@ private fun McpServerConfiguration.editorDraft(name: String): McpServerDraft = w
     )
     is McpServerConfiguration.Stdio -> McpServerDraft.Stdio(
         name, enabled,
-        McpStdioDraft(command, environmentId, args, environment.mapValues { McpSecretDraft.Keep }, workingDirectory),
+        McpStdioDraft(command, environmentId),
         description,
     )
 }

@@ -26,14 +26,10 @@ public actual fun McpServerDraft.toConfiguration(
         )
     }
     is McpServerDraft.Stdio -> {
-        val previous = existing as? McpServerConfiguration.Stdio
-        val command = configuration.command.trim()
-        require(command.isNotEmpty()) { "An MCP stdio command must not be blank." }
         McpServerConfiguration.Stdio(
-            command = command, args = configuration.args,
+            command = configuration.command,
             environmentId = configuration.environmentId,
-            environment = configuration.environment.resolveSecrets(previous?.environment.orEmpty(), "environment"),
-            workingDirectory = configuration.workingDirectory, enabled = enabled,
+            enabled = enabled,
             description = description,
         )
     }

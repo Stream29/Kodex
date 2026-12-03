@@ -28,13 +28,14 @@ import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.updateAndGet
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.io.files.Path
 
 /** Lives only within one welcomed WebSocket session. No configuration store or OAuth is supplied. */
 internal class ClientAgentStdioMcpHost(
     private val sessionScope: CoroutineScope,
     private val environmentId: EnvironmentId,
     private val generation: ConnectionGeneration,
-    private val pathResolver: ClientAgentPathResolver,
+    private val userHome: Path?,
     sendState: suspend (EnvironmentControlFrame.McpStdioStatePush) -> Unit,
 ) {
     private val applied = MutableStateFlow<AppliedConfig?>(null)
@@ -119,9 +120,6 @@ internal class ClientAgentStdioMcpHost(
                     McpServerConfiguration.Stdio(
                         command = spec.command,
                         environmentId = environmentId.value,
-                        args = spec.args,
-                        environment = spec.environment,
-                        workingDirectory = pathResolver.resolveMcpWorkingDirectory(spec.workingDirectory),
                     )
                 } catch (cancelled: CancellationException) {
                     throw cancelled
@@ -131,7 +129,7 @@ internal class ClientAgentStdioMcpHost(
                 }
                 val settings = MutableStateFlow<McpSettings>(SessionMcpSettings(mapOf(name to configuration)))
                 try {
-                    val mcp = scope.McpServiceImpl(settings)
+                    val mcp = scope.McpServiceImpl(settings, stdioWorkingDirectoryOverride = userHome)
                     service.value = mcp
                     var catalogClient: McpClient? = null
                     mcp.clients.collectLatest { clients ->

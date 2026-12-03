@@ -14,6 +14,7 @@ import io.github.stream29.kodex.mcp.contract.McpService
 import io.github.stream29.kodex.mcp.contract.McpSettings
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.io.files.Path
 import kotlin.coroutines.CoroutineContext
 
 /** Prepares one listener-free browser OAuth login from an uninitialized server declaration. */
@@ -88,11 +89,13 @@ public expect class McpServiceImpl : McpService, CoroutineScope {
 
 /**
  * Creates an independently cancellable MCP service under this scope.
+ * Stdio uses the host user's home unless [stdioWorkingDirectoryOverride] supplies a test home.
  */
 public expect fun CoroutineScope.McpServiceImpl(
     settings: StateFlow<McpSettings>,
     configurationStore: McpConfigurationStore? = null,
     tokenRefresher: McpOAuthTokenRefresher? = null,
+    stdioWorkingDirectoryOverride: Path? = null,
 ): McpServiceImpl
 
 /** Shared OAuth browser-login preparation and token-refresh implementation for Streamable HTTP servers. */

@@ -7,7 +7,6 @@ import io.github.stream29.kodex.mcp.contract.McpServerDraft
 import io.github.stream29.kodex.mcp.contract.McpStdioDraft
 import io.github.stream29.kodex.mcp.contract.McpStreamableHttpDraft
 import io.github.stream29.kodex.mcp.contract.McpTransportKind
-import io.github.stream29.kodex.mcp.contract.PlatformPath
 
 /** Baseline renderer parsers moved intact to the business owner; no secret resolution occurs here. */
 internal fun McpEditorDraft.validatedDraft(): McpServerDraft {
@@ -15,9 +14,9 @@ internal fun McpEditorDraft.validatedDraft(): McpServerDraft {
     require(serverName.isNotEmpty()) { "Server name is required." }
     val endpointValue = when (transport) {
         McpTransportKind.StreamableHttp -> httpUrl.trim()
-        McpTransportKind.Stdio -> command.trim()
+        McpTransportKind.Stdio -> command
     }
-    require(endpointValue.isNotEmpty()) { "A URL or command is required." }
+    require(endpointValue.isNotBlank()) { "A URL or command is required." }
     return when (transport) {
         McpTransportKind.StreamableHttp -> McpServerDraft.StreamableHttp(
             serverName = serverName,
@@ -47,9 +46,6 @@ internal fun McpEditorDraft.validatedDraft(): McpServerDraft {
             description = description,
             configuration = McpStdioDraft(
                 command = endpointValue,
-                args = parseArguments(arguments),
-                environment = parseSecretEntries(environment),
-                workingDirectory = PlatformPath(workingDirectory),
                 environmentId = requireNotNull(stdioEnvironmentId?.takeUnless { it.isBlank() }) {
                     "A stdio environment is required."
                 },
@@ -67,10 +63,7 @@ internal fun McpServerDraft?.editorFields(): McpEditorDraft {
         name = serverName, enabled = enabled,
         transport = if (stdio != null) McpTransportKind.Stdio else McpTransportKind.StreamableHttp,
         httpUrl = http?.url.orEmpty(), command = stdio?.command.orEmpty(),
-        arguments = stdio?.args?.formatArguments().orEmpty(),
         headers = http?.headers?.formatSecrets().orEmpty(),
-        environment = stdio?.environment?.formatSecrets().orEmpty(),
-        workingDirectory = stdio?.workingDirectory?.value ?: ".",
         stdioEnvironmentId = stdio?.environmentId,
         description = description,
         oauthEnabled = oauth != null,
@@ -104,67 +97,6 @@ private fun parseSecretEntries(text: String): Map<String, McpSecretDraft> =
             put(name, if (value == KeepValueMarker) McpSecretDraft.Keep else McpSecretDraft.Replace(value))
         }
     }
-
-private fun List<String>.formatArguments(): String =
-    joinToString(" ") { argument ->
-        if (argument.isNotEmpty() && argument.none { it.isWhitespace() || it in "\"'\\" }) {
-            argument
-        } else {
-            buildString {
-                append('"')
-                argument.forEach { character ->
-                    if (character == '"' || character == '\\') append('\\')
-                    append(character)
-                }
-                append('"')
-            }
-        }
-    }
-
-private fun parseArguments(text: String): List<String> {
-    val arguments = mutableListOf<String>()
-    val current = StringBuilder()
-    var quote: Char? = null
-    var escaped = false
-    var tokenStarted = false
-    fun finishToken() {
-        if (!tokenStarted) return
-        arguments += current.toString()
-        current.clear()
-        tokenStarted = false
-    }
-    text.forEach { character ->
-        when {
-            escaped -> {
-                current.append(character)
-                tokenStarted = true
-                escaped = false
-            }
-            character == '\\' -> {
-                escaped = true
-                tokenStarted = true
-            }
-            quote != null && character == quote -> quote = null
-            quote != null -> {
-                current.append(character)
-                tokenStarted = true
-            }
-            character == '"' || character == '\'' -> {
-                quote = character
-                tokenStarted = true
-            }
-            character.isWhitespace() -> finishToken()
-            else -> {
-                current.append(character)
-                tokenStarted = true
-            }
-        }
-    }
-    require(!escaped) { "An argument cannot end with an escape character." }
-    require(quote == null) { "An argument quote is not closed." }
-    finishToken()
-    return arguments
-}
 
 private fun String.toOptionalSecretDraft(): McpSecretDraft? = when (this) {
     "" -> null

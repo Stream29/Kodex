@@ -52,6 +52,8 @@ internal class McpClientImpl(
     override val serverName: String = owner.serverName
     override val state: StateFlow<McpClientState> = owner.state
 
+    internal fun diagnosticCause(cause: Throwable): Throwable? = owner.diagnosticCause(cause)
+
     private val tools: List<McpTool> = catalog.tools
         .map { tool ->
             McpToolImpl(
@@ -110,6 +112,9 @@ internal class McpClientOwner(
     val configuration: McpServerConfiguration
         get() = mutableConfiguration.value
 
+    // Process and peer exceptions can contain shell text; keep only the bounded failure reason.
+    fun diagnosticCause(cause: Throwable): Throwable? = cause.takeUnless { configuration is McpServerConfiguration.Stdio }
+
     fun updateConfiguration(configuration: McpServerConfiguration) {
         mutableConfiguration.value = configuration
     }
@@ -146,7 +151,7 @@ internal class McpClientOwner(
 
             when (attempt) {
                 is ConnectionAttempt.Failed -> {
-                    logger.warn(attempt.cause) {
+                    logger.warn(diagnosticCause(attempt.cause)) {
                         "Failed to prepare MCP server $serverName: ${attempt.reason}."
                     }
                     mutableState.compareAndSet(
@@ -264,7 +269,7 @@ internal class McpClientOwner(
         withContext(NonCancellable) {
             runCatching { close() }
                 .onFailure { failure ->
-                    logger.warn(failure) { "Failed to close MCP server $serverName." }
+                    logger.warn(diagnosticCause(failure)) { "Failed to close MCP server $serverName." }
                 }
         }
     }

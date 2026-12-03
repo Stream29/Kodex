@@ -17,7 +17,7 @@ internal data class StdioMcpTarget(val environmentId: String, val spec: StdioMcp
 
 internal fun McpServerConfiguration?.enabledStdioTarget(): StdioMcpTarget? =
     (this as? McpServerConfiguration.Stdio)?.takeIf { it.enabled }?.let {
-        StdioMcpTarget(it.environmentId, StdioMcpSpec(it.command, it.args, it.environment, it.workingDirectory))
+        StdioMcpTarget(it.environmentId, StdioMcpSpec(it.command))
     }
 
 internal val StdioEnvironmentOffline = McpClientState.Failed(McpClientFailureReason.EnvironmentOffline)

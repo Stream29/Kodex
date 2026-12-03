@@ -5,12 +5,11 @@ import io.github.stream29.kodex.mcp.contract.McpClientFailureReason
 import io.github.stream29.kodex.mcp.contract.McpManagedServerState
 import io.github.stream29.kodex.mcp.contract.McpOAuthSummary
 import io.github.stream29.kodex.mcp.contract.McpTransportKind
-import io.github.stream29.kodex.mcp.contract.PlatformPath
 
 /**
  * Sanitized application-wide MCP row. Config and runtime streams are not an atomic pair.
  * The list may show name, status and description; details may also display transport,
- * target environment, URL, command, arguments, cwd, secret NAMES and OAuth summary, never values.
+ * target environment, HTTP URL, header names and OAuth summary, never the stdio command.
  * Saved configuration, an admitted write or browser opening must not synthesize Healthy.
  * @throws IllegalArgumentException [serverName] is blank.
  */
@@ -21,12 +20,8 @@ public data class McpServerSettingsState(
     public val authentication: McpAuthenticationState,
     public val status: McpServerSettingsStatus,
     public val headerNames: List<String> = emptyList(),
-    public val environmentNames: List<String> = emptyList(),
     public val oauth: McpOAuthSummary? = null,
     public val streamableHttpUrl: String? = null,
-    public val stdioCommand: String? = null,
-    public val stdioArguments: List<String> = emptyList(),
-    public val stdioWorkingDirectory: PlatformPath? = null,
     public val description: String = "",
     public val stdioEnvironmentId: String? = null,
 ) {

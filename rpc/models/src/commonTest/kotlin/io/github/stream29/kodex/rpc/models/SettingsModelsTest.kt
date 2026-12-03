@@ -12,7 +12,6 @@ import io.github.stream29.kodex.mcp.contract.McpOAuthClient
 import io.github.stream29.kodex.mcp.contract.McpOAuthConfiguration
 import io.github.stream29.kodex.mcp.contract.McpSecret
 import io.github.stream29.kodex.mcp.contract.McpServerConfiguration
-import io.github.stream29.kodex.mcp.contract.PlatformPath
 import io.github.stream29.kodex.utils.shellclient.Shell
 import io.github.stream29.kodex.utils.shellclient.ShellType
 import kotlinx.io.files.Path
@@ -51,10 +50,8 @@ val settingsModelsTest by testSuite {
                     ),
                 ),
                 "test-stdio" to McpServerConfiguration.Stdio(
-                    command = "test-command",
+                    command = "cd '/test/mcp' && TEST_TOKEN='test-environment-secret' test-command",
                     environmentId = "test-environment",
-                    environment = mapOf("TEST_TOKEN" to McpSecret("test-environment-secret")),
-                    workingDirectory = PlatformPath("/test/mcp"),
                     description = "Stdio server",
                 ),
             ),

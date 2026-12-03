@@ -3,9 +3,13 @@ package io.github.stream29.kodex.mcp.stdio
 import io.github.stream29.kodex.mcp.contract.McpServerConfiguration
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.CoroutineRawSink
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.CoroutineRawSource
+import io.github.stream29.kodex.utils.osenvironment.requireUserHomeDirectory
 import io.github.stream29.kodex.utils.processclient.ProcessClient
 import io.github.stream29.kodex.utils.processclient.ProcessCommand
 import io.github.stream29.kodex.utils.processclient.ProcessSession
+import io.github.stream29.kodex.utils.shellclient.Shell
+import io.github.stream29.kodex.utils.shellclient.argumentsBeforeCommand
+import io.github.stream29.kodex.utils.shellclient.default
 import io.modelcontextprotocol.kotlin.sdk.client.CoroutineStdioSink
 import io.modelcontextprotocol.kotlin.sdk.client.CoroutineStdioSource
 import io.modelcontextprotocol.kotlin.sdk.client.StdioClientTransport
@@ -22,7 +26,7 @@ import kotlin.concurrent.atomics.ExperimentalAtomicApi
 import kotlin.time.Duration.Companion.seconds
 
 /**
- * Starts an MCP server over the real direct-process contract.
+ * Runs an MCP server's shell command with raw process pipes, not a terminal.
  *
  * The transport owns the returned raw session; closing it or its delegate
  * requests process termination exactly once. The process client retains its
@@ -36,13 +40,14 @@ import kotlin.time.Duration.Companion.seconds
  */
 internal suspend fun ProcessClient.openMcpStdioTransport(
     configuration: McpServerConfiguration.Stdio,
+    workingDirectory: Path? = null,
 ): Transport {
+    val shell = Shell.default
     val process = start(
         ProcessCommand(
-            executable = configuration.command,
-            arguments = configuration.args,
-            workingDirectory = Path(configuration.workingDirectory.value),
-            environment = configuration.environment.mapValues { (_, secret) -> secret.value },
+            executable = shell.path.toString(),
+            arguments = shell.type.argumentsBeforeCommand(login = false) + configuration.command,
+            workingDirectory = workingDirectory ?: requireUserHomeDirectory(),
         ),
     )
     return try {
@@ -51,6 +56,8 @@ internal suspend fun ProcessClient.openMcpStdioTransport(
                 input = ProcessCoroutineStdioSource(process.stdout),
                 output = ProcessCoroutineStdioSink(process.stdin),
                 error = ProcessCoroutineStdioSource(process.stderr),
+                // Shell diagnostics (including xtrace and parse errors) can quote the command.
+                classifyStderr = { StdioClientTransport.StderrSeverity.IGNORE },
             ),
             process = process,
         )

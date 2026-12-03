@@ -7,6 +7,7 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonObject
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 val mcpServerConfigurationTest by testSuite {
@@ -25,11 +26,8 @@ val mcpServerConfigurationTest by testSuite {
                 ),
             ),
             McpServerConfiguration.Stdio(
-                command = "example-mcp",
+                command = """Set-Location -LiteralPath 'C:\Work\..\Projects'; example-mcp --stdio""",
                 environmentId = "windows-dev",
-                args = listOf("--stdio"),
-                environment = mapOf("MCP_TOKEN" to McpSecret("test")),
-                workingDirectory = PlatformPath("""C:\Work\..\Projects"""),
                 description = "Local docs",
             ),
         )
@@ -45,16 +43,24 @@ val mcpServerConfigurationTest by testSuite {
         }
     }
 
-    test("stdio settings require a non-blank environment id and preserve opaque paths") {
+    test("stdio settings require a non-blank environment id and serialize but never render the shell command") {
         val serializer = McpServerConfiguration.serializer()
-        val path = """\\host\share\project"""
-        val value = McpServerConfiguration.Stdio("example-mcp", "windows-dev", workingDirectory = PlatformPath(path))
+        val command = """ ${'$'}env:MCP_TOKEN='fixture-secret'; & '\\host\share\example mcp.exe' --stdio """
+        val value = McpServerConfiguration.Stdio(command, "windows-dev")
         val wire = Json.encodeToJsonElement(serializer, value).jsonObject
+        assertEquals(setOf("type", "environment_id", "command"), wire.keys)
         assertEquals(JsonPrimitive("windows-dev"), wire["environment_id"])
-        assertEquals(JsonPrimitive(path), wire["working_directory"])
+        assertEquals(JsonPrimitive(command), wire["command"])
+        assertEquals(value, Json.decodeFromJsonElement(serializer, wire))
+        assertFalse("fixture-secret" in value.toString())
+        assertFalse("fixture-secret" in McpStdioDraft(command, "windows-dev").toString())
+        for (separator in listOf('\r', '\n', '\u0000')) {
+            val failure = assertFailsWith<IllegalArgumentException> { value.copy(command = "$command${separator}extra") }
+            assertFalse("fixture-secret" in failure.toString())
+        }
         val minimal = """{"type":"stdio","command":"example-mcp","environment_id":"dev"}"""
         val defaults = Json.decodeFromString<McpServerConfiguration>(minimal) as McpServerConfiguration.Stdio
-        assertEquals(PlatformPath("."), defaults.workingDirectory)
+        assertEquals(true, defaults.enabled)
         assertEquals("", defaults.description)
         assertFailsWith<SerializationException> {
             Json.decodeFromString<McpServerConfiguration>("""{"type":"stdio","command":"example-mcp"}""")

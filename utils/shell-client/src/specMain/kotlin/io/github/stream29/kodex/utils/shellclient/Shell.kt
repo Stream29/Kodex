@@ -55,6 +55,14 @@ public enum class ShellType {
     Cmd,
 }
 
+/** Options to pass immediately before a single shell command string. */
+public fun ShellType.argumentsBeforeCommand(login: Boolean): List<String> =
+    when (this) {
+        ShellType.Sh, ShellType.Bash, ShellType.Zsh -> listOf(if (login) "-lc" else "-c")
+        ShellType.PowerShell -> if (login) listOf("-Command") else listOf("-NoLogo", "-NoProfile", "-Command")
+        ShellType.Cmd -> listOf("/d", "/s", "/c")
+    }
+
 /** Recognizes command-line syntax from a path, without querying the host filesystem. */
 public fun String.shellTypeOrNull(): ShellType? {
     val fileName = substringAfterLast('/').substringAfterLast('\\')

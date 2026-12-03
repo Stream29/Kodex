@@ -13,19 +13,21 @@ kotlin {
         named("specMain").dependencies {
             api(project(":mcp-contract"))
             api(libs.kotlinx.coroutines.core)
+            api(libs.kotlinx.io.core)
         }
         commonMain.dependencies {
             implementation(project(":utils-coroutines"))
             implementation(project(":utils-ktor-client-ext"))
             implementation(project(":utils-logging-backend-scope"))
+            implementation(project(":utils-os-environment"))
             implementation(project(":utils-process-client"))
             implementation(project(":utils-read-write-mutex"))
+            implementation(project(":utils-shell-client-system"))
             implementation(libs.mcp.kotlin.sdk.client)
             implementation(libs.ktor.client.core)
             implementation(libs.ktor.sse)
             implementation(libs.ktor.utils)
             implementation(libs.kotlin.logging)
-            implementation(libs.kotlinx.io.core)
             implementation(libs.kotlinx.schema.json)
             implementation(libs.kotlinx.serialization.json)
         }

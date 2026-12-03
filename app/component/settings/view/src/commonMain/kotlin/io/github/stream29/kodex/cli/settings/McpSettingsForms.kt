@@ -31,19 +31,6 @@ public actual fun McpEditorContent(
                     onDraftChange { it.copy(transport = kind) }
                 } }, enabled = true, supportingText = null,
             )
-            renderer.TextField(
-                editor.token,
-                if (transport == McpTransportKind.StreamableHttp) "URL" else "Command",
-                if (transport == McpTransportKind.StreamableHttp) draft.httpUrl else draft.command,
-                autoFocus = false,
-            ) { value ->
-                onDraftChange { current ->
-                    if (transport == McpTransportKind.StreamableHttp) current.copy(httpUrl = value) else current.copy(command = value)
-                }
-            }
-            renderer.TextField(editor.token, "Description", draft.description, autoFocus = false) { value ->
-                onDraftChange { it.copy(description = value) }
-            }
             if (transport == McpTransportKind.Stdio) {
                 val options = environments.filter { it.status != EnvironmentStatus.Revoked }.map { environment ->
                     val id = environment.environmentId.value
@@ -63,16 +50,21 @@ public actual fun McpEditorContent(
                     enabled = options.isNotEmpty(),
                     supportingText = if (options.isEmpty()) "No registered environments are available." else null,
                 )
-                renderer.TextField(editor.token, "Arguments (space separated)", draft.arguments, autoFocus = false) { value ->
-                    onDraftChange { it.copy(arguments = value) }
+            }
+            renderer.TextField(
+                editor.token,
+                if (transport == McpTransportKind.Stdio) "Command (shell)" else "URL",
+                if (transport == McpTransportKind.Stdio) draft.command else draft.httpUrl,
+                autoFocus = false,
+            ) { value ->
+                onDraftChange { current ->
+                    if (transport == McpTransportKind.Stdio) current.copy(command = value) else current.copy(httpUrl = value)
                 }
-                renderer.TextField(editor.token, "Working directory", draft.workingDirectory, autoFocus = false) { value ->
-                    onDraftChange { it.copy(workingDirectory = value) }
-                }
-                renderer.TextField(editor.token, "Environment (KEY=value; use <keep> for stored values)", draft.environment, autoFocus = false) { value ->
-                    onDraftChange { it.copy(environment = value) }
-                }
-            } else {
+            }
+            renderer.TextField(editor.token, "Description", draft.description, autoFocus = false) { value ->
+                onDraftChange { it.copy(description = value) }
+            }
+            if (transport == McpTransportKind.StreamableHttp) {
                 renderer.TextField(editor.token, "Headers (KEY=value; use <keep> for stored values)", draft.headers, autoFocus = false) { value ->
                     onDraftChange { it.copy(headers = value) }
                 }
@@ -131,11 +123,7 @@ public actual fun McpDetailsContent(
         }
         server.streamableHttpUrl?.let { Detail("URL", it) }
         server.stdioEnvironmentId?.let { Detail("Target environment", it) }
-        server.stdioCommand?.let { Detail("Command", it) }
-        if (server.stdioArguments.isNotEmpty()) Detail("Arguments", server.stdioArguments.joinToString(" "))
-        server.stdioWorkingDirectory?.let { Detail("Working directory", it.value) }
         if (server.headerNames.isNotEmpty()) Detail("Headers", "${server.headerNames.joinToString()} (values hidden)")
-        if (server.environmentNames.isNotEmpty()) Detail("Environment", "${server.environmentNames.joinToString()} (values hidden)")
         server.oauth?.let { oauth ->
             Detail("OAuth client", oauth.clientId ?: "Dynamic registration pending")
             Detail("OAuth client secret", if (oauth.hasClientSecret) "Configured" else "None")

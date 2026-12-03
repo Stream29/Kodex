@@ -27,7 +27,7 @@ import kotlin.test.assertTrue
 
 @OptIn(ExperimentalCoroutinesApi::class)
 val mcpManagerImplTest by testSuite {
-    test("servers state redacts secrets and exposes sorted secret names and OAuth summary") {
+    test("servers state omits stdio commands and exposes sorted HTTP header names and OAuth summary") {
         val initialized = initializedOAuth()
         val store = TestMcpConfigurationStore(
             mapOf(
@@ -40,12 +40,8 @@ val mcpManagerImplTest by testSuite {
                     oauth = initialized,
                 ),
                 "beta" to McpServerConfiguration.Stdio(
-                    command = "stdio-mcp",
+                    command = "A_TOKEN=fixture-inline-secret stdio-mcp",
                     environmentId = "dev",
-                    environment = mapOf(
-                        "Z_TOKEN" to McpSecret("env-z"),
-                        "A_TOKEN" to McpSecret("env-a"),
-                    ),
                 ),
             ),
         )
@@ -61,8 +57,8 @@ val mcpManagerImplTest by testSuite {
         assertFalse("trace-secret" in snapshotText)
         assertFalse("access-token" in snapshotText)
         assertFalse("client-secret" in snapshotText)
-        assertFalse("env-a" in snapshotText)
-        assertFalse("env-z" in snapshotText)
+        assertFalse("fixture-inline-secret" in snapshotText)
+        assertFalse("stdio-mcp" in snapshotText)
 
         val alpha = manager.servers.value.single { it.serverName == "alpha" }
         assertEquals(listOf("Authorization", "X-Trace"), alpha.headerNames)
@@ -70,7 +66,7 @@ val mcpManagerImplTest by testSuite {
         assertEquals(true, alpha.oauth?.hasClientSecret)
 
         val beta = manager.servers.value.single { it.serverName == "beta" }
-        assertEquals(listOf("A_TOKEN", "Z_TOKEN"), beta.environmentNames)
+        assertEquals("dev", beta.stdioEnvironmentId)
         assertEquals(McpAuthenticationState.NotConfigured, beta.authentication)
         manager.close()
     }

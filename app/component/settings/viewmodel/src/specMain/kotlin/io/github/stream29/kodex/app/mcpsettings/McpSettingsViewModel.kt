@@ -12,7 +12,8 @@ import kotlinx.coroutines.flow.StateFlow
 
 /**
  * Exact editor-opening baseline capability. Raw configuration and credentials stay private.
- * initialDraft contains Keep markers, NEVER persisted secret values; null draft denotes Add.
+ * initialDraft contains Keep markers for HTTP credentials and the full Operator-only stdio command;
+ * null draft denotes Add.
  * Save renames from originalName with the existing field-conflict/CAS and OAuth identity rules.
  * It cannot replace its baseline with the latest same-name configuration.
  */
@@ -98,7 +99,8 @@ public class McpDialogToken
 /**
  * VM business draft, including temporarily invalid text and transport-specific inactive fields.
  * <keep> in secret entries/client-secret represents Keep; removing an entry/blank client-secret
- * represents Remove; other entered text represents Replace. No stored secret is copied here.
+ * represents Remove; other entered text represents Replace. The stdio command is copied as-is
+ * from Operator settings and is only shown in the editor.
  * Renderer only buffers cursor/undo/widget input and synchronizes every text edit into this value.
  */
 public data class McpEditorDraft(
@@ -107,10 +109,7 @@ public data class McpEditorDraft(
     public val transport: McpTransportKind = McpTransportKind.StreamableHttp,
     public val httpUrl: String = "",
     public val command: String = "",
-    public val arguments: String = "",
     public val headers: String = "",
-    public val environment: String = "",
-    public val workingDirectory: String = ".",
     public val oauthEnabled: Boolean = false,
     public val oauthClientId: String = "",
     public val oauthClientSecret: String = "",
@@ -121,7 +120,9 @@ public data class McpEditorDraft(
     public val oauthScopes: String = "",
     public val stdioEnvironmentId: String? = null,
     public val description: String = "",
-)
+) {
+    override fun toString(): String = "McpEditorDraft(name=$name, transport=$transport, fields=<redacted>)"
+}
 
 /**
  * Renderer: Hidden draws nothing; Details shows latest exact-name sanitized row and runtime

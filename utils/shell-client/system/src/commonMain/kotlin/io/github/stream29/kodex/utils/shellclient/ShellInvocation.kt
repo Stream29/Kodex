@@ -1,16 +1,5 @@
 package io.github.stream29.kodex.utils.shellclient
 
-internal fun ShellType.argumentsBeforeCommand(login: Boolean): List<String> =
-    when (this) {
-        ShellType.Sh, ShellType.Bash, ShellType.Zsh -> listOf(if (login) "-lc" else "-c")
-        ShellType.PowerShell -> buildList {
-            if (!login) add("-NoProfile")
-            add("-Command")
-        }
-
-        ShellType.Cmd -> listOf("/d", "/s", "/c")
-    }
-
 internal enum class ShellHostPlatform {
     Windows,
     Macos,

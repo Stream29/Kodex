@@ -295,10 +295,6 @@ private fun mergeConfiguredMcpServers(
                         authentication = McpAuthenticationState.NotConfigured,
                         connection = if (config.enabled) existing?.connection ?: McpClientState.Connecting else null,
                         toolCount = if (config.enabled) existing?.toolCount ?: 0 else 0,
-                        environmentNames = config.environment.keys.distinct().sorted(),
-                        stdioCommand = config.command,
-                        stdioArguments = config.args,
-                        stdioWorkingDirectory = config.workingDirectory,
                         description = config.description,
                         stdioEnvironmentId = config.environmentId,
                     )

@@ -27,8 +27,6 @@ public actual fun validateMcpConfigurationUpdate(
         if (configuration == current[name]) return@forEach
         when (configuration) {
             is McpServerConfiguration.Stdio -> {
-                require(configuration.command.isNotBlank()) { "An MCP stdio command must not be blank." }
-                validateNames(configuration.environment.keys, "environment")
                 val previous = current[name] as? McpServerConfiguration.Stdio
                 if (previous?.environmentId != configuration.environmentId) {
                     validateStdioEnvironment(configuration.environmentId)

@@ -11,7 +11,6 @@ import io.github.stream29.kodex.mcp.contract.McpSecret
 import io.github.stream29.kodex.mcp.contract.McpServerConfiguration
 import io.github.stream29.kodex.mcp.contract.McpService
 import io.github.stream29.kodex.mcp.contract.McpSettings
-import io.github.stream29.kodex.mcp.contract.PlatformPath
 import io.github.stream29.kodex.mcp.stdio.openMcpStdioTransport
 import io.github.stream29.kodex.mcp.streamablehttp.McpStreamableHttpClient
 import io.github.stream29.kodex.mcp.streamablehttp.openMcpStreamableHttpTransport
@@ -35,6 +34,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.io.files.Path
 import kotlin.coroutines.CoroutineContext
 import kotlin.time.Clock
 
@@ -52,6 +52,7 @@ public actual class McpServiceImpl internal constructor(
     private val tokenRefresher: McpOAuthTokenRefresher?,
     private val httpClient: HttpClient = scope.McpStreamableHttpClient(),
     private val processClient: ProcessClient = scope.ProcessClient(),
+    private val stdioWorkingDirectoryOverride: Path? = null,
 ) : McpService, CoroutineScope by scope {
     actual override val coroutineContext: CoroutineContext
         get() = scope.coroutineContext
@@ -202,7 +203,7 @@ public actual class McpServiceImpl internal constructor(
             is McpServerConfiguration.StreamableHttp ->
                 requireNotNull(serverHttpClient).openMcpStreamableHttpTransport(this)
 
-            is McpServerConfiguration.Stdio -> processClient.openMcpStdioTransport(this)
+            is McpServerConfiguration.Stdio -> processClient.openMcpStdioTransport(this, stdioWorkingDirectoryOverride)
         }
 
     private suspend fun authorizationToken(
@@ -316,6 +317,7 @@ public actual fun CoroutineScope.McpServiceImpl(
     settings: StateFlow<McpSettings>,
     configurationStore: McpConfigurationStore?,
     tokenRefresher: McpOAuthTokenRefresher?,
+    stdioWorkingDirectoryOverride: Path?,
 ): McpServiceImpl {
     val trimmedNames = settings.value.mcpServers.keys.map(String::trim)
     require(trimmedNames.none(String::isEmpty)) { "An MCP server name must not be blank." }
@@ -327,6 +329,7 @@ public actual fun CoroutineScope.McpServiceImpl(
             settings = settings,
             configurationStore = configurationStore,
             tokenRefresher = tokenRefresher,
+            stdioWorkingDirectoryOverride = stdioWorkingDirectoryOverride,
         )
     }
 }
@@ -353,17 +356,16 @@ private data class McpReconciliation(
 private sealed interface McpConnectionIdentity {
     data class StreamableHttp(
         val url: String,
-        val headers: Map<String, io.github.stream29.kodex.mcp.contract.McpSecret>,
+        val headers: Map<String, McpSecret>,
         val oauth: OAuth?,
     ) : McpConnectionIdentity
 
     data class Stdio(
         val environmentId: String,
         val command: String,
-        val args: List<String>,
-        val environment: Map<String, McpSecret>,
-        val workingDirectory: PlatformPath,
-    ) : McpConnectionIdentity
+    ) : McpConnectionIdentity {
+        override fun toString(): String = "Stdio(environmentId=$environmentId, command=<redacted>)"
+    }
 
     data class OAuth(
         val client: io.github.stream29.kodex.mcp.contract.McpOAuthClient,
@@ -379,9 +381,7 @@ private sealed interface McpConnectionIdentity {
 
 private fun McpServerConfiguration.connectionIdentity(): McpConnectionIdentity =
     when (this) {
-        is McpServerConfiguration.Stdio -> McpConnectionIdentity.Stdio(
-            environmentId, command, args, environment, workingDirectory,
-        )
+        is McpServerConfiguration.Stdio -> McpConnectionIdentity.Stdio(environmentId, command)
         is McpServerConfiguration.StreamableHttp -> McpConnectionIdentity.StreamableHttp(
             url = url,
             headers = headers,

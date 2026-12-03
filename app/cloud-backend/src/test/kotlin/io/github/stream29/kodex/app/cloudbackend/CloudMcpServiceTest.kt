@@ -20,9 +20,7 @@ import io.github.stream29.kodex.mcp.contract.McpConfigurationStore
 import io.github.stream29.kodex.mcp.contract.McpOAuthClient
 import io.github.stream29.kodex.mcp.contract.McpOAuthConfiguration
 import io.github.stream29.kodex.mcp.contract.McpOAuthTokenRefresher
-import io.github.stream29.kodex.mcp.contract.McpSecret
 import io.github.stream29.kodex.mcp.contract.McpServerConfiguration
-import io.github.stream29.kodex.mcp.contract.PlatformPath
 import io.github.stream29.kodex.openai.CallToolResult
 import io.github.stream29.kodex.rpc.models.MaxMediaPayloadBytes
 import io.github.stream29.kodex.rpc.server.defaultBackendSettings
@@ -95,8 +93,7 @@ val cloudMcpServiceTest by testSuite(compartment = { TestCompartment.RealTime })
         assertTrue(envC.nextSync().servers.isEmpty())
 
         val target = StdioMcpTarget("a", StdioMcpSpec(
-            command = "mcp-server", args = listOf("--test"), environment = mapOf("SECRET" to McpSecret("example")),
-            workingDirectory = PlatformPath("C:\\MCP\\test"),
+            command = "cd '/fixture path' && SECRET=example mcp-server --test",
         ))
         control.update(mapOf("one" to target, "two" to target.copy(environmentId = "b")))
         val sync = envA.nextSync()

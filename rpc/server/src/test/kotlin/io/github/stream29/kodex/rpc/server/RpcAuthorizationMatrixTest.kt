@@ -30,7 +30,6 @@ import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputQuestion
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 import io.github.stream29.kodex.utils.rpcexception.BackendLocalCredentialRequired
 import kotlinx.coroutines.flow.first
-import io.github.stream29.kodex.mcp.contract.PlatformPath
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertNull
@@ -72,7 +71,6 @@ val rpcAuthorizationMatrixTest by testSuite(compartment = { TestCompartment.Real
             connection = McpClientState.Failed(McpClientFailureReason.Transport),
             toolCount = 2,
             headerNames = listOf("Authorization"),
-            environmentNames = listOf("API_KEY"),
             oauth = McpOAuthSummary(
                 clientId = "cid",
                 hasClientSecret = true,
@@ -83,9 +81,6 @@ val rpcAuthorizationMatrixTest by testSuite(compartment = { TestCompartment.Real
                 scopes = listOf("read"),
             ),
             streamableHttpUrl = "https://internal.secret/mcp",
-            stdioCommand = "/usr/bin/secret-mcp",
-            stdioArguments = listOf("--api-key", "secret"),
-            stdioWorkingDirectory = PlatformPath("/secret/dir"),
         ).redactForAgentCli()
 
         assertEquals("demo", redacted.serverName)
@@ -93,12 +88,8 @@ val rpcAuthorizationMatrixTest by testSuite(compartment = { TestCompartment.Real
         assertEquals(McpAuthenticationState.Failed("Authentication failed"), redacted.authentication)
         assertEquals(McpClientState.Failed(McpClientFailureReason.Transport), redacted.connection)
         assertTrue(redacted.headerNames.isEmpty())
-        assertTrue(redacted.environmentNames.isEmpty())
         assertNull(redacted.oauth)
         assertNull(redacted.streamableHttpUrl)
-        assertNull(redacted.stdioCommand)
-        assertTrue(redacted.stdioArguments.isEmpty())
-        assertNull(redacted.stdioWorkingDirectory)
 
         withServices { services, _ ->
             val caller = RpcCallerIdentity.AgentCli(

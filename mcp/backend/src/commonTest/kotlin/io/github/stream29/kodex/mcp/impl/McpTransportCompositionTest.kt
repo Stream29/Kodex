@@ -6,11 +6,14 @@ import io.github.stream29.kodex.mcp.contract.McpClientState
 import io.github.stream29.kodex.mcp.contract.McpSecret
 import io.github.stream29.kodex.mcp.contract.McpServerConfiguration
 import io.github.stream29.kodex.mcp.contract.McpSettings
-import io.github.stream29.kodex.mcp.contract.PlatformPath
+import io.github.stream29.kodex.utils.osenvironment.requireUserHomeDirectory
 import io.github.stream29.kodex.utils.processclient.ProcessClient
 import io.github.stream29.kodex.utils.processclient.ProcessCommand
 import io.github.stream29.kodex.utils.processclient.ProcessException
 import io.github.stream29.kodex.utils.processclient.ProcessSession
+import io.github.stream29.kodex.utils.shellclient.Shell
+import io.github.stream29.kodex.utils.shellclient.argumentsBeforeCommand
+import io.github.stream29.kodex.utils.shellclient.default
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.mock.MockEngine
 import io.ktor.client.plugins.sse.SSE
@@ -23,12 +26,12 @@ import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withTimeout
-import kotlinx.io.files.Path
 import kotlin.coroutines.CoroutineContext
 import kotlin.coroutines.EmptyCoroutineContext
 import kotlin.test.assertEquals
 import kotlin.test.assertIs
 import kotlin.test.assertNotSame
+import kotlin.test.assertNull
 import kotlin.time.Duration.Companion.seconds
 
 val mcpTransportCompositionTest by testSuite(compartment = { TestCompartment.RealTime }) {
@@ -39,7 +42,7 @@ val mcpTransportCompositionTest by testSuite(compartment = { TestCompartment.Rea
             override val coroutineContext: CoroutineContext = EmptyCoroutineContext
             override suspend fun start(command: ProcessCommand): ProcessSession {
                 captured.complete(command)
-                throw ProcessException("sentinel-stdio-start")
+                throw ProcessException("Cannot start with ${command.arguments.last()}")
             }
             override fun close() {
                 closes++
@@ -51,10 +54,7 @@ val mcpTransportCompositionTest by testSuite(compartment = { TestCompartment.Rea
         val owner = Job()
         val configuration = McpServerConfiguration.Stdio(
             environmentId = "dev",
-            command = "sentinel-stdio",
-            args = listOf("literal-arg"),
-            workingDirectory = PlatformPath("/sentinel/cwd"),
-            environment = mapOf("SENTINEL" to McpSecret("secret-value")),
+            command = "SENTINEL=secret-value sentinel-stdio 'literal arg'",
         )
         val settings = MutableStateFlow(transportSettings(configuration))
         val service = McpServiceImpl(
@@ -66,10 +66,11 @@ val mcpTransportCompositionTest by testSuite(compartment = { TestCompartment.Rea
             httpClient = httpClient,
         )
         try {
+            val shell = Shell.default
             assertEquals(
                 ProcessCommand(
-                    "sentinel-stdio", listOf("literal-arg"),
-                    Path("/sentinel/cwd"), mapOf("SENTINEL" to "secret-value"),
+                    shell.path.toString(), shell.type.argumentsBeforeCommand(login = false) + configuration.command,
+                    requireUserHomeDirectory(),
                 ),
                 withTimeout(5.seconds) { captured.await() },
             )
@@ -77,6 +78,7 @@ val mcpTransportCompositionTest by testSuite(compartment = { TestCompartment.Rea
             assertIs<McpClientState.Failed>(
                 withTimeout(5.seconds) { client.state.first { it is McpClientState.Failed } },
             )
+            assertNull(assertIs<McpClientImpl>(client).diagnosticCause(ProcessException(configuration.command)))
             settings.value = transportSettings(configuration.copy(environmentId = "other-dev"))
             val rebound = withTimeout(5.seconds) {
                 service.clients.first { it["sentinel"] != null && it["sentinel"] !== client }.getValue("sentinel")

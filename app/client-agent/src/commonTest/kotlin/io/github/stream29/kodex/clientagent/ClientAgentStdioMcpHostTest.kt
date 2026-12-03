@@ -10,8 +10,6 @@ import io.github.stream29.kodex.env.protocol.ExecutionCallId
 import io.github.stream29.kodex.env.protocol.OsPlatform
 import io.github.stream29.kodex.env.protocol.StdioMcpSpec
 import io.github.stream29.kodex.mcp.contract.McpClientState
-import io.github.stream29.kodex.mcp.contract.McpSecret
-import io.github.stream29.kodex.mcp.contract.PlatformPath
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSystem
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.delay
@@ -32,34 +30,6 @@ import kotlin.test.assertTrue
 
 class ClientAgentStdioMcpHostTest {
     @Test
-    fun stdioPathsResolveOnTheTargetWithHomeAsTheDotDefault(): Unit = runBlocking {
-        val root = createTempTestDirectory("mcp-paths")
-        try {
-            val home = Path(root, "home")
-            val workspace = Path(root, "workspace")
-            val homeChild = Path(home, "child")
-            val workspaceChild = Path(workspace, "child")
-            SystemCoroutineFileSystem.createDirectories(homeChild)
-            SystemCoroutineFileSystem.createDirectories(workspaceChild)
-            val resolver = ClientAgentPathResolver(
-                osPlatform = currentOsPlatform(),
-                fileSystem = SystemCoroutineFileSystem,
-                userHomeOverride = home,
-                defaultWorkingDirectory = workspace,
-            )
-            for (input in listOf(".", "", " \t", "~")) {
-                assertEquals(PlatformPath(home.toString()), resolver.resolveMcpWorkingDirectory(PlatformPath(input)))
-            }
-            for (input in listOf("~/child", "~\\child", homeChild.toString())) {
-                assertEquals(PlatformPath(homeChild.toString()), resolver.resolveMcpWorkingDirectory(PlatformPath(input)))
-            }
-            assertEquals(PlatformPath(workspaceChild.toString()), resolver.resolveMcpWorkingDirectory(PlatformPath("child")))
-        } finally {
-            deleteRecursively(root)
-        }
-    }
-
-    @Test
     fun currentRevisionsPublishTheirOwnCatalogAndRetireChangedOrRemovedServers(): Unit = runBlocking {
         if (currentOsPlatform() != OsPlatform.Linux) return@runBlocking
         withFixture {
@@ -70,6 +40,7 @@ class ClientAgentStdioMcpHostTest {
             val initial = healthy(first.generation, 5)
             assertEquals(McpClientState.Connecting, initial.servers.getValue("slow").state)
             assertEquals("original", initial.servers.getValue("echo").tools.single().description)
+            assertEquals("${Path(root, "home")}:ephemeral fixture value", probe("initial-cwd"))
             val originalPid = marker("pid.original")
             val slowPid = marker("pid.slow")
 
@@ -95,14 +66,12 @@ class ClientAgentStdioMcpHostTest {
             assertNotEquals(originalPid, reconnectedPid)
 
             // Equal revisions are allowed; a different spec still needs a fresh client and catalog.
-            sync(first.generation, 6, mapOf("echo" to spec("replacement", PlatformPath("~/child"))))
+            sync(first.generation, 6, mapOf("echo" to spec("replacement", changeDirectory = "cd 'child with space' && ")))
             val replacement = healthy(first.generation, 6, afterCatalog = reconnected.servers.getValue("echo").catalogGeneration)
             assertEquals("replacement", replacement.servers.getValue("echo").tools.single().description)
             assertGone(reconnectedPid)
-            val result = assertIs<EnvironmentCallOutcome.Succeeded>(dispatch("call", toolCall())).result
-            val content = assertIs<EnvironmentOperationResult.McpCallToolOutput>(result).result.content.single()
-            assertEquals("${Path(root, "home", "child")}:ephemeral-fixture-value", content.jsonObject["text"]!!.jsonPrimitive.content)
-            assertFalse(replacement.toString().contains("ephemeral-fixture-value"))
+            assertEquals("${Path(root, "home", "child with space")}:ephemeral fixture value", probe("replacement-cwd"))
+            assertFalse(replacement.toString().contains("ephemeral fixture value"))
 
             val replacementPid = marker("pid.replacement")
             sync(first.generation, 7, emptyMap())
@@ -169,7 +138,7 @@ private suspend fun CoroutineScope.withFixture(block: suspend McpFixture.() -> U
     val backend = MockBackendWsServer()
     try {
         val home = Path(root, "home")
-        SystemCoroutineFileSystem.createDirectories(Path(home, "child"))
+        SystemCoroutineFileSystem.createDirectories(Path(home, "child with space"))
         SystemCoroutineFileSystem.writeString(Path(root, "stdio-fixture.sh"), StdioFixtureScript)
         val env = EnvironmentId("stdio-mcp-test")
         val executor = DefaultClientAgentExecutor(userHomeOverride = home, defaultWorkingDirectory = root)
@@ -206,12 +175,17 @@ private class McpFixture(
     val backend: MockBackendWsServer,
     val daemon: ClientAgentDaemon,
 ) {
-    fun spec(label: String, path: PlatformPath = PlatformPath("."), mode: String = "normal") = StdioMcpSpec(
-        command = "/bin/sh",
-        args = listOf(Path(root, "stdio-fixture.sh").toString(), root.toString(), label, mode),
-        environment = mapOf("TEST_MCP_VALUE" to McpSecret("ephemeral-fixture-value")),
-        workingDirectory = path,
-    )
+    fun spec(label: String, changeDirectory: String = "", mode: String = "normal"): StdioMcpSpec {
+        val args = listOf(Path(root, "stdio-fixture.sh").toString(), root.toString(), label, mode)
+            .joinToString(" ") { "'${it.replace("'", "'\\''")}'" }
+        return StdioMcpSpec("${changeDirectory}export TEST_MCP_VALUE='ephemeral fixture value'; exec /bin/sh $args")
+    }
+
+    suspend fun probe(id: String): String {
+        val result = assertIs<EnvironmentCallOutcome.Succeeded>(dispatch(id, toolCall())).result
+        val content = assertIs<EnvironmentOperationResult.McpCallToolOutput>(result).result.content.single()
+        return content.jsonObject.getValue("text").jsonPrimitive.content
+    }
 
     suspend fun sync(generation: ConnectionGeneration, revision: Long, specs: Map<String, StdioMcpSpec>) {
         backend.sendFrame(env, EnvironmentControlFrame.McpStdioConfigSync(generation, revision, specs))

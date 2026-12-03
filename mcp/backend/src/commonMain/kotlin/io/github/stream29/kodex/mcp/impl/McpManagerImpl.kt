@@ -275,24 +275,12 @@ public actual class McpManagerImpl internal constructor(
                     headerNames = (
                         configuration as? McpServerConfiguration.StreamableHttp
                         )?.headers?.keys?.sorted().orEmpty(),
-                    environmentNames = (
-                        configuration as? McpServerConfiguration.Stdio
-                        )?.environment?.keys?.sorted().orEmpty(),
                     oauth = (
                         configuration as? McpServerConfiguration.StreamableHttp
                         )?.oauth?.toSummary(),
                     streamableHttpUrl = (
                         configuration as? McpServerConfiguration.StreamableHttp
                         )?.url,
-                    stdioCommand = (
-                        configuration as? McpServerConfiguration.Stdio
-                        )?.command,
-                    stdioArguments = (
-                        configuration as? McpServerConfiguration.Stdio
-                        )?.args.orEmpty(),
-                    stdioWorkingDirectory = (
-                        configuration as? McpServerConfiguration.Stdio
-                        )?.workingDirectory,
                     description = configuration.description,
                     stdioEnvironmentId = (configuration as? McpServerConfiguration.Stdio)?.environmentId,
                 )

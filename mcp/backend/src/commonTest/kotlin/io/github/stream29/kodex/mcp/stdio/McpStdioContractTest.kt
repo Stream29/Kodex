@@ -2,15 +2,16 @@ package io.github.stream29.kodex.mcp.stdio
 
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
-import io.github.stream29.kodex.mcp.contract.McpSecret
 import io.github.stream29.kodex.mcp.contract.McpServerConfiguration
-import io.github.stream29.kodex.mcp.contract.PlatformPath
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.CoroutineRawSink
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.CoroutineRawSource
 import io.github.stream29.kodex.utils.processclient.ProcessClient
 import io.github.stream29.kodex.utils.processclient.ProcessCommand
 import io.github.stream29.kodex.utils.processclient.ProcessException
 import io.github.stream29.kodex.utils.processclient.ProcessSession
+import io.github.stream29.kodex.utils.shellclient.Shell
+import io.github.stream29.kodex.utils.shellclient.argumentsBeforeCommand
+import io.github.stream29.kodex.utils.shellclient.default
 import io.modelcontextprotocol.kotlin.sdk.types.JSONRPCNotification
 import kotlinx.coroutines.*
 import kotlinx.io.Buffer
@@ -38,25 +39,14 @@ val mcpStdioContractTest by testSuite(compartment = { TestCompartment.RealTime }
             }
             override fun close(): Unit = error("Transport must not close the process client.")
         }
-        val transport = client.openMcpStdioTransport(
-            McpServerConfiguration.Stdio(
-                command = "sentinel-executable",
-                environmentId = "dev",
-                args = listOf("literal", "$(not-a-shell)"),
-                workingDirectory = PlatformPath("/sentinel/cwd"),
-                environment = mapOf("SENTINEL" to McpSecret("value")),
-            ),
-        )
+        val command = "cd 'some path' && SENTINEL=value sentinel-executable 'literal arg'"
+        val directory = Path("/sentinel/cwd")
+        val transport = client.openMcpStdioTransport(McpServerConfiguration.Stdio(command, "dev"), directory)
         var closeCallbacks = 0
         transport.onClose { closeCallbacks++ }
         try {
-            assertEquals(
-                ProcessCommand(
-                    "sentinel-executable", listOf("literal", "$(not-a-shell)"),
-                    Path("/sentinel/cwd"), mapOf("SENTINEL" to "value"),
-                ),
-                captured,
-            )
+            val shell = Shell.default
+            assertEquals(ProcessCommand(shell.path.toString(), shell.type.argumentsBeforeCommand(false) + command, directory), captured)
             transport.start()
             transport.send(JSONRPCNotification(method = "sentinel/notification"))
             val frame = withTimeout(5.seconds) { session.written.await() }

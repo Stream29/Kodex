@@ -210,14 +210,12 @@ val offscreenMcpSettingsTest by testSuite {
             scene.clickDescription("Transport: HTTP")
             scene.awaitMcp { scene.hasDescription("Transport: stdio") }
             scene.clickDescription("Transport: stdio")
-            scene.awaitMcp { scene.hasText("Command") }
-            scene.editMcpField("Command", "mcp-offline")
-            scene.editMcpField("Arguments (space separated)", "--flag argument")
-            scene.editMcpField("Working directory", "/fixture")
+            scene.awaitMcp { scene.hasText("Command (shell)") }
+            scene.editMcpField("Command (shell)", "cd '/fixture' && mcp-offline --flag 'two words'")
             val draft = (child.state.value.dialog as McpSettingsDialog.Editing).draft
             assertEquals(" renamed-server ", draft.name)
             assertEquals("https://new.invalid/mcp", draft.httpUrl)
-            assertEquals("mcp-offline", draft.command)
+            assertEquals("cd '/fixture' && mcp-offline --flag 'two words'", draft.command)
             assertEquals("Search docs", draft.description)
             scene.scrollMcpDialog(-10_000f)
             scene.clickDescription("Transport: stdio")
@@ -237,7 +235,7 @@ val offscreenMcpSettingsTest by testSuite {
         } finally { scene.close() }
         assertFalse(child.state.value.closed)
     } }
-    test("stdio editor follows the live inventory and saves an offline target with its raw platform path") { mcpScene { ports, child ->
+    test("stdio editor follows the live inventory and saves a shell command for an offline target") { mcpScene { ports, child ->
         val offline = EnvironmentDescriptor(
             EnvironmentId("windows-dev"), "Windows workstation", OsPlatform.Windows, "dev",
             EnvironmentCapabilities(), EnvironmentStatus.Offline,
@@ -253,7 +251,7 @@ val offscreenMcpSettingsTest by testSuite {
         }
         val targetPrompt = "Target environment: Select an environment"
         val offlineLabel = "Target environment: Windows workstation (windows-dev) · Offline"
-        val path = """D:\docs\..\workspace"""
+        val command = """Set-Location -LiteralPath 'D:\docs\..\workspace'; doc-server --stdio"""
         try {
             scene.awaitMcp { scene.hasDescription(targetPrompt) }
             scene.clickDescription(targetPrompt)
@@ -264,13 +262,16 @@ val offscreenMcpSettingsTest by testSuite {
             scene.clickDescription(offlineLabel)
             scene.awaitMcp { assertIs<McpSettingsDialog.Editing>(child.state.value.dialog).draft.stdioEnvironmentId == "windows-dev" }
             scene.editMcpField("Description", "Local docs")
-            scene.editMcpField("Working directory", path)
+            scene.editMcpField("Command (shell)", command)
+            assertFalse(scene.hasText("Working directory"))
+            assertFalse(scene.hasText("Arguments (space separated)"))
+            assertFalse(scene.hasText("Environment (KEY=value; use <keep> for stored values)"))
             scene.showMcpText("Save")
             scene.click("Save")
             scene.awaitMcp { child.state.value.dialog == McpSettingsDialog.Hidden }
             val saved = assertIs<McpServerDraft.Stdio>(ports.saved.single())
             assertEquals("windows-dev", saved.configuration.environmentId)
-            assertEquals(PlatformPath(path), saved.configuration.workingDirectory)
+            assertEquals(command, saved.configuration.command)
             assertEquals("Local docs", saved.description)
         } finally { scene.close() }
     } }

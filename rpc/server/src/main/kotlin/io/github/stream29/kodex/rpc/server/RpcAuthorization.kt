@@ -218,12 +218,8 @@ internal fun McpManagedServerState.redactForAgentCli(): McpManagedServerState = 
         else -> authentication
     },
     headerNames = emptyList(),
-    environmentNames = emptyList(),
     oauth = null,
     streamableHttpUrl = null,
-    stdioCommand = null,
-    stdioArguments = emptyList(),
-    stdioWorkingDirectory = null,
 )
 
 private fun <T> deniedFlow(method: String): Flow<T> = flow {

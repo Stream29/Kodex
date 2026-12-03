@@ -1020,6 +1020,18 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                     awaitState(McpClientState.Healthy)
                     assertEquals(listOf(tool), global.listMcpTools())
 
+                    val described = configured.copy(
+                        mcpServers = configured.mcpServers + ("remote" to stdio.copy(description = "Updated description")),
+                    )
+                    assertTrue(global.compareAndSetSettings(configured, described))
+                    val summary = withTimeout(10.seconds) {
+                        global.getMcpServersFlow().first { rows ->
+                            rows.any { it.serverName == "remote" && it.description == "Updated description" }
+                        }.single { it.serverName == "remote" }
+                    }
+                    assertEquals("Updated description", summary.description)
+                    assertEquals(McpClientState.Healthy, summary.connection)
+
                     coroutineScope {
                         val arguments = buildJsonObject { put("value", "remote-result") }
                         val result = CallToolResult(content = emptyList(), structuredContent = arguments)
@@ -1042,10 +1054,10 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                         reconnect.await()
                     }
 
-                    val edited = configured.copy(mcpServers = configured.mcpServers + ("remote" to stdio.copy(command = "new-command")))
-                    assertTrue(global.compareAndSetSettings(configured, edited))
+                    val edited = described.copy(mcpServers = described.mcpServers + ("remote" to stdio.copy(command = "new-command")))
+                    assertTrue(global.compareAndSetSettings(described, edited))
                     val next = assertIs<EnvironmentControlFrame.McpStdioConfigSync>(socket.receiveNextNonHeartbeatFrame())
-                    assertTrue(next.revision > sync.revision)
+                    assertEquals(sync.revision + 1, next.revision, "Only the command change should trigger sync")
                     assertEquals("new-command", next.servers.getValue("remote").command)
                     socket.sendControlFrame(push)
                     awaitState(McpClientState.Initializing)

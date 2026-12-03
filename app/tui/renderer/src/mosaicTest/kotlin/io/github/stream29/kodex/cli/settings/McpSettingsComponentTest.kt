@@ -191,21 +191,28 @@ val mcpSettingsComponentTest by testSuite {
                 sendKeyEvent(KeyboardEvent(codepoint = KeyboardEvent.Down))
                 sendKeyEvent(KeyboardEvent(codepoint = 13))
                 val stdio = awaitMcpSnapshot("Transport [stdio]")
-                assertTrue("Arguments (space separated)" in stdio, stdio)
-                assertTrue("Working directory" in stdio, stdio)
+                assertTrue("Command (shell)" in stdio, stdio)
+                assertFalse("Arguments (space separated)" in stdio, stdio)
+                assertFalse("Working directory" in stdio, stdio)
+                assertFalse("Environment (KEY=value" in stdio, stdio)
                 assertTrue("Description" in stdio, stdio)
                 assertTrue("Target environment [Select an environment]" in stdio, stdio)
                 assertEquals(
                     McpTransportKind.Stdio,
                     (vm.state.value.dialog as McpSettingsDialog.Editing).draft.transport,
                 )
-                repeat(3) { sendKeyEvent(KeyboardEvent(codepoint = 9)) }
+                sendKeyEvent(KeyboardEvent(codepoint = 9))
                 sendKeyEvent(KeyboardEvent(codepoint = 13))
                 val menu = awaitMcpSnapshot("[offline-dev · Offline]")
                 assertFalse("revoked-dev" in menu, menu)
                 sendKeyEvent(KeyboardEvent(codepoint = 13))
                 awaitMcpSnapshot("Target environment [offline-dev · Offline]")
                 assertEquals("offline-dev", (vm.state.value.dialog as McpSettingsDialog.Editing).draft.stdioEnvironmentId)
+                sendKeyEvent(KeyboardEvent(codepoint = 9))
+                val command = "mcp-server --stdio"
+                for (char in command) sendKeyEvent(KeyboardEvent(codepoint = char.code))
+                awaitMcpSnapshot(command)
+                assertEquals(command, (vm.state.value.dialog as McpSettingsDialog.Editing).draft.command)
                 sendKeyEvent(KeyboardEvent(codepoint = 27))
                 awaitMcpSnapshot("MCP servers [Add]")
                 assertTrue(deps.saved.isEmpty())

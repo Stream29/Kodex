@@ -19,7 +19,6 @@ val mcpSharedModelsTest by testSuite {
         transport = McpTransportKind.Stdio,
         connection = McpClientState.Initializing,
         headerNames = emptyList(),
-        stdioWorkingDirectory = PlatformPath("""D:\Workspace"""),
         description = "Example description",
         stdioEnvironmentId = "dev",
     )

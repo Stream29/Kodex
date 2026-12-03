@@ -45,12 +45,8 @@ public data class McpManagedServerState(
     public val connection: McpClientState?,
     public val toolCount: Int,
     public val headerNames: List<String> = emptyList(),
-    public val environmentNames: List<String> = emptyList(),
     public val oauth: McpOAuthSummary? = null,
     public val streamableHttpUrl: String? = null,
-    public val stdioCommand: String? = null,
-    public val stdioArguments: List<String> = emptyList(),
-    public val stdioWorkingDirectory: PlatformPath? = null,
     public val description: String = "",
     public val stdioEnvironmentId: String? = null,
 ) {
@@ -62,9 +58,6 @@ public data class McpManagedServerState(
         }
         require(headerNames == headerNames.distinct().sorted()) {
             "MCP header names must be unique and sorted."
-        }
-        require(environmentNames == environmentNames.distinct().sorted()) {
-            "MCP environment names must be unique and sorted."
         }
     }
 }
@@ -103,10 +96,13 @@ public data class McpStreamableHttpDraft(
 public data class McpStdioDraft(
     public val command: String,
     public val environmentId: String,
-    public val args: List<String> = emptyList(),
-    public val environment: Map<String, McpSecretDraft> = emptyMap(),
-    public val workingDirectory: PlatformPath = PlatformPath("."),
-)
+) {
+    init {
+        validateStdioShellCommand(command)
+    }
+
+    override fun toString(): String = "McpStdioDraft(command=<redacted>, environmentId=$environmentId)"
+}
 
 /** OAuth client input; [clientSecret] follows preserve-or-replace edit semantics. */
 public data class McpOAuthDraft(

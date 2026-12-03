@@ -7,7 +7,6 @@ import io.github.stream29.kodex.mcp.contract.McpClientState
 import io.github.stream29.kodex.mcp.contract.McpManagedServerState
 import io.github.stream29.kodex.mcp.contract.McpOAuthSummary
 import io.github.stream29.kodex.mcp.contract.McpTransportKind
-import io.github.stream29.kodex.mcp.contract.PlatformPath
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -46,10 +45,6 @@ val mcpRuntimeValuesTest by testSuite {
         authentication = McpAuthenticationState.NotConfigured,
         connection = null,
         toolCount = 0,
-        environmentNames = listOf("TEST_TOKEN"),
-        stdioCommand = "test-command",
-        stdioArguments = listOf("--test"),
-        stdioWorkingDirectory = PlatformPath("/test/work space"),
         stdioEnvironmentId = "test-environment",
     )
 
@@ -84,8 +79,7 @@ val mcpRuntimeValuesTest by testSuite {
         assertEquals(
             setOf(
                 "serverName", "transport", "enabled", "authentication", "connection", "toolCount",
-                "headerNames", "environmentNames", "oauth", "streamableHttpUrl", "stdioCommand",
-                "stdioArguments", "stdioWorkingDirectory", "description", "stdioEnvironmentId",
+                "headerNames", "oauth", "streamableHttpUrl", "description", "stdioEnvironmentId",
             ),
             encoded.keys,
         )
@@ -96,13 +90,12 @@ val mcpRuntimeValuesTest by testSuite {
             ),
             encoded.getValue("oauth").jsonObject.keys,
         )
-        assertEquals(JsonNull, encoded.getValue("stdioWorkingDirectory"))
+        assertEquals(JsonNull, encoded.getValue("stdioEnvironmentId"))
         assertEquals(http, json.decodeFromJsonElement(McpManagedServerState.serializer(), encoded))
     }
 
-    test("disabled stdio snapshot retains its string path and null connection") {
+    test("disabled stdio snapshot retains its environment id and null connection") {
         val encoded = json.encodeToJsonElement(McpManagedServerState.serializer(), stdio).jsonObject
-        assertEquals(JsonPrimitive(stdio.stdioWorkingDirectory?.value), encoded.getValue("stdioWorkingDirectory"))
         assertEquals(JsonPrimitive(stdio.stdioEnvironmentId), encoded.getValue("stdioEnvironmentId"))
         assertEquals(JsonNull, encoded.getValue("connection"))
         assertEquals(JsonNull, encoded.getValue("oauth"))
@@ -122,7 +115,6 @@ val mcpRuntimeValuesTest by testSuite {
             "serverName" to JsonPrimitive(""),
             "toolCount" to JsonPrimitive(-1),
             "headerNames" to JsonArray(listOf(JsonPrimitive("Z"), JsonPrimitive("A"))),
-            "environmentNames" to JsonArray(listOf(JsonPrimitive("A"), JsonPrimitive("A"))),
         )
         for ((name, value) in invalidFields) {
             assertFailsWith<IllegalArgumentException> {

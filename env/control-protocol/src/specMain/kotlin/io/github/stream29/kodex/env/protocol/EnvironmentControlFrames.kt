@@ -4,8 +4,6 @@ import io.github.stream29.kodex.agentcontext.contract.AgentContextSourceSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.mcp.contract.McpCatalogTool
 import io.github.stream29.kodex.mcp.contract.McpClientState
-import io.github.stream29.kodex.mcp.contract.McpSecret
-import io.github.stream29.kodex.mcp.contract.PlatformPath
 import io.github.stream29.kodex.openai.CallToolResult
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
@@ -39,10 +37,9 @@ public enum class HandshakeErrorCode {
 @Serializable
 public data class StdioMcpSpec(
     public val command: String,
-    public val args: List<String> = emptyList(),
-    public val environment: Map<String, McpSecret> = emptyMap(),
-    public val workingDirectory: PlatformPath = PlatformPath("."),
-)
+) {
+    override fun toString(): String = "StdioMcpSpec(command=<redacted>)"
+}
 
 /** The reported connection state and catalog for one hosted stdio server. */
 @Serializable

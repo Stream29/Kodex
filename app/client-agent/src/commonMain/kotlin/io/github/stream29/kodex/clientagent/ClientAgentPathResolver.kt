@@ -3,7 +3,6 @@ package io.github.stream29.kodex.clientagent
 import io.github.stream29.kodex.env.protocol.EnvironmentOperationResult
 import io.github.stream29.kodex.env.protocol.OsPlatform
 import io.github.stream29.kodex.env.protocol.normalizePathForPlatform
-import io.github.stream29.kodex.mcp.contract.PlatformPath
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.CoroutineFileSystem
 import io.github.stream29.kodex.utils.osenvironment.userHomeDirectory
 import kotlinx.coroutines.CancellationException
@@ -30,13 +29,6 @@ internal class ClientAgentPathResolver(
     private val virtualRootDirectory: Path? = null,
 ) {
     fun effectiveUserHomePhysical(): Path? = userHomeOverride ?: userHomeDirectory()
-
-    suspend fun resolveMcpWorkingDirectory(path: PlatformPath): PlatformPath {
-        val raw = path.value
-        val resolved = resolvePath(if (raw.isBlank() || raw == ".") "~" else raw)
-        // A missing directory is rejected by process startup, so reconnect can retry after it is created.
-        return PlatformPath(resolved.physical.toString())
-    }
 
     suspend fun resolveWorkingDirectory(rawWorkingDirectory: String): ResolvedEnvironmentPath {
         val resolved = resolvePath(rawWorkingDirectory)

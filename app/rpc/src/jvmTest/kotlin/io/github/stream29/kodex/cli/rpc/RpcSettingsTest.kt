@@ -4,9 +4,15 @@ package io.github.stream29.kodex.cli.rpc
 
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.app.mcpsettings.McpSettingsDialog
 import io.github.stream29.kodex.app.settings.contract.*
 import io.github.stream29.kodex.app.settings.createSessionSettingsViewModel
 import io.github.stream29.kodex.cli.settings.*
+import io.github.stream29.kodex.env.protocol.EnvironmentCapabilities
+import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
+import io.github.stream29.kodex.env.protocol.EnvironmentId
+import io.github.stream29.kodex.env.protocol.EnvironmentStatus
+import io.github.stream29.kodex.env.protocol.OsPlatform
 import io.github.stream29.kodex.mcp.contract.*
 import io.github.stream29.kodex.openai.*
 import io.github.stream29.kodex.openai.accountusage.*
@@ -389,7 +395,7 @@ val rpcSettingsTest by testSuite(compartment = { TestCompartment.RealTime }) {
             } finally { proceed.complete(Unit); page.close(); global.close(); global.join() }
         }
     }
-    test("RPC MCP settings preserve the remote environment, description, path and Initializing state") {
+    test("RPC MCP runtime omits the command, while the Operator editor reads and updates it through settings") {
         frontend {
             val initial = McpManagedServerState(
                 serverName = "remote",
@@ -400,28 +406,51 @@ val rpcSettingsTest by testSuite(compartment = { TestCompartment.RealTime }) {
                 toolCount = 0,
                 description = "Remote workbench",
                 stdioEnvironmentId = "test-workstation",
-                stdioWorkingDirectory = PlatformPath("""C:\workspace\mcp"""),
             )
             val states = MutableStateFlow(listOf(initial))
+            val command = """ cd 'work bench' && TOKEN='fixture-editor-secret' example --stdio """
+            val configuration = McpServerConfiguration.Stdio(command, "test-workstation", description = initial.description)
+            val settings = MutableStateFlow(services.global.getSettings().copy(mcpServers = mapOf("remote" to configuration)))
             val rpc = object : GlobalRpc by services.global {
                 override suspend fun getMcpServers() = states.value
                 override fun getMcpServersFlow(): Flow<List<McpManagedServerState>> = states
+                override suspend fun getSettings() = settings.value
+                override fun getSettingsFlow(): Flow<BackendSettings> = settings
+                override suspend fun compareAndSetSettings(expect: BackendSettings, update: BackendSettings) =
+                    settings.compareAndSet(expect, update)
             }
             val global = RpcGlobalSettings.open(rpc, this, 80)
             val mcp = RpcMcpSettings(global, rpc, this)
+            val page = RpcGlobalEditor(global, rpc, this, home.toString())
             try {
                 val server = mcp.servers.value.single()
                 assertEquals("Remote workbench", server.description)
                 assertEquals("test-workstation", server.stdioEnvironmentId)
-                assertEquals(initial.stdioWorkingDirectory, server.stdioWorkingDirectory)
                 assertEquals(McpServerSettingsStatus.Initializing, server.status)
+                assertFalse("fixture-editor-secret" in server.toString())
+
+                val child = page.mcpSettings
+                child.details("remote")
+                child.edit(assertIs<McpSettingsDialog.Details>(child.state.value.dialog).token)
+                val editor = assertIs<McpSettingsDialog.Editing>(child.state.value.dialog)
+                assertEquals(command, editor.draft.command)
+                assertFalse("fixture-editor-secret" in editor.toString())
+                val edited = "TOKEN='new test value' example 'two words'"
+                child.updateDraft(editor.token) { it.copy(command = edited) }
+                child.save(editor.token, listOf(EnvironmentDescriptor(
+                    EnvironmentId("test-workstation"), "Test workstation", OsPlatform.Linux, "test", EnvironmentCapabilities(),
+                    EnvironmentStatus.Offline,
+                )))
+                withTimeout(5_000) {
+                    settings.first { it.mcpServers["remote"] == configuration.copy(command = edited) }
+                }
 
                 val offline = McpClientFailureReason.EnvironmentOffline
                 states.value = listOf(initial.copy(connection = McpClientState.Failed(offline)))
                 withTimeout(5_000) {
                     mcp.servers.first { it.single().status == McpServerSettingsStatus.Failed(offline) }
                 }
-            } finally { mcp.close(); global.close(); global.join() }
+            } finally { page.close(); mcp.close(); global.close(); global.join() }
         }
     }
     test("accepted MCP settings edit keeps its source alive until the write drains") {

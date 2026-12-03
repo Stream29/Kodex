@@ -79,11 +79,11 @@ val mcpSettingsViewModelTest by testSuite {
             vm.close()
         }
     }
-    test("stdio edit requires a current non-revoked target but can save an offline target with a raw path") {
+    test("stdio edit can save a shell command for an offline but not a revoked target") {
         runTest {
             val deps = McpPorts()
             val previous = McpServerDraft.Stdio(
-                "existing", configuration = McpStdioDraft("example", "previous", workingDirectory = PlatformPath("../old")),
+                "existing", configuration = McpStdioDraft("example", "previous"),
                 description = "Previous description",
             )
             deps.initial = previous
@@ -93,14 +93,14 @@ val mcpSettingsViewModelTest by testSuite {
             val token = vm.editor().token
             assertEquals("previous", vm.editor().draft.stdioEnvironmentId)
             assertEquals("Previous description", vm.editor().draft.description)
-            assertEquals("../old", vm.editor().draft.workingDirectory)
+            assertEquals("example", vm.editor().draft.command)
 
             val offline = EnvironmentDescriptor(
                 EnvironmentId("offline"), "Offline target", OsPlatform.Windows, "example", EnvironmentCapabilities(),
                 EnvironmentStatus.Offline,
             )
-            val path = """ C:\Workspace\..\docs """
-            vm.updateDraft(token) { it.copy(stdioEnvironmentId = null, description = "New description", workingDirectory = path) }
+            val command = """ Set-Location -LiteralPath 'C:\Workspace\..\docs'; example --stdio """
+            vm.updateDraft(token) { it.copy(stdioEnvironmentId = null, description = "New description", command = command) }
             vm.save(token, listOf(offline))
             assertEquals("A stdio environment is required.", vm.editor().error)
             vm.updateDraft(token) { it.copy(stdioEnvironmentId = "offline") }
@@ -110,7 +110,7 @@ val mcpSettingsViewModelTest by testSuite {
             vm.save(token, listOf(offline))
             val saved = assertIs<McpServerDraft.Stdio>(deps.saved.single().second)
             assertEquals("offline", saved.configuration.environmentId)
-            assertEquals(PlatformPath(path), saved.configuration.workingDirectory)
+            assertEquals(command, saved.configuration.command)
             assertEquals("New description", saved.description)
             vm.close()
         }
@@ -547,21 +547,16 @@ private class McpPorts : McpSettingsDependencies {
 }
 
 val mcpEditorParserTest by testSuite {
-    test("stdio quoted escaped empty arguments round trip and cwd remains text") {
+    test("stdio round trips the shell command without parsing, trimming or treating <keep> as a marker") {
+        val command = """ cd '../my docs' && TOKEN='fixture-secret' server "two words" '' '<keep>' """
         val original = McpServerDraft.Stdio("stdio", false, McpStdioDraft(
-            command = "server", environmentId = "dev", args = listOf("", "two words", "quote\"", "back\\slash", "single'quote"),
-            environment = mapOf("TOKEN" to McpSecretDraft.Keep), workingDirectory = PlatformPath("../cwd"),
+            command = command, environmentId = "dev",
         ))
-        assertEquals(original, original.editorFields().validatedDraft())
-        val saved = McpEditorDraft(
-            name = " name ", transport = McpTransportKind.Stdio, command = " cmd ", stdioEnvironmentId = "dev",
-            arguments = "one 'two words' \"\" escaped\\ space",
-            environment = "TOKEN=<keep>;OTHER=a=b", workingDirectory = " ",
-        ).validatedDraft() as McpServerDraft.Stdio
-        assertEquals(listOf("one", "two words", "", "escaped space"), saved.configuration.args)
-        assertEquals(PlatformPath(" "), saved.configuration.workingDirectory)
-        assertEquals(McpSecretDraft.Keep, saved.configuration.environment["TOKEN"])
-        assertEquals(McpSecretDraft.Replace("a=b"), saved.configuration.environment["OTHER"])
+        val fields = original.editorFields()
+        assertEquals(command, fields.command)
+        assertFalse("fixture-secret" in fields.toString())
+        assertEquals(original, fields.validatedDraft())
+        assertEquals(command, assertIs<McpServerConfiguration.Stdio>(original.toConfiguration(null, false)).command)
     }
     test("secret Keep Replace Remove and OAuth options preserve baseline parser semantics") {
         val fields = McpEditorDraft(
@@ -586,8 +581,7 @@ val mcpEditorParserTest by testSuite {
         McpEditorDraft(name = "a", httpUrl = "url", headers = "bad") to "Each secret entry must use KEY=value.",
         McpEditorDraft(name = "a", httpUrl = "url", headers = "A=x;A=y") to "Secret entry names must be unique.",
         McpEditorDraft(name = "a", transport = McpTransportKind.Stdio, command = "cmd", stdioEnvironmentId = " ") to "A stdio environment is required.",
-        McpEditorDraft(name = "a", transport = McpTransportKind.Stdio, command = "cmd", stdioEnvironmentId = "dev", arguments = "'bad") to "An argument quote is not closed.",
-        McpEditorDraft(name = "a", transport = McpTransportKind.Stdio, command = "cmd", stdioEnvironmentId = "dev", arguments = "bad\\") to "An argument cannot end with an escape character.",
+        McpEditorDraft(name = "a", transport = McpTransportKind.Stdio, command = " ", stdioEnvironmentId = "dev") to "A URL or command is required.",
         McpEditorDraft(name = "a", httpUrl = "url", oauthEnabled = true, oauthRedirect = " ") to "OAuth redirect URI is required.",
     )) {
         test("validation displays $message") {
@@ -597,15 +591,14 @@ val mcpEditorParserTest by testSuite {
 }
 
 val mcpServerSettingsProjectionTest by testSuite {
-    test("stdio summaries retain description, raw working directory and target while status follows the runtime") {
+    test("stdio summaries retain description and target while status follows the runtime") {
         val initializing = McpManagedServerState(
             "stdio", McpTransportKind.Stdio, true, McpAuthenticationState.NotConfigured, McpClientState.Initializing, 0,
-            description = "Search workspace", stdioEnvironmentId = "dev", stdioWorkingDirectory = PlatformPath("""D:\Docs"""),
+            description = "Search workspace", stdioEnvironmentId = "dev",
         )
         val row = initializing.asMcpServerSettingsState()
         assertEquals("Search workspace", row.description)
         assertEquals("dev", row.stdioEnvironmentId)
-        assertEquals(PlatformPath("""D:\Docs"""), row.stdioWorkingDirectory)
         assertEquals(McpServerSettingsStatus.Initializing, row.status)
         assertEquals(McpServerSettingsStatus.Disabled, initializing.copy(enabled = false).asMcpServerSettingsState().status)
         for (reason in listOf(McpClientFailureReason.EnvironmentOffline, McpClientFailureReason.EnvironmentUnsupported)) {
