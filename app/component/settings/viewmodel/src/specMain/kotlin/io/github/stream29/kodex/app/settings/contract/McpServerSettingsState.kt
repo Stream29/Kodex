@@ -9,7 +9,7 @@ import io.github.stream29.kodex.mcp.contract.McpTransportKind
 /**
  * Sanitized application-wide MCP row. Config and runtime streams are not an atomic pair.
  * The list may show name, status and description; details may also display transport,
- * target environment, HTTP URL, header names and OAuth summary, never the stdio command.
+ * target environment, stdio command, HTTP URL, header names and OAuth summary.
  * Saved configuration, an admitted write or browser opening must not synthesize Healthy.
  * @throws IllegalArgumentException [serverName] is blank.
  */
@@ -24,6 +24,7 @@ public data class McpServerSettingsState(
     public val streamableHttpUrl: String? = null,
     public val description: String = "",
     public val stdioEnvironmentId: String? = null,
+    public val stdioCommand: String? = null,
 ) {
     init {
         require(serverName.isNotBlank()) { "An MCP Settings server name must not be blank." }

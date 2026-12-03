@@ -166,7 +166,7 @@ val cloudRemoteStdioMcpEndToEndTest by testSuite(compartment = { TestCompartment
                 for (args in listOf("mcp list", "mcp status $StdioServer")) {
                     val summary = runCli(args)
                     assertTrue(StdioServer in summary && EnvironmentB.value in summary)
-                    assertFalse(FixtureCommandMarker in summary)
+                    assertTrue(FixtureCommandMarker in summary)
                 }
                 val result = Json.decodeFromString<CallToolResult>(
                     runCli("$StdioServer probe --json ${shellQuote(arguments("native-cli").toString())}"),
@@ -255,7 +255,7 @@ private class McpFixture(
                 val projection = cli.awaitMcpState(StdioServer, McpClientState.Initializing)
                 assertEquals("Fixture on B", projection.description)
                 assertEquals(EnvironmentB.value, projection.stdioEnvironmentId)
-                assertFalse(FixtureCommandMarker in Json.encodeToString(McpManagedServerState.serializer(), projection))
+                assertTrue(FixtureCommandMarker in (projection.stdioCommand ?: ""))
                 assertFalse(FixtureCommandMarker in sync.toString())
                 wire.publish.complete(Unit)
                 cli.awaitMcpState(StdioServer, McpClientState.Healthy)
@@ -302,7 +302,7 @@ private suspend fun withMcpFixture(
             ))))
             val persisted = assertIs<McpServerConfiguration.Stdio>(global.getSettings().mcpServers.getValue(StdioServer))
             assertTrue(FixtureCommandMarker in persisted.command)
-            assertFalse(FixtureCommandMarker in Json.encodeToString(global.getMcpServers()))
+            assertTrue(FixtureCommandMarker in Json.encodeToString(global.getMcpServers()))
             val daemon = ClientAgentDaemon(
                 ClientAgentConfig(baseHttp, aToken.plaintextToken, EnvironmentA, "Environment A", allowInsecureLoopback = true),
                 httpClient = httpClient,

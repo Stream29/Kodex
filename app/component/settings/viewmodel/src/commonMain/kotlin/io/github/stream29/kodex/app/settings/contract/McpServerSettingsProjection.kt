@@ -28,6 +28,7 @@ public actual fun McpManagedServerState.asMcpServerSettingsState(): McpServerSet
         streamableHttpUrl = streamableHttpUrl,
         description = description,
         stdioEnvironmentId = stdioEnvironmentId,
+        stdioCommand = stdioCommand,
     )
 
 private fun McpAuthenticationState.isBlocked(): Boolean = when (this) {

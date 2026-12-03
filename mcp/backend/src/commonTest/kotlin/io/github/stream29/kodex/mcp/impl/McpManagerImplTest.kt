@@ -27,7 +27,7 @@ import kotlin.test.assertTrue
 
 @OptIn(ExperimentalCoroutinesApi::class)
 val mcpManagerImplTest by testSuite {
-    test("servers state omits stdio commands and exposes sorted HTTP header names and OAuth summary") {
+    test("servers state omits HTTP secrets and exposes stdio command, sorted HTTP header names, and OAuth summary") {
         val initialized = initializedOAuth()
         val store = TestMcpConfigurationStore(
             mapOf(
@@ -57,8 +57,6 @@ val mcpManagerImplTest by testSuite {
         assertFalse("trace-secret" in snapshotText)
         assertFalse("access-token" in snapshotText)
         assertFalse("client-secret" in snapshotText)
-        assertFalse("fixture-inline-secret" in snapshotText)
-        assertFalse("stdio-mcp" in snapshotText)
 
         val alpha = manager.servers.value.single { it.serverName == "alpha" }
         assertEquals(listOf("Authorization", "X-Trace"), alpha.headerNames)
@@ -67,6 +65,7 @@ val mcpManagerImplTest by testSuite {
 
         val beta = manager.servers.value.single { it.serverName == "beta" }
         assertEquals("dev", beta.stdioEnvironmentId)
+        assertEquals("A_TOKEN=fixture-inline-secret stdio-mcp", beta.stdioCommand)
         assertEquals(McpAuthenticationState.NotConfigured, beta.authentication)
         manager.close()
     }

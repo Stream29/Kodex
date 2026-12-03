@@ -297,6 +297,7 @@ private fun mergeConfiguredMcpServers(
                         toolCount = if (config.enabled) existing?.toolCount ?: 0 else 0,
                         description = config.description,
                         stdioEnvironmentId = config.environmentId,
+                        stdioCommand = config.command,
                     )
                 }
             }

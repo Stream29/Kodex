@@ -283,6 +283,7 @@ public actual class McpManagerImpl internal constructor(
                         )?.url,
                     description = configuration.description,
                     stdioEnvironmentId = (configuration as? McpServerConfiguration.Stdio)?.environmentId,
+                    stdioCommand = (configuration as? McpServerConfiguration.Stdio)?.command,
                 )
             }
     }

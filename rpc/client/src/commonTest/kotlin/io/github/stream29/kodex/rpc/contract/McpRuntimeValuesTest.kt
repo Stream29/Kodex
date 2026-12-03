@@ -46,6 +46,7 @@ val mcpRuntimeValuesTest by testSuite {
         connection = null,
         toolCount = 0,
         stdioEnvironmentId = "test-environment",
+        stdioCommand = "echo test",
     )
 
     test("all MCP authentication states round trip") {
@@ -79,7 +80,7 @@ val mcpRuntimeValuesTest by testSuite {
         assertEquals(
             setOf(
                 "serverName", "transport", "enabled", "authentication", "connection", "toolCount",
-                "headerNames", "oauth", "streamableHttpUrl", "description", "stdioEnvironmentId",
+                "headerNames", "oauth", "streamableHttpUrl", "description", "stdioEnvironmentId", "stdioCommand",
             ),
             encoded.keys,
         )
@@ -91,12 +92,14 @@ val mcpRuntimeValuesTest by testSuite {
             encoded.getValue("oauth").jsonObject.keys,
         )
         assertEquals(JsonNull, encoded.getValue("stdioEnvironmentId"))
+        assertEquals(JsonNull, encoded.getValue("stdioCommand"))
         assertEquals(http, json.decodeFromJsonElement(McpManagedServerState.serializer(), encoded))
     }
 
-    test("disabled stdio snapshot retains its environment id and null connection") {
+    test("disabled stdio snapshot retains its environment id, command, and null connection") {
         val encoded = json.encodeToJsonElement(McpManagedServerState.serializer(), stdio).jsonObject
         assertEquals(JsonPrimitive(stdio.stdioEnvironmentId), encoded.getValue("stdioEnvironmentId"))
+        assertEquals(JsonPrimitive(stdio.stdioCommand), encoded.getValue("stdioCommand"))
         assertEquals(JsonNull, encoded.getValue("connection"))
         assertEquals(JsonNull, encoded.getValue("oauth"))
         assertEquals(stdio, json.decodeFromJsonElement(McpManagedServerState.serializer(), encoded))

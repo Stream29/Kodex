@@ -123,6 +123,7 @@ public actual fun McpDetailsContent(
         }
         server.streamableHttpUrl?.let { Detail("URL", it) }
         server.stdioEnvironmentId?.let { Detail("Target environment", it) }
+        server.stdioCommand?.let { Detail("Command", it) }
         if (server.headerNames.isNotEmpty()) Detail("Headers", "${server.headerNames.joinToString()} (values hidden)")
         server.oauth?.let { oauth ->
             Detail("OAuth client", oauth.clientId ?: "Dynamic registration pending")

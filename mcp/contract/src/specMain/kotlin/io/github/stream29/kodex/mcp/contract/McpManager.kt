@@ -49,6 +49,7 @@ public data class McpManagedServerState(
     public val streamableHttpUrl: String? = null,
     public val description: String = "",
     public val stdioEnvironmentId: String? = null,
+    public val stdioCommand: String? = null,
 ) {
     init {
         require(serverName.isNotBlank()) { "An MCP server name must not be blank." }
