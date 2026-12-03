@@ -86,7 +86,7 @@ val offscreenGraphicalRootTest by testSuite {
         }
         app.selectTab(first)
         val failures = mutableListOf<Throwable>()
-        val sidebars = RootSidebarPreferences()
+        val sidebars = TestSidebarPreferences(SidebarSettings(leftWidth = 12, rightWidth = 12))
         val newLineKey = MutableStateFlow(NewLineKey.Enter)
         val scene = OffscreenScene.create(width = 900, height = 800) {
             WithUiRenderer(RasterRootRenderer) {
@@ -171,7 +171,7 @@ val offscreenGraphicalRootTest by testSuite {
             override val popup = MutableStateFlow<ApplicationPopupState>(ApplicationPopupState.Closed)
         }
         app.navigation.value = app.navigation.value.copy(selection = ApplicationTabSelection.SelectedTab(0))
-        val sidebars = RootSidebarPreferences(SidebarSettings(leftWidth = 30, rightWidth = 30))
+        val sidebars = TestSidebarPreferences(SidebarSettings(leftWidth = 30, rightWidth = 30))
         var viewport by mutableStateOf(1400)
         val failures = mutableListOf<Throwable>()
         val newLineKey = MutableStateFlow(NewLineKey.Enter)
@@ -184,21 +184,21 @@ val offscreenGraphicalRootTest by testSuite {
             scene.settle { scene.hasText("Loading Agent…") }
             scene.clickDescription("Sessions")
             scene.clickDescription("History Index")
-            scene.settle { scene.hasDescription("Resize left sidebar") && scene.hasDescription("Resize right sidebar") }
+            scene.settle("both docked splitters") { scene.hasDescription("Resize left sidebar") && scene.hasDescription("Resize right sidebar") }
             fun resizeNode(side: String) = scene.nodes().single {
                 it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains("Resize $side sidebar") == true
             }
             assertTrue(assertNotNull(resizeNode("left").config.getOrNull(SemanticsActions.RequestFocus)?.action).invoke())
             scene.key(Key.DirectionRight)
-            scene.settle { sidebars.state.value.leftWidth == 31 }
-            assertEquals(SessionSidebarSide.Left to 31, sidebars.resized.last())
+            scene.settle("left keyboard width; commits ${sidebars.resized}") { sidebars.state.value.leftWidth == 31 }
+            assertEquals(ToolWindowSide.Left, sidebars.resized.last().first)
             assertTrue(assertNotNull(resizeNode("right").config.getOrNull(SemanticsActions.RequestFocus)?.action).invoke())
             scene.key(Key.DirectionLeft)
-            scene.settle { sidebars.state.value.rightWidth == 31 }
-            assertEquals(SessionSidebarSide.Right to 31, sidebars.resized.last())
+            scene.settle("right keyboard width; commits ${sidebars.resized}") { sidebars.state.value.rightWidth == 31 }
+            assertEquals(ToolWindowSide.Right, sidebars.resized.last().first)
             val retainedResize = assertNotNull(resizeNode("left").config.getOrNull(SemanticsActions.SetProgress)?.action)
             assertTrue(retainedResize(33f))
-            scene.settle { sidebars.state.value.leftWidth == 33 }
+            scene.settle("accessible adjustment reaches the exact side") { sidebars.state.value.leftWidth == 33 }
             assertFalse(retainedResize(Float.NaN))
             val before = sidebars.resized.toList()
             val beforeDrag = scene.descriptionBounds("Left sidebar").width
@@ -208,10 +208,10 @@ val offscreenGraphicalRootTest by testSuite {
             scene.advance()
             scene.scene.sendPointerEvent(PointerEventType.Move, start + Offset(48f, 0f),
                 buttons = PointerButtons(isPrimaryPressed = true))
-            scene.settle { scene.descriptionBounds("Left sidebar").width > beforeDrag }
+            scene.settle("preview before modal cancellation") { scene.descriptionBounds("Left sidebar").width > beforeDrag }
             assertEquals(before, sidebars.resized, "Drag preview is not a preference commit.")
             app.popup.value = ApplicationPopupState.Settings(null, fixture.root)
-            scene.settle { scene.hasText("Input") && resizeNode("left").config.getOrNull(SemanticsProperties.Disabled) != null }
+            scene.settle("modal disables splitter") { scene.hasText("Input") && resizeNode("left").config.getOrNull(SemanticsProperties.Disabled) != null }
             scene.scene.sendPointerEvent(PointerEventType.Release, start + Offset(48f, 0f),
                 buttons = PointerButtons(), button = PointerButton.Primary)
             assertFalse(retainedResize(38f))
@@ -265,7 +265,7 @@ val offscreenGraphicalRootTest by testSuite {
             }
         }
         app.navigation.value = app.navigation.value.copy(selection = ApplicationTabSelection.SelectedTab(0))
-        val sidebars = RootSidebarPreferences(SidebarSettings(leftWidth = 30, rightWidth = 30))
+        val sidebars = TestSidebarPreferences(SidebarSettings(leftWidth = 30, rightWidth = 30))
         val failures = mutableListOf<Throwable>()
         val newLineKey = MutableStateFlow(NewLineKey.ShiftEnter)
         val scene = OffscreenScene.create(width = 1400, height = 600) {
@@ -287,13 +287,13 @@ val offscreenGraphicalRootTest by testSuite {
             scene.settle { scene.hasDescription("Left sidebar") && scene.hasDescription("Right sidebar") }
             val initial = scene.descriptionBounds("Left sidebar").width
             scene.dragRootSplitter(48f)
-            scene.settle { sidebars.resized.isNotEmpty() }
+            scene.settle("one drag commit") { sidebars.resized.isNotEmpty() }
             val columns = sidebars.resized.single().second
-            assertEquals(SessionSidebarSide.Left, sidebars.resized.single().first)
-            assertTrue(columns in 31..42, "Expected columns near the original 30, not a raw pixel value: $columns")
+            assertEquals(ToolWindowSide.Left, sidebars.resized.single().first)
+            assertTrue(columns in 31.0..42.0, "Expected columns near the original 30, not a raw pixel value: $columns")
             assertTrue(scene.descriptionBounds("Left sidebar").width > initial)
-            sidebars.state.value = sidebars.state.value.copy(leftWidth = 46)
-            scene.settle { scene.descriptionBounds("Left sidebar").width > initial * 1.4f }
+            sidebars.resizeLeft(46)
+            scene.settle("integer Settings width change") { scene.descriptionBounds("Left sidebar").width > initial * 1.4f }
             assertFalse(scene.hasDescription("Sidebar content right"))
             val rightWidth = scene.descriptionBounds("Right sidebar").width
             scene.clickDescription("Terminal")
@@ -316,7 +316,7 @@ val offscreenGraphicalRootTest by testSuite {
             override val popup = MutableStateFlow<ApplicationPopupState>(ApplicationPopupState.Closed)
         }
         app.navigation.value = app.navigation.value.copy(selection = ApplicationTabSelection.SelectedTab(0))
-        val sidebars = RootSidebarPreferences(
+        val sidebars = TestSidebarPreferences(
             SidebarSettings(leftWidth = 12, rightWidth = 12, activeLeft = ToolWindowId.Sessions, activeRight = ToolWindowId.HistoryIndex),
         )
         val failures = mutableListOf<Throwable>()
@@ -376,29 +376,6 @@ private fun loadingSession(index: Int, name: String): NavigationSession =
         override val lifecycle = MutableStateFlow<PersistedSessionLifecycleState>(PersistedSessionLifecycleState.Loading)
     }.also { it.rootAgent.value = null }
 
-/** UI preference port only; no second Application, backend or filesystem implementation. */
-private class RootSidebarPreferences(initial: SidebarSettings = SidebarSettings(leftWidth = 12, rightWidth = 12)) : SidebarSettingsViewModel {
-    override val state = MutableStateFlow(initial)
-    var initialViewport: Int? = null
-    val resized = mutableListOf<Pair<SessionSidebarSide, Int>>()
-    override fun initializeViewport(columns: Int) { if (initialViewport == null) initialViewport = columns }
-    override suspend fun toggle(id: ToolWindowId) {
-        val current = state.value
-        state.value = when (id.side) {
-            ToolWindowSide.Left -> current.copy(activeLeft = id.takeUnless { it == current.activeLeft })
-            ToolWindowSide.Right -> current.copy(activeRight = id.takeUnless { it == current.activeRight })
-        }
-    }
-    override suspend fun collapse(side: ToolWindowSide) {
-        state.value = when (side) {
-            ToolWindowSide.Left -> state.value.copy(activeLeft = null)
-            ToolWindowSide.Right -> state.value.copy(activeRight = null)
-        }
-    }
-    override suspend fun resizeLeft(columns: Int) { resized += SessionSidebarSide.Left to columns; state.value = state.value.copy(leftWidth = columns) }
-    override suspend fun resizeRight(columns: Int) { resized += SessionSidebarSide.Right to columns; state.value = state.value.copy(rightWidth = columns) }
-}
-
 private fun OffscreenScene.railSelected(label: String): Boolean = nodes().any {
     it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains(label) == true &&
         it.config.getOrNull(SemanticsProperties.Selected) == true
@@ -420,6 +397,6 @@ private suspend fun OffscreenScene.dragRootSplitter(delta: Float) {
     advance()
     val end = start + Offset(delta, 0f)
     scene.sendPointerEvent(PointerEventType.Move, end, buttons = PointerButtons(isPrimaryPressed = true))
-    settle { descriptionBounds("Resize left sidebar").center.x > start.x }
+    settle("left splitter follows pointer") { descriptionBounds("Resize left sidebar").center.x > start.x }
     scene.sendPointerEvent(PointerEventType.Release, end, buttons = PointerButtons(), button = PointerButton.Primary)
 }

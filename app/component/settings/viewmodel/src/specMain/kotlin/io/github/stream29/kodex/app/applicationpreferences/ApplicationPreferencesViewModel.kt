@@ -5,11 +5,11 @@ import io.github.stream29.kodex.cli.settings.SubmitKey
 import kotlinx.coroutines.flow.StateFlow
 
 /**
- * widths is the application-owned transient Pair(left,right), initially applicationWidth/4;
+ * widths is the whole-column view of the application-owned transient widths, initially applicationWidth/4;
  * closing/reopening a child never resets/persists it. Width sources may contain 0..3: projection
  * clamps display only, NEVER corrects/re-writes the source during refresh.
- * setLeftWidth/setRightWidth must resize synchronously with the CURRENT other width from widths,
- * not a child/renderer snapshot. Resizing is not queued or persisted.
+ * setLeftWidth/setRightWidth must change only the named side synchronously, leaving the other
+ * side's request (including any fractional columns) untouched. Resizing is not queued or persisted.
  *
  * newLineKey is the sole persisted input setting; setNewLineKey admits a frozen enum value to the
  * existing frontend application queue, preserving other frontend fields and accepted writes after

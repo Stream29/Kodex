@@ -2,8 +2,6 @@ package io.github.stream29.kodex.app.ui.compose
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.focusable
-import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -11,20 +9,15 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
-import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.input.key.*
-import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.semantics.ProgressBarRangeInfo
-import androidx.compose.ui.semantics.progressBarRangeInfo
-import androidx.compose.ui.semantics.setProgress
-import androidx.compose.ui.semantics.disabled
-import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.rememberTextMeasurer
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.zIndex
 import io.github.stream29.kodex.app.application.contract.*
 import io.github.stream29.kodex.app.history.contract.AgentHistoryViewModel
 import io.github.stream29.kodex.app.history.contract.HistoryStreamingItem
@@ -34,7 +27,6 @@ import io.github.stream29.kodex.app.ui.rememberUiEditorFocusHandle
 import io.github.stream29.kodex.cli.app.*
 import io.github.stream29.kodex.cli.historyindex.LocalHistoryIndexNavigation
 import io.github.stream29.kodex.cli.sessioncatalog.SessionGroupsContent
-import io.github.stream29.kodex.cli.settings.MinimumSidebarWidthColumns
 import io.github.stream29.kodex.cli.settings.NewLineKey
 import io.github.stream29.kodex.cli.settings.SettingsHostCapabilities
 import io.github.stream29.kodex.cli.settings.SidebarContent
@@ -44,7 +36,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import kotlinx.io.files.Path
-import kotlin.math.roundToInt
+import kotlin.math.ceil
 
 @Composable
 public actual fun ComposeApplicationScreen(
@@ -73,6 +65,7 @@ private fun GraphicalApplication(
     val frame = collectApplicationFrame(viewModel)
     val currentNewLineKey = newLineKey.collectAsState().value
     val configuration = sidebarSettings.state.collectAsState().value
+    val observedWidths = sidebarSettings.requestedWidths.collectAsState()
     val actions = rememberApplicationRootActions(viewModel, onOperationFailure)
     val leftExpanded = configuration.activeLeft == ToolWindowId.Sessions
     val rightContent = when (configuration.activeRight) {
@@ -91,8 +84,6 @@ private fun GraphicalApplication(
     val report by rememberUpdatedState(onOperationFailure)
     val scope = rememberCoroutineScope()
     var rightMounted by remember { mutableStateOf(false) }
-    val leftPreview = remember { mutableStateOf<Float?>(null) }
-    val rightPreview = remember { mutableStateOf<Float?>(null) }
     val leftRailFocus = remember { FocusRequester() }
     val rightRailFocus = remember { FocusRequester() }
     val density = LocalDensity.current
@@ -153,13 +144,17 @@ private fun GraphicalApplication(
                     val viewportPixels = with(density) { maxWidth.toPx() }
                     val viewportColumns = (viewportPixels / columnPixels).toInt().coerceAtLeast(1)
                     LaunchedEffect(sidebarSettings, viewportColumns) { sidebarSettings.initializeViewport(viewportColumns) }
-                    val panelSpace = with(density) { maxWidth.roundToPx() - 2 * railWidth.roundToPx() }
-                    val dockBudget = panelSpace - with(density) { MinimumGraphicalBodyWidth.roundToPx() }
+                    val viewportWidth = with(density) { maxWidth.roundToPx() }
+                    val railPixels = with(density) { railWidth.roundToPx() }
+                    val panelSpace = viewportWidth - 2 * railPixels
+                    val dockBudget = panelSpace - with(density) { ceil(MinimumGraphicalBodyWidth.toPx()).toInt() }
                     val splitterPixels = with(density) { GraphicalSidebarSplitterWidth.roundToPx() }
-                    val minimumSidebar = with(density) { MinimumGraphicalSidebarWidth.roundToPx() }
+                    val hitPixels = with(density) { GraphicalSidebarHitWidth.roundToPx() }
+                    val minimumSidebar = with(density) { ceil(MinimumGraphicalSidebarWidth.toPx()).toInt() }
+                    val drawerMinimum = with(density) { MinimumGraphicalSidebarWidth.roundToPx() }
                     val dockBoth = dockBudget >= 2 * (minimumSidebar + splitterPixels)
                     val dockSingle = dockBudget >= minimumSidebar + splitterPixels
-                    val canShowPanel = panelSpace >= minimumSidebar
+                    val canShowPanel = panelSpace >= drawerMinimum
                     var preferredNarrowSide by remember(dockBoth) { mutableStateOf<ToolWindowSide?>(null) }
                     val narrowSide = when (preferredNarrowSide) {
                         ToolWindowSide.Left -> ToolWindowSide.Left.takeIf { leftExpanded }
@@ -173,12 +168,38 @@ private fun GraphicalApplication(
                     val leftShown = canShowPanel && leftExpanded && (dockBoth || narrowSide == ToolWindowSide.Left)
                     val rightShown = canShowPanel && rightExpanded && (dockBoth || narrowSide == ToolWindowSide.Right)
                     val drawerSide = narrowSide.takeIf { canShowPanel && !dockSingle }
-                    val dockCount = (if (leftShown) 1 else 0) + (if (rightShown) 1 else 0)
-                    val sideLimit = if (dockCount > 0 && drawerSide == null) {
-                        ((dockBudget - dockCount * splitterPixels) / dockCount).toFloat()
-                    } else 0f
-                    fun dockWidth(columns: Int, preview: Float?): Float =
-                        (preview ?: columns * columnPixels).coerceIn(minimumSidebar.toFloat(), sideLimit)
+                    val leftDocked = leftShown && drawerSide == null
+                    val rightDocked = rightShown && drawerSide == null
+                    // Left edge controls are only 4 dp inside the panel. The right pane's
+                    // controls and row labels already have clearance on their splitter side.
+                    val hitOverhangLeft = hitPixels / 2 - splitterPixels / 2
+                    val leftControlInset = with(density) {
+                        if (leftDocked) (hitOverhangLeft - 4.dp.roundToPx()).coerceAtLeast(0).toDp() else 0.dp
+                    }
+                    val space = DockedSidebarSpace(dockBudget, splitterPixels, minimumSidebar, columnPixels, leftDocked, rightDocked)
+                    val layoutHistory = remember { DockedLayoutHistory() }
+                    // Observe the flow, but read its current value if a synchronous commit just
+                    // cleared a preview and the collector hasn't caught up yet.
+                    val observed = observedWidths.value
+                    val requests = sidebarSettings.requestedWidths.value.let { if (it == observed) observed else it }
+                    val layout = allocateDockedSidebars(space, requests, layoutHistory.previous)
+                    SideEffect { layoutHistory.previous = layout }
+                    val resizeEnabled = frame.popup == ApplicationPopupState.Closed && overlays.menu == null
+                    val leftPreview = remember(layout, resizeEnabled) { mutableStateOf<Int?>(null) }
+                    val rightPreview = remember(layout, resizeEnabled) { mutableStateOf<Int?>(null) }
+                    val leftPixels = leftPreview.value ?: layout.left
+                    val rightPixels = rightPreview.value ?: layout.right
+                    fun resizeAllowed(): Boolean =
+                        viewModel.popup.value == ApplicationPopupState.Closed && overlays.menu == null &&
+                            sidebarSettings.requestedWidths.value == requests &&
+                            sidebarSettings.state.value.let {
+                                it.activeLeft == configuration.activeLeft && it.activeRight == configuration.activeRight
+                            }
+                    fun commitWidth(side: ToolWindowSide, pixels: Int) {
+                        try { sidebarSettings.resizeRequestedWidth(side, pixels.toDouble() / columnPixels) }
+                        catch (cancelled: CancellationException) { throw cancelled }
+                        catch (failure: Throwable) { report(failure) }
+                    }
 
                     fun toggle(id: ToolWindowId) {
                         val configured = if (id.side == ToolWindowSide.Left) configuration.activeLeft else configuration.activeRight
@@ -206,7 +227,7 @@ private fun GraphicalApplication(
                                     frame.navigation.selectedTab?.let { SessionGroupFocus(cwd, it.agentId, envId) }
                                 }
                                 SessionGroupsContent(
-                                    catalog, focus, rememberComposeSessionGroupsRenderer(),
+                                    catalog, focus, rememberComposeSessionGroupsRenderer(leftControlInset),
                                     onNewInGroup = { group ->
                                         overlays.clear()
                                         val groupCwd = group.cwd
@@ -218,7 +239,7 @@ private fun GraphicalApplication(
                                 )
                             } else {
                                 Row(
-                                    Modifier.fillMaxWidth().padding(horizontal = 4.dp),
+                                    Modifier.fillMaxWidth().padding(horizontal = 4.dp).padding(end = leftControlInset),
                                     verticalAlignment = Alignment.CenterVertically,
                                 ) {
                                     Text("Sessions unavailable", Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
@@ -256,13 +277,9 @@ private fun GraphicalApplication(
                             ToolWindowSide.Left, configuration.activeLeft.takeIf { leftShown || !canShowPanel }, ::toggle,
                             Modifier.width(railWidth).focusRequester(leftRailFocus),
                         )
-                        if (leftShown && drawerSide == null) {
-                            val leftPixels = dockWidth(configuration.leftWidth, leftPreview.value)
+                        if (leftDocked) {
                             leftPanel(Modifier.width(with(density) { leftPixels.toDp() }).fillMaxHeight())
-                            GraphicalSidebarSplitter(
-                                SessionSidebarSide.Left, leftPixels, minimumSidebar.toFloat(), sideLimit, columnPixels, leftPreview,
-                                enabled = frame.popup == ApplicationPopupState.Closed,
-                            ) { columns -> command { sidebarSettings.resizeLeft(columns) } }
+                            Spacer(Modifier.width(GraphicalSidebarSplitterWidth))
                         }
                         Box(Modifier.weight(1f).fillMaxHeight().semantics { contentDescription = "Session surface" }) {
                             ApplicationPageContent(
@@ -326,7 +343,7 @@ private fun GraphicalApplication(
                                 val columns = if (isLeft) configuration.leftWidth else configuration.rightWidth
                                 val maxDrawerWidth = with(density) { MaximumGraphicalDrawerWidth.roundToPx() }
                                 val drawerWidth = (columns * columnPixels)
-                                    .coerceIn(minimumSidebar.toFloat(), minOf(panelSpace, maxDrawerWidth).toFloat())
+                                    .coerceIn(drawerMinimum.toFloat(), minOf(panelSpace, maxDrawerWidth).toFloat())
                                 UiEditorOverlay {
                                     Box(
                                         Modifier.matchParentSize().background(MaterialTheme.colorScheme.scrim.copy(alpha = 0.25f))
@@ -344,12 +361,8 @@ private fun GraphicalApplication(
                                 }
                             }
                         }
-                        if (rightShown && drawerSide == null) {
-                            val rightPixels = dockWidth(configuration.rightWidth, rightPreview.value)
-                            GraphicalSidebarSplitter(
-                                SessionSidebarSide.Right, rightPixels, minimumSidebar.toFloat(), sideLimit, columnPixels, rightPreview,
-                                enabled = frame.popup == ApplicationPopupState.Closed,
-                            ) { columns -> command { sidebarSettings.resizeRight(columns) } }
+                        if (rightDocked) {
+                            Spacer(Modifier.width(GraphicalSidebarSplitterWidth))
                             rightPanel(Modifier.width(with(density) { rightPixels.toDp() }).fillMaxHeight())
                         }
                         ComposeToolWindowRail(
@@ -357,6 +370,22 @@ private fun GraphicalApplication(
                             Modifier.width(railWidth).focusRequester(rightRailFocus),
                         )
                     }
+                    // Only these two strips are in front of the Row. They don't participate in
+                    // its measurement, and popups remain in their existing layers above it.
+                    @Composable
+                    fun Splitter(side: ToolWindowSide, gutterStart: Int, width: Int, preview: MutableState<Int?>) {
+                        GraphicalSidebarSplitter(
+                            side, width, minimumSidebar, layout.maximum(side), columnPixels, preview, resizeEnabled,
+                            ::resizeAllowed, { commitWidth(side, it) },
+                            Modifier.zIndex(1f).offset {
+                                IntOffset(gutterStart - hitOverhangLeft, 0)
+                            },
+                        )
+                    }
+                    if (leftDocked) Splitter(ToolWindowSide.Left, railPixels + leftPixels, leftPixels, leftPreview)
+                    if (rightDocked) Splitter(
+                        ToolWindowSide.Right, viewportWidth - railPixels - rightPixels - splitterPixels, rightPixels, rightPreview,
+                    )
                 }
             }
             ApplicationSidebarOverlaysContent(
@@ -420,78 +449,7 @@ private fun GraphicalApplication(
     }
 }
 
-@Composable
-private fun GraphicalSidebarSplitter(
-    side: SessionSidebarSide, widthPixels: Float, minimumPixels: Float, maximumPixels: Float, columnPixels: Float,
-    preview: MutableState<Float?>, enabled: Boolean, onCommit: (Int) -> Unit,
-) {
-    val width by rememberUpdatedState(widthPixels)
-    val minimum by rememberUpdatedState(minimumPixels)
-    val maximum by rememberUpdatedState(maximumPixels)
-    val unit by rememberUpdatedState(columnPixels)
-    val commit by rememberUpdatedState(onCommit)
-    val admitted by rememberUpdatedState(enabled)
-    var focused by remember { mutableStateOf(false) }
-    fun resize(columns: Int): Boolean {
-        if (!admitted || unit <= 0f || maximum <= 0f) return false
-        val lower = (minimum / unit).roundToInt().coerceAtLeast(MinimumSidebarWidthColumns)
-        val limit = (maximum / unit).toInt().coerceAtLeast(lower)
-        preview.value = null
-        commit(columns.coerceIn(lower, limit))
-        return true
-    }
-    val columns = (widthPixels / columnPixels).roundToInt()
-    val minimumColumns = (minimumPixels / columnPixels).roundToInt().coerceAtLeast(MinimumSidebarWidthColumns)
-    val maximumColumns = (maximumPixels / columnPixels).toInt().coerceAtLeast(minimumColumns)
-    LaunchedEffect(enabled) { if (!enabled) preview.value = null }
-    DisposableEffect(preview) { onDispose { preview.value = null } }
-    Box(
-        Modifier.width(GraphicalSidebarSplitterWidth).fillMaxHeight()
-            .onFocusChanged { focused = it.isFocused }
-            .semantics {
-                contentDescription = "Resize ${side.name.lowercase()} sidebar"
-                stateDescription = "$columns columns"
-                progressBarRangeInfo = ProgressBarRangeInfo(
-                    columns.coerceIn(minimumColumns, maximumColumns).toFloat(),
-                    minimumColumns.toFloat()..maximumColumns.toFloat(),
-                )
-                if (!enabled) disabled()
-                setProgress { if (it.isFinite()) resize(it.roundToInt()) else false }
-            }
-            .onPreviewKeyEvent {
-                if (it.type != KeyEventType.KeyDown || !admitted) return@onPreviewKeyEvent false
-                val direction = when (it.key) {
-                    Key.DirectionLeft -> -1
-                    Key.DirectionRight -> 1
-                    else -> return@onPreviewKeyEvent false
-                }
-                val sideDirection = if (side == SessionSidebarSide.Left) direction else -direction
-                resize((width / unit).roundToInt() + sideDirection)
-            }
-            .focusable(enabled)
-            .pointerInput(side, enabled) {
-                if (enabled) detectHorizontalDragGestures(
-                    onDragStart = { preview.value = width },
-                    onDragCancel = { preview.value = null },
-                    onDragEnd = {
-                        val pixels = (preview.value ?: width).coerceIn(minimum, maximum)
-                        preview.value = null
-                        resize((pixels / unit).roundToInt())
-                    },
-                ) { change, delta ->
-                    change.consume()
-                    val direction = if (side == SessionSidebarSide.Left) 1 else -1
-                    preview.value = ((preview.value ?: width) + direction * delta).coerceIn(minimum, maximum)
-                }
-            },
-    ) {
-        Box(
-            Modifier.width(1.dp).fillMaxHeight().align(Alignment.Center)
-                .background(if (focused) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant),
-        )
-    }
-}
-
+private class DockedLayoutHistory(var previous: DockedSidebarLayout? = null)
 private class GraphicalRootOwnerKey(private val owner: Any?) {
     override fun equals(other: Any?): Boolean = other is GraphicalRootOwnerKey && other.owner === owner
     override fun hashCode(): Int = 0

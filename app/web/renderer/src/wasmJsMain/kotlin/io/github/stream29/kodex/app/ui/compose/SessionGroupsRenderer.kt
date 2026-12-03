@@ -32,6 +32,7 @@ import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.semantics.toggleableState
 import androidx.compose.ui.state.ToggleableState
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.PopupProperties
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupKey
@@ -43,12 +44,16 @@ import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import kotlinx.coroutines.delay
 
 @Composable
-internal fun rememberComposeSessionGroupsRenderer(): SessionGroupsRenderer {
+internal fun rememberComposeSessionGroupsRenderer(endControlInset: Dp = 0.dp): SessionGroupsRenderer {
     val scope = rememberCoroutineScope()
-    return remember(scope) { ComposeSessionGroupsRenderer(RowMenuFocusRestoration(scope)) }
+    val inset = rememberUpdatedState(endControlInset)
+    return remember(scope) { ComposeSessionGroupsRenderer(RowMenuFocusRestoration(scope), inset) }
 }
 
-private class ComposeSessionGroupsRenderer(private val restoration: RowMenuFocusRestoration) : SessionGroupsRenderer {
+private class ComposeSessionGroupsRenderer(
+    private val restoration: RowMenuFocusRestoration,
+    private val endControlInset: State<Dp>,
+) : SessionGroupsRenderer {
     private val groupHover = mutableStateOf<Any?>(null)
 
     @Composable
@@ -69,7 +74,7 @@ private class ComposeSessionGroupsRenderer(private val restoration: RowMenuFocus
         val colors = MaterialTheme.colorScheme
         Column(Modifier.fillMaxSize().background(colors.surface)) {
             Row(
-                Modifier.fillMaxWidth().padding(horizontal = 4.dp),
+                Modifier.fillMaxWidth().padding(horizontal = 4.dp).padding(end = endControlInset.value),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
@@ -99,16 +104,16 @@ private class ComposeSessionGroupsRenderer(private val restoration: RowMenuFocus
                             CatalogListNotice("Loading sessions…")
                         }
                         is SessionGroupRow.Header -> SessionGroupHeader(
-                            row, fallback, restoration, groupHover, onToggleGroup, onNewInGroup, onToggleArchived,
+                            row, fallback, restoration, groupHover, onToggleGroup, onNewInGroup, onToggleArchived, endControlInset.value,
                         )
-                        is SessionGroupRow.Entry -> Box(Modifier.fillMaxWidth().padding(start = 16.dp)) {
+                        is SessionGroupRow.Entry -> Box(Modifier.fillMaxWidth().padding(start = 16.dp, end = endControlInset.value)) {
                             CatalogRow(row.entry, fallback, { onOpen(row) }, selected = row.selected) {
                                 groupHover.value = null
                                 onContextMenu(row, it)
                             }
                         }
                         is SessionGroupRow.Limit -> CompactTextButton(
-                            { onToggleLimit(row.key) }, Modifier.fillMaxWidth().padding(start = 16.dp),
+                            { onToggleLimit(row.key) }, Modifier.fillMaxWidth().padding(start = 16.dp, end = endControlInset.value),
                         ) {
                             Text(row.hiddenCount?.let { "Show more ($it)" } ?: "Show less", Modifier.weight(1f))
                         }
@@ -153,6 +158,7 @@ private fun SessionGroupHeader(
     onToggleGroup: (SessionGroupKey) -> Unit,
     onNewInGroup: (SessionGroupKey) -> Unit,
     onToggleArchived: (SessionGroupKey) -> Unit,
+    endControlInset: Dp,
 ) {
     val colors = MaterialTheme.colorScheme
     val headerCwd = header.cwd
@@ -193,7 +199,9 @@ private fun SessionGroupHeader(
         }
     }
     Row(
-        Modifier.fillMaxWidth().onGloballyPositioned { rowBounds = it.boundsInWindow() },
+        Modifier.fillMaxWidth().onGloballyPositioned { rowBounds = it.boundsInWindow() }
+            // Keep the full row as the popup's anchor; only move the controls away from the splitter.
+            .padding(end = endControlInset),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Box(

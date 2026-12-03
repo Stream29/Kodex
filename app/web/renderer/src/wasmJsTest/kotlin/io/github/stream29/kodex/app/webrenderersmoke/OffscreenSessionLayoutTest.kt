@@ -42,6 +42,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.withTimeout
 import org.w3c.dom.HTMLElement
 import org.w3c.dom.HTMLTextAreaElement
+import kotlin.math.roundToInt
 import kotlin.test.*
 
 val offscreenSessionLayoutTest by testSuite {
@@ -66,7 +67,7 @@ val offscreenSessionLayoutTest by testSuite {
             activeLeft = ToolWindowId.Sessions, activeRight = ToolWindowId.HistoryIndex,
             leftWidth = MinimumSidebarWidthColumns, rightWidth = MinimumSidebarWidthColumns,
         )
-        val preferences = LayoutSidebarPreferences(initial)
+        val preferences = TestSidebarPreferences(initial)
         val newLineKey = MutableStateFlow(NewLineKey.ShiftEnter)
         val failures = mutableListOf<Throwable>()
         var viewport by mutableStateOf(600.dp)
@@ -117,15 +118,17 @@ val offscreenSessionLayoutTest by testSuite {
             assertEquals(initial, preferences.state.value)
 
             viewport = 800.dp
-            scene.settle { scene.hasDescription("Resize right sidebar") }
+            scene.settle("800dp single right splitter") { scene.hasDescription("Resize right sidebar") }
             assertFalse(scene.hasDescription("Left sidebar"))
             val singleBody = scene.layoutDescription("Session surface").boundsInWindow
             assertTrue(singleBody.width >= 320f && singleBody.right < scene.layoutDescription("Right sidebar").boundsInWindow.left)
 
             viewport = 900.dp
             val docked = initial.copy(leftWidth = 40, rightWidth = 40)
-            preferences.state.value = docked
-            scene.settle { scene.hasDescription("Resize left sidebar") && scene.hasDescription("Resize right sidebar") }
+            preferences.resizeRequestedWidth(ToolWindowSide.Left, docked.leftWidth.toDouble())
+            preferences.resizeRequestedWidth(ToolWindowSide.Right, docked.rightWidth.toDouble())
+            preferences.resized.clear()
+            scene.settle("900dp dual splitters") { scene.hasDescription("Resize left sidebar") && scene.hasDescription("Resize right sidebar") }
             assertDocked()
             val body = scene.layoutDescription("Session surface").boundsInWindow
             val tokens = scene.text("123t").boundsInWindow
@@ -146,7 +149,7 @@ val offscreenSessionLayoutTest by testSuite {
             })
 
             viewport = 1440.dp
-            scene.settle { scene.layoutDescription("Session surface").boundsInWindow.width > body.width }
+            scene.settle("1440dp viewport") { scene.layoutDescription("Session surface").boundsInWindow.width > body.width }
             assertDocked()
             val dockedWidth = scene.layoutDescription("Left sidebar").boundsInWindow.width
             val start = scene.layoutDescription("Resize left sidebar").boundsInWindow.center
@@ -155,11 +158,42 @@ val offscreenSessionLayoutTest by testSuite {
                 buttons = PointerButtons(isPrimaryPressed = true), button = PointerButton.Primary)
             scene.advance()
             scene.scene.sendPointerEvent(PointerEventType.Move, end, buttons = PointerButtons(isPrimaryPressed = true))
-            scene.settle { scene.layoutDescription("Left sidebar").boundsInWindow.width > dockedWidth }
+            scene.settle("live left resize") { scene.layoutDescription("Left sidebar").boundsInWindow.width > dockedWidth }
+            val previewWidth = scene.layoutDescription("Left sidebar").boundsInWindow.width
+            val otherWidth = scene.layoutDescription("Right sidebar").boundsInWindow.width
+            assertEquals(dockedWidth + 48, previewWidth)
             assertEquals(docked, preferences.state.value, "Drag preview must not commit")
             scene.scene.sendPointerEvent(PointerEventType.Release, end, buttons = PointerButtons(), button = PointerButton.Primary)
-            scene.settle { preferences.state.value.leftWidth > docked.leftWidth }
+            scene.settle("exact release width") { preferences.state.value.leftWidth > docked.leftWidth }
+            assertEquals(previewWidth, scene.layoutDescription("Left sidebar").boundsInWindow.width)
+            assertEquals(otherWidth, scene.layoutDescription("Right sidebar").boundsInWindow.width)
+            assertEquals(ToolWindowSide.Left, preferences.resized.single().first)
             assertEquals(docked.rightWidth, preferences.state.value.rightWidth)
+
+            val committed = preferences.requestedWidths.value
+            val rightHandle = scene.layoutDescription("Resize right sidebar").boundsInWindow
+            assertEquals(20f, rightHandle.width)
+            val rightStart = rightHandle.center + Offset(9f, 0f)
+            val idleBody = scene.layoutDescription("Session surface").boundsInWindow.width
+            fun move(dx: Float) = scene.scene.sendPointerEvent(
+                PointerEventType.Move, rightStart + Offset(dx, 0f), buttons = PointerButtons(isPrimaryPressed = true),
+            )
+            scene.scene.sendPointerEvent(PointerEventType.Press, rightStart,
+                buttons = PointerButtons(isPrimaryPressed = true), button = PointerButton.Primary)
+            move(-(idleBody + 100f))
+            scene.settle("right resize clamps to 320dp body") { scene.layoutDescription("Session surface").boundsInWindow.width == 320f }
+            val atMax = scene.layoutDescription("Right sidebar").boundsInWindow.width
+            move(-idleBody)
+            scene.advance()
+            assertEquals(atMax, scene.layoutDescription("Right sidebar").boundsInWindow.width, "Reversal outside the limit")
+            move(-(idleBody - 330f))
+            scene.settle("right resize re-enters bounds") { scene.layoutDescription("Right sidebar").boundsInWindow.width == atMax - 10 }
+            scene.key(androidx.compose.ui.input.key.Key.Escape)
+            scene.settle("Escape rolls back the right preview") { scene.layoutDescription("Right sidebar").boundsInWindow.width == otherWidth }
+            scene.scene.sendPointerEvent(PointerEventType.Release, rightStart, buttons = PointerButtons(), button = PointerButton.Primary)
+            scene.advance()
+            assertEquals(committed, preferences.requestedWidths.value)
+            assertEquals(1, preferences.resized.size)
             assertDocked()
             assertTrue(failures.isEmpty(), failures.toString())
         } finally {
@@ -189,14 +223,7 @@ val offscreenSessionLayoutTest by testSuite {
             override val newSession = draft
             override val popup = MutableStateFlow<ApplicationPopupState>(ApplicationPopupState.Closed)
         }
-        val preferences = object : SidebarSettingsViewModel {
-            override val state = MutableStateFlow(SidebarSettings())
-            override fun initializeViewport(columns: Int) = Unit
-            override suspend fun toggle(id: ToolWindowId) = Unit
-            override suspend fun collapse(side: ToolWindowSide) = Unit
-            override suspend fun resizeLeft(columns: Int) = Unit
-            override suspend fun resizeRight(columns: Int) = Unit
-        }
+        val preferences = TestSidebarPreferences(SidebarSettings())
         val host = document.createElement("div") as HTMLElement
         host.style.cssText = "position:fixed;left:0;top:0;width:640px;height:900px;opacity:0;pointer-events:none"
         document.body!!.appendChild(host)
@@ -298,9 +325,12 @@ private object LayoutCatalog : SessionGroupReads, SessionGroupActions {
     override suspend fun delete(entry: SessionCatalogEntry): Boolean = error("Unexpected delete")
 }
 
-private class LayoutSidebarPreferences(initial: SidebarSettings) : SidebarSettingsViewModel {
+internal class TestSidebarPreferences(initial: SidebarSettings) : SidebarSettingsViewModel {
     override val state = MutableStateFlow(initial)
-    override fun initializeViewport(columns: Int) = Unit
+    override val requestedWidths = MutableStateFlow(SidebarWidthRequests(initial.leftWidth.toDouble(), initial.rightWidth.toDouble()))
+    val resized = mutableListOf<Pair<ToolWindowSide, Double>>()
+    var initialViewport: Int? = null
+    override fun initializeViewport(columns: Int) { if (initialViewport == null) initialViewport = columns }
     override suspend fun toggle(id: ToolWindowId) {
         val current = state.value
         state.value = when (id.side) {
@@ -314,8 +344,21 @@ private class LayoutSidebarPreferences(initial: SidebarSettings) : SidebarSettin
             ToolWindowSide.Right -> state.value.copy(activeRight = null)
         }
     }
-    override suspend fun resizeLeft(columns: Int) { state.value = state.value.copy(leftWidth = columns) }
-    override suspend fun resizeRight(columns: Int) { state.value = state.value.copy(rightWidth = columns) }
+    override fun resizeRequestedWidth(side: ToolWindowSide, columns: Double) {
+        resized += side to columns
+        when (side) {
+            ToolWindowSide.Left -> {
+                requestedWidths.value = requestedWidths.value.copy(left = columns)
+                state.value = state.value.copy(leftWidth = columns.roundToInt())
+            }
+            ToolWindowSide.Right -> {
+                requestedWidths.value = requestedWidths.value.copy(right = columns)
+                state.value = state.value.copy(rightWidth = columns.roundToInt())
+            }
+        }
+    }
+    override suspend fun resizeLeft(columns: Int) = resizeRequestedWidth(ToolWindowSide.Left, columns.toDouble())
+    override suspend fun resizeRight(columns: Int) = resizeRequestedWidth(ToolWindowSide.Right, columns.toDouble())
 }
 
 private fun sessionLayoutInput(host: HTMLElement): HTMLTextAreaElement? = js("""{

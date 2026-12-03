@@ -5,6 +5,9 @@ import io.github.stream29.kodex.cli.settings.ToolWindowId
 import io.github.stream29.kodex.cli.settings.ToolWindowSide
 import kotlinx.coroutines.flow.StateFlow
 
+/** Invocation-local requested widths, in logical columns before any renderer layout constraints. */
+public data class SidebarWidthRequests(val left: Double, val right: Double)
+
 /**
  * Exposes local content preferences and transient widths for both session sidebars.
  *
@@ -27,6 +30,12 @@ import kotlinx.coroutines.flow.StateFlow
 public interface SidebarSettingsViewModel {
     /** Latest application-wide sidebar configuration; both sides borrow the same observation. */
     public val state: StateFlow<SidebarSettings>
+
+    /** Same width preferences as [state], without its whole-column projection. */
+    public val requestedWidths: StateFlow<SidebarWidthRequests>
+
+    /** Synchronously updates just this side's local request; never persists or performs RPC. */
+    public fun resizeRequestedWidth(side: ToolWindowSide, columns: Double)
 
     /**
      * Captures the initial viewport width once; later resizes do not reset user sizing.

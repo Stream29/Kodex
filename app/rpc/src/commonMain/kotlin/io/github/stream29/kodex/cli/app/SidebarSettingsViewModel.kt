@@ -30,6 +30,10 @@ internal class SidebarSettingsViewModelImpl(
     }
     override val state = combine(global.frontend.settings, global.sidebarWidths) { _, _ -> project() }
         .stateIn(scope, SharingStarted.Eagerly, project())
+    override val requestedWidths = global.requestedSidebarWidths
+    override fun resizeRequestedWidth(side: ToolWindowSide, columns: Double) {
+        global.resizeSidebar(side, columns.coerceAtLeast(MinimumSidebarWidthColumns.toDouble()))
+    }
     override fun initializeViewport(columns: Int) {
         if (initialized) return
         require(columns >= 0)
@@ -53,6 +57,6 @@ internal class SidebarSettingsViewModelImpl(
             })
         }
     }
-    override suspend fun resizeLeft(columns: Int) { global.resizeSidebars(columns, global.sidebarWidths.value.second) }
-    override suspend fun resizeRight(columns: Int) { global.resizeSidebars(global.sidebarWidths.value.first, columns) }
+    override suspend fun resizeLeft(columns: Int) { global.resizeSidebar(ToolWindowSide.Left, columns.toDouble()) }
+    override suspend fun resizeRight(columns: Int) { global.resizeSidebar(ToolWindowSide.Right, columns.toDouble()) }
 }

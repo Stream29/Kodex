@@ -1,5 +1,7 @@
 package io.github.stream29.kodex.cli.rpc
 
+import io.github.stream29.kodex.cli.settings.ToolWindowSide
+
 import io.github.stream29.kodex.agentcontext.contract.AgentContextCustomSource
 import io.github.stream29.kodex.agentcontext.contract.AgentContextSourceSettings
 import io.github.stream29.kodex.app.applicationpreferences.ApplicationPreferencesDependencies
@@ -116,8 +118,8 @@ internal class RpcApplicationPreferencesDependencies(
 ) : ApplicationPreferencesDependencies {
     override val widths: StateFlow<Pair<Int, Int>> = global.sidebarWidths
     override val operationFailure: StateFlow<Boolean> = global.operationFailure
-    override fun setLeftWidth(columns: Int) { global.resizeSidebars(columns, widths.value.second) }
-    override fun setRightWidth(columns: Int) { global.resizeSidebars(widths.value.first, columns) }
+    override fun setLeftWidth(columns: Int) { global.resizeSidebar(ToolWindowSide.Left, columns.toDouble()) }
+    override fun setRightWidth(columns: Int) { global.resizeSidebar(ToolWindowSide.Right, columns.toDouble()) }
     override fun setNewLineKey(newLineKey: NewLineKey): Boolean =
         accept { global.frontend.update { it.copy(newLineKey = newLineKey) } }
     override fun reportFailure(failure: Throwable) { global.reportOperationFailure(failure) }

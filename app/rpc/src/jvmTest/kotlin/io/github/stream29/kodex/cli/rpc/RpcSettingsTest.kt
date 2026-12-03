@@ -4,9 +4,11 @@ package io.github.stream29.kodex.cli.rpc
 
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.app.application.contract.SidebarWidthRequests
 import io.github.stream29.kodex.app.mcpsettings.McpSettingsDialog
 import io.github.stream29.kodex.app.settings.contract.*
 import io.github.stream29.kodex.app.settings.createSessionSettingsViewModel
+import io.github.stream29.kodex.cli.app.createSidebarSettingsViewModel
 import io.github.stream29.kodex.cli.settings.*
 import io.github.stream29.kodex.env.protocol.EnvironmentCapabilities
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
@@ -367,6 +369,32 @@ val rpcSettingsTest by testSuite(compartment = { TestCompartment.RealTime }) {
                 page.applicationPreferences.setLeftWidth(-1) // a closed child is a no-op.
                 assertEquals(1 to 2, global.sidebarWidths.value)
             } finally { page.close(); global.close(); global.join() }
+        }
+    }
+    test("fractional requests and whole-column controls share one local owner and edit only their side") {
+        frontend {
+            val global = RpcGlobalSettings.open(services.global, this, 120)
+            val page = RpcGlobalEditor(global, services.global, this, home.toString())
+            val observations = CoroutineScope(coroutineContext + Job(coroutineContext[Job]))
+            val sidebar = createSidebarSettingsViewModel(global, observations, initialized = false)
+            try {
+                sidebar.initializeViewport(160)
+                sidebar.initializeViewport(200)
+                assertEquals(SidebarWidthRequests(40.0, 40.0), sidebar.requestedWidths.value)
+                sidebar.resizeRequestedWidth(ToolWindowSide.Left, 31.625)
+                sidebar.resizeRequestedWidth(ToolWindowSide.Right, 27.25)
+                assertEquals(32 to 27, global.sidebarWidths.value)
+                assertEquals(27, sidebar.state.first { it.leftWidth == 32 }.rightWidth)
+                assertEquals(32, page.applicationPreferences.state.first { it.rightWidth == 27 }.leftWidth)
+                page.applicationPreferences.setLeftWidth(33)
+                assertEquals(SidebarWidthRequests(33.0, 27.25), sidebar.requestedWidths.value)
+                sidebar.resizeRequestedWidth(ToolWindowSide.Left, 32.75)
+                sidebar.resizeRight(28)
+                assertEquals(SidebarWidthRequests(32.75, 28.0), sidebar.requestedWidths.value)
+                assertEquals(33 to 28, global.sidebarWidths.value)
+                assertFailsWith<IllegalArgumentException> { sidebar.resizeRequestedWidth(ToolWindowSide.Right, Double.NaN) }
+                assertNull(SystemCoroutineFileSystem.metadataOrNull(Path(home, "settings.yml")))
+            } finally { observations.cancel(); page.close(); global.close(); global.join() }
         }
     }
     test("accepted new-session defaults survive popup close") {

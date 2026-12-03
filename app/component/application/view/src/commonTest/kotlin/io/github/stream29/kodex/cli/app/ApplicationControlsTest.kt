@@ -2,6 +2,7 @@ package io.github.stream29.kodex.cli.app
 
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.app.application.contract.SidebarSettingsViewModel
+import io.github.stream29.kodex.app.application.contract.SidebarWidthRequests
 import io.github.stream29.kodex.cli.settings.SidebarSettings
 import io.github.stream29.kodex.cli.settings.ToolWindowId
 import io.github.stream29.kodex.cli.settings.ToolWindowSide
@@ -37,6 +38,8 @@ val applicationControlsTest by testSuite {
 
 private class SidebarControlProbe : SidebarSettingsViewModel {
     override val state = MutableStateFlow(SidebarSettings())
+    override val requestedWidths = MutableStateFlow(SidebarWidthRequests(0.0, 0.0))
+    override fun resizeRequestedWidth(side: ToolWindowSide, columns: Double) = error("Expected an integer control")
     val calls = mutableListOf<String>()
     var failure: Throwable? = null
     override fun initializeViewport(columns: Int) { error("A control must not reinitialize its owner") }
