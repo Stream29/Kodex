@@ -12,6 +12,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import com.jakewharton.mosaic.layout.background
+import com.jakewharton.mosaic.layout.drawBehind
 import com.jakewharton.mosaic.layout.fillMaxHeight
 import com.jakewharton.mosaic.layout.fillMaxWidth
 import com.jakewharton.mosaic.layout.height
@@ -23,9 +24,16 @@ import com.jakewharton.mosaic.ui.BoxScope
 import com.jakewharton.mosaic.ui.Column
 import com.jakewharton.mosaic.ui.Layout
 import com.jakewharton.mosaic.ui.Row
+import com.jakewharton.mosaic.ui.SubcomposeLayout
 import com.jakewharton.mosaic.ui.Text
+import com.jakewharton.mosaic.ui.TextStyle
+import com.jakewharton.mosaic.ui.unit.IntSize
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupKey
 import io.github.stream29.kodex.app.sessiondelete.contract.SessionDeleteViewModel
+import io.github.stream29.kodex.cli.app.SessionSidebarSide
+import io.github.stream29.kodex.cli.app.SessionSidebarSplitterColumns
+import io.github.stream29.kodex.cli.app.SidebarHoverPopupPositionProvider
+import io.github.stream29.kodex.cli.app.SidebarHoverPopupTopRow
 import io.github.stream29.kodex.cli.components.EllipsizedText
 import io.github.stream29.kodex.cli.components.LazyColumn
 import io.github.stream29.kodex.cli.components.LazyListState
@@ -33,8 +41,10 @@ import io.github.stream29.kodex.cli.components.RunningIndicatorFrames
 import io.github.stream29.kodex.cli.components.TuiButton
 import io.github.stream29.kodex.cli.components.TuiPopup
 import io.github.stream29.kodex.cli.components.TuiPopupAnchor
+import io.github.stream29.kodex.cli.components.TuiPopupAnchorBounds
 import io.github.stream29.kodex.cli.components.TuiPopupMenu
 import io.github.stream29.kodex.cli.components.TuiPopupMenuItem
+import io.github.stream29.kodex.cli.components.TuiPopupPositionProvider
 import io.github.stream29.kodex.cli.components.TuiPressable
 import io.github.stream29.kodex.cli.components.TuiTheme
 import io.github.stream29.kodex.cli.components.formatPopupTimestamp
@@ -146,7 +156,10 @@ private class MosaicSessionGroupsRendererImpl(
                                     onClick = { onOpen(row) },
                                     onOpenContextMenu = { anchor, position ->
                                         val origin = MosaicCatalogOrigin(anchor, position) { listState.contains(row) }
-                                        if (origin.isPlaced) onContextMenu(row, origin)
+                                        if (origin.isPlaced) {
+                                            pathHover = null
+                                            onContextMenu(row, origin)
+                                        }
                                     },
                                 )
                             }
@@ -201,19 +214,21 @@ private class MosaicSessionGroupsRendererImpl(
             val cwd = row.cwd
             if (hovered && cwd != null) {
                 delay(350)
-                if (pathAnchor.isPlaced && isVisible()) {
+                if (pathAnchor.isPlaced && isVisible() &&
+                    archiveMenu == null && !entryMenu.isPublished && !deleteDialog.isPublished
+                ) {
                     val hoverText = if (envTag != null) "$envTag $cwd" else cwd
                     pathHover = GroupPathHover(pathAnchor, hoverText, ::isVisible)
                 }
             }
         }
         DisposableEffect(pathAnchor) { onDispose { clearHover() } }
-        Row(Modifier.fillMaxWidth().height(1).background(colors.surfaceContainerHigh)) {
+        Row(Modifier.fillMaxWidth().height(1).tuiPopupAnchor(pathAnchor).background(colors.surfaceContainerHigh)) {
             val menuFits = row.canToggleArchived && width >= 3
             val newFits = width >= 6
             val titleFits = width > (if (newFits) 3 else 0) + (if (menuFits) 3 else 0)
             TuiPressable(
-                modifier = Modifier.weight(1f).tuiPopupAnchor(pathAnchor).onPointerHover(
+                modifier = Modifier.weight(1f).onPointerHover(
                     onPointerEnter = { hovered = true },
                     onPointerExit = { hovered = false; clearHover() },
                 ),
@@ -353,12 +368,26 @@ private class MosaicSessionGroupsRendererImpl(
                 if (!valid && pathHover === hover) pathHover = null
             }
             if (valid && groupMenu == null && !entryMenu.isPublished && !deleteDialog.isPublished) {
-                TuiPopup(anchor = hover.anchor, modifier = Modifier.background(TuiTheme.colorScheme.surfaceContainerHigh)) {
-                    Text(
-                        value = hover.path.visiblePathText().wrapToTerminalWidth(columns.value.coerceAtLeast(1))
-                            .joinToString("\n"),
-                        color = TuiTheme.colorScheme.onSurface,
-                    )
+                val colors = TuiTheme.colorScheme
+                val path = hover.path.visiblePathText()
+                TuiPopup(
+                    anchor = hover.anchor,
+                    positionProvider = GroupPathPopupPosition,
+                    modifier = Modifier.drawBehind { drawRect(char = ' ', textStyle = TextStyle.Empty) }
+                        .background(colors.surfaceContainerHigh),
+                ) {
+                    // Measure against the popup host's side budget, not the sidebar's width.
+                    SubcomposeLayout { constraints ->
+                        if (constraints.maxWidth == 0 || constraints.maxHeight == 0) {
+                            layout(0, 0) {}
+                        } else {
+                            val wrapped = path.wrapToTerminalWidth(constraints.maxWidth)
+                                .take(constraints.maxHeight).joinToString("\n")
+                            val text = subcompose(Unit) { Text(wrapped, color = colors.onSurface) }
+                                .single().measure(constraints)
+                            layout(text.width, text.height) { text.place(0, 0) }
+                        }
+                    }
                 }
             }
         }
@@ -393,6 +422,19 @@ private class MosaicSessionGroupsRendererImpl(
         if (archiveMenu !== expected) return false
         archiveMenu = null
         return true
+    }
+}
+
+private object GroupPathPopupPosition : TuiPopupPositionProvider by
+    SidebarHoverPopupPositionProvider(SessionSidebarSide.Left, Int.MAX_VALUE, Int.MAX_VALUE) {
+    override fun calculateMaximumSize(anchorBounds: TuiPopupAnchorBounds, surfaceSize: IntSize): IntSize {
+        val left = anchorBounds.position.x - SessionSidebarSplitterColumns
+        val right = surfaceSize.width - anchorBounds.position.x - anchorBounds.size.width - SessionSidebarSplitterColumns
+        return IntSize(
+            // Let the shared position provider flip if the measured text only fits on the left.
+            width = maxOf(left, right).coerceIn(0, surfaceSize.width),
+            height = (surfaceSize.height - SidebarHoverPopupTopRow).coerceAtLeast(0),
+        )
     }
 }
 

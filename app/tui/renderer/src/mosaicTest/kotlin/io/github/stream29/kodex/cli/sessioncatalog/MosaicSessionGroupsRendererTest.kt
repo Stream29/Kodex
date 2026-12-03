@@ -12,6 +12,7 @@ import com.jakewharton.mosaic.terminal.MouseEvent
 import com.jakewharton.mosaic.testing.TestMosaic
 import com.jakewharton.mosaic.testing.runMosaicTest
 import com.jakewharton.mosaic.ui.Row
+import com.jakewharton.mosaic.ui.Spacer
 import com.jakewharton.mosaic.ui.Text
 import com.jakewharton.mosaic.ui.unit.IntOffset
 import de.infix.testBalloon.framework.core.testSuite
@@ -27,6 +28,79 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 val mosaicSessionGroupsRendererTest by testSuite {
+    test("group path hover wraps in the host beside the whole row and leaves its actions usable") {
+        val path = "/group-hover/" + "abcdefghijklmnopqrstuvwxyz".repeat(2)
+        val available = 80 - PanelWidth - 1
+        val firstLine = path.take(available)
+        val lastLine = path.drop(available)
+        var created by mutableStateOf<SessionGroupKey?>(null)
+        runMosaicTest {
+            setContentAndSnapshot {
+                TuiPopupHost(Modifier.width(80).height(8)) {
+                    val renderer = rememberMosaicSessionGroupsRenderer(columns = PanelWidth)
+                    Row {
+                        renderer.Panel(
+                            listOf(groupHeader().copy(cwd = path), sessionRow(3, "Adjacent session")),
+                            false, {}, {}, {}, {}, { created = it }, {}, {}, {}, { _, _ -> },
+                        )
+                        Text(List(8) { row ->
+                            if (row == 7 && created != null) "Created session" else "#".repeat(available + 1)
+                        }.joinToString("\n"))
+                    }
+                    renderer.Overlays()
+                }
+            }
+            fun move(x: Int, y: Int) = sendMouseEvent(MouseEvent(x, y, MouseEvent.Type.Motion))
+            move(3, 1)
+            val popup = awaitText(firstLine)
+            assertEquals("[+][…]#$firstLine", popup.lines()[1].drop(PanelWidth - 6))
+            assertEquals(lastLine.padEnd(available), popup.lines()[2].padEnd(80).drop(PanelWidth + 1))
+            assertTrue(popup.lines()[2].startsWith("  [Adjacent session]"), popup)
+
+            move(19, 1)
+            awaitText("[+][…]", absent = "/group-hover/")
+            click(19, 1)
+            awaitText("Created session")
+            assertEquals(path, created?.cwd)
+
+            move(3, 1)
+            awaitText(firstLine)
+            click(22, 1)
+            awaitText("Show archived", absent = "/group-hover/")
+        }
+    }
+
+    test("group path hover flips in a narrow host and disappears when neither side has room") {
+        val path = "/flip-path/" + "more/segments/".repeat(10)
+        var hostWidth by mutableStateOf(42)
+        var inset by mutableStateOf(12)
+        runMosaicTest {
+            setContentAndSnapshot {
+                TuiPopupHost(Modifier.width(hostWidth).height(5)) {
+                    val renderer = rememberMosaicSessionGroupsRenderer(columns = PanelWidth)
+                    Row {
+                        Spacer(Modifier.width(inset))
+                        renderer.Panel(
+                            listOf(groupHeader().copy(cwd = path)),
+                            false, {}, {}, {}, {}, {}, {}, {}, {}, { _, _ -> },
+                        )
+                    }
+                    renderer.Overlays()
+                }
+            }
+            sendMouseEvent(MouseEvent(14, 1, MouseEvent.Type.Motion))
+            val popup = awaitText("/flip-path/")
+            assertTrue(popup.lines()[1].startsWith("/flip-path/ "), popup)
+            assertTrue(popup.lines()[1].endsWith("[+][…]"), popup)
+            assertTrue(popup.lines()[0].startsWith("            Sessions"), popup)
+
+            hostWidth = PanelWidth + 1
+            inset = 0
+            val noRoom = awaitText("[+][…]", absent = "/flip-path/")
+            assertTrue(noRoom.lines()[1].startsWith("▾ No directory"), noRoom)
+        }
+    }
+
     test("nullable directory actions stay anchored and pass null to the caller") {
         var archived by mutableStateOf(false)
         var archivedDirectories by mutableStateOf(false)

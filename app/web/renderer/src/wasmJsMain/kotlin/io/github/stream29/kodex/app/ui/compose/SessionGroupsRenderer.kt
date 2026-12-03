@@ -8,15 +8,21 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.input.pointer.PointerEventType
+import androidx.compose.ui.input.pointer.onPointerEvent
 import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
@@ -27,12 +33,14 @@ import androidx.compose.ui.semantics.toggleableState
 import androidx.compose.ui.state.ToggleableState
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.PopupProperties
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupKey
 import io.github.stream29.kodex.app.sessiondelete.contract.SessionDeleteViewModel
 import io.github.stream29.kodex.cli.sessioncatalog.SessionCatalogMenuOrigin
 import io.github.stream29.kodex.cli.sessioncatalog.SessionGroupRow
 import io.github.stream29.kodex.cli.sessioncatalog.SessionGroupsRenderer
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
+import kotlinx.coroutines.delay
 
 @Composable
 internal fun rememberComposeSessionGroupsRenderer(): SessionGroupsRenderer {
@@ -41,6 +49,8 @@ internal fun rememberComposeSessionGroupsRenderer(): SessionGroupsRenderer {
 }
 
 private class ComposeSessionGroupsRenderer(private val restoration: RowMenuFocusRestoration) : SessionGroupsRenderer {
+    private val groupHover = mutableStateOf<Any?>(null)
+
     @Composable
     override fun Panel(
         rows: List<SessionGroupRow>,
@@ -69,7 +79,7 @@ private class ComposeSessionGroupsRenderer(private val restoration: RowMenuFocus
                 )
                 SessionArchiveOptions(
                     "Sessions options", "Show archived directories", showArchivedDirectories,
-                    fallback, restoration, onToggleArchivedDirectories,
+                    fallback, restoration, onOpen = { groupHover.value = null }, onToggle = onToggleArchivedDirectories,
                 )
                 ToolWindowIconButton("Refresh sessions", ToolWindowIcon.Refresh, onRefresh, Modifier.focusRequester(fallback))
                 ToolWindowIconButton("Collapse Sessions", ToolWindowIcon.Collapse, onCollapse)
@@ -89,10 +99,11 @@ private class ComposeSessionGroupsRenderer(private val restoration: RowMenuFocus
                             CatalogListNotice("Loading sessions…")
                         }
                         is SessionGroupRow.Header -> SessionGroupHeader(
-                            row, fallback, restoration, onToggleGroup, onNewInGroup, onToggleArchived,
+                            row, fallback, restoration, groupHover, onToggleGroup, onNewInGroup, onToggleArchived,
                         )
                         is SessionGroupRow.Entry -> Box(Modifier.fillMaxWidth().padding(start = 16.dp)) {
                             CatalogRow(row.entry, fallback, { onOpen(row) }, selected = row.selected) {
+                                groupHover.value = null
                                 onContextMenu(row, it)
                             }
                         }
@@ -133,10 +144,12 @@ private fun CatalogListNotice(text: String) {
 }
 
 @Composable
+@OptIn(ExperimentalComposeUiApi::class)
 private fun SessionGroupHeader(
     header: SessionGroupRow.Header,
     fallback: FocusRequester,
     restoration: RowMenuFocusRestoration,
+    groupHover: MutableState<Any?>,
     onToggleGroup: (SessionGroupKey) -> Unit,
     onNewInGroup: (SessionGroupKey) -> Unit,
     onToggleArchived: (SessionGroupKey) -> Unit,
@@ -159,58 +172,83 @@ private fun SessionGroupHeader(
             else -> envTag
         }
     }
-    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-        Box(Modifier.weight(1f)) {
-            ToolWindowTooltip(fullPath) {
-                CompactTextButton(
-                    { onToggleGroup(header.key) },
-                    Modifier.fillMaxWidth().semantics {
-                        contentDescription = fullPath
-                        heading()
-                        stateDescription = buildList {
-                            add(if (header.expanded) "Expanded" else "Collapsed")
-                            if (header.hasRunning) add("Running")
-                            when (resolvedStatus) {
-                                EnvironmentStatus.Offline -> add("Offline")
-                                EnvironmentStatus.Revoked -> add("Revoked")
-                                else -> Unit
-                            }
-                        }.joinToString("; ")
-                    },
-                    colors = ButtonDefaults.textButtonColors(contentColor = colors.onSurface),
-                ) {
-                    Icon(
-                        (if (header.expanded) ToolWindowIcon.ChevronDown else ToolWindowIcon.ChevronRight).vector,
-                        contentDescription = null,
-                        tint = colors.onSurfaceVariant,
+    val hoverOwner = remember { Any() }
+    var rowBounds by remember { mutableStateOf<Rect?>(null) }
+    fun clearHover() {
+        if (groupHover.value === hoverOwner) groupHover.value = null
+    }
+    DisposableEffect(hoverOwner) {
+        onDispose {
+            clearHover()
+            rowBounds = null
+        }
+    }
+    val bounds = rowBounds?.takeIf { it.width > 0 && it.height > 0 }
+    val hovered = groupHover.value === hoverOwner && bounds != null
+    var showPath by remember(hovered, fullPath) { mutableStateOf(false) }
+    LaunchedEffect(hovered, fullPath) {
+        if (hovered) {
+            delay(350)
+            showPath = true
+        }
+    }
+    Row(
+        Modifier.fillMaxWidth().onGloballyPositioned { rowBounds = it.boundsInWindow() },
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(
+            Modifier.weight(1f)
+                .onPointerEvent(PointerEventType.Enter) { groupHover.value = hoverOwner }
+                .onPointerEvent(PointerEventType.Exit) { clearHover() },
+        ) {
+            CompactTextButton(
+                { onToggleGroup(header.key) },
+                Modifier.fillMaxWidth().semantics {
+                    contentDescription = fullPath
+                    heading()
+                    stateDescription = buildList {
+                        add(if (header.expanded) "Expanded" else "Collapsed")
+                        if (header.hasRunning) add("Running")
+                        when (resolvedStatus) {
+                            EnvironmentStatus.Offline -> add("Offline")
+                            EnvironmentStatus.Revoked -> add("Revoked")
+                            else -> Unit
+                        }
+                    }.joinToString("; ")
+                },
+                colors = ButtonDefaults.textButtonColors(contentColor = colors.onSurface),
+            ) {
+                Icon(
+                    (if (header.expanded) ToolWindowIcon.ChevronDown else ToolWindowIcon.ChevronRight).vector,
+                    contentDescription = null,
+                    tint = colors.onSurfaceVariant,
+                )
+                if (header.hasRunning) {
+                    RunningSpinner()
+                    Spacer(Modifier.width(4.dp))
+                }
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        header.title, Modifier.fillMaxWidth(), style = MaterialTheme.typography.labelLarge,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis,
                     )
-                    if (header.hasRunning) {
-                        RunningSpinner()
-                        Spacer(Modifier.width(4.dp))
-                    }
-                    Column(Modifier.weight(1f)) {
-                        Text(
-                            header.title, Modifier.fillMaxWidth(), style = MaterialTheme.typography.labelLarge,
-                            maxLines = 1, overflow = TextOverflow.Ellipsis,
-                        )
-                        subtitleText?.let { subtitle ->
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(4.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                if (resolvedStatus != null) {
-                                    EnvironmentStatusDot(environmentStatusDotColor(resolvedStatus, colors))
-                                }
-                                Text(
-                                    subtitle,
-                                    Modifier.weight(1f),
-                                    color = if (isWarningStatus) colors.error else colors.onSurfaceVariant,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
+                    subtitleText?.let { subtitle ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            if (resolvedStatus != null) {
+                                EnvironmentStatusDot(environmentStatusDotColor(resolvedStatus, colors))
                             }
+                            Text(
+                                subtitle,
+                                Modifier.weight(1f),
+                                color = if (isWarningStatus) colors.error else colors.onSurfaceVariant,
+                                style = MaterialTheme.typography.bodySmall,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
                         }
                     }
                 }
@@ -218,9 +256,34 @@ private fun SessionGroupHeader(
         }
         ToolWindowIconButton("New session in $fullPath", ToolWindowIcon.New, { onNewInGroup(header.key) })
         if (header.canToggleArchived) {
-            SessionArchiveOptions("Options for $fullPath", "Show archived", header.showArchived, fallback, restoration) {
+            SessionArchiveOptions(
+                "Options for $fullPath", "Show archived", header.showArchived, fallback, restoration,
+                onOpen = { groupHover.value = null },
+            ) {
                 onToggleArchived(header.key)
             }
+        }
+    }
+    if (showPath && bounds != null) SessionGroupPathPopup(fullPath, bounds)
+}
+
+@Composable
+private fun SessionGroupPathPopup(path: String, bounds: Rect) {
+    val density = LocalDensity.current
+    val gap = with(density) { 4.dp.roundToPx() }
+    val placement = remember(bounds, gap) { RowEdgePopupPosition(bounds, preferAfter = true, gap = gap) }
+    val windowWidth = LocalWindowInfo.current.containerSize.width
+    if (windowWidth <= 0) return
+    val available = placement.maximumWidth(windowWidth)
+    if (available == 0) return
+    val maxWidth = with(density) { available.toDp() }.coerceAtMost(480.dp)
+    EditorPopup(popupPositionProvider = placement, properties = PopupProperties(focusable = false)) {
+        Surface(
+            modifier = Modifier.widthIn(max = maxWidth),
+            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+            shadowElevation = 3.dp,
+        ) {
+            Text(path, Modifier.padding(horizontal = 8.dp, vertical = 4.dp), style = MaterialTheme.typography.bodySmall)
         }
     }
 }
@@ -232,6 +295,7 @@ private fun SessionArchiveOptions(
     checked: Boolean,
     fallback: FocusRequester,
     restoration: RowMenuFocusRestoration,
+    onOpen: () -> Unit,
     onToggle: () -> Unit,
 ) {
     val optionsFocus = remember { FocusRequester() }
@@ -246,6 +310,7 @@ private fun SessionArchiveOptions(
     ToolWindowIconButton(
         description, ToolWindowIcon.Options,
         onClick = {
+            onOpen()
             try { optionsFocus.requestFocus() } catch (_: IllegalStateException) { }
             opening = Any()
         },

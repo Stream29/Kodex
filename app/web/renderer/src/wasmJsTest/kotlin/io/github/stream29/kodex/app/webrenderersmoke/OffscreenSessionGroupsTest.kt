@@ -3,8 +3,10 @@ package io.github.stream29.kodex.app.webrenderersmoke
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.width
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
@@ -23,6 +25,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.state.ToggleableState
+import androidx.compose.ui.unit.dp
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionCatalogEntry
@@ -37,11 +40,121 @@ import io.github.stream29.kodex.cli.sessioncatalog.SessionGroupRow
 import io.github.stream29.kodex.cli.settings.ToolWindowId
 import io.github.stream29.kodex.cli.settings.ToolWindowSide
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
+import kotlinx.coroutines.delay
 import kotlinx.datetime.TimeZone
 import kotlin.test.*
 import kotlin.time.Instant
 
 val offscreenSessionGroupsTest by testSuite {
+    test("group hover uses the sidebar edge, preserves heading semantics, and clears for actions") { offscreenTest {
+        val path = "/workspace/" + "very-long-directory-segment/".repeat(6) + "project"
+        val header = SessionGroupRow.Header(path, "project", null, true, false, false)
+        val entry = SessionGroupRow.Entry(path, SessionCatalogEntry(AgentId(7), "Adjacent session"), false)
+        val created = mutableListOf<String?>()
+        var menu by mutableStateOf<Pair<SessionGroupRow.Entry, SessionCatalogMenuOrigin>?>(null)
+        val scene = OffscreenScene.create(width = 780, height = 260) {
+            val renderer = rememberComposeSessionGroupsRenderer()
+            Row(Modifier.fillMaxSize()) {
+                Box(Modifier.width(240.dp)) {
+                    renderer.Panel(
+                        listOf(header, entry), false, {}, {}, {}, {}, { created += it.cwd }, {}, {}, {},
+                        { row, origin -> menu = row to origin },
+                    )
+                }
+            }
+            menu?.let { (row, origin) -> renderer.ContextMenu(row, origin, { menu = null }, {}, {}, {}) }
+        }
+        try {
+            val plus = "New session in $path"
+            val options = "Options for $path"
+            scene.settle { scene.hasDescription(options) && scene.hasText("Adjacent session") }
+            fun hover(label: String) =
+                scene.scene.sendPointerEvent(PointerEventType.Move, scene.control(label).boundsInWindow.center)
+            val heading = scene.control(path)
+            assertNotNull(heading.config.getOrNull(SemanticsProperties.Heading))
+            assertEquals("Expanded", heading.config.getOrNull(SemanticsProperties.StateDescription))
+            assertNotNull(heading.config.getOrNull(SemanticsActions.OnClick))
+
+            hover(path)
+            scene.advance()
+            assertFalse(scene.hasText(path), "Group path must not appear immediately on hover")
+            scene.settle("delayed group path") { scene.hasText(path) }
+            val popup = scene.text(path).boundsInWindow
+            assertTrue(popup.left >= 240f && popup.left >= scene.control(options).boundsInWindow.right, "$popup")
+            assertTrue(popup.width > 200f && popup.right <= 720f, "$popup")
+            assertTrue(scene.control(plus).boundsInWindow.right < popup.left)
+
+            scene.clickDescription(plus)
+            assertEquals(listOf<String?>(path), created)
+            hover(plus)
+            scene.settle("pointer exited the title") { !scene.hasText(path) }
+
+            hover(path)
+            scene.settle { scene.hasText(path) }
+            assertTrue(scene.control(options).config[SemanticsActions.RequestFocus].action!!.invoke())
+            scene.key(Key.Enter)
+            scene.settle("keyboard archive menu replaces group path") {
+                scene.overlayTextFocused("Show archived") && !scene.hasText(path)
+            }
+            scene.escape()
+            scene.settle { !scene.hasText("Show archived") }
+
+            scene.scene.sendPointerEvent(PointerEventType.Move, Offset(700f, 230f))
+            hover(path)
+            scene.settle { scene.hasText(path) }
+            assertTrue(scene.control("Adjacent session").config[SemanticsActions.RequestFocus].action!!.invoke())
+            scene.key(Key.F10, shift = true)
+            scene.settle("keyboard context menu replaces group path") {
+                scene.overlayTextFocused("Rename") && !scene.hasText(path)
+            }
+        } finally { scene.close() }
+    } }
+
+    test("group path hover wraps on the other side of a narrow viewport row") { offscreenTest {
+        val path = "/workspace/" + "long-segment/".repeat(5) + "project"
+        val scene = OffscreenScene.create(width = 350, height = 330) {
+            Row(Modifier.fillMaxSize()) {
+                Spacer(Modifier.width(72.dp))
+                Box(Modifier.width(240.dp)) {
+                    rememberComposeSessionGroupsRenderer().Panel(
+                        listOf(SessionGroupRow.Header(path, "project", null, true, false, false)),
+                        false, {}, {}, {}, {}, {}, {}, {}, {}, { _, _ -> },
+                    )
+                }
+            }
+        }
+        try {
+            scene.settle { scene.hasDescription(path) }
+            val title = scene.control(path).boundsInWindow
+            scene.scene.sendPointerEvent(PointerEventType.Move, title.center)
+            scene.settle("narrow group path flips") { scene.hasText(path) }
+            val popup = scene.text(path).boundsInWindow
+            assertTrue(popup.left >= 0f && popup.right <= 72f && popup.right < title.left, "$popup")
+            assertTrue(popup.height > title.height && popup.bottom <= 330f, "$popup")
+            scene.scene.sendPointerEvent(PointerEventType.Move, Offset(345f, 300f))
+            scene.settle { !scene.hasText(path) }
+        } finally { scene.close() }
+    } }
+
+    test("group path hover stays hidden when a full-width sidebar leaves no outside space") { offscreenTest {
+        val path = "/workspace/project"
+        val scene = OffscreenScene.create(width = 240, height = 210) {
+            rememberComposeSessionGroupsRenderer().Panel(
+                listOf(SessionGroupRow.Header(path, "project", null, true, false, false)),
+                false, {}, {}, {}, {}, {}, {}, {}, {}, { _, _ -> },
+            )
+        }
+        try {
+            scene.settle { scene.hasDescription(path) }
+            scene.scene.sendPointerEvent(PointerEventType.Move, scene.control(path).boundsInWindow.center)
+            scene.advance()
+            delay(400)
+            scene.advance()
+            assertFalse(scene.hasText(path))
+            assertEquals(1, scene.semanticsOwnerCount(), "Hover must not layer over a full-width sidebar")
+        } finally { scene.close() }
+    } }
+
     for (dark in listOf(false, true)) {
         test("tool windows have square named controls and independently selectable rails, dark=$dark") { offscreenTest {
             var left by mutableStateOf<ToolWindowId?>(null)

@@ -565,7 +565,7 @@ public actual fun resolveSessionSidebarColumns(
 }
 
 internal const val SessionSidebarMinimumContentColumns: Int = 1
-private const val SidebarHoverPopupTopRow: Int = 1
+internal const val SidebarHoverPopupTopRow: Int = 1
 
 private val SessionSidebarSide.resizeDirection: Int get() = if (this == SessionSidebarSide.Left) 1 else -1
 
