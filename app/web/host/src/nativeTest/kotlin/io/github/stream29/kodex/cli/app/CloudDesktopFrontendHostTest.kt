@@ -72,8 +72,8 @@ private fun parseJsonObject(text: String): JsonObject =
 
 private fun extractSessionCookie(setCookieHeader: String?): String {
     assertNotNull(setCookieHeader, "Expected Set-Cookie header")
-    assertTrue("HttpOnly" in setCookieHeader, "Cookie must be HttpOnly: $setCookieHeader")
-    assertTrue("SameSite=Strict" in setCookieHeader, "Cookie must be SameSite=Strict: $setCookieHeader")
+    assertTrue("HttpOnly" in setCookieHeader, "Cookie must be HttpOnly")
+    assertTrue("SameSite=Strict" in setCookieHeader, "Cookie must be SameSite=Strict")
     return setCookieHeader.substringBefore(';')
 }
 
@@ -193,6 +193,7 @@ val cloudDesktopFrontendHostTest by testSuite {
                     if (secretCount == 1) "a".repeat(64) else "b".repeat(64)
                 },
             ) { launchUrl ->
+                assertTrue("/launch?ticket=" in launchUrl, "The browser and system engine must retain /launch.")
                 val origin = launchUrl.substringBefore("/launch")
                 val port = origin.substringAfterLast(':').toInt()
                 val http = HttpClient(ClientCIO) {
@@ -208,6 +209,7 @@ val cloudDesktopFrontendHostTest by testSuite {
                     // Single-use /launch?ticket=... sets HttpOnly; SameSite=Strict cookie and redirects to /.
                     val launch = http.get(launchUrl)
                     assertEquals(HttpStatusCode.Found, launch.status)
+                    assertEquals("/", launch.headers[HttpHeaders.Location])
                     val cookie = extractSessionCookie(launch.headers[HttpHeaders.SetCookie])
                     val reuse = http.get(launchUrl)
                     assertEquals(HttpStatusCode.Forbidden, reuse.status)
@@ -358,6 +360,45 @@ val cloudDesktopFrontendHostTest by testSuite {
         }
     }
 
+    if (chromeAppSupported) test("Chrome's configured launch alias shares the original relay ticket exchange") {
+        withContext(Dispatchers.Default) {
+            withFakeUpstreamCloudBackend { backendUrl ->
+                withCloudDesktopFrontendHost(
+                    backendUrl = backendUrl,
+                    token = TokenFixture,
+                    backendLabel = "Fixture",
+                    openResource = ::openFixtureResource,
+                    newSecret = sequentialConnectSecrets(),
+                ) { launchUrl ->
+                    val origin = launchUrl.substringBefore(DesktopRelayLaunchRoute)
+                    val chromeUrl = "$origin/kodex-launch?${launchUrl.substringAfter('?')}"
+                    HttpClient(ClientCIO) { followRedirects = false }.use { http ->
+                        assertEquals(HttpStatusCode.Forbidden, http.get("$origin/kodex-launch").status)
+                        assertEquals(HttpStatusCode.Forbidden, http.get(chromeUrl) {
+                            header(HttpHeaders.Origin, "https://elsewhere.example")
+                        }.status)
+                        val launch = http.get(chromeUrl)
+                        assertEquals(HttpStatusCode.Found, launch.status)
+                        assertEquals("/", launch.headers[HttpHeaders.Location])
+                        assertEquals("no-referrer", launch.headers["Referrer-Policy"])
+                        val setCookie = launch.headers[HttpHeaders.SetCookie]
+                        val cookie = extractSessionCookie(setCookie)
+                        assertTrue("Path=/" in setCookie.orEmpty())
+                        assertEquals(HttpStatusCode.Forbidden, http.get(chromeUrl).status)
+                        assertEquals(HttpStatusCode.Forbidden, http.get(launchUrl).status)
+                        val home = http.get("$origin/") { header(HttpHeaders.Cookie, cookie) }
+                        assertEquals(HttpStatusCode.OK, home.status)
+                        assertTrue("Kodex Desktop" in home.bodyAsText())
+                        val session = http.get("$origin/api/v1/auth/session") {
+                            header(HttpHeaders.Cookie, cookie)
+                        }
+                        assertEquals(HttpStatusCode.OK, session.status)
+                    }
+                }
+            }
+        }
+    }
+
     test("startup preflight rejects unauthenticated and wrong protocol before launching") {
         withContext(Dispatchers.Default) {
         val behavior = UpstreamBehavior(
@@ -423,32 +464,35 @@ private const val TokenFixture = "fake-native-bearer"
 private const val PublicCodeFixture = "2345-6789"
 private const val PollCodeFixture = "private-device-poll-value"
 
-private class ConnectBrowser(private val launchUrl: String, val http: HttpClient) {
-    val origin = launchUrl.substringBefore(DesktopConnectPath)
+private class ConnectBrowser(private val launchUrl: String, val http: HttpClient, chrome: Boolean = false) {
+    val origin = launchUrl.substringBefore(DesktopConnectLaunchRoute)
+    private val initialUrl = if (chrome) "$origin/kodex-launch?${launchUrl.substringAfter('?')}" else launchUrl
     private lateinit var sessionCookie: String
     private lateinit var csrf: String
 
     suspend fun launch() {
+        assertTrue("/_kodex/connect/launch?ticket=" in launchUrl, "The original Connect & Sign In URL must not change.")
         assertEquals(HttpStatusCode.Forbidden, http.get("$origin$DesktopConnectPath").status)
-        assertEquals(HttpStatusCode.Forbidden, http.get(launchUrl) {
+        assertEquals(HttpStatusCode.Forbidden, http.get(initialUrl) {
             header(HttpHeaders.Host, "localhost:${origin.substringAfterLast(':')}")
         }.status)
-        assertEquals(HttpStatusCode.Forbidden, http.get(launchUrl) {
+        assertEquals(HttpStatusCode.Forbidden, http.get(initialUrl) {
             header(HttpHeaders.Origin, "https://elsewhere.example")
         }.status)
-        assertEquals(HttpStatusCode.Forbidden, http.get(launchUrl) {
+        assertEquals(HttpStatusCode.Forbidden, http.get(initialUrl) {
             header(HttpHeaders.Origin, "$origin, $origin")
         }.status)
-        assertEquals(HttpStatusCode.Forbidden, http.get(launchUrl) {
+        assertEquals(HttpStatusCode.Forbidden, http.get(initialUrl) {
             header("Sec-Fetch-Site", "same-site")
         }.status)
 
-        val sent = http.get(launchUrl)
+        val sent = http.get(initialUrl)
         assertEquals(HttpStatusCode.Found, sent.status)
         assertEquals(DesktopConnectPath, sent.headers[HttpHeaders.Location])
         sessionCookie = extractSessionCookie(sent.headers[HttpHeaders.SetCookie])
         assertTrue("Path=$DesktopConnectPath" in sent.headers[HttpHeaders.SetCookie].orEmpty())
-        assertEquals(HttpStatusCode.Forbidden, http.get(launchUrl).status)
+        assertEquals(HttpStatusCode.Forbidden, http.get(initialUrl).status)
+        if (initialUrl != launchUrl) assertEquals(HttpStatusCode.Forbidden, http.get(launchUrl).status)
 
         val page = http.get("$origin$DesktopConnectPath") { header(HttpHeaders.Cookie, sessionCookie) }
         assertEquals(HttpStatusCode.OK, page.status)
@@ -502,6 +546,11 @@ private class ConnectBrowser(private val launchUrl: String, val http: HttpClient
     suspend fun followHandoff(path: String): HttpResponse {
         assertTrue(path.startsWith("$DesktopConnectRelayPath?ticket="))
         assertEquals(HttpStatusCode.Forbidden, http.get("$origin$path").status)
+        if (initialUrl != launchUrl) {
+            assertEquals(HttpStatusCode.Forbidden, http.get("$origin/kodex-launch?${path.substringAfter('?')}") {
+                header(HttpHeaders.Cookie, sessionCookie)
+            }.status)
+        }
         return http.get("$origin$path") {
             header(HttpHeaders.Cookie, sessionCookie)
             header("Sec-Fetch-Site", "same-origin")
@@ -556,7 +605,7 @@ val cloudDesktopConnectHostTest by testSuite {
                     newSecret = sequentialConnectSecrets(),
                 ) { launchUrl ->
                     HttpClient(ClientCIO) { followRedirects = false }.use { http ->
-                        val browser = ConnectBrowser(launchUrl, http)
+                        val browser = ConnectBrowser(launchUrl, http, chrome = chromeAppSupported)
                         browser.launch()
                         assertEquals(HttpStatusCode.Forbidden, http.get(browser.origin).status)
                         assertEquals(HttpStatusCode.Unauthorized, http.get("${browser.origin}/api/v1/auth/session").status)

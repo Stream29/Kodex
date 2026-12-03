@@ -29,6 +29,7 @@ import io.ktor.server.response.header
 import io.ktor.server.response.respondRedirect
 import io.ktor.server.response.respondSource
 import io.ktor.server.response.respondText
+import io.ktor.server.routing.RoutingHandler
 import io.ktor.server.routing.get
 import io.ktor.server.routing.post
 import io.ktor.server.routing.routing
@@ -263,7 +264,7 @@ private suspend fun <R> withDesktopRelay(
     require(ticket != sessionSecret) { "Desktop host launch ticket and session secret must differ." }
     check(openResource("index.html")?.use { true } == true) { "Embedded website unavailable." }
 
-    val relayLaunchRoute = if (connectOptions == null) "/launch" else DesktopConnectRelayPath
+    val relayLaunchRoute = if (connectOptions == null) DesktopRelayLaunchRoute else DesktopConnectRelayPath
     val relayLaunchPath = "$relayLaunchRoute?ticket=$ticket"
     val relayBackend = MutableStateFlow(configuredBackend)
     val connectSecrets = connectOptions?.let {
@@ -389,7 +390,7 @@ private suspend fun <R> withDesktopRelay(
         routing {
             connect?.installRoutes(this) { effectivePort() }
 
-            get(relayLaunchRoute) {
+            val relayLaunch: RoutingHandler = launch@{
                 val port = call.effectivePort()
                 call.desktopSecurityHeaders(port)
                 if (!call.acceptsLoopbackRequest(port, originRequired = false)) {
@@ -397,7 +398,7 @@ private suspend fun <R> withDesktopRelay(
                         HttpStatusCode.Forbidden,
                         desktopErrorJson("Loopback request rejected."),
                     )
-                    return@get
+                    return@launch
                 }
                 val candidate = call.request.queryParameters.getAll("ticket")?.singleOrNull()
                 val admitted = ticketMutex.withLock {
@@ -416,7 +417,7 @@ private suspend fun <R> withDesktopRelay(
                         HttpStatusCode.Forbidden,
                         desktopErrorJson("Invalid or already used launch ticket."),
                     )
-                    return@get
+                    return@launch
                 }
                 connect?.expireCookie(call, port)
                 call.response.cookies.append(
@@ -430,6 +431,7 @@ private suspend fun <R> withDesktopRelay(
                 )
                 call.respondRedirect("/", permanent = false)
             }
+            if (connect == null) getDesktopLaunch(relayLaunchRoute, relayLaunch) else get(relayLaunchRoute, relayLaunch)
 
             get("/api/v1/auth/session") {
                 val port = call.effectivePort()

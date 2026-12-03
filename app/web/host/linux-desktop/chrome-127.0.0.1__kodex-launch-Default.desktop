@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Kodex
+Comment=Open the Kodex desktop app
+Exec=kodex app
+Icon=kodex-app
+Terminal=false
+Categories=Development;
+StartupWMClass=chrome-127.0.0.1__kodex-launch-Default

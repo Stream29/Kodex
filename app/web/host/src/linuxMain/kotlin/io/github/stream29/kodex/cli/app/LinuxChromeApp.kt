@@ -30,6 +30,16 @@ internal actual val chromeAppSupported: Boolean = true
 internal actual suspend fun runChromeApp(url: String, stopRequested: () -> Boolean): Int =
     runLinuxChromeApp(url, stopRequested)
 
+private val desktopLaunchUrlPattern = Regex(
+    """http://127\.0\.0\.1:[0-9]+($DesktopRelayLaunchRoute|$DesktopConnectLaunchRoute)\?ticket=${SecretHexPattern.pattern}""",
+)
+
+// Chrome derives its Wayland app ID from the initial URL's host and path (not port or query).
+// Change only the initial paths emitted by our loopback host, preserving the ticket verbatim.
+private fun chromeAppUrl(url: String): String =
+    desktopLaunchUrlPattern.matchEntire(url)?.groups?.get(1)?.let { url.replaceRange(it.range, LinuxChromeLaunchRoute) }
+        ?: url
+
 /**
  * The POSIX process client requires setpgid before exec, so the fixed guard owns its group.
  * It stays alive until Chrome exits,
@@ -57,7 +67,7 @@ internal suspend fun runLinuxChromeApp(
             arguments = listOf(
                 "-c", chromeGuard, "kodex-chrome-guard", executable,
                 "--user-data-dir=$ownedProfile", "--no-first-run", "--no-default-browser-check",
-                "--disable-background-mode", "--ozone-platform-hint=auto", "--app=$url",
+                "--disable-background-mode", "--ozone-platform-hint=auto", "--app=${chromeAppUrl(url)}",
             ),
             environment = chromeSessionEnvironment(
                 environmentVariable("WAYLAND_DISPLAY"), environmentVariable("DISPLAY"), environmentVariable("XDG_SESSION_TYPE"),

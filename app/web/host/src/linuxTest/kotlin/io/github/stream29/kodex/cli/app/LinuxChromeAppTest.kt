@@ -39,6 +39,36 @@ val linuxChromeAppTest by testSuite(compartment = { TestCompartment.RealTime }) 
         assertTrue(chromeSessionEnvironment(null, null, null).isEmpty())
     }
 
+    test("Chrome app arguments use the same initial path for relay and sign-in without changing the ticket") {
+        chromeFixture { root, executable ->
+            val appArg = Path(root, "app-argument")
+            writeExecutable(executable, """
+                #!/bin/sh
+                for arg in "${'$'}@"; do
+                    case "${'$'}arg" in --app=*) printf '%s' "${'$'}arg" > "$appArg";; esac
+                done
+            """.trimIndent())
+
+            val fixtureTicket = "a".repeat(64)
+            val cases = listOf(
+                "http://127.0.0.1:12345/launch?ticket=$fixtureTicket" to
+                    "http://127.0.0.1:12345/kodex-launch?ticket=$fixtureTicket",
+                "http://127.0.0.1:23456/_kodex/connect/launch?ticket=$fixtureTicket" to
+                    "http://127.0.0.1:23456/kodex-launch?ticket=$fixtureTicket",
+                "http://127.0.0.1:23456/_kodex/connect/relay?ticket=$fixtureTicket" to null,
+                "http://127.0.0.1:23456/launch?ticket=not-a-ticket" to null,
+                "http://example.invalid:23456/launch?ticket=$fixtureTicket" to null,
+            )
+            for ((input, rewritten) in cases) {
+                assertEquals(0, runLinuxChromeApp(input, { false }, executable.toString()))
+                assertTrue(
+                    SystemCoroutineFileSystem.readString(appArg) == "--app=${rewritten ?: input}",
+                    "Chrome app argument did not preserve the expected URL.",
+                )
+            }
+        }
+    }
+
     test("isolated Chrome profile and its child are cleaned after the window process exits") {
         chromeFixture { root, executable ->
             val profileMarker = Path(root, "profile")

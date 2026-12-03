@@ -59,12 +59,12 @@ internal class DesktopConnect(
     private val relayLaunchPath: String,
     private val activateRelay: suspend (backendUrl: String, token: String) -> Unit,
 ) {
-    val launchPath = "$DesktopConnectPath/launch?ticket=$ticket"
+    val launchPath = "$DesktopConnectLaunchRoute?ticket=$ticket"
     private val launchTicket = MutableStateFlow<String?>(ticket)
     private val state = MutableStateFlow<ConnectState>(ConnectState.Idle)
 
     fun installRoutes(route: Route, port: ApplicationCall.() -> Int) = with(route) {
-        get("$DesktopConnectPath/launch") {
+        getDesktopLaunch(DesktopConnectLaunchRoute) {
             call.connectSecurityHeaders()
             val actualPort = call.port()
             val candidate = call.request.queryParameters.getAll("ticket")?.singleOrNull()
@@ -73,7 +73,7 @@ internal class DesktopConnect(
                 !constantTimeEquals(candidate, pending) || !launchTicket.compareAndSet(pending, null)
             ) {
                 call.respondText("Invalid or already used sign-in launch ticket.", status = HttpStatusCode.Forbidden)
-                return@get
+                return@getDesktopLaunch
             }
             call.setCookie(actualPort, cookieSecret)
             call.respondRedirect(DesktopConnectPath)
