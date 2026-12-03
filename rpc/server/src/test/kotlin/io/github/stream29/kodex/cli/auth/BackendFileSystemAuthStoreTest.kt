@@ -49,7 +49,9 @@ val backendFileSystemAuthStoreTest by testSuite(compartment = { TestCompartment.
                     try {
                         val actual = assertFailsWith<Throwable> { f.login(source, "new") }
                         assertSame(primary, actual)
-                        assertEquals(listOf(cleanup), actual.suppressedExceptions)
+                        assertEquals(1, actual.suppressedExceptions.size)
+                        assertIs<IOException>(actual.suppressedExceptions.single())
+                        assertEquals(cleanup.message, actual.suppressedExceptions.single().message)
                         val destination = if (source == KodexAuthSource.Codex) Path(f.codex, "auth.json")
                             else Path(f.data, "auth.yml")
                         assertTrue(f.fs.readString(destination).contains("access-old"))
@@ -59,14 +61,15 @@ val backendFileSystemAuthStoreTest by testSuite(compartment = { TestCompartment.
                 }
             }
         }
-        test("$source exposes cleanup failure when the credential move succeeded") {
+        test("$source does not invoke temporary cleanup after atomicMove succeeds") {
             withBackendAuth { f ->
                 val cleanup = IOException("Temporary cleanup failed")
                 f.fs.deleteFailure = cleanup
                 try {
-                    val actual = assertFailsWith<IOException> { f.login(source, "new") }
-                    assertSame(cleanup, actual)
-                    assertTrue(actual.suppressedExceptions.isEmpty())
+                    f.login(source, "new")
+                    val destination = if (source == KodexAuthSource.Codex) Path(f.codex, "auth.json")
+                        else Path(f.data, "auth.yml")
+                    assertTrue(f.fs.readString(destination).contains("access-new"))
                 } finally {
                     f.fs.deleteFailure = null
                 }

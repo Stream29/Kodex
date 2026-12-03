@@ -9,24 +9,30 @@ import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
 import kotlin.test.assertEquals
 import kotlin.test.assertNull
 
+private suspend fun KodexAgentStorage.latestResponseMetaAt(visibleIndex: Int): LlmRequestMeta.Response? =
+    if (visibleIndex < 0) null
+    else getLastCommitsIn(0..visibleIndex, setOf(AgentCommitType.LlmRequestMetaResponse), limit = 1)
+        .singleOrNull()
+        ?.commit as? LlmRequestMeta.Response
+
 val responseTpsSampleTest by testSuite {
-    test("only a response in this Agent's visible history is a sample") {
+    test("only a response in this Agent's visible history is returned") {
         val parent = InMemoryKodexAgentStorage.empty()
         val child = InMemoryKodexAgentStorage.empty()
-        assertNull(parent.latestResponseTpsSampleAt(-1))
+        assertNull(parent.latestResponseMetaAt(-1))
         parent.commit(LlmRequestMeta.Initialization())
         child.commit(LlmRequestMeta.Response(totalTokens = 200, elapsedNanoseconds = 5, outputTokens = 17))
-        assertNull(parent.latestResponseTpsSampleAt(parent.latestIndex()))
-        assertEquals(ResponseTpsSample(5, 17), child.latestResponseTpsSampleAt(child.latestIndex()))
+        assertNull(parent.latestResponseMetaAt(parent.latestIndex()))
+        assertEquals(5L to 17L, child.latestResponseMetaAt(child.latestIndex())?.let { it.elapsedNanoseconds to it.outputTokens })
 
         val older = parent.commit(LlmRequestMeta.Response(totalTokens = 200, elapsedNanoseconds = 15, outputTokens = 4))
         parent.commit(LlmRequestMeta.Compaction(totalTokens = 90))
         val latest = parent.commit(LlmRequestMeta.Response(totalTokens = 100, elapsedNanoseconds = 20, outputTokens = 0))
         parent.commit(LlmRequestMeta.Legacy(totalTokens = 101))
-        assertEquals(ResponseTpsSample(15, 4), parent.latestResponseTpsSampleAt(older))
-        assertEquals(ResponseTpsSample(20, 0), parent.latestResponseTpsSampleAt(parent.latestIndex()))
+        assertEquals(15L to 4L, parent.latestResponseMetaAt(older)?.let { it.elapsedNanoseconds to it.outputTokens })
+        assertEquals(20L to 0L, parent.latestResponseMetaAt(parent.latestIndex())?.let { it.elapsedNanoseconds to it.outputTokens })
         parent.revert(latest)
-        assertEquals(ResponseTpsSample(15, 4), parent.latestResponseTpsSampleAt(parent.latestIndex()))
+        assertEquals(15L to 4L, parent.latestResponseMetaAt(parent.latestIndex())?.let { it.elapsedNanoseconds to it.outputTokens })
     }
 
     test("lookup uses a single reverse range query limited to one response") {
@@ -46,7 +52,7 @@ val responseTpsSampleTest by testSuite {
                 return storage.getLastCommitsIn(range, types, limit)
             }
         }
-        assertEquals(ResponseTpsSample(20, 3), observed.latestResponseTpsSampleAt(7))
+        assertEquals(20L to 3L, observed.latestResponseMetaAt(7)?.let { it.elapsedNanoseconds to it.outputTokens })
         assertEquals(1, queries)
     }
 }

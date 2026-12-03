@@ -20,7 +20,7 @@ val unavailableSessionSettingsTest by testSuite {
             val source = UnavailableSessionSettingsDataSource
             val state = source.state
             val configuration = SessionSettingsConfiguration(
-                OpenAiModelId("unused"), Path("/unused"), ReasoningEffort.High,
+                OpenAiModelId("unused"), "/unused", ReasoningEffort.High,
                 ServiceTier.Fast, RequestUserInputMode.NoQuestion,
             )
             repeat(3) {

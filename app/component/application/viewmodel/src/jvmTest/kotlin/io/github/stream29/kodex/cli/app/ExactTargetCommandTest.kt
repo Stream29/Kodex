@@ -98,27 +98,28 @@ val exactTargetCommandTest by testSuite(compartment = { TestCompartment.RealTime
         withCommandApplication {
             val gate = commandGate()
             beforeOpen = gate::wait
-            first.updateWorkingDirectory(SystemTemporaryDirectory)
+            val tmpDir = SystemTemporaryDirectory.toString()
+            first.updateWorkingDirectory(tmpDir)
             val original = input("captured text")
             val renderer = async(start = CoroutineStart.UNDISPATCHED) { application.submitNewSession(original) }
             gate.entered.await()
             val later = input("later text")
-            first.updateWorkingDirectory(backend.root)
-            first.updateWorkingDirectory(SystemTemporaryDirectory)
+            first.updateWorkingDirectory(backend.root.toString())
+            first.updateWorkingDirectory(tmpDir)
             assertNull(application.submitNewSession(later))
             renderer.cancelAndJoin()
             gate.proceed.complete(Unit)
             val persisted = assertNotNull(application.navigation.first { it.tabs.size == 1 }.selectedSession)
-            assertEquals(SystemTemporaryDirectory, persisted.settings.value.cwd)
+            assertEquals(tmpDir, persisted.settings.value.cwd)
             assertEquals("later text", first.composer.state.value.text)
             assertEquals(later, first.composer.state.value.revision)
-            first.settings.first { it.cwd == SystemTemporaryDirectory }
+            first.settings.first { it.cwd == tmpDir }
             val message = readFirstUserMessage(persisted.agentId)
             assertEquals(listOf(ContentItem.InputText("captured text")), message.content)
             assertNull(application.submitNewSession(original))
             assertNotNull(application.submitNewSession(later))
             assertEquals("", first.composer.state.value.text)
-            first.settings.first { it.cwd == backend.root }
+            first.settings.first { it.cwd == backend.root.toString() }
             assertEquals(2, application.navigation.value.tabs.size)
         }
     }
@@ -127,8 +128,9 @@ val exactTargetCommandTest by testSuite(compartment = { TestCompartment.RealTime
             val gate = commandGate()
             first.beforeSubmit = gate::wait
             val revision = input("owned by frontend")
-            val chosen = Path(backend.root, "chosen")
-            Fs.createDirectories(chosen)
+            val chosenPath = Path(backend.root, "chosen")
+            Fs.createDirectories(chosenPath)
+            val chosen = Fs.resolve(chosenPath).toString()
             first.updateWorkingDirectory(chosen)
             first.settings.first { it.cwd == chosen }
             val renderer = async(start = CoroutineStart.UNDISPATCHED) { application.submitNewSession(revision) }
@@ -140,7 +142,7 @@ val exactTargetCommandTest by testSuite(compartment = { TestCompartment.RealTime
             val navigation = application.navigation.first { it.tabs.size == 1 }
             assertSame(navigation.tabs.single(), navigation.selectedTab)
             assertEquals("", first.composer.state.value.text)
-            first.settings.first { it.cwd == backend.root }
+            first.settings.first { it.cwd == backend.root.toString() }
             assertEquals(1, backend.services.global.getSessionCatalog(true).size)
             assertEquals(0, first.closes)
             assertTrue(reports.value.isEmpty())
@@ -177,8 +179,9 @@ val exactTargetCommandTest by testSuite(compartment = { TestCompartment.RealTime
             val failure = ChildOpeningFailure()
             failOpening = failure
             val revision = input("do not replay")
-            val chosen = Path(backend.root, "failed-cwd")
-            Fs.createDirectories(chosen)
+            val chosenPath = Path(backend.root, "failed-cwd")
+            Fs.createDirectories(chosenPath)
+            val chosen = Fs.resolve(chosenPath).toString()
             first.updateWorkingDirectory(chosen)
             assertSame(failure, runCatching { application.submitNewSession(revision) }.exceptionOrNull())
             assertSame(snapshot, application.navigation.value)
@@ -427,7 +430,7 @@ private class CommandApplicationFixture(
         settingsFactory = SettingsViewModelFactory { error("These command gates do not open Settings.") },
         loginFactory = OpenAiLoginViewModelFactory { error("These command gates do not open Login.") },
         createDirectoryPicker = { error("These command gates do not open a directory picker.") },
-        newSessionArguments = NewSessionViewModelArguments(backend.root),
+        newSessionArguments = NewSessionViewModelArguments(backend.root.toString()),
         ownerScope = frontendScope,
     )
     val first: ObservedDraft get() = drafts.single()
@@ -436,7 +439,7 @@ private class CommandApplicationFixture(
         return first.composer.state.value.revision
     }
     suspend fun openPersisted(): PersistedSessionViewModel =
-        application.openSession(backend.services.global.createSession(backend.root))
+        application.openSession(backend.services.global.createSession(backend.root.toString()))
 
     suspend fun readFirstUserMessage(agentId: AgentId): StableUserMessage = withTimeout(5.seconds) {
         while (true) {

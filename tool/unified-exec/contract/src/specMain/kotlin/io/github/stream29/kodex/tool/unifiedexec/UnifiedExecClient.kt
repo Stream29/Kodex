@@ -2,8 +2,12 @@ package io.github.stream29.kodex.tool.unifiedexec
 
 import io.github.stream29.kodex.utils.shellclient.ShellSettings
 import io.github.stream29.kodex.utils.shellclient.StdoutSlice
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.io.files.Path
+
+private val AlwaysAvailableStateFlow: StateFlow<String?> = MutableStateFlow<String?>(null).asStateFlow()
 
 /**
  * Session-scoped client backing `exec_command` and background terminal controls.
@@ -26,6 +30,14 @@ public interface UnifiedExecClient : AutoCloseable {
      * [UnifiedExecProcessSession.exitCode] is non-null to distinguish completed sessions.
      */
     public val activeSessions: StateFlow<Map<Int, UnifiedExecProcessSession>>
+
+    /**
+     * `true` when this client has an in-flight process start or at least one alive managed
+     * terminal session that requires the owning Agent session to remain resident.
+     * Completed historical sessions in retention or unavailable disconnected sessions do NOT hold residency.
+     */
+    public val hasActiveResidencyClaim: Boolean
+        get() = activeSessions.value.values.any { it.isAlive }
 
     /**
      * Starts a command and yields the output available after the requested
@@ -70,6 +82,29 @@ public interface UnifiedExecProcessSession : AutoCloseable {
      * [UnifiedExecClient.activeSessions] until its retention window expires.
      */
     public val exitCode: StateFlow<Int?>
+
+    /**
+     * Observable unavailability reason (`null` while available; non-null when the remote execution
+     * host disconnected, was superseded, or was revoked before exit could be observed).
+     */
+    public val unavailableState: StateFlow<String?>
+        get() = AlwaysAvailableStateFlow
+
+    /**
+     * `true` when the remote execution host disconnected, was superseded, or was revoked
+     * before this terminal's exit status could be observed. [exitCode] remains `null` rather
+     * than forging a synthetic exit code.
+     */
+    public val isUnavailable: Boolean
+        get() = unavailableState.value != null
+
+    /** Human-readable reason why this terminal became unavailable, or `null` while available. */
+    public val unavailableReason: String?
+        get() = unavailableState.value
+
+    /** `true` only while the terminal is still running and reachable. */
+    public val isAlive: Boolean
+        get() = exitCode.value == null && !isUnavailable
 
     /** Non-destructively reads output starting at byte [offset] up to [limit] bytes. */
     public suspend fun readOutput(offset: ULong = 0uL, limit: UInt = UInt.MAX_VALUE): StdoutSlice

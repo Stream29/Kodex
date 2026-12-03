@@ -1,6 +1,5 @@
 package io.github.stream29.kodex.rpc.server
 
-import io.github.stream29.kodex.utils.mq.InMemoryMqBroker
 
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.TestConfig
@@ -93,14 +92,13 @@ val awaitDeadlineRunnerTest by testSuite(
                     fun persistence() = InMemoryBackendPersistence(
                         owner = this,
                         dependencies = dependencies,
-                        broker = InMemoryMqBroker(),
                         store = sharedStore,
                         sessionTtl = 1200.milliseconds,
                     )
                     val first = persistence()
                     val agentId = try {
                         val repository = first.sessions
-                        first.startAwaitDeadlineRunner(AgentEventBus(first.sessionRepository, InMemoryMqBroker()))
+                        first.startAwaitDeadlineRunner(AgentEventBus(first.sessionRepository))
                         val rootId = repository.create()
                         val id = repository.createChild(rootId).agentId
                         val runtime = checkNotNull(repository.openAgent(id)).runtime
@@ -127,7 +125,7 @@ val awaitDeadlineRunnerTest by testSuite(
                         assertTrue(repository.openSessions.value.isEmpty())
                         assertEquals(origin + 90.seconds, repository.pendingAwaitDeadlines.value.getValue(agentId).timeoutAt)
                         failNext.value = true
-                        second.startAwaitDeadlineRunner(AgentEventBus(second.sessionRepository, InMemoryMqBroker()))
+                        second.startAwaitDeadlineRunner(AgentEventBus(second.sessionRepository))
                         transientSeen.await()
                         val session = repository.openSessions.first { agentId in it }.getValue(agentId)
                         session.runtime.state.first { it == KodexAgentStateValue.AssistantMessage }
@@ -180,11 +178,10 @@ val awaitDeadlineRunnerTest by testSuite(
                     val backend = InMemoryBackendPersistence(
                         owner = this,
                         dependencies = dependencies,
-                        broker = InMemoryMqBroker(),
                     )
                     try {
                         val repository = backend.sessions
-                        backend.startAwaitDeadlineRunner(AgentEventBus(backend.sessionRepository, InMemoryMqBroker()))
+                        backend.startAwaitDeadlineRunner(AgentEventBus(backend.sessionRepository))
                         val ids = List(2) { repository.create() }
                         val sessions = ids.map { id ->
                             repository.open(id).also { session ->
@@ -194,7 +191,9 @@ val awaitDeadlineRunnerTest by testSuite(
                             }
                         }
                         val original = repository.pendingAwaitDeadlines.value
-                        val fork = repository.createFork(ids[1])
+                        val fork = checkNotNull(
+                            repository.createAgentFork(ids[1], expectedOwner = sessions[1], untilExclusive = null),
+                        ).rootAgentId
                         assertNull(repository.pendingAwaitDeadlines.value[fork])
                         repository.getEntry(ids[1]).archive()
                         assertEquals(original.getValue(ids[1]), repository.pendingAwaitDeadlines.value[ids[1]])
@@ -219,7 +218,9 @@ val awaitDeadlineRunnerTest by testSuite(
                         assertEquals(before, requests)
                         assertEquals(afterClear, cleared.latestIndex.value)
                         repository.delete(ids[1])
-                        val nestedFork = repository.createFork(fork)
+                        val nestedFork = checkNotNull(
+                            repository.createAgentFork(fork, expectedOwner = null, untilExclusive = null),
+                        ).rootAgentId
                         assertNotEquals(ids[1], nestedFork)
                         assertNull(repository.pendingAwaitDeadlines.value[nestedFork])
                         assertNull(repository.openForAwaitDeadline(nestedFork, original.getValue(ids[1])))

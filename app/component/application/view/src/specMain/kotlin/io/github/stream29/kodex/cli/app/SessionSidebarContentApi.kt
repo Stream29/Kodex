@@ -78,22 +78,10 @@ public interface SessionSidebarRenderer : SidebarShellRenderer {
     @Composable public fun Index(viewModel: HistoryIndexViewModel, side: HistoryIndexSide)
 }
 
-public interface SidebarContentMenuRenderer {
-    @Composable public fun Menu(
-        options: List<SidebarContent>, selected: SidebarContent, label: (SidebarContent) -> String,
-        onSelect: (SidebarContent) -> Unit,
-    )
-}
-
 @Composable
 public expect fun SessionSidebarContent(
     side: SessionSidebarSide, content: SidebarContent, selectedAgent: AgentViewModel?,
     renderer: SessionSidebarRenderer, onToggleExpanded: () -> Unit,
-)
-
-@Composable
-public expect fun SessionSidebarContentMenuContent(
-    selected: SidebarContent, onSelect: (SidebarContent) -> Unit, renderer: SidebarContentMenuRenderer,
 )
 
 @Composable

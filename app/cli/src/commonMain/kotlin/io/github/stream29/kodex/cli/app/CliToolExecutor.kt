@@ -1,9 +1,9 @@
-@file:OptIn(kotlin.time.ExperimentalTime::class)
+@file:OptIn(kotlin.time.ExperimentalTime::class, kotlin.uuid.ExperimentalUuidApi::class)
 
 package io.github.stream29.kodex.cli.app
 
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRecord
-import io.github.stream29.kodex.agentschedule.contract.nextCronTriggerAt
+import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
@@ -30,6 +30,8 @@ import io.github.stream29.kodex.rpc.models.GeneratedImageArtifact
 import io.github.stream29.kodex.rpc.models.AgentSqlError
 import io.github.stream29.kodex.rpc.models.AgentSqlInputBytes
 import io.github.stream29.kodex.rpc.models.ImageGenToolArguments
+import io.github.stream29.kodex.rpc.models.MaxMediaPayloadBytes
+import io.github.stream29.kodex.rpc.models.ReferencedImageInput
 import io.github.stream29.kodex.rpc.models.SessionSpawnRequest
 import io.github.stream29.kodex.rpc.models.SessionSpawnSource
 import io.github.stream29.kodex.rpc.models.SessionSpawnResult
@@ -41,9 +43,14 @@ import io.github.stream29.kodex.rpc.models.SubagentSpawnStage
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 import io.github.stream29.kodex.tool.unifiedexec.KodexAgentIdEnvironmentVariable
+import io.github.stream29.kodex.tool.unifiedexec.KodexHomeEnvironmentVariable
 import io.github.stream29.kodex.tool.unifiedexec.KodexInvocationIdEnvironmentVariable
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSystem
 import io.github.stream29.kodex.utils.osenvironment.environmentVariable
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
+import kotlin.io.encoding.Base64
+import kotlin.uuid.Uuid
 import io.github.stream29.kodex.utils.rpcexception.CacheNonceMismatch
 import io.github.stream29.kodex.utils.rpcexception.AskAnswerRejected
 import io.github.stream29.kodex.utils.rpcexception.SessionNotFound
@@ -244,25 +251,10 @@ private suspend fun resolveDynamicMcpDomains(
 
     var servers = services.global.getMcpServers()
     var state = servers.firstOrNull { it.serverName == serverName }
-    val configuredInSettings = if (state == null) {
-        try {
-            services.global.getSettings().mcpServers[serverName]
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (_: Exception) {
-            null
-        }
-    } else {
-        null
-    }
-
-    val shouldWait = when {
-        state != null -> state.enabled && (state.connection == null || state.connection == McpClientState.Connecting)
-        configuredInSettings != null -> true
-        else -> false
-    }
+    val shouldWait = state != null && state.enabled &&
+        (state.connection == null || state.connection == McpClientState.Connecting)
     if (shouldWait) {
-        val sawInManager = state != null
+        val sawInManager = true
         val awaited = withTimeoutOrNull(mcpConnectTimeout) {
             services.global.getMcpServersFlow().first { list ->
                 val candidate = list.firstOrNull { it.serverName == serverName }
@@ -460,16 +452,14 @@ internal suspend fun executeCliToolCommand(
         }
         is ScheduleCreateCommand -> {
             val agentId = resolveTargetAgentId(command.agent, env)
-            val currentNow = now()
-            val (triggerAt, cron) = when (val trigger = command.trigger) {
-                is CliScheduleTrigger.DelaySeconds -> (currentNow + trigger.seconds.seconds) to null
-                is CliScheduleTrigger.At -> trigger.triggerAt to null
-                is CliScheduleTrigger.Cron -> nextCronTriggerAt(trigger.expression, currentNow) to trigger.expression
+            val triggerSpec = when (val trigger = command.trigger) {
+                is CliScheduleTrigger.DelaySeconds -> ScheduleTriggerSpec.DelaySeconds(trigger.seconds)
+                is CliScheduleTrigger.At -> ScheduleTriggerSpec.At(trigger.triggerAt)
+                is CliScheduleTrigger.Cron -> ScheduleTriggerSpec.Cron(trigger.expression)
             }
             val created = services.global.createSchedule(
                 agentId = agentId,
-                triggerAt = triggerAt,
-                cron = cron,
+                trigger = triggerSpec,
                 description = command.description,
             )
             writeStdout(CliToolJson.encodeToString(ScheduleRecord.serializer(), created))
@@ -501,12 +491,23 @@ internal suspend fun executeCliToolCommand(
         is ImageCommand -> {
             val agentId = resolveTargetAgentId(command.agent, env)
             services.runtime.keepAgentAlive(agentId)
-            val artifact = services.runtime.generateImage(
+            val referencedImages = readLocalReferencedImages(command.referencedImagePaths.orEmpty())
+            val payload = services.runtime.generateImage(
                 agentId,
                 ImageGenToolArguments(
                     prompt = command.prompt,
-                    referencedImagePaths = command.referencedImagePaths,
+                    referencedImages = referencedImages,
                 ),
+            )
+            val savedPath = persistGeneratedImageLocally(
+                mediaRoot = resolveCliMediaRoot(env),
+                agentId = agentId,
+                base64 = payload.base64,
+                mimeType = payload.mimeType,
+            )
+            val artifact = GeneratedImageArtifact(
+                path = savedPath.toString(),
+                mimeType = payload.mimeType,
             )
             writeStdout(CliToolJson.encodeToString(GeneratedImageArtifact.serializer(), artifact))
         }
@@ -546,8 +547,12 @@ internal suspend fun executeCliToolCommand(
         }
         is McpServerToolCommand -> {
             val arguments = command.arguments.resolve(JsonObject.serializer(), readStdin)
-            val result = services.global.callMcpTool(command.tool.serverName, command.tool.toolName, arguments)
-            writeStdout(CliToolJson.encodeToString(CallToolResult.serializer(), result))
+            val rawResult = services.global.callMcpTool(command.tool.serverName, command.tool.toolName, arguments)
+            val materialized = rawResult.materializeImageBlocksLocally(
+                mediaRoot = resolveCliMediaRoot(env),
+                serverName = command.tool.serverName,
+            )
+            writeStdout(CliToolJson.encodeToString(CallToolResult.serializer(), materialized))
         }
         is ToolListCommand -> {
             val mcpDomains = loadDynamicMcpDomains(services)
@@ -620,13 +625,17 @@ private suspend fun executeSessionAgentOperation(
                     ?: throw OperationRejected("invalid_source", "Run this command from the calling Agent's tool context.")
                 val directory = command.cwd?.let { raw ->
                     require('\u0000' !in raw)
-                    val path = Path(raw)
-                    if (path.isAbsolute) path else Path(SystemCoroutineFileSystem.resolve(Path(".")), raw)
+                    if (raw == "~" || raw.startsWith("~/") || raw.startsWith("~\\")) {
+                        raw
+                    } else {
+                        val path = Path(raw)
+                        (if (path.isAbsolute) path else Path(SystemCoroutineFileSystem.resolve(Path(".")), raw)).toString()
+                    }
                 }
                 phase = "spawn"
                 mutationStarted = true
                 when (val reply = services.runtime.spawnSubagent(
-                    SubagentSpawnRequest(source, text, command.name, command.model, command.reasoningEffort, directory?.toString()),
+                    SubagentSpawnRequest(source, text, command.name, command.model, command.reasoningEffort, directory),
                 )) {
                     is SubagentSpawnResult.Created -> buildJsonObject {
                         put("root_agent_id", reply.rootAgentId.value)
@@ -665,7 +674,7 @@ private suspend fun executeSessionAgentOperation(
                 val targetEnvId = command.envId?.trim()
                 val overrideDir = command.cwd?.let { raw ->
                     require('\u0000' !in raw)
-                    if (targetEnvId != null) {
+                    if (targetEnvId != null || raw == "~" || raw.startsWith("~/") || raw.startsWith("~\\")) {
                         raw
                     } else {
                         val path = Path(raw)
@@ -916,7 +925,7 @@ private suspend fun readAgentStatus(services: RpcServices, agentId: AgentId, now
         }
     }
     return CliAgentStatusOutput(
-        agentId, settings.name, settings.cwd.toString(), settings.model, settings.reasoning.effort,
+        agentId, settings.name, settings.cwd, settings.model, settings.reasoning.effort,
         settings.serviceTier, settings.requestUserInputMode, running, latestIndex, now().toString(), contextWindow,
     )
 }
@@ -933,25 +942,147 @@ private suspend fun setMcpServerEnabled(
     services: RpcServices,
     serverName: String,
     enabled: Boolean,
-): McpManagedServerState {
-    while (true) {
-        val current = services.global.getSettings()
-        val existing = current.mcpServers[serverName]
-            ?: error("MCP server '$serverName' is not configured.")
-        if (existing.enabled != enabled) {
-            val updatedConfig = when (existing) {
-                is McpServerConfiguration.StreamableHttp -> existing.copy(enabled = enabled)
-                is McpServerConfiguration.Stdio -> existing.copy(enabled = enabled)
-            }
-            val updated = current.copy(mcpServers = current.mcpServers + (serverName to updatedConfig))
-            if (!services.global.compareAndSetSettings(current, updated)) {
-                delay(25)
-                continue
-            }
-        }
-        return services.global.getMcpServers().firstOrNull { it.serverName == serverName }
-            ?: error("MCP server '$serverName' is not configured.")
+): McpManagedServerState = services.global.setMcpServerEnabled(serverName, enabled)
+
+private fun resolveCliMediaRoot(env: (String) -> String?): Path {
+    val configured = env(KodexHomeEnvironmentVariable)?.trim()
+    return if (!configured.isNullOrEmpty() && '\u0000' !in configured) {
+        Path(configured)
+    } else {
+        KodexHome
     }
+}
+
+private suspend fun readLocalReferencedImages(paths: List<String>): List<ReferencedImageInput> {
+    if (paths.isEmpty()) return emptyList()
+    var totalEncodedBytes = 0L
+    val maxRawBytes = (MaxMediaPayloadBytes.toLong() / 4L) * 3L
+    return paths.map { rawPath ->
+        val trimmed = rawPath.trim()
+        require(trimmed.isNotEmpty()) { "`--image` path must not be blank." }
+        val filePath = Path(trimmed)
+        val bytes = SystemCoroutineFileSystem.readBytes(filePath, maxByteCount = maxRawBytes + 1L)
+        require(bytes.size.toLong() <= maxRawBytes) {
+            "Referenced image '$trimmed' exceeds 10 MiB encoded payload budget."
+        }
+        val encoded = Base64.encode(bytes)
+        totalEncodedBytes += encoded.length.toLong()
+        require(totalEncodedBytes <= MaxMediaPayloadBytes.toLong()) {
+            "Total referenced images encoded payload ($totalEncodedBytes bytes) exceeds 10 MiB budget."
+        }
+        val mime = sniffCliImageMimeType(bytes) ?: inferImageMimeFromExtension(trimmed) ?: "image/png"
+        ReferencedImageInput(
+            base64 = encoded,
+            mimeType = mime,
+            fileName = filePath.name,
+        )
+    }
+}
+
+private suspend fun persistGeneratedImageLocally(
+    mediaRoot: Path,
+    agentId: AgentId,
+    base64: String,
+    mimeType: String,
+): Path {
+    val cleaned = base64.trim()
+    require(cleaned.length <= MaxMediaPayloadBytes) {
+        "Generated image encoded payload (${cleaned.length} bytes) exceeds 10 MiB budget."
+    }
+    val bytes = Base64.decode(cleaned)
+    val ext = when (mimeType.lowercase()) {
+        "image/jpeg", "image/jpg" -> "jpg"
+        "image/webp" -> "webp"
+        "image/gif" -> "gif"
+        else -> "png"
+    }
+    val dir = Path(mediaRoot, "media", "generated", agentId.value.toString())
+    SystemCoroutineFileSystem.createDirectories(dir)
+    val outPath = Path(dir, "${Uuid.generateV7()}.$ext")
+    SystemCoroutineFileSystem.writeBytes(outPath, bytes)
+    return outPath
+}
+
+private suspend fun CallToolResult.materializeImageBlocksLocally(
+    mediaRoot: Path,
+    serverName: String,
+): CallToolResult {
+    val rewritten = content.map { block ->
+        val obj = block as? JsonObject ?: return@map block
+        val type = (obj["type"] as? JsonPrimitive)?.contentOrNull
+        if (type != "image") return@map block
+        val rawData = (obj["data"] as? JsonPrimitive)?.contentOrNull ?: return@map block
+        require(rawData.length <= MaxMediaPayloadBytes) {
+            "MCP tool image encoded payload (${rawData.length} bytes) exceeds 10 MiB budget."
+        }
+        val payload = if (rawData.startsWith("data:", ignoreCase = true)) {
+            rawData.substringAfter(',', "")
+        } else {
+            rawData
+        }
+        val bytes = runCatching { Base64.Mime.decode(payload.trim()) }.getOrNull() ?: return@map block
+        val declaredMime = (obj["mimeType"] as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf(String::isNotEmpty)
+        val resolvedMime = declaredMime ?: sniffCliImageMimeType(bytes)
+        val ext = when (resolvedMime?.lowercase()) {
+            "image/png" -> "png"
+            "image/jpeg", "image/jpg" -> "jpg"
+            "image/gif" -> "gif"
+            "image/webp" -> "webp"
+            else -> "bin"
+        }
+        val safeServer = serverName.map { ch ->
+            if (ch.isLetterOrDigit() && ch.code < 128 || ch == '-' || ch == '_') ch else '_'
+        }.joinToString("").ifEmpty { "mcp" }
+        val directory = Path(mediaRoot, "media", "mcp", safeServer)
+        SystemCoroutineFileSystem.createDirectories(directory)
+        val savedPath = Path(directory, "${Uuid.generateV7()}.$ext")
+        SystemCoroutineFileSystem.writeBytes(savedPath, bytes)
+        buildJsonObject {
+            put("type", JsonPrimitive("image_file"))
+            put("path", JsonPrimitive(savedPath.toString()))
+            if (resolvedMime != null) {
+                put("mimeType", JsonPrimitive(resolvedMime))
+            }
+            obj["annotations"]?.let { put("annotations", it) }
+            obj["_meta"]?.let { put("_meta", it) }
+        }
+    }
+    return if (rewritten == content) this else copy(content = rewritten)
+}
+
+private fun sniffCliImageMimeType(bytes: ByteArray): String? = when {
+    bytes.size >= 8 &&
+        bytes[0] == 0x89.toByte() &&
+        bytes[1] == 0x50.toByte() &&
+        bytes[2] == 0x4E.toByte() &&
+        bytes[3] == 0x47.toByte() -> "image/png"
+    bytes.size >= 3 &&
+        bytes[0] == 0xFF.toByte() &&
+        bytes[1] == 0xD8.toByte() &&
+        bytes[2] == 0xFF.toByte() -> "image/jpeg"
+    bytes.size >= 6 &&
+        bytes[0] == 0x47.toByte() &&
+        bytes[1] == 0x49.toByte() &&
+        bytes[2] == 0x46.toByte() &&
+        bytes[3] == 0x38.toByte() -> "image/gif"
+    bytes.size >= 12 &&
+        bytes[0] == 0x52.toByte() &&
+        bytes[1] == 0x49.toByte() &&
+        bytes[2] == 0x46.toByte() &&
+        bytes[3] == 0x46.toByte() &&
+        bytes[8] == 0x57.toByte() &&
+        bytes[9] == 0x45.toByte() &&
+        bytes[10] == 0x42.toByte() &&
+        bytes[11] == 0x50.toByte() -> "image/webp"
+    else -> null
+}
+
+private fun inferImageMimeFromExtension(path: String): String? = when (path.substringAfterLast('.', "").lowercase()) {
+    "png" -> "image/png"
+    "jpg", "jpeg" -> "image/jpeg"
+    "webp" -> "image/webp"
+    "gif" -> "image/gif"
+    else -> null
 }
 
 private suspend fun <T> withConsistentStorageSnapshot(

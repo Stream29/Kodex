@@ -8,7 +8,6 @@ import io.github.stream29.kodex.app.sessioncatalog.contract.defaultSessionCatalo
 import io.github.stream29.kodex.env.protocol.BuiltInLocalEnvironmentIdValue
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.io.files.Path
 
 /**
  * Application-owned, reusable New Session surface, independent of persisted tabs.
@@ -40,7 +39,7 @@ public interface NewSessionViewModel : AgentSettingsViewModel, AutoCloseable {
      * Atomically updates both [environmentId] and [workingDirectory] for this draft without
      * overwriting [workingDirectory] with the target environment's home directory.
      */
-    public suspend fun updateEnvironmentAndDirectory(environmentId: String, workingDirectory: Path): Unit {
+    public suspend fun updateEnvironmentAndDirectory(environmentId: String, workingDirectory: String): Unit {
         updateWorkingDirectory(workingDirectory)
     }
 
@@ -69,7 +68,7 @@ public interface NewSessionViewModel : AgentSettingsViewModel, AutoCloseable {
 
 /** The CLI startup directory and environment, restored after each successfully consumed draft. */
 public data class NewSessionViewModelArguments(
-    public val initialWorkingDirectory: Path,
+    public val initialWorkingDirectory: String,
     public val initialEnvironmentId: String = BuiltInLocalEnvironmentIdValue,
 )
 

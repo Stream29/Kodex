@@ -20,7 +20,6 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingCustomT
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingToolCall
 import io.github.stream29.kodex.agentstorage.contract.StorageFrontier
 import io.github.stream29.kodex.agentstorage.contract.StorageFrontierMismatchException
-import io.github.stream29.kodex.agentstorage.contract.UndeliveredAskUserAnswer
 import io.github.stream29.kodex.agentstorage.contract.ext.answerAskUser
 import io.github.stream29.kodex.agentstorage.contract.ext.appendCompaction
 import io.github.stream29.kodex.agentstorage.contract.ext.buildCompactionRetainedItems
@@ -269,7 +268,6 @@ val inMemoryKodexAgentStorageTest by testSuite {
         assertEquals(indexBeforeAnswer + 1, storage.latestIndex())
         assertEquals(response, answered.answer?.response)
         assertEquals(listOf(answered), storage.getAskUsersAt(storage.latestIndex()))
-        assertEquals(1, storage.listUndeliveredAskUserAnswers().size)
 
         assertFailsWith<IllegalStateException> {
             storage.answerAskUser(created.askId, response, timestamp(3))
@@ -284,7 +282,6 @@ val inMemoryKodexAgentStorageTest by testSuite {
             response = response,
         )
         storage.commit(askEvent, timestamp(4))
-        assertTrue(storage.listUndeliveredAskUserAnswers().isEmpty())
         val retained = storage.buildCompactionRetainedItems(storage.latestIndex())
         assertEquals<List<Any>>(listOf(askEvent), retained)
     }
@@ -346,48 +343,5 @@ val inMemoryKodexAgentStorageTest by testSuite {
         // Fresh frontier after revert succeeds.
         val idx2 = storage.commitIfAt(StorageFrontier(epoch = 2L, latestIndex = 1), listOf(userMessage("fresh")))
         assertEquals(2, idx2)
-    }
-
-    test("listUndeliveredAskUserAnswers tracks answered entries across delivery and revert") {
-        val agentId = AgentId(7)
-        val storage = InMemoryKodexAgentStorage(settings("ask-model"), agentId = agentId)
-        assertEquals(emptyList(), storage.listUndeliveredAskUserAnswers())
-
-        val q1 = RequestUserInputArgs(
-            questions = listOf(RequestUserInputQuestion(id = "q1", header = "H1", question = "First?")),
-        )
-        val q2 = RequestUserInputArgs(
-            questions = listOf(RequestUserInputQuestion(id = "q2", header = "H2", question = "Second?")),
-        )
-        val ask1 = storage.createAskUser(q1, timestamp(1))
-        val ask2 = storage.createAskUser(q2, timestamp(2))
-        // Unanswered entries are excluded.
-        assertEquals(emptyList(), storage.listUndeliveredAskUserAnswers())
-
-        val resp1 = RequestUserInputResponse(answers = mapOf("q1" to RequestUserInputAnswer(listOf("yes"))))
-        val answered1 = ask1.copy(answer = AskUserAnswer(response = resp1, answeredAt = timestamp(3)))
-        val answerSnapIndex = storage.commit(AskUserSnapshot(listOf(answered1, ask2)), timestamp(3))
-        assertEquals(
-            listOf(UndeliveredAskUserAnswer(agentId = agentId, entry = answered1)),
-            storage.listUndeliveredAskUserAnswers(),
-        )
-
-        // Committing the StableAskUserEvent marks ask1 as delivered.
-        val deliveredEventIndex = storage.commit(
-            StableAskUserEvent(askId = ask1.askId, arguments = q1, response = resp1),
-            timestamp(4),
-        )
-        assertEquals(emptyList(), storage.listUndeliveredAskUserAnswers())
-
-        // Reverting back to before the StableAskUserEvent re-exposes the undelivered answer.
-        storage.revert(deliveredEventIndex)
-        assertEquals(
-            listOf(UndeliveredAskUserAnswer(agentId = agentId, entry = answered1)),
-            storage.listUndeliveredAskUserAnswers(),
-        )
-
-        // Reverting back to before the answer snapshot removes it again.
-        storage.revert(answerSnapIndex)
-        assertEquals(emptyList(), storage.listUndeliveredAskUserAnswers())
     }
 }

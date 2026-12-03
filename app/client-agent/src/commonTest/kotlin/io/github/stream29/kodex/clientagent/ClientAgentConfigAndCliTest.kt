@@ -2,11 +2,8 @@ package io.github.stream29.kodex.clientagent
 
 import io.github.stream29.kodex.env.protocol.BackendInstanceId
 import io.github.stream29.kodex.env.protocol.EnvironmentCapabilities
-import io.github.stream29.kodex.env.protocol.EnvironmentCapability
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.OsPlatform
-import io.github.stream29.kodex.mcp.contract.McpSecret
-import io.github.stream29.kodex.mcp.contract.McpServerConfiguration
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.CoroutineFileSystem
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSystem
 import kotlinx.coroutines.runBlocking
@@ -25,7 +22,6 @@ class ClientAgentConfigAndCliTest {
         val configFile = Path(tempDir, "nested/agent.yml")
         try {
             val secretToken = "super-secret-agent-bearer-token"
-            val mcpSecret = "super-secret-mcp-env-value"
             val original = ClientAgentConfig(
                 backendUrl = "https://kodex.example.com/api",
                 token = secretToken,
@@ -35,37 +31,160 @@ class ClientAgentConfigAndCliTest {
                 hostname = "mbp-work.local",
                 osPlatform = OsPlatform.Macos,
                 capabilities = EnvironmentCapabilities(
-                    capabilities = setOf(
-                        EnvironmentCapability.Shell,
-                        EnvironmentCapability.Filesystem,
-                        EnvironmentCapability.LocalMcp,
-                    ),
                     maxFrameBytes = 8 * 1024 * 1024,
                     maxConcurrentCalls = 16,
                 ),
                 allowInsecureLoopback = false,
                 reconnectDelayMillis = 2_500L,
-                localMcpServers = mapOf(
-                    "idea" to McpServerConfiguration.Stdio(
-                        command = "/usr/local/bin/idea-mcp",
-                        args = listOf("--stdio"),
-                        environment = mapOf("API_KEY" to McpSecret(mcpSecret)),
-                        workingDirectory = Path("/workspace"),
-                        enabled = true,
-                    ),
-                ),
                 agentConfigFile = configFile,
             )
 
-            // Verify token and MCP secret never appear in toString().
+            // Verify token never appears in toString().
             val rendered = original.toString()
             assertFalse(secretToken in rendered, "ClientAgentConfig.toString() leaked token!")
-            assertFalse(mcpSecret in rendered, "ClientAgentConfig.toString() leaked MCP secret!")
             assertTrue("token=<redacted>" in rendered)
 
             ClientAgentConfigStore.save(configFile, original)
             val loaded = ClientAgentConfigStore.load(configFile)
             assertEquals(original, loaded)
+        } finally {
+            deleteRecursively(tempDir)
+        }
+    }
+
+    @Test
+    fun legacyDaemonYamlCapabilitiesPreCheckFailsClosedOnRestrictedSubsetAndIgnoresLocalMcp(): Unit = runBlocking {
+        val tempDir = createTempTestDirectory("kodex-legacy-yaml")
+        try {
+            // 1. Full remaining standard surface (including retired LocalMcp) + legacy local_mcp_servers -> allowed
+            val fullLegacyPath = Path(tempDir, "full-legacy.yml")
+            SystemCoroutineFileSystem.writeString(
+                fullLegacyPath,
+                """
+                backend_url: https://kodex.example.com
+                token: tok-legacy-full
+                environment_id: env-legacy-1
+                display_name: Legacy Full
+                max_frame_bytes: 4194304
+                max_concurrent_calls: 12
+                capabilities:
+                  - Shell
+                  - Filesystem
+                  - Directory
+                  - ContextDiscovery
+                  - LocalMcp
+                  - Hooks
+                local_mcp_servers:
+                  idea:
+                    type: stdio
+                    command: /bin/echo
+                """.trimIndent(),
+            )
+            val loadedFull = ClientAgentConfigStore.load(fullLegacyPath)
+            assertEquals(4_194_304, loadedFull.capabilities.maxFrameBytes)
+            assertEquals(12, loadedFull.capabilities.maxConcurrentCalls)
+
+            // 2. Restricted non-empty subset -> MUST fail closed
+            val restrictedPath = Path(tempDir, "restricted.yml")
+            SystemCoroutineFileSystem.writeString(
+                restrictedPath,
+                """
+                backend_url: https://kodex.example.com
+                token: tok-legacy-restricted
+                environment_id: env-legacy-2
+                display_name: Legacy Restricted
+                capabilities:
+                  - Shell
+                  - Directory
+                """.trimIndent(),
+            )
+            val restrictedError = assertFailsWith<IllegalArgumentException> {
+                ClientAgentConfigStore.load(restrictedPath)
+            }
+            assertTrue("capabilities" in restrictedError.message.orEmpty())
+
+            // 3. Empty capabilities list -> MUST fail closed
+            val emptyCapsPath = Path(tempDir, "empty-caps.yml")
+            SystemCoroutineFileSystem.writeString(
+                emptyCapsPath,
+                """
+                backend_url: https://kodex.example.com
+                token: tok-legacy-empty
+                environment_id: env-legacy-3
+                display_name: Legacy Empty
+                capabilities: []
+                """.trimIndent(),
+            )
+            assertFailsWith<IllegalArgumentException> {
+                ClientAgentConfigStore.load(emptyCapsPath)
+            }
+        } finally {
+            deleteRecursively(tempDir)
+        }
+    }
+
+    @Test
+    fun sameTargetReRegisterMergesTuningOptionsWhileDifferentTargetResets() = runBlocking {
+        val tempDir = createTempTestDirectory("kodex-reregister")
+        val configFile = Path(tempDir, "daemon.yml")
+        try {
+            // Seed existing config with custom tuning options.
+            ClientAgentConfigStore.save(
+                configFile,
+                ClientAgentConfig(
+                    backendUrl = "https://backend.example.com",
+                    token = "old-token",
+                    environmentId = EnvironmentId("env-merge-01"),
+                    displayName = "Old Name",
+                    expectedBackendInstanceId = BackendInstanceId("backend-old"),
+                    hostname = "custom-host.local",
+                    capabilities = EnvironmentCapabilities(
+                        maxFrameBytes = 4 * 1024 * 1024,
+                        maxConcurrentCalls = 8,
+                    ),
+                    reconnectDelayMillis = 3_500L,
+                    agentConfigFile = configFile,
+                ),
+            )
+
+            // Same normalized endpoint + same environmentId -> preserves custom tuning options!
+            val mergeExit = executeClientAgentRegister(
+                options = ClientAgentDaemonOptions(
+                    backendUrl = "https://backend.example.com/agent/v1/connect",
+                    token = "rotated-token",
+                    envId = "env-merge-01",
+                    displayName = "Updated Name",
+                    configPath = configFile.toString(),
+                ),
+                output = { _, _ -> },
+                env = { null },
+            )
+            assertEquals(0, mergeExit)
+            val merged = ClientAgentConfigStore.load(configFile)
+            assertEquals("rotated-token", merged.token)
+            assertEquals("Updated Name", merged.displayName)
+            assertEquals(3_500L, merged.reconnectDelayMillis)
+            assertEquals(4 * 1024 * 1024, merged.capabilities.maxFrameBytes)
+            assertEquals(8, merged.capabilities.maxConcurrentCalls)
+            assertEquals("custom-host.local", merged.hostname)
+
+            // Different environmentId -> resets tuning options to defaults!
+            val diffExit = executeClientAgentRegister(
+                options = ClientAgentDaemonOptions(
+                    backendUrl = "https://backend.example.com",
+                    token = "new-env-token",
+                    envId = "env-other-02",
+                    displayName = "Other Node",
+                    configPath = configFile.toString(),
+                ),
+                output = { _, _ -> },
+                env = { null },
+            )
+            assertEquals(0, diffExit)
+            val replaced = ClientAgentConfigStore.load(configFile)
+            assertEquals(EnvironmentId("env-other-02"), replaced.environmentId)
+            assertEquals(1_000L, replaced.reconnectDelayMillis)
+            assertEquals(defaultClientAgentCapabilities(), replaced.capabilities)
         } finally {
             deleteRecursively(tempDir)
         }
@@ -118,15 +237,14 @@ class ClientAgentConfigAndCliTest {
 
             val messages = mutableListOf<Pair<String, Boolean>>()
             val secretToken = "cli-register-secret-token"
-            val exitCode = runClientAgentCli(
-                args = listOf(
-                    "register",
-                    "--backend-url", "https://backend.example.com",
-                    "--token", secretToken,
-                    "--env-id", "env-cli-01",
-                    "--name", "CLI Registered Node",
-                    "--backend-id", "backend-01",
-                    "--config", configFile.toString(),
+            val exitCode = executeClientAgentRegister(
+                options = ClientAgentDaemonOptions(
+                    backendUrl = "https://backend.example.com",
+                    token = secretToken,
+                    envId = "env-cli-01",
+                    displayName = "CLI Registered Node",
+                    expectedBackendInstanceId = "backend-01",
+                    configPath = configFile.toString(),
                 ),
                 output = { msg, err -> messages += msg to err },
                 env = { null },

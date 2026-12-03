@@ -11,20 +11,19 @@ import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 
-/** One repository's process-local invalidations, independent of durable `(environmentId, cwd)` group nonces. */
-internal class SessionGroupNonces(initialNonces: Map<SessionCatalogGroup, Long>) {
+/** Process-local monotonic invalidation counters for `(environmentId, cwd)` session group heads and observed pages. */
+internal class SessionGroupNonces {
     private data class Snapshot(
         val epoch: Long = 0,
         val groupsEpoch: Long = 0,
         val pages: Map<SessionCatalogGroup, PageToken> = emptyMap(),
-        val nonces: Map<SessionCatalogGroup, Long>,
         val runningRows: Map<AgentId, SessionCatalogGroup> = emptyMap(),
         val runningGroups: Set<SessionCatalogGroup> = emptySet(),
     )
 
     private data class PageToken(val epoch: Long, val observers: Int)
 
-    private val state = MutableStateFlow(Snapshot(nonces = initialNonces))
+    private val state = MutableStateFlow(Snapshot())
     val groups: Flow<Long> = state.map { it.groupsEpoch }.distinctUntilChanged()
 
     fun group(
@@ -39,7 +38,7 @@ internal class SessionGroupNonces(initialNonces: Map<SessionCatalogGroup, Long>)
 
     fun group(group: SessionCatalogGroup): Flow<Long> = flow {
         state.update { snapshot ->
-            val old = snapshot.pages[group] ?: PageToken(0, 0)
+            val old = snapshot.pages[group] ?: PageToken(snapshot.epoch, 0)
             snapshot.copy(pages = snapshot.pages + (group to old.copy(observers = old.observers + 1)))
         }
         try {
@@ -47,7 +46,7 @@ internal class SessionGroupNonces(initialNonces: Map<SessionCatalogGroup, Long>)
         } finally {
             state.update { snapshot ->
                 val old = snapshot.pages.getValue(group)
-                val pages = if (old.observers == 1 && group !in snapshot.nonces) {
+                val pages = if (old.observers <= 1) {
                     snapshot.pages - group
                 } else {
                     snapshot.pages + (group to old.copy(observers = old.observers - 1))
@@ -57,46 +56,43 @@ internal class SessionGroupNonces(initialNonces: Map<SessionCatalogGroup, Long>)
         }
     }
 
-    /** Called after commit while the new inventory and root-to-group mapping are synchronized. */
-    fun committed(affected: Map<SessionCatalogGroup, Long?>, running: Map<AgentId, SessionCatalogGroup>) {
+    /** Called after a normal write commits; invalidates heads and every affected old/new group key. */
+    fun committed(affected: Set<SessionCatalogGroup>, running: Map<AgentId, SessionCatalogGroup>) {
+        if (affected.isEmpty()) return
         state.update { before ->
-            val nonces = before.nonces.toMutableMap()
-            for ((group, nonce) in affected) {
-                if (nonce == null) nonces.remove(group) else nonces[group] = nonce
-            }
-            before.advance(nonces, affected.keys, running, invalidateRows = true)
+            before.advance(mutatedGroups = affected, running = running, invalidateAllObservedPages = false)
         }
     }
 
     /**
-     * A root turn transition always invalidates its row. The headers only need refreshing if a
-     * group's aggregate running state changed. Neither action touches durable nonces.
+     * A root turn transition always invalidates its row's observed page. Heads only refresh
+     * when a group's aggregate running state changes.
      */
     fun runningChanged(running: Map<AgentId, SessionCatalogGroup>) {
-        state.update { it.advance(it.nonces, emptySet(), running, invalidateRows = true) }
+        state.update { before ->
+            before.advance(mutatedGroups = emptySet(), running = running, invalidateAllObservedPages = false)
+        }
     }
 
-    /** A remote signal is a hint, not a mutation. Invalidate only differences found in PG or the running projection. */
-    fun reconcile(nonces: Map<SessionCatalogGroup, Long>, running: Map<AgentId, SessionCatalogGroup>) {
+    /** Called after canonical reread during server `resync()`; invalidates heads and ALL observed pages. */
+    fun resynced(running: Map<AgentId, SessionCatalogGroup>) {
         state.update { before ->
-            val candidates = before.nonces.keys + nonces.keys
-            before.advance(nonces, candidates, running, invalidateRows = false)
+            before.advance(mutatedGroups = emptySet(), running = running, invalidateAllObservedPages = true)
         }
     }
 
     private fun Snapshot.advance(
-        durable: Map<SessionCatalogGroup, Long>,
-        candidates: Set<SessionCatalogGroup>,
+        mutatedGroups: Set<SessionCatalogGroup>,
         running: Map<AgentId, SessionCatalogGroup>,
-        invalidateRows: Boolean,
+        invalidateAllObservedPages: Boolean,
     ): Snapshot {
         val nextRunningGroups = running.values.toSet()
-        val changedHeads = (candidates.filter { nonces[it] != durable[it] } +
-            runningGroups.filterNot { it in nextRunningGroups } +
-            nextRunningGroups.filterNot { it in runningGroups }).toSet()
-        val affected = buildSet {
-            addAll(changedHeads)
-            if (invalidateRows && runningRows != running) {
+        val runningHeadDelta = (runningGroups - nextRunningGroups) + (nextRunningGroups - runningGroups)
+        val headsChanged = invalidateAllObservedPages || mutatedGroups.isNotEmpty() || runningHeadDelta.isNotEmpty()
+        val changedRowGroups = buildSet {
+            addAll(mutatedGroups)
+            addAll(runningHeadDelta)
+            if (runningRows != running) {
                 for (root in runningRows.keys + running.keys) {
                     if ((root in runningRows) == (root in running) && runningRows[root] == running[root]) continue
                     runningRows[root]?.let(::add)
@@ -104,19 +100,25 @@ internal class SessionGroupNonces(initialNonces: Map<SessionCatalogGroup, Long>)
                 }
             }
         }
-        if (affected.isEmpty()) return this
+        val targetPages = if (invalidateAllObservedPages) pages.keys else changedRowGroups.filterTo(mutableSetOf()) { it in pages }
+        if (!headsChanged && targetPages.isEmpty() && runningRows == running && runningGroups == nextRunningGroups) {
+            return this
+        }
         val next = epoch + 1
         return copy(
             epoch = next,
-            groupsEpoch = if (changedHeads.isNotEmpty()) next else groupsEpoch,
-            pages = pages.toMutableMap().apply {
-                for (group in affected) {
-                    val observers = get(group)?.observers ?: 0
-                    if (group in durable || observers > 0) put(group, PageToken(next, observers)) else remove(group)
+            groupsEpoch = if (headsChanged) next else groupsEpoch,
+            pages = if (targetPages.isEmpty()) {
+                pages
+            } else {
+                pages.toMutableMap().apply {
+                    for (group in targetPages) {
+                        val observers = get(group)?.observers ?: continue
+                        put(group, PageToken(next, observers))
+                    }
                 }
             },
-            nonces = durable,
-            runningRows = if (invalidateRows) running else runningRows,
+            runningRows = running,
             runningGroups = nextRunningGroups,
         )
     }

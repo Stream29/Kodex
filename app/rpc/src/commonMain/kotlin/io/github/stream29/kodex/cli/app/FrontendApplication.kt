@@ -21,11 +21,10 @@ import io.github.stream29.kodex.rpc.models.OAuthTarget
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.flow.*
-import kotlinx.io.files.Path
 
 public actual suspend fun <R> withFrontendApplication(
     connection: FrontendRpcConnection,
-    workingDirectory: Path,
+    workingDirectory: String,
     applicationWidth: Int?,
     render: suspend CoroutineScope.(KodexApplication) -> R,
 ): R = coroutineScope {
@@ -61,7 +60,7 @@ public actual suspend fun <R> withFrontendApplication(
             sessionViews.reactivate(RpcServices(RestoringRpcClient(client)), isConnected)
         }
         val draftFactory = DefaultNewSessionViewModelFactory(sessionViews, sessionViews, settings, frontendScope)
-        val directoryPicker = { path: Path, environmentId: String ->
+        val directoryPicker = { path: String, environmentId: String ->
             val normalizedEnv = environmentId.trim().ifEmpty { BuiltInLocalEnvironmentIdValue }
             val envDescriptor = settings.environments.value.firstOrNull { it.environmentId.value == normalizedEnv }
             val envLabel = if (normalizedEnv == BuiltInLocalEnvironmentIdValue) null
@@ -69,7 +68,7 @@ public actual suspend fun <R> withFrontendApplication(
                 ?: envDescriptor?.hostname?.takeIf(String::isNotBlank)
                 ?: normalizedEnv
             val deps = object : DirectoryPickerDependencies {
-                override val browser = RpcDirectoryPickerBrowser(services.global, cwd.toString(), normalizedEnv)
+                override val browser = RpcDirectoryPickerBrowser(services.global, cwd, normalizedEnv)
             }
             createDirectoryPickerViewModel(path, deps, frontendScope, normalizedEnv, envLabel)
         }
@@ -107,7 +106,7 @@ public actual suspend fun <R> withFrontendApplication(
                     }
                 createSettingsViewModel(
                     arguments.initialPage,
-                    RpcGlobalEditor(settings, services.global, frontendScope, cwd.toString(), oauthRpc),
+                    RpcGlobalEditor(settings, services.global, frontendScope, cwd, oauthRpc),
                     createSessionSettingsViewModel(
                         SessionSettingsDependencies(
                             source,

@@ -18,13 +18,10 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCr
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
 import io.github.stream29.kodex.agentturn.contract.TurnControl
-import io.github.stream29.kodex.agentturn.contract.TurnControlInterruptMode
 import io.github.stream29.kodex.agentturn.contract.TurnStore
-import io.github.stream29.kodex.agentturn.core.publishTurnWakeup
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 import io.github.stream29.kodex.tool.unifiedexec.UnifiedExecProcessSession
-import io.github.stream29.kodex.utils.mq.MqBroker
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
@@ -46,27 +43,21 @@ import kotlin.uuid.Uuid
  */
 public fun AgentEventBus(
     repository: KodexSessionRepository,
-    broker: MqBroker,
     turnStore: TurnStore? = null,
     readTargetEpoch: (suspend (AgentId) -> Long?)? = null,
-    answerAskUser: (suspend (AgentId, AskId, RequestUserInputResponse) -> Pair<AskUserEntry, Long?>)? = null,
 ): AgentEventBus =
     RepositoryAgentEventBus(
         repository = repository,
-        broker = broker,
         turnStore = turnStore,
         readTargetEpoch = readTargetEpoch,
-        answerAskUser = answerAskUser,
     ).also { bus ->
         bus.attachWatchedTerminalExitObserver()
     }
 
 private class RepositoryAgentEventBus(
     private val repository: KodexSessionRepository,
-    override val broker: MqBroker,
     private val turnStore: TurnStore?,
     private val readTargetEpoch: (suspend (AgentId) -> Long?)?,
-    private val answerAskUser: (suspend (AgentId, AskId, RequestUserInputResponse) -> Pair<AskUserEntry, Long?>)?,
 ) : AgentEventBus {
     override suspend fun submitUserMessage(
         agentId: AgentId,
@@ -98,26 +89,6 @@ private class RepositoryAgentEventBus(
         askId: AskId,
         response: RequestUserInputResponse,
     ) {
-        val distributedStore = turnStore
-        val directAnswer = answerAskUser
-        val hasLocalSession = repository.openSessions.value[agentId]?.coroutineContext?.job?.isActive == true
-        if (distributedStore != null && directAnswer != null && !hasLocalSession) {
-            requireNotNull(repository.getAgentRecord(agentId)) { "Agent $agentId does not exist." }
-            val (answered, targetEpoch) = directAnswer(agentId, askId, response)
-            enqueueSteerAndWakeup(
-                distributedStore = distributedStore,
-                agentId = agentId,
-                targetEpoch = targetEpoch,
-                events = listOf(
-                    StableAskUserEvent(
-                        askId = answered.askId,
-                        arguments = answered.questions,
-                        response = response,
-                    ),
-                ),
-            )
-            return
-        }
         requireAgent(agentId).runtime.submitAskUserAnswer(askId, response)
     }
 
@@ -168,9 +139,7 @@ private class RepositoryAgentEventBus(
                 targetEpoch = targetEpoch,
                 events = events,
             ),
-            interruptMode = TurnControlInterruptMode.Steer,
         )
-        publishTurnWakeup(broker, agentId)
     }
 
     private suspend fun requireAgent(agentId: AgentId): KodexAgentSession =
@@ -235,8 +204,13 @@ private class RepositoryAgentEventBus(
                 } else {
                     combine(
                         watched.map { (id, pending) ->
-                            snapshot.activeSessions.getValue(id).exitCode.map { exitCode ->
-                                exitCode?.let { WatchedTerminalCheck(pending, id) }
+                            val session = snapshot.activeSessions.getValue(id)
+                            combine(session.exitCode, session.unavailableState) { exitCode, unavailable ->
+                                if (exitCode != null || unavailable != null) {
+                                    WatchedTerminalCheck(pending, id)
+                                } else {
+                                    null
+                                }
                             }
                         },
                     ) { candidates ->

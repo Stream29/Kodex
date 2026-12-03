@@ -5,12 +5,8 @@ package io.github.stream29.kodex.rpc.server
 
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
-import io.github.stream29.kodex.agenteventbus.AgentNotificationSignal
-import io.github.stream29.kodex.agenteventbus.BackendMqExchanges
-import io.github.stream29.kodex.agenteventbus.BackendSignalKeys
-import io.github.stream29.kodex.agenteventbus.publishNotification
-import io.github.stream29.kodex.agenteventbus.publishSignal
 import io.github.stream29.kodex.agentsession.inmemory.InMemorySessionStore
+import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
@@ -33,13 +29,7 @@ import io.github.stream29.kodex.rpc.models.*
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputQuestion
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSystem
-import io.github.stream29.kodex.utils.mq.DefaultMqTopicBufferCapacity
-import io.github.stream29.kodex.utils.mq.InMemoryMqBroker
-import io.github.stream29.kodex.utils.mq.MqBroker
-import io.github.stream29.kodex.utils.mq.MqTopicSignal
 import io.github.stream29.kodex.utils.rpcexception.*
-import io.github.stream29.kodex.utils.stream.InMemoryStreamService
-import io.github.stream29.kodex.utils.stream.StreamService
 import io.ktor.http.URLBuilder
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
@@ -54,95 +44,43 @@ import kotlin.time.Duration.Companion.seconds
 import kotlin.time.Instant
 
 val backendServicesTest by testSuite(compartment = { TestCompartment.RealTime }) {
-    test("injected broker carries committed settings, groups and notifications between backend graphs") {
-        val broker = InMemoryMqBroker()
-        val sharedStore = InMemorySessionStore()
-        withServices(broker = broker, store = sharedStore) { writer, _ ->
-            val home = writer.settings.contextSettings.value.kodexHome
-            withInMemoryBackendServices(
-                home, Path(home, "peer-codex"), Path(home, "agents"),
-                defaults = writer.global.getSettings(),
-                createLoginClient = { ServicesTestLogin() },
-                createClient = { mockOpenAiClient() },
-                broker = broker,
-                streamService = InMemoryStreamService(),
-                store = sharedStore,
-            ) { reader ->
-                val observed = Channel<MqTopicSignal.Message>(Channel.UNLIMITED)
-                val subscription = launch(start = CoroutineStart.UNDISPATCHED) {
-                    broker.subscribeTopic(BackendMqExchanges.Broadcast, setOf(BackendSignalKeys.AllGlobalSettings), DefaultMqTopicBufferCapacity)
-                        .filterIsInstance<MqTopicSignal.Message>().collect { observed.send(it) }
-                }
-                try {
-                    suspend fun expectSignal(key: String) {
-                        val message = observed.receive().message
-                        assertEquals(key, message.routingKey)
-                        assertTrue(message.body.isEmpty())
-                    }
-                    val old = writer.global.getSettings()
-                    val updated = old.copy(daemonTtlSeconds = 120)
-                    assertTrue(writer.global.compareAndSetSettings(old, old))
-                    assertTrue(writer.global.compareAndSetSettings(old, updated))
-                    assertFalse(writer.global.compareAndSetSettings(old, old))
-                    expectSignal(BackendSignalKeys.GlobalSettingsBackend)
-                    reader.global.getSettingsFlow().first { it == updated }
-                    val frontend = writer.global.getFrontendSettings()
-                    val nextFrontend = frontend.copy(newLineKey = NewLineKey.Enter)
-                    assertTrue(writer.global.compareAndSetFrontendSettings(frontend, nextFrontend))
-                    expectSignal(BackendSignalKeys.GlobalSettingsFrontend)
-                    reader.global.getFrontendSettingsFlow().first { it == nextFrontend }
-                    assertTrue(observed.tryReceive().isFailure)
+    test("single-instance settings reload, groups and in-process notifications work without MQ broker") {
+        withServices { services, _ ->
+            val home = services.settings.contextSettings.value.kodexHome
+            val old = services.global.getSettings()
+            val updated = old.copy(sessionTitle = SessionTitleSettings(enabled = !old.sessionTitle.enabled))
+            assertTrue(services.global.compareAndSetSettings(old, old))
+            assertTrue(services.global.compareAndSetSettings(old, updated))
+            assertFalse(services.global.compareAndSetSettings(old, old))
+            services.global.getSettingsFlow().first { it == updated }
 
-                    val mcpChanged = async(start = CoroutineStart.UNDISPATCHED) {
-                        broker.subscribeTopic(BackendMqExchanges.Broadcast, setOf(BackendSignalKeys.GlobalMcpServers), DefaultMqTopicBufferCapacity)
-                            .filterIsInstance<MqTopicSignal.Message>().first()
-                    }
-                    writer.settings.mcpConfigurations.update {
-                        mapOf("fixture" to McpServerConfiguration.StreamableHttp("https://example.invalid/mcp", enabled = false))
-                    }
-                    expectSignal(BackendSignalKeys.GlobalSettingsBackend)
-                    assertTrue(mcpChanged.await().message.body.isEmpty())
-                    reader.global.getMcpServersFlow().first { servers -> servers.any { it.serverName == "fixture" } }
+            val frontend = services.global.getFrontendSettings()
+            val nextFrontend = frontend.copy(newLineKey = NewLineKey.Enter)
+            assertTrue(services.global.compareAndSetFrontendSettings(frontend, nextFrontend))
+            services.global.getFrontendSettingsFlow().first { it == nextFrontend }
 
-                    val disk = UnifiedSettingsStore.open(home, old)
-                    val reloaded = disk.backendStore.update { it.copy(daemonTtlSeconds = 180) }
-                    assertTrue(disk.compareAndSetFrontend(nextFrontend, frontend))
-                    writer.settings.reloadSettings()
-                    expectSignal(BackendSignalKeys.GlobalSettingsBackend)
-                    expectSignal(BackendSignalKeys.GlobalSettingsFrontend)
-                    reader.global.getSettingsFlow().first { it == reloaded }
-                    reader.global.getFrontendSettingsFlow().first { it == frontend }
+            val disk = UnifiedSettingsStore.open(home, old)
+            val reloaded = disk.backendStore.update { it.copy(authSource = KodexAuthSource.Kodex) }
+            assertTrue(disk.compareAndSetFrontend(nextFrontend, frontend))
+            services.settings.reloadSettings()
+            services.global.getSettingsFlow().first { it == reloaded }
+            services.global.getFrontendSettingsFlow().first { it == frontend }
 
-                    assertTrue(disk.compareAndSetFrontend(frontend, nextFrontend))
-                    broker.publishSignal(BackendSignalKeys.GlobalSettingsFrontend)
-                    expectSignal(BackendSignalKeys.GlobalSettingsFrontend)
-                    writer.global.getFrontendSettingsFlow().first { it == nextFrontend }
-                    reader.global.getFrontendSettingsFlow().first { it == nextFrontend }
-
-                    val groupNonce = reader.global.getSessionGroupsNonceFlow().first()
-                    val groupChanged = async(start = CoroutineStart.UNDISPATCHED) {
-                        reader.global.getSessionGroupsNonceFlow().first { it != groupNonce }
-                    }
-                    val agentId = writer.global.createSession(home)
-                    groupChanged.await()
-                    assertEquals(agentId, reader.global.getSessionCatalog(false).single().rootAgentId)
-
-                    val stop = async(start = CoroutineStart.UNDISPATCHED) {
-                        reader.notifications.filterIsInstance<Notification.Stop.AssistantMessage>().first()
-                    }
-                    assertEquals(1, reader.notificationSubscriptionCount.value)
-                    writer.runtime.submit(agentId, listOf(ContentItem.InputText("question")))
-                    assertEquals(agentId, stop.await().agentId)
-                    assertEquals(0, reader.notificationSubscriptionCount.value)
-                    assertFailsWith<AgentNotActive> { reader.runtime.getState(agentId) }
-
-                    val error = async(start = CoroutineStart.UNDISPATCHED) { reader.notifications.first() }
-                    broker.publishNotification(AgentNotificationSignal.StopUnhandledError(agentId, agentId, "fixture"))
-                    assertEquals(Notification.Stop.UnhandledError(agentId, "fixture", agentId), error.await())
-                } finally {
-                    subscription.cancelAndJoin()
-                }
+            val groupNonce = services.global.getSessionGroupsNonceFlow().first()
+            val groupChanged = async(start = CoroutineStart.UNDISPATCHED) {
+                services.global.getSessionGroupsNonceFlow().first { it != groupNonce }
             }
+            val agentId = services.global.createSession(home.toString())
+            groupChanged.await()
+            assertEquals(agentId, services.global.getSessionCatalog(false).single().rootAgentId)
+
+            val stop = async(start = CoroutineStart.UNDISPATCHED) {
+                services.notifications.filterIsInstance<Notification.Stop.AssistantMessage>().first()
+            }
+            assertEquals(1, services.notificationSubscriptionCount.value)
+            services.runtime.submit(agentId, listOf(ContentItem.InputText("question")))
+            assertEquals(agentId, stop.await().agentId)
+            assertEquals(0, services.notificationSubscriptionCount.value)
         }
     }
 
@@ -209,9 +147,9 @@ val backendServicesTest by testSuite(compartment = { TestCompartment.RealTime })
                 val ask = withTimeout(5.seconds) { delivered.await() }
                 assertEquals(AgentId(90), ask.rootAgentId)
                 assertEquals(AgentId(91), ask.agentId)
-                val trigger = Instant.parse("2031-01-01T00:00:00Z")
-                global.createSchedule(AgentId(91), trigger, null, "child schedule")
-                val unrelated = global.createSchedule(AgentId(12), trigger, null, "unrelated schedule")
+                val trigger = ScheduleTriggerSpec.At(Instant.parse("2031-01-01T00:00:00Z"))
+                global.createSchedule(AgentId(91), trigger, "child schedule")
+                val unrelated = global.createSchedule(AgentId(12), trigger, "unrelated schedule")
                 assertTrue(global.deleteSession(AgentId(90)))
                 assertTrue(global.listSchedules(AgentId(91)).isEmpty())
                 assertEquals(listOf(unrelated), global.listSchedules(AgentId(12)))
@@ -276,7 +214,9 @@ val backendServicesTest by testSuite(compartment = { TestCompartment.RealTime })
                 val global = client.withService<GlobalRpc>()
                 val runtime = client.withService<AgentRuntimeRpc>()
                 val staleFrontend = global.getSettings()
-                val firstCwd = Path("/fixture/旧目录 with spaces")
+                val baseDir = Path(SystemTemporaryDirectory, "kodex-backend-services-${kotlin.random.Random.nextInt(1_000_000)}")
+                val firstCwdPath = Path(baseDir, "旧目录 with spaces").also { SystemCoroutineFileSystem.createDirectories(it) }
+                val firstCwd = SystemCoroutineFileSystem.resolve(firstCwdPath).toString()
                 val first = global.createSession(firstCwd)
                 val firstNonce = runtime.getCacheNonce(first)
                 val original = runtime.getLastCommitsIn(first, firstNonce, 0, 0, AgentCommitType.SettingsTypes, 1).single().commit as KodexAgentSettings
@@ -292,7 +232,8 @@ val backendServicesTest by testSuite(compartment = { TestCompartment.RealTime })
                     staleFrontend, staleFrontend.copy(newSession = defaults),
                 ))
                 assertNotEquals(defaults, staleFrontend.newSession)
-                val cwd = Path("/fixture/新目录 with spaces")
+                val cwdPath = Path(baseDir, "新目录 with spaces").also { SystemCoroutineFileSystem.createDirectories(it) }
+                val cwd = SystemCoroutineFileSystem.resolve(cwdPath).toString()
                 val second = global.createSession(cwd)
                 val current = runtime.getLastCommitsIn(second, runtime.getCacheNonce(second), 0, 0, AgentCommitType.SettingsTypes, 1).single().commit as KodexAgentSettings
                 assertEquals(defaults.model, current.model)
@@ -322,13 +263,13 @@ val backendServicesTest by testSuite(compartment = { TestCompartment.RealTime })
                 val global = RestoringRpcClient(raw).withService<GlobalRpc>()
                 val before = global.getSettings()
                 val front = global.getFrontendSettings()
-                val index = global.createSession(Path("."))
+                val index = global.createSession(".")
                 admitted = false // The graph/transport are deliberately still alive.
                 assertTrue(coroutineContext[Job]!!.isActive)
                 // Unknown RPC failures do not promise a concrete Exception type on Native.
-                assertTrue(runCatching { global.createSession(Path(".")) }.isFailure)
+                assertTrue(runCatching { global.createSession(".") }.isFailure)
                 assertTrue(runCatching { global.archiveSession(index) }.isFailure)
-                assertTrue(runCatching { global.compareAndSetSettings(before, before.copy(daemonTtlSeconds = 120)) }.isFailure)
+                assertTrue(runCatching { global.compareAndSetSettings(before, before.copy(sessionTitle = SessionTitleSettings(enabled = !before.sessionTitle.enabled))) }.isFailure)
                 assertTrue(runCatching { global.compareAndSetFrontendSettings(front, front.copy(newLineKey = io.github.stream29.kodex.cli.settings.NewLineKey.Enter)) }.isFailure)
                 assertTrue(runCatching { global.validateDirectory(DirectoryQuery(".", ".")) }.isFailure)
                 assertTrue(runCatching { global.listDirectories(DirectoryQuery(".", ".")) }.isFailure)
@@ -351,7 +292,7 @@ val backendServicesTest by testSuite(compartment = { TestCompartment.RealTime })
                 assertTrue(global.compareAndSetSettings(settings, settings.copy(sessionTitle = SessionTitleSettings(true))))
                 assertFalse(global.compareAndSetSettings(settings, settings))
                 assertEquals(emptyList(), global.getSessionCatalog(false))
-                val agentId = global.createSession(Path("."))
+                val agentId = global.createSession(".")
                 runtime.keepAgentAlive(agentId)
                 assertEquals(0, runtime.getLatestIndex(agentId))
                 assertTrue(global.getSessionCatalog(false).single().isActive)
@@ -390,10 +331,11 @@ val backendServicesTest by testSuite(compartment = { TestCompartment.RealTime })
                 val global = client.withService<GlobalRpc>()
                 val runtime = client.withService<AgentRuntimeRpc>()
                 val before = global.getSettings()
-                assertTrue(global.compareAndSetSettings(before, before.copy(daemonTtlSeconds = 123)))
+                val updatedSettings = before.copy(authSource = KodexAuthSource.Kodex)
+                assertTrue(global.compareAndSetSettings(before, updatedSettings))
                 val settingsFile = Path(home, "settings.yml")
-                assertTrue(fs.readString(settingsFile).contains("123"))
-                val agentId = global.createSession(Path("."))
+                assertTrue(fs.readString(settingsFile).contains("kodex"))
+                val agentId = global.createSession(".")
                 runtime.submit(agentId, listOf(ContentItem.InputText("Persistence mutation")))
                 runtime.getRunningTurnFlow(agentId).first { !it }
                 assertNull(fs.metadataOrNull(Path(home, "sessions")))
@@ -408,8 +350,8 @@ val backendServicesTest by testSuite(compartment = { TestCompartment.RealTime })
                 assertTrue(global.deleteSession(agentId))
                 assertTrue(global.getSessionCatalog(true).isEmpty())
                 assertNull(fs.metadataOrNull(Path(home, "sessions")))
-                assertEquals(123, global.getSettings().daemonTtlSeconds.toInt())
-                assertTrue(fs.readString(settingsFile).contains("123"))
+                assertEquals(KodexAuthSource.Kodex, global.getSettings().authSource)
+                assertTrue(fs.readString(settingsFile).contains("kodex"))
             }
         }
     }
@@ -439,7 +381,7 @@ val backendServicesTest by testSuite(compartment = { TestCompartment.RealTime })
                 val client = RestoringRpcClient(raw)
                 val global = client.withService<GlobalRpc>()
                 val runtime = client.withService<AgentRuntimeRpc>()
-                val agentId = global.createSession(Path("."))
+                val agentId = global.createSession(".")
                 val event = async(start = CoroutineStart.UNDISPATCHED) { services.notifications.first() }
                 services.notificationSubscriptionCount.first { it > 0 }
                 runtime.submit(agentId, listOf(ContentItem.InputText("question")))
@@ -458,7 +400,7 @@ val backendServicesTest by testSuite(compartment = { TestCompartment.RealTime })
                 val client = RestoringRpcClient(raw)
                 val global = client.withService<GlobalRpc>()
                 val runtime = client.withService<AgentRuntimeRpc>()
-                val index = global.createSession(Path("."))
+                val index = global.createSession(".")
                 val event = async(start = CoroutineStart.UNDISPATCHED) { services.notifications.first() }
                 services.notificationSubscriptionCount.first { it > 0 }
 
@@ -517,7 +459,7 @@ val backendServicesTest by testSuite(compartment = { TestCompartment.RealTime })
                 val client = RestoringRpcClient(raw)
                 val global = client.withService<GlobalRpc>()
                 val runtime = client.withService<AgentRuntimeRpc>()
-                val index = global.createSession(Path("."))
+                val index = global.createSession(".")
                 val event = async(start = CoroutineStart.UNDISPATCHED) { services.notifications.first() }
                 services.notificationSubscriptionCount.first { it > 0 }
 
@@ -604,8 +546,9 @@ val backendServicesTest by testSuite(compartment = { TestCompartment.RealTime })
 internal suspend fun withServices(
     titleGenerator: SessionTitleGenerator? = null,
     checkAdmission: () -> Unit = {},
-    broker: MqBroker = InMemoryMqBroker(),
-    streamService: StreamService = InMemoryStreamService(),
+    openOAuthListener: suspend (CoroutineScope, OAuthTarget, List<String>) -> OAuthLoopbackListener = { _, _, _ ->
+        error("OAuth listener not configured in test.")
+    },
     store: InMemorySessionStore = InMemorySessionStore(),
     onPersistenceCreated: suspend (InMemoryBackendPersistence) -> Unit = {},
     block: suspend CoroutineScope.(BackendServices, ServicesTestLogin) -> Unit,
@@ -651,8 +594,7 @@ internal suspend fun withServices(
             createLoginClient = { login }, createClient = { client },
             createTitleGenerator = { titleGenerator ?: OpenAiSessionTitleGenerator(it) },
             checkAdmission = checkAdmission,
-            broker = broker,
-            streamService = streamService,
+            openOAuthListener = openOAuthListener,
             store = store,
             onPersistenceCreated = onPersistenceCreated,
         ) { services ->

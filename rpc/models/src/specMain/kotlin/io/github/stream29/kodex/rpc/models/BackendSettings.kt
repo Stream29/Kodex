@@ -13,7 +13,7 @@ import kotlinx.serialization.Serializable
  *
  * The complete value crosses RPC, including credentials embedded in MCP configurations.
  * This is not a sanitized projection. Frontend preferences and local-error Hooks are separate.
- * Business notification Hooks and the daemon idle TTL belong to this section.
+ * Business notification Hooks belong to this section.
  * Nested values reuse their existing domain types.
  *
  * All fields are required so clients do not substitute local defaults for backend values.
@@ -36,10 +36,8 @@ public data class BackendSettings(
     public val sessionTitle: SessionTitleSettings,
     public val mcpServers: Map<String, McpServerConfiguration>,
     public val hooks: List<NotificationHook> = emptyList(),
-    public val daemonTtlSeconds: Long = -1,
 ) {
     init {
-        require(daemonTtlSeconds == -1L || daemonTtlSeconds > 0) { "Daemon TTL must be positive or -1." }
         require(hooks.map { it.name }.distinct().size == hooks.size) { "Backend Hook names must be unique." }
     }
 }

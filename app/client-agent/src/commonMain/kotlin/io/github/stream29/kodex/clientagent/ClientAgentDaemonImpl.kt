@@ -4,7 +4,6 @@
 package io.github.stream29.kodex.clientagent
 
 import io.github.oshai.kotlinlogging.KotlinLogging
-import io.github.stream29.kodex.env.protocol.ChunkStream
 import io.github.stream29.kodex.env.protocol.ConnectionGeneration
 import io.github.stream29.kodex.env.protocol.EnvironmentCallOutcome
 import io.github.stream29.kodex.env.protocol.EnvironmentControlFrame
@@ -13,8 +12,10 @@ import io.github.stream29.kodex.env.protocol.EnvironmentControlProtocolVersion
 import io.github.stream29.kodex.env.protocol.EnvironmentOperation
 import io.github.stream29.kodex.env.protocol.ExecutionCallId
 import io.github.stream29.kodex.env.protocol.HandshakeErrorCode
-import io.github.stream29.kodex.env.protocol.LifecycleCallDeduplicator
+import io.github.stream29.kodex.env.protocol.HttpUpgradeRejection
 import io.github.stream29.kodex.env.protocol.OsPlatform
+import io.github.stream29.kodex.env.protocol.classifyHttpUpgradeFailure
+import io.github.stream29.kodex.env.protocol.parseNormalizedBackendEndpoint
 import io.github.stream29.kodex.utils.coroutines.cancelAndJoin
 import io.github.stream29.kodex.utils.coroutines.supervisorChildScope
 import io.github.stream29.kodex.utils.osenvironment.environmentVariable
@@ -49,15 +50,22 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlin.coroutines.CoroutineContext
-import kotlin.io.encoding.Base64
 import kotlin.time.Clock
 import kotlin.time.TimeSource
 
 internal expect fun currentExecutableDirectory(): String?
 
+internal expect fun installDaemonShutdownSignalHandler(): AutoCloseable
+
+internal expect fun isDaemonShutdownSignalRequested(): Boolean
+
+internal expect fun createPlatformClientAgentHttpClient(
+    block: io.ktor.client.HttpClientConfig<*>.() -> Unit,
+): HttpClient
+
 internal fun createClientAgentHttpClient(
     maxFrameBytes: Long,
-): HttpClient = HttpClient {
+): HttpClient = createPlatformClientAgentHttpClient {
     followRedirects = false
     install(WebSockets) {
         maxFrameSize = maxFrameBytes
@@ -76,7 +84,6 @@ public actual class ClientAgentDaemon internal constructor(
     private val ownsExecutor: Boolean = suppliedExecutor == null
     private val executor: ClientAgentExecutor = suppliedExecutor ?: daemonScope.DefaultClientAgentExecutor(
         osPlatform = config.osPlatform,
-        localMcpServers = config.localMcpServers,
     )
 
     private val wsUrl: String = clientAgentWebSocketUrl(
@@ -89,8 +96,6 @@ public actual class ClientAgentDaemon internal constructor(
     )
 
     private val lifecycleMutex: Mutex = Mutex()
-    private val deduplicatorMutex: Mutex = Mutex()
-    private val deduplicator: LifecycleCallDeduplicator = LifecycleCallDeduplicator()
 
     private val mutableState: MutableStateFlow<ClientAgentSessionState> =
         MutableStateFlow(ClientAgentSessionState.Disconnected)
@@ -236,11 +241,10 @@ public actual class ClientAgentDaemon internal constructor(
 
         var activeGeneration: ConnectionGeneration? = null
         val callsScope = daemonScope.supervisorChildScope()
-        val activeCallsMutex = Mutex()
-        val activeCalls = linkedMapOf<ExecutionCallId, ActiveCallHandle>()
         var heartbeatJob: Job? = null
         var watchdogJob: Job? = null
         var terminalPushJob: Job? = null
+        var connectionCalls: ConnectionCallRegistry? = null
 
         try {
             val hello = EnvironmentControlFrame.AgentHello(
@@ -271,12 +275,13 @@ public actual class ClientAgentDaemon internal constructor(
             }
 
             activeGeneration = welcome.connectionGeneration
-            deduplicatorMutex.withLock {
-                val previous = deduplicator.currentGeneration
-                if (previous == null || welcome.connectionGeneration > previous) {
-                    deduplicator.reset(welcome.connectionGeneration)
-                }
-            }
+            // Fresh per-Welcome connection-scoped activeJobs + bounded recentCompletedIds (KX-R1-H7).
+            val registry = ConnectionCallRegistry(
+                maxConcurrentCalls = config.capabilities.maxConcurrentCalls,
+                maxRecentCompletedIds = MaxRecentCompletedCallIds,
+            )
+            connectionCalls = registry
+
             mutableState.value = ClientAgentSessionState.Connected(
                 backendInstanceId = welcome.backendInstanceId,
                 generation = welcome.connectionGeneration,
@@ -338,8 +343,7 @@ public actual class ClientAgentDaemon internal constructor(
                             frame = decoded,
                             activeGeneration = welcome.connectionGeneration,
                             callsScope = callsScope,
-                            activeCallsMutex = activeCallsMutex,
-                            activeCalls = activeCalls,
+                            registry = registry,
                             sendFrame = ::sendFrame,
                         )
                     }
@@ -347,8 +351,7 @@ public actual class ClientAgentDaemon internal constructor(
                         handleCancelCall(
                             frame = decoded,
                             activeGeneration = welcome.connectionGeneration,
-                            activeCallsMutex = activeCallsMutex,
-                            activeCalls = activeCalls,
+                            registry = registry,
                         )
                     }
                     is EnvironmentControlFrame.HandshakeRejected -> {
@@ -357,7 +360,6 @@ public actual class ClientAgentDaemon internal constructor(
                     is EnvironmentControlFrame.AgentHello,
                     is EnvironmentControlFrame.BackendWelcome,
                     is EnvironmentControlFrame.AgentDraining,
-                    is EnvironmentControlFrame.CallChunk,
                     is EnvironmentControlFrame.CallResult,
                     is EnvironmentControlFrame.TerminalExitedPush,
                     -> Unit
@@ -385,7 +387,7 @@ public actual class ClientAgentDaemon internal constructor(
                 watchdogJob?.cancelAndJoin()
                 terminalPushJob?.cancelAndJoin()
                 callsScope.cancelAndJoin()
-                activeCallsMutex.withLock { activeCalls.clear() }
+                connectionCalls?.clear()
                 runCatching { executor.cleanupDisconnected() }
             }
         }
@@ -422,8 +424,7 @@ public actual class ClientAgentDaemon internal constructor(
         frame: EnvironmentControlFrame.DispatchCall,
         activeGeneration: ConnectionGeneration,
         callsScope: CoroutineScope,
-        activeCallsMutex: Mutex,
-        activeCalls: MutableMap<ExecutionCallId, ActiveCallHandle>,
+        registry: ConnectionCallRegistry,
         sendFrame: suspend (EnvironmentControlFrame) -> Unit,
     ) {
         if (frame.generation != activeGeneration) {
@@ -433,62 +434,37 @@ public actual class ClientAgentDaemon internal constructor(
             return
         }
 
-        val claimed = deduplicatorMutex.withLock {
-            deduplicator.tryClaim(frame.generation, frame.callId)
-        }
-        if (!claimed) {
-            sendFrame(
-                EnvironmentControlFrame.CallResult(
-                    callId = frame.callId,
-                    generation = activeGeneration,
-                    outcome = EnvironmentCallOutcome.DuplicateRejected(
-                        message = "Duplicate execution callId '${frame.callId}' rejected in generation $activeGeneration",
-                    ),
-                ),
-            )
-            return
-        }
-
-        val requiredCapability = frame.operation.requiredCapability
-        if (!config.capabilities.supports(requiredCapability)) {
-            sendFrame(
-                EnvironmentControlFrame.CallResult(
-                    callId = frame.callId,
-                    generation = activeGeneration,
-                    outcome = EnvironmentCallOutcome.ToolError(
-                        message = "Capability $requiredCapability is not supported by environment '${config.environmentId}'",
-                        code = "CAPABILITY_UNSUPPORTED",
-                    ),
-                ),
-            )
-            return
-        }
-
         val handle = ActiveCallHandle()
-        val admitted = activeCallsMutex.withLock {
-            if (activeCalls.size >= config.capabilities.maxConcurrentCalls) {
-                false
-            } else {
-                activeCalls[frame.callId] = handle
-                true
-            }
-        }
-        if (!admitted) {
-            sendFrame(
-                EnvironmentControlFrame.CallResult(
-                    callId = frame.callId,
-                    generation = activeGeneration,
-                    outcome = EnvironmentCallOutcome.ToolError(
-                        message = "Concurrency limit reached (${config.capabilities.maxConcurrentCalls})",
-                        code = "CONCURRENCY_LIMIT_REACHED",
+        when (registry.tryAdmit(frame.callId, handle)) {
+            CallAdmission.Duplicate -> {
+                sendFrame(
+                    EnvironmentControlFrame.CallResult(
+                        callId = frame.callId,
+                        generation = activeGeneration,
+                        outcome = EnvironmentCallOutcome.DuplicateRejected(
+                            message = "Duplicate execution callId '${frame.callId}' rejected in generation $activeGeneration",
+                        ),
                     ),
-                ),
-            )
-            return
+                )
+                return
+            }
+            CallAdmission.ConcurrencyLimitReached -> {
+                sendFrame(
+                    EnvironmentControlFrame.CallResult(
+                        callId = frame.callId,
+                        generation = activeGeneration,
+                        outcome = EnvironmentCallOutcome.ToolError(
+                            message = "Concurrency limit reached (${config.capabilities.maxConcurrentCalls})",
+                            code = "CONCURRENCY_LIMIT_REACHED",
+                        ),
+                    ),
+                )
+                return
+            }
+            CallAdmission.Admitted -> Unit
         }
 
         val job = callsScope.launch {
-            var chunkSequence = 0L
             try {
                 val effectiveInjectedEnv = if (
                     frame.operation is EnvironmentOperation.ExecCommand ||
@@ -509,32 +485,25 @@ public actual class ClientAgentDaemon internal constructor(
                     agentId = frame.agentId,
                     operation = frame.operation,
                     injectedEnv = effectiveInjectedEnv,
-                ) { stream: ChunkStream, bytes: ByteArray ->
-                    if (bytes.isNotEmpty()) {
-                        sendFrame(
-                            EnvironmentControlFrame.CallChunk(
-                                callId = frame.callId,
-                                generation = activeGeneration,
-                                sequence = ++chunkSequence,
-                                stream = stream,
-                                dataBase64 = Base64.encode(bytes),
-                            ),
-                        )
-                    }
-                }
+                )
                 val outcome = if (handle.cancelledByBackend) {
                     EnvironmentCallOutcome.Cancelled(handle.cancelReason)
                 } else {
                     EnvironmentCallOutcome.Succeeded(result)
                 }
-                sendFrame(
-                    EnvironmentControlFrame.CallResult(
-                        callId = frame.callId,
-                        generation = activeGeneration,
-                        outcome = outcome,
-                    ),
-                )
+                try {
+                    sendFrame(
+                        EnvironmentControlFrame.CallResult(
+                            callId = frame.callId,
+                            generation = activeGeneration,
+                            outcome = outcome,
+                        ),
+                    )
+                } finally {
+                    executor.onCallResultSent(frame.callId)
+                }
             } catch (cancelled: CancellationException) {
+                executor.onCallResultSent(frame.callId)
                 if (handle.cancelledByBackend) {
                     withContext(NonCancellable) {
                         runCatching { executor.cancelCall(frame.callId) }
@@ -552,6 +521,7 @@ public actual class ClientAgentDaemon internal constructor(
                     throw cancelled
                 }
             } catch (failure: Throwable) {
+                executor.onCallResultSent(frame.callId)
                 if (failure is Error) throw failure
                 runCatching {
                     sendFrame(
@@ -566,11 +536,7 @@ public actual class ClientAgentDaemon internal constructor(
                 }
             } finally {
                 withContext(NonCancellable) {
-                    activeCallsMutex.withLock {
-                        if (activeCalls[frame.callId] === handle) {
-                            activeCalls.remove(frame.callId)
-                        }
-                    }
+                    registry.markCompleted(frame.callId, handle)
                 }
             }
         }
@@ -580,11 +546,10 @@ public actual class ClientAgentDaemon internal constructor(
     private suspend fun handleCancelCall(
         frame: EnvironmentControlFrame.CancelCall,
         activeGeneration: ConnectionGeneration,
-        activeCallsMutex: Mutex,
-        activeCalls: MutableMap<ExecutionCallId, ActiveCallHandle>,
+        registry: ConnectionCallRegistry,
     ) {
         if (frame.generation != activeGeneration) return
-        val handle = activeCallsMutex.withLock { activeCalls[frame.callId] }
+        val handle = registry.findActive(frame.callId)
         if (handle != null) {
             handle.cancelledByBackend = true
             handle.cancelReason = frame.reason
@@ -608,6 +573,56 @@ public actual fun CoroutineScope.ClientAgentDaemon(
     suppliedHttpClient = httpClient,
 )
 
+private enum class CallAdmission {
+    Admitted,
+    Duplicate,
+    ConcurrencyLimitReached,
+}
+
+private class ConnectionCallRegistry(
+    private val maxConcurrentCalls: Int,
+    private val maxRecentCompletedIds: Int,
+) {
+    private val mutex = Mutex()
+    private val activeJobs = linkedMapOf<ExecutionCallId, ActiveCallHandle>()
+    private val recentCompletedIds = LinkedHashSet<ExecutionCallId>()
+
+    suspend fun tryAdmit(callId: ExecutionCallId, handle: ActiveCallHandle): CallAdmission = mutex.withLock {
+        if (callId in activeJobs || callId in recentCompletedIds) {
+            return@withLock CallAdmission.Duplicate
+        }
+        if (activeJobs.size >= maxConcurrentCalls) {
+            return@withLock CallAdmission.ConcurrencyLimitReached
+        }
+        activeJobs[callId] = handle
+        CallAdmission.Admitted
+    }
+
+    suspend fun findActive(callId: ExecutionCallId): ActiveCallHandle? = mutex.withLock {
+        activeJobs[callId]
+    }
+
+    suspend fun markCompleted(callId: ExecutionCallId, handle: ActiveCallHandle) {
+        mutex.withLock {
+            if (activeJobs[callId] === handle) {
+                activeJobs.remove(callId)
+            }
+            recentCompletedIds.add(callId)
+            while (recentCompletedIds.size > maxRecentCompletedIds) {
+                val eldest = recentCompletedIds.firstOrNull() ?: break
+                recentCompletedIds.remove(eldest)
+            }
+        }
+    }
+
+    suspend fun clear() {
+        mutex.withLock {
+            activeJobs.clear()
+            recentCompletedIds.clear()
+        }
+    }
+}
+
 private class ActiveCallHandle {
     val jobReady: CompletableDeferred<Job> = CompletableDeferred()
     var cancelledByBackend: Boolean = false
@@ -619,51 +634,22 @@ private class HandshakeTerminalRejection(
     val reason: String,
 ) : IllegalStateException("Handshake rejected ($code): $reason")
 
-private fun classifyHttpUpgradeRejection(failure: Throwable): ClientAgentSessionState.Rejected? {
-    var current: Throwable? = failure
-    while (current != null) {
-        if (current is ResponseException) {
-            return when (current.response.status.value) {
-                401 -> ClientAgentSessionState.Rejected(
-                    HandshakeErrorCode.UNAUTHORIZED,
-                    "Backend rejected authentication (HTTP 401)",
-                )
-                403 -> ClientAgentSessionState.Rejected(
-                    HandshakeErrorCode.ROLE_FORBIDDEN,
-                    "Backend refused agent role (HTTP 403)",
-                )
-                else -> null
-            }
-        }
-        val text = current.message.orEmpty()
-        when {
-            "401" in text && (
-                "Unauthorized" in text ||
-                    "status 401" in text ||
-                    "received 401" in text ||
-                    "was 401" in text
-                ) -> {
-                return ClientAgentSessionState.Rejected(
-                    HandshakeErrorCode.UNAUTHORIZED,
-                    "Backend rejected authentication (HTTP 401)",
-                )
-            }
-            "403" in text && (
-                "Forbidden" in text ||
-                    "status 403" in text ||
-                    "received 403" in text ||
-                    "was 403" in text
-                ) -> {
-                return ClientAgentSessionState.Rejected(
-                    HandshakeErrorCode.ROLE_FORBIDDEN,
-                    "Backend refused agent role (HTTP 403)",
-                )
-            }
-        }
-        current = current.cause?.takeIf { it !== current }
+private fun classifyHttpUpgradeRejection(failure: Throwable): ClientAgentSessionState.Rejected? =
+    when (classifyHttpUpgradeFailure(failure) { (it as? ResponseException)?.response?.status?.value }) {
+        HttpUpgradeRejection.Unauthorized -> ClientAgentSessionState.Rejected(
+            HandshakeErrorCode.UNAUTHORIZED,
+            "Backend rejected authentication (HTTP 401)",
+        )
+        HttpUpgradeRejection.Forbidden -> ClientAgentSessionState.Rejected(
+            HandshakeErrorCode.ROLE_FORBIDDEN,
+            "Backend refused agent role (HTTP 403)",
+        )
+        HttpUpgradeRejection.UpgradeRequired -> ClientAgentSessionState.Rejected(
+            HandshakeErrorCode.UNSUPPORTED_PROTOCOL,
+            "Backend rejected protocol version (HTTP 426)",
+        )
+        null -> null
     }
-    return null
-}
 
 internal fun buildClientAgentShellEnvironment(
     frameInjectedEnv: Map<String, String>,
@@ -674,11 +660,8 @@ internal fun buildClientAgentShellEnvironment(
 ): Map<String, String> = buildMap {
     putAll(frameInjectedEnv)
     if ("KODEX_BACKEND_TOKEN" in frameInjectedEnv) {
-        val currentBackendUrl = this["KODEX_BACKEND_URL"].orEmpty()
-        if (currentBackendUrl.isBlank() || "://0.0.0.0" in currentBackendUrl || "://[::]" in currentBackendUrl) {
-            httpBaseUrlFromAgentBackendUrl(backendUrl)?.let { derived ->
-                put("KODEX_BACKEND_URL", derived)
-            }
+        httpBaseUrlFromAgentBackendUrl(backendUrl)?.let { derived ->
+            put("KODEX_BACKEND_URL", derived)
         }
     }
     val nonBlankExeDir = executableDir?.trim()?.takeIf(String::isNotEmpty)
@@ -692,17 +675,15 @@ internal fun buildClientAgentShellEnvironment(
     }
 }
 
-internal fun httpBaseUrlFromAgentBackendUrl(backendUrl: String): String? {
-    val trimmed = backendUrl.trim().trimEnd('/')
-    val httpNormalized = when {
-        trimmed.startsWith("https://") || trimmed.startsWith("http://") -> trimmed
-        trimmed.startsWith("wss://") -> "https://" + trimmed.removePrefix("wss://")
-        trimmed.startsWith("ws://") -> "http://" + trimmed.removePrefix("ws://")
-        else -> return null
-    }
-    return httpNormalized.removeSuffix("/agent/v1/connect").trimEnd('/')
-}
+internal fun httpBaseUrlFromAgentBackendUrl(backendUrl: String): String? =
+    runCatching {
+        parseNormalizedBackendEndpoint(
+            rawUrl = backendUrl,
+            stripAgentConnectSuffix = true,
+        ).httpBaseUrl
+    }.getOrNull()
 
 private val DaemonLogger = KotlinLogging.logger {}
 private const val ConnectTimeoutMillis: Long = 10_000L
 private const val HandshakeTimeoutMillis: Long = 15_000L
+private const val MaxRecentCompletedCallIds: Int = 4096

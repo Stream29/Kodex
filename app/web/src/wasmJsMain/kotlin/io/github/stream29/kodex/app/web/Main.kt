@@ -26,6 +26,7 @@ import io.github.stream29.kodex.app.ui.compose.ComposeApplicationScreen
 import io.github.stream29.kodex.backend.BackendBusinessProtocol
 import io.github.stream29.kodex.cli.app.KodexApplication
 import io.github.stream29.kodex.cli.app.withFrontendApplication
+import io.github.stream29.kodex.rpc.browser.CloudSessionException
 import io.github.stream29.kodex.rpc.browser.fetchCloudSession
 import io.github.stream29.kodex.rpc.browser.loginCloudSession
 import io.github.stream29.kodex.rpc.browser.logoutCloudSession
@@ -35,7 +36,6 @@ import io.github.stream29.kodex.rpc.local.FrontendRpcConnection
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.launch
-import kotlinx.io.files.Path
 
 private enum class CloudAuthPhase {
     CheckingSession,
@@ -91,6 +91,9 @@ private fun CloudBrowserApplication() {
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (failure: Exception) {
+                    if (failure is CloudSessionException && failure.hostManagedAuth) {
+                        hostManagedAuth = true
+                    }
                     message = failure.message ?: "Unable to reach the cloud backend."
                     tokenLabel = null
                     phase = CloudAuthPhase.Unauthenticated
@@ -101,7 +104,7 @@ private fun CloudBrowserApplication() {
                 try {
                     withCloudBrowserClient(origin) { directory, connected ->
                         connection = connected
-                        withFrontendApplication(connected, Path(directory)) { app ->
+                        withFrontendApplication(connected, directory) { app ->
                             application = app
                             awaitCancellation()
                         }
@@ -109,6 +112,9 @@ private fun CloudBrowserApplication() {
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (failure: Exception) {
+                    if (failure is CloudSessionException && failure.hostManagedAuth) {
+                        hostManagedAuth = true
+                    }
                     message = failure.message ?: "Could not connect to the cloud backend."
                     tokenLabel = null
                     phase = CloudAuthPhase.Unauthenticated

@@ -20,13 +20,16 @@ import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputQuestion
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 import kotlinx.io.files.Path
+import org.jetbrains.exposed.v1.core.LongColumnType
 import org.jetbrains.exposed.v1.core.SortOrder
 import org.jetbrains.exposed.v1.core.VarCharColumnType
 import org.jetbrains.exposed.v1.core.and
+import org.jetbrains.exposed.v1.core.count
 import org.jetbrains.exposed.v1.core.eq
 import org.jetbrains.exposed.v1.core.greaterEq
 import org.jetbrains.exposed.v1.core.intLiteral
 import org.jetbrains.exposed.v1.core.less
+import org.jetbrains.exposed.v1.core.max
 import org.jetbrains.exposed.v1.core.vendors.ForUpdateOption
 import org.jetbrains.exposed.v1.jdbc.JdbcTransaction
 import org.jetbrains.exposed.v1.jdbc.deleteWhere
@@ -70,7 +73,7 @@ private fun JdbcTransaction.put(
 
 private fun settingsPayload(name: String, cwd: String): String = OpenAiJsonCodec.encodeToString(
     KodexAgentSettings.serializer(),
-    KodexAgentSettings(model = OpenAiModelId("synthetic"), name = name, cwd = Path(cwd)),
+    KodexAgentSettings(model = OpenAiModelId("synthetic"), name = name, cwd = cwd),
 )
 
 private fun JdbcTransaction.catalog(id: Int): List<Any?> =
@@ -89,10 +92,26 @@ private fun JdbcTransaction.catalog(id: Int): List<Any?> =
             )
         }
 
+private fun JdbcTransaction.alignAgentIdSequenceForTest(minWatermark: Long? = null) {
+    val maxExpr = AgentsTable.agentId.max()
+    val countExpr = AgentsTable.agentId.count()
+    val row = AgentsTable.select(maxExpr, countExpr).single()
+    val maxId = if (row[countExpr] == 0L) null else row[maxExpr]?.toLong()
+    val watermark = listOfNotNull(maxId, minWatermark).maxOrNull()
+    if (watermark == null) {
+        exec("SELECT setval(pg_get_serial_sequence('agents', 'agent_id'), 1, false)")
+    } else {
+        exec(
+            "SELECT setval(pg_get_serial_sequence('agents', 'agent_id'), ?, true)",
+            listOf(LongColumnType() to watermark),
+        )
+    }
+}
+
 val postgresSchemaTest by testSuite {
     test("live DDL, PG 17 TOAST LZ4 compression, native types, and SQLSTATE constraints") {
         withIsolatedPostgresDatabase { db ->
-            requireEmptyKodexPostgresSchema(db)
+            requireKodexPostgresSchema(db)
             val tables = db.transaction {
                 exec(
                     """
@@ -112,9 +131,7 @@ val postgresSchemaTest by testSuite {
                     "agents",
                     "agent_commits",
                     "session_catalog_view",
-                    "session_groups",
                     "schedules",
-                    "pending_ask_user_deliveries",
                     "agent_await_deadlines",
                 ),
                 tables,
@@ -296,14 +313,13 @@ val postgresSchemaTest by testSuite {
         assertFalse(secret in (connError.message ?: ""))
     }
 
-    test("schema verification rejects duplicate init, missing objects, and non-empty tables") {
+    test("schema verification rejects duplicate init and missing objects") {
         withIsolatedPostgresDatabase { db ->
             assertFailsWith<IllegalStateException> { initializeKodexPostgresSchema(db) }
             db.transaction { rootAgent(0) }
             requireKodexPostgresSchema(db)
-            assertFailsWith<IllegalStateException> { requireEmptyKodexPostgresSchema(db) }
 
-            db.transaction { exec("DROP TABLE session_groups") }
+            db.transaction { exec("DROP TABLE schedules") }
             assertFailsWith<IllegalStateException> { requireKodexPostgresSchema(db) }
         }
     }
@@ -336,8 +352,7 @@ val postgresSchemaTest by testSuite {
                     it[name] = "Unset Local"
                     it[cwd] = null
                 }
-                // Simulate a legacy database whose session_groups lacked environment_id and merged /workspace/repo.
-                exec("DROP TABLE session_groups")
+                // Simulate legacy retired session_groups and pending_ask_user_deliveries tables present before upgrade.
                 exec(
                     """
                     CREATE TABLE session_groups (
@@ -348,44 +363,35 @@ val postgresSchemaTest by testSuite {
                     """.trimIndent(),
                 )
                 exec("INSERT INTO session_groups (cwd_key, cwd, group_nonce) VALUES ('/workspace/repo', '/workspace/repo', 9), ('', NULL, 3)")
+                exec(
+                    """
+                    CREATE TABLE pending_ask_user_deliveries (
+                        agent_id INTEGER NOT NULL,
+                        ask_id INTEGER NOT NULL,
+                        PRIMARY KEY (agent_id, ask_id)
+                    )
+                    """.trimIndent(),
+                )
             }
 
-            // Unmigrated legacy table must be rejected by requireKodexPostgresSchema
-            assertFailsWith<IllegalStateException> { requireKodexPostgresSchema(db) }
-
-            // ensureKodexPostgresSchema migrates legacy session_groups cleanly and repopulates per-(environment_id, cwd) rows
+            // ensureKodexPostgresSchema idempotently drops retired session_groups & pending_ask_user_deliveries tables
             ensureKodexPostgresSchema(db)
             // Calling ensureKodexPostgresSchema a second time is a clean idempotent no-op
             ensureKodexPostgresSchema(db)
 
-            val migratedRows = db.transaction {
-                SessionGroupsTable
-                    .selectAll()
-                    .orderBy(
-                        SessionGroupsTable.environmentId to SortOrder.ASC,
-                        SessionGroupsTable.cwdKey to SortOrder.ASC,
-                    )
-                    .map { row ->
-                        listOf(
-                            row[SessionGroupsTable.environmentId],
-                            row[SessionGroupsTable.cwdKey],
-                            row[SessionGroupsTable.cwd],
-                            row[SessionGroupsTable.groupNonce],
-                        )
-                    }
+            val survivingTables = db.transaction {
+                exec(
+                    """
+                    SELECT c.relname FROM pg_catalog.pg_class AS c
+                    JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace
+                    WHERE n.nspname = '${db.config.schema}' AND c.relkind = 'r'
+                    """.trimIndent(),
+                ) { rs ->
+                    buildSet { while (rs.next()) add(rs.getString(1)) }
+                }.orEmpty()
             }
-            assertEquals(
-                listOf(
-                    listOf("env-a", "p:/workspace/repo", "/workspace/repo", 1L),
-                    listOf("env-b", "p:/workspace/repo", "/workspace/repo", 1L),
-                    listOf("local", "null", null, 1L),
-                ),
-                migratedRows,
-            )
-
-            // Recreated session_groups remains private and denied to kodex_sql_ro
-            val sqlEngine = PostgresAgentSql(db)
-            assertEquals(PostgresAgentSqlError.DENIED, sqlEngine.query("SELECT * FROM session_groups").error?.code)
+            assertTrue("session_groups" !in survivingTables)
+            assertTrue("pending_ask_user_deliveries" !in survivingTables)
         }
     }
 
@@ -473,7 +479,7 @@ val postgresSchemaTest by testSuite {
                     it[rootAgentId] = 0
                     it[parentAgentId] = 0
                 }
-                alignAgentIdSequence()
+                alignAgentIdSequenceForTest()
                 AgentsTable.deleteWhere { agentId eq 0 }
                 assertTrue(AgentsTable.selectAll().where { AgentsTable.agentId eq 10 }.empty())
                 assertTrue(AgentCommitsTable.selectAll().where { AgentCommitsTable.agentId eq 0 }.empty())
@@ -514,8 +520,7 @@ val postgresSchemaTest by testSuite {
 
             db.transaction {
                 rootAgent(7)
-                // Simulate a pre-10-03 database that lacked pending_ask_user_deliveries, agent_await_deadlines, and idx_agents_roots.
-                exec("DROP TABLE pending_ask_user_deliveries")
+                // Simulate a pre-10-03 database that lacked agent_await_deadlines and idx_agents_roots.
                 exec("DROP TABLE agent_await_deadlines")
                 exec("DROP INDEX idx_agents_roots")
 
@@ -549,11 +554,6 @@ val postgresSchemaTest by testSuite {
             ensureKodexPostgresSchema(db)
             requireKodexPostgresSchema(db)
 
-            val storage = PostgresAgentStorage.open(db, AgentId(7))
-            assertEquals(
-                listOf( io.github.stream29.kodex.agentstorage.contract.UndeliveredAskUserAnswer(AgentId(7), entry2) ),
-                storage.listUndeliveredAskUserAnswers(),
-            )
             assertEquals(
                 listOf(
                     StoredAgentAwaitDeadline(
@@ -566,12 +566,8 @@ val postgresSchemaTest by testSuite {
                 db.transaction { queryAllAgentAwaitDeadlines() },
             )
 
-            // Both recreated projection tables must be strictly DENIED to kodex_sql_ro!
+            // Recreated agent_await_deadlines table must be strictly DENIED to kodex_sql_ro!
             val sqlEngine = PostgresAgentSql(db)
-            assertEquals(
-                PostgresAgentSqlError.DENIED,
-                sqlEngine.query("SELECT * FROM pending_ask_user_deliveries").error?.code,
-            )
             assertEquals(
                 PostgresAgentSqlError.DENIED,
                 sqlEngine.query("SELECT * FROM agent_await_deadlines").error?.code,

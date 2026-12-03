@@ -24,7 +24,7 @@ val sessionCreationValuesTest by testSuite {
         val cwd = creation.parameters[0]
         assertEquals("cwd", cwd.name)
         assertFalse(cwd.isOptional)
-        assertEquals(PathAsStringSerializer::class, cwd.type.annotations.filterIsInstance<Serializable>().single().with)
+        assertEquals(String::class, cwd.type.kType.classifier)
         val environmentId = creation.parameters[1]
         assertEquals("environmentId", environmentId.name)
         assertTrue(environmentId.isOptional)

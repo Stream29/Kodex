@@ -121,10 +121,10 @@ internal class SessionGroupFeed(private val reads: SessionGroupReads) {
         source: () -> Flow<Long>, onFailure: (Throwable) -> Unit,
     ): Flow<Invalidation> {
         val initialEpoch = refreshEpoch.value
-        val nonce = MutableStateFlow<Long?>(null)
-        launch { report(onFailure) { source().collect { nonce.value = it } } }
-        return combine(nonce, refreshEpoch) { current, epoch ->
-            if (current != null || epoch != initialEpoch) Invalidation(current, epoch) else null
+        val signalSeq = MutableStateFlow(0L)
+        launch { report(onFailure) { source().collect { signalSeq.update { seq -> seq + 1L } } } }
+        return combine(signalSeq, refreshEpoch) { seq, epoch ->
+            if (seq > 0L || epoch != initialEpoch) Invalidation(seq, epoch) else null
         }.filterNotNull()
     }
 

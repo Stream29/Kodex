@@ -2,12 +2,11 @@ package io.github.stream29.kodex.cli.pathpicker
 
 import androidx.compose.runtime.*
 import io.github.stream29.kodex.app.pathpicker.contract.*
-import kotlinx.io.files.Path
 
 @Composable
 public actual fun DirectoryPickerContent(
     viewModel: DirectoryPickerViewModel, renderer: DirectoryPickerRenderer,
-    onDismissRequest: () -> Unit, onDirectorySelected: (Path) -> Unit, closeOnDispose: Boolean,
+    onDismissRequest: () -> Unit, onDirectorySelected: (String) -> Unit, closeOnDispose: Boolean,
     environmentLabel: String?,
 ) {
     val state = viewModel.state.collectAsState().value
@@ -39,7 +38,7 @@ public actual fun DirectoryPickerContent(
                     ))
                 } else children.forEach { child ->
                     add(DirectoryPickerRow(
-                        "directory:$child", "${load.childNames.getValue(child).ifEmpty { child.toString() }}/", DirectoryPickerRowRole.Directory,
+                        "directory:$child", "${load.childNames.getValue(child).ifEmpty { child }}/", DirectoryPickerRowRole.Directory,
                         onActivate = { viewModel.navigateTo(child) },
                         focusForFilter = query.isNotEmpty() && child == children.first(),
                     ))
@@ -57,7 +56,7 @@ public actual fun DirectoryPickerContent(
         }
         renderer.Dialog(
             DirectoryPickerPresentation(
-                title, state.currentDirectory.toString(), (state.loadState as? DirectoryPickerLoadState.Ready)?.directory,
+                title, state.currentDirectory, (state.loadState as? DirectoryPickerLoadState.Ready)?.directory,
                 query, rows, "Select", "Cancel", envId, resolvedEnvLabel,
             ),
             onDismiss = onDismissRequest,

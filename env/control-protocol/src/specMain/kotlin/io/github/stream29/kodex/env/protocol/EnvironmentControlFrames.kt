@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.env.protocol
 
+import io.github.stream29.kodex.agentcontext.contract.AgentContextSourceSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
@@ -26,16 +27,6 @@ public enum class HandshakeErrorCode {
     ENVIRONMENT_REVOKED,
     ENVIRONMENT_MISMATCH,
     INVALID_HELLO,
-}
-
-/**
- * Output stream classification for incremental [EnvironmentControlFrame.CallChunk] payloads.
- */
-@Serializable
-public enum class ChunkStream {
-    Stdout,
-    Stderr,
-    MediaBytes,
 }
 
 /**
@@ -130,19 +121,6 @@ public sealed interface EnvironmentControlFrame {
     ) : EnvironmentControlFrame
 
     /**
-     * Ordered streaming payload chunk sent from Environment Agent to Backend.
-     */
-    @Serializable
-    @SerialName("call_chunk")
-    public data class CallChunk(
-        public val callId: ExecutionCallId,
-        public val generation: ConnectionGeneration,
-        public val sequence: Long,
-        public val stream: ChunkStream,
-        public val dataBase64: String,
-    ) : EnvironmentControlFrame
-
-    /**
      * Terminal execution result sent from Environment Agent to Backend.
      */
     @Serializable
@@ -162,6 +140,7 @@ public sealed interface EnvironmentControlFrame {
         public val generation: ConnectionGeneration,
         public val agentId: AgentId,
         public val sessionId: Int,
+        public val registrationNonce: String,
         public val commandName: String,
         public val tailOutput: String,
         public val exitCode: Int,
@@ -173,11 +152,6 @@ public sealed interface EnvironmentControlFrame {
  */
 @Serializable
 public sealed interface EnvironmentOperation {
-    /**
-     * Capability that the target environment must advertise before this operation can be dispatched.
-     */
-    public val requiredCapability: EnvironmentCapability
-
     @Serializable
     @SerialName("exec_command")
     public data class ExecCommand(
@@ -188,23 +162,18 @@ public sealed interface EnvironmentOperation {
         public val tty: Boolean = true,
         public val yieldTimeMillis: Long = 10_000L,
         public val maxOutputTokens: Int? = null,
-    ) : EnvironmentOperation {
-        override val requiredCapability: EnvironmentCapability
-            get() = EnvironmentCapability.Shell
-    }
+    ) : EnvironmentOperation
 
     @Serializable
     @SerialName("write_stdin")
     public data class WriteStdin(
         public val sessionId: Int,
+        public val registrationNonce: String,
         public val chars: String = "",
         public val yieldTimeMillis: Long = 250L,
         public val maxOutputTokens: Int? = null,
         public val closeInput: Boolean = false,
-    ) : EnvironmentOperation {
-        override val requiredCapability: EnvironmentCapability
-            get() = EnvironmentCapability.Shell
-    }
+    ) : EnvironmentOperation
 
     @Serializable
     @SerialName("read_shell_output")
@@ -213,30 +182,21 @@ public sealed interface EnvironmentOperation {
         public val offset: ULong,
         public val limit: UInt,
         public val registrationNonce: String,
-    ) : EnvironmentOperation {
-        override val requiredCapability: EnvironmentCapability
-            get() = EnvironmentCapability.Shell
-    }
+    ) : EnvironmentOperation
 
     @Serializable
     @SerialName("close_shell_session")
     public data class CloseShellSession(
         public val sessionId: Int,
         public val registrationNonce: String,
-    ) : EnvironmentOperation {
-        override val requiredCapability: EnvironmentCapability
-            get() = EnvironmentCapability.Shell
-    }
+    ) : EnvironmentOperation
 
     @Serializable
     @SerialName("apply_patch")
     public data class ApplyPatch(
         public val workingDirectory: String,
         public val patch: String,
-    ) : EnvironmentOperation {
-        override val requiredCapability: EnvironmentCapability
-            get() = EnvironmentCapability.Filesystem
-    }
+    ) : EnvironmentOperation
 
     @Serializable
     @SerialName("read_media")
@@ -244,87 +204,29 @@ public sealed interface EnvironmentOperation {
         public val workingDirectory: String,
         public val path: String,
         public val maxBytes: Long,
-    ) : EnvironmentOperation {
-        override val requiredCapability: EnvironmentCapability
-            get() = EnvironmentCapability.Filesystem
-    }
+    ) : EnvironmentOperation
 
     @Serializable
     @SerialName("validate_directory")
     public data class ValidateDirectory(
         public val path: String,
-    ) : EnvironmentOperation {
-        override val requiredCapability: EnvironmentCapability
-            get() = EnvironmentCapability.Directory
-    }
+    ) : EnvironmentOperation
 
     @Serializable
     @SerialName("list_directories")
     public data class ListDirectories(
         public val path: String? = null,
-    ) : EnvironmentOperation {
-        override val requiredCapability: EnvironmentCapability
-            get() = EnvironmentCapability.Directory
-    }
-
-    @Serializable
-    @SerialName("evaluate_context_paths")
-    public data class EvaluateContextPaths(
-        public val workingDirectory: String,
-    ) : EnvironmentOperation {
-        override val requiredCapability: EnvironmentCapability
-            get() = EnvironmentCapability.ContextDiscovery
-    }
+    ) : EnvironmentOperation
 
     /**
-     * Scans project and host-user context files under [workingDirectory], returning full bodies
-     * only for files whose fingerprint differs from [knownFingerprints].
+     * Scans project and host-user context files under [workingDirectory] using [sources].
      */
     @Serializable
     @SerialName("scan_environment_context")
     public data class ScanEnvironmentContext(
         public val workingDirectory: String,
-        public val knownFingerprints: Map<String, String> = emptyMap(),
-    ) : EnvironmentOperation {
-        override val requiredCapability: EnvironmentCapability
-            get() = EnvironmentCapability.ContextDiscovery
-    }
-
-    @Serializable
-    @SerialName("list_local_mcp_servers")
-    public data object ListLocalMcpServers : EnvironmentOperation {
-        override val requiredCapability: EnvironmentCapability
-            get() = EnvironmentCapability.LocalMcp
-    }
-
-    @Serializable
-    @SerialName("list_local_mcp_tools")
-    public data class ListLocalMcpTools(
-        public val serverName: String,
-    ) : EnvironmentOperation {
-        override val requiredCapability: EnvironmentCapability
-            get() = EnvironmentCapability.LocalMcp
-    }
-
-    @Serializable
-    @SerialName("call_local_mcp_tool")
-    public data class CallLocalMcpTool(
-        public val serverName: String,
-        public val toolName: String,
-        public val argumentsJson: String,
-    ) : EnvironmentOperation {
-        override val requiredCapability: EnvironmentCapability
-            get() = EnvironmentCapability.LocalMcp
-    }
-
-    @Serializable
-    @SerialName("reconnect_local_mcp_server")
-    public data class ReconnectLocalMcpServer(
-        public val serverName: String,
-    ) : EnvironmentOperation {
-        override val requiredCapability: EnvironmentCapability
-            get() = EnvironmentCapability.LocalMcp
-    }
+        public val sources: AgentContextSourceSettings = AgentContextSourceSettings(),
+    ) : EnvironmentOperation
 
     @Serializable
     @SerialName("invoke_environment_hook")
@@ -333,23 +235,18 @@ public sealed interface EnvironmentOperation {
         public val command: String,
         public val workingDirectory: String,
         public val payloadJson: String,
-    ) : EnvironmentOperation {
-        override val requiredCapability: EnvironmentCapability
-            get() = EnvironmentCapability.Hooks
-    }
+    ) : EnvironmentOperation
 }
 
 /**
- * Metadata and optional body of a context file discovered on a target environment.
+ * Metadata and body of a context file discovered on a target environment.
  */
 @Serializable
 public data class DiscoveredContextFile(
     public val path: String,
     public val scope: String,
     public val kind: String,
-    public val fingerprint: String,
-    public val content: String? = null,
-    public val unchanged: Boolean = false,
+    public val content: String,
 )
 
 /**
@@ -366,6 +263,7 @@ public sealed interface EnvironmentOperationResult {
         public val exitCode: Int?,
         public val running: Boolean,
         public val totalBytes: ULong = 0uL,
+        public val originalTokenCount: Long? = null,
     ) : EnvironmentOperationResult
 
     @Serializable
@@ -389,6 +287,7 @@ public sealed interface EnvironmentOperationResult {
         public val valid: Boolean,
         public val canonicalPath: String?,
         public val error: String? = null,
+        public val nearestExistingAncestor: String? = null,
     ) : EnvironmentOperationResult
 
     @Serializable
@@ -400,37 +299,10 @@ public sealed interface EnvironmentOperationResult {
     ) : EnvironmentOperationResult
 
     @Serializable
-    @SerialName("context_paths_evaluated")
-    public data class ContextPathsEvaluated(
-        public val canonicalWorkingDirectory: String,
-        public val instructionPaths: List<String>,
-        public val skillPaths: List<String>,
-    ) : EnvironmentOperationResult
-
-    @Serializable
     @SerialName("environment_context_scanned")
     public data class EnvironmentContextScanned(
         public val canonicalWorkingDirectory: String,
         public val files: List<DiscoveredContextFile>,
-    ) : EnvironmentOperationResult
-
-    @Serializable
-    @SerialName("local_mcp_servers")
-    public data class LocalMcpServers(
-        public val serversJson: String,
-    ) : EnvironmentOperationResult
-
-    @Serializable
-    @SerialName("local_mcp_tools")
-    public data class LocalMcpTools(
-        public val toolsJson: String,
-    ) : EnvironmentOperationResult
-
-    @Serializable
-    @SerialName("local_mcp_tool_result")
-    public data class LocalMcpToolResult(
-        public val contentJson: String,
-        public val isError: Boolean = false,
     ) : EnvironmentOperationResult
 
     @Serializable

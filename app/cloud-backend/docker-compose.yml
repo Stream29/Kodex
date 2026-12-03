@@ -27,20 +27,6 @@ services:
       timeout: 3s
       retries: 15
 
-  rabbitmq:
-    image: rabbitmq:4-alpine
-    restart: unless-stopped
-    environment:
-      RABBITMQ_DEFAULT_USER: ${KODEX_RABBITMQ_USER:-kodex}
-      RABBITMQ_DEFAULT_PASS: ${KODEX_RABBITMQ_PASSWORD:-kodex_mq_change_me}
-    volumes:
-      - kodex_rabbitmq_data:/var/lib/rabbitmq
-    healthcheck:
-      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
-      interval: 10s
-      timeout: 5s
-      retries: 15
-
   cloud-backend:
     build:
       context: .
@@ -50,8 +36,6 @@ services:
       postgres:
         condition: service_healthy
       redis:
-        condition: service_healthy
-      rabbitmq:
         condition: service_healthy
     environment:
       KODEX_HOST: "0.0.0.0"
@@ -69,7 +53,6 @@ services:
       KODEX_PG_RO_PASSWORD: "${KODEX_PG_RO_PASSWORD:-kodex_ro_change_me}"
       KODEX_PG_SSL_MODE: "${KODEX_PG_SSL_MODE:-disable}"
       KODEX_REDIS_URI: "redis://redis:6379"
-      KODEX_RABBITMQ_URI: "amqp://${KODEX_RABBITMQ_USER:-kodex}:${KODEX_RABBITMQ_PASSWORD:-kodex_mq_change_me}@rabbitmq:5672/"
       KODEX_WORKING_DIRECTORY: "/workspace"
     ports:
       - "${KODEX_PUBLISH_PORT:-8080}:${KODEX_PORT:-8080}"
@@ -80,5 +63,4 @@ services:
 volumes:
   kodex_pg_data:
   kodex_redis_data:
-  kodex_rabbitmq_data:
   kodex_backend_home:

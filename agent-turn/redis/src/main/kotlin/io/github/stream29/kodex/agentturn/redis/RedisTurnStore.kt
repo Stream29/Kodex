@@ -3,11 +3,25 @@
 package io.github.stream29.kodex.agentturn.redis
 
 import io.github.stream29.kodex.agentturn.contract.TurnStore
-import io.github.stream29.kodex.utils.stream.redis.RedisConnectionConfig
-import io.github.stream29.kodex.utils.stream.redis.RedisTlsConfig
-import io.github.stream29.kodex.utils.stream.redis.SharedRedisClient
-import io.github.stream29.kodex.utils.stream.redis.redactRedisUri
+import io.github.stream29.kodex.utils.redis.RedisConnectionConfig
+import io.github.stream29.kodex.utils.redis.RedisTlsConfig
+import io.github.stream29.kodex.utils.redis.RedisTurnWakeups
+import io.github.stream29.kodex.utils.redis.SharedRedisClient
+import io.github.stream29.kodex.utils.redis.redactRedisUri
 import kotlin.time.Clock
+
+/**
+ * Redis-backed [TurnStore] with startup legacy-key reconciliation.
+ */
+public interface RedisTurnStoreHandle : TurnStore {
+    /**
+     * One-time startup reconciliation:
+     * - Removes legacy `kodex:stream:*` keys from retired `:utils-stream-redis`.
+     * - Cleans incompatible/corrupt legacy `:turn` hashes without dropping valid queued `Steer`/`Resume` controls.
+     * - Re-arms Watchdog ZSET entries for idle queues that have valid pending controls.
+     */
+    public suspend fun reconcileLegacyStateOnStartup()
+}
 
 /**
  * Configuration for [RedisTurnStore].
@@ -17,13 +31,11 @@ import kotlin.time.Clock
 public data class RedisTurnStoreConfig(
     public val uri: String,
     public val keyPrefix: String = "kodex:turn",
+    public val wakeupStreamKey: String = RedisTurnWakeups.DEFAULT_STREAM_KEY,
     public val username: String? = null,
     public val password: String? = null,
     public val leaseTtlMs: Long = 5_000L,
     public val claimTtlMs: Long = 10_000L,
-    public val streamTtlMs: Long = 1_800_000L,
-    public val replyTtlMs: Long = 120_000L,
-    public val streamReadBlockMs: Long = 250L,
     public val tls: RedisTlsConfig = RedisTlsConfig(),
 ) {
     init {
@@ -31,9 +43,6 @@ public data class RedisTurnStoreConfig(
         require(keyPrefix.trimEnd(':').isNotBlank()) { "Redis keyPrefix must not be blank." }
         require(leaseTtlMs > 0L) { "leaseTtlMs must be positive, got $leaseTtlMs." }
         require(claimTtlMs > 0L) { "claimTtlMs must be positive, got $claimTtlMs." }
-        require(streamTtlMs > 0L) { "streamTtlMs must be positive, got $streamTtlMs." }
-        require(replyTtlMs > 0L) { "replyTtlMs must be positive, got $replyTtlMs." }
-        require(streamReadBlockMs > 0L) { "streamReadBlockMs must be positive, got $streamReadBlockMs." }
     }
 
     public fun toConnectionConfig(): RedisConnectionConfig = RedisConnectionConfig(
@@ -45,61 +54,50 @@ public data class RedisTurnStoreConfig(
 
     override fun toString(): String =
         "RedisTurnStoreConfig(uri=${redactRedisUri(uri)}, keyPrefix=$keyPrefix, " +
+            "wakeupStreamKey=$wakeupStreamKey, " +
             "username=${if (username != null) "***" else "null"}, " +
             "password=${if (password != null) "***" else "null"}, " +
-            "leaseTtlMs=$leaseTtlMs, claimTtlMs=$claimTtlMs, streamTtlMs=$streamTtlMs, " +
-            "replyTtlMs=$replyTtlMs, streamReadBlockMs=$streamReadBlockMs, tls=$tls)"
+            "leaseTtlMs=$leaseTtlMs, claimTtlMs=$claimTtlMs, tls=$tls)"
 }
 
 /**
- * Creates a Lettuce-backed pure-Redis [TurnStore] owning its own [SharedRedisClient] and executing
- * all atomic guarantees via Lua scripts.
+ * Creates a Lettuce-backed pure-Redis [RedisTurnStoreHandle] owning its own [SharedRedisClient]
+ * and executing all atomic guarantees via Lua scripts.
  */
 public fun RedisTurnStore(
     config: RedisTurnStoreConfig,
     nowMs: () -> Long = { Clock.System.now().toEpochMilliseconds() },
-): TurnStore = RedisTurnStoreImpl(
+): RedisTurnStoreHandle = RedisTurnStoreImpl(
     sharedClient = SharedRedisClient.open(config.toConnectionConfig()),
     ownsClient = true,
-    keys = RedisTurnKeys(config.keyPrefix),
+    keys = RedisTurnKeys(config.keyPrefix, config.wakeupStreamKey),
     leaseTtlMs = config.leaseTtlMs,
     claimTtlMs = config.claimTtlMs,
-    streamTtlMs = config.streamTtlMs,
-    replyTtlMs = config.replyTtlMs,
-    streamReadBlockMs = config.streamReadBlockMs,
     nowMs = nowMs,
 )
 
 /**
- * Creates a Lettuce-backed pure-Redis [TurnStore] borrowing an existing [SharedRedisClient].
+ * Creates a Lettuce-backed pure-Redis [RedisTurnStoreHandle] borrowing an existing [SharedRedisClient].
  *
  * Closing the returned store releases only its own connections and does not shut down [client].
  */
 public fun RedisTurnStore(
     client: SharedRedisClient,
     keyPrefix: String = "kodex:turn",
+    wakeupStreamKey: String = RedisTurnWakeups.DEFAULT_STREAM_KEY,
     leaseTtlMs: Long = 5_000L,
     claimTtlMs: Long = 10_000L,
-    streamTtlMs: Long = 1_800_000L,
-    replyTtlMs: Long = 120_000L,
-    streamReadBlockMs: Long = 250L,
     nowMs: () -> Long = { Clock.System.now().toEpochMilliseconds() },
-): TurnStore {
+): RedisTurnStoreHandle {
     require(keyPrefix.trimEnd(':').isNotBlank()) { "Redis keyPrefix must not be blank." }
     require(leaseTtlMs > 0L) { "leaseTtlMs must be positive, got $leaseTtlMs." }
     require(claimTtlMs > 0L) { "claimTtlMs must be positive, got $claimTtlMs." }
-    require(streamTtlMs > 0L) { "streamTtlMs must be positive, got $streamTtlMs." }
-    require(replyTtlMs > 0L) { "replyTtlMs must be positive, got $replyTtlMs." }
-    require(streamReadBlockMs > 0L) { "streamReadBlockMs must be positive, got $streamReadBlockMs." }
     return RedisTurnStoreImpl(
         sharedClient = client,
         ownsClient = false,
-        keys = RedisTurnKeys(keyPrefix),
+        keys = RedisTurnKeys(keyPrefix, wakeupStreamKey),
         leaseTtlMs = leaseTtlMs,
         claimTtlMs = claimTtlMs,
-        streamTtlMs = streamTtlMs,
-        replyTtlMs = replyTtlMs,
-        streamReadBlockMs = streamReadBlockMs,
         nowMs = nowMs,
     )
 }

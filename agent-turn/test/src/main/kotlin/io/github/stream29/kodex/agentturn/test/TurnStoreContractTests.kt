@@ -5,24 +5,16 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessag
 import io.github.stream29.kodex.agentturn.contract.TurnAlreadyActiveException
 import io.github.stream29.kodex.agentturn.contract.TurnCancellingException
 import io.github.stream29.kodex.agentturn.contract.TurnControl
-import io.github.stream29.kodex.agentturn.contract.TurnControlInterruptMode
-import io.github.stream29.kodex.agentturn.contract.TurnControlReply
 import io.github.stream29.kodex.agentturn.contract.TurnHasPendingControlsException
 import io.github.stream29.kodex.agentturn.contract.TurnInvalidException
-import io.github.stream29.kodex.agentturn.contract.TurnNotLatestException
-import io.github.stream29.kodex.agentturn.contract.TurnState
-import io.github.stream29.kodex.agentturn.contract.TurnStateMismatchException
-import io.github.stream29.kodex.agentturn.contract.TurnSteeredException
+import io.github.stream29.kodex.agentturn.contract.TurnLeaseState
 import io.github.stream29.kodex.agentturn.contract.TurnStore
-import io.github.stream29.kodex.agentturn.contract.TurnStreamingType
 import io.github.stream29.kodex.agentturn.contract.WatchdogEntry
 import io.github.stream29.kodex.openai.ContentItem
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.flow.toList
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeout
 import kotlin.time.Duration.Companion.seconds
 
@@ -67,22 +59,14 @@ public object TurnStoreContractTests {
         advanceMs: suspend (Long) -> Unit,
     ) {
         val agent = AgentId(101)
-        assertEq(TurnState.NotActive, store.getTurnState(agent), "initial state")
-        assertThrows<TurnInvalidException>("checkTurn when idle") {
-            store.checkTurn(agent, "turn-1")
-        }
+        assertEq(null, store.getTurnState(agent), "initial state")
 
-        val initial = TurnState.RequestLlm.Streaming(epoch = 1L, latestIndex = 0)
-        val lease1 = store.startTurn(agent, "turn-1", initial)
+        val lease1 = store.startTurn(agent, "turn-1")
         assertEq("turn-1", lease1.turnId, "lease turnId")
-        assertEq(initial, store.getTurnState(agent), "state after start")
-        assertEq(initial, store.checkTurn(agent, "turn-1"), "checkTurn owner")
+        assertEq(TurnLeaseState("turn-1", cancelling = false), store.getTurnState(agent), "state after start")
 
         assertThrows<TurnAlreadyActiveException>("duplicate startTurn") {
-            store.startTurn(agent, "turn-2", initial)
-        }
-        assertThrows<TurnInvalidException>("checkTurn wrong turnId") {
-            store.checkTurn(agent, "turn-2")
+            store.startTurn(agent, "turn-2")
         }
         assertThrows<TurnInvalidException>("heartbeat wrong turnId") {
             store.heartbeatTurn(agent, "turn-2")
@@ -97,582 +81,215 @@ public object TurnStoreContractTests {
         )
 
         store.finishTurn(agent, "turn-1", force = false)
-        assertEq(TurnState.NotActive, store.getTurnState(agent), "state after finish")
+        assertEq(null, store.getTurnState(agent), "state after finish")
         assertThrows<TurnInvalidException>("heartbeat after finish") {
             store.heartbeatTurn(agent, "turn-1")
         }
     }
 
-    public suspend fun testTransitionTurnStateCas(store: TurnStore) {
-        val agent = AgentId(102)
-        val turnId = "turn-cas"
-        store.startTurn(agent, turnId, TurnState.RequestLlm.Streaming(epoch = 1L, latestIndex = 3))
-
-        assertThrows<TurnInvalidException>("wrong turnId") {
-            store.transitionTurnState(
-                agent,
-                "other-turn",
-                TurnState.KIND_REQUEST_LLM_STREAMING,
-                TurnState.ExecuteTool.Dispatched(epoch = 1L, latestIndex = 4),
-            )
-        }
-
-        assertThrows<TurnStateMismatchException>("wrong expectedKind") {
-            store.transitionTurnState(
-                agent,
-                turnId,
-                TurnState.KIND_EXECUTE_TOOL_DISPATCHED,
-                TurnState.ExecuteTool.Executing(epoch = 1L, latestIndex = 4),
-            )
-        }
-
-        // Valid transition chain
-        store.transitionTurnState(
-            agent,
-            turnId,
-            TurnState.KIND_REQUEST_LLM_STREAMING,
-            TurnState.ExecuteTool.Dispatched(epoch = 1L, latestIndex = 4),
-        )
-        assertEq(TurnState.ExecuteTool.Dispatched(epoch = 1L, latestIndex = 4), store.getTurnState(agent))
-
-        store.transitionTurnState(
-            agent,
-            turnId,
-            TurnState.KIND_EXECUTE_TOOL_DISPATCHED,
-            TurnState.ExecuteTool.Executing(epoch = 1L, latestIndex = 4),
-        )
-        assertEq(TurnState.ExecuteTool.Executing(epoch = 1L, latestIndex = 4), store.getTurnState(agent))
-
-        store.transitionTurnState(
-            agent,
-            turnId,
-            TurnState.KIND_EXECUTE_TOOL_EXECUTING,
-            TurnState.Compacting.Running(epoch = 1L, latestIndex = 5),
-        )
-        assertEq(TurnState.Compacting.Running(epoch = 1L, latestIndex = 5), store.getTurnState(agent))
-
-        // Back to Streaming, then steer interrupts it
-        store.transitionTurnState(
-            agent,
-            turnId,
-            TurnState.KIND_COMPACTING_RUNNING,
-            TurnState.RequestLlm.Streaming(epoch = 2L, latestIndex = 6),
-        )
-        store.enqueueControl(agent, userSteer("cmd-s1", "wait"), TurnControlInterruptMode.Steer)
-        assertEq(TurnState.RequestLlm.Steered(epoch = 2L, latestIndex = 6), store.getTurnState(agent))
-
-        // Transition expecting Streaming must throw TurnSteeredException
-        assertThrows<TurnSteeredException>("transition from Steered with expectedKind") {
-            store.transitionTurnState(
-                agent,
-                turnId,
-                TurnState.KIND_REQUEST_LLM_STREAMING,
-                TurnState.ExecuteTool.Dispatched(epoch = 2L, latestIndex = 7),
-            )
-        }
-
-        // Unconditional transition (expectedKind = null) from Steered succeeds
-        store.transitionTurnState(
-            agent,
-            turnId,
-            expectedKind = null,
-            nextState = TurnState.RequestLlm.Streaming(epoch = 2L, latestIndex = 7),
-        )
-        assertEq(TurnState.RequestLlm.Streaming(epoch = 2L, latestIndex = 7), store.getTurnState(agent))
-
-        // Cancel prevents ALL further transitions (even with expectedKind = null)
-        assertTrueCheck(store.signalCancel(agent), "signalCancel should succeed")
-        assertThrows<TurnCancellingException>("transition while cancelling with expectedKind") {
-            store.transitionTurnState(
-                agent,
-                turnId,
-                TurnState.KIND_REQUEST_LLM_CANCELLING,
-                TurnState.RequestLlm.Streaming(epoch = 2L, latestIndex = 8),
-            )
-        }
-        assertThrows<TurnCancellingException>("transition while cancelling with null expectedKind") {
-            store.transitionTurnState(
-                agent,
-                turnId,
-                expectedKind = null,
-                nextState = TurnState.ExecuteTool.Dispatched(epoch = 2L, latestIndex = 8),
-            )
-        }
-
-        store.finishTurn(agent, turnId, force = true)
-    }
-
-    public suspend fun testStreamingReplayAndInvalidation(store: TurnStore) : Unit = coroutineScope {
-        val agent = AgentId(103)
-        val turnId = "turn-stream"
-        store.startTurn(agent, turnId, TurnState.ExecuteTool.Executing(epoch = 1L, latestIndex = 0))
-
-        // openStreaming requires RequestLlm.Streaming
-        assertThrows<TurnStateMismatchException>("openStreaming from Executing") {
-            store.openStreaming(agent, turnId, epoch = 1L, latestIndex = 0, TurnStreamingType.AssistantMessage)
-        }
-
-        store.transitionTurnState(
-            agent,
-            turnId,
-            TurnState.KIND_EXECUTE_TOOL_EXECUTING,
-            TurnState.RequestLlm.Streaming(epoch = 1L, latestIndex = 1),
-        )
-
-        val flow1 = store.openStreaming(agent, turnId, epoch = 1L, latestIndex = 2, TurnStreamingType.AssistantMessage)
-        assertTrueCheck(flow1.isNotBlank(), "flow1 should be non-blank")
-        assertEq(
-            TurnState.RequestLlm.Streaming(
-                epoch = 1L,
-                latestIndex = 2,
-                streamingType = TurnStreamingType.AssistantMessage,
-                flowId = flow1,
-            ),
-            store.getTurnState(agent),
-            "state after openStreaming",
-        )
-
-        // Append two chunks BEFORE subscriber attaches (tests replay from 0-0), plus empty no-op chunk
-        store.appendStreamChunk(agent, turnId, flow1, "hello ")
-        store.appendStreamChunk(agent, turnId, flow1, "")
-        store.appendStreamChunk(agent, turnId, flow1, "world")
-
-        val received = mutableListOf<String>()
-        val replayedTwo = CompletableDeferred<Unit>()
-        val receivedThree = CompletableDeferred<Unit>()
-        val subscriber = async {
-            store.subscribeStreamChunks(agent, flow1).collect { chunk ->
-                received.add(chunk)
-                if (received.size >= 2) replayedTwo.complete(Unit)
-                if (received.size >= 3) receivedThree.complete(Unit)
-            }
-        }
-
-        withTimeout(5.seconds) { replayedTwo.await() }
-        assertEq(listOf("hello ", "world"), received.toList(), "replayed chunks")
-
-        // Live chunk while subscribed
-        store.appendStreamChunk(agent, turnId, flow1, "!")
-        withTimeout(5.seconds) { receivedThree.await() }
-        assertEq(listOf("hello ", "world", "!"), received.toList(), "replayed + live chunks")
-
-        // Opening a second stream invalidates flow1 -> subscriber must terminate promptly
-        val flow2 = store.openStreaming(agent, turnId, epoch = 1L, latestIndex = 3, TurnStreamingType.Reasoning)
-        assertTrueCheck(flow2 != flow1, "flow2 must differ from flow1")
-        withTimeout(5.seconds) { subscriber.await() }
-
-        // Appending to superseded flow1 throws TurnNotLatestException
-        assertThrows<TurnNotLatestException>("append to old flow1") {
-            store.appendStreamChunk(agent, turnId, flow1, "late")
-        }
-        // Wrong turnId throws TurnInvalidException
-        assertThrows<TurnInvalidException>("append with wrong turnId") {
-            store.appendStreamChunk(agent, "wrong-turn", flow2, "nope")
-        }
-        // Subscribing to already-inactive flow1 completes immediately with empty list
-        val staleChunks = withTimeout(5.seconds) {
-            store.subscribeStreamChunks(agent, flow1).toList()
-        }
-        assertEq(emptyList<String>(), staleChunks, "stale flow subscription")
-
-        // Active flow2 invalidated by steer
-        store.appendStreamChunk(agent, turnId, flow2, "thinking...")
-        val flow2Ready = CompletableDeferred<Unit>()
-        val flow2Sub = async {
-            val items = mutableListOf<String>()
-            store.subscribeStreamChunks(agent, flow2).collect {
-                items.add(it)
-                flow2Ready.complete(Unit)
-            }
-            items
-        }
-        withTimeout(5.seconds) { flow2Ready.await() }
-        store.enqueueControl(agent, userSteer("cmd-s", "redirect"), TurnControlInterruptMode.Steer)
-        val flow2Chunks = withTimeout(5.seconds) { flow2Sub.await() }
-        assertEq(listOf("thinking..."), flow2Chunks, "flow2 chunks before steer")
-
-        assertThrows<TurnSteeredException>("append after steer") {
-            store.appendStreamChunk(agent, turnId, flow2, "more")
-        }
-        assertThrows<TurnSteeredException>("openStreaming while steered") {
-            store.openStreaming(agent, turnId, epoch = 1L, latestIndex = 4, TurnStreamingType.ToolCall)
-        }
-
-        // Transition back to Streaming, open flow3, then cancel
-        store.transitionTurnState(agent, turnId, null, TurnState.RequestLlm.Streaming(epoch = 1L, latestIndex = 4))
-        val flow3 = store.openStreaming(agent, turnId, epoch = 1L, latestIndex = 4, TurnStreamingType.ToolCall)
-        assertTrueCheck(store.signalCancel(agent), "cancel during flow3")
-        assertThrows<TurnCancellingException>("append after cancel") {
-            store.appendStreamChunk(agent, turnId, flow3, "after cancel")
-        }
-        assertThrows<TurnCancellingException>("openStreaming after cancel") {
-            store.openStreaming(agent, turnId, epoch = 1L, latestIndex = 4, TurnStreamingType.Unknown)
-        }
-
-        store.finishTurn(agent, turnId, force = true)
-    }
-
-    public suspend fun testEnqueueControlInterruptModesAndSubscriptions(store: TurnStore) : Unit = coroutineScope {
+    public suspend fun testEnqueueControlIdempotencyAndSubscriptions(store: TurnStore): Unit = coroutineScope {
         val agent = AgentId(104)
-        val turnId = "turn-ctrl"
-        store.startTurn(agent, turnId, TurnState.RequestLlm.Streaming(epoch = 3L, latestIndex = 9))
-        val flowId = store.openStreaming(agent, turnId, epoch = 3L, latestIndex = 9, TurnStreamingType.AgentMessage)
+        val steer1 = userSteer("cmd-1", "first")
+        val steer2 = userSteer("cmd-2", "second")
 
-        val stateSnapshots = mutableListOf<TurnState>()
-        val stateSubscribed = CompletableDeferred<Unit>()
-        val sawSteered = CompletableDeferred<Unit>()
-        val sawCancelling = CompletableDeferred<Unit>()
-        val stateJob = launch {
-            store.subscribeTurnState(agent).collect { state ->
-                stateSnapshots.add(state)
-                if (stateSnapshots.size == 1) stateSubscribed.complete(Unit)
-                if (state is TurnState.RequestLlm.Steered) sawSteered.complete(Unit)
-                if (state is TurnState.ExecuteTool.Cancelling) sawCancelling.complete(Unit)
-            }
-        }
-
-        val controlCountOne = CompletableDeferred<Unit>()
-        val controlCountTwo = CompletableDeferred<Unit>()
-        val controlsSubscribed = CompletableDeferred<Unit>()
-        val controlsJob = launch {
+        val subscribed = CompletableDeferred<Unit>()
+        val sawTwoControls = CompletableDeferred<List<String>>()
+        val collector = async {
             store.subscribeControls(agent).collect { list ->
-                if (list.isEmpty()) controlsSubscribed.complete(Unit)
-                if (list.size == 1) controlCountOne.complete(Unit)
-                if (list.size >= 2) controlCountTwo.complete(Unit)
+                if (!subscribed.isCompleted) subscribed.complete(Unit)
+                if (list.size == 2) {
+                    sawTwoControls.complete(list.map { it.control.commandId })
+                }
             }
         }
-
-        val steerEventsSeen = CompletableDeferred<List<Any>>()
-        val steersJob = launch {
-            store.subscribePendingSteers(agent).collect { steers ->
-                if (steers.size == 2) steerEventsSeen.complete(steers)
-            }
-        }
-
         try {
-            withTimeout(5.seconds) {
-                stateSubscribed.await()
-                controlsSubscribed.await()
-            }
-            assertEq(
-                TurnState.RequestLlm.Streaming(
-                    epoch = 3L,
-                    latestIndex = 9,
-                    streamingType = TurnStreamingType.AgentMessage,
-                    flowId = flowId,
-                ),
-                stateSnapshots.first(),
-                "initial subscribed state",
-            )
+            withTimeout(5.seconds) { subscribed.await() }
+            val raw1 = store.enqueueControl(agent, steer1)
+            // Idempotent retry with same commandId must not duplicate.
+            val raw1Dup = store.enqueueControl(agent, steer1)
+            assertEq(raw1, raw1Dup, "idempotent enqueue returns same raw")
+            assertEq(1, store.listControls(agent).size, "no duplicate queued")
 
-            // Enqueue with InterruptNone: does NOT interrupt active streaming
-            val resumeCmd = TurnControl.Resume(commandId = "cmd-resume-1")
-            store.enqueueControl(agent, resumeCmd, TurnControlInterruptMode.None)
-            withTimeout(5.seconds) { controlCountOne.await() }
-            assertTrueCheck(store.getTurnState(agent) is TurnState.RequestLlm.Streaming, "InterruptNone keeps streaming")
-
-            // Enqueue Steer with InterruptSteer: transitions Streaming -> Steered preserving epoch & latestIndex
-            val steer1 = userSteer("cmd-steer-1", "first steer", targetEpoch = 3L)
-            store.enqueueControl(agent, steer1, TurnControlInterruptMode.Steer)
-            withTimeout(5.seconds) {
-                sawSteered.await()
-                controlCountTwo.await()
-            }
-            assertEq(TurnState.RequestLlm.Steered(epoch = 3L, latestIndex = 9), store.getTurnState(agent))
-
-            // Transition to ExecuteTool.Executing; InterruptSteer must NOT change Executing state
-            store.transitionTurnState(agent, turnId, null, TurnState.ExecuteTool.Executing(epoch = 3L, latestIndex = 10))
-            val steer2 = userSteer("cmd-steer-2", "second steer", targetEpoch = 3L)
-            store.enqueueControl(agent, steer2, TurnControlInterruptMode.Steer)
-            assertEq(TurnState.ExecuteTool.Executing(epoch = 3L, latestIndex = 10), store.getTurnState(agent))
-
-            val pendingSteers = store.listPendingSteers(agent)
-            assertEq(2, pendingSteers.size, "listPendingSteers count")
-            val observedSteers = withTimeout(5.seconds) { steerEventsSeen.await() }
-            assertEq(pendingSteers, observedSteers, "subscribePendingSteers matches listPendingSteers")
-
-            // Enqueue with InterruptCancel transitions Executing -> ExecuteTool.Cancelling
-            store.enqueueControl(agent, TurnControl.ClearPending(commandId = "cmd-clear"), TurnControlInterruptMode.Cancel)
-            withTimeout(5.seconds) { sawCancelling.await() }
-            assertEq(TurnState.ExecuteTool.Cancelling(epoch = 3L, latestIndex = 10), store.getTurnState(agent))
+            store.enqueueControl(agent, steer2)
+            val ids = withTimeout(5.seconds) { sawTwoControls.await() }
+            assertEq(listOf("cmd-1", "cmd-2"), ids, "control subscription saw both")
+            assertEq(2, store.listPendingSteers(agent).size, "listPendingSteers count")
         } finally {
-            stateJob.cancel()
-            controlsJob.cancel()
-            steersJob.cancel()
-            store.finishTurn(agent, turnId, force = true)
-            store.clearControls(agent)
+            collector.cancel()
         }
     }
 
     public suspend fun testEnqueueControlIfIdle(store: TurnStore) {
         val agent = AgentId(105)
-        store.startTurn(agent, "turn-busy", TurnState.RequestLlm.Streaming(epoch = 1L, latestIndex = 0))
+        val resume = TurnControl.Resume(commandId = "resume-1", targetEpoch = 1L)
+        assertTrueCheck(store.enqueueControlIfIdle(agent, resume), "enqueue when idle")
+        assertEq(1, store.listControls(agent).size, "queued when idle")
 
-        val rejected = store.enqueueControlIfIdle(agent, TurnControl.Resume(commandId = "cmd-idle-1"))
-        assertEq(false, rejected, "enqueueControlIfIdle while active")
-        assertEq(false, store.hasPendingControls(agent), "no control pushed while active")
-
-        store.finishTurn(agent, "turn-busy", force = false)
-
-        val accepted = store.enqueueControlIfIdle(agent, TurnControl.Resume(commandId = "cmd-idle-2"))
-        assertEq(true, accepted, "enqueueControlIfIdle while idle")
-        assertEq(true, store.hasPendingControls(agent), "control pushed while idle")
-        assertEq("cmd-idle-2", store.peekControl(agent)?.control?.commandId)
-
-        store.clearControls(agent)
+        store.startTurn(agent, "active-turn")
+        val resume2 = TurnControl.Resume(commandId = "resume-2", targetEpoch = 1L)
+        assertEq(false, store.enqueueControlIfIdle(agent, resume2), "rejected when active")
+        assertEq(1, store.listControls(agent).size, "not enqueued when active")
+        store.finishTurn(agent, "active-turn", force = true)
     }
 
-    public suspend fun testSignalCancelAcrossStates(store: TurnStore) {
+    public suspend fun testSignalCancelWithExactTurnId(store: TurnStore): Unit = coroutineScope {
         val agent = AgentId(106)
-        assertEq(false, store.signalCancel(agent), "signalCancel when NotActive")
+        assertEq(false, store.signalCancel(agent), "cancel when idle returns false")
 
-        val transitions = listOf(
-            TurnState.RequestLlm.Streaming(epoch = 1L, latestIndex = 1) to TurnState.RequestLlm.Cancelling(epoch = 1L, latestIndex = 1),
-            TurnState.RequestLlm.Steered(epoch = 1L, latestIndex = 2) to TurnState.RequestLlm.Cancelling(epoch = 1L, latestIndex = 2),
-            TurnState.ExecuteTool.Dispatched(epoch = 2L, latestIndex = 3) to TurnState.ExecuteTool.Cancelling(epoch = 2L, latestIndex = 3),
-            TurnState.ExecuteTool.Executing(epoch = 2L, latestIndex = 4) to TurnState.ExecuteTool.Cancelling(epoch = 2L, latestIndex = 4),
-            TurnState.Compacting.Running(epoch = 3L, latestIndex = 5) to TurnState.Compacting.Cancelling(epoch = 3L, latestIndex = 5),
-        )
+        store.startTurn(agent, "turn-a")
+        // Wrong expectedTurnId must NOT cancel.
+        assertEq(false, store.signalCancel(agent, expectedTurnId = "turn-other"), "wrong turnId rejected")
+        assertEq(TurnLeaseState("turn-a", cancelling = false), store.getTurnState(agent), "still not cancelling")
 
-        for ((idx, pair) in transitions.withIndex()) {
-            val (startState, expectedCancelState) = pair
-            val turnId = "turn-cancel-$idx"
-            store.startTurn(agent, turnId, startState)
-            assertEq(true, store.signalCancel(agent), "first signalCancel from ${startState.stateKind}")
-            assertEq(expectedCancelState, store.getTurnState(agent), "state after signalCancel from ${startState.stateKind}")
-            assertEq(false, store.signalCancel(agent), "second signalCancel is no-op")
-            assertEq(false, store.hasPendingControls(agent), "signalCancel bypasses queue")
-            store.finishTurn(agent, turnId, force = false)
-        }
-    }
-
-    public suspend fun testFinishTurnAndPendingControlsGuard(store: TurnStore) : Unit = coroutineScope {
-        val agent = AgentId(107)
-        val turnId = "turn-finish"
-        store.startTurn(agent, turnId, TurnState.RequestLlm.Streaming(epoch = 1L, latestIndex = 0))
-        val raw = store.enqueueControl(agent, TurnControl.Resume("cmd-pending"), TurnControlInterruptMode.None)
-
-        assertThrows<TurnInvalidException>("finishTurn wrong turnId") {
-            store.finishTurn(agent, "wrong-turn", force = false)
-        }
-        assertThrows<TurnHasPendingControlsException>("finishTurn non-force with pending controls") {
-            store.finishTurn(agent, turnId, force = false)
-        }
-        assertTrueCheck(store.getTurnState(agent).isActive, "turn remains active after TurnHasPendingControlsException")
-
-        // Ack pending control, then finishTurn(force = false) succeeds and notifies NotActive
-        assertEq(true, store.ackControlHead(agent, raw), "ack head")
-        val initialSeen = CompletableDeferred<Unit>()
-        val notActiveSeen = CompletableDeferred<Unit>()
-        val subJob = launch {
-            store.subscribeTurnState(agent).collect { state ->
-                if (state.isActive) {
-                    initialSeen.complete(Unit)
-                } else if (initialSeen.isCompleted) {
-                    notActiveSeen.complete(Unit)
-                }
+        val subscribed = CompletableDeferred<Unit>()
+        val sawCancelling = CompletableDeferred<TurnLeaseState>()
+        val watcher = async {
+            store.subscribeTurnState(agent).collect { st ->
+                if (!subscribed.isCompleted) subscribed.complete(Unit)
+                if (st?.cancelling == true) sawCancelling.complete(st)
             }
         }
         try {
-            withTimeout(5.seconds) { initialSeen.await() }
-            store.finishTurn(agent, turnId, force = false)
-            withTimeout(5.seconds) { notActiveSeen.await() }
-            assertEq(TurnState.NotActive, store.getTurnState(agent))
+            withTimeout(5.seconds) { subscribed.await() }
+            assertEq(true, store.signalCancel(agent, expectedTurnId = "turn-a"), "matching turnId cancels")
+            assertEq(false, store.signalCancel(agent, expectedTurnId = "turn-a"), "second cancel is no-op")
+            val observed = withTimeout(5.seconds) { sawCancelling.await() }
+            assertEq(TurnLeaseState("turn-a", cancelling = true), observed, "observed cancelling state")
         } finally {
-            subJob.cancel()
+            watcher.cancel()
         }
 
-        // Force finish succeeds even when controls exist and keeps queued controls intact
-        store.startTurn(agent, "turn-force", TurnState.RequestLlm.Streaming(epoch = 2L, latestIndex = 0))
-        store.enqueueControl(agent, TurnControl.Compact("cmd-keep"), TurnControlInterruptMode.None)
-        store.finishTurn(agent, "turn-force", force = true)
-        assertEq(TurnState.NotActive, store.getTurnState(agent))
-        assertEq(true, store.hasPendingControls(agent), "force finish preserves queued controls")
-        assertEq("cmd-keep", store.peekControl(agent)?.control?.commandId)
-        store.clearControls(agent)
+        // finishTurn(force = false) rejects cancelling lease.
+        assertThrows<TurnCancellingException>("finishTurn(false) rejects cancelling") {
+            store.finishTurn(agent, "turn-a", force = false)
+        }
+        store.finishTurn(agent, "turn-a", force = true)
+        assertEq(null, store.getTurnState(agent), "idle after force finish")
+    }
+
+    public suspend fun testFinishTurnPendingControlsAndForceRearm(
+        store: TurnStore,
+        advanceMs: suspend (Long) -> Unit,
+    ) {
+        val agent = AgentId(107)
+        store.startTurn(agent, "turn-fin")
+        store.enqueueControl(agent, userSteer("cmd-pending", "wait"))
+
+        assertThrows<TurnHasPendingControlsException>("finishTurn(false) rejects pending controls") {
+            store.finishTurn(agent, "turn-fin", force = false)
+        }
+        assertEq(TurnLeaseState("turn-fin", cancelling = false), store.getTurnState(agent), "still active")
+
+        // Force finish releases lease AND re-arms watchdog because controls remain.
+        store.finishTurn(agent, "turn-fin", force = true)
+        assertEq(null, store.getTurnState(agent), "idle after force finish")
+        assertTrueCheck(store.hasPendingControls(agent), "controls preserved")
+
+        // Queued-only agent must NOT appear in listActiveAgentIds.
+        assertTrueCheck(agent !in store.listActiveAgentIds(), "queued-only agent is idle")
+
+        // Advance past claimTtlMs -> watchdog should claim this agent because force-finish re-armed it!
+        advanceMs(15_000L)
+        val claimed = store.claimExpiredWatchdog()
+        assertTrueCheck(claimed.any { it.agentId == agent }, "re-armed agent claimed by watchdog")
     }
 
     public suspend fun testControlQueueAckRemoveBatchPruneClear(store: TurnStore) {
         val agent = AgentId(108)
-        assertEq(null, store.peekControl(agent))
-        assertEq(emptyList<Any>(), store.listControls(agent))
-        assertEq(false, store.hasPendingControls(agent))
+        val largeEpochLow = 9_007_199_254_740_992L // 2^53
+        val largeEpochHigh = 9_007_199_254_740_993L // 2^53 + 1 (identical in IEEE 754 double!)
 
-        val r0 = store.enqueueControl(agent, TurnControl.Resume("c0", targetEpoch = 0L))
-        val r1 = store.enqueueControl(agent, userSteer("c1", "s1", targetEpoch = 1L))
-        val r2 = store.enqueueControl(agent, TurnControl.Compact("c2", targetEpoch = null))
-        val r3 = store.enqueueControl(agent, userSteer("c3", "s3", targetEpoch = 2L))
-        val r4 = store.enqueueControl(agent, userSteer("c4", "s4", targetEpoch = 5L))
-        val r5 = store.enqueueControl(agent, TurnControl.CompleteAwait("c5", targetEpoch = 3L, callId = "call-1", reason = "done"))
+        val r1 = store.enqueueControl(agent, userSteer("c1", "one", targetEpoch = 1L))
+        val r2 = store.enqueueControl(agent, userSteer("c2", "two", targetEpoch = largeEpochLow))
+        val r3 = store.enqueueControl(agent, userSteer("c3", "three", targetEpoch = largeEpochHigh))
+        val r4 = store.enqueueControl(agent, TurnControl.Resume(commandId = "c4", targetEpoch = null))
 
-        assertEq(true, store.hasPendingControls(agent))
-        assertEq(r0, store.peekControl(agent)?.raw)
-        assertEq(listOf("c0", "c1", "c2", "c3", "c4", "c5"), store.listControls(agent).map { it.control.commandId })
+        assertEq("c1", store.peekControl(agent)?.control?.commandId, "peek head")
+        assertEq(false, store.ackControlHead(agent, r2), "ack wrong head fails")
+        assertEq(true, store.ackControlHead(agent, r1), "ack matching head succeeds")
+        assertEq(3, store.listControls(agent).size, "3 remain")
 
-        // ackControlHead mismatch -> false; match -> true
-        assertEq(false, store.ackControlHead(agent, r1), "ack mismatch")
-        assertEq(true, store.ackControlHead(agent, r0), "ack match")
-        assertEq("c1", store.peekControl(agent)?.control?.commandId)
+        // Lossless 64-bit decimal prune: maxEpoch = 2^53 drops 2^53 but MUST KEEP 2^53 + 1 and null!
+        val pruned = store.pruneControls(agent, maxEpoch = largeEpochLow)
+        assertEq(listOf("c2"), pruned.map { it.control.commandId }, "lossless 64-bit prune")
+        assertEq(listOf("c3", "c4"), store.listControls(agent).map { it.control.commandId }, "kept newer & null")
 
-        // removeControlMatching middle item
-        assertEq(false, store.removeControlMatching(agent, "{\"nonexistent\":true}"), "remove nonexistent")
-        assertEq(true, store.removeControlMatching(agent, r3), "remove r3")
-        assertEq(listOf("c1", "c2", "c4", "c5"), store.listControls(agent).map { it.control.commandId })
+        assertEq(true, store.removeControlMatching(agent, r3), "remove matching")
+        assertEq(false, store.removeControlMatching(agent, r3), "remove again returns false")
+        assertEq(1, store.removeControlsBatch(agent, listOf(r4, "missing")), "batch remove")
+        assertEq(false, store.hasPendingControls(agent), "empty after batch remove")
 
-        // pruneControls(maxEpoch = 3L): drops c1 (epoch 1) and c5 (epoch 3), keeps c2 (null) and c4 (epoch 5)
-        val pruned = store.pruneControls(agent, maxEpoch = 3L)
-        assertEq(listOf("c1", "c5"), pruned.map { it.control.commandId }, "pruned controls")
-        assertEq(listOf("c2", "c4"), store.listControls(agent).map { it.control.commandId }, "remaining after prune")
-
-        // Prune again with same epoch -> empty
-        assertEq(emptyList<Any>(), store.pruneControls(agent, maxEpoch = 3L))
-
-        // Add duplicate raw entries and test removeControlsBatch removes one occurrence per target
-        val dup1 = store.enqueueControl(agent, TurnControl.ClearPending("dup-cmd", targetEpoch = 6L))
-        val dup2 = store.enqueueControl(agent, TurnControl.ClearPending("dup-cmd", targetEpoch = 6L))
-        assertEq(dup1, dup2, "identical commands serialize identically")
-        assertEq(0, store.removeControlsBatch(agent, emptyList()), "empty batch")
-        val removedCount = store.removeControlsBatch(agent, listOf(r2, dup1, "{\"missing\":1}"))
-        assertEq(2, removedCount, "batch removed count")
-        assertEq(listOf("c4", "dup-cmd"), store.listControls(agent).map { it.control.commandId }, "one dup remains")
-
-        // clearControls drains remainder
+        store.enqueueControl(agent, userSteer("c5", "five"))
         val cleared = store.clearControls(agent)
-        assertEq(listOf("c4", "dup-cmd"), cleared.map { it.control.commandId })
-        assertEq(false, store.hasPendingControls(agent))
-        assertEq(emptyList<Any>(), store.clearControls(agent))
+        assertEq(listOf("c5"), cleared.map { it.control.commandId }, "clear returns drained")
+        assertEq(false, store.hasPendingControls(agent), "empty after clear")
     }
 
     public suspend fun testWatchdogClaimAndConditionalRemove(
         store: TurnStore,
         advanceMs: suspend (Long) -> Unit,
-    ) : Unit = coroutineScope {
-        val agentA = AgentId(109)
-        val agentB = AgentId(110)
+    ) {
+        val agent = AgentId(109)
+        store.startTurn(agent, "expiring-turn")
+        advanceMs(6_000L)
 
-        store.startTurn(agentA, "turn-a", TurnState.RequestLlm.Streaming(epoch = 1L, latestIndex = 0))
-        store.startTurn(agentB, "turn-b", TurnState.ExecuteTool.Executing(epoch = 1L, latestIndex = 0))
+        val claimed = store.claimExpiredWatchdog()
+        val entry = claimed.firstOrNull { it.agentId == agent }
+            ?: throw AssertionError("Expected $agent in claimed watchdog entries: $claimed")
+        assertEq(null, store.getTurnState(agent), "evicted to idle")
 
-        // Not yet expired
-        assertEq(emptyList<WatchdogEntry>(), store.claimExpiredWatchdog(limit = 64), "none expired yet")
+        // If controls exist, removeWatchdogIfClaimed must return false (LLEN > 0).
+        val raw = store.enqueueControl(agent, TurnControl.Resume(commandId = "r-guard"))
+        assertEq(false, store.removeWatchdogIfClaimed(entry), "cannot remove watchdog when controls pending")
 
-        val activeObserved = CompletableDeferred<Unit>()
-        val evictedNotActive = CompletableDeferred<Unit>()
-        val subJob = launch {
-            store.subscribeTurnState(agentA).collect { state ->
-                if (state.isActive) {
-                    activeObserved.complete(Unit)
-                } else if (activeObserved.isCompleted) {
-                    evictedNotActive.complete(Unit)
+        store.removeControlMatching(agent, raw)
+        assertEq(false, store.removeWatchdogIfClaimed(WatchdogEntry(agent, entry.expectedDeadlineMs + 1)), "wrong score")
+        assertEq(true, store.removeWatchdogIfClaimed(entry), "remove succeeds when idle and no controls")
+    }
+
+    public suspend fun testActiveTurnAgentsSubscriptionAndDelete(store: TurnStore): Unit = coroutineScope {
+        val a1 = AgentId(110)
+        val a2 = AgentId(111)
+        val queuedOnly = AgentId(112)
+
+        store.enqueueControl(queuedOnly, TurnControl.Resume(commandId = "q-only"))
+        assertEq(emptySet<AgentId>(), store.listActiveAgentIds(), "queued-only is not active")
+
+        val subscribed = CompletableDeferred<Unit>()
+        val sawA1 = CompletableDeferred<Set<AgentId>>()
+        val sawEmpty = CompletableDeferred<Set<AgentId>>()
+        val sub = async {
+            var hadA1 = false
+            store.subscribeActiveTurnAgents().collect { active ->
+                if (!subscribed.isCompleted) subscribed.complete(Unit)
+                if (a1 in active) {
+                    hadA1 = true
+                    sawA1.complete(active)
+                } else if (hadA1 && active.isEmpty()) {
+                    sawEmpty.complete(active)
                 }
             }
         }
-
         try {
-            withTimeout(5.seconds) { activeObserved.await() }
+            withTimeout(5.seconds) { subscribed.await() }
+            store.startTurn(a1, "t1")
+            val active1 = withTimeout(5.seconds) { sawA1.await() }
+            assertTrueCheck(a1 in active1 && queuedOnly !in active1, "a1 active, queuedOnly idle")
 
-            // Advance past leaseTtlMs (tests configure small leaseTtlMs or virtual clock)
-            advanceMs(6_000L)
+            // Cancelling lease remains active until finished/deleted.
+            store.signalCancel(a1, "t1")
+            assertTrueCheck(a1 in store.listActiveAgentIds(), "cancelling lease stays active")
 
-            // Claim with limit = 1 returns 1 entry first, then next call returns the 2nd
-            val firstBatch = store.claimExpiredWatchdog(limit = 1)
-            assertEq(1, firstBatch.size, "limit=1 claim")
-            val secondBatch = store.claimExpiredWatchdog(limit = 64)
-            assertEq(1, secondBatch.size, "remaining claim")
-            val claimedAll = firstBatch + secondBatch
-            assertEq(setOf(agentA, agentB), claimedAll.map { it.agentId }.toSet())
+            store.deleteAgentState(a1)
+            val empty = withTimeout(5.seconds) { sawEmpty.await() }
+            assertEq(emptySet<AgentId>(), empty, "deleteAgentState clears active set")
 
-            // Re-claiming immediately returns empty (scores pushed forward by claimTtlMs)
-            assertEq(emptyList<WatchdogEntry>(), store.claimExpiredWatchdog(limit = 64))
-
-            // Evicted turns are now NotActive and published NotActive to subscribers
-            withTimeout(5.seconds) { evictedNotActive.await() }
-            assertEq(TurnState.NotActive, store.getTurnState(agentA))
-            assertEq(TurnState.NotActive, store.getTurnState(agentB))
-
-            val entryA = claimedAll.first { it.agentId == agentA }
-            val entryB = claimedAll.first { it.agentId == agentB }
-
-            // Wrong deadline token fails conditional remove
-            assertEq(
-                false,
-                store.removeWatchdogIfClaimed(entryA.copy(expectedDeadlineMs = entryA.expectedDeadlineMs - 1L)),
-                "wrong expectedDeadlineMs",
-            )
-            // Correct deadline token when idle succeeds
-            assertEq(true, store.removeWatchdogIfClaimed(entryA), "valid removeWatchdogIfClaimed")
-            // Already removed -> false
-            assertEq(false, store.removeWatchdogIfClaimed(entryA), "duplicate removeWatchdogIfClaimed")
-
-            // If a new turn started for agentB, removeWatchdogIfClaimed must return false and preserve new turn
-            store.startTurn(agentB, "turn-b-new", TurnState.RequestLlm.Streaming(epoch = 2L, latestIndex = 0))
-            assertEq(false, store.removeWatchdogIfClaimed(entryB), "must not remove active turn's watchdog")
-            assertEq(TurnState.RequestLlm.Streaming(epoch = 2L, latestIndex = 0), store.checkTurn(agentB, "turn-b-new"))
-
-            store.finishTurn(agentB, "turn-b-new", force = false)
+            store.startTurn(a2, "t2")
+            assertTrueCheck(a2 in store.listActiveAgentIds(), "a2 isolated and active")
+            store.finishTurn(a2, "t2", force = true)
+            assertEq(emptySet<AgentId>(), store.listActiveAgentIds(), "empty after finish")
         } finally {
-            subJob.cancel()
+            sub.cancel()
         }
-    }
-
-    public suspend fun testCommandReplyBeforeAndAfterAwait(store: TurnStore) : Unit = coroutineScope {
-        // 1. Publish BEFORE await
-        val earlyReply = TurnControlReply(ok = true, newEpoch = 4L, latestIndex = 15)
-        store.publishCommandReply("cmd-early", earlyReply)
-        val receivedEarly = store.awaitCommandReply("cmd-early", timeoutMs = 2_000L)
-        assertEq(earlyReply, receivedEarly, "reply published before await")
-
-        // 2. Publish AFTER await starts
-        val lateReply = TurnControlReply(ok = false, errorCode = "STALE", errorMessage = "epoch changed")
-        val waiter = async {
-            store.awaitCommandReply("cmd-late", timeoutMs = 5_000L)
-        }
-        // Small yield / delay so waiter subscribes before publish
-        kotlinx.coroutines.delay(50L)
-        store.publishCommandReply("cmd-late", lateReply)
-        assertEq(lateReply, withTimeout(5.seconds) { waiter.await() }, "reply published after await")
-
-        // 3. Timeout when no reply published
-        val timedOut = store.awaitCommandReply("cmd-missing", timeoutMs = 80L)
-        assertEq(null, timedOut, "missing reply should time out to null")
-    }
-
-    public suspend fun testListActiveAgentIdsAndMultiAgentIsolation(
-        store: TurnStore,
-        advanceMs: suspend (Long) -> Unit,
-    ) {
-        val a1 = AgentId(201)
-        val a2 = AgentId(202)
-        val a3 = AgentId(203)
-
-        assertEq(emptySet<AgentId>(), store.listActiveAgentIds())
-
-        store.startTurn(a1, "t1", TurnState.RequestLlm.Streaming(epoch = 1L, latestIndex = 0))
-        store.startTurn(a2, "t2", TurnState.ExecuteTool.Dispatched(epoch = 1L, latestIndex = 0))
-        assertEq(setOf(a1, a2), store.listActiveAgentIds())
-
-        // Controls on a1 do not affect a2
-        store.enqueueControl(a1, TurnControl.Resume("r1"))
-        assertEq(true, store.hasPendingControls(a1))
-        assertEq(false, store.hasPendingControls(a2))
-
-        // Finishing a2 removes only a2
-        store.finishTurn(a2, "t2", force = false)
-        assertEq(setOf(a1), store.listActiveAgentIds())
-
-        // Starting a3 and expiring a1 + a3: evicted agents disappear from listActiveAgentIds
-        // even before removeWatchdogIfClaimed is called
-        store.startTurn(a3, "t3", TurnState.Compacting.Running(epoch = 1L, latestIndex = 0))
-        assertEq(setOf(a1, a3), store.listActiveAgentIds())
-
-        advanceMs(6_000L)
-        val claimed = store.claimExpiredWatchdog(limit = 64)
-        assertEq(setOf(a1, a3), claimed.map { it.agentId }.toSet())
-        assertEq(emptySet<AgentId>(), store.listActiveAgentIds(), "evicted turns must not appear active")
-
-        for (entry in claimed) {
-            assertEq(true, store.removeWatchdogIfClaimed(entry))
-        }
-        store.clearControls(a1)
     }
 }

@@ -156,7 +156,6 @@ val sessionSidebarTest by testSuite {
                     side = SessionSidebarSide.Left,
                     content = SidebarContent.None,
                     selectedAgent = null,
-                    dropdownState = rememberTuiDropdownState(),
                     columns = 28,
                     rows = 8,
                     onHoverChanged = {},
@@ -166,74 +165,10 @@ val sessionSidebarTest by testSuite {
             }
             }
 
-            assertTrue("[←]" in snapshot)
-            assertTrue("None" in snapshot)
-            assertFalse("Terminal sessions" in snapshot)
-        }
-    }
-
-    test("expandedSidebarsUseMirroredDirectionButtons") {
-        runMosaicTest {
-            val snapshot = setContentAndSnapshot {
-                io.github.stream29.kodex.app.ui.WithMosaicComponentRenderers {
-                Row {
-                    SessionSidebar(
-                        side = SessionSidebarSide.Left,
-                        content = SidebarContent.None,
-                        selectedAgent = null,
-                        dropdownState = rememberTuiDropdownState(),
-                        columns = 28,
-                        rows = 2,
-                        onHoverChanged = {},
-                        onToggleExpanded = {},
-                        onOpenShellSessionMenu = {},
-                    )
-                    SessionSidebar(
-                        side = SessionSidebarSide.Right,
-                        content = SidebarContent.None,
-                        selectedAgent = null,
-                        dropdownState = rememberTuiDropdownState(),
-                        columns = 28,
-                        rows = 2,
-                        onHoverChanged = {},
-                        onToggleExpanded = {},
-                        onOpenShellSessionMenu = {},
-                    )
-                }
-            }
-            }
-
-            val header = snapshot.lines().first()
-            assertTrue(header.startsWith("[←]"), header)
-            assertTrue(header.endsWith("[→]"), header)
-        }
-    }
-
-    test("collapsedSidebarsUseMirroredDirectionButtons") {
-        runMosaicTest {
-            val snapshot = setContentAndSnapshot {
-                io.github.stream29.kodex.app.ui.WithMosaicComponentRenderers {
-                Row {
-                    SessionSidebarExpandButton(
-                        side = SessionSidebarSide.Left,
-                        onHoverChanged = {},
-                        onExpand = {},
-                    )
-                    SessionSidebarExpandButton(
-                        side = SessionSidebarSide.Right,
-                        onHoverChanged = {},
-                        onExpand = {},
-                    )
-                }
-            }
-            }
-
-            assertEquals(listOf("[→][←]"), snapshot.lines())
-            assertEquals(
-                SessionSidebarCollapsedButtonColumns * 2,
-                snapshot.lines().maxOf(String::length),
-            )
-            assertEquals(SessionSidebarCollapsedButtonRows, snapshot.lines().size)
+            assertTrue("[—]" in snapshot, snapshot)
+            assertTrue("None" in snapshot, snapshot)
+            assertFalse("Terminal sessions" in snapshot, snapshot)
+            assertFalse("No Agent selected" in snapshot, snapshot)
         }
     }
 
@@ -246,7 +181,6 @@ val sessionSidebarTest by testSuite {
                         side = SessionSidebarSide.Left,
                         content = SidebarContent.TerminalSessions,
                         selectedAgent = null,
-                        dropdownState = rememberTuiDropdownState(),
                         columns = 28,
                         rows = 2,
                         onHoverChanged = {},
@@ -257,7 +191,6 @@ val sessionSidebarTest by testSuite {
                         side = SessionSidebarSide.Right,
                         content = SidebarContent.TerminalSessions,
                         selectedAgent = null,
-                        dropdownState = rememberTuiDropdownState(),
                         columns = 28,
                         rows = 2,
                         onHoverChanged = {},
@@ -270,46 +203,6 @@ val sessionSidebarTest by testSuite {
 
             assertEquals(2, "Terminal sessions".toRegex().findAll(snapshot).count())
         }
-    }
-
-    test("titleMenuSelectsTerminalSessions") {
-        var selected by mutableStateOf(SidebarContent.None)
-        var dropdownState: TuiDropdownState? = null
-        runMosaicTest {
-            setContentAndSnapshot {
-                io.github.stream29.kodex.app.ui.WithMosaicComponentRenderers {
-                val dropdown = rememberTuiDropdownState()
-                dropdownState = dropdown
-                TuiPopupHost(modifier = Modifier.width(28).height(6)) {
-                    SessionSidebar(
-                        side = SessionSidebarSide.Left,
-                        content = selected,
-                        selectedAgent = null,
-                        dropdownState = dropdown,
-                        columns = 28,
-                        rows = 6,
-                        onHoverChanged = {},
-                        onToggleExpanded = {},
-                        onOpenShellSessionMenu = {},
-                    )
-                    SessionSidebarContentMenu(
-                        dropdownState = dropdown,
-                        selected = selected,
-                        onSelect = { selected = it },
-                    )
-                }
-            }
-            }
-            dropdownState?.expand()
-            awaitSnapshotContaining("Terminal sessions")
-
-            sendKeyEvent(KeyboardEvent(codepoint = 57353))
-            sendKeyEvent(KeyboardEvent(codepoint = 13))
-            awaitSnapshotContaining("[Terminal sessions]")
-        }
-
-        assertEquals(SidebarContent.TerminalSessions, selected)
-        assertFalse(dropdownState?.expanded ?: true)
     }
 
     test("terminalSessionMenuClosesItsSession") {
@@ -757,7 +650,6 @@ val sessionSidebarTest by testSuite {
                             side = SessionSidebarSide.Left,
                             content = SidebarContent.None,
                             selectedAgent = null,
-                            dropdownState = rememberTuiDropdownState(),
                             columns = 8,
                             rows = 2,
                             onHoverChanged = {},
@@ -799,7 +691,6 @@ val sessionSidebarTest by testSuite {
                     side = SessionSidebarSide.Left,
                     content = SidebarContent.None,
                     selectedAgent = null,
-                    dropdownState = rememberTuiDropdownState(),
                     columns = columns,
                     rows = 2,
                     onHoverChanged = {},
@@ -840,7 +731,6 @@ val sessionSidebarTest by testSuite {
                     side = SessionSidebarSide.Left,
                     content = SidebarContent.None,
                     selectedAgent = null,
-                    dropdownState = rememberTuiDropdownState(),
                     columns = 8,
                     rows = 2,
                     onHoverChanged = {},
@@ -876,37 +766,6 @@ val sessionSidebarTest by testSuite {
         }
 
         assertTrue(events.isEmpty())
-    }
-
-    test("expansionRequiresRoomForSidebarsAndContent") {
-        assertFalse(
-            canExpandSessionSidebar(
-                columns = 28,
-                requestedColumns = 28,
-                oppositeColumns = 0,
-            ),
-        )
-        assertTrue(
-            canExpandSessionSidebar(
-                columns = 29,
-                requestedColumns = 28,
-                oppositeColumns = 0,
-            ),
-        )
-        assertFalse(
-            canExpandSessionSidebar(
-                columns = 56,
-                requestedColumns = 21,
-                oppositeColumns = 35,
-            ),
-        )
-        assertTrue(
-            canExpandSessionSidebar(
-                columns = 57,
-                requestedColumns = 21,
-                oppositeColumns = 35,
-            ),
-        )
     }
 
     test("layoutAndResizeKeepOneMainContentColumn") {
@@ -980,11 +839,11 @@ val sessionSidebarTest by testSuite {
                     Row {
                         SessionSidebar(
                             SessionSidebarSide.Left, SidebarContent.TerminalSessions, agent,
-                            rememberTuiDropdownState(), 28, 6, {}, {}, {},
+                            28, 6, {}, {}, {},
                         )
                         SessionSidebar(
                             SessionSidebarSide.Right, SidebarContent.TerminalSessions, agent,
-                            rememberTuiDropdownState(), 28, 6, {}, {}, {},
+                            28, 6, {}, {}, {},
                         )
                     }
                 }

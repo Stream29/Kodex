@@ -61,7 +61,6 @@ internal fun decodeBackendSettingsFile(root: YamlMap, defaults: BackendSettings)
         } ?: defaults.sessionTitle,
         mcpServers = root.value("mcp_servers", defaults.mcpServers),
         hooks = root.value("hooks", defaults.hooks),
-        daemonTtlSeconds = root.value("daemon_ttl_seconds", defaults.daemonTtlSeconds),
     )
 }
 
@@ -105,7 +104,6 @@ internal fun encodeBackendSettingsFile(value: BackendSettings): String =
             ),
             mcpServers = value.mcpServers,
             hooks = value.hooks,
-            daemonTtlSeconds = value.daemonTtlSeconds,
         ),
     )
 
@@ -164,7 +162,6 @@ private data class BackendFile(
     @SerialName("session_title") val sessionTitle: TitleDefaultsFile,
     @SerialName("mcp_servers") val mcpServers: Map<String, McpServerConfiguration>,
     val hooks: List<NotificationHook> = emptyList(),
-    @SerialName("daemon_ttl_seconds") val daemonTtlSeconds: Long = -1,
 )
 
 @Serializable

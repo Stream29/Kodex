@@ -11,9 +11,7 @@ import io.github.stream29.kodex.rpc.inmemory.withInMemoryRpc
 import io.github.stream29.kodex.rpc.local.BackendConnectionState
 import io.github.stream29.kodex.rpc.local.FrontendRpcConnection
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSystem
-import io.github.stream29.kodex.utils.mq.InMemoryMqBroker
 import io.github.stream29.kodex.utils.osenvironment.requireUserHomeDirectory
-import io.github.stream29.kodex.utils.stream.InMemoryStreamService
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
@@ -59,8 +57,6 @@ public suspend fun <R> withKodexApplication(
         agentsHome = resolveAllowingMissing(agentsDirectory),
         createClient = createClient,
         createLoginClient = createLoginClient,
-        broker = InMemoryMqBroker(),
-        streamService = InMemoryStreamService(),
     ) { backend ->
         onPhase(ApplicationStartupPhase.BackendReady)
         val hooksOwner = CoroutineScope(coroutineContext + SupervisorJob(coroutineContext[Job]))
@@ -71,7 +67,7 @@ public suspend fun <R> withKodexApplication(
             withInMemoryRpc(registerServices = { backend.register(this) }) { client ->
                 onPhase(ApplicationStartupPhase.ServicesRegistered)
                 withFrontendApplication(
-                    InMemoryFrontendConnection(client), cwd, applicationWidth,
+                    InMemoryFrontendConnection(client), cwd.toString(), applicationWidth,
                 ) { app ->
                     onPhase(ApplicationStartupPhase.FrontendReady)
                     onPhase(ApplicationStartupPhase.RendererStarted)

@@ -61,10 +61,12 @@ val agentPageBindingTest by testSuite(compartment = { TestCompartment.RealTime }
                 val oldSettings = assertIs<SessionSettingsDataState.Available>(settings.state.value).snapshot
                 assertFalse(oldSettings.canRenameSession)
                 assertFalse(settings.tryRenameSession(oldSettings.revision, "must not rename"))
-                val cwdA = Path(home, "a")
-                val cwdB = Path(home, "b")
-                SystemCoroutineFileSystem.createDirectories(cwdA)
-                SystemCoroutineFileSystem.createDirectories(cwdB)
+                val cwdAPath = Path(home, "a")
+                val cwdBPath = Path(home, "b")
+                SystemCoroutineFileSystem.createDirectories(cwdAPath)
+                SystemCoroutineFileSystem.createDirectories(cwdBPath)
+                val cwdA = SystemCoroutineFileSystem.resolve(cwdAPath).toString()
+                val cwdB = SystemCoroutineFileSystem.resolve(cwdBPath).toString()
                 b.updateWorkingDirectory(cwdB)
                 assertTrue(settings.tryUpdateConfiguration(
                     oldSettings.revision, oldSettings.configuration.copy(workingDirectory = cwdA, model = OpenAiModelId("child-a")),
@@ -73,7 +75,7 @@ val agentPageBindingTest by testSuite(compartment = { TestCompartment.RealTime }
                 b.settings.first { it.cwd == cwdB }
                 assertEquals(OpenAiModelId("child-a"), a.settings.value.model)
                 assertNotEquals(a.settings.value.model, b.settings.value.model)
-                assertEquals(home, rootAgent.settings.value.cwd)
+                assertEquals(SystemCoroutineFileSystem.resolve(home).toString(), rootAgent.settings.value.cwd)
                 b.composer.update("keep B")
                 rootAgent.composer.update("keep root")
 

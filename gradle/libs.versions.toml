@@ -14,8 +14,6 @@ kotlinx-io = "0.9.0"
 kotlinx-schema = "0.5.0"
 ktor = "3.5.0"
 ktor-network-native = "3.5.0-kodex.64cf7fdbcf65"
-korim = "4.0.10"
-skiko = "0.9.18"
 test-balloon = "1.0.1-K2.4.0"
 mosaic = "0.19.0-SNAPSHOT-kodex.737d8361539a"
 clikt = "5.1.0"
@@ -29,11 +27,9 @@ kermit = "2.1.0"
 cache4k = "0.14.0"
 multiplatform-markdown = "0.45.0"
 lettuce = "6.5.5.RELEASE"
-rabbitmq-amqp-client = "5.25.0"
 postgresql = "42.7.5"
 hikaricp = "6.3.0"
 exposed = "1.6.1"
-sqlite-jdbc = "3.49.1.0"
 slf4j = "2.0.17"
 bcpkix = "1.80"
 logback = "1.5.18"
@@ -67,6 +63,7 @@ ktor-serialization-kotlinx-json = { module = "io.ktor:ktor-serialization-kotlinx
 ktor-sse = { module = "io.ktor:ktor-sse", version.ref = "ktor" }
 ktor-client-cio = { module = "io.ktor:ktor-client-cio", version.ref = "ktor" }
 ktor-client-java = { module = "io.ktor:ktor-client-java", version.ref = "ktor" }
+ktor-client-okhttp = { module = "io.ktor:ktor-client-okhttp", version.ref = "ktor" }
 ktor-client-curl = { module = "io.ktor:ktor-client-curl", version.ref = "ktor" }
 ktor-client-darwin = { module = "io.ktor:ktor-client-darwin", version.ref = "ktor" }
 ktor-client-js = { module = "io.ktor:ktor-client-js", version.ref = "ktor" }
@@ -91,8 +88,6 @@ ktor-server-compression = { module = "io.ktor:ktor-server-compression", version.
 ktor-server-test-host = { module = "io.ktor:ktor-server-test-host", version.ref = "ktor" }
 ktor-client-websockets = { module = "io.ktor:ktor-client-websockets", version.ref = "ktor" }
 ktor-websockets = { module = "io.ktor:ktor-websockets", version.ref = "ktor" }
-korim = { module = "com.soywiz.korlibs.korim:korim", version.ref = "korim" }
-skiko = { module = "org.jetbrains.skiko:skiko", version.ref = "skiko" }
 test-balloon-framework-core = { module = "de.infix.testBalloon:testBalloon-framework-core", version.ref = "test-balloon" }
 navigation-event = { module = "androidx.navigationevent:navigationevent", version.ref = "navigation-event" }
 navigation-event-compose = { module = "org.jetbrains.androidx.navigationevent:navigationevent-compose", version.ref = "navigation-event-compose" }
@@ -111,14 +106,12 @@ kermit-io = { module = "co.touchlab:kermit-io", version.ref = "kermit" }
 kermit-core = { module = "co.touchlab:kermit", version.ref = "kermit" }
 cache4k = { module = "io.github.reactivecircus.cache4k:cache4k", version.ref = "cache4k" }
 lettuce-core = { module = "io.lettuce:lettuce-core", version.ref = "lettuce" }
-rabbitmq-amqp-client = { module = "com.rabbitmq:amqp-client", version.ref = "rabbitmq-amqp-client" }
 postgresql = { module = "org.postgresql:postgresql", version.ref = "postgresql" }
 hikaricp = { module = "com.zaxxer:HikariCP", version.ref = "hikaricp" }
 exposed-core = { module = "org.jetbrains.exposed:exposed-core", version.ref = "exposed" }
 exposed-jdbc = { module = "org.jetbrains.exposed:exposed-jdbc", version.ref = "exposed" }
 exposed-java-time = { module = "org.jetbrains.exposed:exposed-java-time", version.ref = "exposed" }
 exposed-kotlin-datetime = { module = "org.jetbrains.exposed:exposed-kotlin-datetime", version.ref = "exposed" }
-sqlite-jdbc = { module = "org.xerial:sqlite-jdbc", version.ref = "sqlite-jdbc" }
 slf4j-simple = { module = "org.slf4j:slf4j-simple", version.ref = "slf4j" }
 bcpkix-jdk18on = { module = "org.bouncycastle:bcpkix-jdk18on", version.ref = "bcpkix" }
 logback-classic = { module = "ch.qos.logback:logback-classic", version.ref = "logback" }

@@ -30,7 +30,6 @@ import io.github.stream29.kodex.agentstorage.contract.getCommitAtOrBefore
 import io.github.stream29.kodex.agentstorage.contract.getCommitsIn
 import io.github.stream29.kodex.agentstorage.contract.getLlmRequestMetaAtOrNull
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
-import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.RemoteCompactionV2Response
@@ -516,11 +515,11 @@ val agentRuntimeRunningTurnTest by testSuite {
             val turn = async(start = CoroutineStart.UNDISPATCHED) { runtime.resume() }
             try {
                 entered.await()
-                assertTrue(runtime.turnStore.getTurnState(agentId).isActive)
+                assertTrue(runtime.turnStore.getTurnState(agentId) != null)
                 assertTrue(runtime.turnStore.signalCancel(agentId))
                 assertFailsWith<CancellationException> { turn.await() }
                 assertNull(runtime.runningTurn.value)
-                assertEquals(TurnState.NotActive, runtime.turnStore.getTurnState(agentId))
+                assertNull(runtime.turnStore.getTurnState(agentId))
             } finally {
                 turn.cancelJobAndJoin()
             }

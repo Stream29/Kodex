@@ -28,7 +28,7 @@ public actual fun SessionSettingsContent(
                             )
                         }
                     }
-                    renderer.Item("Working directory", configuration.workingDirectory.toString(), enabled = snapshot.editable) {
+                    renderer.Item("Working directory", configuration.workingDirectory, enabled = snapshot.editable) {
                         renderer.Action(
                             "Browse", enabled = snapshot.editable && directoryBrowsingAvailable,
                             onClick = { viewModel.requestWorkingDirectory(snapshot.revision) },

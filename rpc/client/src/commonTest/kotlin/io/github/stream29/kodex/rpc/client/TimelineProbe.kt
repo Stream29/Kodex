@@ -16,7 +16,7 @@ import io.github.stream29.kodex.openai.SearchResponse
 import io.github.stream29.kodex.rpc.contract.AgentRuntimeRpc
 import io.github.stream29.kodex.rpc.inmemory.withInMemoryRpc
 import io.github.stream29.kodex.rpc.models.AgentStateValue
-import io.github.stream29.kodex.rpc.models.GeneratedImageArtifact
+import io.github.stream29.kodex.rpc.models.GeneratedImagePayload
 import io.github.stream29.kodex.rpc.models.ImageGenToolArguments
 import io.github.stream29.kodex.rpc.models.ShellSessionState
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
@@ -69,7 +69,7 @@ internal abstract class StubAgentRuntimeRpc : AgentRuntimeRpc {
     override suspend fun generateImage(
         agentId: AgentId,
         arguments: ImageGenToolArguments,
-    ): GeneratedImageArtifact = throw UnsupportedOperationException()
+    ): GeneratedImagePayload = throw UnsupportedOperationException()
     override suspend fun resume(agentId: AgentId) = throw UnsupportedOperationException()
     override suspend fun requestResume(agentId: AgentId): Boolean = throw UnsupportedOperationException()
     override suspend fun forcedCompact(agentId: AgentId): Int = throw UnsupportedOperationException()

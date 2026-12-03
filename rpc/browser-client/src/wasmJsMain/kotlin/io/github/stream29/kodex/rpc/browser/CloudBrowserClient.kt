@@ -38,10 +38,24 @@ import kotlinx.rpc.krpc.client.InitializedKrpcClient
 import kotlinx.rpc.krpc.rpcClientConfig
 import kotlinx.rpc.krpc.serialization.json.json
 
-private class CloudSessionRejected(message: String) : IllegalStateException(message)
+private class CloudSessionRejected(
+    message: String,
+    hostManagedAuth: Boolean = false,
+) : CloudSessionException(message, hostManagedAuth = hostManagedAuth)
+
 private class CloudProtocolRejected(message: String) : IllegalArgumentException(message)
-private class CloudHttpRejected(message: String) : IllegalStateException(message)
-private class CloudTransientFailure(message: String, cause: Throwable? = null) : IllegalStateException(message, cause)
+
+private class CloudHttpRejected(
+    message: String,
+    hostManagedAuth: Boolean = false,
+) : CloudSessionException(message, hostManagedAuth = hostManagedAuth)
+
+private class CloudTransientFailure(
+    message: String,
+    hostManagedAuth: Boolean = false,
+    cause: Throwable? = null,
+) : CloudSessionException(message, hostManagedAuth = hostManagedAuth, cause = cause)
+
 private class CloudRecoveryFailed(val failure: Throwable) : IllegalStateException()
 
 // Ktor Wasm wraps a rejected fetch in Error(cause = JsError), outside Exception.
@@ -72,11 +86,14 @@ private suspend fun readCloudResponseText(response: HttpResponse): String {
     }
 }
 
-private suspend fun readOptionalCloudError(response: HttpResponse): String? = try {
-    parseCloudErrorMessage(readCloudResponseText(response))
+private suspend fun readOptionalCloudErrorDetails(response: HttpResponse): CloudErrorDetails = try {
+    parseCloudErrorDetails(readCloudResponseText(response))
 } catch (_: Exception) {
-    null
+    CloudErrorDetails(message = null, hostManagedAuth = false)
 }
+
+private suspend fun readOptionalCloudError(response: HttpResponse): String? =
+    readOptionalCloudErrorDetails(response).message
 
 private suspend fun fetchCloudSessionWithClient(http: HttpClient, baseOrigin: String): CloudSessionStatus {
     return try {
@@ -85,24 +102,32 @@ private suspend fun fetchCloudSessionWithClient(http: HttpClient, baseOrigin: St
                 in 200..299 -> parseCloudSessionStatus(readCloudResponseText(reply))
                 401 -> {
                     val body = try { readCloudResponseText(reply) } catch (_: Exception) { "" }
+                    val details = parseCloudErrorDetails(body)
                     val parsed = try { parseCloudSessionStatus(body) } catch (_: Exception) { null }
-                    parsed?.copy(authenticated = false)
+                    if (details.hostManagedAuth && parsed == null) {
+                        throw CloudHttpRejected(
+                            details.message ?: "Desktop host session is no longer valid.",
+                            hostManagedAuth = true,
+                        )
+                    }
+                    parsed?.copy(authenticated = false, hostManagedAuth = parsed.hostManagedAuth || details.hostManagedAuth)
                         ?: CloudSessionStatus(
                             authenticated = false,
                             businessProtocol = BackendBusinessProtocol,
                             workingDirectory = null,
                             tokenLabel = null,
+                            hostManagedAuth = details.hostManagedAuth,
                         )
                 }
                 in 400..499 -> {
-                    val message = readOptionalCloudError(reply)
-                        ?: "Cloud session request rejected (HTTP $status)."
-                    throw CloudHttpRejected(message)
+                    val details = readOptionalCloudErrorDetails(reply)
+                    val message = details.message ?: "Cloud session request rejected (HTTP $status)."
+                    throw CloudHttpRejected(message, hostManagedAuth = details.hostManagedAuth)
                 }
                 else -> {
-                    val message = readOptionalCloudError(reply)
-                        ?: "Cloud backend unavailable (HTTP $status)."
-                    throw CloudTransientFailure(message)
+                    val details = readOptionalCloudErrorDetails(reply)
+                    val message = details.message ?: "Cloud backend unavailable (HTTP $status)."
+                    throw CloudTransientFailure(message, hostManagedAuth = details.hostManagedAuth)
                 }
             }
         }
@@ -117,7 +142,7 @@ private suspend fun fetchCloudSessionWithClient(http: HttpClient, baseOrigin: St
     } catch (failure: Throwable) {
         currentCoroutineContext().ensureActive()
         if (!isBrowserNetworkFailure(failure)) throw failure
-        throw CloudTransientFailure("Unable to reach the cloud backend.", failure)
+        throw CloudTransientFailure("Unable to reach the cloud backend.", cause = failure)
     }
 }
 

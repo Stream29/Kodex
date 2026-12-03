@@ -4,10 +4,12 @@ package io.github.stream29.kodex.app.cloudbackend
 
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.agenteventbus.AgentEventBus
-import io.github.stream29.kodex.agentschedule.contract.ScheduleRecord
+import io.github.stream29.kodex.agentschedule.contract.nextCronTriggerAt
 import io.github.stream29.kodex.agentschedule.postgres.PostgresScheduleRepository
 import io.github.stream29.kodex.agentsession.postgres.PostgresKodexSessionRepository
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableScheduleEvent
+import io.github.stream29.kodex.agentturn.contract.TurnControl
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineName
@@ -36,7 +38,6 @@ internal fun launchCloudScheduleRunner(
     scope: CoroutineScope,
     schedules: PostgresScheduleRepository,
     sessions: PostgresKodexSessionRepository,
-    eventBus: AgentEventBus,
     clock: Clock,
     isStopping: () -> Boolean,
     ensureOpen: () -> Unit,
@@ -59,83 +60,86 @@ internal fun launchCloudScheduleRunner(
             return@runRunnerLoop
         }
         val fireTime = clock.now()
-        val claimed = schedules.claimDue(fireTime)
-        if (claimed.isEmpty()) {
+        val due = schedules.listDue(fireTime)
+        if (due.isEmpty()) {
             if (fireTime < wakeTarget) {
                 delay(wakeTarget - fireTime + 1.milliseconds)
             }
             return@runRunnerLoop
         }
         var hadDeliveryFailure = false
-        for ((index, record) in claimed.withIndex()) {
+        for (record in due) {
             ensureOpen()
             if (!admissionOpen()) {
-                withContext(NonCancellable) {
-                    for (remaining in claimed.subList(index, claimed.size)) {
-                        restoreUnprocessedClaimedSchedule(schedules, remaining)
-                    }
-                }
                 hadDeliveryFailure = true
                 break
             }
-            val shouldBackoff = withContext(NonCancellable) {
-                try {
-                    eventBus.submitScheduleTrigger(
-                        agentId = record.agentId,
-                        scheduleId = record.scheduleId,
-                        description = record.description,
-                    )
-                    false
-                } catch (cancellation: CancellationException) {
-                    throw cancellation
-                } catch (deliveryFailure: Exception) {
-                    val targetMissing = try {
-                        sessions.getAgentRecord(record.agentId) == null
-                    } catch (cancellation: CancellationException) {
-                        throw cancellation
-                    } catch (_: Exception) {
-                        false
+            val receiptKey = "${record.scheduleId}:${record.triggerAt.toEpochMilliseconds()}"
+            val handoffSucceeded = try {
+                schedules.withHandoffLock {
+                    if (!schedules.existsAt(record.scheduleId, record.triggerAt)) {
+                        // Schedule was deleted before durable handoff; deletion wins.
+                        return@withHandoffLock false
                     }
-                    if (targetMissing) {
-                        runnerLogger.warn(deliveryFailure) {
+                    if (sessions.getAgentRecord(record.agentId) == null) {
+                        runnerLogger.warn {
                             "Dropping orphan schedule ${record.scheduleId} for missing agent ${record.agentId}."
                         }
-                        if (record.cron != null) {
-                            runCatching { schedules.delete(record.scheduleId) }
-                        }
-                        false
-                    } else {
-                        runnerLogger.warn(deliveryFailure) {
-                            "Failed to deliver schedule ${record.scheduleId} to agent ${record.agentId}; restoring for retry."
-                        }
-                        restoreUnprocessedClaimedSchedule(schedules, record)
-                        true
+                        schedules.deleteIfAt(record.scheduleId, record.triggerAt)
+                        return@withHandoffLock false
                     }
+                    sessions.turnStore.enqueueScheduleTriggerIfNotRecorded(
+                        agentId = record.agentId,
+                        receiptKey = receiptKey,
+                        control = TurnControl.Steer(
+                            commandId = "schedule:$receiptKey",
+                            targetEpoch = null,
+                            events = listOf(StableScheduleEvent(record.scheduleId, record.description)),
+                        ),
+                    )
+                    true
+                }
+            } catch (cancellation: CancellationException) {
+                throw cancellation
+            } catch (failure: Exception) {
+                runnerLogger.warn(failure) {
+                    "Failed durable handoff for schedule ${record.scheduleId} (agent ${record.agentId}); will retry."
+                }
+                hadDeliveryFailure = true
+                false
+            }
+            if (!handoffSucceeded) continue
+
+            // Settle in PG conditionally by (scheduleId, triggerAt) under projectionMutex,
+            // then clean up the Redis dedup receipt.
+            withContext(NonCancellable) {
+                try {
+                    val cronExpr = record.cron
+                    val nextAt = if (cronExpr == null) {
+                        null
+                    } else {
+                        runCatching { nextCronTriggerAt(cronExpr, maxOf(fireTime, record.triggerAt)) }.getOrNull()
+                    }
+                    if (nextAt == null) {
+                        schedules.deleteIfAt(record.scheduleId, record.triggerAt)
+                    } else {
+                        schedules.advanceIfAt(record.scheduleId, record.triggerAt, nextAt)
+                    }
+                    runCatching {
+                        sessions.turnStore.clearScheduleTriggerReceipt(record.agentId, receiptKey)
+                    }
+                } catch (cancellation: CancellationException) {
+                    throw cancellation
+                } catch (settlementFailure: Exception) {
+                    runnerLogger.warn(settlementFailure) {
+                        "Failed to settle schedule ${record.scheduleId} in PG after durable handoff; receipt retained for dedup."
+                    }
+                    hadDeliveryFailure = true
                 }
             }
-            if (shouldBackoff) hadDeliveryFailure = true
         }
         if (hadDeliveryFailure) {
             delay(100.milliseconds)
-        }
-    }
-}
-
-private suspend fun restoreUnprocessedClaimedSchedule(
-    schedules: PostgresScheduleRepository,
-    record: ScheduleRecord,
-) {
-    runCatching {
-        if (record.cron == null) {
-            schedules.create(
-                agentId = record.agentId,
-                triggerAt = record.triggerAt,
-                cron = null,
-                description = record.description,
-                createdAt = record.createdAt,
-            )
-        } else {
-            schedules.advance(record.scheduleId, record.triggerAt)
         }
     }
 }

@@ -9,6 +9,7 @@ import io.github.stream29.kodex.agentstorage.postgres.PostgresConfig
 import io.github.stream29.kodex.agentstorage.postgres.PostgresCredentials
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.agentstorage.postgres.PostgresSslMode
+import io.github.stream29.kodex.agentturn.inmemory.InMemoryTurnStore
 import io.github.stream29.kodex.agentstorage.postgres.grantReadOnlySqlRole
 import org.jetbrains.exposed.v1.core.VarCharColumnType
 import io.github.stream29.kodex.backend.BackendBusinessProtocol
@@ -17,13 +18,11 @@ import io.github.stream29.kodex.cli.settings.SessionTitleSettings
 import io.github.stream29.kodex.env.protocol.AgentConnectWebSocketPath
 import io.github.stream29.kodex.env.protocol.BackendInstanceId
 import io.github.stream29.kodex.env.protocol.BuiltInLocalEnvironmentId
-import io.github.stream29.kodex.env.protocol.ChunkStream
 import io.github.stream29.kodex.env.protocol.ConnectionGeneration
 import io.github.stream29.kodex.env.protocol.DiscoveredContextFile
 import io.github.stream29.kodex.env.protocol.DisconnectReason
 import io.github.stream29.kodex.env.protocol.EnvironmentCallOutcome
 import io.github.stream29.kodex.env.protocol.EnvironmentCapabilities
-import io.github.stream29.kodex.env.protocol.EnvironmentCapability
 import io.github.stream29.kodex.env.protocol.EnvironmentControlFrame
 import io.github.stream29.kodex.env.protocol.EnvironmentControlJson
 import io.github.stream29.kodex.env.protocol.EnvironmentControlProtocolVersion
@@ -55,9 +54,7 @@ import io.github.stream29.kodex.rpc.server.BackendServices
 import io.github.stream29.kodex.rpc.server.defaultBackendSettings
 import io.github.stream29.kodex.rpc.server.withBackendServicesWithPersistence
 import io.github.stream29.kodex.rpc.websocket.WebSocketRpcTransport
-import io.github.stream29.kodex.utils.mq.InMemoryMqBroker
 import io.github.stream29.kodex.utils.rpcexception.BackendLocalCredentialRequired
-import io.github.stream29.kodex.utils.stream.InMemoryStreamService
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.cio.CIO
 import io.ktor.client.plugins.websocket.DefaultClientWebSocketSession
@@ -218,8 +215,9 @@ private suspend fun withStage404LiveServer(
         withIsolatedStage404Schema(env) { database, _ ->
             val tokenStore = PostgresDeviceTokenStore(database)
             val oauthHub = CloudOAuthCallbackHub()
-            val broker = InMemoryMqBroker()
-            val streamService = InMemoryStreamService()
+            val environmentBridge = CloudEnvironmentRuntimeBridge(dispatcher = database.ioDispatcher)
+            val turnStore = InMemoryTurnStore()
+            try {
             withBackendServicesWithPersistence(
                 home = Path(File(tempRoot, "home").absolutePath),
                 codexHome = Path(File(tempRoot, "codex").absolutePath),
@@ -234,18 +232,17 @@ private suspend fun withStage404LiveServer(
                         listModels { OpenAiResult.Success(ModelsResponse(emptyList())) }
                     }
                 },
-                broker = broker,
-                streamService = streamService,
+                turnStore = turnStore,
                 openOAuthListener = { scope, target, candidates ->
                     oauthHub.openListener(scope, target, candidates)
                 },
-                createPersistence = { owner, deps, activeBroker, admission ->
+                createPersistence = { owner, deps, admission ->
                     createPostgresBackendPersistence(
                         owner = owner,
                         database = database,
                         dependencies = deps,
-                        broker = activeBroker,
                         checkAdmission = admission,
+                        environmentBridge = environmentBridge,
                     )
                 },
             ) { services ->
@@ -274,8 +271,9 @@ private suspend fun withStage404LiveServer(
                     services = services,
                     oauthCallbackHub = oauthHub,
                     checkRedisReady = { true },
-                    checkRabbitMqReady = { true },
+                    checkTurnWakeupWorkerReady = { true },
                     environmentHub = customHub,
+                    environmentBridge = environmentBridge,
                 ) { handle ->
                     val baseHttp = "http://127.0.0.1:${handle.boundPort}"
                     val baseWs = "ws://127.0.0.1:${handle.boundPort}"
@@ -290,6 +288,9 @@ private suspend fun withStage404LiveServer(
                         httpClient.close()
                     }
                 }
+            }
+            } finally {
+                turnStore.close()
             }
         }
     } finally {
@@ -458,9 +459,13 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                     role = TokenRole.EnvironmentAgent,
                     boundEnvironmentId = envId,
                 )
-                val cliTok = store.issueShortLivedAgentCliToken(
-                    agentId = AgentId(77),
-                    environmentId = envId,
+                val cliRegistry = AgentCliCredentialRegistry()
+                val cliTok = cliRegistry.issue(
+                    hostKey = AgentCliHostKey(
+                        agentId = AgentId(77),
+                        invocationId = "inv-77",
+                        environmentId = envId,
+                    ),
                     ttl = 15.minutes,
                 )
 
@@ -468,9 +473,8 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                 assertNull(frontendTok.record.boundEnvironmentId)
                 assertEquals(TokenRole.EnvironmentAgent, agentTok.record.role)
                 assertEquals(envId, agentTok.record.boundEnvironmentId)
-                assertEquals(TokenRole.AgentCli, cliTok.record.role)
-                assertEquals(envId, cliTok.record.boundEnvironmentId)
-                assertNotNull(cliTok.record.expiresAt)
+                assertEquals(envId, cliTok.hostKey.environmentId)
+                assertNotNull(cliRegistry.verify(cliTok.plaintextToken))
 
                 val agentCtx = store.verifyTokenContext(agentTok.plaintextToken)
                 assertNotNull(agentCtx)
@@ -483,7 +487,7 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                     displayName = "Build Box",
                     osPlatform = OsPlatform.Linux,
                     hostname = "build-01",
-                    capabilities = EnvironmentCapabilities(setOf(EnvironmentCapability.Shell)),
+                    capabilities = EnvironmentCapabilities(),
                 )
                 assertEquals("Build Box", persisted.displayName)
                 assertFalse(store.isEnvironmentRevoked(envId))
@@ -572,9 +576,13 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                     role = TokenRole.EnvironmentAgent,
                     boundEnvironmentId = envId,
                 )
-                val cliTok = tokenStore.issueShortLivedAgentCliToken(
-                    agentId = AgentId(1),
-                    environmentId = envId,
+                val cliRegistry = requireNotNull(handle.agentCliRegistry)
+                val cliTok = cliRegistry.issue(
+                    hostKey = AgentCliHostKey(
+                        agentId = AgentId(1),
+                        invocationId = "inv-1",
+                        environmentId = envId,
+                    ),
                 )
 
                 // 1. FrontendClient / AgentCli / missing / invalid token rejected on /agent/v1/connect
@@ -601,7 +609,8 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                     }.status,
                 )
 
-                // 2. EnvironmentAgent token rejected with 403 on /rpc/v1, /api/v1/auth/login, /api/v1/environments
+                // 2. EnvironmentAgent and AgentCli tokens rejected with 403 on /api/v1/auth/session and /api/v1/auth/login;
+                //    EnvironmentAgent rejected with 403 on /rpc/v1; deleted /api/v1/environments routes return 404.
                 assertEquals(
                     HttpStatusCode.Forbidden,
                     httpClient.get("$baseHttp/rpc/v1?protocol=$BackendBusinessProtocol") {
@@ -617,14 +626,20 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                 )
                 assertEquals(
                     HttpStatusCode.Forbidden,
-                    httpClient.get("$baseHttp/api/v1/environments") {
-                        header(HttpHeaders.Authorization, "Bearer ${agentTok.plaintextToken}")
+                    httpClient.get("$baseHttp/api/v1/auth/session") {
+                        header(HttpHeaders.Authorization, "Bearer ${cliTok.plaintextToken}")
                     }.status,
                 )
                 assertEquals(
-                    HttpStatusCode.Forbidden,
+                    HttpStatusCode.NotFound,
+                    httpClient.get("$baseHttp/api/v1/environments") {
+                        header(HttpHeaders.Authorization, "Bearer ${frontendTok.plaintextToken}")
+                    }.status,
+                )
+                assertEquals(
+                    HttpStatusCode.NotFound,
                     httpClient.post("$baseHttp/api/v1/environments/${envId.value}/revoke") {
-                        header(HttpHeaders.Authorization, "Bearer ${agentTok.plaintextToken}")
+                        header(HttpHeaders.Authorization, "Bearer ${frontendTok.plaintextToken}")
                     }.status,
                 )
 
@@ -667,11 +682,11 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                     }
                 }
 
-                // 4. Both FrontendClient Bearer and AgentCli Bearer succeed on queryAgentSql
-                for (bearer in listOf(frontendTok.plaintextToken, cliTok.plaintextToken)) {
+                // 4. FrontendClient Bearer succeeds on queryAgentSql; AgentCli Bearer is default-denied on queryAgentSql
+                run {
                     val socket = httpClient.webSocketSession(
                         urlString = "$baseWs/rpc/v1?protocol=$BackendBusinessProtocol",
-                        block = { header(HttpHeaders.Authorization, "Bearer $bearer") },
+                        block = { header(HttpHeaders.Authorization, "Bearer ${frontendTok.plaintextToken}") },
                     )
                     var transport: WebSocketRpcTransport? = null
                     try {
@@ -682,8 +697,31 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                         ) {}
                         val global = RestoringRpcClient(rawClient).withService<GlobalRpc>()
                         val sqlRes = global.queryAgentSql("SELECT COUNT(*) AS cnt FROM agents")
-                        assertNull(sqlRes.error, "Expected SQL query to succeed for Bearer token: $sqlRes")
+                        assertNull(sqlRes.error, "Expected SQL query to succeed for FrontendClient Bearer token: $sqlRes")
                         assertEquals("postgresql", sqlRes.engine)
+                    } finally {
+                        withContext(NonCancellable) {
+                            transport?.shutdown()
+                            socket.close()
+                        }
+                    }
+                }
+                run {
+                    val socket = httpClient.webSocketSession(
+                        urlString = "$baseWs/rpc/v1?protocol=$BackendBusinessProtocol",
+                        block = { header(HttpHeaders.Authorization, "Bearer ${cliTok.plaintextToken}") },
+                    )
+                    var transport: WebSocketRpcTransport? = null
+                    try {
+                        val opened = WebSocketRpcTransport(socket, currentCoroutineContext()).also { transport = it }
+                        val rawClient = object : InitializedKrpcClient(
+                            rpcClientConfig { serialization { json { serializersModule = RpcWireSerializers } } },
+                            opened,
+                        ) {}
+                        val global = RestoringRpcClient(rawClient).withService<GlobalRpc>()
+                        assertFailsWith<Throwable> {
+                            global.queryAgentSql("SELECT COUNT(*) AS cnt FROM agents")
+                        }
                     } finally {
                         withContext(NonCancellable) {
                             transport?.shutdown()
@@ -700,7 +738,7 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                     displayName = "Sec Test Host",
                     osPlatform = OsPlatform.Linux,
                     hostname = "sec-host",
-                    capabilities = EnvironmentCapabilities(setOf(EnvironmentCapability.Shell)),
+                    capabilities = EnvironmentCapabilities(),
                 )
 
                 suspend fun assertHandshakeRejected(
@@ -785,12 +823,6 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                     osPlatform = OsPlatform.Linux,
                     hostname = "dev-box",
                     capabilities = EnvironmentCapabilities(
-                        capabilities = setOf(
-                            EnvironmentCapability.Shell,
-                            EnvironmentCapability.Filesystem,
-                            EnvironmentCapability.Directory,
-                            EnvironmentCapability.ContextDiscovery,
-                        ),
                         maxConcurrentCalls = 1,
                     ),
                 )
@@ -804,46 +836,45 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                     val unexpectedQueued = agentWs.receiveNextNonHeartbeatFrameOrNull(250L)
                     assertNull(unexpectedQueued, "Offline call must never be queued or dispatched after connect")
 
-                    // Verify GET /api/v1/environments reports built-in local Online first + envId Online with generation 1
-                    val listResp = httpClient.get("$baseHttp/api/v1/environments") {
-                        header(HttpHeaders.Authorization, "Bearer ${frontendTok.plaintextToken}")
+                    // Verify GlobalRpc.getEnvironments reports built-in local Online first + envId Online with generation 1
+                    // and built-in "local" cannot be revoked
+                    run {
+                        val feWs = httpClient.webSocketSession(
+                            urlString = "$baseWs/rpc/v1?protocol=$BackendBusinessProtocol",
+                            block = { header(HttpHeaders.Authorization, "Bearer ${frontendTok.plaintextToken}") },
+                        )
+                        var transport: WebSocketRpcTransport? = null
+                        try {
+                            val opened = WebSocketRpcTransport(feWs, currentCoroutineContext()).also { transport = it }
+                            val rawClient = object : InitializedKrpcClient(
+                                rpcClientConfig { serialization { json { serializersModule = RpcWireSerializers } } },
+                                opened,
+                            ) {}
+                            val global = RestoringRpcClient(rawClient).withService<GlobalRpc>()
+                            val listed = global.getEnvironments()
+                            assertEquals(2, listed.size)
+                            assertEquals(BuiltInLocalEnvironmentId, listed[0].environmentId)
+                            assertEquals(EnvironmentStatus.Online, listed[0].status)
+                            assertNull(listed[0].connectionGeneration)
+                            assertEquals(envId, listed[1].environmentId)
+                            assertEquals(EnvironmentStatus.Online, listed[1].status)
+                            assertEquals(ConnectionGeneration(1L), listed[1].connectionGeneration)
+                            assertFalse(global.revokeEnvironment(BuiltInLocalEnvironmentId))
+                        } finally {
+                            withContext(NonCancellable) {
+                                transport?.shutdown()
+                                feWs.close()
+                            }
+                        }
                     }
-                    assertEquals(HttpStatusCode.OK, listResp.status)
-                    val listed = EnvironmentControlJson.decodeFromString(
-                        ListSerializer(EnvironmentDescriptor.serializer()),
-                        listResp.bodyAsText(),
-                    )
-                    assertEquals(2, listed.size)
-                    assertEquals(BuiltInLocalEnvironmentId, listed[0].environmentId)
-                    assertEquals(EnvironmentStatus.Online, listed[0].status)
-                    assertNull(listed[0].connectionGeneration)
-                    assertEquals(envId, listed[1].environmentId)
-                    assertEquals(EnvironmentStatus.Online, listed[1].status)
-                    assertEquals(ConnectionGeneration(1L), listed[1].connectionGeneration)
 
-                    // Built-in "local" environment cannot be revoked over HTTP (400 Bad Request)
-                    val revokeLocalResp = httpClient.post("$baseHttp/api/v1/environments/local/revoke") {
-                        header(HttpHeaders.Authorization, "Bearer ${frontendTok.plaintextToken}")
-                    }
-                    assertEquals(HttpStatusCode.BadRequest, revokeLocalResp.status)
-
-                    // 3. Unsupported capability -> FAILED_NOT_DISPATCHED immediately without sending frame
-                    val mcpRes = gateway.listLocalMcpServers()
-                    val mcpFail = assertIs<RemoteExecutionResult.Failure>(mcpRes)
-                    val capState = assertIs<RemoteCallState.FailedNotDispatched>(mcpFail.state)
-                    assertEquals(NotDispatchedReason.CapabilityUnsupported, capState.reason)
-                    assertFalse(mcpFail.sideEffectsPossible)
-                    assertNull(agentWs.receiveNextNonHeartbeatFrameOrNull(150L))
-
-                    // 4. Happy path ExecCommand with CallChunks + injectedEnv + ConcurrencyLimitReached gate!
-                    val collectedChunks = mutableListOf<EnvironmentControlFrame.CallChunk>()
+                    // 3. Happy path ExecCommand + injectedEnv + ConcurrencyLimitReached gate!
                     val execDeferred = async {
                         gateway.execCommand(
                             operation = EnvironmentOperation.ExecCommand(
                                 command = "echo hello",
                                 workingDirectory = "/repo",
                             ),
-                            onChunk = RemoteCallChunkListener { chunk -> collectedChunks.add(chunk) },
                         )
                     }
 
@@ -865,7 +896,8 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                     assertEquals(NotDispatchedReason.ConcurrencyLimitReached, limitState.reason)
                     assertFalse(overLimitFail.sideEffectsPossible)
 
-                    // Verify injected KODEX_BACKEND_TOKEN works end-to-end as an AgentCli Bearer token on /rpc/v1!
+                    // Verify injected KODEX_BACKEND_TOKEN works end-to-end as an AgentCli Bearer token on /rpc/v1
+                    // for permitted read-only / own-agent calls, and is default-denied on queryAgentSql!
                     run {
                         val cliWs = httpClient.webSocketSession(
                             urlString = "$baseWs/rpc/v1?protocol=$BackendBusinessProtocol",
@@ -879,8 +911,10 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                                 opened,
                             ) {}
                             val global = RestoringRpcClient(rawClient).withService<GlobalRpc>()
-                            val sql = global.queryAgentSql("SELECT COUNT(*) FROM agents")
-                            assertNull(sql.error, "Injected AgentCliToken must be authorized for queryAgentSql: $sql")
+                            assertTrue(global.listSchedules(AgentId(101)).isEmpty())
+                            assertFailsWith<Throwable> {
+                                global.queryAgentSql("SELECT COUNT(*) FROM agents")
+                            }
                         } finally {
                             withContext(NonCancellable) {
                                 transport?.shutdown()
@@ -889,27 +923,7 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                         }
                     }
 
-                    // Stream 2 ordered chunks then send Succeeded outcome
-                    val chunk1Bytes = Base64.getEncoder().encodeToString("hello ".toByteArray())
-                    val chunk2Bytes = Base64.getEncoder().encodeToString("world\n".toByteArray())
-                    agentWs.sendControlFrame(
-                        EnvironmentControlFrame.CallChunk(
-                            callId = dispatch.callId,
-                            generation = ConnectionGeneration(1L),
-                            sequence = 0L,
-                            stream = ChunkStream.Stdout,
-                            dataBase64 = chunk1Bytes,
-                        ),
-                    )
-                    agentWs.sendControlFrame(
-                        EnvironmentControlFrame.CallChunk(
-                            callId = dispatch.callId,
-                            generation = ConnectionGeneration(1L),
-                            sequence = 1L,
-                            stream = ChunkStream.Stderr,
-                            dataBase64 = chunk2Bytes,
-                        ),
-                    )
+                    // Send Succeeded outcome
                     agentWs.sendControlFrame(
                         EnvironmentControlFrame.CallResult(
                             callId = dispatch.callId,
@@ -932,9 +946,6 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                     )
                     assertEquals("hello world\n", execSuccess.value.output)
                     assertEquals(0, execSuccess.value.exitCode)
-                    assertEquals(2, collectedChunks.size)
-                    assertEquals(ChunkStream.Stdout, collectedChunks[0].stream)
-                    assertEquals(ChunkStream.Stderr, collectedChunks[1].stream)
 
                     // 5. Happy path ApplyPatch, ValidateDirectory, ScanEnvironmentContext
                     val responder = launch {
@@ -960,7 +971,6 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                                             path = "/repo/AGENTS.md",
                                             scope = "project",
                                             kind = "agents_md",
-                                            fingerprint = "sha256:abc",
                                             content = "# Repo Guide",
                                         ),
                                     ),
@@ -1003,6 +1013,7 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                             generation = ConnectionGeneration(2L),
                             agentId = AgentId(101),
                             sessionId = 999,
+                            registrationNonce = "forged-nonce",
                             commandName = "forged",
                             tailOutput = "bad",
                             exitCode = 1,
@@ -1014,6 +1025,7 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                             generation = ConnectionGeneration(1L),
                             agentId = AgentId(101),
                             sessionId = 7,
+                            registrationNonce = "nonce-7",
                             commandName = "gradle test",
                             tailOutput = "BUILD SUCCESSFUL",
                             exitCode = 0,
@@ -1052,7 +1064,7 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                     displayName = "Flaky Box",
                     osPlatform = OsPlatform.Macos,
                     hostname = "flaky-mac",
-                    capabilities = EnvironmentCapabilities(setOf(EnvironmentCapability.Shell)),
+                    capabilities = EnvironmentCapabilities(),
                 )
 
                 // A. Abrupt socket drop mid-call -> FailedDisconnectedUnknownOutcome(SocketClosed), zero replay on reconnect
@@ -1149,7 +1161,7 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                     displayName = "Preempt Box",
                     osPlatform = OsPlatform.Linux,
                     hostname = "preempt-host",
-                    capabilities = EnvironmentCapabilities(setOf(EnvironmentCapability.Shell)),
+                    capabilities = EnvironmentCapabilities(),
                 )
 
                 val (ws1, welcome1) = connectAgentAndWelcome(httpClient, baseWs, agentTok.plaintextToken, hello)
@@ -1187,16 +1199,7 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                     }
                     assertEquals(true, oldSocketClosed, "Expected G=1 socket to be closed on preemption")
 
-                    // 3. Inject forged/late CallChunk & CallResult carrying generation=1 over G=2 -> silently dropped!
-                    ws2.sendControlFrame(
-                        EnvironmentControlFrame.CallChunk(
-                            callId = call1Id,
-                            generation = ConnectionGeneration(1L),
-                            sequence = 0L,
-                            stream = ChunkStream.Stdout,
-                            dataBase64 = Base64.getEncoder().encodeToString("forged".toByteArray()),
-                        ),
-                    )
+                    // 3. Inject forged/late CallResult carrying generation=1 over G=2 -> silently dropped!
                     ws2.sendControlFrame(
                         EnvironmentControlFrame.CallResult(
                             callId = call1Id,
@@ -1268,7 +1271,6 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                     osPlatform = OsPlatform.Linux,
                     hostname = "cancel-host",
                     capabilities = EnvironmentCapabilities(
-                        capabilities = setOf(EnvironmentCapability.Shell),
                         maxConcurrentCalls = 1,
                     ),
                 )
@@ -1331,7 +1333,7 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                     displayName = "Revoke Box",
                     osPlatform = OsPlatform.Windows,
                     hostname = "win-box",
-                    capabilities = EnvironmentCapabilities(setOf(EnvironmentCapability.Shell)),
+                    capabilities = EnvironmentCapabilities(),
                 )
                 val (ws, _) = connectAgentAndWelcome(httpClient, baseWs, agentTok.plaintextToken, hello)
                 try {
@@ -1344,40 +1346,49 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                     }
                     assertIs<EnvironmentControlFrame.DispatchCall>(ws.receiveNextNonHeartbeatFrame())
 
-                    // Revoke environment via authenticated HTTP API
-                    val revokeResp = httpClient.post("$baseHttp/api/v1/environments/${envId.value}/revoke") {
-                        header(HttpHeaders.Authorization, "Bearer ${frontendTok.plaintextToken}")
-                    }
-                    assertEquals(HttpStatusCode.OK, revokeResp.status)
-                    val revokeJson = Stage404Json.parseToJsonElement(revokeResp.bodyAsText()).jsonObject
-                    assertTrue(revokeJson["revoked"]!!.jsonPrimitive.boolean)
+                    // Revoke environment via authenticated GlobalRpc.revokeEnvironment
+                    run {
+                        val feWs = httpClient.webSocketSession(
+                            urlString = "$baseWs/rpc/v1?protocol=$BackendBusinessProtocol",
+                            block = { header(HttpHeaders.Authorization, "Bearer ${frontendTok.plaintextToken}") },
+                        )
+                        var transport: WebSocketRpcTransport? = null
+                        try {
+                            val opened = WebSocketRpcTransport(feWs, currentCoroutineContext()).also { transport = it }
+                            val rawClient = object : InitializedKrpcClient(
+                                rpcClientConfig { serialization { json { serializersModule = RpcWireSerializers } } },
+                                opened,
+                            ) {}
+                            val global = RestoringRpcClient(rawClient).withService<GlobalRpc>()
+                            assertTrue(global.revokeEnvironment(envId))
 
-                    // 1. In-flight call immediately fails with EnvironmentRevoked
-                    val failed = withTimeout(3_000L) {
-                        assertIs<RemoteCallState.FailedDisconnectedUnknownOutcome>(inFlight.await())
-                    }
-                    assertEquals(DisconnectReason.EnvironmentRevoked, failed.reason)
-                    assertTrue(failed.sideEffectsPossible)
+                            // 1. In-flight call immediately fails with EnvironmentRevoked
+                            val failed = withTimeout(3_000L) {
+                                assertIs<RemoteCallState.FailedDisconnectedUnknownOutcome>(inFlight.await())
+                            }
+                            assertEquals(DisconnectReason.EnvironmentRevoked, failed.reason)
+                            assertTrue(failed.sideEffectsPossible)
 
-                    // 2. Active Agent socket is closed immediately
-                    val closed = withTimeoutOrNull(3_000L) {
-                        while (true) {
-                            if (ws.incoming.receiveCatching().isClosed) return@withTimeoutOrNull true
+                            // 2. Active Agent socket is closed immediately
+                            val closed = withTimeoutOrNull(3_000L) {
+                                while (true) {
+                                    if (ws.incoming.receiveCatching().isClosed) return@withTimeoutOrNull true
+                                }
+                                @Suppress("UNREACHABLE_CODE")
+                                false
+                            }
+                            assertEquals(true, closed, "Expected revoked Agent socket to close immediately")
+
+                            // 3. GlobalRpc.getEnvironments shows Revoked status
+                            val listed = global.getEnvironments()
+                            assertEquals(EnvironmentStatus.Revoked, listed.single { it.environmentId == envId }.status)
+                        } finally {
+                            withContext(NonCancellable) {
+                                transport?.shutdown()
+                                feWs.close()
+                            }
                         }
-                        @Suppress("UNREACHABLE_CODE")
-                        false
                     }
-                    assertEquals(true, closed, "Expected revoked Agent socket to close immediately")
-
-                    // 3. GET /api/v1/environments shows Revoked status
-                    val envListResp = httpClient.get("$baseHttp/api/v1/environments") {
-                        header(HttpHeaders.Authorization, "Bearer ${frontendTok.plaintextToken}")
-                    }
-                    val listed = EnvironmentControlJson.decodeFromString(
-                        ListSerializer(EnvironmentDescriptor.serializer()),
-                        envListResp.bodyAsText(),
-                    )
-                    assertEquals(EnvironmentStatus.Revoked, listed.single { it.environmentId == envId }.status)
 
                     // 4. Reconnect with the old revoked token -> 401 Unauthorized
                     assertEquals(
@@ -1424,9 +1435,7 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                     displayName = "Env A",
                     osPlatform = OsPlatform.Linux,
                     hostname = "host-a",
-                    capabilities = EnvironmentCapabilities(
-                        setOf(EnvironmentCapability.Shell, EnvironmentCapability.Directory),
-                    ),
+                    capabilities = EnvironmentCapabilities(),
                 )
                 val helloB = helloA.copy(
                     environmentId = envB,
@@ -1448,7 +1457,8 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                         feTransport,
                     ) {}
                     val global = RestoringRpcClient(feClient).withService<GlobalRpc>()
-                    val sessionId = global.createSession(Path("/work/a"))
+                    val localDir = Files.createTempDirectory("kodex-stage404-work-a-").toFile().apply { deleteOnExit() }
+                    val sessionId = global.createSession(localDir.absolutePath)
 
                     val gatewayA = RemoteEnvironmentExecutionGateway(handle.environmentHub, envA, sessionId)
                     val inFlightA = async {
@@ -1562,7 +1572,7 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                                 displayName = "Spoofed Local",
                                 osPlatform = OsPlatform.Linux,
                                 hostname = "spoof",
-                                capabilities = EnvironmentCapabilities(setOf(EnvironmentCapability.Directory)),
+                                capabilities = EnvironmentCapabilities(),
                             ),
                         )
                         val rejected = assertIs<EnvironmentControlFrame.HandshakeRejected>(
@@ -1574,6 +1584,7 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                     }
 
                     // 3. Connect two live daemons (envMac & envLinux) and respond to ValidateDirectory("/workspace/shared")
+                    val sharedPath = Files.createTempDirectory("kodex-stage404-shared-").toFile().apply { deleteOnExit() }.canonicalPath
                     val (connectedMac, _) = connectAgentAndWelcome(
                         httpClient,
                         baseWs,
@@ -1585,7 +1596,7 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                             displayName = "MacBook Pro",
                             osPlatform = OsPlatform.Macos,
                             hostname = "mbp.local",
-                            capabilities = EnvironmentCapabilities(setOf(EnvironmentCapability.Directory)),
+                            capabilities = EnvironmentCapabilities(),
                         ),
                     )
                     wsMac = connectedMac
@@ -1603,8 +1614,8 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                                             generation = frame.generation,
                                             outcome = EnvironmentCallOutcome.Succeeded(
                                                 EnvironmentOperationResult.DirectoryValidation(
-                                                    valid = target == "/workspace/shared",
-                                                    canonicalPath = if (target == "/workspace/shared") "/workspace/shared" else null,
+                                                    valid = target == sharedPath,
+                                                    canonicalPath = if (target == sharedPath) sharedPath else null,
                                                 ),
                                             ),
                                         ),
@@ -1627,7 +1638,7 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                             displayName = "Linux Box",
                             osPlatform = OsPlatform.Linux,
                             hostname = "dev.linux",
-                            capabilities = EnvironmentCapabilities(setOf(EnvironmentCapability.Directory)),
+                            capabilities = EnvironmentCapabilities(),
                         ),
                     )
                     wsLinux = connectedLinux
@@ -1645,8 +1656,8 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                                             generation = frame.generation,
                                             outcome = EnvironmentCallOutcome.Succeeded(
                                                 EnvironmentOperationResult.DirectoryValidation(
-                                                    valid = target == "/workspace/shared",
-                                                    canonicalPath = if (target == "/workspace/shared") "/workspace/shared" else null,
+                                                    valid = target == sharedPath,
+                                                    canonicalPath = if (target == sharedPath) sharedPath else null,
                                                 ),
                                             ),
                                         ),
@@ -1668,8 +1679,7 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                     }
                     assertEquals(BuiltInLocalEnvironmentId, onlineSnapshot.first().environmentId)
 
-                    // 4. Create sessions with the IDENTICAL cwd "/workspace/shared" across "local", envMac, and envLinux
-                    val sharedPath = Path("/workspace/shared")
+                    // 4. Create sessions with the IDENTICAL cwd across "local", envMac, and envLinux
                     val localRoot = global.createSession(sharedPath)
                     val macRoot = global.createSession(sharedPath, environmentId = envMac.value)
                     val linuxRoot = global.createSession(sharedPath, environmentId = envLinux.value)
@@ -1680,26 +1690,26 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
 
                     // Invalid remote directory on envMac is rejected cleanly
                     assertFailsWith<Exception> {
-                        global.createSession(Path("/workspace/missing"), environmentId = envMac.value)
+                        global.createSession("/workspace/missing", environmentId = envMac.value)
                     }
 
                     // 5. Verify 3 distinct SessionGroupSummary rows and strictly isolated listSessionsInGroup pages!
-                    val allGroups = global.listSessionGroups().filter { it.cwd == "/workspace/shared" }
+                    val allGroups = global.listSessionGroups().filter { it.cwd == sharedPath }
                     assertEquals(3, allGroups.size)
                     assertEquals(
                         setOf("local", envMac.value, envLinux.value),
                         allGroups.map { it.environmentId }.toSet(),
                     )
 
-                    val localPage = global.listSessionsInGroup("/workspace/shared", includeArchived = true, limit = 10)
+                    val localPage = global.listSessionsInGroup(sharedPath, includeArchived = true, limit = 10)
                     val macPage = global.listSessionsInGroup(
-                        cwd = "/workspace/shared",
+                        cwd = sharedPath,
                         includeArchived = true,
                         limit = 10,
                         environmentId = envMac.value,
                     )
                     val linuxPage = global.listSessionsInGroup(
-                        cwd = "/workspace/shared",
+                        cwd = sharedPath,
                         includeArchived = true,
                         limit = 10,
                         environmentId = envLinux.value,
@@ -1764,7 +1774,7 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                             displayName = "Cleanup Worker",
                             osPlatform = OsPlatform.Linux,
                             hostname = "worker-cleanup",
-                            capabilities = EnvironmentCapabilities(setOf(EnvironmentCapability.Shell)),
+                            capabilities = EnvironmentCapabilities(),
                         ),
                     )
                     assertIs<EnvironmentControlFrame.BackendWelcome>(daemonWs.receiveControlFrame())
@@ -1831,21 +1841,22 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                         )
                     }
 
+                    val cliRegistry = requireNotNull(handle.agentCliRegistry)
                     val cliPlaintext = withTimeout(10.seconds) { observedInjectedToken.await() }
-                    // While ExecCommand is active, the AgentCli token is valid for auth, yet NEVER pollutes listTokens()!
-                    val activeCliCtx = tokenStore.verifyTokenContext(cliPlaintext)
-                    assertNotNull(activeCliCtx)
-                    assertEquals(TokenRole.AgentCli, activeCliCtx.role)
+                    // While ExecCommand is active, the in-memory AgentCli credential is valid and NEVER creates PG rows!
+                    val activeCli = cliRegistry.verify(cliPlaintext)
+                    assertNotNull(activeCli)
+                    assertEquals(AgentId(42), activeCli.hostKey.agentId)
+                    assertNull(tokenStore.verifyTokenContext(cliPlaintext))
                     assertTrue(tokenStore.listTokens().none { it.role == TokenRole.AgentCli })
                     assertTrue(tokenStore.listTokens().any { it.tokenId == feTok.record.tokenId })
 
-                    // Finish ExecCommand -> finally block deletes the ephemeral AgentCli token immediately!
+                    // Finish ExecCommand -> finally block revokes the in-memory AgentCli credential immediately!
                     releaseExec.complete(Unit)
                     assertIs<RemoteCallState.Succeeded>(withTimeout(10.seconds) { dispatchDeferred.await() })
-                    assertNull(tokenStore.verifyTokenContext(cliPlaintext))
-                    assertNull(tokenStore.verifyDeviceToken(cliPlaintext))
+                    assertNull(cliRegistry.verify(cliPlaintext))
 
-                    // Background shell (running = true) retains its AgentCli token until TerminalExitedPush!
+                    // Background shell (running = true) retains its in-memory AgentCli credential until TerminalExitedPush!
                     val bgState = handle.environmentHub.dispatchCall(
                         environmentId = envId,
                         operation = EnvironmentOperation.ExecCommand(
@@ -1856,7 +1867,7 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                     )
                     assertIs<RemoteCallState.Succeeded>(bgState)
                     val bgPlaintext = withTimeout(10.seconds) { observedBgInjectedToken.await() }
-                    assertNotNull(tokenStore.verifyTokenContext(bgPlaintext))
+                    assertNotNull(cliRegistry.verify(bgPlaintext))
 
                     val exitedDeferred = async { handle.environmentHub.terminalExitedEvents.first { it.sessionId == 77 } }
                     daemonWs.sendControlFrame(
@@ -1864,6 +1875,7 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                             generation = ConnectionGeneration(1L),
                             agentId = AgentId(42),
                             sessionId = 77,
+                            registrationNonce = "nonce-77",
                             commandName = "bg-daemon",
                             tailOutput = "done",
                             exitCode = 0,
@@ -1871,11 +1883,11 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                     )
                     withTimeout(5.seconds) { exitedDeferred.await() }
                     withTimeout(5.seconds) {
-                        while (tokenStore.verifyTokenContext(bgPlaintext) != null) {
+                        while (cliRegistry.verify(bgPlaintext) != null) {
                             delay(15.milliseconds)
                         }
                     }
-                    assertNull(tokenStore.verifyTokenContext(bgPlaintext))
+                    assertNull(cliRegistry.verify(bgPlaintext))
 
                     // Verify token last_used_at & browser session last_seen_at write throttling + expired session pruning!
                     var currentInstant = kotlin.time.Instant.parse("2026-12-01T12:00:00Z")

@@ -39,7 +39,6 @@ import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 import io.github.stream29.kodex.tool.unifiedexec.ExecCommandArguments
 import io.github.stream29.kodex.tool.unifiedexec.UnifiedExecMinimumYieldTimeMillis
 import io.github.stream29.kodex.utils.coroutines.cancelAndJoin
-import io.github.stream29.kodex.utils.mq.InMemoryMqBroker
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.SupervisorJob
@@ -118,7 +117,7 @@ val agentEventBusTest by testSuite(
                 timeSource = testScheduler.timeSource,
             )
             try {
-                val bus = AgentEventBus(repository, InMemoryMqBroker())
+                val bus = AgentEventBus(repository)
                 val stopEvents = mutableListOf<AgentStopEvent>()
                 val collector = backgroundScope.async {
                     repository.stopEvents.collect { stopEvents += it.event }
@@ -239,7 +238,7 @@ val agentEventBusTest by testSuite(
                 timeSource = testScheduler.timeSource,
             )
             try {
-                val bus = AgentEventBus(repository, InMemoryMqBroker())
+                val bus = AgentEventBus(repository)
                 val agentId = repository.create()
                 val session = repository.open(agentId)
                 session.runtime.modify { storage ->
@@ -299,7 +298,7 @@ val agentEventBusRealTerminalTest by testSuite(
                     }
                 }
                 val repository = scope.InMemoryKodexSessionRepository(testKodexAgentDependencies(client))
-                AgentEventBus(repository, InMemoryMqBroker())
+                AgentEventBus(repository)
                 val session = repository.open(repository.create())
                 val runtime = session.runtime
                 runtime.modify { it.initialize(KodexAgentSettings(OpenAiModelId("test-model"))) }
@@ -370,7 +369,7 @@ val agentEventBusRealTerminalTest by testSuite(
             }
 
             val repository = scope.InMemoryKodexSessionRepository(testKodexAgentDependencies(client))
-            val bus = AgentEventBus(repository, InMemoryMqBroker())
+            val bus = AgentEventBus(repository)
             val agentId = repository.create()
             val session = repository.open(agentId)
             session.runtime.modify { storage ->

@@ -8,6 +8,20 @@ public actual fun ByteArray.detectImageMimeType(): ImageMimeType? =
         else -> null
     }
 
+public actual fun ByteArray.detectRawMediaMimeType(): String? {
+    detectImageMimeType()?.let { return it.mime }
+    return when {
+        size >= 12 && hasAsciiPrefix("RIFF") &&
+            this[8] == 'W'.code.toByte() &&
+            this[9] == 'E'.code.toByte() &&
+            this[10] == 'B'.code.toByte() &&
+            this[11] == 'P'.code.toByte() -> "image/webp"
+        hasAsciiPrefix("%PDF-") -> "application/pdf"
+        hasPrefix(0x42, 0x4d) -> "image/bmp"
+        else -> null
+    }
+}
+
 public actual val ImageMimeType.canPreserveSourceBytes: Boolean
     get() = when (this) {
         ImageMimeType.Png,

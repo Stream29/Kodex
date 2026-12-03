@@ -20,7 +20,6 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
 import io.github.stream29.kodex.agentstorage.contract.StorageFrontier
 import io.github.stream29.kodex.agentstorage.contract.StorageFrontierMismatchException
-import io.github.stream29.kodex.agentstorage.contract.UndeliveredAskUserAnswer
 import io.github.stream29.kodex.agentstorage.contract.ext.createAskUser
 import io.github.stream29.kodex.agentstorage.contract.ext.initialize
 import io.github.stream29.kodex.agentstorage.contract.getCommitAtOrAfter
@@ -501,73 +500,6 @@ val postgresStorageTest by testSuite(compartment = { TestCompartment.RealTime })
             // Fresh commitIfAt at epoch 2 succeeds.
             assertEquals(1, workerC.commitIfAt(StorageFrontier(epoch = 2L, latestIndex = 0), listOf(StableUserMessage(listOf(ContentItem.InputText("post-revert"))))))
             assertEquals(StorageFrontier(epoch = 2L, latestIndex = 1), workerA.currentFrontier())
-        }
-    }
-
-    test("listUndeliveredAskUserAnswers detects answered-but-uncommitted entries and reacts to delivery and revert") {
-        withIsolatedPostgresDatabaseSuspend { db ->
-            db.seedRootZero()
-            val storage = PostgresAgentStorage(db, AgentId(0))
-            assertEquals(emptyList(), storage.listUndeliveredAskUserAnswers())
-
-            storage.initialize(KodexAgentSettings(model = OpenAiModelId("pg-ask")))
-            val q1 = RequestUserInputArgs(
-                questions = listOf(RequestUserInputQuestion(id = "q1", header = "H1", question = "One?")),
-            )
-            val q2 = RequestUserInputArgs(
-                questions = listOf(RequestUserInputQuestion(id = "q2", header = "H2", question = "Two?")),
-            )
-            val ask1 = storage.createAskUser(q1, Instant.fromEpochSeconds(10))
-            val ask2 = storage.createAskUser(q2, Instant.fromEpochSeconds(11))
-            assertEquals(emptyList(), storage.listUndeliveredAskUserAnswers())
-
-            val resp1 = RequestUserInputResponse(answers = mapOf("q1" to RequestUserInputAnswer(listOf("alpha"))))
-            val resp2 = RequestUserInputResponse(answers = mapOf("q2" to RequestUserInputAnswer(listOf("beta"))))
-            val answered1 = ask1.copy(answer = AskUserAnswer(resp1, Instant.fromEpochSeconds(12)))
-            val answered2 = ask2.copy(answer = AskUserAnswer(resp2, Instant.fromEpochSeconds(13)))
-
-            val snap1Idx = storage.commit(AskUserSnapshot(listOf(answered1, ask2)), Instant.fromEpochSeconds(12))
-            assertEquals(
-                listOf(UndeliveredAskUserAnswer(AgentId(0), answered1)),
-                storage.listUndeliveredAskUserAnswers(),
-            )
-
-            storage.commit(AskUserSnapshot(listOf(answered1, answered2)), Instant.fromEpochSeconds(13))
-            assertEquals(
-                listOf(
-                    UndeliveredAskUserAnswer(AgentId(0), answered1),
-                    UndeliveredAskUserAnswer(AgentId(0), answered2),
-                ),
-                storage.listUndeliveredAskUserAnswers(),
-            )
-
-            val ev1Idx = storage.commit(StableAskUserEvent(ask1.askId, q1, resp1), Instant.fromEpochSeconds(14))
-            assertEquals(
-                listOf(UndeliveredAskUserAnswer(AgentId(0), answered2)),
-                storage.listUndeliveredAskUserAnswers(),
-            )
-
-            storage.commit(StableAskUserEvent(ask2.askId, q2, resp2), Instant.fromEpochSeconds(15))
-            assertEquals(emptyList(), storage.listUndeliveredAskUserAnswers())
-
-            // Reverting past ev1Idx exposes both answered entries again.
-            storage.revert(ev1Idx)
-            assertEquals(
-                listOf(
-                    UndeliveredAskUserAnswer(AgentId(0), answered1),
-                    UndeliveredAskUserAnswer(AgentId(0), answered2),
-                ),
-                storage.listUndeliveredAskUserAnswers(),
-            )
-
-            // Reverting past snap1Idx restores unanswered state.
-            storage.revert(snap1Idx)
-            assertEquals(emptyList(), storage.listUndeliveredAskUserAnswers())
-            assertTrue(
-                db.transaction {
-                    PendingAskUserDeliveriesTable.selectAll().empty()
-                },
-            )
         }
     }
 

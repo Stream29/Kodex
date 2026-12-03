@@ -55,7 +55,7 @@ val settingsPageTest by testSuite {
                         displayName = "MacBook Pro",
                         osPlatform = OsPlatform.Macos,
                         hostname = "mac.local",
-                        capabilities = EnvironmentCapabilities(emptySet()),
+                        capabilities = EnvironmentCapabilities(),
                         status = EnvironmentStatus.Online,
                         lastHeartbeatEpochMillis = 10_000L,
                     ),

@@ -12,6 +12,13 @@ public data class CloudSessionStatus(
     public val hostManagedAuth: Boolean = false,
 )
 
+/** Typed session probe/connection error carrying whether auth is managed by the desktop host. */
+public open class CloudSessionException(
+    message: String,
+    public val hostManagedAuth: Boolean = false,
+    cause: Throwable? = null,
+) : IllegalStateException(message, cause)
+
 /**
  * Probes the current same-origin cloud backend session via `GET <origin>/api/v1/auth/session`.
  *

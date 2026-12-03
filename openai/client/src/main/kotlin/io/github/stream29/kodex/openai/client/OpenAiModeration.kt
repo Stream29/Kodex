@@ -42,7 +42,6 @@ public class OpenAiModerationBlockedException(
         internal set
 }
 
-public fun ResponsesStreamEvent.isExplicitModerationBlock(): Boolean = explicitModerationReason() != null
 
 /** Fixed reason for an explicit structured block, or null for unknown metadata. */
 public fun ResponsesStreamEvent.explicitModerationReason(): OpenAiFailureReason? = when (this) {

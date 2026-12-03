@@ -17,8 +17,9 @@ val workingDirectoryComponentOwnershipTest by testSuite {
             application.selectNewSession()
             val other = application.newSession
             val otherCwd = other.settings.value.cwd
-            val chosen = Path(home, "agent-chosen")
-            Fs.createDirectories(chosen)
+            val chosenPath = Path(home, "agent-chosen")
+            Fs.createDirectories(chosenPath)
+            val chosen = Fs.resolve(chosenPath).toString()
             popup.viewModel.select(chosen)
             agent.settings.first { it.cwd == chosen }
             assertEquals(otherCwd, other.settings.value.cwd)
@@ -36,7 +37,7 @@ val workingDirectoryComponentOwnershipTest by testSuite {
             assertFalse(old.viewModel.isActive)
             assertTrue(current.viewModel.isActive)
             assertFalse(application.dismissPopup(old))
-            assertFailsWith<IllegalStateException> { old.viewModel.select(Path("/late")) }
+            assertFailsWith<IllegalStateException> { old.viewModel.select("/late") }
             assertSame(current, application.popup.value)
             assertTrue(application.closeTab(target))
             assertFalse(current.viewModel.isActive)

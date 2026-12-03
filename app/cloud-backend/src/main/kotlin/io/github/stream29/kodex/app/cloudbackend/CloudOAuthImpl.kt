@@ -1,7 +1,7 @@
 package io.github.stream29.kodex.app.cloudbackend
 
 import io.github.stream29.kodex.rpc.models.OAuthTarget
-import io.github.stream29.kodex.utils.oauthloopback.OAuthLoopbackListener
+import io.github.stream29.kodex.rpc.server.OAuthLoopbackListener
 import io.ktor.http.Url
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -18,12 +18,22 @@ internal const val CloudMcpOAuthCallbackPath: String = "/oauth/mcp/callback"
 internal const val CloudOpenAiOAuthCallbackPath: String = "/oauth/openai/callback"
 
 /**
+ * Internal callback target key for [CloudOAuthCallbackHub], decoupled from any external
+ * reverse-proxy path prefix so `--public-base-url https://host/prefix` matches internal
+ * `/oauth/{mcp,openai}/callback` route dispatch while preserving the exact external `redirect_uri`.
+ */
+public enum class CloudOAuthCallbackTarget {
+    Mcp,
+    OpenAi,
+}
+
+/**
  * Coordinates cloud HTTPS OAuth callbacks (`/oauth/mcp/callback` and `/oauth/openai/callback`)
  * through the [OAuthLoopbackListener] contract with atomic single-use state admission.
  */
 public class CloudOAuthCallbackHub() {
     private val registryMutex = Mutex()
-    private val armedByKey = mutableMapOf<Pair<String, String>, HubOAuthListener>()
+    private val armedByKey = mutableMapOf<Pair<CloudOAuthCallbackTarget, String>, HubOAuthListener>()
 
     public fun candidateRedirectUris(publicBaseUrl: String, target: OAuthTarget): List<String> {
         val base = publicBaseUrl.trimEnd('/')
@@ -57,27 +67,30 @@ public class CloudOAuthCallbackHub() {
         require(parsed.user == null && parsed.password == null && parsed.parameters.isEmpty() && parsed.fragment.isEmpty()) {
             "Cloud OAuth redirect URI must not include credentials, query parameters, or fragments."
         }
-        val normalizedPath = parsed.encodedPath.ifEmpty { "/" }
+        val callbackTarget = when (target) {
+            is OAuthTarget.Mcp -> CloudOAuthCallbackTarget.Mcp
+            is OAuthTarget.OpenAi -> CloudOAuthCallbackTarget.OpenAi
+        }
         return HubOAuthListener(
             hub = this,
             parentJob = parentJob,
-            callbackPath = normalizedPath,
+            callbackTarget = callbackTarget,
             redirectUri = redirectUri,
         )
     }
 
-    internal suspend fun register(path: String, state: String, listener: HubOAuthListener) {
+    internal suspend fun register(target: CloudOAuthCallbackTarget, state: String, listener: HubOAuthListener) {
         registryMutex.withLock {
-            val key = path to state
+            val key = target to state
             check(key !in armedByKey) { "An OAuth callback listener is already armed for this state." }
             armedByKey[key] = listener
         }
     }
 
-    internal suspend fun unregister(path: String, state: String?, listener: HubOAuthListener) {
+    internal suspend fun unregister(target: CloudOAuthCallbackTarget, state: String?, listener: HubOAuthListener) {
         if (state == null) return
         registryMutex.withLock {
-            val key = path to state
+            val key = target to state
             if (armedByKey[key] === listener) {
                 armedByKey.remove(key)
             }
@@ -86,6 +99,19 @@ public class CloudOAuthCallbackHub() {
 
     public suspend fun handleCallback(
         path: String,
+        query: Map<String, List<String>>,
+        rawQuery: String,
+    ): Boolean {
+        val target = when {
+            path == CloudMcpOAuthCallbackPath || path.endsWith(CloudMcpOAuthCallbackPath) -> CloudOAuthCallbackTarget.Mcp
+            path == CloudOpenAiOAuthCallbackPath || path.endsWith(CloudOpenAiOAuthCallbackPath) -> CloudOAuthCallbackTarget.OpenAi
+            else -> return false
+        }
+        return handleCallback(target = target, query = query, rawQuery = rawQuery)
+    }
+
+    public suspend fun handleCallback(
+        target: CloudOAuthCallbackTarget,
         query: Map<String, List<String>>,
         rawQuery: String,
     ): Boolean {
@@ -104,7 +130,7 @@ public class CloudOAuthCallbackHub() {
         if (primaryValue.isBlank()) return false
 
         val listener = registryMutex.withLock {
-            armedByKey[path to state]
+            armedByKey[target to state]
         } ?: return false
 
         return listener.tryAccept(state = state, rawQuery = rawQuery)
@@ -114,7 +140,7 @@ public class CloudOAuthCallbackHub() {
 internal class HubOAuthListener(
     private val hub: CloudOAuthCallbackHub,
     private val parentJob: Job,
-    private val callbackPath: String,
+    private val callbackTarget: CloudOAuthCallbackTarget,
     override val redirectUri: String,
 ) : OAuthLoopbackListener {
     private val gate = Mutex()
@@ -141,10 +167,10 @@ internal class HubOAuthListener(
             this.admit = admit
         }
         if (previousState != null && previousState != state) {
-            hub.unregister(callbackPath, previousState, this)
+            hub.unregister(callbackTarget, previousState, this)
         }
         try {
-            hub.register(callbackPath, state, this)
+            hub.register(callbackTarget, state, this)
         } catch (failure: Throwable) {
             gate.withLock {
                 if (armedState == state) armedState = null
@@ -163,7 +189,7 @@ internal class HubOAuthListener(
             true
         }
         if (accepted) {
-            hub.unregister(callbackPath, state, this)
+            hub.unregister(callbackTarget, state, this)
         }
         return accepted
     }
@@ -187,7 +213,7 @@ internal class HubOAuthListener(
                 armedState = null
                 s
             }
-            hub.unregister(callbackPath, stateToUnregister, this@HubOAuthListener)
+            hub.unregister(callbackTarget, stateToUnregister, this@HubOAuthListener)
             callback.cancel(CancellationException("Cloud OAuth callback listener closed."))
         }
     }

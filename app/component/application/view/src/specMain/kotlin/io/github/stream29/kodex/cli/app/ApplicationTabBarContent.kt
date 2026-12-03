@@ -59,5 +59,4 @@ public expect fun ApplicationTabBarContent(
     onOperationFailure: (Throwable) -> Unit,
     onOpenTabMenu: (ApplicationTabMenuTarget) -> Unit,
     onBeforeNewOrCatalog: () -> Unit = {},
-    showSessions: Boolean = false,
 ): Unit

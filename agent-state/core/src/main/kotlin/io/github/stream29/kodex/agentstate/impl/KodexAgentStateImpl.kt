@@ -1,6 +1,7 @@
 package io.github.stream29.kodex.agentstate.impl
 
 import io.github.stream29.kodex.agentcontext.contract.AgentContextSettings
+import io.github.stream29.kodex.agentcontext.contract.AgentContextSourceSettings
 import io.github.stream29.kodex.agentcontext.contract.RemoteContextDocument
 import io.github.stream29.kodex.agentcontext.prefix.impl.AgentContextPrefixResolver
 import io.github.stream29.kodex.agentcontext.prefix.render.render
@@ -22,10 +23,19 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAgentMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAskUserEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAwait
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableCommandExecution
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableCustomTool
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableDeveloperMessage
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableInvalidToolCall
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableJsonTool
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePatch
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePlanUpdate
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableReadMedia
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableScheduleEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCompletedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTerminalExitedEvent
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTextTool
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContextCompaction
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableImageGenerationCall
@@ -37,23 +47,33 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.callId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.codexRequestWindowId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.toResponseHistoryItems
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingCommandExecution
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingCustomToolCall
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingFunctionToolCall
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingInvalidToolCall
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingPatch
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingPlanUpdate
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingReadMedia
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingServerToolSearch
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingToolCall
 import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.MutableKodexAgentStorage
+import io.github.stream29.kodex.agentstorage.contract.ext.AskUserAlreadyAnswered
+import io.github.stream29.kodex.agentstorage.contract.ext.AskUserEntryNotFound
 import io.github.stream29.kodex.agentstorage.contract.ext.appendCompaction
 import io.github.stream29.kodex.agentstorage.contract.ext.activeMessageWindowAt
 import io.github.stream29.kodex.agentstorage.contract.ext.answerAskUser
 import io.github.stream29.kodex.agentstorage.contract.ext.buildCompactionRetainedItems
 import io.github.stream29.kodex.agentstorage.contract.ext.createAskUser
+import io.github.stream29.kodex.agentstorage.contract.getAskUsersAt
+import io.github.stream29.kodex.agentstorage.contract.getCommitsIn
 import io.github.stream29.kodex.agentstorage.contract.getLlmRequestMetaAtOrNull
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
 import io.github.stream29.kodex.agentstorage.contract.getUnstableAtOrNull
 import io.github.stream29.kodex.agentturn.contract.TurnControl
-import io.github.stream29.kodex.agentturn.contract.TurnControlInterruptMode
 import io.github.stream29.kodex.agentturn.contract.TurnStore
-import io.github.stream29.kodex.agentturn.inmemory.InMemoryTurnStore
 import io.github.stream29.kodex.openai.MessagePhase
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
@@ -126,23 +146,18 @@ public suspend fun CoroutineScope.KodexAgentState(
     client: OpenAiClient,
     storage: MutableKodexAgentStorage,
     contextSettings: StateFlow<AgentContextSettings>,
+    turnStore: TurnStore,
     clock: Clock = Clock.System,
-    turnStore: TurnStore? = null,
-    remoteContextProvider: (suspend (agentId: AgentId, cwd: Path) -> List<RemoteContextDocument>?)? = null,
+    remoteContextProvider: (suspend (agentId: AgentId, cwd: String, sources: AgentContextSourceSettings) -> List<RemoteContextDocument>?)? = null,
 ): KodexAgentState {
     val stateScope = supervisorChildScope()
-    var ownedTurnStore: TurnStore? = null
     try {
         val loadedLatestIndex = storage.latestIndex()
-        val effectiveTurnStore = turnStore ?: InMemoryTurnStore().also { ownedTurnStore = it }
-        ownedTurnStore?.let { owned ->
-            stateScope.coroutineContext.job.invokeOnCompletion { owned.close() }
-        }
         return KodexAgentStateImpl(
             scope = stateScope,
             client = client,
             storage = storage,
-            turnStore = effectiveTurnStore,
+            turnStore = turnStore,
             contextSettings = contextSettings,
             remoteContextProvider = remoteContextProvider,
             clock = clock,
@@ -151,7 +166,6 @@ public suspend fun CoroutineScope.KodexAgentState(
             initialState = storage.stateAt(loadedLatestIndex),
         )
     } catch (failure: Throwable) {
-        ownedTurnStore?.close()
         stateScope.cancel()
         throw failure
     }
@@ -171,7 +185,7 @@ private class KodexAgentStateImpl(
     override val storage: MutableKodexAgentStorage,
     override val turnStore: TurnStore,
     contextSettings: StateFlow<AgentContextSettings>,
-    remoteContextProvider: (suspend (agentId: AgentId, cwd: Path) -> List<RemoteContextDocument>?)?,
+    remoteContextProvider: (suspend (agentId: AgentId, cwd: String, sources: AgentContextSourceSettings) -> List<RemoteContextDocument>?)?,
     private val clock: Clock,
     private val fallbackThreadId: String,
     loadedLatestIndex: Int,
@@ -180,7 +194,7 @@ private class KodexAgentStateImpl(
     private val contextPrefixResolver = AgentContextPrefixResolver(
         contextSettings = contextSettings,
         remoteContextProvider = remoteContextProvider?.let { provider ->
-            { agentId, cwd -> agentId?.let { id -> provider(id, cwd) } }
+            { agentId, cwd, sources -> agentId?.let { id -> provider(id, cwd, sources) } }
         },
     )
     private val writeMutex = Mutex()
@@ -390,9 +404,12 @@ private class KodexAgentStateImpl(
             }
             if (lastResponseFailure == null && (terminalReason == RequestFinish.Finish || terminalReason == RequestFinish.Continue)) {
                 completed?.let { result ->
-                    writeResponseResult {
-                        currentCoroutineContext().ensureActive()
-                        appendResponseMetadata(result, responseHeaders, settings, windowId)
+                    // [C3/P1] Once a valid Completed terminal has been sealed, finish metadata commit
+                    // non-cancellably so late steer preemptions wait for the next safe point.
+                    withContext(NonCancellable) {
+                        writeResponseResult {
+                            appendResponseMetadata(result, responseHeaders, settings, windowId)
+                        }
                     }
                 }
             }
@@ -475,7 +492,6 @@ private class KodexAgentStateImpl(
                     targetEpoch = frontier.epoch,
                     events = events,
                 ),
-                interruptMode = TurnControlInterruptMode.Steer,
             )
             frontier.latestIndex
         }
@@ -489,7 +505,8 @@ private class KodexAgentStateImpl(
                 throw KodexAgentStateInvalidTransitionException("start an atomic operation", currentState)
             }
             currentState.requireCanAppendUserMessage()
-            val currentLatest = storage.latestIndex()
+            val currentFrontier = storage.currentFrontier()
+            val currentLatest = currentFrontier.latestIndex
             if (currentLatest < 0) {
                 return emptyList()
             }
@@ -501,8 +518,43 @@ private class KodexAgentStateImpl(
             if (leadingSteers.isEmpty()) {
                 return emptyList()
             }
-            val events = leadingSteers.flatMap { (it.control as TurnControl.Steer).events }
-            if (events.isEmpty()) {
+            val hasAskUserEvent = leadingSteers.any { envelope ->
+                (envelope.control as TurnControl.Steer).events.any { it is StableAskUserEvent }
+            }
+            val committedAskUsers = if (hasAskUserEvent) {
+                storage.getAskUsersAt(currentLatest).associateBy { it.askId }
+            } else {
+                emptyMap()
+            }
+            val deliveredAskIds = if (hasAskUserEvent) {
+                storage.getCommitsIn(0..currentLatest, setOf(AgentCommitType.EventAskUser))
+                    .mapNotNullTo(HashSet()) { (it.commit as? StableAskUserEvent)?.askId }
+            } else {
+                mutableSetOf()
+            }
+            val validEvents = ArrayList<AgentCommit.Steerable>()
+            for (envelope in leadingSteers) {
+                val steer = envelope.control as TurnControl.Steer
+                // Canonical epoch fence: drop stale steers from reverted epochs.
+                if (steer.targetEpoch != null && steer.targetEpoch != currentFrontier.epoch) {
+                    continue
+                }
+                for (event in steer.events) {
+                    if (event is StableAskUserEvent) {
+                        val entry = committedAskUsers[event.askId]
+                        if (entry == null || entry.answer?.response != event.response) {
+                            // Provisional/rolled-back AskUser event not matching committed AskUserSnapshot.
+                            continue
+                        }
+                        if (!deliveredAskIds.add(event.askId)) {
+                            // Already durably committed (e.g. crash between commit and LREM).
+                            continue
+                        }
+                    }
+                    validEvents.add(event)
+                }
+            }
+            if (validEvents.isEmpty()) {
                 turnStore.removeControlsBatch(turnAgentId, leadingSteers.map { it.raw })
                 return emptyList()
             }
@@ -512,7 +564,7 @@ private class KodexAgentStateImpl(
                 val timestamp = now()
                 var currentSettings = storage.getSettingsAt(currentLatest)
                 var previousMessageStartsNewTurn = storage.startsNewTurnAfter(currentLatest)
-                for (event in events) {
+                for (event in validEvents) {
                     val isUserTurnInput = event is StableUserMessage ||
                         event is StableAskUserEvent ||
                         event is StableScheduleEvent ||
@@ -541,7 +593,7 @@ private class KodexAgentStateImpl(
                 latestIndex.value = index
                 state.value = storage.stateAt(index)
                 succeeded = true
-                return events
+                return validEvents
             } finally {
                 if (!succeeded) {
                     withContext(NonCancellable) {
@@ -556,31 +608,6 @@ private class KodexAgentStateImpl(
         }
     }
 
-    @OptIn(ExperimentalUuidApi::class)
-    override suspend fun appendUserMessage(content: List<ContentItem>): Int =
-        mutate(
-            validate = KodexAgentStateValue::requireCanAppendUserMessage,
-            inFlight = KodexAgentStateValue.ExternalWrite,
-        ) {
-            val previousLatest = storage.latestIndex()
-            val timestamp = now()
-            val stableEvent = StableUserMessage(content)
-            val settings = storage.getSettingsAt(previousLatest)
-            val settingsForNewTurn = storage.startsNewTurnAfter(previousLatest)
-                .takeIf { it }
-                ?.let { settings.copy(turnId = Uuid.generateV7().toString()) }
-            val index = storage.commit(
-                buildList {
-                    add(stableEvent)
-                    settingsForNewTurn?.let(::add)
-                },
-                timestamp,
-            )
-            latestIndex.value = index
-            state.value = KodexAgentStateValue.UserMessage
-            index
-        }
-
     override suspend fun completeToolCall(completed: AgentCommit.CompletedTool): Int {
         var pendingEvents = emptyList<PendingToolCall>()
         return mutate(
@@ -593,7 +620,10 @@ private class KodexAgentStateImpl(
             val callId = requireNotNull(completed.callId) {
                 "Completed local tool events must carry a call id."
             }
-            pendingEvents.requireEvent(callId)
+            val matchedPending = pendingEvents.requireEvent(callId)
+            require(matchedPending.matchesCompletedTool(completed)) {
+                "Completed tool event ${completed::class.simpleName} does not match pending call $callId (${matchedPending::class.simpleName})."
+            }
             val nextState = toolPendingState(
                 pendingEvents.filterNot { event -> event.callId == callId },
             )
@@ -640,23 +670,29 @@ private class KodexAgentStateImpl(
         askId: AskId,
         response: RequestUserInputResponse,
     ): AskUserEntry = writeMutex.withLock {
-        val answered = storage.answerAskUser(askId, response, now())
         val frontier = storage.currentFrontier()
-        latestIndex.value = frontier.latestIndex
+        require(frontier.latestIndex >= 0) { "Answering ask_user requires an initialized timeline." }
+        val existing = storage.getAskUsersAt(frontier.latestIndex).firstOrNull { it.askId == askId }
+            ?: throw AskUserEntryNotFound(askId)
+        if (existing.answer != null) {
+            throw AskUserAlreadyAnswered(askId)
+        }
         val askEvent = StableAskUserEvent(
-            askId = answered.askId,
-            arguments = answered.questions,
+            askId = existing.askId,
+            arguments = existing.questions,
             response = response,
         )
+        // Idempotently enqueue into persistent Redis Turn.controls FIRST (if Redis fails, throws before mutating PG).
         turnStore.enqueueControl(
             agentId = turnAgentId,
             control = TurnControl.Steer(
-                commandId = Uuid.generateV7().toString(),
+                commandId = "ask-user:${turnAgentId.value}:${frontier.epoch}:${askId.value}",
                 targetEpoch = frontier.epoch,
                 events = listOf(askEvent),
             ),
-            interruptMode = TurnControlInterruptMode.Steer,
         )
+        val answered = storage.answerAskUser(askId, response, now())
+        latestIndex.value = storage.latestIndex()
         answered
     }
 
@@ -1034,6 +1070,18 @@ private suspend fun KodexAgentStorage.stateAt(index: Int): KodexAgentStateValue 
 private fun List<PendingToolCall>.requireEvent(callId: String): PendingToolCall =
     firstOrNull { event -> event.callId == callId }
         ?: throw IllegalArgumentException("Tool output does not match a pending call id: $callId")
+
+private fun PendingToolCall.matchesCompletedTool(completed: AgentCommit.CompletedTool): Boolean =
+    when (this) {
+        is PendingPlanUpdate -> completed is StablePlanUpdate
+        is PendingCommandExecution -> completed is StableCommandExecution
+        is PendingPatch -> completed is StablePatch
+        is PendingReadMedia -> completed is StableReadMedia
+        is PendingAwait -> completed is StableAwait
+        is PendingInvalidToolCall -> completed is StableInvalidToolCall
+        is PendingCustomToolCall -> completed is StableCustomTool
+        is PendingFunctionToolCall -> completed is StableJsonTool || completed is StableTextTool
+    }
 
 private suspend fun KodexAgentStorage.unstableWithoutPendingToolCall(
     index: Int,

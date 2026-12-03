@@ -9,7 +9,6 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentComm
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.contract.MutableObservableKodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.StorageFrontier
-import io.github.stream29.kodex.agentstorage.contract.UndeliveredAskUserAnswer
 import kotlinx.coroutines.flow.StateFlow
 import kotlin.time.Instant
 
@@ -27,7 +26,6 @@ public expect class InMemoryKodexAgentStorage(
     override suspend fun latestIndex(): Int
     override suspend fun cacheNonce(): Long
     override suspend fun currentFrontier(): StorageFrontier
-    override suspend fun listUndeliveredAskUserAnswers(): List<UndeliveredAskUserAnswer>
     override suspend fun countCommitsIn(range: IntRange, types: Set<AgentCommitType>): Int
     override suspend fun getFirstCommitsIn(range: IntRange, types: Set<AgentCommitType>, limit: Int): List<IndexedAgentCommit>
     override suspend fun getLastCommitsIn(range: IntRange, types: Set<AgentCommitType>, limit: Int): List<IndexedAgentCommit>

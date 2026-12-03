@@ -2,11 +2,9 @@ package io.github.stream29.kodex.clientagent
 
 import io.github.stream29.kodex.env.protocol.BackendInstanceId
 import io.github.stream29.kodex.env.protocol.EnvironmentCapabilities
-import io.github.stream29.kodex.env.protocol.EnvironmentCapability
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.OsPlatform
 import io.github.stream29.kodex.env.protocol.validateRemoteBackendUrl
-import io.github.stream29.kodex.mcp.contract.McpServerConfiguration
 import kotlinx.io.files.Path
 
 /**
@@ -20,10 +18,10 @@ public expect fun currentOsPlatform(): OsPlatform
 public expect fun defaultHostname(): String
 
 /**
- * Returns the default full capability set advertised by a Client Agent node.
+ * Returns the default transport/execution quotas advertised by a Client Agent node.
  */
 public fun defaultClientAgentCapabilities(): EnvironmentCapabilities =
-    EnvironmentCapabilities(capabilities = EnvironmentCapability.entries.toSet())
+    EnvironmentCapabilities()
 
 /**
  * Resolves the outbound WebSocket URL (`<ws|wss>://<host>[:port][<base>]/agent/v1/connect`)
@@ -39,10 +37,10 @@ public expect fun clientAgentWebSocketUrl(
 /**
  * Local runtime configuration for a Client Agent execution node.
  *
- * Holds only connection identity, authentication credential, and device-local MCP server definitions;
+ * Holds only connection identity, authentication credential, and transport tuning;
  * a Client Agent never creates a business Home directory or replicates Backend databases.
  *
- * [toString] strictly redacts [token] and local MCP secrets so credentials never leak into logs.
+ * [toString] strictly redacts [token] so credentials never leak into logs.
  */
 public data class ClientAgentConfig(
     public val backendUrl: String,
@@ -55,7 +53,6 @@ public data class ClientAgentConfig(
     public val capabilities: EnvironmentCapabilities = defaultClientAgentCapabilities(),
     public val allowInsecureLoopback: Boolean = false,
     public val reconnectDelayMillis: Long = 1_000L,
-    public val localMcpServers: Map<String, McpServerConfiguration> = emptyMap(),
     public val agentConfigFile: Path? = null,
 ) {
     init {
@@ -82,7 +79,6 @@ public data class ClientAgentConfig(
             "capabilities=$capabilities, " +
             "allowInsecureLoopback=$allowInsecureLoopback, " +
             "reconnectDelayMillis=$reconnectDelayMillis, " +
-            "localMcpServers=${localMcpServers.keys.sorted()}, " +
             "agentConfigFile=$agentConfigFile" +
             ")"
 }

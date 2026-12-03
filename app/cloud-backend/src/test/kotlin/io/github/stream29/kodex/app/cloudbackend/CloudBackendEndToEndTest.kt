@@ -31,10 +31,8 @@ import io.github.stream29.kodex.rpc.models.OAuthTarget
 import io.github.stream29.kodex.rpc.server.defaultBackendSettings
 import io.github.stream29.kodex.rpc.server.withBackendServicesWithPersistence
 import io.github.stream29.kodex.rpc.websocket.WebSocketRpcTransport
-import io.github.stream29.kodex.utils.mq.rabbitmq.RabbitMqBroker
-import io.github.stream29.kodex.utils.mq.rabbitmq.RabbitMqConfig
-import io.github.stream29.kodex.utils.stream.redis.RedisStreamConfig
-import io.github.stream29.kodex.utils.stream.redis.RedisStreamService
+import io.github.stream29.kodex.utils.redis.RedisConnectionConfig
+import io.github.stream29.kodex.utils.redis.SharedRedisClient
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.cio.CIO
 import io.ktor.client.plugins.websocket.WebSockets
@@ -92,13 +90,11 @@ private data class CloudE2eEnv(
     val pgRoUser: String,
     val pgRoPassword: String,
     val redisUri: String,
-    val rabbitMqUri: String,
 )
 
 private fun loadCloudE2eEnvOrNull(): CloudE2eEnv? {
     val pgHost = System.getenv("KODEX_TEST_CLOUD_PG_HOST")?.takeIf { it.isNotBlank() } ?: return null
     val redisUri = System.getenv("KODEX_TEST_CLOUD_REDIS_URI")?.takeIf { it.isNotBlank() } ?: return null
-    val rabbitUri = System.getenv("KODEX_TEST_CLOUD_RABBITMQ_URI")?.takeIf { it.isNotBlank() } ?: return null
     return CloudE2eEnv(
         pgHost = pgHost,
         pgPort = System.getenv("KODEX_TEST_CLOUD_PG_PORT")?.toIntOrNull() ?: 5432,
@@ -108,7 +104,6 @@ private fun loadCloudE2eEnvOrNull(): CloudE2eEnv? {
         pgRoUser = System.getenv("KODEX_TEST_CLOUD_PG_RO_USER")?.takeIf { it.isNotBlank() } ?: "kodex_sql_ro",
         pgRoPassword = System.getenv("KODEX_TEST_CLOUD_PG_RO_PASSWORD") ?: "kodex_ro_pass",
         redisUri = redisUri,
-        rabbitMqUri = rabbitUri,
     )
 }
 
@@ -129,79 +124,70 @@ val cloudBackendEndToEndTest by testSuite(compartment = { TestCompartment.RealTi
                 withIsolatedCloudSchema(env, schemaName) { database ->
                     val tokenStore = PostgresDeviceTokenStore(database)
                     val oauthHub = CloudOAuthCallbackHub()
-                    val redisConfig = RedisStreamConfig(
-                        uri = env.redisUri,
-                        keyPrefix = "kodex:e2e:$schemaName:",
-                    )
-                    val rabbitConfig = RabbitMqConfig(uri = env.rabbitMqUri)
-                    RedisStreamService(redisConfig).use { streamService ->
-                        RabbitMqBroker(rabbitConfig).use { broker ->
-                            withBackendServicesWithPersistence(
-                                home = Path(File(tempRoot, "home").absolutePath),
-                                codexHome = Path(File(tempRoot, "codex").absolutePath),
-                                agentsHome = Path(File(tempRoot, "agents").absolutePath),
-                                defaults = defaultBackendSettings().copy(
-                                    sessionTitle = SessionTitleSettings(enabled = false),
-                                    newSession = KodexNewSessionSettings(model = OpenAiModelId("test-model")),
-                                ),
-                                createLoginClient = { E2eStubLoginClient },
-                                createClient = {
-                                    mockOpenAiClient {
-                                        listModels { OpenAiResult.Success(ModelsResponse(emptyList())) }
-                                    }
-                                },
-                                broker = broker,
-                                streamService = streamService,
-                                openOAuthListener = { scope, target, candidates ->
-                                    oauthHub.openListener(scope, target, candidates)
-                                },
-                                createPersistence = { owner, deps, activeBroker, admission ->
-                                    createPostgresBackendPersistence(
-                                        owner = owner,
-                                        database = database,
-                                        dependencies = deps,
-                                        broker = activeBroker,
-                                        checkAdmission = admission,
-                                    )
-                                },
-                            ) { services ->
-                                val serverConfig = CloudBackendServerConfig(
-                                    host = "127.0.0.1",
-                                    port = 0,
-                                    tls = CloudTlsConfig(
-                                        certificatePath = certFile.absolutePath,
-                                        privateKeyPath = keyFile.absolutePath,
-                                    ),
-                                    workingDirectory = workspaceDir.absolutePath,
-                                )
-                                withCloudBackendServer(
-                                    config = serverConfig,
+                    SharedRedisClient.open(RedisConnectionConfig(uri = env.redisUri)).use { sharedRedis ->
+                        withBackendServicesWithPersistence(
+                            home = Path(File(tempRoot, "home").absolutePath),
+                            codexHome = Path(File(tempRoot, "codex").absolutePath),
+                            agentsHome = Path(File(tempRoot, "agents").absolutePath),
+                            defaults = defaultBackendSettings().copy(
+                                sessionTitle = SessionTitleSettings(enabled = false),
+                                newSession = KodexNewSessionSettings(model = OpenAiModelId("test-model")),
+                            ),
+                            createLoginClient = { E2eStubLoginClient },
+                            createClient = {
+                                mockOpenAiClient {
+                                    listModels { OpenAiResult.Success(ModelsResponse(emptyList())) }
+                                }
+                            },
+                            openOAuthListener = { scope, target, candidates ->
+                                oauthHub.openListener(scope, target, candidates)
+                            },
+                            createPersistence = { owner, deps, admission ->
+                                createPostgresBackendPersistence(
+                                    owner = owner,
                                     database = database,
-                                    tokenStore = tokenStore,
-                                    services = services,
-                                    oauthCallbackHub = oauthHub,
-                                    checkRedisReady = { streamService.ping() },
-                                    checkRabbitMqReady = { broker.isHealthy() },
-                                ) { handle ->
-                                    assertTrue(handle.isTls)
-                                    val baseHttps = "https://127.0.0.1:${handle.boundPort}"
-                                    val baseWss = "wss://127.0.0.1:${handle.boundPort}"
-                                    val client = newTrustingHttpsClient(certFile)
-                                    try {
-                                        // 1. /healthz and /readyz over HTTPS
-                                        val health = client.get("$baseHttps/healthz")
-                                        assertEquals(HttpStatusCode.OK, health.status)
-                                        val healthJson = E2eJson.parseToJsonElement(health.bodyAsText()).jsonObject
-                                        assertEquals("ok", healthJson["status"]?.jsonPrimitive?.content)
-                                        assertEquals(BackendBusinessProtocol, healthJson["business_protocol"]?.jsonPrimitive?.content)
+                                    dependencies = deps,
+                                    checkAdmission = admission,
+                                )
+                            },
+                        ) { services ->
+                            val serverConfig = CloudBackendServerConfig(
+                                host = "127.0.0.1",
+                                port = 0,
+                                tls = CloudTlsConfig(
+                                    certificatePath = certFile.absolutePath,
+                                    privateKeyPath = keyFile.absolutePath,
+                                ),
+                                workingDirectory = workspaceDir.absolutePath,
+                            )
+                            withCloudBackendServer(
+                                config = serverConfig,
+                                database = database,
+                                tokenStore = tokenStore,
+                                services = services,
+                                oauthCallbackHub = oauthHub,
+                                checkRedisReady = { sharedRedis.ping() },
+                                checkTurnWakeupWorkerReady = { true },
+                            ) { handle ->
+                                assertTrue(handle.isTls)
+                                val baseHttps = "https://127.0.0.1:${handle.boundPort}"
+                                val baseWss = "wss://127.0.0.1:${handle.boundPort}"
+                                val client = newTrustingHttpsClient(certFile)
+                                try {
+                                    // 1. /healthz and /readyz over HTTPS
+                                    val health = client.get("$baseHttps/healthz")
+                                    assertEquals(HttpStatusCode.OK, health.status)
+                                    val healthJson = E2eJson.parseToJsonElement(health.bodyAsText()).jsonObject
+                                    assertEquals("ok", healthJson["status"]?.jsonPrimitive?.content)
+                                    assertEquals(BackendBusinessProtocol, healthJson["business_protocol"]?.jsonPrimitive?.content)
 
-                                        val ready = client.get("$baseHttps/readyz")
-                                        assertEquals(HttpStatusCode.OK, ready.status)
-                                        val readyJson = E2eJson.parseToJsonElement(ready.bodyAsText()).jsonObject
-                                        assertEquals("ready", readyJson["status"]?.jsonPrimitive?.content)
-                                        assertTrue(readyJson["postgres"]?.jsonPrimitive?.boolean == true)
-                                        assertTrue(readyJson["redis"]?.jsonPrimitive?.boolean == true)
-                                        assertTrue(readyJson["rabbitmq"]?.jsonPrimitive?.boolean == true)
+                                    val ready = client.get("$baseHttps/readyz")
+                                    assertEquals(HttpStatusCode.OK, ready.status)
+                                    val readyJson = E2eJson.parseToJsonElement(ready.bodyAsText()).jsonObject
+                                    assertEquals("ready", readyJson["status"]?.jsonPrimitive?.content)
+                                    assertTrue(readyJson["postgres"]?.jsonPrimitive?.boolean == true)
+                                    assertTrue(readyJson["redis"]?.jsonPrimitive?.boolean == true)
+                                    assertTrue(readyJson["turn_wakeup_worker"]?.jsonPrimitive?.boolean == true)
 
                                         // 2. Embedded pre-compressed Wasm hosting + ETag + 304 + br/gzip + application/wasm
                                         val indexResp = client.get("$baseHttps/")
@@ -346,7 +332,7 @@ val cloudBackendEndToEndTest by testSuite(compartment = { TestCompartment.RealTi
                                                 val global = rpcClient.withService<GlobalRpc>()
                                                 val runtime = rpcClient.withService<AgentRuntimeRpc>()
 
-                                                val sessionId = global.createSession(Path(workspaceDir.absolutePath))
+                                                val sessionId = global.createSession(workspaceDir.absolutePath)
                                                 createdSessionId = sessionId.value
                                                 assertTrue(global.isRootAgent(sessionId))
 
@@ -468,7 +454,6 @@ val cloudBackendEndToEndTest by testSuite(compartment = { TestCompartment.RealTi
                             }
                         }
                     }
-                }
             } finally {
                 tempRoot.deleteRecursively()
             }
@@ -486,39 +471,38 @@ val cloudBackendEndToEndTest by testSuite(compartment = { TestCompartment.RealTi
                     val tokenStore = PostgresDeviceTokenStore(database)
                     val issued = tokenStore.createToken("proxy-test")
                     val oauthHub = CloudOAuthCallbackHub()
-                    RedisStreamService(RedisStreamConfig(env.redisUri, "kodex:e2e:$schemaName:")).use { streamService ->
-                        RabbitMqBroker(RabbitMqConfig(uri = env.rabbitMqUri)).use { broker ->
-                            withBackendServicesWithPersistence(
-                                home = Path(File(tempRoot, "home").absolutePath),
-                                codexHome = Path(File(tempRoot, "codex").absolutePath),
-                                agentsHome = Path(File(tempRoot, "agents").absolutePath),
-                                createLoginClient = { E2eStubLoginClient },
-                                createClient = {
-                                    mockOpenAiClient { listModels { OpenAiResult.Success(ModelsResponse(emptyList())) } }
-                                },
-                                broker = broker,
-                                streamService = streamService,
-                                createPersistence = { owner, deps, activeBroker, admission ->
-                                    createPostgresBackendPersistence(owner, database, deps, activeBroker, admission)
-                                },
-                            ) { services ->
-                                val httpClient = HttpClient(CIO) { install(WebSockets) }
-                                try {
-                                    // A. Trusted loopback proxy (127.0.0.1/32)
-                                    withCloudBackendServer(
-                                        config = CloudBackendServerConfig(
-                                            host = "127.0.0.1",
-                                            port = 0,
-                                            trustedProxies = listOf("127.0.0.1/32"),
-                                            workingDirectory = workspaceDir.absolutePath,
-                                        ),
-                                        database = database,
-                                        tokenStore = tokenStore,
-                                        services = services,
-                                        oauthCallbackHub = oauthHub,
-                                        checkRedisReady = { true },
-                                        checkRabbitMqReady = { true },
-                                    ) { handle ->
+                    withBackendServicesWithPersistence(
+                        home = Path(File(tempRoot, "home").absolutePath),
+                        codexHome = Path(File(tempRoot, "codex").absolutePath),
+                        agentsHome = Path(File(tempRoot, "agents").absolutePath),
+                        createLoginClient = { E2eStubLoginClient },
+                        createClient = {
+                            mockOpenAiClient { listModels { OpenAiResult.Success(ModelsResponse(emptyList())) } }
+                        },
+                        openOAuthListener = { scope, target, candidates ->
+                            oauthHub.openListener(scope, target, candidates)
+                        },
+                        createPersistence = { owner, deps, admission ->
+                            createPostgresBackendPersistence(owner, database, deps, admission)
+                        },
+                    ) { services ->
+                        val httpClient = HttpClient(CIO) { install(WebSockets) }
+                        try {
+                            // A. Trusted loopback proxy (127.0.0.1/32)
+                            withCloudBackendServer(
+                                config = CloudBackendServerConfig(
+                                    host = "127.0.0.1",
+                                    port = 0,
+                                    trustedProxies = listOf("127.0.0.1/32"),
+                                    workingDirectory = workspaceDir.absolutePath,
+                                ),
+                                database = database,
+                                tokenStore = tokenStore,
+                                services = services,
+                                oauthCallbackHub = oauthHub,
+                                checkRedisReady = { true },
+                                checkTurnWakeupWorkerReady = { true },
+                            ) { handle ->
                                         assertFalse(handle.isTls)
                                         val base = "http://127.0.0.1:${handle.boundPort}"
                                         val loginResp = httpClient.post("$base/api/v1/auth/login") {
@@ -533,31 +517,6 @@ val cloudBackendEndToEndTest by testSuite(compartment = { TestCompartment.RealTi
                                         assertTrue(setCookie.contains("Secure", ignoreCase = true), "Expected Secure cookie behind trusted HTTPS proxy: $setCookie")
                                         assertTrue(setCookie.contains("HttpOnly", ignoreCase = true))
                                         assertTrue(setCookie.contains("SameSite=Lax", ignoreCase = true))
-
-                                        val oauthCfg = httpClient.get("$base/api/v1/oauth/config") {
-                                            header(HttpHeaders.Authorization, "Bearer ${issued.plaintextToken}")
-                                            header(HttpHeaders.XForwardedProto, "https")
-                                            header(HttpHeaders.XForwardedHost, "kodex.example.com")
-                                        }
-                                        assertEquals(HttpStatusCode.OK, oauthCfg.status)
-                                        val cfgJson = E2eJson.parseToJsonElement(oauthCfg.bodyAsText()).jsonObject
-                                        assertEquals(
-                                            "https://kodex.example.com/oauth/mcp/callback",
-                                            cfgJson["mcp_callback_url"]?.jsonPrimitive?.content,
-                                        )
-
-                                        val probe = httpClient.post("$base/api/v1/oauth/openai/probe") {
-                                            header(HttpHeaders.Authorization, "Bearer ${issued.plaintextToken}")
-                                            header(HttpHeaders.XForwardedProto, "https")
-                                            header(HttpHeaders.XForwardedHost, "kodex.example.com")
-                                        }
-                                        assertEquals(HttpStatusCode.OK, probe.status)
-                                        val probeJson = E2eJson.parseToJsonElement(probe.bodyAsText()).jsonObject
-                                        assertEquals("https_callback", probeJson["mode"]?.jsonPrimitive?.content)
-                                        assertEquals(
-                                            "https://kodex.example.com/oauth/openai/callback",
-                                            probeJson["callback_url"]?.jsonPrimitive?.content,
-                                        )
                                     }
 
                                     // B. Untrusted proxy allowlist (10.99.0.0/16) -> loopback peer is UNTRUSTED, spoofed headers ignored!
@@ -573,7 +532,7 @@ val cloudBackendEndToEndTest by testSuite(compartment = { TestCompartment.RealTi
                                         services = services,
                                         oauthCallbackHub = oauthHub,
                                         checkRedisReady = { true },
-                                        checkRabbitMqReady = { true },
+                                        checkTurnWakeupWorkerReady = { true },
                                     ) { handle ->
                                         val base = "http://127.0.0.1:${handle.boundPort}"
                                         val loginResp = httpClient.post("$base/api/v1/auth/login") {
@@ -589,35 +548,12 @@ val cloudBackendEndToEndTest by testSuite(compartment = { TestCompartment.RealTi
                                             setCookie.contains("Secure", ignoreCase = true),
                                             "Untrusted peer must not cause Secure flag via spoofed X-Forwarded-Proto: $setCookie",
                                         )
-
-                                        val oauthCfg = httpClient.get("$base/api/v1/oauth/config") {
-                                            header(HttpHeaders.Authorization, "Bearer ${issued.plaintextToken}")
-                                            header(HttpHeaders.XForwardedProto, "https")
-                                            header(HttpHeaders.XForwardedHost, "evil.example")
-                                        }
-                                        assertEquals(HttpStatusCode.OK, oauthCfg.status)
-                                        val cfgJson = E2eJson.parseToJsonElement(oauthCfg.bodyAsText()).jsonObject
-                                        val mcpUrl = cfgJson["mcp_callback_url"]?.jsonPrimitive?.content.orEmpty()
-                                        assertFalse(mcpUrl.contains("evil.example"), "Untrusted X-Forwarded-Host must be ignored: $mcpUrl")
-                                        assertTrue(mcpUrl.startsWith("http://127.0.0.1:${handle.boundPort}/oauth/mcp/callback"))
-
-                                        val probe = httpClient.post("$base/api/v1/oauth/openai/probe") {
-                                            header(HttpHeaders.Authorization, "Bearer ${issued.plaintextToken}")
-                                            header(HttpHeaders.XForwardedProto, "https")
-                                            header(HttpHeaders.XForwardedHost, "evil.example")
-                                        }
-                                        assertEquals(HttpStatusCode.OK, probe.status)
-                                        val probeJson = E2eJson.parseToJsonElement(probe.bodyAsText()).jsonObject
-                                        assertEquals("device_code", probeJson["mode"]?.jsonPrimitive?.content)
-                                        assertNull(probeJson["callback_url"]?.jsonPrimitive?.contentOrNull)
                                     }
                                 } finally {
                                     httpClient.close()
                                 }
                             }
-                        }
                     }
-                }
             } finally {
                 tempRoot.deleteRecursively()
             }
@@ -634,67 +570,41 @@ val cloudBackendEndToEndTest by testSuite(compartment = { TestCompartment.RealTi
             generateLoopbackSelfSignedCert(certFile, keyFile)
 
             val schemaName = "cloud_oauth_${System.nanoTime()}"
-            var pollStep = 0
-            val mockGateway = object : OpenAiDeviceAuthGateway {
-                override suspend fun startDeviceAuth(): OpenAiDeviceAuthStartResponse = OpenAiDeviceAuthStartResponse(
-                    deviceAuthId = "dev-e2e-01",
-                    userCode = "KDX9-4242",
-                    verificationUri = "https://auth.openai.com/codex/device",
-                    intervalSeconds = 5,
-                )
-
-                override suspend fun pollDeviceAuth(
-                    deviceAuthId: String,
-                    userCode: String?,
-                ): OpenAiDeviceAuthPollResponse {
-                    pollStep++
-                    return if (pollStep == 1) {
-                        OpenAiDeviceAuthPollResponse(status = "pending")
-                    } else {
-                        OpenAiDeviceAuthPollResponse(status = "completed")
-                    }
-                }
-            }
 
             try {
                 withIsolatedCloudSchema(env, schemaName) { database ->
                     val tokenStore = PostgresDeviceTokenStore(database)
                     val issued = tokenStore.createToken("oauth-test")
                     val oauthHub = CloudOAuthCallbackHub()
-                    RedisStreamService(RedisStreamConfig(env.redisUri, "kodex:e2e:$schemaName:")).use { streamService ->
-                        RabbitMqBroker(RabbitMqConfig(uri = env.rabbitMqUri)).use { broker ->
-                            withBackendServicesWithPersistence(
-                                home = Path(File(tempRoot, "home").absolutePath),
-                                codexHome = Path(File(tempRoot, "codex").absolutePath),
-                                agentsHome = Path(File(tempRoot, "agents").absolutePath),
-                                createLoginClient = { E2eStubLoginClient },
-                                createClient = {
-                                    mockOpenAiClient { listModels { OpenAiResult.Success(ModelsResponse(emptyList())) } }
-                                },
-                                broker = broker,
-                                streamService = streamService,
-                                openOAuthListener = { scope, target, candidates ->
-                                    oauthHub.openListener(scope, target, candidates)
-                                },
-                                createPersistence = { owner, deps, activeBroker, admission ->
-                                    createPostgresBackendPersistence(owner, database, deps, activeBroker, admission)
-                                },
-                            ) { services ->
-                                withCloudBackendServer(
-                                    config = CloudBackendServerConfig(
-                                        host = "127.0.0.1",
-                                        port = 0,
-                                        tls = CloudTlsConfig(certFile.absolutePath, keyFile.absolutePath),
-                                        workingDirectory = workspaceDir.absolutePath,
-                                    ),
-                                    database = database,
-                                    tokenStore = tokenStore,
-                                    services = services,
-                                    oauthCallbackHub = oauthHub,
-                                    checkRedisReady = { true },
-                                    checkRabbitMqReady = { true },
-                                    openAiDeviceAuthGateway = mockGateway,
-                                ) { handle ->
+                    withBackendServicesWithPersistence(
+                        home = Path(File(tempRoot, "home").absolutePath),
+                        codexHome = Path(File(tempRoot, "codex").absolutePath),
+                        agentsHome = Path(File(tempRoot, "agents").absolutePath),
+                        createLoginClient = { E2eStubLoginClient },
+                        createClient = {
+                            mockOpenAiClient { listModels { OpenAiResult.Success(ModelsResponse(emptyList())) } }
+                        },
+                        openOAuthListener = { scope, target, candidates ->
+                            oauthHub.openListener(scope, target, candidates)
+                        },
+                        createPersistence = { owner, deps, admission ->
+                            createPostgresBackendPersistence(owner, database, deps, admission)
+                        },
+                    ) { services ->
+                        withCloudBackendServer(
+                            config = CloudBackendServerConfig(
+                                host = "127.0.0.1",
+                                port = 0,
+                                tls = CloudTlsConfig(certFile.absolutePath, keyFile.absolutePath),
+                                workingDirectory = workspaceDir.absolutePath,
+                            ),
+                            database = database,
+                            tokenStore = tokenStore,
+                            services = services,
+                            oauthCallbackHub = oauthHub,
+                            checkRedisReady = { true },
+                            checkTurnWakeupWorkerReady = { true },
+                        ) { handle ->
                                     val baseHttps = "https://127.0.0.1:${handle.boundPort}"
                                     val client = newTrustingHttpsClient(certFile)
                                     try {
@@ -724,66 +634,25 @@ val cloudBackendEndToEndTest by testSuite(compartment = { TestCompartment.RealTi
                                             listener.closeAndJoin()
                                         }
 
-                                        // 2. OpenAI probe + device code start + poll over HTTPS
-                                        val unauthProbe = client.post("$baseHttps/api/v1/oauth/openai/probe")
-                                        assertEquals(HttpStatusCode.Unauthorized, unauthProbe.status)
-
-                                        val probe = client.post("$baseHttps/api/v1/oauth/openai/probe") {
-                                            header(HttpHeaders.Authorization, "Bearer ${issued.plaintextToken}")
-                                        }
-                                        assertEquals(HttpStatusCode.OK, probe.status)
-                                        val probeJson = E2eJson.parseToJsonElement(probe.bodyAsText()).jsonObject
-                                        assertEquals("https_callback", probeJson["mode"]?.jsonPrimitive?.content)
+                                        // 2. Deleted OAuth device-auth & environment REST stubs are no longer wired
                                         assertEquals(
-                                            "$baseHttps/oauth/openai/callback",
-                                            probeJson["callback_url"]?.jsonPrimitive?.content,
+                                            HttpStatusCode.NotFound,
+                                            client.post("$baseHttps/api/v1/oauth/openai/probe") {
+                                                header(HttpHeaders.Authorization, "Bearer ${issued.plaintextToken}")
+                                            }.status,
                                         )
-                                        assertTrue(probeJson["device_auth_supported"]?.jsonPrimitive?.boolean == true)
-
-                                        val start = client.post("$baseHttps/api/v1/oauth/openai/device/start") {
-                                            header(HttpHeaders.Authorization, "Bearer ${issued.plaintextToken}")
-                                        }
-                                        assertEquals(HttpStatusCode.OK, start.status)
-                                        val startJson = E2eJson.parseToJsonElement(start.bodyAsText()).jsonObject
-                                        assertEquals("dev-e2e-01", startJson["device_auth_id"]?.jsonPrimitive?.content)
-                                        assertEquals("KDX9-4242", startJson["user_code"]?.jsonPrimitive?.content)
-
-                                        val malformedPoll = client.post("$baseHttps/api/v1/oauth/openai/device/poll") {
-                                            header(HttpHeaders.Authorization, "Bearer ${issued.plaintextToken}")
-                                            contentType(ContentType.Application.Json)
-                                            setBody("{malformed-poll")
-                                        }
-                                        assertEquals(HttpStatusCode.BadRequest, malformedPoll.status)
-
-                                        val poll1 = client.post("$baseHttps/api/v1/oauth/openai/device/poll") {
-                                            header(HttpHeaders.Authorization, "Bearer ${issued.plaintextToken}")
-                                            contentType(ContentType.Application.Json)
-                                            setBody("""{"device_auth_id":"dev-e2e-01","user_code":"KDX9-4242"}""")
-                                        }
-                                        assertEquals(HttpStatusCode.OK, poll1.status)
                                         assertEquals(
-                                            "pending",
-                                            E2eJson.parseToJsonElement(poll1.bodyAsText()).jsonObject["status"]?.jsonPrimitive?.content,
-                                        )
-
-                                        val poll2 = client.post("$baseHttps/api/v1/oauth/openai/device/poll") {
-                                            header(HttpHeaders.Authorization, "Bearer ${issued.plaintextToken}")
-                                            contentType(ContentType.Application.Json)
-                                            setBody("""{"device_auth_id":"dev-e2e-01","user_code":"KDX9-4242"}""")
-                                        }
-                                        assertEquals(HttpStatusCode.OK, poll2.status)
-                                        assertEquals(
-                                            "completed",
-                                            E2eJson.parseToJsonElement(poll2.bodyAsText()).jsonObject["status"]?.jsonPrimitive?.content,
+                                            HttpStatusCode.NotFound,
+                                            client.get("$baseHttps/api/v1/environments") {
+                                                header(HttpHeaders.Authorization, "Bearer ${issued.plaintextToken}")
+                                            }.status,
                                         )
                                     } finally {
                                         client.close()
                                     }
                                 }
                             }
-                        }
                     }
-                }
             } finally {
                 tempRoot.deleteRecursively()
             }

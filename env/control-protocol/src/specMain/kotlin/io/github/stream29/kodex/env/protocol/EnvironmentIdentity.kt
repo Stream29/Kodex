@@ -6,7 +6,7 @@ import kotlin.jvm.JvmInline
 /**
  * Current wire protocol version for the Backend <-> Environment Agent control channel.
  */
-public const val EnvironmentControlProtocolVersion: Int = 1
+public const val EnvironmentControlProtocolVersion: Int = 2
 
 /**
  * Default maximum serialized frame size in bytes (16 MiB).
@@ -146,24 +146,10 @@ public enum class EnvironmentStatus {
 }
 
 /**
- * Feature capability advertised by an Environment Agent during handshake.
- */
-@Serializable
-public enum class EnvironmentCapability {
-    Shell,
-    Filesystem,
-    Directory,
-    ContextDiscovery,
-    LocalMcp,
-    Hooks,
-}
-
-/**
- * Negotiated capability set and transport/execution quotas for an Environment Agent.
+ * Negotiated transport and execution quotas for an Environment Agent.
  */
 @Serializable
 public data class EnvironmentCapabilities(
-    public val capabilities: Set<EnvironmentCapability>,
     public val maxFrameBytes: Int = DefaultEnvironmentMaxFrameBytes,
     public val maxConcurrentCalls: Int = DefaultEnvironmentMaxConcurrentCalls,
 ) {
@@ -171,11 +157,6 @@ public data class EnvironmentCapabilities(
         require(maxFrameBytes > 0) { "maxFrameBytes must be positive: $maxFrameBytes" }
         require(maxConcurrentCalls > 0) { "maxConcurrentCalls must be positive: $maxConcurrentCalls" }
     }
-
-    /**
-     * Returns whether this capability set advertises [capability].
-     */
-    public fun supports(capability: EnvironmentCapability): Boolean = capability in capabilities
 }
 
 /**

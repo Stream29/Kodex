@@ -11,7 +11,6 @@ import io.github.stream29.kodex.app.session.contract.PersistedSessionViewModel
 import io.github.stream29.kodex.app.settings.contract.SettingsPage
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupsViewModel
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.io.files.Path
 
 /** An already selected Agent under its exact tab. Selection lifetime is supplied by the page host. */
 public class AgentPageActionTarget(
@@ -100,10 +99,10 @@ public interface ApplicationViewModel : AutoCloseable {
     public suspend fun selectNewSession(): Unit
 
     /** Selects the existing draft and changes only its own working directory. */
-    public suspend fun selectNewSessionInDirectory(cwd: Path): Unit
+    public suspend fun selectNewSessionInDirectory(cwd: String): Unit
 
     /** Selects the existing draft and changes its bound environment and working directory. */
-    public suspend fun selectNewSessionInDirectory(cwd: Path, environmentId: String): Unit =
+    public suspend fun selectNewSessionInDirectory(cwd: String, environmentId: String): Unit =
         selectNewSessionInDirectory(cwd)
 
     /** Selects the existing draft and changes its bound environment, resolving its default directory. */

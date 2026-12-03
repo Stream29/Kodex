@@ -278,28 +278,20 @@ moduleTree("utils") {
     module("external-url")
     module("images")
     module("kauri")
-    module("kodex-home")
     module("kotlinx-io-coroutines")
     module("kotlinx-io-serialization")
     module("ktor-client-ext")
     moduleTree("logging") {
-        module("backend-file")
         module("backend-scope")
     }
-    module("mq")
-    module("mq-rabbitmq")
-    module("mq-test")
     module("os-environment")
-    module("oauth-loopback")
     module("patch")
     module("process-client")
     module("read-write-mutex")
+    module("redis")
     module("rpc-exception")
     moduleTree("shell-client") {
         module("system")
     }
-    module("stream")
-    module("stream-redis")
-    module("stream-test")
     module("terminal-text")
 }

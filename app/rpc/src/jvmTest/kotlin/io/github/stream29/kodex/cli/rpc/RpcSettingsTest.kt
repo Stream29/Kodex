@@ -231,7 +231,7 @@ val rpcSettingsTest by testSuite(compartment = { TestCompartment.RealTime }) {
     }
     test("Session editor uses real CAS and becomes unavailable after its binding closes") {
         frontend {
-            val view = views.open(services.global.createSession(home))
+            val view = views.open(services.global.createSession(home.toString()))
             val source = RpcSessionSettingsSource(view, this)
             try {
                 val expected = assertIs<SessionSettingsDataState.Available>(source.state.value).snapshot
@@ -258,7 +258,7 @@ val rpcSettingsTest by testSuite(compartment = { TestCompartment.RealTime }) {
                 }
             }
         }) {
-            val view = views.open(services.global.createSession(home))
+            val view = views.open(services.global.createSession(home.toString()))
             val source = RpcSessionSettingsSource(view, this)
             val vm = createSessionSettingsViewModel(SessionSettingsDependencies(source, MutableStateFlow(emptyList())), this)
             val initial = assertIs<SessionSettingsState.Available>(vm.state.value).snapshot
@@ -566,7 +566,7 @@ val rpcSettingsTest by testSuite(compartment = { TestCompartment.RealTime }) {
     }
     test("settings snapshot revisions ignore backend-only fields while CAS preserves them") {
         frontend {
-            val view = views.open(services.global.createSession(home))
+            val view = views.open(services.global.createSession(home.toString()))
             val source = RpcSessionSettingsSource(view, this)
             try {
                 val before = assertIs<SessionSettingsDataState.Available>(source.state.value).snapshot
@@ -581,7 +581,7 @@ val rpcSettingsTest by testSuite(compartment = { TestCompartment.RealTime }) {
     }
     test("draft configuration edits shared defaults and only the persisted Session can be renamed") {
         frontend {
-            val draft = RpcSessionDraft(home, views, global, this)
+            val draft = RpcSessionDraft(home.toString(), views, global, this)
             try {
                 draft.editDefaults({ it.model }, { it.copy(model = OpenAiModelId("shared")) })
                 global.settings.first { it.newSession.model == OpenAiModelId("shared") }

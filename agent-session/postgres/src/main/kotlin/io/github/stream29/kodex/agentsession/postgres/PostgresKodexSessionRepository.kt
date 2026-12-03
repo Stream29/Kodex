@@ -11,7 +11,6 @@ import io.github.stream29.kodex.agentstorage.postgres.requireKodexPostgresSchema
 import io.github.stream29.kodex.utils.coroutines.cancelAndJoin
 import io.github.stream29.kodex.utils.coroutines.closeOnFailure
 import io.github.stream29.kodex.utils.coroutines.supervisorChildScope
-import io.github.stream29.kodex.utils.mq.MqBroker
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.currentCoroutineContext
@@ -24,7 +23,6 @@ import kotlin.time.TimeSource
 
 public data class StoredSessionGroup(
     public val cwd: String?,
-    public val groupNonce: Long,
     public val latestUpdatedAt: Instant?,
     public val hasRunning: Boolean,
     public val hasUnarchived: Boolean,
@@ -32,7 +30,6 @@ public data class StoredSessionGroup(
 )
 
 public data class StoredSessionGroupPage(
-    public val groupNonce: Long,
     public val entries: List<KodexSessionEntry>,
     public val hiddenCount: Int,
 )
@@ -45,25 +42,25 @@ public data class StoredSessionGroupPage(
 public suspend fun CoroutineScope.PostgresKodexSessionRepository(
     database: PostgresDatabase,
     dependencies: KodexAgentDependencies,
-    broker: MqBroker,
     environmentId: String = DefaultSessionEnvironmentId,
     sessionTtl: Duration = DefaultKodexSessionTtl,
     timeSource: TimeSource = TimeSource.Monotonic,
     onTurnActiveRenewal: suspend () -> Unit = {},
     turnRenewalInterval: () -> Duration = { DefaultKodexSessionRenewalInterval },
     dispatcher: CoroutineDispatcher = database.ioDispatcher,
-    onDeleteInTransaction: (tx: JdbcTransaction, rootAgentId: AgentId) -> () -> Unit = { _, _ -> {} },
+    onDeleteInTransaction: (tx: JdbcTransaction, rootAgentId: AgentId) -> (suspend () -> Unit) = { _, _ -> {} },
 ): PostgresKodexSessionRepository {
     require(sessionTtl.isPositive()) { "sessionTtl must be positive: $sessionTtl" }
     require(environmentId.isNotBlank()) { "environmentId must not be blank." }
+    val turnStore = requireNotNull(dependencies.turnStore) {
+        "PostgresKodexSessionRepository requires an explicit TurnStore in KodexAgentDependencies."
+    }
     return supervisorChildScope().closeOnFailure(CoroutineScope::cancelAndJoin) { scope ->
         withContext(dispatcher) {
             requireKodexPostgresSchema(database)
             val initialInventory = database.suspendTransaction(dispatcher) {
                 RepositoryInventory(
-                    entries = querySessionInventory(),
                     deadlines = queryAwaitDeadlines(),
-                    groupNonces = readSessionGroupNonces(),
                 )
             }
             currentCoroutineContext().ensureActive()
@@ -72,6 +69,7 @@ public suspend fun CoroutineScope.PostgresKodexSessionRepository(
                 scope = scope,
                 database = database,
                 dependencies = dependencies,
+                turnStore = turnStore,
                 environmentId = environmentId,
                 dispatcher = dispatcher,
                 initialInventory = initialInventory,
@@ -80,7 +78,6 @@ public suspend fun CoroutineScope.PostgresKodexSessionRepository(
                 onTurnActiveRenewal = onTurnActiveRenewal,
                 turnRenewalInterval = turnRenewalInterval,
                 onDeleteInTransaction = onDeleteInTransaction,
-                broker = broker,
             )
         }
     }

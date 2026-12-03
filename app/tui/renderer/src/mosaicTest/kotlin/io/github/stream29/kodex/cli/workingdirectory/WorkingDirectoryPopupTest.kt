@@ -25,11 +25,11 @@ import kotlinx.io.files.Path
 import kotlin.test.*
 
 val workingDirectoryPopupTest by testSuite {
-    val path = Path("/browser")
+    val path = "/browser"
     val cases = listOf(
         DirectoryPickerLoadState.Loading(1, path) to "Loading directories",
         DirectoryPickerLoadState.Ready(
-            1, path, path, listOf(Path(path, "Alpha")), path.parent, mapOf(Path(path, "Alpha") to "Alpha"),
+            1, path, path, listOf("$path/Alpha"), "/", mapOf("$path/Alpha" to "Alpha"),
         ) to "Alpha/",
         DirectoryPickerLoadState.Failed(1, path, DirectoryPickerFailure.FileSystem("safe failure")) to "safe failure",
     )
@@ -63,7 +63,7 @@ val workingDirectoryPopupTest by testSuite {
     }
     test("confirmed selection reaches the bound operation then dismisses its host") {
         val browser = RenderBrowser(DirectoryPickerLoadState.Loading(1, path))
-        val selected = CompletableDeferred<Path>()
+        val selected = CompletableDeferred<String>()
         val vm = createWorkingDirectoryViewModel(browser, WorkingDirectoryDependencies { selected.complete(it) })
         var visible by mutableStateOf(true)
         var completions = 0
@@ -189,7 +189,7 @@ private class RenderBrowser(load: DirectoryPickerLoadState) : DirectoryPickerVie
     override val effects = output.receiveAsFlow()
     var closes = 0
     var confirmations = 0
-    override fun navigateTo(directory: Path) = Unit
+    override fun navigateTo(directory: String) = Unit
     override fun navigateUp() = Unit
     override fun retry() = Unit
     override fun updateFilter(query: String) { state.value = state.value.copy(filterQuery = query) }

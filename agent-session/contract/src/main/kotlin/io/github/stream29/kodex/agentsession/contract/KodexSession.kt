@@ -6,7 +6,6 @@ import io.github.stream29.kodex.agentruntime.contract.PendingAwaitDeadline
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.contract.MutableObservableKodexAgentStorage
-import io.github.stream29.kodex.agentstorage.contract.UndeliveredAskUserAnswer
 import io.github.stream29.kodex.agentturn.contract.TurnStore
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.Flow
@@ -40,6 +39,10 @@ public interface KodexAgentSession : CoroutineScope {
 
     /** The AgentRuntime owned by this open session. */
     public val runtime: AgentRuntime
+
+    /** Immutable effective root execution environment ID bound when this session was opened. */
+    public val environmentId: String
+        get() = "local"
 }
 
 /** Persisted metadata and commands for one root Session entry. */
@@ -93,15 +96,15 @@ public data class AgentForkCopy(
 /** The source's live owner changed before storage capture. */
 public class AgentForkSourceChanged : IllegalStateException("The fork source's active owner changed.")
 
+/** The source's durable cache nonce changed before storage capture. */
+public class AgentForkCacheNonceMismatch : IllegalStateException("The fork source's cache nonce changed.")
+
 /**
  * One collection of root Session entries owning in-memory [KodexAgentSession] residency and TTL.
  */
 public interface KodexSessionRepository : CoroutineScope {
     /** Authoritative [TurnStore] shared by sessions managed by this repository. */
     public val turnStore: TurnStore
-
-    /** Ordered snapshot of this repository's root Session Agent IDs. */
-    public val entries: StateFlow<List<AgentId>>
 
     /** Snapshot of current runtime owners keyed by AgentId (root or child). */
     public val openSessions: StateFlow<Map<AgentId, KodexAgentSession>>
@@ -111,9 +114,6 @@ public interface KodexSessionRepository : CoroutineScope {
 
     /** Aggregated [AgentRuntime.stopEvents] from all open Sessions in this repository. */
     public val stopEvents: Flow<IndexedAgentStopEvent>
-
-    /** Returns the current [entries] snapshot in stable repository order. */
-    public suspend fun list(): List<AgentId>
 
     /** Reads one exact root Session as an actionable entry without scanning other metadata. */
     public suspend fun getEntry(rootAgentId: AgentId): KodexSessionEntry
@@ -130,7 +130,6 @@ public interface KodexSessionRepository : CoroutineScope {
     /**
      * Lists root Session catalog metadata.
      *
-     * The complete [entries] and [list] inventory remains unaffected by [includeArchived].
      * When `false`, archived entries are filtered out.
      */
     public suspend fun listEntries(includeArchived: Boolean = true): List<KodexSessionEntry>
@@ -150,9 +149,6 @@ public interface KodexSessionRepository : CoroutineScope {
      */
     public suspend fun getSessionEnvironmentId(agentId: AgentId): String? = null
 
-    /** Internal full-entry copy used by storage operations; not the Agent fork command. */
-    public suspend fun createFork(sourceRootAgentId: AgentId): AgentId
-
     /**
      * Copies the effective history of the exact source Agent to a new root. A null boundary
      * captures the latest window; otherwise the boundary is exclusive. Returns null for a
@@ -163,6 +159,7 @@ public interface KodexSessionRepository : CoroutineScope {
         sourceAgentId: AgentId,
         expectedOwner: KodexAgentSession?,
         untilExclusive: Int?,
+        expectedCacheNonce: Long? = null,
     ): AgentForkCopy?
 
     /** Opens (or reuses) one root Session entry and grants/renews its residency TTL. */
@@ -176,12 +173,6 @@ public interface KodexSessionRepository : CoroutineScope {
 
     /** Removes one root Session entry and its complete subtree and storage. */
     public suspend fun delete(rootAgentId: AgentId)
-
-    /**
-     * Lists answered `ask_user` entries across persisted agents whose corresponding
-     * `StableAskUserEvent` has not yet been committed, ordered deterministically up to [limit].
-     */
-    public suspend fun listUndeliveredAskUserAnswers(limit: Int = 64): List<UndeliveredAskUserAnswer>
 }
 
 /** Explicit deletion did not start because a child of the Session is running. */

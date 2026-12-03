@@ -9,11 +9,14 @@ import io.github.stream29.kodex.env.protocol.BuiltInLocalEnvironmentId
 import io.github.stream29.kodex.env.protocol.BuiltInLocalEnvironmentIdValue
 import io.github.stream29.kodex.env.protocol.ConnectionGeneration
 import io.github.stream29.kodex.env.protocol.DisconnectReason
+import io.github.stream29.kodex.env.protocol.EnvironmentCallOutcome
 import io.github.stream29.kodex.env.protocol.EnvironmentCapabilities
 import io.github.stream29.kodex.env.protocol.EnvironmentControlFrame
 import io.github.stream29.kodex.env.protocol.EnvironmentControlJson
 import io.github.stream29.kodex.env.protocol.EnvironmentControlProtocolVersion
 import io.github.stream29.kodex.env.protocol.EnvironmentId
+import io.github.stream29.kodex.env.protocol.EnvironmentOperationResult
+import io.github.stream29.kodex.env.protocol.ExecutionCallId
 import io.github.stream29.kodex.env.protocol.HandshakeErrorCode
 import io.github.stream29.kodex.env.protocol.RemoteCallState
 import io.github.stream29.kodex.env.protocol.validateAgentHandshake
@@ -32,12 +35,12 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.channels.Channel
-import kotlinx.coroutines.channels.ClosedSendChannelException
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.time.Instant
@@ -53,6 +56,7 @@ private val DefaultEnvironmentWsConverter: KotlinxWebsocketSerializationConverte
 
 internal class LiveAgentSession(
     val environmentId: EnvironmentId,
+    val tokenId: String,
     val generation: ConnectionGeneration,
     val capabilities: EnvironmentCapabilities,
     val wsSession: DefaultWebSocketServerSession,
@@ -60,7 +64,11 @@ internal class LiveAgentSession(
     @Volatile var lastActivityEpochMillis: Long,
     @Volatile var sessionJob: Job? = null,
     @Volatile var closed: Boolean = false,
-)
+) {
+    val maxConcurrentCalls: Int = capabilities.maxConcurrentCalls
+    val pendingCalls: MutableMap<ExecutionCallId, PendingCallHandle> = mutableMapOf()
+    val terminals: MutableMap<Int, RemoteTerminalHandle> = mutableMapOf()
+}
 
 internal suspend fun EnvironmentConnectionHub.runAgentWebSocketSession(
     session: DefaultWebSocketServerSession,
@@ -108,125 +116,105 @@ internal suspend fun EnvironmentConnectionHub.runAgentWebSocketSession(
         return
     }
 
-    val isRevoked = withContext(tokenStore.ioDispatcher) {
-        tokenStore.isEnvironmentRevoked(hello.environmentId)
-    }
-    val rejection = validateAgentHandshake(
-        hello = hello,
-        token = tokenContext,
-        backendInstanceId = backendInstanceId,
-        isEnvironmentRevoked = isRevoked,
-    )
-    if (rejection != null) {
-        sendHandshakeRejection(
-            session = session,
-            code = rejection,
-            message = handshakeRejectionMessage(rejection, hello, backendInstanceId),
-        )
-        return
-    }
-
-    withContext(tokenStore.ioDispatcher) {
-        tokenStore.upsertEnvironment(
-            environmentId = hello.environmentId,
-            displayName = hello.displayName,
-            osPlatform = hello.osPlatform,
-            hostname = hello.hostname,
-            capabilities = hello.capabilities,
-        )
-    }
-    val revokedAfterUpsert = withContext(tokenStore.ioDispatcher) {
-        tokenStore.isEnvironmentRevoked(hello.environmentId)
-    }
-    if (revokedAfterUpsert) {
-        sendHandshakeRejection(
-            session = session,
-            code = HandshakeErrorCode.ENVIRONMENT_REVOKED,
-            message = "Environment '${hello.environmentId}' has been revoked.",
-        )
-        return
-    }
-
-    val nowMs = clock.now().toEpochMilliseconds()
-    markHeartbeatPersistedAt(hello.environmentId, nowMs)
     val loopJob = Job(currentCoroutineContext()[Job])
-    lateinit var newSession: LiveAgentSession
-    var previousSession: LiveAgentSession? = null
-    val supersededCompletions = mutableListOf<Pair<PendingCallHandle, RemoteCallState.FailedDisconnectedUnknownOutcome>>()
+    var publishedSession: LiveAgentSession? = null
 
-    synchronized(stateLock) {
-        previousSession = liveSessions[hello.environmentId]
-        val attached = tracker.attachConnection(hello.environmentId, hello.capabilities)
-        newSession = LiveAgentSession(
-            environmentId = hello.environmentId,
-            generation = attached.generation,
-            capabilities = hello.capabilities,
-            wsSession = session,
-            lastActivityEpochMillis = nowMs,
-            sessionJob = loopJob,
-        )
-        liveSessions[hello.environmentId] = newSession
-        for ((callId, failed) in attached.terminatedCalls) {
-            val handle = pendingCalls.remove(callId)
-            if (handle != null) {
-                val normalized = failed.copy(
-                    message = disconnectedUnknownOutcomeMessage(
-                        environmentId = hello.environmentId,
-                        generation = failed.generation,
-                        reason = failed.reason,
-                    ),
-                )
-                supersededCompletions.add(handle to normalized)
+    try {
+        // Gate Hello admission and revokeEnvironment under a shared per-environment admission lock.
+        val admittedSession = admissionLockFor(hello.environmentId).withLock {
+            val isRevoked = withContext(tokenStore.ioDispatcher) {
+                tokenStore.isEnvironmentRevoked(hello.environmentId)
             }
-        }
-    }
+            val rejection = validateAgentHandshake(
+                hello = hello,
+                token = tokenContext,
+                backendInstanceId = backendInstanceId,
+                isEnvironmentRevoked = isRevoked,
+            )
+            if (rejection != null) {
+                sendHandshakeRejection(
+                    session = session,
+                    code = rejection,
+                    message = handshakeRejectionMessage(rejection, hello, backendInstanceId),
+                )
+                return@withLock null
+            }
 
-    for ((handle, failedState) in supersededCompletions) {
-        handle.chunkChannel?.close()
-        handle.deferred.complete(failedState)
-    }
-    previousSession?.let { old ->
-        closeLiveSession(
-            live = old,
-            closeReason = CloseReason(
-                CloseReason.Codes.NORMAL,
-                "Superseded by generation ${newSession.generation}",
-            ),
-        )
-    }
+            withContext(tokenStore.ioDispatcher) {
+                tokenStore.upsertEnvironment(
+                    environmentId = hello.environmentId,
+                    displayName = hello.displayName,
+                    osPlatform = hello.osPlatform,
+                    hostname = hello.hostname,
+                    capabilities = hello.capabilities,
+                )
+            }
+            val revokedAfterUpsert = withContext(tokenStore.ioDispatcher) {
+                tokenStore.isEnvironmentRevoked(hello.environmentId)
+            }
+            if (revokedAfterUpsert) {
+                sendHandshakeRejection(
+                    session = session,
+                    code = HandshakeErrorCode.ENVIRONMENT_REVOKED,
+                    message = "Environment '${hello.environmentId}' has been revoked.",
+                )
+                return@withLock null
+            }
 
-    withContext(tokenStore.ioDispatcher) { refreshEnvironments() }
+            val nextGeneration = synchronized(stateLock) {
+                allocateNextGenerationLocked(hello.environmentId)
+            }
+            val welcome = EnvironmentControlFrame.BackendWelcome(
+                protocolVersion = EnvironmentControlProtocolVersion,
+                backendInstanceId = backendInstanceId,
+                environmentId = hello.environmentId,
+                connectionGeneration = nextGeneration,
+                heartbeatIntervalMillis = config.heartbeatIntervalMillis,
+                deadTimeoutMillis = config.deadTimeoutMillis,
+            )
+            // Send BackendWelcome BEFORE publishing LiveAgentSession so no dispatch can race ahead
+            // of Welcome and failed welcomes never publish a live session.
+            try {
+                session.sendOutboundControlFrame(welcome)
+            } catch (error: Throwable) {
+                if (error is CancellationException) throw error
+                return@withLock null
+            }
 
-    val welcome = EnvironmentControlFrame.BackendWelcome(
-        protocolVersion = EnvironmentControlProtocolVersion,
-        backendInstanceId = backendInstanceId,
-        environmentId = hello.environmentId,
-        connectionGeneration = newSession.generation,
-        heartbeatIntervalMillis = config.heartbeatIntervalMillis,
-        deadTimeoutMillis = config.deadTimeoutMillis,
-    )
-    try {
-        session.sendOutboundControlFrame(welcome)
-    } catch (error: Throwable) {
-        withContext(NonCancellable) {
-            detachSession(newSession, DisconnectReason.SocketClosed)
+            val nowMs = clock.now().toEpochMilliseconds()
+            markHeartbeatPersistedAt(hello.environmentId, nowMs)
+            val created = LiveAgentSession(
+                environmentId = hello.environmentId,
+                tokenId = tokenContext.tokenId,
+                generation = nextGeneration,
+                capabilities = hello.capabilities,
+                wsSession = session,
+                lastActivityEpochMillis = nowMs,
+                sessionJob = loopJob,
+            )
+            val previousSession = synchronized(stateLock) {
+                val prev = liveSessions[hello.environmentId]
+                liveSessions[hello.environmentId] = created
+                publishedSession = created
+                prev
+            }
+            if (previousSession != null) {
+                detachSession(previousSession, DisconnectReason.GenerationSuperseded)
+            }
             withContext(tokenStore.ioDispatcher) { refreshEnvironments() }
-        }
-        if (error is CancellationException) throw error
-        return
-    }
+            created
+        } ?: return
 
-    try {
         withContext(loopJob) {
             coroutineScope {
                 val writerJob = launch {
-                    for (outgoingFrame in newSession.outgoing) {
+                    for (outgoingFrame in admittedSession.outgoing) {
                         session.sendOutboundControlFrame(outgoingFrame)
                     }
                 }
-                val watchdogJob = launchSessionHeartbeatWatchdog(this@runAgentWebSocketSession, newSession)
+                val watchdogJob = launchSessionHeartbeatWatchdog(this@runAgentWebSocketSession, admittedSession)
                 try {
-                    processIncomingAgentFrames(this@runAgentWebSocketSession, session, wsConverter, newSession)
+                    processIncomingAgentFrames(this@runAgentWebSocketSession, session, wsConverter, admittedSession)
                 } finally {
                     writerJob.cancel()
                     watchdogJob.cancel()
@@ -234,13 +222,17 @@ internal suspend fun EnvironmentConnectionHub.runAgentWebSocketSession(
             }
         }
     } catch (cancel: CancellationException) {
-        if (!newSession.closed || !currentCoroutineContext().isActive) {
+        val current = publishedSession
+        if (current == null || !current.closed || !currentCoroutineContext().isActive) {
             throw cancel
         }
     } finally {
-        withContext(NonCancellable) {
-            detachSession(newSession, DisconnectReason.SocketClosed)
-            withContext(tokenStore.ioDispatcher) { refreshEnvironments() }
+        val current = publishedSession
+        if (current != null) {
+            withContext(NonCancellable) {
+                detachSession(current, DisconnectReason.SocketClosed)
+                withContext(tokenStore.ioDispatcher) { refreshEnvironments() }
+            }
         }
     }
 }
@@ -282,123 +274,148 @@ private suspend fun CoroutineScope.processIncomingAgentFrames(
     hub: EnvironmentConnectionHub,
     session: DefaultWebSocketServerSession,
     wsConverter: WebsocketContentConverter,
-    newSession: LiveAgentSession,
+    receivingSession: LiveAgentSession,
 ) {
     for (frame in session.incoming) {
         val receivedAtMs = hub.clock.now().toEpochMilliseconds()
-        newSession.lastActivityEpochMillis = receivedAtMs
+        receivingSession.lastActivityEpochMillis = receivedAtMs
         if (frame !is Frame.Text) continue
         val controlFrame = try {
             wsConverter.deserialize<EnvironmentControlFrame>(frame)
         } catch (error: Exception) {
             wsSessionLogger.warn {
-                "Ignoring malformed control frame from '${newSession.environmentId}': ${error.message}"
+                "Ignoring malformed control frame from '${receivingSession.environmentId}': ${error.message}"
             }
             continue
         }
 
         when (controlFrame) {
             is EnvironmentControlFrame.Heartbeat -> {
-                if (controlFrame.generation != newSession.generation) {
+                val isCurrent = synchronized(hub.stateLock) {
+                    !receivingSession.closed &&
+                        hub.liveSessions[receivingSession.environmentId] === receivingSession &&
+                        controlFrame.generation == receivingSession.generation
+                }
+                if (!isCurrent) {
                     wsSessionLogger.warn {
-                        "Dropping stale Heartbeat from '${newSession.environmentId}' " +
-                            "frameGen=${controlFrame.generation} activeGen=${newSession.generation}"
+                        "Dropping stale Heartbeat from '${receivingSession.environmentId}' " +
+                            "frameGen=${controlFrame.generation} activeGen=${receivingSession.generation}"
                     }
                     continue
                 }
-                hub.updateLiveHeartbeatInMemory(newSession.environmentId, newSession.generation, receivedAtMs)
-                if (hub.shouldPersistEnvironmentHeartbeat(newSession.environmentId, receivedAtMs)) {
+                hub.updateLiveHeartbeatInMemory(receivingSession.environmentId, receivingSession.generation, receivedAtMs)
+                if (hub.shouldPersistEnvironmentHeartbeat(receivingSession.environmentId, receivedAtMs)) {
                     val heartbeatInstant = Instant.fromEpochMilliseconds(receivedAtMs)
                     launch(hub.tokenStore.ioDispatcher) {
                         runCatching {
-                            hub.tokenStore.updateEnvironmentHeartbeat(newSession.environmentId, heartbeatInstant)
+                            hub.tokenStore.updateEnvironmentHeartbeat(receivingSession.environmentId, heartbeatInstant)
                         }
                     }
                 }
             }
 
             is EnvironmentControlFrame.AgentDraining -> {
-                if (controlFrame.generation != newSession.generation) {
+                val isCurrent = synchronized(hub.stateLock) {
+                    !receivingSession.closed &&
+                        hub.liveSessions[receivingSession.environmentId] === receivingSession &&
+                        controlFrame.generation == receivingSession.generation
+                }
+                if (!isCurrent) {
                     wsSessionLogger.warn {
-                        "Dropping stale AgentDraining from '${newSession.environmentId}' " +
-                            "frameGen=${controlFrame.generation} activeGen=${newSession.generation}"
+                        "Dropping stale AgentDraining from '${receivingSession.environmentId}' " +
+                            "frameGen=${controlFrame.generation} activeGen=${receivingSession.generation}"
                     }
                     continue
                 }
                 wsSessionLogger.info {
-                    "Environment '${newSession.environmentId}' generation=${newSession.generation} " +
+                    "Environment '${receivingSession.environmentId}' generation=${receivingSession.generation} " +
                         "is draining: ${controlFrame.reason ?: "no reason"}"
                 }
-                hub.detachSession(newSession, DisconnectReason.AgentDraining)
+                hub.detachSession(receivingSession, DisconnectReason.AgentDraining)
                 break
             }
 
-            is EnvironmentControlFrame.CallChunk -> {
-                val targetHandle = synchronized(hub.stateLock) {
-                    if (hub.tracker.onChunk(controlFrame.callId, controlFrame.generation)) {
-                        hub.pendingCalls[controlFrame.callId]
-                    } else {
-                        null
+            is EnvironmentControlFrame.CallResult -> {
+                var exitedTerminal: Pair<RemoteTerminalHandle, Int>? = null
+                val completion = synchronized(hub.stateLock) {
+                    if (receivingSession.closed ||
+                        hub.liveSessions[receivingSession.environmentId] !== receivingSession ||
+                        controlFrame.generation != receivingSession.generation
+                    ) {
+                        return@synchronized null
                     }
-                }
-                if (targetHandle == null) {
-                    wsSessionLogger.warn {
-                        "Dropping stale or unknown CallChunk callId=${controlFrame.callId} " +
-                            "generation=${controlFrame.generation} env='${newSession.environmentId}'"
+                    val handle = receivingSession.pendingCalls[controlFrame.callId]
+                    if (handle == null ||
+                        handle.ownerSession !== receivingSession ||
+                        handle.generation != controlFrame.generation
+                    ) {
+                        return@synchronized null
                     }
-                } else {
-                    targetHandle.chunkChannel?.let { ch ->
-                        try {
-                            ch.send(controlFrame)
-                        } catch (_: ClosedSendChannelException) {
-                            // Call completed or cancelled concurrently while chunk was in flight.
+                    receivingSession.pendingCalls.remove(controlFrame.callId)
+                    val terminalState = outcomeToRemoteCallState(controlFrame.outcome)
+                    hub.recordTerminalCallStateLocked(controlFrame.callId, terminalState)
+
+                    // Update connection-bound terminal state directly on frame receipt BEFORE
+                    // completing the caller Deferred.
+                    val shellOut = (controlFrame.outcome as? EnvironmentCallOutcome.Succeeded)?.result
+                        as? EnvironmentOperationResult.ShellOutput
+                    if (shellOut != null && !shellOut.running && shellOut.exitCode != null && shellOut.sessionId != null) {
+                        val term = receivingSession.terminals[shellOut.sessionId]
+                        if (term != null && (shellOut.registrationNonce == null || term.registrationNonce == shellOut.registrationNonce)) {
+                            exitedTerminal = term to shellOut.exitCode!!
                         }
                     }
-                }
-            }
-
-            is EnvironmentControlFrame.CallResult -> {
-                val completion = synchronized(hub.stateLock) {
-                    val terminal = hub.tracker.onResult(
-                        callId = controlFrame.callId,
-                        generation = controlFrame.generation,
-                        outcome = controlFrame.outcome,
-                    )
-                    terminal?.let { hub.pendingCalls.remove(controlFrame.callId) to it }
+                    handle to terminalState
                 }
                 if (completion == null) {
                     wsSessionLogger.warn {
                         "Dropping stale, forged, or duplicate CallResult callId=${controlFrame.callId} " +
-                            "generation=${controlFrame.generation} env='${newSession.environmentId}'"
+                            "generation=${controlFrame.generation} env='${receivingSession.environmentId}'"
                     }
                 } else {
+                    exitedTerminal?.let { (term, code) -> term.onRemoteExited(code) }
                     val (handle, terminalState) = completion
-                    handle?.chunkChannel?.close()
-                    handle?.deferred?.complete(terminalState)
+                    handle.deferred.complete(terminalState)
                 }
             }
 
             is EnvironmentControlFrame.TerminalExitedPush -> {
-                if (controlFrame.generation != newSession.generation) {
+                val (valid, matchedTerminal, exitedBgTokenId) = synchronized(hub.stateLock) {
+                    if (receivingSession.closed ||
+                        hub.liveSessions[receivingSession.environmentId] !== receivingSession ||
+                        controlFrame.generation != receivingSession.generation
+                    ) {
+                        return@synchronized Triple(false, null, null)
+                    }
+                    val term = receivingSession.terminals[controlFrame.sessionId]
+                        ?.takeIf { it.registrationNonce == controlFrame.registrationNonce }
+                    val bgKey = BackgroundShellKey(
+                        receivingSession.environmentId,
+                        controlFrame.generation,
+                        controlFrame.sessionId,
+                    )
+                    val bgTok = hub.backgroundShellCliTokens.remove(bgKey)
+                    Triple(true, term, bgTok)
+                }
+                if (!valid) {
                     wsSessionLogger.warn {
-                        "Dropping stale TerminalExitedPush from '${newSession.environmentId}' " +
-                            "frameGen=${controlFrame.generation} activeGen=${newSession.generation}"
+                        "Dropping stale TerminalExitedPush from '${receivingSession.environmentId}' " +
+                            "frameGen=${controlFrame.generation} activeGen=${receivingSession.generation}"
                     }
                     continue
                 }
-                val bgKey = BackgroundShellKey(newSession.environmentId, controlFrame.generation, controlFrame.sessionId)
-                val exitedBgTokenId = synchronized(hub.stateLock) { hub.backgroundShellCliTokens.remove(bgKey) }
+                // Update connection-bound terminal state directly on frame receipt before emitting event.
+                matchedTerminal?.onRemoteExited(controlFrame.exitCode)
                 if (exitedBgTokenId != null) {
-                    launch(hub.tokenStore.ioDispatcher) {
-                        runCatching { hub.tokenStore.deleteAgentCliToken(exitedBgTokenId) }
-                    }
+                    hub.agentCliRegistry.revokeByCredentialId(exitedBgTokenId)
                 }
                 hub.emitTerminalExited(
                     EnvironmentTerminalExitedEvent(
-                        environmentId = newSession.environmentId,
+                        environmentId = receivingSession.environmentId,
                         generation = controlFrame.generation,
                         agentId = controlFrame.agentId,
                         sessionId = controlFrame.sessionId,
+                        registrationNonce = controlFrame.registrationNonce,
                         commandName = controlFrame.commandName,
                         tailOutput = controlFrame.tailOutput,
                         exitCode = controlFrame.exitCode,
@@ -413,10 +430,20 @@ private suspend fun CoroutineScope.processIncomingAgentFrames(
             is EnvironmentControlFrame.CancelCall,
             -> wsSessionLogger.warn {
                 "Ignoring unexpected control frame ${controlFrame::class.simpleName} " +
-                    "from '${newSession.environmentId}' generation=${newSession.generation}"
+                    "from '${receivingSession.environmentId}' generation=${receivingSession.generation}"
             }
         }
     }
+}
+
+private fun outcomeToRemoteCallState(outcome: EnvironmentCallOutcome): RemoteCallState = when (outcome) {
+    is EnvironmentCallOutcome.Succeeded -> RemoteCallState.Succeeded(outcome.result)
+    is EnvironmentCallOutcome.ToolError -> RemoteCallState.FailedToolError(outcome.message, outcome.code)
+    is EnvironmentCallOutcome.Cancelled -> RemoteCallState.CancelledByBackend(outcome.reason)
+    is EnvironmentCallOutcome.DuplicateRejected -> RemoteCallState.FailedToolError(
+        message = outcome.message,
+        code = "DUPLICATE_CALL_ID",
+    )
 }
 
 internal suspend fun closeLiveSession(

@@ -5,7 +5,7 @@ This guide covers building, deploying, migrating, and connecting clients to the 
 - Direct TLS HTTPS/WSS or reverse-proxy-terminated HTTP/WS
 - Pre-compressed same-origin Wasm Web UI (`static/web` with `.br` and `.gz`)
 - PostgreSQL 17 persistence (read/write `kodex_app` + read-only `kodex_sql_ro`)
-- Redis 7 (`StreamService` + `RedisTurnStore` Turn leases & per-Agent control queues) and RabbitMQ 4 (`MqBroker` + `kodex.turn.wakeups` competing workers)
+- Redis 7 (`RedisTurnStore` Turn leases, per-Agent control queues, and Redis Streams `kodex:turn:wakeups` competing workers)
 - `TurnWatchdog` background reconciliation (expired lease recovery + undelivered `ask_user` PostgreSQL fallback)
 - Outbound-only WebSocket Environment Agent hub (`/agent/v1/connect`)
 - Authenticated kRPC frontend gateway (`/rpc/v1`)
@@ -18,8 +18,7 @@ This guide covers building, deploying, migrating, and connecting clients to the 
 - **PostgreSQL 17** with two least-privilege roles:
   - `kodex_app`: owns schema and application tables
   - `kodex_sql_ro`: strictly read-only role (`default_transaction_read_only = on`) for `kodex agent sql`
-- **Redis 7** with **AOF persistence enabled (`--appendonly yes`)** and **`maxmemory-policy noeviction`** (required so per-Agent control queues and active Turn leases are never silently evicted)
-- **RabbitMQ 4**
+- **Redis 7** with **AOF persistence enabled (`--appendonly yes`)** and **`maxmemory-policy noeviction`** (required so per-Agent control queues, wakeup streams, and active Turn leases are never silently evicted)
 - **Node.js** (build time only, for Brotli pre-compression of Wasm static assets)
 
 ### Docker Compose Quickstart
@@ -30,8 +29,8 @@ From `Kodex/app/cloud-backend/`:
    ```bash
    ./gradlew :app-cloud-backend:cloudBackendFatJar
    ```
-2. Review and override default credentials in `docker/init-postgres-roles.sql` and environment variables (`KODEX_PG_SUPERUSER_PASSWORD`, `KODEX_PG_PASSWORD`, `KODEX_PG_RO_PASSWORD`, `KODEX_RABBITMQ_PASSWORD`).
-3. Start PostgreSQL 17, Redis 7, RabbitMQ 4, and `cloud-backend`:
+2. Review and override default credentials in `docker/init-postgres-roles.sql` and environment variables (`KODEX_PG_SUPERUSER_PASSWORD`, `KODEX_PG_PASSWORD`, `KODEX_PG_RO_PASSWORD`).
+3. Start PostgreSQL 17, Redis 7, and `cloud-backend`:
    ```bash
    cd app/cloud-backend
    docker compose up -d --build
@@ -80,8 +79,7 @@ java -jar kodex-cloud-backend-all.jar serve \
   --pg-host 127.0.0.1 --pg-port 5432 --pg-database kodex \
   --pg-user kodex_app --pg-password "$KODEX_PG_PASSWORD" \
   --pg-ro-user kodex_sql_ro --pg-ro-password "$KODEX_PG_RO_PASSWORD" \
-  --redis-uri redis://127.0.0.1:6379 \
-  --rabbitmq-uri "amqp://kodex:${KODEX_RABBITMQ_PASSWORD}@127.0.0.1:5672/"
+  --redis-uri redis://127.0.0.1:6379
 ```
 
 ### Option B: Reverse Proxy (Nginx / Caddy / Envoy terminates TLS)
@@ -95,46 +93,26 @@ java -jar kodex-cloud-backend-all.jar serve \
   --pg-host 127.0.0.1 --pg-port 5432 --pg-database kodex \
   --pg-user kodex_app --pg-password "$KODEX_PG_PASSWORD" \
   --pg-ro-user kodex_sql_ro --pg-ro-password "$KODEX_PG_RO_PASSWORD" \
-  --redis-uri redis://127.0.0.1:6379 \
-  --rabbitmq-uri "amqp://kodex:${KODEX_RABBITMQ_PASSWORD}@127.0.0.1:5672/"
+  --redis-uri redis://127.0.0.1:6379
 ```
 
 Ensure your reverse proxy forwards `X-Forwarded-Proto`, `X-Forwarded-Host`, and WebSocket upgrade headers (`Upgrade`, `Connection`) for `/rpc/v1` and `/agent/v1/connect`.
 
 ### Distributed Turn Control & Multi-Instance Architecture
 
-`kodex-cloud-backend serve` runs statelessly across multiple backend instances backed by PostgreSQL 17 + Redis 7 + RabbitMQ 4:
+`kodex-cloud-backend serve` runs statelessly across multiple backend instances backed by PostgreSQL 17 + Redis 7:
 
-- **Pure-Redis Turn Leases (`RedisTurnStore`)**: Exclusive per-Agent Turn ownership, CAS `TurnState` transitions (`RequestLlm.Streaming`, `RequestLlm.Steered`, `ExecuteTool.*`, `Compacting.*`, `*Cancelling`), replayable streaming buffers, and cooperative `stop()` (`signalCancel`) live in Redis Lua scripts under `--turn-key-prefix` (default `kodex:turn`, env `KODEX_TURN_KEY_PREFIX`). Configure lease/claim TTLs with `--turn-lease-ttl-ms` (`5000`) and `--turn-claim-ttl-ms` (`10000`).
-- **Per-Agent Control Queue (`kodex:turn:{<agentId>}:controls`)**: Pending steers (`TurnControl.Steer`), `Resume`, `ClearPending`, and `RevertTo` commands are queued durably in Redis rather than PostgreSQL (`steer_snapshot` is not written to PG). Steer events are committed to PostgreSQL first and acknowledged from Redis only after the PG commit succeeds; `RevertTo` fences writes with PG `revertIfAt` + `cache_nonce` and atomically prunes stale-epoch controls via `pruneControls`.
-- **RabbitMQ Competing Workers (`kodex.turn.wakeups`)**: Every backend instance runs a `TurnWakeupWorker` consuming lightweight `TurnWakeupEvent(agentId)` notifications from `kodex.turn.wakeups` with configurable concurrency (`--turn-wakeup-prefetch`, default `8`). Any instance can accept `submit()`, `submitAskUserAnswer()`, `cancelRunningTurn()`, or observe `getRunningTurn()` / `getPendingSteer()` / `runningGroups` without holding a local resident session. Crash-leftover non-await `PendingToolCall`s are never auto-re-executed on `Steer`; only explicit `Resume` or `ClearPending` clears them.
+- **Pure-Redis Turn Leases (`RedisTurnStore`)**: Exclusive per-Agent Turn ownership (`TurnLeaseState(turnId, cancelling)`), replayable streaming buffers, and cooperative `stop()` (`signalCancel`) live in Redis Lua scripts under `--turn-key-prefix` (default `kodex:turn`, env `KODEX_TURN_KEY_PREFIX`). Configure lease/claim TTLs with `--turn-lease-ttl-ms` (`5000`) and `--turn-claim-ttl-ms` (`10000`).
+- **Per-Agent Control Queue (`kodex:turn:{<agentId>}:controls`)**: Pending steers (`TurnControl.Steer`) and `TurnControl.Resume` commands are queued durably in Redis rather than PostgreSQL (`steer_snapshot` is not written to PG). Steer events are committed to PostgreSQL first and acknowledged from Redis only after the PG commit succeeds; `revertHistory` fences writes with PG `revertIfAt` + `cache_nonce` and atomically prunes stale-epoch controls via `pruneControls`.
+- **Redis Streams Competing Workers (`<turn-key-prefix>:wakeups`)**: Every backend instance runs a `TurnWakeupWorker` consuming lightweight `agent_id` notifications via `XREADGROUP` / `XAUTOCLAIM` with configurable concurrency (`--turn-wakeup-prefetch`, default `8`). Any instance can accept `submit()`, `submitAskUserAnswer()`, `cancelRunningTurn()`, or observe `getRunningTurn()` / `getPendingSteer()` / `runningGroups` without holding a local resident session. Crash-leftover non-await `PendingToolCall`s are never auto-re-executed on `Steer`; only explicit `Resume` clears them.
 - **Background `TurnWatchdog`**: Each instance runs `TurnWatchdog` every `--turn-watchdog-interval-ms` (default `1000`) using pure-read PostgreSQL inspection (`inspectPostgresAgentSnapshot`, zero resident session loading):
-  - **Expired Lease Recovery**: Claims expired ZSET lease entries, conditionally removes legally parked idle Agents, and enqueues idle `TurnControl.Resume` + RabbitMQ wakeup for crashed mid-run Agents.
-  - **`AskUser` PostgreSQL Fallback**: Sweeps answered `AskUserSnapshot` entries in PostgreSQL that have no corresponding `event_ask_user` commit yet and idempotently re-enqueues `StableAskUserEvent` into Redis + RabbitMQ so answers survive Redis/MQ outages.
+  - **Expired Lease Recovery**: Claims expired ZSET lease entries, conditionally removes legally parked idle Agents, and atomically enqueues idle `TurnControl.Resume` + Redis Stream wakeup for crashed mid-run Agents.
+  - **`AskUser` PostgreSQL Fallback**: Sweeps answered `AskUserSnapshot` entries in PostgreSQL that have no corresponding `event_ask_user` commit yet and idempotently re-enqueues `StableAskUserEvent` into Redis (atomically emitting a wakeup if idle) so answers survive Redis outages.
 - **Redis Persistence Requirement**: Production deployments MUST configure Redis 7 with `--appendonly yes` (AOF) and `maxmemory-policy noeviction`.
 
 ---
 
-## 4. One-Shot `v0.9.x` SQLite Migration (`import-sqlite`)
-
-To migrate an existing local `v0.9.x` SQLite v5 database into an **empty** PostgreSQL target:
-
-```bash
-java -jar kodex-cloud-backend-all.jar import-sqlite \
-  --sqlite-db /path/to/legacy-kodex.db \
-  --environment-id workstation-main \
-  --pg-host 127.0.0.1 --pg-port 5432 --pg-database kodex \
-  --pg-user kodex_app --pg-password "$KODEX_PG_PASSWORD"
-```
-
-- Opens the SQLite file read-only and commits atomically into PostgreSQL.
-- Fails safely if the target PostgreSQL database already contains session data.
-- Legacy `steer_snapshot` rows are not migrated into PostgreSQL (pending steers live exclusively in Redis control queues); the JSON import report records the count of skipped rows under `skipped_steer_rows`.
-- Prints a JSON import report with migrated row counts (including `skipped_steer_rows`).
-
----
-
-## 5. Issuing & Revoking Tokens and Environments
+## 4. Issuing & Revoking Tokens and Environments
 
 All token/environment commands connect directly to PostgreSQL (pass `--pg-*` flags or set `KODEX_PG_*` env vars). Plaintext secrets are printed **once** at creation time and stored only as SHA-256 hashes.
 
@@ -174,13 +152,14 @@ java -jar kodex-cloud-backend-all.jar token revoke --id <token_id>
 # List registered execution environments
 java -jar kodex-cloud-backend-all.jar env list
 
-# Revoke an execution environment and all bound EnvironmentAgent / AgentCli tokens
+# Revoke an execution environment in PostgreSQL (bounded detection by running backend via periodic PG re-verification)
 java -jar kodex-cloud-backend-all.jar env revoke --id <environment_id>
 ```
 
-Authenticated frontend clients can also inspect or revoke environments over HTTPS:
-- `GET /api/v1/environments`
-- `POST /api/v1/environments/<environment_id>/revoke` (immediately disconnects the live agent socket and prevents reconnection).
+Authenticated `FrontendClient` operators inspect and manage environments over `/rpc/v1` (`GlobalRpc`):
+- `GlobalRpc.getEnvironments` / `GlobalRpc.getEnvironmentsFlow` — live environment inventory (always led by built-in `"local"`).
+- `GlobalRpc.revokeEnvironment(environmentId)` — **immediate live disconnect** of the active agent socket, immediate revocation of in-memory `AgentCli` credentials bound to that environment, and persistent revocation in PostgreSQL.
+- Admin CLI `env revoke` / `token revoke` writes directly to PostgreSQL; active persistent frontend and daemon sockets are detected and disconnected on the running backend's bounded periodic PG re-verification interval (default `5s`).
 
 ---
 
@@ -241,14 +220,14 @@ kodex tui --backend-url https://kodex.example.com:8443 --token "$FRONTEND_TOKEN"
 
 In `kodex app` / `kodex web` mode, all external Cloud Backend networking, TLS, Bearer device tokens, and reconnection stay strictly inside the native main process; the embedded Wasm WebView only talks to a scoped `127.0.0.1` loopback kRPC bridge protected by a single-use launch ticket, `HttpOnly; SameSite=Strict` cookie, strict `Host`/`Origin` validation, and a loopback-only CSP (`connect-src 'self' ws://127.0.0.1:<port>`).
 
-Inside remote shell commands executed on a Client Agent, the Cloud Backend automatically injects `KODEX_BACKEND_URL`, `KODEX_BACKEND_ID`, `KODEX_AGENT_ID`, and a short-lived `KODEX_BACKEND_TOKEN` (`AgentCliToken`), allowing `kodex agent sql` inside agent shells to query PostgreSQL via `kodex_sql_ro` without touching any local Home database.
+Inside both `"local"` and remote `exec_command` shells, the Cloud Backend automatically injects `KODEX_BACKEND_URL`, `KODEX_BACKEND_ID`, `KODEX_AGENT_ID`, `KODEX_INVOCATION_ID`, and a host-bound in-memory `KODEX_BACKEND_TOKEN` (`AgentCli`, zero PG token churn, immediately revoked on host/session close, session delete, environment revocation, or connection generation supersession). `AgentCli` credentials are governed by a default-deny kRPC authorization matrix scoped strictly to the bound `(agentId, invocationId)` plus redacted MCP tool discovery/call and model listing.
 
 ### C. Browser Same-Origin Wasm UI
 
 1. Open `https://kodex.example.com:8443/` in a modern browser with WebAssembly support.
 2. Enter your `FrontendClient` token at the sign-in screen (`POST /api/v1/auth/login`).
 3. The backend sets an `HttpOnly; Secure; SameSite=Lax` cookie (`kodex_session`) and upgrades same-origin `/rpc/v1` WebSocket connections after verifying the `Origin` header (CSWSH protection).
-4. Browser sessions have full Session/TUI access; read-only SQL RPCs (`queryAgentSql`, `getAgentSqlSchema`) remain restricted to Bearer credentials (`FrontendClient` / `AgentCliToken`).
+4. Browser sessions have full operator Session/TUI access; read-only SQL RPCs (`queryAgentSql`, `getAgentSqlSchema`) remain restricted to operator `FrontendClient` Bearer tokens (denied for browser cookies and `AgentCli`).
 
 ---
 
@@ -256,7 +235,7 @@ Inside remote shell commands executed on a Client Agent, the Cloud Backend autom
 
 ### Security Guarantees & Operator Risks
 
-- **Strict Role Separation**: `EnvironmentAgent` tokens are rejected (`403`) on `/rpc/v1`, `/api/v1/auth/login`, and `/api/v1/environments`. `FrontendClient` and `AgentCli` tokens are rejected (`403`) on `/agent/v1/connect`.
+- **Strict Role Separation & Default-Deny kRPC**: `EnvironmentAgent` tokens are rejected (`403`) on `/rpc/v1`, `/api/v1/auth/login`, and `/api/v1/auth/session`. `AgentCli` credentials are rejected (`403`) on `/agent/v1/connect`, `/api/v1/auth/login`, and `/api/v1/auth/session`, and are strictly confined by the default-deny kRPC matrix on `/rpc/v1`. `FrontendClient` tokens are rejected (`403`) on `/agent/v1/connect`.
 - **No Silent Failover or Auto-Replay**: Each session is bound to one `environment_id`. If an agent drops mid-call, the backend returns `FAILED_DISCONNECTED_UNKNOWN_OUTCOME` (`sideEffectsPossible = true`) and never replays the call on reconnect or fails over to another environment.
 - **Credential Hygiene**: Always replace default passwords in `docker/init-postgres-roles.sql` and `docker-compose.yml` before exposing the service beyond loopback. Protect `~/.kodex/client.yml` (`0600`), `~/.kodex/daemon.yml` (`0600`), and TLS private keys.
 - **Trusted Proxies**: Restrict `--trusted-proxies` strictly to your actual ingress proxy IP/CIDR; otherwise spoofed `X-Forwarded-*` headers could affect OAuth callback URLs or cookie `Secure` flags.
@@ -269,6 +248,6 @@ Inside remote shell commands executed on a Client Agent, the Cloud Backend autom
 Before marking cross-device acceptance complete, verify on **at least two physical devices** across a real network boundary:
 
 1. Deploy `kodex-cloud-backend` over real HTTPS/WSS with a public CA certificate (for example via Caddy reverse proxy forwarding `X-Forwarded-Proto: https` with `--trusted-proxies` and `--public-base-url https://...`, or Direct TLS).
-2. Connect physical **Device A** (`kodex daemon run`) and physical **Device B** (`kodex daemon run`) and verify both appear `Online` in `GET /api/v1/environments` with distinct hostnames, workspaces, and context files.
+2. Connect physical **Device A** (`kodex daemon run`) and physical **Device B** (`kodex daemon run`) and verify both appear `Online` via `GlobalRpc.getEnvironments` with distinct hostnames, workspaces, and context files.
 3. Open the Browser Wasm UI from one device and Native `kodex tui` from another device simultaneously; verify session persistence continuity and independence when one frontend disconnects.
-4. Exercise real shell execution, file patching, media read, `kodex agent sql` via injected `AgentCliToken`, cancellation (`CancelCall`), mid-command network drop (no failover / no auto-replay), and live environment revocation (`POST /api/v1/environments/<id>/revoke`).
+4. Exercise real shell execution, file patching, media read, host-bound `AgentCli` subagent/ask/schedule/MCP CLI commands, cancellation (`CancelCall`), mid-command network drop (no failover / no auto-replay), and live environment revocation (`GlobalRpc.revokeEnvironment`).

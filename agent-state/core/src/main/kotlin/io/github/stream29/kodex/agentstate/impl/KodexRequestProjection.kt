@@ -7,7 +7,6 @@ import io.github.stream29.kodex.openai.ResponseItem
 import io.github.stream29.kodex.openai.ResponsesApiRequest
 import io.github.stream29.kodex.openai.ToolSpec
 import io.github.stream29.kodex.openai.jsoncodec.OpenAiJsonCodec
-import kotlin.uuid.Uuid
 
 internal fun KodexAgentSettings.toResponsesApiRequest(
     input: List<ResponseItem>,
@@ -44,28 +43,3 @@ internal fun CodexResponsesMetadata.toCodexClientMetadata(): CodexResponsesClien
             this,
         ),
     )
-
-/** Projects an arbitrary local identity into a stable UUID-shaped provider identity. */
-internal fun String.toCodexThreadId(): String {
-    val input = (CodexThreadIdentityNamespace + this).encodeToByteArray()
-    val high = (input.stableHash(CodexThreadIdentityHighSeed) and 0xffffffffffff0fffUL) or 0x8000UL
-    val low = (input.stableHash(CodexThreadIdentityLowSeed) and 0x3fffffffffffffffUL) or 0x8000000000000000UL
-    return Uuid.fromULongs(high, low).toString()
-}
-
-private fun ByteArray.stableHash(seed: ULong): ULong {
-    var hash = seed
-    for (byte in this) {
-        hash = (hash xor byte.toUByte().toULong()) * FnvPrime
-    }
-    hash = (hash xor (hash shr 33)) * MurmurMixFirst
-    hash = (hash xor (hash shr 33)) * MurmurMixSecond
-    return hash xor (hash shr 33)
-}
-
-private const val CodexThreadIdentityNamespace: String = "io.github.stream29.kodex/openai-thread/v1\u0000"
-private const val FnvPrime: ULong = 0x100000001b3UL
-private const val CodexThreadIdentityHighSeed: ULong = 0xcbf29ce484222325UL
-private const val CodexThreadIdentityLowSeed: ULong = 0x6c62272e07bb0142UL
-private const val MurmurMixFirst: ULong = 0xff51afd7ed558ccdUL
-private const val MurmurMixSecond: ULong = 0xc4ceb9fe1a85ec53UL

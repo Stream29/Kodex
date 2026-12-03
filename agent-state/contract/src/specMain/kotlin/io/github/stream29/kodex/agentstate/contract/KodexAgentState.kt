@@ -317,20 +317,6 @@ public interface KodexAgentState : CoroutineScope {
     public suspend fun consumeSteer(): List<AgentCommit.Steerable>
 
     /**
-     * Appends one user message and updates the settings turn id when it starts
-     * a new logical turn.
-     *
-     * A user message following an assistant commentary message continues the
-     * current turn. A user message following an assistant final message starts
-     * a new turn.
-     * Storage failures propagate without compensating committed writes.
-     *
-     * @throws KodexAgentStateInvalidTransitionException when user append is not legal.
-     * @throws CancellationException when admission or writing is cancelled.
-     */
-    public suspend fun appendUserMessage(content: List<ContentItem>): Int
-
-    /**
      * Completes one currently pending local tool call.
      *
      * The event's projected output call id must match a pending clean call.

@@ -37,5 +37,4 @@ public expect fun SessionTabBarContent(
     callbacks: SessionTabBarCallbacks,
     renderer: SessionTabBarRenderer,
     onOpenTabMenu: (SessionTabMenuRequest) -> Unit = {},
-    showSessions: Boolean = true,
 ): Unit

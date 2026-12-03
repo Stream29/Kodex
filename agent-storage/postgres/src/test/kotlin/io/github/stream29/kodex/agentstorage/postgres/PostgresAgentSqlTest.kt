@@ -89,10 +89,8 @@ val postgresAgentSqlTest by testSuite(compartment = { TestCompartment.RealTime }
                 ok.rows,
             )
 
-            // Reject private tables (schedules, session_groups, pending_ask_user_deliveries, agent_await_deadlines)
+            // Reject private tables (schedules, agent_await_deadlines)
             assertEquals(PostgresAgentSqlError.DENIED, engine.query("SELECT * FROM schedules").error?.code)
-            assertEquals(PostgresAgentSqlError.DENIED, engine.query("SELECT * FROM session_groups").error?.code)
-            assertEquals(PostgresAgentSqlError.DENIED, engine.query("SELECT * FROM pending_ask_user_deliveries").error?.code)
             assertEquals(PostgresAgentSqlError.DENIED, engine.query("SELECT * FROM agent_await_deadlines").error?.code)
 
             // Reject DML writes & DDL

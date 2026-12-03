@@ -7,6 +7,11 @@ import io.github.stream29.kodex.app.sessiondelete.contract.SessionDeleteViewMode
 import io.github.stream29.kodex.env.protocol.BuiltInLocalEnvironmentIdValue
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 
+/** Renderer-owned placement, invalidated when its originating row leaves layout. */
+public interface SessionCatalogMenuOrigin {
+    public val isPlaced: Boolean
+}
+
 /** Flat rows let both renderers virtualize the whole list, including a single large expanded group. */
 public sealed interface SessionGroupRow {
     public data object Loading : SessionGroupRow

@@ -5,26 +5,72 @@ import de.infix.testBalloon.framework.core.testScope
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentturn.contract.TurnAlreadyActiveException
-import io.github.stream29.kodex.agentturn.contract.TurnWakeupQueue
-import io.github.stream29.kodex.utils.mq.InMemoryMqBroker
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeout
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertTrue
+
+private class InMemoryTurnWakeupSource : TurnWakeupSource {
+    private val queue = Channel<String>(capacity = Channel.UNLIMITED)
+    private val readyFlag = AtomicBoolean(false)
+
+    override val isReady: Boolean
+        get() = readyFlag.get()
+
+    fun sendRaw(agentIdValue: String) {
+        queue.trySend(agentIdValue)
+    }
+
+    fun send(agentId: AgentId) {
+        queue.trySend(agentId.value.toString())
+    }
+
+    override suspend fun consume(
+        prefetch: Int,
+        onWakeup: suspend (agentIdValue: String) -> Boolean,
+    ) {
+        val semaphore = if (prefetch > 0) Semaphore(prefetch) else null
+        readyFlag.set(true)
+        try {
+            coroutineScope {
+                for (agentIdValue in queue) {
+                    semaphore?.acquire()
+                    launch {
+                        try {
+                            val acked = onWakeup(agentIdValue)
+                            if (!acked) {
+                                // Simulate XAUTOCLAIM redelivery after transient failure.
+                                delay(10L)
+                                queue.trySend(agentIdValue)
+                            }
+                        } finally {
+                            semaphore?.release()
+                        }
+                    }
+                }
+            }
+        } finally {
+            readyFlag.set(false)
+        }
+    }
+}
 
 val turnWakeupWorkerTest by testSuite(
     testConfig = TestConfig.testScope(isEnabled = false),
 ) {
-    test("competing TurnWakeupWorkers dispatch wakeups concurrently with bounded prefetch and exactly-once delivery") {
-        val mq = InMemoryMqBroker()
-        mq.declareQueue(TurnWakeupQueue)
-
+    test("competing TurnWakeupWorkers dispatch wakeups concurrently with bounded prefetch and expose readiness") {
+        val source = InMemoryTurnWakeupSource()
         val mutex = Mutex()
         val handled = mutableListOf<AgentId>()
         var inFlight = 0
@@ -50,15 +96,17 @@ val turnWakeupWorkerTest by testSuite(
             }
         }
 
-        val workerA = TurnWakeupWorker(mq = mq, prefetch = 2, onWakeup = onWakeup)
-        val workerB = TurnWakeupWorker(mq = mq, prefetch = 2, onWakeup = onWakeup)
+        val workerA = TurnWakeupWorker(source = source, prefetch = 2, onWakeup = onWakeup)
+        val workerB = TurnWakeupWorker(source = source, prefetch = 2, onWakeup = onWakeup)
+        assertFalse(workerA.isReady)
 
         coroutineScope {
             val jobA = launch { workerA.run() }
             val jobB = launch { workerB.run() }
             try {
+                withTimeout(2_000L) { while (!workerA.isReady) delay(5L) }
                 for (id in expectedAgents) {
-                    publishTurnWakeup(mq, id)
+                    source.send(id)
                 }
                 withTimeout(5_000L) { allDone.await() }
             } finally {
@@ -67,28 +115,29 @@ val turnWakeupWorkerTest by testSuite(
             }
         }
 
+        assertFalse(workerA.isReady)
         assertEquals(expectedAgents.toSet(), handled.toSet())
         assertEquals(expectedAgents.size, handled.size)
-        // Two workers * prefetch 2 => at most 4 concurrent executions.
         assertTrue(maxInFlight in 2..4, "Expected bounded concurrent fan-out (2..4), got $maxInFlight")
     }
 
-    test("TurnWakeupWorker ACKs malformed payloads and TurnAlreadyActiveException without poisoning queue") {
-        val mq = InMemoryMqBroker()
-        mq.declareQueue(TurnWakeupQueue)
-
+    test("TurnWakeupWorker ACKs malformed payloads, TurnAlreadyActiveException, and business Stop without cancelling worker") {
+        val source = InMemoryTurnWakeupSource()
         val handled = mutableListOf<AgentId>()
         val finalProcessed = CompletableDeferred<Unit>()
         val mutex = Mutex()
 
-        val worker = TurnWakeupWorker(mq = mq, prefetch = 1) { agentId ->
-            if (agentId == AgentId(20)) {
-                throw TurnAlreadyActiveException("already active")
-            }
-            mutex.withLock {
-                handled.add(agentId)
-                if (agentId == AgentId(30)) {
-                    finalProcessed.complete(Unit)
+        val worker = TurnWakeupWorker(source = source, prefetch = 1) { agentId ->
+            when (agentId) {
+                AgentId(20) -> throw TurnAlreadyActiveException("already active")
+                AgentId(25) -> throw CancellationException("business stop")
+                else -> {
+                    mutex.withLock {
+                        handled.add(agentId)
+                        if (agentId == AgentId(30)) {
+                            finalProcessed.complete(Unit)
+                        }
+                    }
                 }
             }
         }
@@ -96,18 +145,12 @@ val turnWakeupWorkerTest by testSuite(
         coroutineScope {
             val job = launch { worker.run() }
             try {
-                // 1. Malformed JSON payload -> should be ACKed and discarded.
-                mq.publish(
-                    exchange = "",
-                    routingKey = TurnWakeupQueue,
-                    body = "{not-valid-json".encodeToByteArray(),
-                )
-                // 2. Agent throwing TurnAlreadyActiveException -> should be ACKed cleanly.
-                publishTurnWakeup(mq, AgentId(20))
-                // 3. Valid agent -> should still be processed right after!
-                publishTurnWakeup(mq, AgentId(30))
-
+                source.sendRaw("not-a-number")
+                source.send(AgentId(20))
+                source.send(AgentId(25)) // Business stop must NOT cancel worker!
+                source.send(AgentId(30))
                 withTimeout(3_000L) { finalProcessed.await() }
+                assertTrue(job.isActive)
             } finally {
                 job.cancelAndJoin()
             }
@@ -116,14 +159,12 @@ val turnWakeupWorkerTest by testSuite(
         assertEquals(listOf(AgentId(30)), handled)
     }
 
-    test("TurnWakeupWorker nacks with requeue on transient failure and retries cleanly") {
-        val mq = InMemoryMqBroker()
-        mq.declareQueue(TurnWakeupQueue)
-
+    test("TurnWakeupWorker leaves transient failures unacked for recovery and retries cleanly") {
+        val source = InMemoryTurnWakeupSource()
         var attempts = 0
         val succeeded = CompletableDeferred<Unit>()
 
-        val worker = TurnWakeupWorker(mq = mq, prefetch = 1) { agentId ->
+        val worker = TurnWakeupWorker(source = source, prefetch = 1) { agentId ->
             assertEquals(AgentId(42), agentId)
             attempts++
             if (attempts == 1) {
@@ -135,7 +176,7 @@ val turnWakeupWorkerTest by testSuite(
         coroutineScope {
             val job = launch { worker.run() }
             try {
-                publishTurnWakeup(mq, AgentId(42))
+                source.send(AgentId(42))
                 withTimeout(3_000L) { succeeded.await() }
             } finally {
                 job.cancelAndJoin()
@@ -146,28 +187,26 @@ val turnWakeupWorkerTest by testSuite(
     }
 
     test("cancelling TurnWakeupWorker cancels child handlers cleanly") {
-        val mq = InMemoryMqBroker()
-        mq.declareQueue(TurnWakeupQueue)
+        val source = InMemoryTurnWakeupSource()
+        val started = CompletableDeferred<Unit>()
+        val cancelled = CompletableDeferred<Unit>()
 
-        val entered = CompletableDeferred<Unit>()
-        val cancelledFlag = CompletableDeferred<Unit>()
-
-        val worker = TurnWakeupWorker(mq = mq, prefetch = 2) { _ ->
-            entered.complete(Unit)
+        val worker = TurnWakeupWorker(source = source, prefetch = 1) {
+            started.complete(Unit)
             try {
-                delay(10_000L)
-            } finally {
-                cancelledFlag.complete(Unit)
+                delay(60_000L)
+            } catch (e: CancellationException) {
+                cancelled.complete(Unit)
+                throw e
             }
         }
 
         coroutineScope {
             val job = launch { worker.run() }
-            publishTurnWakeup(mq, AgentId(99))
-            withTimeout(2_000L) { entered.await() }
-
+            source.send(AgentId(99))
+            withTimeout(2_000L) { started.await() }
             job.cancelAndJoin()
-            withTimeout(2_000L) { cancelledFlag.await() }
+            withTimeout(2_000L) { cancelled.await() }
         }
     }
 }

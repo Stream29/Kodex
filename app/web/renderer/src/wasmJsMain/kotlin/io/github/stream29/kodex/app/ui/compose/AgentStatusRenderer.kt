@@ -229,16 +229,17 @@ private class ComposeAgentStatusRenderer : AgentStatusRenderer {
                             if (env.hostname.isNotBlank()) add(env.hostname)
                             add(optionStatus)
                         }.joinToString(" · ")
+                        val isSelectable = env.status != EnvironmentStatus.Revoked
                         EnvironmentDropdownItem(
                             environmentId = envId,
                             displayName = optionName,
                             details = details,
                             status = env.status,
                             selected = isSelected,
-                            autoFocus = envId == initialFocusKey,
-                            enabled = enabled && expanded,
+                            autoFocus = envId == initialFocusKey && isSelectable,
+                            enabled = enabled && expanded && isSelectable,
                             onClick = {
-                                if (mounted && expanded && currentEnvironments.any { it.environmentId.value == envId }) {
+                                if (mounted && expanded && isSelectable && currentEnvironments.any { it.environmentId.value == envId }) {
                                     expanded = false
                                     currentSelect(envId)
                                     restoreTrigger()
@@ -252,11 +253,11 @@ private class ComposeAgentStatusRenderer : AgentStatusRenderer {
     }
 
     @Composable
-    override fun Directory(directory: Path, onBrowse: () -> Unit) {
+    override fun Directory(directory: String, onBrowse: () -> Unit) {
         CompactTextButton(
             onClick = onBrowse, enabled = LocalGraphicalHostCapabilities.current.directoryBrowsing,
             modifier = Modifier.semantics { contentDescription = "Working directory: $directory" }) {
-            MaterialText(directory.toString(), maxLines = 1, overflow = TextOverflow.Ellipsis)
+            MaterialText(directory, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
     }
 

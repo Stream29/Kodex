@@ -17,6 +17,7 @@ import kotlinx.io.files.Path
  */
 public expect class UnifiedExecToolClient : UnifiedExecClient {
     public override val activeSessions: StateFlow<Map<Int, UnifiedExecProcessSession>>
+    public override val hasActiveResidencyClaim: Boolean
     public override suspend fun execCommand(arguments: ExecCommandArguments): UnifiedExecOutput
     public override fun close()
 }

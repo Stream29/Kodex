@@ -46,13 +46,6 @@ public actual fun SessionSidebarContent(
 }
 
 @Composable
-public actual fun SessionSidebarContentMenuContent(
-    selected: SidebarContent, onSelect: (SidebarContent) -> Unit, renderer: SidebarContentMenuRenderer,
-) {
-    renderer.Menu(SidebarContent.entries, selected, ::sidebarContentLabel, onSelect)
-}
-
-@Composable
 public actual fun ShellSessionSidebarContent(
     side: SessionSidebarSide, session: AgentShellSession, renderer: SidebarShellRenderer,
 ) {

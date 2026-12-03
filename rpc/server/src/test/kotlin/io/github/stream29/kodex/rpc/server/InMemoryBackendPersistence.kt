@@ -3,11 +3,6 @@
 package io.github.stream29.kodex.rpc.server
 
 import io.github.stream29.kodex.agenteventbus.AgentEventBus
-import io.github.stream29.kodex.agenteventbus.AgentNotificationSignal
-import io.github.stream29.kodex.agenteventbus.BackendMqExchanges
-import io.github.stream29.kodex.agenteventbus.BackendSignalKeys
-import io.github.stream29.kodex.agenteventbus.publishNotification
-import io.github.stream29.kodex.agenteventbus.subscribeSignals
 import io.github.stream29.kodex.agentruntime.contract.AgentStopEvent
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRecord
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRepository
@@ -18,6 +13,7 @@ import io.github.stream29.kodex.agentsession.contract.KodexAgentSession
 import io.github.stream29.kodex.agentsession.contract.KodexSessionRepository
 import io.github.stream29.kodex.agentsession.contract.StoredAgent
 import io.github.stream29.kodex.agentsession.inmemory.InMemoryKodexSessionRepository
+import io.github.stream29.kodex.agentsession.inmemory.InMemoryScheduleRepository
 import io.github.stream29.kodex.agentsession.inmemory.InMemorySessionGroupKey
 import io.github.stream29.kodex.agentsession.inmemory.InMemorySessionStore
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
@@ -46,11 +42,6 @@ import io.github.stream29.kodex.rpc.models.DirectoryQueryFailure
 import io.github.stream29.kodex.rpc.models.DirectoryValidationResult
 import io.github.stream29.kodex.rpc.models.Notification
 import io.github.stream29.kodex.utils.coroutines.cancelAndJoin
-import io.github.stream29.kodex.utils.mq.DefaultMqTopicBufferCapacity
-import io.github.stream29.kodex.utils.mq.InMemoryMqBroker
-import io.github.stream29.kodex.utils.mq.MqBroker
-import io.github.stream29.kodex.utils.stream.InMemoryStreamService
-import io.github.stream29.kodex.utils.stream.StreamService
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -81,83 +72,10 @@ import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Instant
 
-internal class InMemoryScheduleRepository(
-    private val beforeListDue: suspend () -> Unit = {},
-) : ScheduleRepository {
-    private val mutex = Mutex()
-    private val records = linkedMapOf<Long, ScheduleRecord>()
-    private var nextId = 1L
-    private val mutableNextTriggerAt = MutableStateFlow<Instant?>(null)
-    override val nextTriggerAt: StateFlow<Instant?> = mutableNextTriggerAt.asStateFlow()
-
-    override suspend fun create(
-        agentId: AgentId,
-        triggerAt: Instant,
-        cron: String?,
-        description: String,
-        createdAt: Instant,
-    ): ScheduleRecord = mutex.withLock {
-        val record = ScheduleRecord(
-            scheduleId = nextId++,
-            agentId = agentId,
-            triggerAt = triggerAt,
-            cron = cron,
-            description = description,
-            createdAt = createdAt,
-        )
-        records[record.scheduleId] = record
-        recomputeNextLocked()
-        record
-    }
-
-    override suspend fun list(agentId: AgentId): List<ScheduleRecord> = mutex.withLock {
-        records.values.filter { it.agentId == agentId }.sortedBy { it.triggerAt }
-    }
-
-    override suspend fun listDue(now: Instant): List<ScheduleRecord> {
-        beforeListDue()
-        return mutex.withLock {
-            records.values
-                .filter { it.triggerAt <= now }
-                .sortedWith(compareBy<ScheduleRecord> { it.triggerAt }.thenBy { it.scheduleId })
-        }
-    }
-
-    override suspend fun advance(scheduleId: Long, nextTriggerAt: Instant): Boolean = mutex.withLock {
-        val existing = records[scheduleId] ?: return@withLock false
-        records[scheduleId] = existing.copy(triggerAt = nextTriggerAt)
-        recomputeNextLocked()
-        true
-    }
-
-    override suspend fun delete(scheduleId: Long): Boolean = mutex.withLock {
-        val removed = records.remove(scheduleId) != null
-        if (removed) recomputeNextLocked()
-        removed
-    }
-
-    suspend fun deleteForAgents(agentIds: Set<AgentId>) = mutex.withLock {
-        val iterator = records.entries.iterator()
-        var changed = false
-        while (iterator.hasNext()) {
-            if (iterator.next().value.agentId in agentIds) {
-                iterator.remove()
-                changed = true
-            }
-        }
-        if (changed) recomputeNextLocked()
-    }
-
-    private fun recomputeNextLocked() {
-        mutableNextTriggerAt.value = records.values.minOfOrNull { it.triggerAt }
-    }
-}
-
 internal class InMemoryBackendPersistence(
     owner: CoroutineScope,
     private val dependencies: KodexAgentDependencies,
     private val checkAdmission: () -> Unit = {},
-    private val broker: MqBroker = InMemoryMqBroker(),
     private val store: InMemorySessionStore = InMemorySessionStore(),
     override val scheduleRepository: InMemoryScheduleRepository = InMemoryScheduleRepository(),
     sessionTtl: Duration = DefaultKodexSessionTtl,
@@ -202,15 +120,6 @@ internal class InMemoryBackendPersistence(
         sessionTtl = sessionTtl,
         store = store,
         onDelete = { deletedIds -> scheduleRepository.deleteForAgents(deletedIds) },
-        onStopEvent = { record, event ->
-            val signal = when (event) {
-                is AgentStopEvent.AssistantMessage ->
-                    AgentNotificationSignal.StopAssistantMessage(record.rootAgentId, record.agentId, event.commitIndex)
-                is AgentStopEvent.UnhandledError ->
-                    AgentNotificationSignal.StopUnhandledError(record.rootAgentId, record.agentId, event.message)
-            }
-            broker.publishNotification(signal)
-        },
         onSessionGroupsChanged = { affectedGroups ->
             groupsNonceFlow.update { it + 1L }
             perGroupNonces.update { current ->
@@ -219,11 +128,6 @@ internal class InMemoryBackendPersistence(
                     updated[group] = (updated[group] ?: 0L) + 1L
                 }
                 updated
-            }
-            try {
-                broker.tryPublish(BackendMqExchanges.Broadcast, BackendSignalKeys.SessionGroups, byteArrayOf())
-            } catch (_: Exception) {
-                // Best-effort invalidation.
             }
         },
     )
@@ -249,32 +153,19 @@ internal class InMemoryBackendPersistence(
             return sessions.create(environmentId)
         }
 
-        override suspend fun createFork(sourceRootAgentId: AgentId): AgentId {
-            ensureAdmission()
-            return sessions.createFork(sourceRootAgentId)
-        }
-
         override suspend fun createAgentFork(
             sourceAgentId: AgentId,
             expectedOwner: KodexAgentSession?,
             untilExclusive: Int?,
+            expectedCacheNonce: Long?,
         ) = run {
             ensureAdmission()
-            sessions.createAgentFork(sourceAgentId, expectedOwner, untilExclusive)
+            sessions.createAgentFork(sourceAgentId, expectedOwner, untilExclusive, expectedCacheNonce)
         }
 
         override suspend fun delete(rootAgentId: AgentId) {
             ensureAdmission()
             sessions.delete(rootAgentId)
-        }
-    }
-
-    init {
-        persistenceScope.launch(start = CoroutineStart.UNDISPATCHED) {
-            broker.subscribeSignals(setOf(BackendSignalKeys.SessionGroups), DefaultMqTopicBufferCapacity)
-                .collect {
-                    groupsNonceFlow.update { it + 1L }
-                }
         }
     }
 
@@ -325,15 +216,13 @@ internal class InMemoryBackendPersistence(
         for (entry in entries) {
             val storage = sessions.storageOrNull(entry.rootAgentId)
             val latest = storage?.latestIndex() ?: -1
-            val cwd = if (latest >= 0) storage?.getSettingsAtOrNull(latest)?.cwd?.toString() else null
+            val cwd = if (latest >= 0) storage?.getSettingsAtOrNull(latest)?.cwd else null
             val envId = entry.environmentId?.trim()?.takeIf(String::isNotEmpty) ?: BuiltInLocalEnvironmentIdValue
             grouped.getOrPut(InMemorySessionGroupKey(envId, cwd)) { mutableListOf() }.add(entry)
         }
-        val nonces = perGroupNonces.value
         return grouped.entries.map { (groupKey, groupEntries) ->
             BackendSessionGroupSummary(
                 cwd = groupKey.cwd,
-                groupNonce = nonces[groupKey] ?: 0L,
                 latestUpdatedAt = groupEntries.mapNotNull { it.lastActivityAt }.maxOrNull(),
                 hasRunning = groupEntries.any { it.running },
                 hasUnarchived = groupEntries.any { !it.archived },
@@ -355,13 +244,12 @@ internal class InMemoryBackendPersistence(
     ): BackendSessionGroupPage {
         ensureAdmission()
         val normalizedEnv = environmentId.trim().ifEmpty { BuiltInLocalEnvironmentIdValue }
-        val groupKey = InMemorySessionGroupKey(normalizedEnv, cwd)
         val entries = sessions.listEntries(includeArchived = includeArchived).filter { entry ->
             val entryEnv = entry.environmentId?.trim()?.takeIf(String::isNotEmpty) ?: BuiltInLocalEnvironmentIdValue
             if (entryEnv != normalizedEnv) return@filter false
             val storage = sessions.storageOrNull(entry.rootAgentId)
             val latest = storage?.latestIndex() ?: -1
-            val entryCwd = if (latest >= 0) storage?.getSettingsAtOrNull(latest)?.cwd?.toString() else null
+            val entryCwd = if (latest >= 0) storage?.getSettingsAtOrNull(latest)?.cwd else null
             entryCwd == cwd
         }.sortedWith(
             compareByDescending<io.github.stream29.kodex.agentsession.contract.KodexSessionEntry> { it.lastActivityAt }
@@ -370,7 +258,6 @@ internal class InMemoryBackendPersistence(
         val shown = if (limit != null && limit >= 0) entries.take(limit) else entries
         val hidden = (entries.size - shown.size).coerceAtLeast(0)
         return BackendSessionGroupPage(
-            groupNonce = perGroupNonces.value[groupKey] ?: 0L,
             entries = shown,
             hiddenCount = hidden,
             environmentId = normalizedEnv,
@@ -428,33 +315,6 @@ internal class InMemoryBackendPersistence(
             else -> raw
         }
         return DirectoryValidationResult.Directory(resolved)
-    }
-
-    override suspend fun projectNotification(signal: AgentNotificationSignal): Notification? = when (signal) {
-        is AgentNotificationSignal.AskUserCreated -> {
-            val record = sessions.getAgentRecord(signal.agentId) ?: return null
-            if (record.rootAgentId != signal.rootAgentId) return null
-            val storage = sessions.storageOrNull(signal.agentId) ?: return null
-            val latest = storage.latestIndex()
-            if (latest < 0) return null
-            val snapshot = storage.getLastCommitsIn(0..latest, setOf(AgentCommitType.AskUserSnapshot), 1)
-                .singleOrNull()?.commit as? AskUserSnapshot ?: return null
-            snapshot.entries.firstOrNull { it.askId == signal.askId }
-                ?.let { Notification.AskUserCreated(signal.rootAgentId, it, signal.agentId) }
-        }
-        is AgentNotificationSignal.StopAssistantMessage -> {
-            if (signal.commitIndex < 0) return null
-            val record = sessions.getAgentRecord(signal.agentId) ?: return null
-            if (record.rootAgentId != signal.rootAgentId) return null
-            val storage = sessions.storageOrNull(signal.agentId) ?: return null
-            val commit = storage.getCommitExact(
-                signal.commitIndex,
-                setOf(AgentCommitType.AssistantMessageCommentary, AgentCommitType.AssistantMessageFinal),
-            )?.commit as? StableAssistantMessage ?: return null
-            Notification.Stop.AssistantMessage(signal.rootAgentId, commit, signal.agentId)
-        }
-        is AgentNotificationSignal.StopUnhandledError ->
-            Notification.Stop.UnhandledError(signal.rootAgentId, signal.message, signal.agentId)
     }
 
     @OptIn(ExperimentalCoroutinesApi::class)
@@ -638,8 +498,9 @@ internal suspend fun <R> withInMemoryBackendServices(
     createTitleGenerator: (Client) -> SessionTitleGenerator = { OpenAiSessionTitleGenerator(it) },
     checkAdmission: () -> Unit = {},
     clock: Clock = Clock.System,
-    broker: MqBroker = InMemoryMqBroker(),
-    streamService: StreamService = InMemoryStreamService(),
+    openOAuthListener: suspend (CoroutineScope, io.github.stream29.kodex.rpc.models.OAuthTarget, List<String>) -> OAuthLoopbackListener = { _, _, _ ->
+        error("OAuth listener not configured in test.")
+    },
     store: InMemorySessionStore = InMemorySessionStore(),
     scheduleRepository: InMemoryScheduleRepository = InMemoryScheduleRepository(),
     onPersistenceCreated: suspend (InMemoryBackendPersistence) -> Unit = {},
@@ -654,14 +515,12 @@ internal suspend fun <R> withInMemoryBackendServices(
     createTitleGenerator = createTitleGenerator,
     checkAdmission = checkAdmission,
     clock = clock,
-    broker = broker,
-    streamService = streamService,
-    createPersistence = { owner, dependencies, activeBroker, admission ->
+    openOAuthListener = openOAuthListener,
+    createPersistence = { owner, dependencies, admission ->
         InMemoryBackendPersistence(
             owner = owner,
             dependencies = dependencies,
             checkAdmission = admission,
-            broker = activeBroker,
             store = store,
             scheduleRepository = scheduleRepository,
         ).also { onPersistenceCreated(it) }

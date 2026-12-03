@@ -15,7 +15,7 @@ public data class TurnAgentSnapshot(
 )
 
 /**
- * Background reconciler for expired Turn leases and undelivered answered `ask_user` events.
+ * Pure-read background reconciler for expired Turn leases.
  */
 public interface TurnWatchdog {
     /**
@@ -27,16 +27,7 @@ public interface TurnWatchdog {
     public suspend fun reconcileExpired(limit: Int = 64): Int
 
     /**
-     * Sweeps up to [limit] persisted answered `ask_user` entries that have not yet been committed as
-     * `StableAskUserEvent`, idempotently re-enqueuing missing steers and publishing MQ wakeups.
-     *
-     * @return Number of missing `StableAskUserEvent` entries newly enqueued.
-     */
-    public suspend fun reconcileUndeliveredAskUser(limit: Int = 64): Int
-
-    /**
-     * Periodically executes [reconcileExpired] and [reconcileUndeliveredAskUser] every [intervalMs]
-     * milliseconds until cancelled.
+     * Periodically executes [reconcileExpired] every [intervalMs] milliseconds until cancelled.
      */
     public suspend fun runLoop(intervalMs: Long = 1_000L)
 }

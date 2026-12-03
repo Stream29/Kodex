@@ -2,7 +2,6 @@ package io.github.stream29.kodex.app.workingdirectory.contract
 
 import io.github.stream29.kodex.app.pathpicker.contract.DirectoryPickerViewModel
 import kotlinx.coroutines.CancellationException
-import kotlinx.io.files.Path
 
 /**
  * Selection capability bound to the target captured when the chooser opened.
@@ -21,7 +20,7 @@ public fun interface WorkingDirectoryDependencies {
      * @throws CancellationException if the caller or bound operation is cancelled.
      * @throws Exception if the bound operation fails synchronously or while awaited.
      */
-    public suspend fun select(directory: Path): Unit
+    public suspend fun select(directory: String): Unit
 }
 
 /**
@@ -66,7 +65,7 @@ public interface WorkingDirectoryViewModel : AutoCloseable {
      * @throws CancellationException if the caller or bound operation is cancelled.
      * @throws Exception if the bound operation fails.
      */
-    public suspend fun select(directory: Path): Unit
+    public suspend fun select(directory: String): Unit
 
     /**
      * Idempotently closes [picker] and rejects new selections. Never changes cwd,

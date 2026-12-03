@@ -4,7 +4,6 @@ plugins {
 }
 
 dependencies {
-    api(project(":agent-eventbus"))
     api(project(":agent-schedule-contract"))
     api(project(":agent-storage-postgres"))
     api(libs.kotlinx.coroutines.core)

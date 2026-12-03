@@ -9,7 +9,6 @@ import io.github.stream29.kodex.app.session.contract.PersistedSessionViewModelRe
 import io.github.stream29.kodex.app.settings.contract.OpenAiLoginViewModelFactory
 import io.github.stream29.kodex.app.settings.contract.SettingsViewModelFactory
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.io.files.Path
 
 /**
  * Creates the navigation/popup owner using the same typed ports as the CLI host.
@@ -23,7 +22,7 @@ public expect fun createApplicationViewModel(
     newSessionFactory: NewSessionViewModelFactory,
     settingsFactory: SettingsViewModelFactory,
     loginFactory: OpenAiLoginViewModelFactory,
-    createDirectoryPicker: (Path) -> DirectoryPickerViewModel,
+    createDirectoryPicker: (String) -> DirectoryPickerViewModel,
     newSessionArguments: NewSessionViewModelArguments,
     ownerScope: CoroutineScope,
     sessionGroups: ApplicationSessionCatalog? = null,
@@ -37,7 +36,7 @@ public expect fun createApplicationViewModel(
     newSessionFactory: NewSessionViewModelFactory,
     settingsFactory: SettingsViewModelFactory,
     loginFactory: OpenAiLoginViewModelFactory,
-    createDirectoryPicker: (initialDirectory: Path, environmentId: String) -> DirectoryPickerViewModel,
+    createDirectoryPicker: (initialDirectory: String, environmentId: String) -> DirectoryPickerViewModel,
     newSessionArguments: NewSessionViewModelArguments,
     ownerScope: CoroutineScope,
     sessionGroups: ApplicationSessionCatalog? = null,

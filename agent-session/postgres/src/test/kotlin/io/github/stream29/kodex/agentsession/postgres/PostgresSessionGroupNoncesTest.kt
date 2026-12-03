@@ -17,8 +17,7 @@ val postgresSessionGroupNoncesTest by testSuite {
         runTest {
             val unset = SessionCatalogGroup(null, "local")
             val localA = SessionCatalogGroup("/a", "local")
-            val remoteA = SessionCatalogGroup("/a", "env-b")
-            val notifier = SessionGroupNonces(mapOf(unset to 7L, remoteA to 3L))
+            val notifier = SessionGroupNonces()
             val groups = mutableListOf<Long>()
             val unsetEvents = mutableListOf<Long>()
             val localFolder = mutableListOf<Long>()
@@ -28,20 +27,21 @@ val postgresSessionGroupNoncesTest by testSuite {
             val localWatch = launch { notifier.group("/a", "local").collect { localFolder += it } }
             val remoteWatch = launch { notifier.group("/a", "env-b").collect { remoteFolder += it } }
             runCurrent()
-            notifier.committed(mapOf(localA to 8L), emptyMap())
+            notifier.committed(setOf(localA), emptyMap())
             runCurrent()
             assertEquals(listOf(0L, 1L), groups)
             assertEquals(listOf(0L, 1L), localFolder)
             assertEquals(listOf(0L), remoteFolder)
             assertEquals(listOf(0L), unsetEvents)
-            notifier.committed(mapOf(unset to null), emptyMap())
+            notifier.committed(setOf(unset), emptyMap())
             runCurrent()
             assertEquals(listOf(0L, 1L, 2L), groups)
             assertEquals(listOf(0L, 2L), unsetEvents)
             assertEquals(listOf(0L), remoteFolder)
             assertEquals(2L, notifier.group(null).first())
             unsetWatch.cancelAndJoin()
-            assertEquals(0L, notifier.group(null).first())
+            // Re-subscribing after pruning never recycles below current epoch.
+            assertEquals(2L, notifier.group(null).first())
             localWatch.cancelAndJoin()
             remoteWatch.cancelAndJoin()
             listWatch.cancelAndJoin()
@@ -51,7 +51,7 @@ val postgresSessionGroupNoncesTest by testSuite {
     test("running rows always update; a second running root in the same group leaves the heads alone") {
         runTest {
             val unset = SessionCatalogGroup(null, "local")
-            val notifier = SessionGroupNonces(emptyMap())
+            val notifier = SessionGroupNonces()
             val groups = mutableListOf<Long>()
             val page = mutableListOf<Long>()
             val listWatch = launch { notifier.groups.collect { groups += it } }
@@ -72,26 +72,38 @@ val postgresSessionGroupNoncesTest by testSuite {
         }
     }
 
-    test("remote reconciliation invalidates only groups with a changed nonce or aggregate running state") {
+    test("resynced invalidates heads and ALL observed pages") {
         runTest {
-            val unset = SessionCatalogGroup(null, "local")
-            val groupA = SessionCatalogGroup("/a", "local")
             val groupB = SessionCatalogGroup("/b", "local")
-            val notifier = SessionGroupNonces(mapOf(unset to 1L, groupA to 2L, groupB to 3L))
-            notifier.reconcile(mapOf(unset to 1L, groupA to 4L, groupB to 3L), mapOf(AgentId(1) to groupB))
-            assertEquals(1L, notifier.groups.first())
-            assertEquals(0L, notifier.group(null).first())
-            assertEquals(1L, notifier.group("/a").first())
-            assertEquals(1L, notifier.group("/b").first())
+            val notifier = SessionGroupNonces()
+            val groups = mutableListOf<Long>()
+            val unsetPage = mutableListOf<Long>()
+            val pageA = mutableListOf<Long>()
+            val pageB = mutableListOf<Long>()
+            val listWatch = launch { notifier.groups.collect { groups += it } }
+            val unsetWatch = launch { notifier.group(null).collect { unsetPage += it } }
+            val watchA = launch { notifier.group("/a").collect { pageA += it } }
+            val watchB = launch { notifier.group("/b").collect { pageB += it } }
+            runCurrent()
 
-            notifier.reconcile(mapOf(unset to 1L, groupA to 4L, groupB to 3L), mapOf(AgentId(2) to groupB))
-            assertEquals(1L, notifier.groups.first())
-            assertEquals(1L, notifier.group("/b").first())
+            notifier.resynced(mapOf(AgentId(1) to groupB))
+            runCurrent()
+            assertEquals(listOf(0L, 1L), groups)
+            assertEquals(listOf(0L, 1L), unsetPage)
+            assertEquals(listOf(0L, 1L), pageA)
+            assertEquals(listOf(0L, 1L), pageB)
 
-            notifier.reconcile(mapOf(unset to 1L, groupA to 4L, groupB to 3L), emptyMap())
-            assertEquals(2L, notifier.groups.first())
-            assertEquals(1L, notifier.group("/a").first())
-            assertEquals(2L, notifier.group("/b").first())
+            notifier.resynced(emptyMap())
+            runCurrent()
+            assertEquals(listOf(0L, 1L, 2L), groups)
+            assertEquals(listOf(0L, 1L, 2L), unsetPage)
+            assertEquals(listOf(0L, 1L, 2L), pageA)
+            assertEquals(listOf(0L, 1L, 2L), pageB)
+
+            unsetWatch.cancelAndJoin()
+            watchA.cancelAndJoin()
+            watchB.cancelAndJoin()
+            listWatch.cancelAndJoin()
         }
     }
 }

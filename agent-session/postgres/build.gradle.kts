@@ -4,22 +4,22 @@ plugins {
 }
 
 dependencies {
-    api(project(":agent-eventbus"))
     api(project(":agent-session-contract"))
     api(project(":agent-storage-postgres"))
+    api(project(":agent-turn-contract"))
     api(project(":utils-kotlinx-io-coroutines"))
     api(libs.kotlinx.coroutines.core)
     implementation(libs.kotlin.logging)
     implementation(project(":agent-runtime-composition"))
     implementation(project(":openai-json-codec"))
     implementation(project(":agent-state-core"))
-    implementation(project(":agent-turn-in-memory"))
     implementation(project(":utils-coroutines"))
     implementation(libs.postgresql)
     implementation(libs.hikaricp)
     testImplementation(project(":openai-client-test"))
     testImplementation(project(":agent-storage-core"))
     testImplementation(project(":agent-session-test"))
+    testImplementation(project(":agent-turn-in-memory"))
     testImplementation(libs.kotlinx.coroutines.test)
     testRuntimeOnly(libs.slf4j.simple)
 }

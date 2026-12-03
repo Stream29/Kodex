@@ -3,7 +3,6 @@ package io.github.stream29.kodex.cli.app
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.oshai.kotlinlogging.KotlinLoggingConfiguration
 import io.github.oshai.kotlinlogging.Level
-import io.github.stream29.kodex.utils.kodexhome.KodexHome
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.io.files.Path
 

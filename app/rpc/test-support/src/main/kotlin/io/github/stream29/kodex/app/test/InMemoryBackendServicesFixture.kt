@@ -2,13 +2,8 @@
 
 package io.github.stream29.kodex.app.test
 
+import com.sun.net.httpserver.HttpServer
 import io.github.stream29.kodex.agenteventbus.AgentEventBus
-import io.github.stream29.kodex.agenteventbus.AgentNotificationSignal
-import io.github.stream29.kodex.agenteventbus.BackendMqExchanges
-import io.github.stream29.kodex.agenteventbus.BackendSignalKeys
-import io.github.stream29.kodex.agenteventbus.publishNotification
-import io.github.stream29.kodex.agenteventbus.subscribeSignals
-import io.github.stream29.kodex.agentruntime.contract.AgentStopEvent
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRecord
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRepository
 import io.github.stream29.kodex.agentschedule.contract.nextCronTriggerAt
@@ -18,6 +13,7 @@ import io.github.stream29.kodex.agentsession.contract.KodexSessionEntry
 import io.github.stream29.kodex.agentsession.contract.KodexSessionRepository
 import io.github.stream29.kodex.agentsession.contract.StoredAgent
 import io.github.stream29.kodex.agentsession.inmemory.InMemoryKodexSessionRepository
+import io.github.stream29.kodex.agentsession.inmemory.InMemoryScheduleRepository
 import io.github.stream29.kodex.agentsession.inmemory.InMemorySessionGroupKey
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
@@ -35,24 +31,19 @@ import io.github.stream29.kodex.rpc.models.BackendSettings
 import io.github.stream29.kodex.rpc.models.DirectoryQuery
 import io.github.stream29.kodex.rpc.models.DirectoryQueryFailure
 import io.github.stream29.kodex.rpc.models.DirectoryValidationResult
-import io.github.stream29.kodex.rpc.models.Notification
+import io.github.stream29.kodex.rpc.models.OAuthTarget
 import io.github.stream29.kodex.rpc.server.BackendAgentSqlService
 import io.github.stream29.kodex.rpc.server.BackendPersistence
 import io.github.stream29.kodex.rpc.server.BackendServices
 import io.github.stream29.kodex.rpc.server.BackendSessionGroupPage
 import io.github.stream29.kodex.rpc.server.BackendSessionGroupSummary
+import io.github.stream29.kodex.rpc.server.OAuthLoopbackListener
 import io.github.stream29.kodex.rpc.server.defaultBackendSettings
 import io.github.stream29.kodex.rpc.server.withBackendServicesWithPersistence
 import io.github.stream29.kodex.utils.coroutines.cancelAndJoin
-import io.github.stream29.kodex.utils.mq.DefaultMqTopicBufferCapacity
-import io.github.stream29.kodex.utils.mq.InMemoryMqBroker
-import io.github.stream29.kodex.utils.mq.MqBroker
-import io.github.stream29.kodex.utils.stream.InMemoryStreamService
-import io.github.stream29.kodex.utils.stream.StreamService
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
@@ -69,10 +60,15 @@ import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.transformLatest
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.io.files.Path
+import java.net.InetSocketAddress
+import java.net.URI
+import java.net.URLDecoder
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.concurrent.Volatile
 import kotlin.time.Clock
 import kotlin.time.Duration.Companion.milliseconds
@@ -82,12 +78,10 @@ import kotlin.time.Instant
 public fun createInMemoryBackendPersistence(
     owner: CoroutineScope,
     dependencies: KodexAgentDependencies,
-    broker: MqBroker = InMemoryMqBroker(),
     checkAdmission: () -> Unit = {},
 ): BackendPersistence = TestInMemoryBackendPersistence(
     owner = owner,
     dependencies = dependencies,
-    broker = broker,
     checkAdmission = checkAdmission,
 )
 
@@ -101,8 +95,8 @@ public suspend fun <R> withInMemoryBackendServices(
     createClient: (OpenAiAuthStore) -> ModelClient = { OpenAiClient(it) },
     checkAdmission: () -> Unit = {},
     clock: Clock = Clock.System,
-    broker: MqBroker = InMemoryMqBroker(),
-    streamService: StreamService = InMemoryStreamService(),
+    openOAuthListener: suspend (CoroutineScope, OAuthTarget, List<String>) -> OAuthLoopbackListener =
+        { _, _, candidates -> openTestLoopbackOAuthListener(candidates) },
     seed: suspend CoroutineScope.(KodexSessionRepository) -> Unit = {},
     block: suspend CoroutineScope.(BackendServices) -> R,
 ): R = withBackendServicesWithPersistence(
@@ -114,13 +108,11 @@ public suspend fun <R> withInMemoryBackendServices(
     createClient = createClient,
     checkAdmission = checkAdmission,
     clock = clock,
-    broker = broker,
-    streamService = streamService,
-    createPersistence = { owner, dependencies, activeBroker, admission ->
+    openOAuthListener = openOAuthListener,
+    createPersistence = { owner, dependencies, admission ->
         TestInMemoryBackendPersistence(
             owner = owner,
             dependencies = dependencies,
-            broker = activeBroker,
             checkAdmission = admission,
         ).also { persistence ->
             owner.seed(persistence.sessionRepository)
@@ -129,77 +121,82 @@ public suspend fun <R> withInMemoryBackendServices(
     block = block,
 )
 
-private class FixtureScheduleRepository : ScheduleRepository {
-    private val mutex = Mutex()
-    private val records = linkedMapOf<Long, ScheduleRecord>()
-    private var nextId = 1L
-    private val mutableNextTriggerAt = MutableStateFlow<Instant?>(null)
-    override val nextTriggerAt: StateFlow<Instant?> = mutableNextTriggerAt.asStateFlow()
-
-    override suspend fun create(
-        agentId: AgentId,
-        triggerAt: Instant,
-        cron: String?,
-        description: String,
-        createdAt: Instant,
-    ): ScheduleRecord = mutex.withLock {
-        val record = ScheduleRecord(
-            scheduleId = nextId++,
-            agentId = agentId,
-            triggerAt = triggerAt,
-            cron = cron,
-            description = description,
-            createdAt = createdAt,
-        )
-        records[record.scheduleId] = record
-        recomputeNextLocked()
-        record
+private fun openTestLoopbackOAuthListener(candidates: List<String>): OAuthLoopbackListener {
+    val parsedCandidates = candidates.mapNotNull { raw ->
+        runCatching {
+            val uri = URI(raw)
+            val host = uri.host?.takeIf { it.isNotBlank() } ?: return@runCatching null
+            val port = uri.port.takeIf { it in 1..65535 } ?: return@runCatching null
+            val path = uri.rawPath?.takeIf { it.isNotBlank() } ?: "/auth/callback"
+            Triple(raw, InetSocketAddress(host, port), Triple(host, port, path))
+        }.getOrNull()
     }
-
-    override suspend fun list(agentId: AgentId): List<ScheduleRecord> = mutex.withLock {
-        records.values.filter { it.agentId == agentId }.sortedBy { it.triggerAt }
-    }
-
-    override suspend fun listDue(now: Instant): List<ScheduleRecord> = mutex.withLock {
-        records.values
-            .filter { it.triggerAt <= now }
-            .sortedWith(compareBy<ScheduleRecord> { it.triggerAt }.thenBy { it.scheduleId })
-    }
-
-    override suspend fun advance(scheduleId: Long, nextTriggerAt: Instant): Boolean = mutex.withLock {
-        val existing = records[scheduleId] ?: return@withLock false
-        records[scheduleId] = existing.copy(triggerAt = nextTriggerAt)
-        recomputeNextLocked()
-        true
-    }
-
-    override suspend fun delete(scheduleId: Long): Boolean = mutex.withLock {
-        val removed = records.remove(scheduleId) != null
-        if (removed) recomputeNextLocked()
-        removed
-    }
-
-    suspend fun deleteForAgents(agentIds: Set<AgentId>) = mutex.withLock {
-        val iterator = records.entries.iterator()
-        var changed = false
-        while (iterator.hasNext()) {
-            if (iterator.next().value.agentId in agentIds) {
-                iterator.remove()
-                changed = true
-            }
+    var lastError: Throwable? = null
+    var bound: Pair<HttpServer, Triple<String, Triple<String, Int, String>, String>>? = null
+    for ((raw, address, parts) in parsedCandidates) {
+        try {
+            val server = HttpServer.create(address, 0)
+            bound = server to Triple(raw, parts, parts.third)
+            break
+        } catch (error: Throwable) {
+            lastError = error
         }
-        if (changed) recomputeNextLocked()
     }
-
-    private fun recomputeNextLocked() {
-        mutableNextTriggerAt.value = records.values.minOfOrNull { it.triggerAt }
+    val (server, info) = bound ?: run {
+        if (parsedCandidates.isNotEmpty()) {
+            throw IllegalStateException("Unable to bind any OAuth callback candidate: $candidates", lastError)
+        }
+        val fallback = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        val port = fallback.address.port
+        val raw = "http://127.0.0.1:$port/auth/callback"
+        fallback to Triple(raw, Triple("127.0.0.1", port, "/auth/callback"), "/auth/callback")
+    }
+    val (redirectUri, hostPortPath, path) = info
+    val (host, port, _) = hostPortPath
+    val armed = AtomicReference<Pair<String, suspend () -> Boolean>?>(null)
+    val callback = CompletableDeferred<String>()
+    server.createContext(path) { exchange ->
+        val query = exchange.requestURI.rawQuery.orEmpty()
+        val state = query.split('&')
+            .mapNotNull { part ->
+                val eq = part.indexOf('=')
+                if (eq <= 0) null
+                else URLDecoder.decode(part.substring(0, eq), Charsets.UTF_8) to
+                    URLDecoder.decode(part.substring(eq + 1), Charsets.UTF_8)
+            }
+            .firstOrNull { it.first == "state" }
+            ?.second
+        val expected = armed.get()
+        val accepted = expected != null && state == expected.first && runBlocking { expected.second() }
+        if (accepted) {
+            val fullUrl = "http://$host:$port${exchange.requestURI}"
+            val body = "OK".encodeToByteArray()
+            exchange.sendResponseHeaders(200, body.size.toLong())
+            exchange.responseBody.use { it.write(body) }
+            callback.complete(fullUrl)
+        } else {
+            val body = "Invalid OAuth callback".encodeToByteArray()
+            exchange.sendResponseHeaders(400, body.size.toLong())
+            exchange.responseBody.use { it.write(body) }
+        }
+    }
+    server.start()
+    return object : OAuthLoopbackListener {
+        override val redirectUri: String = redirectUri
+        override suspend fun armStateWithAdmission(state: String, admit: suspend () -> Boolean) {
+            armed.set(state to admit)
+        }
+        override suspend fun awaitCallback(): String = callback.await()
+        override suspend fun closeAndJoin() {
+            callback.cancel()
+            server.stop(0)
+        }
     }
 }
 
 private class TestInMemoryBackendPersistence(
     owner: CoroutineScope,
     private val dependencies: KodexAgentDependencies,
-    private val broker: MqBroker,
     private val checkAdmission: () -> Unit,
 ) : BackendPersistence {
     private val persistenceScope = CoroutineScope(owner.coroutineContext.minusKey(Job) + SupervisorJob())
@@ -213,7 +210,7 @@ private class TestInMemoryBackendPersistence(
     override val runnerFailure: CompletableDeferred<Throwable> = CompletableDeferred()
     override val agentSql: BackendAgentSqlService? = null
 
-    private val schedules = FixtureScheduleRepository()
+    private val schedules = InMemoryScheduleRepository()
     override val scheduleRepository: ScheduleRepository = schedules
 
     private val groupsNonceFlow = MutableStateFlow(1L)
@@ -222,15 +219,6 @@ private class TestInMemoryBackendPersistence(
     private val sessions: InMemoryKodexSessionRepository = persistenceScope.InMemoryKodexSessionRepository(
         dependencies = dependencies,
         onDelete = { deletedIds -> schedules.deleteForAgents(deletedIds) },
-        onStopEvent = { record, event ->
-            val signal = when (event) {
-                is AgentStopEvent.AssistantMessage ->
-                    AgentNotificationSignal.StopAssistantMessage(record.rootAgentId, record.agentId, event.commitIndex)
-                is AgentStopEvent.UnhandledError ->
-                    AgentNotificationSignal.StopUnhandledError(record.rootAgentId, record.agentId, event.message)
-            }
-            broker.publishNotification(signal)
-        },
         onSessionGroupsChanged = { affectedGroups ->
             groupsNonceFlow.update { it + 1L }
             perGroupNonces.update { current ->
@@ -240,22 +228,10 @@ private class TestInMemoryBackendPersistence(
                 }
                 updated
             }
-            try {
-                broker.tryPublish(BackendMqExchanges.Broadcast, BackendSignalKeys.SessionGroups, byteArrayOf())
-            } catch (_: Exception) {
-                // Best-effort invalidation.
-            }
         },
     )
 
     override val sessionRepository: KodexSessionRepository = sessions
-
-    init {
-        persistenceScope.launch(start = CoroutineStart.UNDISPATCHED) {
-            broker.subscribeSignals(setOf(BackendSignalKeys.SessionGroups), DefaultMqTopicBufferCapacity)
-                .collect { groupsNonceFlow.update { it + 1L } }
-        }
-    }
 
     override fun ensureAdmission() {
         persistenceScope.ensureActive()
@@ -299,15 +275,13 @@ private class TestInMemoryBackendPersistence(
         for (entry in entries) {
             val storage = sessions.storageOrNull(entry.rootAgentId)
             val latest = storage?.latestIndex() ?: -1
-            val cwd = if (latest >= 0) storage?.getSettingsAtOrNull(latest)?.cwd?.toString() else null
+            val cwd = if (latest >= 0) storage?.getSettingsAtOrNull(latest)?.cwd else null
             val envId = entry.environmentId?.trim()?.takeIf(String::isNotEmpty) ?: BuiltInLocalEnvironmentIdValue
             grouped.getOrPut(InMemorySessionGroupKey(envId, cwd)) { mutableListOf() }.add(entry)
         }
-        val nonces = perGroupNonces.value
         return grouped.entries.map { (groupKey, groupEntries) ->
             BackendSessionGroupSummary(
                 cwd = groupKey.cwd,
-                groupNonce = nonces[groupKey] ?: 0L,
                 latestUpdatedAt = groupEntries.mapNotNull { it.lastActivityAt }.maxOrNull(),
                 hasRunning = groupEntries.any { it.running },
                 hasUnarchived = groupEntries.any { !it.archived },
@@ -329,13 +303,12 @@ private class TestInMemoryBackendPersistence(
     ): BackendSessionGroupPage {
         ensureAdmission()
         val normalizedEnv = environmentId.trim().ifEmpty { BuiltInLocalEnvironmentIdValue }
-        val groupKey = InMemorySessionGroupKey(normalizedEnv, cwd)
         val entries = sessions.listEntries(includeArchived = includeArchived).filter { entry ->
             val entryEnv = entry.environmentId?.trim()?.takeIf(String::isNotEmpty) ?: BuiltInLocalEnvironmentIdValue
             if (entryEnv != normalizedEnv) return@filter false
             val storage = sessions.storageOrNull(entry.rootAgentId)
             val latest = storage?.latestIndex() ?: -1
-            val entryCwd = if (latest >= 0) storage?.getSettingsAtOrNull(latest)?.cwd?.toString() else null
+            val entryCwd = if (latest >= 0) storage?.getSettingsAtOrNull(latest)?.cwd else null
             entryCwd == cwd
         }.sortedWith(
             compareByDescending<KodexSessionEntry> { it.lastActivityAt }
@@ -344,38 +317,10 @@ private class TestInMemoryBackendPersistence(
         val shown = if (limit != null && limit >= 0) entries.take(limit) else entries
         val hidden = (entries.size - shown.size).coerceAtLeast(0)
         return BackendSessionGroupPage(
-            groupNonce = perGroupNonces.value[groupKey] ?: 0L,
             entries = shown,
             hiddenCount = hidden,
             environmentId = normalizedEnv,
         )
-    }
-
-    override suspend fun projectNotification(signal: AgentNotificationSignal): Notification? = when (signal) {
-        is AgentNotificationSignal.AskUserCreated -> {
-            val record = sessions.getAgentRecord(signal.agentId) ?: return null
-            if (record.rootAgentId != signal.rootAgentId) return null
-            val storage = sessions.storageOrNull(signal.agentId) ?: return null
-            val latest = storage.latestIndex()
-            if (latest < 0) return null
-            val snapshot = storage.getLastCommitsIn(0..latest, setOf(AgentCommitType.AskUserSnapshot), 1)
-                .singleOrNull()?.commit as? AskUserSnapshot ?: return null
-            snapshot.entries.firstOrNull { it.askId == signal.askId }
-                ?.let { Notification.AskUserCreated(signal.rootAgentId, it, signal.agentId) }
-        }
-        is AgentNotificationSignal.StopAssistantMessage -> {
-            if (signal.commitIndex < 0) return null
-            val record = sessions.getAgentRecord(signal.agentId) ?: return null
-            if (record.rootAgentId != signal.rootAgentId) return null
-            val storage = sessions.storageOrNull(signal.agentId) ?: return null
-            val commit = storage.getCommitExact(
-                signal.commitIndex,
-                setOf(AgentCommitType.AssistantMessageCommentary, AgentCommitType.AssistantMessageFinal),
-            )?.commit as? StableAssistantMessage ?: return null
-            Notification.Stop.AssistantMessage(signal.rootAgentId, commit, signal.agentId)
-        }
-        is AgentNotificationSignal.StopUnhandledError ->
-            Notification.Stop.UnhandledError(signal.rootAgentId, signal.message, signal.agentId)
     }
 
     @OptIn(ExperimentalCoroutinesApi::class)

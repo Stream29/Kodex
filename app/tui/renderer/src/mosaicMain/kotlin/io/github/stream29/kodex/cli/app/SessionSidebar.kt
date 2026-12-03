@@ -81,7 +81,6 @@ public actual fun SessionSidebar(
     side: SessionSidebarSide,
     content: SidebarContent,
     selectedAgent: AgentViewModel?,
-    dropdownState: TuiDropdownState?,
     columns: Int,
     rows: Int,
     onHoverChanged: ((Boolean) -> Unit)?,
@@ -106,7 +105,6 @@ public actual fun SessionSidebar(
             side = side,
             content = content,
             selectedAgent = selectedAgent,
-            dropdownState = dropdownState,
             columns = contentColumns,
             rows = rows,
             onToggleExpanded = onToggleExpanded,
@@ -168,7 +166,6 @@ private fun SessionSidebarContent(
     side: SessionSidebarSide,
     content: SidebarContent,
     selectedAgent: AgentViewModel?,
-    dropdownState: TuiDropdownState?,
     columns: Int,
     rows: Int,
     onToggleExpanded: () -> Unit,
@@ -180,10 +177,10 @@ private fun SessionSidebarContent(
     SessionSidebarContent(
         side, content, selectedAgent,
         MosaicSessionSidebarRenderer(
-            columns, rows, dropdownState,
+            columns, rows,
             onOpenShellSessionMenu = onOpenShellSessionMenu, onShellSessionHoverChanged = onShellSessionHoverChanged,
             onHistoryIndexHoverChanged = onHistoryIndexHoverChanged, onOpenHistoryIndexMenu = onOpenHistoryIndexMenu,
-            showNoAgent = dropdownState == null && selectedAgent == null && content != SidebarContent.None,
+            showNoAgent = selectedAgent == null && content != SidebarContent.None,
         ),
         onToggleExpanded,
     )
@@ -310,110 +307,16 @@ private data class SessionSidebarDragStart(
 
 @Composable
 private fun SessionSidebarHeader(
-    side: SessionSidebarSide,
     label: String,
-    dropdownState: TuiDropdownState?,
     columns: Int,
     onToggleExpanded: () -> Unit,
 ) {
-    if (dropdownState == null) {
-        Row(Modifier.fillMaxWidth().height(1).background(SettingsDialogHeaderBackground)) {
-            EllipsizedText(label, Modifier.weight(1f), color = SettingsDialogForeground)
-            if (columns >= SessionSidebarCollapsedButtonColumns) {
-                TuiButton(label = "—", color = SettingsDialogForeground, onClick = onToggleExpanded)
-            }
-        }
-        return
-    }
-    val collapseButtonColumns = minOf(SessionSidebarCollapsedButtonColumns, columns)
-    val titleColumns = columns - collapseButtonColumns
-    Row(modifier = Modifier.fillMaxWidth().background(SettingsDialogHeaderBackground)) {
-        if (side == SessionSidebarSide.Left) {
-            SessionSidebarDirectionButton(
-                label = side.collapseLabel,
-                columns = collapseButtonColumns,
-                onClick = onToggleExpanded,
-            )
-        }
-        if (titleColumns > 0) {
-            TuiDropdownTrigger(
-                dropdownState = dropdownState,
-                label = label,
-                modifier = Modifier
-                    .width(titleColumns)
-                    .background(SettingsDialogHeaderBackground),
-                color = SettingsDialogForeground,
-            )
-        }
-        if (side == SessionSidebarSide.Right) {
-            SessionSidebarDirectionButton(
-                label = side.collapseLabel,
-                columns = collapseButtonColumns,
-                onClick = onToggleExpanded,
-            )
+    Row(Modifier.fillMaxWidth().height(1).background(SettingsDialogHeaderBackground)) {
+        EllipsizedText(label, Modifier.weight(1f), color = SettingsDialogForeground)
+        if (columns >= SessionSidebarCollapsedButtonColumns) {
+            TuiButton(label = "—", color = SettingsDialogForeground, onClick = onToggleExpanded)
         }
     }
-}
-
-@Composable
-private fun SessionSidebarDirectionButton(
-    label: String,
-    columns: Int,
-    onClick: () -> Unit,
-) {
-    if (columns <= 0) return
-    TuiButton(
-        label = label,
-        modifier = Modifier.width(columns).background(SettingsDialogHeaderBackground),
-        color = SettingsDialogForeground,
-        onClick = onClick,
-    )
-}
-
-@Composable
-public actual fun SessionSidebarExpandButton(
-    side: SessionSidebarSide,
-    onHoverChanged: (Boolean) -> Unit,
-    onExpand: () -> Unit,
-) {
-    TuiButton(
-        label = side.expandLabel,
-        onClick = onExpand,
-        modifier = Modifier
-            .width(SessionSidebarCollapsedButtonColumns)
-            .height(SessionSidebarCollapsedButtonRows)
-            .background(SettingsDialogHeaderBackground)
-            .onPointerHover(
-                onPointerEnter = { onHoverChanged(true) },
-                onPointerExit = { onHoverChanged(false) },
-            ),
-        color = SettingsDialogForeground,
-    )
-}
-
-@Composable
-public actual fun BoxScope.SessionSidebarContentMenu(
-    dropdownState: TuiDropdownState,
-    selected: SidebarContent,
-    onSelect: (SidebarContent) -> Unit,
-) {
-    val scope = this
-    SessionSidebarContentMenuContent(
-        selected, onSelect, object : SidebarContentMenuRenderer {
-            @Composable override fun Menu(
-                options: List<SidebarContent>, selected: SidebarContent, label: (SidebarContent) -> String,
-                onSelect: (SidebarContent) -> Unit,
-            ) {
-                with(scope) {
-                    TuiDropdownMenu(
-                        dropdownState, options, selected, optionLabel = label,
-                        onSelect = { content -> dropdownState.dismiss(); onSelect(content) },
-                        backgroundColor = SettingsDialogHomeBackground,
-                    )
-                }
-            }
-        },
-    )
 }
 
 public actual fun mosaicShellHover(request: ShellSessionInteractionRequest): SidebarShellInteraction =
@@ -611,16 +514,6 @@ internal fun shellSessionSidebarSummary(
     return prefix + visibleContent
 }
 
-public actual fun canExpandSessionSidebar(
-    columns: Int,
-    requestedColumns: Int,
-    oppositeColumns: Int,
-): Boolean =
-    columns.toLong() >=
-        requestedColumns.coerceAtLeast(0).toLong() +
-        oppositeColumns.coerceAtLeast(0) +
-        SessionSidebarMinimumContentColumns
-
 public actual fun clampSessionSidebarResize(
     columns: Int,
     oppositeColumns: Int,
@@ -674,8 +567,6 @@ public actual fun resolveSessionSidebarColumns(
 internal const val SessionSidebarMinimumContentColumns: Int = 1
 private const val SidebarHoverPopupTopRow: Int = 1
 
-private val SessionSidebarSide.collapseLabel: String get() = if (this == SessionSidebarSide.Left) "←" else "→"
-private val SessionSidebarSide.expandLabel: String get() = if (this == SessionSidebarSide.Left) "→" else "←"
 private val SessionSidebarSide.resizeDirection: Int get() = if (this == SessionSidebarSide.Left) 1 else -1
 
 private open class MosaicSidebarShellOrigin(
@@ -696,7 +587,7 @@ private class MosaicSidebarShellRowInteraction(
 }
 
 private class MosaicSessionSidebarRenderer(
-    private val columns: Int, private val rows: Int, private val dropdownState: TuiDropdownState? = null,
+    private val columns: Int, private val rows: Int,
     private val onOpenShellSessionMenu: (ShellSessionMenuRequest) -> Unit = {},
     private val onShellSessionHoverChanged: (ShellSessionInteractionRequest, Boolean) -> Unit = { _, _ -> },
     private val onHistoryIndexHoverChanged: (HistoryIndexInteractionRequest, Boolean) -> Unit = { _, _ -> },
@@ -715,7 +606,7 @@ private class MosaicSessionSidebarRenderer(
         }
     }
     @Composable override fun Header(side: SessionSidebarSide, content: SidebarContent, label: String, onToggleExpanded: () -> Unit) {
-        SessionSidebarHeader(side, label, dropdownState, columns, onToggleExpanded)
+        SessionSidebarHeader(label, columns, onToggleExpanded)
     }
     @Composable override fun Shells(sessions: List<AgentShellSession>, content: (SidebarShellListScope) -> Unit) {
         LazyColumn(Modifier.width(columns).height((rows - 1).coerceAtLeast(0))) { content(MosaicSidebarShellListScope(this)) }

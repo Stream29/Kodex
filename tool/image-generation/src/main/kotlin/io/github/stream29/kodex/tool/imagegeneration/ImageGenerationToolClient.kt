@@ -10,7 +10,10 @@ import io.github.stream29.kodex.openai.OpenAiResponseResultException
 import io.github.stream29.kodex.openai.client.contract.OpenAiClient
 import io.github.stream29.kodex.openai.getOrThrow
 import io.github.stream29.kodex.rpc.models.GeneratedImageArtifact
+import io.github.stream29.kodex.rpc.models.GeneratedImagePayload
 import io.github.stream29.kodex.rpc.models.ImageGenToolArguments
+import io.github.stream29.kodex.rpc.models.MaxMediaPayloadBytes
+import io.github.stream29.kodex.rpc.models.ReferencedImageInput
 import io.github.stream29.kodex.utils.images.PromptImageMode
 import io.github.stream29.kodex.utils.images.PromptImageTransformer
 import io.github.stream29.kodex.utils.images.codec.HostPromptImageTransformer
@@ -36,6 +39,106 @@ public class ImageGenerationToolClient(
     private val transformer: PromptImageTransformer = HostPromptImageTransformer,
     private val model: OpenAiModelId = ImageGenDefaultModel,
 ) {
+    /**
+     * Generates or edits a PNG image purely in memory from client-supplied [arguments],
+     * enforcing the 10 MiB encoded payload budget on both input and output with zero backend disk I/O.
+     */
+    public suspend fun generatePayload(
+        arguments: ImageGenToolArguments,
+    ): GeneratedImagePayload {
+        if (!arguments.referencedImagePaths.isNullOrEmpty()) {
+            throw ImageGenerationToolException(
+                "Backend image generation does not read host filesystem paths; supply inline `referenced_images` from the CLI host.",
+            )
+        }
+        val response = when (val request = inMemoryRequestFor(arguments)) {
+            is ImageToolRequest.Generate -> client.generateImage(request.value)
+            is ImageToolRequest.Edit -> client.editImage(request.value)
+        }
+        val b64Json = try {
+            response.getOrThrow()
+        } catch (failure: OpenAiResponseResultException) {
+            throw ImageGenerationToolException(
+                "image generation failed: ${failure.error.messageText ?: failure.error}",
+            )
+        }.data.firstOrNull()?.b64Json?.trim()
+            ?: throw ImageGenerationToolException("image generation returned no image data")
+
+        if (b64Json.length > MaxMediaPayloadBytes) {
+            throw ImageGenerationToolException(
+                "generated image encoded payload (${b64Json.length} bytes) exceeds 10 MiB limit ($MaxMediaPayloadBytes bytes)",
+            )
+        }
+        return GeneratedImagePayload(
+            base64 = b64Json,
+            mimeType = "image/png",
+        )
+    }
+
+    private fun inMemoryRequestFor(
+        arguments: ImageGenToolArguments,
+    ): ImageToolRequest {
+        if (arguments.prompt.isBlank()) {
+            throw ImageGenerationToolException("`prompt` must not be blank")
+        }
+        val refs = arguments.referencedImages
+        if (refs.size > ImageGenMaxEditImages) {
+            throw ImageGenerationToolException("`referenced_images` must contain at most $ImageGenMaxEditImages images")
+        }
+        return when {
+            refs.isEmpty() && arguments.numLastImagesToInclude == null -> {
+                ImageToolRequest.Generate(
+                    ImageGenerationRequest(
+                        prompt = arguments.prompt,
+                        background = ImageBackground.Auto,
+                        model = model,
+                        n = null,
+                        quality = ImageQuality.Auto,
+                        size = "auto",
+                    ),
+                )
+            }
+            refs.isNotEmpty() && arguments.numLastImagesToInclude == null -> {
+                var totalEncodedBytes = 0L
+                val imageUrls = refs.map { ref ->
+                    val cleaned = ref.base64.trim()
+                    if (cleaned.isEmpty()) {
+                        throw ImageGenerationToolException("`referenced_images` must not contain blank image data")
+                    }
+                    totalEncodedBytes += cleaned.length.toLong()
+                    if (totalEncodedBytes > MaxMediaPayloadBytes.toLong()) {
+                        throw ImageGenerationToolException(
+                            "referenced images encoded payload ($totalEncodedBytes bytes) exceeds 10 MiB limit ($MaxMediaPayloadBytes bytes)",
+                        )
+                    }
+                    val mime = ref.mimeType.trim().ifEmpty { "image/png" }
+                    ImageUrl("data:$mime;base64,$cleaned")
+                }
+                ImageToolRequest.Edit(
+                    ImageEditRequest(
+                        images = imageUrls,
+                        prompt = arguments.prompt,
+                        background = ImageBackground.Auto,
+                        model = model,
+                        n = null,
+                        quality = ImageQuality.Auto,
+                        size = "auto",
+                    ),
+                )
+            }
+            refs.isEmpty() && arguments.numLastImagesToInclude != null -> {
+                val conversationImageCount = requireNotNull(arguments.numLastImagesToInclude)
+                validateConversationImageCount(conversationImageCount)
+                throw ImageGenerationToolException("`num_last_images_to_include` requires conversation history from the agent loop")
+            }
+            else -> {
+                throw ImageGenerationToolException(
+                    "provide only one of `referenced_images` or `num_last_images_to_include`",
+                )
+            }
+        }
+    }
+
     /** Generates an image and writes the decoded PNG under [outputDirectory]. */
     @OptIn(ExperimentalUuidApi::class)
     public suspend fun generateToFile(

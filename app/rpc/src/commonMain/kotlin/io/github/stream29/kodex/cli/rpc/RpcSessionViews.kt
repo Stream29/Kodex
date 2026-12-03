@@ -443,7 +443,7 @@ public actual class RpcSessionView internal constructor(
 
     actual override suspend fun rename(name: String): Unit = currentAgent().rename(name.trim())
     actual override suspend fun updateModel(model: OpenAiModelId): Unit = currentAgent().updateModel(model)
-    actual override suspend fun updateWorkingDirectory(workingDirectory: Path): Unit =
+    actual override suspend fun updateWorkingDirectory(workingDirectory: String): Unit =
         currentAgent().updateWorkingDirectory(workingDirectory)
     actual override suspend fun updateReasoningEffort(reasoningEffort: ReasoningEffort): Unit =
         currentAgent().updateReasoningEffort(reasoningEffort)

@@ -18,7 +18,6 @@ import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.openai.ModelInfo
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.io.files.Path
 
 public expect class DefaultNewSessionViewModelFactory(
     createDraft: (NewSessionViewModelArguments, CoroutineScope) -> NewSessionDraftPort,
@@ -45,8 +44,8 @@ public interface NewSessionDraftPort : AutoCloseable {
         select: (KodexNewSessionSettings) -> F,
         replace: (KodexNewSessionSettings) -> KodexNewSessionSettings,
     )
-    public fun updateWorkingDirectory(path: Path)
-    public fun updateEnvironmentAndDirectory(environmentId: String, path: Path) {
+    public fun updateWorkingDirectory(path: String)
+    public fun updateEnvironmentAndDirectory(environmentId: String, path: String) {
         updateWorkingDirectory(path)
     }
     public suspend fun selectEnvironment(environmentId: String): Unit = Unit

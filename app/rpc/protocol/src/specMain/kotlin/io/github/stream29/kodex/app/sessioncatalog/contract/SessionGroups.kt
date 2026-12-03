@@ -7,7 +7,6 @@ import kotlin.time.Instant
 @Serializable
 public data class SessionGroupSummary(
     public val cwd: String?,
-    public val groupNonce: Long,
     public val latestUpdatedAt: Instant?,
     public val hasRunning: Boolean,
     public val hasUnarchived: Boolean,
@@ -17,7 +16,6 @@ public data class SessionGroupSummary(
 @Serializable
 public data class SessionGroupPage(
     public val cwd: String?,
-    public val groupNonce: Long,
     public val entries: List<SessionCatalogEntry>,
     /** Number of matching entries omitted by the requested limit. */
     public val hiddenCount: Int,

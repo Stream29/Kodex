@@ -21,10 +21,15 @@ import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import kotlinx.io.files.Path
+
+private data class DirectoryPickerRequestStamp(
+    val environmentId: String,
+    val revision: Long,
+    val owner: DirectoryPickerViewModelImpl,
+)
 
 internal class DirectoryPickerViewModelImpl(
-    initialDirectory: Path,
+    initialDirectory: String,
     private val dependencies: DirectoryPickerDependencies,
     parentScope: CoroutineScope,
     override val environmentId: String = "local",
@@ -41,7 +46,7 @@ internal class DirectoryPickerViewModelImpl(
         ),
     )
     private val effectChannel = Channel<DirectoryPickerEffect>(Channel.BUFFERED)
-    private val confirmingRequestId = MutableStateFlow<Long?>(null)
+    private val confirmingRequestStamp = MutableStateFlow<DirectoryPickerRequestStamp?>(null)
 
     override val state: StateFlow<DirectoryPickerState> = mutableState.asStateFlow()
     override val effects: Flow<DirectoryPickerEffect> = effectChannel.receiveAsFlow()
@@ -50,7 +55,10 @@ internal class DirectoryPickerViewModelImpl(
         launchLoad(checkNotNull(mutableState.value.loadState as? DirectoryPickerLoadState.Loading))
     }
 
-    override fun navigateTo(directory: Path) {
+    private fun stampFor(revision: Long): DirectoryPickerRequestStamp =
+        DirectoryPickerRequestStamp(environmentId = environmentId, revision = revision, owner = this)
+
+    override fun navigateTo(directory: String) {
         request(
             directory = directory,
             expectedRequestId = null,
@@ -92,17 +100,18 @@ internal class DirectoryPickerViewModelImpl(
     override fun confirm() {
         if (!scope.isActive) return
         val current = mutableState.value.loadState
+        val stamp = stampFor(current.requestId)
         while (scope.isActive) {
-            val confirming = confirmingRequestId.value
-            if (confirming == current.requestId) return
-            if (confirmingRequestId.compareAndSet(confirming, current.requestId)) break
+            val confirming = confirmingRequestStamp.value
+            if (confirming == stamp) return
+            if (confirmingRequestStamp.compareAndSet(confirming, stamp)) break
         }
         if (!scope.isActive) return
         scope.launch {
             try {
                 when (val validated = browser.validate(current.requestedDirectory)) {
                     is DirectoryPickerValidationResult.Success -> {
-                        if (mutableState.value.loadState.requestId == current.requestId) {
+                        if (scope.isActive && stampFor(mutableState.value.loadState.requestId) == stamp) {
                             effectChannel.trySend(
                                 DirectoryPickerEffect.DirectorySelected(validated.directory),
                             )
@@ -110,7 +119,7 @@ internal class DirectoryPickerViewModelImpl(
                     }
 
                     is DirectoryPickerValidationResult.Failure -> mutableState.update { latest ->
-                        if (latest.loadState.requestId != current.requestId) latest
+                        if (!scope.isActive || stampFor(latest.loadState.requestId) != stamp) latest
                         else latest.copy(
                             loadState = DirectoryPickerLoadState.Failed(
                                 requestId = current.requestId,
@@ -122,7 +131,7 @@ internal class DirectoryPickerViewModelImpl(
                     }
                 }
             } finally {
-                confirmingRequestId.compareAndSet(current.requestId, null)
+                confirmingRequestStamp.compareAndSet(stamp, null)
             }
         }
     }
@@ -133,7 +142,7 @@ internal class DirectoryPickerViewModelImpl(
     }
 
     private fun request(
-        directory: Path,
+        directory: String,
         expectedRequestId: Long?,
         clearFilter: Boolean,
     ) {
@@ -159,6 +168,7 @@ internal class DirectoryPickerViewModelImpl(
     }
 
     private fun launchLoad(request: DirectoryPickerLoadState.Loading) {
+        val stamp = stampFor(request.requestId)
         scope.launch {
             val completed = when (val result = browser.load(request.requestedDirectory)) {
                 is DirectoryPickerLoadResult.Success ->
@@ -180,7 +190,7 @@ internal class DirectoryPickerViewModelImpl(
                     )
             }
             mutableState.update { current ->
-                if (current.loadState.requestId == request.requestId) {
+                if (scope.isActive && stampFor(current.loadState.requestId) == stamp) {
                     current.copy(loadState = completed)
                 } else {
                     current
@@ -195,7 +205,7 @@ internal class DirectoryPickerViewModelImpl(
 }
 
 public actual fun createDirectoryPickerViewModel(
-    initialDirectory: Path,
+    initialDirectory: String,
     dependencies: DirectoryPickerDependencies,
     ownerScope: CoroutineScope,
     environmentId: String,

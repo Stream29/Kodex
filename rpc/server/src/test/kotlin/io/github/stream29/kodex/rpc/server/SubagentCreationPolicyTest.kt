@@ -23,12 +23,14 @@ val subagentCreationPolicyTest by testSuite {
         val parent = KodexAgentSettings(OpenAiModelId("parent"), subagentCreationMode = SubagentCreationMode.Reject)
         assertEquals(SubagentCreationDecision.Rejected.CreationRejected, decideSubagentCreation(
             parent, null, null, "not an absolute directory",
-        ) { error("No model catalog lookup for rejected policy") })
+            models = { error("No model catalog lookup for rejected policy") },
+            resolveDirectory = { _, _ -> error("No directory lookup for rejected policy") },
+        ))
     }
 
     test("one snapshot provides defaults and explicit overrides do not copy history or run identity") {
-        val parentDirectory = SystemCoroutineFileSystem.resolve(Path("."))
-        val childDirectory = SystemCoroutineFileSystem.resolve(SystemTemporaryDirectory)
+        val parentDirectory = SystemCoroutineFileSystem.resolve(Path(".")).toString()
+        val childDirectory = SystemCoroutineFileSystem.resolve(SystemTemporaryDirectory).toString()
         val parent = KodexAgentSettings(
             model = OpenAiModelId("default-model"),
             reasoning = Reasoning(ReasoningEffort.High),
@@ -42,7 +44,7 @@ val subagentCreationPolicyTest by testSuite {
             sessionId = "parent-provider-session",
         )
         val effective = assertIs<SubagentCreationDecision.Allowed>(
-            decideSubagentCreation(parent, null, null, null) { emptyList() },
+            decideSubagentCreation(parent, null, null, null, models = { emptyList() }, resolveDirectory = ::resolveSpawnDirectory),
         ).settings
         assertEquals(parent.model, effective.model)
         assertEquals(parent.reasoning.effort, effective.reasoning.effort)
@@ -64,14 +66,14 @@ val subagentCreationPolicyTest by testSuite {
             serviceTiers = listOf(ModelServiceTier(checkNotNull(parent.serviceTier.requestValue), "Fast", "Fast routing")),
         ))
         val overridden = assertIs<SubagentCreationDecision.Allowed>(
-            decideSubagentCreation(parent, overriddenModel, ReasoningEffort.Medium, childDirectory.toString()) { catalog },
+            decideSubagentCreation(parent, overriddenModel, ReasoningEffort.Medium, childDirectory, models = { catalog }, resolveDirectory = ::resolveSpawnDirectory),
         ).settings
         assertEquals(effective.copy(model = overriddenModel, reasoning = Reasoning(ReasoningEffort.Medium), cwd = childDirectory), overridden)
         assertEquals(ReasoningEffort.High, parent.reasoning.effort)
     }
 
     test("invalid directory, model, effort and service tier are rejected before creation") {
-        val cwd = SystemCoroutineFileSystem.resolve(SystemTemporaryDirectory)
+        val cwd = SystemCoroutineFileSystem.resolve(SystemTemporaryDirectory).toString()
         val known = OpenAiModelId("known")
         val parent = KodexAgentSettings(known, cwd = cwd)
         val catalog = listOf(ModelInfo(
@@ -79,14 +81,14 @@ val subagentCreationPolicyTest by testSuite {
             supportedReasoningLevels = listOf(ReasoningEffortPreset(ReasoningEffort.Medium, "Medium")),
         ))
         assertEquals(SubagentCreationDecision.Rejected.InvalidDirectory,
-            decideSubagentCreation(parent, null, null, "relative") { catalog })
+            decideSubagentCreation(parent, null, null, "relative", models = { catalog }, resolveDirectory = ::resolveSpawnDirectory))
         assertEquals(SubagentCreationDecision.Rejected.InvalidDirectory,
-            decideSubagentCreation(parent, null, null, "\u0000") { catalog })
+            decideSubagentCreation(parent, null, null, "\u0000", models = { catalog }, resolveDirectory = ::resolveSpawnDirectory))
         assertEquals(SubagentCreationDecision.Rejected.InvalidConfiguration,
-            decideSubagentCreation(parent, OpenAiModelId("missing"), null, null) { catalog })
+            decideSubagentCreation(parent, OpenAiModelId("missing"), null, null, models = { catalog }, resolveDirectory = ::resolveSpawnDirectory))
         assertEquals(SubagentCreationDecision.Rejected.InvalidConfiguration,
-            decideSubagentCreation(parent, known, ReasoningEffort.High, null) { catalog })
+            decideSubagentCreation(parent, known, ReasoningEffort.High, null, models = { catalog }, resolveDirectory = ::resolveSpawnDirectory))
         assertEquals(SubagentCreationDecision.Rejected.InvalidConfiguration,
-            decideSubagentCreation(parent.copy(serviceTier = ServiceTier.Ultrafast), known, null, null) { catalog })
+            decideSubagentCreation(parent.copy(serviceTier = ServiceTier.Ultrafast), known, null, null, models = { catalog }, resolveDirectory = ::resolveSpawnDirectory))
     }
 }

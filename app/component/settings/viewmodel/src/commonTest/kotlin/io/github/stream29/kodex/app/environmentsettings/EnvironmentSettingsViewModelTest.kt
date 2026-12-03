@@ -30,7 +30,7 @@ val environmentSettingsViewModelTest by testSuite {
                 displayName = "Mac Studio",
                 osPlatform = OsPlatform.Macos,
                 hostname = "studio.local",
-                capabilities = EnvironmentCapabilities(emptySet()),
+                capabilities = EnvironmentCapabilities(),
                 status = EnvironmentStatus.Online,
             )
             val remoteRevoked = EnvironmentDescriptor(
@@ -38,7 +38,7 @@ val environmentSettingsViewModelTest by testSuite {
                 displayName = "Old Laptop",
                 osPlatform = OsPlatform.Linux,
                 hostname = "old.local",
-                capabilities = EnvironmentCapabilities(emptySet()),
+                capabilities = EnvironmentCapabilities(),
                 status = EnvironmentStatus.Revoked,
             )
             val local = createBuiltInLocalEnvironmentDescriptor(OsPlatform.Linux, "workstation")
@@ -63,7 +63,7 @@ val environmentSettingsViewModelTest by testSuite {
                 displayName = "Remote Worker",
                 osPlatform = OsPlatform.Linux,
                 hostname = "worker-1",
-                capabilities = EnvironmentCapabilities(emptySet()),
+                capabilities = EnvironmentCapabilities(),
                 status = EnvironmentStatus.Online,
             )
             val alreadyRevoked = EnvironmentDescriptor(
@@ -71,7 +71,7 @@ val environmentSettingsViewModelTest by testSuite {
                 displayName = "Revoked Worker",
                 osPlatform = OsPlatform.Windows,
                 hostname = "win-old",
-                capabilities = EnvironmentCapabilities(emptySet()),
+                capabilities = EnvironmentCapabilities(),
                 status = EnvironmentStatus.Revoked,
             )
             val gate = CompletableDeferred<Boolean>()
@@ -121,7 +121,7 @@ val environmentSettingsViewModelTest by testSuite {
                 displayName = "Failing Env",
                 osPlatform = OsPlatform.Linux,
                 hostname = "fail.local",
-                capabilities = EnvironmentCapabilities(emptySet()),
+                capabilities = EnvironmentCapabilities(),
                 status = EnvironmentStatus.Offline,
             )
             val expectedError = IllegalStateException("backend revoke failed")

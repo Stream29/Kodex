@@ -60,12 +60,12 @@ val rpcPathAdaptersTest by testSuite {
                 }
             }
             val browser = RpcDirectoryPickerBrowser(rpc, "C:\\captured-launch-not-browser-cwd")
-            val validated = assertIs<DirectoryPickerValidationResult.Success>(browser.validate(Path(spelling)))
-            assertEquals(spelling, validated.directory.toString())
-            val listing = assertIs<DirectoryPickerLoadResult.Success>(browser.load(Path(spelling))).listing
-            assertEquals(spelling, listing.directory.toString())
-            assertEquals(parent, listing.parentDirectory.toString())
-            assertEquals(listOf(child), listing.children.map { it.toString() })
+            val validated = assertIs<DirectoryPickerValidationResult.Success>(browser.validate(spelling))
+            assertEquals(spelling, validated.directory)
+            val listing = assertIs<DirectoryPickerLoadResult.Success>(browser.load(spelling)).listing
+            assertEquals(spelling, listing.directory)
+            assertEquals(parent, listing.parentDirectory)
+            assertEquals(listOf(child), listing.children)
             assertEquals("backend DISPLAY 名称", listing.childNames.getValue(listing.children.single()))
             assertEquals(List(2) { DirectoryQuery(spelling, "C:\\captured-launch-not-browser-cwd", "local") }, requests)
         }
@@ -80,6 +80,7 @@ val rpcPathAdaptersTest by testSuite {
             "/Users/alice/trailing/",
             "/Users/alice/projects",
             "\\\\server\\share\\folder\\",
+            "//server/share/folder",
         )
         val rpc = pathTestRpc { call ->
             val query = call.parameters.single() as DirectoryQuery
@@ -100,17 +101,17 @@ val rpcPathAdaptersTest by testSuite {
                 launchBaseDirectory = "/local/cli/cwd-must-not-leak-to-remote",
                 environmentId = "remote-win",
             )
-            val loaded = assertIs<DirectoryPickerLoadResult.Success>(browser.load(Path("~"))).listing
+            val loaded = assertIs<DirectoryPickerLoadResult.Success>(browser.load("~")).listing
             assertEquals(DirectoryQuery("~", "", "remote-win"), requests.single())
             assertEquals(crossOsFixtures.size, loaded.children.size)
 
-            // Every cross-OS child carrier must round-trip its exact remote spelling without UnrepresentableBackendPath!
+            // Every cross-OS child spelling round-trips verbatim without host Path normalization!
             for ((index, childCarrier) in loaded.children.withIndex()) {
                 val expectedRemoteSpelling = crossOsFixtures[index]
                 requests.clear()
                 val validated = assertIs<DirectoryPickerValidationResult.Success>(browser.validate(childCarrier))
                 assertEquals(DirectoryQuery(expectedRemoteSpelling, "", "remote-win"), requests.single())
-                assertEquals(childCarrier, validated.directory)
+                assertEquals(expectedRemoteSpelling, validated.directory)
             }
         }
     }
@@ -123,27 +124,22 @@ val rpcPathAdaptersTest by testSuite {
             )
         }
         val listing = assertIs<DirectoryPickerLoadResult.Success>(
-            RpcDirectoryPickerBrowser(rpc, "captured-base").load(Path("opaque-request")),
+            RpcDirectoryPickerBrowser(rpc, "captured-base").load("opaque-request"),
         ).listing
-        assertEquals(listOf("z-token", "a-token"), listing.children.map { it.toString() })
-        assertEquals("backend-parent-token", listing.parentDirectory.toString())
+        assertEquals(listOf("z-token", "a-token"), listing.children)
+        assertEquals("backend-parent-token", listing.parentDirectory)
     }
 
-    test("lossy platform Path carriers fail safely instead of delivering changed backend spelling") {
-        for (spelling in listOf("C:/", "/fixture/trailing/")) {
+    test("opaque string paths preserve trailing separators and UNC roots verbatim") {
+        for (spelling in listOf("C:/", "/fixture/trailing/", "//server/share/repo", "\\\\server\\share\\folder\\")) {
             val rpc = pathTestRpc { call ->
                 if (call.callableName == "validateDirectory") DirectoryValidationResult.Directory(spelling)
                 else DirectoryListResult.Directories("/fixture", null, listOf(BackendChildDirectory(spelling, "root")))
             }
             val browser = RpcDirectoryPickerBrowser(rpc, "/launch")
-            if (Path(spelling).toString() != spelling) {
-                assertIs<DirectoryPickerValidationResult.Failure>(browser.validate(Path("/request")))
-                assertIs<DirectoryPickerLoadResult.Failure>(browser.load(Path("/request")))
-            } else {
-                assertEquals(spelling, assertIs<DirectoryPickerValidationResult.Success>(
-                    browser.validate(Path("/request")),
-                ).directory.toString())
-            }
+            assertEquals(spelling, assertIs<DirectoryPickerValidationResult.Success>(browser.validate("/request")).directory)
+            val listing = assertIs<DirectoryPickerLoadResult.Success>(browser.load("/request")).listing
+            assertEquals(listOf(spelling), listing.children)
         }
     }
 
@@ -156,14 +152,14 @@ val rpcPathAdaptersTest by testSuite {
                 else DirectoryListResult.Failure(reason, "parent-token")
             }
             val browser = RpcDirectoryPickerBrowser(rpc, "/captured")
-            val validation = assertIs<DirectoryPickerValidationResult.Failure>(browser.validate(Path("requested")))
-            val listing = assertIs<DirectoryPickerLoadResult.Failure>(browser.load(Path("requested")))
+            val validation = assertIs<DirectoryPickerValidationResult.Failure>(browser.validate("requested"))
+            val listing = assertIs<DirectoryPickerLoadResult.Failure>(browser.load("requested"))
             assertEquals(listOf("validateDirectory", "listDirectories"), calls)
-            assertEquals("parent-token", validation.parentDirectory.toString())
+            assertEquals("parent-token", validation.parentDirectory)
             assertEquals(validation.failure, listing.failure)
             when (reason) {
                 DirectoryQueryFailure.NotDirectory ->
-                    assertEquals(Path("requested"), assertIs<DirectoryPickerFailure.NotDirectory>(validation.failure).directory)
+                    assertEquals("requested", assertIs<DirectoryPickerFailure.NotDirectory>(validation.failure).directory)
                 DirectoryQueryFailure.HomeDirectoryUnavailable ->
                     assertSame(DirectoryPickerFailure.HomeDirectoryUnavailable, validation.failure)
                 else -> assertIs<DirectoryPickerFailure.FileSystem>(validation.failure)
@@ -177,8 +173,8 @@ val rpcPathAdaptersTest by testSuite {
             val browser = RpcDirectoryPickerBrowser(rpc, "/captured")
             val policy = RpcContextSourcePathPolicy(rpc, "/captured")
             for (operation in listOf<suspend () -> Any>(
-                { browser.validate(Path("/requested")) },
-                { browser.load(Path("/requested")) },
+                { browser.validate("/requested") },
+                { browser.load("/requested") },
                 { policy.evaluate("~", emptyList()) },
             )) {
                 val actual = when (failure) {
@@ -237,7 +233,7 @@ val rpcPathAdaptersTest by testSuite {
                 }
             }
             val browser = RpcDirectoryPickerBrowser(rpc, "/captured-launch")
-            val picker = createDirectoryPickerViewModel(Path("/a"), object : DirectoryPickerDependencies {
+            val picker = createDirectoryPickerViewModel("/a", object : DirectoryPickerDependencies {
                 override val browser = browser
             }, this)
             val effects = mutableListOf<DirectoryPickerEffect>()
@@ -248,7 +244,7 @@ val rpcPathAdaptersTest by testSuite {
                 runCurrent()
                 assertTrue("validateDirectory:/a" in calls)
                 assertFalse(listA.isCompleted)
-                picker.navigateTo(Path("/b"))
+                picker.navigateTo("/b")
                 runCurrent()
                 listB.complete(DirectoryListResult.Directories("/b", "/server-parent", emptyList()))
                 runCurrent()
@@ -257,14 +253,14 @@ val rpcPathAdaptersTest by testSuite {
                 runCurrent()
                 assertEquals("/b", assertIs<DirectoryPickerLoadState.Ready>(
                     picker.state.value.loadState,
-                ).directory.toString())
+                ).directory)
                 assertTrue(effects.isEmpty())
                 picker.confirm()
                 runCurrent()
                 validateB.complete(DirectoryValidationResult.Directory("/confirmed-b"))
                 runCurrent()
                 assertEquals<List<DirectoryPickerEffect>>(
-                    listOf(DirectoryPickerEffect.DirectorySelected(Path("/confirmed-b"))), effects,
+                    listOf(DirectoryPickerEffect.DirectorySelected("/confirmed-b")), effects,
                 )
             } finally {
                 picker.close()
@@ -287,7 +283,7 @@ val rpcPathAdaptersTest by testSuite {
                 }
             }
             val browser = RpcDirectoryPickerBrowser(rpc, "/captured")
-            val picker = createDirectoryPickerViewModel(Path("/a"), object : DirectoryPickerDependencies {
+            val picker = createDirectoryPickerViewModel("/a", object : DirectoryPickerDependencies {
                 override val browser = browser
             }, this)
             val effects = mutableListOf<DirectoryPickerEffect>()
@@ -318,7 +314,7 @@ val rpcPathAdaptersTest by testSuite {
                 }
             }
             val browser = RpcDirectoryPickerBrowser(rpc, "/captured")
-            val picker = createDirectoryPickerViewModel(Path("/requested"), object : DirectoryPickerDependencies {
+            val picker = createDirectoryPickerViewModel("/requested", object : DirectoryPickerDependencies {
                 override val browser = browser
             }, this)
             val effects = mutableListOf<DirectoryPickerEffect>()
@@ -331,7 +327,7 @@ val rpcPathAdaptersTest by testSuite {
                 runCurrent()
                 assertEquals(listOf("listDirectories", "validateDirectory"), calls)
                 assertEquals<List<DirectoryPickerEffect>>(
-                    listOf(DirectoryPickerEffect.DirectorySelected(Path("/confirmed"))), effects,
+                    listOf(DirectoryPickerEffect.DirectorySelected("/confirmed")), effects,
                 )
             } finally {
                 picker.close()

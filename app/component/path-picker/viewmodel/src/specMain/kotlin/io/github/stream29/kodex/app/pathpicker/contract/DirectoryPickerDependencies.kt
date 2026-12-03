@@ -1,7 +1,6 @@
 package io.github.stream29.kodex.app.pathpicker.contract
 
 import kotlinx.coroutines.CancellationException
-import kotlinx.io.files.Path
 
 /**
  * External capabilities required by a directory-picker ViewModel.
@@ -36,7 +35,7 @@ public interface DirectoryPickerBrowser {
      * @throws CancellationException when the operation or owner scope is cancelled.
      * @throws Error if the filesystem raises a non-recoverable error.
      */
-    public suspend fun validate(directory: Path): DirectoryPickerValidationResult
+    public suspend fun validate(directory: String): DirectoryPickerValidationResult
 
     /**
      * Validates, resolves, and lists the direct child directories.
@@ -47,7 +46,7 @@ public interface DirectoryPickerBrowser {
      * @throws CancellationException when the operation or owner scope is cancelled.
      * @throws Error if the filesystem raises a non-recoverable error.
      */
-    public suspend fun load(directory: Path): DirectoryPickerLoadResult
+    public suspend fun load(directory: String): DirectoryPickerLoadResult
 }
 
 /**
@@ -56,10 +55,10 @@ public interface DirectoryPickerBrowser {
  * own operating system's path rules.
  */
 public data class DirectoryPickerListing(
-    public val directory: Path,
-    public val children: List<Path>,
-    public val parentDirectory: Path?,
-    public val childNames: Map<Path, String>,
+    public val directory: String,
+    public val children: List<String>,
+    public val parentDirectory: String?,
+    public val childNames: Map<String, String>,
 ) {
     init {
         require(childNames.keys == children.toSet()) { "Every listed child must have exactly one display name." }
@@ -75,19 +74,19 @@ public sealed interface DirectoryPickerLoadResult {
     public data class Failure(
         public val failure: DirectoryPickerFailure,
         /** Parent of the requested directory, or null when unavailable. */
-        public val parentDirectory: Path? = null,
+        public val parentDirectory: String? = null,
     ) : DirectoryPickerLoadResult
 }
 
 /** Result of validating a directory for confirmation. */
 public sealed interface DirectoryPickerValidationResult {
     public data class Success(
-        public val directory: Path,
+        public val directory: String,
     ) : DirectoryPickerValidationResult
 
     public data class Failure(
         public val failure: DirectoryPickerFailure,
         /** Parent of the requested directory, or null when unavailable. */
-        public val parentDirectory: Path? = null,
+        public val parentDirectory: String? = null,
     ) : DirectoryPickerValidationResult
 }

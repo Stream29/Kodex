@@ -4,6 +4,8 @@ package io.github.stream29.kodex.rpc.server
 
 import io.github.stream29.kodex.agentcontext.contract.ContextPathEvaluation
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRecord
+import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
+import io.github.stream29.kodex.agentschedule.contract.nextCronTriggerAt
 import io.github.stream29.kodex.agentsession.contract.KodexSessionEntry
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionCatalogEntry
@@ -38,12 +40,10 @@ import kotlinx.io.files.Path
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
-import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
-import kotlin.io.encoding.Base64
 import kotlin.time.Clock
+import kotlin.time.Duration.Companion.seconds
 import kotlin.time.Instant
-import kotlin.uuid.Uuid
 
 /** Complete frozen GlobalRpc, delegating to the same owned backend graph. */
 internal class BackendGlobalRpc(
@@ -54,6 +54,7 @@ internal class BackendGlobalRpc(
     private val sessions: BackendSessionManagement,
     private val persistence: BackendPersistence,
     private val home: Path? = null,
+    private val clock: Clock = Clock.System,
 ) : GlobalRpc {
     private val operations: CoroutineScope = scope.supervisorChildScope()
     private val paths by lazy {
@@ -145,8 +146,10 @@ internal class BackendGlobalRpc(
     override suspend fun removeAuthentication(source: KodexAuthSource): Unit =
         inBackend { effects.removeAuthentication(source) }
 
-    override suspend fun getMcpServers(): List<McpManagedServerState> = observation { settings.mcpServers.value }
-    override fun getMcpServersFlow(): Flow<List<McpManagedServerState>> = observation { settings.mcpServers }
+    override suspend fun getMcpServers(): List<McpManagedServerState> = observation { settings.projectedMcpServers() }
+    override fun getMcpServersFlow(): Flow<List<McpManagedServerState>> = observation { settings.projectedMcpServersFlow }
+    override suspend fun setMcpServerEnabled(serverName: String, enabled: Boolean): McpManagedServerState =
+        inBackend { settings.setMcpServerEnabled(serverName, enabled) }
     override suspend fun reconnectMcpServer(serverName: String): Unit =
         inBackend { settings.reconnectMcpServer(serverName) }
 
@@ -190,7 +193,6 @@ internal class BackendGlobalRpc(
         return persistence.listSessionGroups().map {
             SessionGroupSummary(
                 cwd = it.cwd,
-                groupNonce = it.groupNonce,
                 latestUpdatedAt = it.latestUpdatedAt,
                 hasRunning = it.hasRunning,
                 hasUnarchived = it.hasUnarchived,
@@ -216,14 +218,13 @@ internal class BackendGlobalRpc(
         val page = persistence.listSessionsInGroup(cwd, includeArchived, limit, normalizedEnv)
         return SessionGroupPage(
             cwd = cwd,
-            groupNonce = page.groupNonce,
             entries = page.entries.map { it.toCatalogEntry() },
             hiddenCount = page.hiddenCount,
             environmentId = normalizedEnv,
         )
     }
 
-    override suspend fun createSession(cwd: Path, environmentId: String): AgentId =
+    override suspend fun createSession(cwd: String, environmentId: String): AgentId =
         sessions.createSession(cwd, environmentId)
 
     override suspend fun spawnSession(request: SessionSpawnRequest): SessionSpawnResult =
@@ -242,17 +243,22 @@ internal class BackendGlobalRpc(
 
     override suspend fun createSchedule(
         agentId: AgentId,
-        triggerAt: Instant,
-        cron: String?,
+        trigger: ScheduleTriggerSpec,
         description: String,
     ): ScheduleRecord = inBackend {
         sessions.withPersistedAgent(agentId) {
+            val now = clock.now()
+            val (triggerAt, cron) = when (trigger) {
+                is ScheduleTriggerSpec.At -> trigger.triggerAt to null
+                is ScheduleTriggerSpec.DelaySeconds -> (now + trigger.seconds.seconds) to null
+                is ScheduleTriggerSpec.Cron -> nextCronTriggerAt(trigger.expression, now) to trigger.expression
+            }
             persistence.scheduleRepository.create(
                 agentId = agentId,
                 triggerAt = triggerAt,
                 cron = cron,
                 description = description,
-                createdAt = Clock.System.now(),
+                createdAt = now,
             )
         }
     }
@@ -293,8 +299,8 @@ internal class BackendGlobalRpc(
         val tool = client.listTools().firstOrNull { it.toolName == toolName }
             ?: throw IllegalArgumentException("MCP server '$serverName' has no tool named '$toolName'.")
         val raw = tool.call(arguments)
-        val mediaRoot = home ?: settings.contextSettings.value.kodexHome
-        raw.materializeImageBlocks(mediaRoot = mediaRoot, serverName = serverName)
+        raw.validateImagePayloadBudget()
+        raw
     }
 
     override suspend fun isRootAgent(agentId: AgentId): Boolean = sessions.isRootAgent(agentId)
@@ -321,86 +327,14 @@ internal fun KodexSessionEntry.toCatalogEntry(): SessionCatalogEntry = SessionCa
     environmentId = environmentId,
 )
 
-private suspend fun CallToolResult.materializeImageBlocks(
-    mediaRoot: Path,
-    serverName: String,
-): CallToolResult {
-    val rewritten = content.map { block ->
-        block.materializeImageBlockIfPresent(mediaRoot = mediaRoot, serverName = serverName)
-    }
-    return if (rewritten == content) this else copy(content = rewritten)
-}
-
-private suspend fun JsonElement.materializeImageBlockIfPresent(
-    mediaRoot: Path,
-    serverName: String,
-): JsonElement {
-    val obj = this as? JsonObject ?: return this
-    val type = (obj["type"] as? JsonPrimitive)?.contentOrNull
-    if (type != "image") return this
-    val rawData = (obj["data"] as? JsonPrimitive)?.contentOrNull ?: return this
-    val payload = if (rawData.startsWith("data:", ignoreCase = true)) {
-        rawData.substringAfter(',', "")
-    } else {
-        rawData
-    }
-    val bytes = runCatching { Base64.Mime.decode(payload.trim()) }.getOrNull() ?: return this
-    val declaredMime = (obj["mimeType"] as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf(String::isNotEmpty)
-    val resolvedMime = declaredMime ?: sniffImageMimeType(bytes)
-    val ext = when (resolvedMime?.lowercase()) {
-        "image/png" -> "png"
-        "image/jpeg", "image/jpg" -> "jpg"
-        "image/gif" -> "gif"
-        "image/webp" -> "webp"
-        else -> "bin"
-    }
-    val directory = Path(mediaRoot, "media", "mcp", serverName.toSafeSegment())
-    SystemCoroutineFileSystem.createDirectories(directory)
-    val savedPath = Path(directory, "${Uuid.generateV7()}.$ext")
-    SystemCoroutineFileSystem.writeBytes(savedPath, bytes)
-    return buildJsonObject {
-        put("type", JsonPrimitive("image_file"))
-        put("path", JsonPrimitive(savedPath.toString()))
-        if (resolvedMime != null) {
-            put("mimeType", JsonPrimitive(resolvedMime))
+private fun CallToolResult.validateImagePayloadBudget() {
+    for (block in content) {
+        val obj = block as? JsonObject ?: continue
+        val type = (obj["type"] as? JsonPrimitive)?.contentOrNull
+        if (type != "image") continue
+        val rawData = (obj["data"] as? JsonPrimitive)?.contentOrNull ?: continue
+        require(rawData.length <= MaxMediaPayloadBytes) {
+            "MCP tool image encoded payload (${rawData.length} bytes) exceeds 10 MiB limit ($MaxMediaPayloadBytes bytes)."
         }
-        obj["annotations"]?.let { put("annotations", it) }
-        obj["_meta"]?.let { put("_meta", it) }
     }
 }
-
-private fun sniffImageMimeType(bytes: ByteArray): String? = when {
-    bytes.size >= 8 &&
-        bytes[0] == 0x89.toByte() &&
-        bytes[1] == 0x50.toByte() &&
-        bytes[2] == 0x4E.toByte() &&
-        bytes[3] == 0x47.toByte() -> "image/png"
-
-    bytes.size >= 3 &&
-        bytes[0] == 0xFF.toByte() &&
-        bytes[1] == 0xD8.toByte() &&
-        bytes[2] == 0xFF.toByte() -> "image/jpeg"
-
-    bytes.size >= 6 &&
-        bytes[0] == 0x47.toByte() &&
-        bytes[1] == 0x49.toByte() &&
-        bytes[2] == 0x46.toByte() &&
-        bytes[3] == 0x38.toByte() -> "image/gif"
-
-    bytes.size >= 12 &&
-        bytes[0] == 0x52.toByte() &&
-        bytes[1] == 0x49.toByte() &&
-        bytes[2] == 0x46.toByte() &&
-        bytes[3] == 0x46.toByte() &&
-        bytes[8] == 0x57.toByte() &&
-        bytes[9] == 0x45.toByte() &&
-        bytes[10] == 0x42.toByte() &&
-        bytes[11] == 0x50.toByte() -> "image/webp"
-
-    else -> null
-}
-
-private fun String.toSafeSegment(): String =
-    map { ch ->
-        if (ch.isLetterOrDigit() && ch.code < 128 || ch == '-' || ch == '_') ch else '_'
-    }.joinToString("").ifEmpty { "mcp" }

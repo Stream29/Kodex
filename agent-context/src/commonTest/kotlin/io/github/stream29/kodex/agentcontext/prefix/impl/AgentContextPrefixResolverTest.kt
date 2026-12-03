@@ -39,8 +39,8 @@ val agentContextPrefixResolverTest by testSuite {
             SystemCoroutineFileSystem.writeString(Path(agentsHome, "AGENTS.md"), "user rules")
             SystemCoroutineFileSystem.writeString(Path(kodexHome, "AGENTS.md"), "Kodex rules")
             SystemCoroutineFileSystem.writeString(Path(project, "AGENTS.md"), "project rules")
-            SystemCoroutineFileSystem.writeString(Path(cwd, "AGENTS.md"), "shadowed module rules")
-            SystemCoroutineFileSystem.writeString(Path(cwd, "AGENTS.override.md"), "ignored module override")
+            SystemCoroutineFileSystem.writeString(Path(cwd, "AGENTS.md"), "module rules")
+            SystemCoroutineFileSystem.writeString(Path(cwd, "AGENTS.override.md"), "module override")
             writeSkill(skill, "gradle", "Build Gradle projects.")
             writeSkill(kodexSkill, "kodex", "Kodex Home skill.")
 
@@ -55,7 +55,7 @@ val agentContextPrefixResolverTest by testSuite {
                 prefix.agentMd.globalInstructions.map(AgentsMdInstruction::text),
             )
             assertEquals(
-                listOf("project rules", "shadowed module rules"),
+                listOf("project rules", "module rules", "module override"),
                 prefix.agentMd.projectInstructions.map(AgentsMdInstruction::text),
             )
             assertEquals(
@@ -64,6 +64,7 @@ val agentContextPrefixResolverTest by testSuite {
                     SystemCoroutineFileSystem.resolve(Path(kodexHome, "AGENTS.md")),
                     SystemCoroutineFileSystem.resolve(Path(project, "AGENTS.md")),
                     SystemCoroutineFileSystem.resolve(Path(cwd, "AGENTS.md")),
+                    SystemCoroutineFileSystem.resolve(Path(cwd, "AGENTS.override.md")),
                 ),
                 prefix.agentMd.globalInstructions.map(AgentsMdInstruction::source) +
                     prefix.agentMd.projectInstructions.map(AgentsMdInstruction::source),
@@ -81,9 +82,9 @@ val agentContextPrefixResolverTest by testSuite {
                 },
             )
 
-            SystemCoroutineFileSystem.writeString(Path(cwd, "AGENTS.md"), "updated module rules")
+            SystemCoroutineFileSystem.writeString(Path(cwd, "AGENTS.override.md"), "updated module override")
             assertEquals(
-                "updated module rules",
+                "updated module override",
                 resolver.resolve(settings, AgentId(1)).agentMd.projectInstructions.last().text,
             )
         } finally {
@@ -107,7 +108,7 @@ val agentContextPrefixResolverTest by testSuite {
 
             assertTrue(prefix.agentMd.globalInstructions.isEmpty())
             assertTrue(prefix.agentMd.projectInstructions.isEmpty())
-            assertEquals(cwd, prefix.cwd)
+            assertEquals(cwd.toString(), prefix.cwd)
             assertEquals(testShell, prefix.shell)
             assertEquals(RequestUserInputMode.AskUser, prefix.requestUserInputMode)
 
@@ -201,7 +202,7 @@ val agentContextPrefixResolverTest by testSuite {
                         skill.path == SystemCoroutineFileSystem.resolve(Path(secondKodexSkill, "SKILL.md"))
                 },
             )
-            assertEquals(second, updated.cwd)
+            assertEquals(second.toString(), updated.cwd)
             assertEquals(testZsh, updated.shell)
         } finally {
             deleteRecursively(root)
@@ -210,7 +211,7 @@ val agentContextPrefixResolverTest by testSuite {
 }
 
 private fun settings(cwd: Path): KodexAgentSettings =
-    KodexAgentSettings(model = OpenAiModelId("test-model"), cwd = cwd)
+    KodexAgentSettings(model = OpenAiModelId("test-model"), cwd = cwd.toString())
 
 private fun testContextSettings(
     agentsHome: Path,

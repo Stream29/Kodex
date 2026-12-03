@@ -8,6 +8,7 @@ import io.github.stream29.kodex.rpc.models.CliFrontendSettings
 import io.github.stream29.kodex.rpc.models.NotificationHook
 import io.github.stream29.kodex.rpc.models.NotificationHookType
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.CoroutineFileSystem
+import io.github.stream29.kodex.utils.kotlinxiocoroutines.CoroutineRawSink
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSystem
 import io.github.stream29.kodex.utils.shellclient.Shell
 import io.github.stream29.kodex.utils.shellclient.ShellType
@@ -34,7 +35,7 @@ val unifiedSettingsStoreTest by testSuite(compartment = { TestCompartment.RealTi
             val changed = original.frontend.copy(newLineKey = NewLineKey.Enter)
             assertTrue(store.compareAndSetFrontend(original.frontend, changed))
             assertEquals(original.backend, store.current.backend)
-            store.backendStore.update { it.copy(daemonTtlSeconds = 120) }
+            store.backendStore.update { it.copy(authSource = KodexAuthSource.Kodex) }
             assertEquals(changed, store.current.frontend)
             val reopened = UnifiedSettingsStore.open(directory, backendDefaults())
             assertEquals(store.current, reopened.current)
@@ -44,28 +45,30 @@ val unifiedSettingsStoreTest by testSuite(compartment = { TestCompartment.RealTi
         withSettingsDirectory { directory ->
             val store = UnifiedSettingsStore.open(directory, backendDefaults())
             SystemCoroutineFileSystem.createDirectories(directory)
-            SystemCoroutineFileSystem.writeString(store.path, "backend:\n  daemon_ttl_seconds: 9\nfrontend: {}\n")
-            assertEquals(-1L, store.current.backend.daemonTtlSeconds)
-            store.backendStore.update { it.copy(daemonTtlSeconds = 120) }
-            assertEquals(120L, store.readCandidate().backend.daemonTtlSeconds)
+            SystemCoroutineFileSystem.writeString(store.path, "backend:\n  auth_source: kodex\n  daemon_ttl_seconds: 9\nfrontend: {}\n")
+            assertEquals(KodexAuthSource.Codex, store.current.backend.authSource)
+            assertEquals(KodexAuthSource.Kodex, store.readCandidate().backend.authSource)
+            store.backendStore.update { it.copy(sessionTitle = SessionTitleSettings(enabled = !it.sessionTitle.enabled)) }
+            assertEquals(KodexAuthSource.Codex, store.readCandidate().backend.authSource)
+            assertFalse(store.readCandidate().backend.sessionTitle.enabled)
         }
     }
     test("reload validation and concurrent runtime changes cannot partially publish") {
         withSettingsDirectory { directory ->
             val store = UnifiedSettingsStore.open(directory, backendDefaults())
             SystemCoroutineFileSystem.createDirectories(directory)
-            SystemCoroutineFileSystem.writeString(store.path, "backend:\n  daemon_ttl_seconds: 9\nfrontend:\n  new_line_key: enter\n")
+            SystemCoroutineFileSystem.writeString(store.path, "backend:\n  auth_source: kodex\nfrontend:\n  new_line_key: enter\n")
             val expected = store.current
             val candidate = store.readCandidate()
             assertFailsWith<IllegalArgumentException> {
                 store.acceptReload(expected, candidate) { _, _ -> throw IllegalArgumentException("rejected") }
             }
             assertEquals(expected, store.current)
-            store.backendStore.update { it.copy(daemonTtlSeconds = 120) }
+            store.backendStore.update { it.copy(sessionTitle = SessionTitleSettings(enabled = !it.sessionTitle.enabled)) }
             assertFalse(store.acceptReload(expected, candidate) { _, _ -> })
             val latest = store.current
             assertTrue(store.acceptReload(latest, candidate) { _, _ -> })
-            assertEquals(9L, store.current.backend.daemonTtlSeconds)
+            assertEquals(KodexAuthSource.Kodex, store.current.backend.authSource)
             assertEquals(NewLineKey.Enter, store.current.frontend.newLineKey)
         }
     }
@@ -76,7 +79,7 @@ val unifiedSettingsStoreTest by testSuite(compartment = { TestCompartment.RealTi
             val bad = CliFrontendSettings(hooks = listOf(NotificationHook("bad", setOf(NotificationHookType.StopAssistantMessage), "cmd")))
             assertFailsWith<IllegalArgumentException> { store.compareAndSetFrontend(old.frontend, bad) }
             SystemCoroutineFileSystem.createDirectories(directory)
-            SystemCoroutineFileSystem.writeString(store.path, "backend:\n  daemon_ttl_seconds: 0\nfrontend: {}\n")
+            SystemCoroutineFileSystem.writeString(store.path, "backend:\n  new_session:\n    service_tier: invalid_tier\nfrontend: {}\n")
             assertFailsWith<IllegalArgumentException> { store.readCandidate() }
             assertEquals(old, store.current)
         }
@@ -89,10 +92,16 @@ internal class FaultingSettingsFileSystem : CoroutineFileSystem by SystemCorouti
     var afterMove: suspend () -> Unit = {}
     var afterDelete: suspend () -> Unit = {}
 
-    override suspend fun writePrivateString(path: Path, content: String, mustCreate: Boolean) {
+    override suspend fun <T> useSink(
+        path: Path,
+        append: Boolean,
+        mustCreate: Boolean,
+        block: suspend (CoroutineRawSink) -> T,
+    ): T {
         assertTrue(mustCreate)
-        SystemCoroutineFileSystem.writePrivateString(path, content, mustCreate)
+        val result = SystemCoroutineFileSystem.useSink(path, append, mustCreate, block)
         afterWrite()
+        return result
     }
 
     override suspend fun atomicMove(source: Path, destination: Path) {

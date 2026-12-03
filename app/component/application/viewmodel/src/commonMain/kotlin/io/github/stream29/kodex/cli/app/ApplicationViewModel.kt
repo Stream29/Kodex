@@ -41,14 +41,13 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
-import kotlinx.io.files.Path
 
 public actual fun createApplicationViewModel(
     sessions: PersistedSessionViewModelRegistry,
     newSessionFactory: NewSessionViewModelFactory,
     settingsFactory: SettingsViewModelFactory,
     loginFactory: OpenAiLoginViewModelFactory,
-    createDirectoryPicker: (Path) -> DirectoryPickerViewModel,
+    createDirectoryPicker: (String) -> DirectoryPickerViewModel,
     newSessionArguments: NewSessionViewModelArguments,
     ownerScope: CoroutineScope,
     sessionGroups: ApplicationSessionCatalog?,
@@ -63,7 +62,7 @@ public actual fun createApplicationViewModel(
     newSessionFactory: NewSessionViewModelFactory,
     settingsFactory: SettingsViewModelFactory,
     loginFactory: OpenAiLoginViewModelFactory,
-    createDirectoryPicker: (initialDirectory: Path, environmentId: String) -> DirectoryPickerViewModel,
+    createDirectoryPicker: (initialDirectory: String, environmentId: String) -> DirectoryPickerViewModel,
     newSessionArguments: NewSessionViewModelArguments,
     ownerScope: CoroutineScope,
     sessionGroups: ApplicationSessionCatalog?,
@@ -85,7 +84,7 @@ internal class ApplicationViewModelImpl(
     newSessionFactory: NewSessionViewModelFactory,
     private val settingsFactory: SettingsViewModelFactory,
     private val loginFactory: OpenAiLoginViewModelFactory,
-    private val createDirectoryPicker: (Path, String) -> DirectoryPickerViewModel,
+    private val createDirectoryPicker: (String, String) -> DirectoryPickerViewModel,
     newSessionArguments: NewSessionViewModelArguments,
     ownerScope: CoroutineScope,
     private val sessionGroups: ApplicationSessionCatalog? = null,
@@ -95,7 +94,7 @@ internal class ApplicationViewModelImpl(
         newSessionFactory: NewSessionViewModelFactory,
         settingsFactory: SettingsViewModelFactory,
         loginFactory: OpenAiLoginViewModelFactory,
-        createDirectoryPicker: (Path) -> DirectoryPickerViewModel,
+        createDirectoryPicker: (String) -> DirectoryPickerViewModel,
         newSessionArguments: NewSessionViewModelArguments,
         ownerScope: CoroutineScope,
         sessionGroups: ApplicationSessionCatalog? = null,
@@ -313,10 +312,10 @@ internal class ApplicationViewModelImpl(
         mutableNavigation.value = mutableNavigation.value.copy(selection = ApplicationTabSelection.NewSession)
     }
 
-    override suspend fun selectNewSessionInDirectory(cwd: Path): Unit =
+    override suspend fun selectNewSessionInDirectory(cwd: String): Unit =
         selectNewSessionInDirectory(cwd, BuiltInLocalEnvironmentIdValue)
 
-    override suspend fun selectNewSessionInDirectory(cwd: Path, environmentId: String): Unit = commandMutex.withLock {
+    override suspend fun selectNewSessionInDirectory(cwd: String, environmentId: String): Unit = commandMutex.withLock {
         ensureOpen()
         newSession.updateEnvironmentAndDirectory(environmentId, cwd)
         mutableNavigation.value = mutableNavigation.value.copy(selection = ApplicationTabSelection.NewSession)

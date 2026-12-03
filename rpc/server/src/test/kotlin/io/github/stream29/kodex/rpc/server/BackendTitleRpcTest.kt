@@ -43,7 +43,8 @@ val backendTitleRpcTest by testSuite(compartment = { TestCompartment.RealTime })
             )
             val popup = RpcGlobalEditor(globalSettings, services.global, this, home.toString())
             try {
-                val agentId = services.global.createSession(home)
+                SystemCoroutineFileSystem.createDirectories(home)
+                val agentId = services.global.createSession(home.toString())
                 val origin = views.open(agentId)
                 val other = otherViews.open(agentId)
                 val nonce = services.runtime.getCacheNonce(agentId)
@@ -110,7 +111,7 @@ val backendTitleRpcTest by testSuite(compartment = { TestCompartment.RealTime })
         }) { services, _ ->
             val views = RpcSessionViews(this, services, MutableStateFlow(services.global.getModels()), { throw it })
             try {
-                val agentId = services.global.createSession(Path("."))
+                val agentId = services.global.createSession(".")
                 val view = views.open(agentId)
                 view.current().submit(listOf(ContentItem.InputText("First text")))
                 entered.await()
@@ -154,7 +155,7 @@ val backendTitleRpcTest by testSuite(compartment = { TestCompartment.RealTime })
         }) { services, _ ->
             val views = RpcSessionViews(this, services, MutableStateFlow(services.global.getModels()), { throw it })
             try {
-                val agentId = services.global.createSession(Path("."))
+                val agentId = services.global.createSession(".")
                 val view = views.open(agentId)
                 view.current().submit(listOf(ContentItem.InputText("Obsolete text")))
                 entered.await()

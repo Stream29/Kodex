@@ -119,10 +119,8 @@ kotlin {
             implementation(project(":rpc-websocket"))
             implementation(project(":tool-unified-exec-contract"))
             implementation(project(":utils-kauri"))
-            implementation(project(":utils-kodex-home"))
             implementation(project(":utils-kotlinx-io-coroutines"))
             implementation(project(":utils-ktor-client-ext"))
-            implementation(project(":utils-logging-backend-file"))
             implementation(project(":utils-os-environment"))
             implementation(project(":utils-shell-client"))
         }

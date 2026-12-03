@@ -8,7 +8,6 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettin
 import io.github.stream29.kodex.env.protocol.BuiltInLocalEnvironmentId
 import io.github.stream29.kodex.env.protocol.ConnectionGeneration
 import io.github.stream29.kodex.env.protocol.EnvironmentCapabilities
-import io.github.stream29.kodex.env.protocol.EnvironmentCapability
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
@@ -72,7 +71,7 @@ val backendSessionGroupsTest by testSuite(compartment = { TestCompartment.RealTi
 
                     assertTrue(observer.listSessionGroups().isEmpty())
                     var root: AgentId? = null
-                    change(observer.getSessionGroupsNonceFlow()) { root = mutator.createSession(oldCwd) }
+                    change(observer.getSessionGroupsNonceFlow()) { root = mutator.createSession(oldCwd.toString()) }
                     val sessionId = checkNotNull(root)
                     assertEquals("local", observer.getSessionEnvironmentId(sessionId))
                     val page = observer.listSessionsInGroup(oldPath, false, 5)
@@ -89,7 +88,7 @@ val backendSessionGroupsTest by testSuite(compartment = { TestCompartment.RealTi
                     }
                     assertEquals("Grouped fixture", observer.listSessionsInGroup(oldPath, false).entries.single().name)
                     change(observer.getSessionGroupsNonceFlow()) {
-                        assertTrue(runtime.compareAndSetSettings(sessionId, renamed, renamed.copy(cwd = newCwd)))
+                        assertTrue(runtime.compareAndSetSettings(sessionId, renamed, renamed.copy(cwd = newCwd.toString())))
                     }
                     assertEquals(listOf(newPath), observer.listSessionGroups().map { it.cwd })
                     assertTrue(observer.listSessionGroups().single().hasUnarchived)
@@ -143,7 +142,7 @@ val backendSessionGroupsTest by testSuite(compartment = { TestCompartment.RealTi
                                 displayName = "Workstation A",
                                 osPlatform = OsPlatform.Linux,
                                 hostname = "alpha",
-                                capabilities = EnvironmentCapabilities(EnvironmentCapability.entries.toSet()),
+                                capabilities = EnvironmentCapabilities(),
                                 status = EnvironmentStatus.Online,
                                 connectionGeneration = ConnectionGeneration(1L),
                             )
@@ -152,7 +151,7 @@ val backendSessionGroupsTest by testSuite(compartment = { TestCompartment.RealTi
                                 displayName = "MacBook B",
                                 osPlatform = OsPlatform.Macos,
                                 hostname = "bravo",
-                                capabilities = EnvironmentCapabilities(EnvironmentCapability.entries.toSet()),
+                                capabilities = EnvironmentCapabilities(),
                                 status = EnvironmentStatus.Online,
                                 connectionGeneration = ConnectionGeneration(1L),
                             )
@@ -171,7 +170,7 @@ val backendSessionGroupsTest by testSuite(compartment = { TestCompartment.RealTi
                             )
 
                             // 2. Identical cwd="/workspace/repo" on env-a vs env-b NEVER merges!
-                            val sharedRepo = Path("/workspace/repo")
+                            val sharedRepo = "/workspace/repo"
                             val rootA = global.createSession(sharedRepo, environmentId = "env-a")
                             val rootB = global.createSession(sharedRepo, environmentId = "env-b")
 
@@ -179,7 +178,7 @@ val backendSessionGroupsTest by testSuite(compartment = { TestCompartment.RealTi
                             assertEquals("env-b", global.getSessionEnvironmentId(rootB))
                             assertFailsWith<SessionNotFound> { global.getSessionEnvironmentId(AgentId(999_999)) }
 
-                            // Child subagent is rejected by getSessionEnvironmentId with SessionNotFound
+                            // Child subagent resolves its root session's environmentId (§3.2)
                             runtime.keepAgentAlive(rootA)
                             val rootAInvocationId = persistence.sessionRepository.openSessions.value.getValue(rootA).runtime.invocationId
                             val childSpawn = assertIs<SubagentSpawnResult.Created>(
@@ -191,10 +190,10 @@ val backendSessionGroupsTest by testSuite(compartment = { TestCompartment.RealTi
                                     ),
                                 ),
                             )
-                            assertFailsWith<SessionNotFound> { global.getSessionEnvironmentId(childSpawn.agentId) }
+                            assertEquals("env-a", global.getSessionEnvironmentId(childSpawn.agentId))
 
                             // Remote "~" resolves via validateEnvironmentDirectory on target host!
-                            val tildeRootB = global.createSession(Path("~/proj"), environmentId = "env-b")
+                            val tildeRootB = global.createSession("~/proj", environmentId = "env-b")
                             runtime.keepAgentAlive(tildeRootB)
                             val tildeSettings = runtime.getLastCommitsIn(
                                 tildeRootB,
@@ -204,7 +203,7 @@ val backendSessionGroupsTest by testSuite(compartment = { TestCompartment.RealTi
                                 setOf(AgentCommitType.SettingsSnapshot),
                                 1,
                             ).single().commit as KodexAgentSettings
-                            assertEquals(Path("/home/bravo/proj"), tildeSettings.cwd)
+                            assertEquals("/home/bravo/proj", tildeSettings.cwd)
 
                             val groups = global.listSessionGroups()
                             val repoGroups = groups.filter { it.cwd == "/workspace/repo" }
@@ -248,7 +247,7 @@ val backendSessionGroupsTest by testSuite(compartment = { TestCompartment.RealTi
                             )
                             assertFalse(global.revokeEnvironment(EnvironmentId("env-b")))
                             assertFailsWith<IllegalArgumentException> {
-                                global.createSession(Path("/workspace/repo"), environmentId = "env-b")
+                                global.createSession("/workspace/repo", environmentId = "env-b")
                             }
                         } finally {
                             envEvents.cancel()

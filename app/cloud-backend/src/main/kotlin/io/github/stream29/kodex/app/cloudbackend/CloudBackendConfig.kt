@@ -30,32 +30,6 @@ public data class CloudTlsConfig(
             "privateKeyPassword=${if (privateKeyPassword != null) "<redacted>" else "null"})"
 }
 
-/** OpenAI Cloud Auth probe and Device Code Auth endpoint configuration. */
-public data class CloudOAuthOpenAiConfig(
-    public val deviceAuthStartUrl: String = DefaultOpenAiDeviceAuthStartUrl,
-    public val deviceAuthPollUrl: String = DefaultOpenAiDeviceAuthPollUrl,
-    public val verificationUri: String = DefaultOpenAiDeviceVerificationUri,
-    public val clientId: String = DefaultOpenAiDeviceClientId,
-) {
-    init {
-        require(deviceAuthStartUrl.isNotBlank()) { "OpenAI device auth start URL must not be blank." }
-        require(deviceAuthPollUrl.isNotBlank()) { "OpenAI device auth poll URL must not be blank." }
-        require(verificationUri.isNotBlank()) { "OpenAI verification URI must not be blank." }
-        require(clientId.isNotBlank()) { "OpenAI client ID must not be blank." }
-    }
-
-    public companion object {
-        public const val DefaultOpenAiDeviceAuthStartUrl: String =
-            "https://auth.openai.com/api/accounts/deviceauth/usercode"
-        public const val DefaultOpenAiDeviceAuthPollUrl: String =
-            "https://auth.openai.com/api/accounts/deviceauth/token"
-        public const val DefaultOpenAiDeviceVerificationUri: String =
-            "https://auth.openai.com/codex/device"
-        public const val DefaultOpenAiDeviceClientId: String =
-            "app_EMoamEEZ73f0CkXaXp7hrann"
-    }
-}
-
 /** Heartbeat and liveness watchdog configuration for Environment Agent WebSocket connections. */
 public data class EnvironmentHubConfig(
     public val heartbeatIntervalMillis: Long = DefaultEnvironmentHeartbeatIntervalMillis,
@@ -86,13 +60,13 @@ public data class CloudBackendServerConfig(
     public val staticDir: String? = null,
     public val workingDirectory: String,
     public val sessionTtlSeconds: Long = DefaultBrowserSessionTtlSeconds,
-    public val openAiOAuth: CloudOAuthOpenAiConfig = CloudOAuthOpenAiConfig(),
     public val environmentHub: EnvironmentHubConfig = EnvironmentHubConfig(),
     public val turnKeyPrefix: String = DefaultTurnKeyPrefix,
     public val turnLeaseTtlMs: Long = DefaultTurnLeaseTtlMs,
     public val turnClaimTtlMs: Long = DefaultTurnClaimTtlMs,
     public val turnWatchdogIntervalMs: Long = DefaultTurnWatchdogIntervalMs,
     public val turnWakeupPrefetch: Int = DefaultTurnWakeupPrefetch,
+    public val authReverifyIntervalMs: Long = DefaultAuthReverifyIntervalMs,
 ) {
     init {
         require(host.isNotBlank()) { "Bind host must not be blank." }
@@ -106,6 +80,7 @@ public data class CloudBackendServerConfig(
         require(turnClaimTtlMs > 0L) { "turnClaimTtlMs must be positive: $turnClaimTtlMs" }
         require(turnWatchdogIntervalMs > 0L) { "turnWatchdogIntervalMs must be positive: $turnWatchdogIntervalMs" }
         require(turnWakeupPrefetch >= 0) { "turnWakeupPrefetch must be non-negative: $turnWakeupPrefetch" }
+        require(authReverifyIntervalMs > 0L) { "authReverifyIntervalMs must be positive: $authReverifyIntervalMs" }
     }
 
     public companion object {
@@ -115,6 +90,7 @@ public data class CloudBackendServerConfig(
         public const val DefaultTurnClaimTtlMs: Long = 10_000L
         public const val DefaultTurnWatchdogIntervalMs: Long = 1_000L
         public const val DefaultTurnWakeupPrefetch: Int = 8
+        public const val DefaultAuthReverifyIntervalMs: Long = 5_000L
     }
 }
 
@@ -163,30 +139,6 @@ public data class CloudSessionAuthInfo(
     @SerialName("backend_instance_id") public val backendInstanceId: String? = null,
 )
 
-/** Response payload for `POST /api/v1/oauth/openai/probe`. */
-@Serializable
-public data class OpenAiCloudAuthProbeResponse(
-    public val mode: String,
-    @SerialName("callback_url") public val callbackUrl: String? = null,
-    @SerialName("device_auth_supported") public val deviceAuthSupported: Boolean = true,
-)
-
-/** Response payload for `POST /api/v1/oauth/openai/device/start`. */
-@Serializable
-public data class OpenAiDeviceAuthStartResponse(
-    @SerialName("device_auth_id") public val deviceAuthId: String,
-    @SerialName("user_code") public val userCode: String,
-    @SerialName("verification_uri") public val verificationUri: String,
-    @SerialName("interval_seconds") public val intervalSeconds: Int,
-)
-
-/** Response payload for `POST /api/v1/oauth/openai/device/poll`. */
-@Serializable
-public data class OpenAiDeviceAuthPollResponse(
-    public val status: String,
-    public val error: String? = null,
-)
-
 /** Runtime handle for a started cloud backend HTTP/HTTPS server. */
 public data class CloudBackendHandle(
     public val boundPort: Int,
@@ -194,10 +146,5 @@ public data class CloudBackendHandle(
     public val backendInstanceId: BackendInstanceId,
     public val environmentHub: EnvironmentConnectionHub,
     public val turnWatchdog: TurnWatchdog? = null,
+    public val agentCliRegistry: AgentCliCredentialRegistry? = null,
 )
-
-/** Gateway abstraction for OpenAI Device Code Auth so production HTTP and test mocks share one contract. */
-public interface OpenAiDeviceAuthGateway {
-    public suspend fun startDeviceAuth(): OpenAiDeviceAuthStartResponse
-    public suspend fun pollDeviceAuth(deviceAuthId: String, userCode: String? = null): OpenAiDeviceAuthPollResponse
-}

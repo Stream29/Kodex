@@ -8,6 +8,7 @@ import io.github.stream29.kodex.rpc.models.CliFrontendSettings
 import io.github.stream29.kodex.rpc.models.NotificationHookType
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.CoroutineFileSystem
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSystem
+import io.github.stream29.kodex.utils.kotlinxiocoroutines.writePrivateStringAtomically
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -94,7 +95,9 @@ public class UnifiedSettingsStore private constructor(
         validateFrontend(value.frontend)
         val text = "backend:\n" + encodeBackendSettingsFile(value.backend).prependIndent("  ") +
             "\nfrontend:\n" + encodeCliFrontendSettingsFile(value.frontend).prependIndent("  ")
-        writeSplitSettings(fileSystem, path, text)
+        val directory = requireNotNull(path.parent)
+        fileSystem.createDirectories(directory)
+        fileSystem.writePrivateStringAtomically(path, "$text\n")
         publish(value)
     }
 

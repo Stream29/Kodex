@@ -4,7 +4,6 @@ import dev.kauri.framework.openEmbeddedResource
 import io.github.oshai.kotlinlogging.DirectLoggerFactory
 import io.github.oshai.kotlinlogging.KotlinLoggingConfiguration
 import io.github.oshai.kotlinlogging.Level
-import io.github.stream29.kodex.utils.kodexhome.KodexHome
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSystem
 import io.github.stream29.kodex.utils.osenvironment.processId
 import kotlinx.coroutines.runBlocking
@@ -45,15 +44,13 @@ private suspend fun runLeafCommand(
         ::println
     }
     return runCliSafely(
-        backendStart = false,
-        processId = ::processId,
         reportFailure = { logCliFailure(it, home) },
         output = outputHandler,
     ) {
         when (command) {
             is TuiCommand -> {
-                val cwd = SystemCoroutineFileSystem.resolve(Path("."))
                 val config = resolveCloudBackendConfig(command.backend.resolve(), defaultHome = { home })
+                val cwd = preflightCloudBackendWorkingDirectory(config.backendUrl, config.token)
                 if (SystemCoroutineFileSystem.exists(home)) {
                     initializeTuiLogging(resolveCliLoggingHome(home)) { it == processId() }
                 }
@@ -78,25 +75,22 @@ private suspend fun runLeafCommand(
                     is WebCommand -> command.backend.resolve()
                     is AppCommand -> command.backend.resolve()
                 }
-                val cwd = SystemCoroutineFileSystem.resolve(Path("."))
                 val config = resolveCloudBackendConfig(target, defaultHome = { home })
                 val backendLabel = cloudBackendDisplayLabel(config.backendUrl)
                 installDesktopSignals()
-                withCloudRpcClient(config.backendUrl, config.token) { connection ->
-                    withCloudDesktopFrontendHost(
-                        connection = connection,
-                        workingDirectory = cwd.toString(),
-                        backendLabel = backendLabel,
-                        openResource = ::openEmbeddedResource,
-                        newSecret = ::newDesktopSecret,
-                    ) { launchUrl ->
-                        result = runLocalWebFrontend(
-                            url = launchUrl,
-                            window = command is AppCommand,
-                            stopRequested = ::desktopStopSignalReceived,
-                            engine = resolvedEngine,
-                        )
-                    }
+                withCloudDesktopFrontendHost(
+                    backendUrl = config.backendUrl,
+                    token = config.token,
+                    backendLabel = backendLabel,
+                    openResource = ::openEmbeddedResource,
+                    newSecret = ::newDesktopSecret,
+                ) { launchUrl ->
+                    result = runLocalWebFrontend(
+                        url = launchUrl,
+                        window = command is AppCommand,
+                        stopRequested = ::desktopStopSignalReceived,
+                        engine = resolvedEngine,
+                    )
                 }
             }
             is ConfigLeafCommand -> {

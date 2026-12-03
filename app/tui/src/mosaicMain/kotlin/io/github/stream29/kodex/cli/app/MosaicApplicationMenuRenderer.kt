@@ -1,13 +1,10 @@
 package io.github.stream29.kodex.cli.app
 
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.remember
 import com.jakewharton.mosaic.layout.*
 import com.jakewharton.mosaic.modifier.Modifier
 import com.jakewharton.mosaic.ui.*
 import com.jakewharton.mosaic.ui.unit.IntOffset
-import io.github.stream29.kodex.app.agent.contract.AgentViewModel
-import io.github.stream29.kodex.app.session.contract.PersistedSessionViewModel
 import io.github.stream29.kodex.app.sessiontabbar.contract.SessionTabMenuPlacement
 import io.github.stream29.kodex.cli.components.*
 import io.github.stream29.kodex.cli.sessiontabbar.MosaicSessionTabMenuPlacement
@@ -68,38 +65,4 @@ private fun TuiPopupMenuScope.appendApplicationEntries(entries: List<Application
             is ApplicationMenuEntry.Action -> TuiPopupMenuItem(entry.key, entry.onClick, dismissOnClick = false) { Text(entry.label) }
         }
     }
-}
-
-/** Native menu entrypoint over the same shared projection used by the root and graphical host. */
-@Composable
-internal fun BoxScope.SessionTabContextMenuPopup(
-    target: PersistedSessionViewModel, anchor: TuiPopupAnchor, clickPosition: IntOffset?,
-    onDismiss: () -> Unit, onClose: () -> Unit, onCloseAndArchive: (PersistedSessionViewModel) -> Unit,
-    onRename: () -> Unit, onDelete: () -> Unit, createdAt: String? = null, updatedAt: String? = null,
-) {
-    val renderer = remember(this) { MosaicApplicationMenuRenderer(this) }
-    renderer.Tab(
-        MosaicSessionTabMenuPlacement(anchor, clickPosition),
-        applicationTabMenuEntries(target.rootAgentId, createdAt, updatedAt, onRename, onClose, { onCloseAndArchive(target) }, onDelete),
-        onDismiss,
-    )
-}
-
-@Composable
-internal fun BoxScope.HistoryEntryContextMenuPopup(
-    anchor: TuiPopupAnchor, clickPosition: IntOffset?, onDismiss: () -> Unit,
-    onRevert: () -> Unit, onFork: () -> Unit, messageIndex: Int? = null, timestamp: String? = null,
-    onRevertAndEdit: (() -> Unit)? = null,
-) {
-    val renderer = remember(this) { MosaicApplicationMenuRenderer(this) }
-    renderer.History(
-        MosaicHistoryMenuPlacement(anchor, clickPosition),
-        applicationHistoryMenuEntries(messageIndex, timestamp, onRevert, onFork, onRevertAndEdit),
-        onDismiss,
-    )
-}
-
-@Composable
-internal fun BoxScope.AgentHistoryRevertDialog(agent: AgentViewModel?) {
-    AgentHistoryRevertContent(agent, remember(this) { MosaicApplicationMenuRenderer(this) })
 }

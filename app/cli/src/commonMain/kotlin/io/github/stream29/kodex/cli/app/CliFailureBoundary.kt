@@ -3,8 +3,6 @@ package io.github.stream29.kodex.cli.app
 import kotlinx.coroutines.CancellationException
 
 internal inline fun runCliSafely(
-    backendStart: Boolean,
-    processId: () -> Long,
     reportFailure: (Throwable) -> Unit,
     output: (String) -> Unit,
     execute: () -> Int,
@@ -18,8 +16,6 @@ internal inline fun runCliSafely(
     } catch (_: Throwable) {
         // The original terminal diagnostic and status must survive a broken logger.
     }
-    val prefix = if (backendStart) "Unable to run Kodex [pid=${processId()}]: "
-        else "Unable to run Kodex: "
-    output(prefix + (failure.message ?: "operation failed"))
+    output("Unable to run Kodex: " + (failure.message ?: "operation failed"))
     1
 }

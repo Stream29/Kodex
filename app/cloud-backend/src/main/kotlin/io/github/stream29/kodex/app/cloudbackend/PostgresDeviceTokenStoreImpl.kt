@@ -230,16 +230,19 @@ public class PostgresDeviceTokenStore(
             .map(::rowToDeviceTokenRecord)
     }
 
-    /** Deletes an ephemeral [TokenRole.AgentCli] token row immediately after its `ExecCommand` finishes. */
-    public fun deleteAgentCliToken(tokenId: String): Boolean {
+    /** Checks whether a persisted device token [tokenId] is still unrevoked and unexpired in PG. */
+    public fun isTokenActive(tokenId: String, now: Instant = clock.now()): Boolean {
         val trimmedId = tokenId.trim()
         if (trimmedId.isEmpty()) return false
-        lastTokenTouchEpochMs.remove(trimmedId)
         return database.transaction {
-            CloudDeviceTokensTable.deleteWhere {
-                (CloudDeviceTokensTable.tokenId eq trimmedId) and
-                    (CloudDeviceTokensTable.role eq TokenRole.AgentCli.name)
-            } > 0
+            val row = CloudDeviceTokensTable
+                .selectAll()
+                .where { CloudDeviceTokensTable.tokenId eq trimmedId }
+                .singleOrNull()
+                ?: return@transaction false
+            if (row[CloudDeviceTokensTable.revokedAt] != null) return@transaction false
+            val expiresAt = row[CloudDeviceTokensTable.expiresAt]
+            expiresAt == null || expiresAt > now
         }
     }
 
@@ -373,25 +376,6 @@ public class PostgresDeviceTokenStore(
         }
     }
 
-    public fun issueShortLivedAgentCliToken(
-        agentId: AgentId,
-        environmentId: EnvironmentId,
-        ttl: Duration = 15.minutes,
-    ): IssuedDeviceToken {
-        require(ttl.isPositive()) { "AgentCli token TTL must be positive: $ttl" }
-        val now = clock.now()
-        if (shouldRunOpportunisticPrune(now.toEpochMilliseconds())) {
-            database.transaction { pruneExpiredRowsInTransaction(now) }
-        }
-        val expiresAt = now + ttl
-        return createToken(
-            label = "agent-cli:${agentId.value}:${environmentId.value}",
-            role = TokenRole.AgentCli,
-            boundEnvironmentId = environmentId,
-            expiresAt = expiresAt,
-        )
-    }
-
     public fun upsertEnvironment(
         environmentId: EnvironmentId,
         displayName: String,
@@ -515,7 +499,7 @@ public class PostgresDeviceTokenStore(
                 envRow == null && tokensRevoked > 0 -> {
                     val emptyCapsJson = EnvironmentControlJson.encodeToString(
                         EnvironmentCapabilities.serializer(),
-                        EnvironmentCapabilities(capabilities = emptySet()),
+                        EnvironmentCapabilities(),
                     )
                     CloudEnvironmentsTable.insert {
                         it[CloudEnvironmentsTable.environmentId] = environmentId.value
@@ -665,12 +649,16 @@ private fun rowToRawPersistedEnvironment(row: ResultRow): RawPersistedEnvironmen
     createdAt = row[CloudEnvironmentsTable.createdAt],
 )
 
+private val LenientCapabilitiesJson = kotlinx.serialization.json.Json {
+    ignoreUnknownKeys = true
+}
+
 private fun decodePersistedEnvironment(row: RawPersistedEnvironmentRow): PersistedEnvironmentRecord = PersistedEnvironmentRecord(
     environmentId = EnvironmentId(row.environmentId),
     displayName = row.displayName,
     osPlatform = parseOsPlatformColumn(row.osPlatform),
     hostname = row.hostname,
-    capabilities = EnvironmentControlJson.decodeFromString(
+    capabilities = LenientCapabilitiesJson.decodeFromString(
         EnvironmentCapabilities.serializer(),
         row.capabilitiesJson,
     ),

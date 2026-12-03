@@ -110,7 +110,7 @@ val agentContextProjectionTest by testSuite {
                 )
                 agent.updateSettings(
                     initialSettings.copy(
-                        cwd = updatedProject,
+                        cwd = updatedProject.toString(),
                         requestUserInputMode = RequestUserInputMode.NoQuestion,
                     ),
                 )
@@ -201,7 +201,7 @@ private fun settings(
 ): KodexAgentSettings =
     KodexAgentSettings(
         model = OpenAiModelId("test-model"),
-        cwd = cwd,
+        cwd = cwd.toString(),
         plan = plan,
         goal = goal,
     )

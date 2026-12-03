@@ -20,7 +20,7 @@ import kotlin.test.*
 
 val offscreenDraftStatusTest by testSuite {
     test("draft status borrows the runtime child and preserves exact directory and settings intents") { runtimeScene { _, child, _ ->
-        val settings = KodexAgentSettings(OpenAiModelId("not-the-runtime-child"), cwd = Path("/exact/root-draft"))
+        val settings = KodexAgentSettings(OpenAiModelId("not-the-runtime-child"), cwd = "/exact/root-draft")
         var directories = 0
         var openedSettings = 0
         val scene = OffscreenScene.create {
@@ -42,14 +42,14 @@ val offscreenDraftStatusTest by testSuite {
     } }
 
     test("draft environment selector lists local and remote environments and invokes selectEnvironment") { runtimeScene { _, child, _ ->
-        val settings = KodexAgentSettings(OpenAiModelId("test-model"), cwd = Path("/Users/stream/proj"))
+        val settings = KodexAgentSettings(OpenAiModelId("test-model"), cwd = "/Users/stream/proj")
         val localEnv = createBuiltInLocalEnvironmentDescriptor(OsPlatform.Linux, "cloud-host")
         val remoteMac = EnvironmentDescriptor(
             environmentId = EnvironmentId("macbook"),
             displayName = "MacBook Pro",
             osPlatform = OsPlatform.Macos,
             hostname = "macbook.local",
-            capabilities = EnvironmentCapabilities(emptySet()),
+            capabilities = EnvironmentCapabilities(),
             status = EnvironmentStatus.Online,
         )
         val remoteOffline = EnvironmentDescriptor(
@@ -57,7 +57,7 @@ val offscreenDraftStatusTest by testSuite {
             displayName = "Xiaoxin Ubuntu",
             osPlatform = OsPlatform.Linux,
             hostname = "xiaoxin.lan",
-            capabilities = EnvironmentCapabilities(emptySet()),
+            capabilities = EnvironmentCapabilities(),
             status = EnvironmentStatus.Offline,
         )
         var selectedEnvId by mutableStateOf("local")

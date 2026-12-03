@@ -75,20 +75,6 @@ public object SessionCatalogViewTable : Table("session_catalog_view") {
     override val primaryKey: PrimaryKey = PrimaryKey(rootAgentId)
 }
 
-/** Canonical Exposed table mapping for `session_groups`. */
-public object SessionGroupsTable : Table("session_groups") {
-    public val environmentId: Column<String> = text("environment_id").default(DefaultSessionEnvironmentId)
-    public val cwdKey: Column<String> = text("cwd_key")
-    public val cwd: Column<String?> = text("cwd").nullable()
-    public val groupNonce: Column<Long> = long("group_nonce").default(1L)
-
-    override val primaryKey: PrimaryKey = PrimaryKey(environmentId, cwdKey)
-
-    init {
-        uniqueIndex(environmentId, cwd)
-    }
-}
-
 /** Canonical Exposed table mapping for `schedules`. */
 public object SchedulesTable : Table("schedules") {
     public val scheduleId: Column<Long> = long("schedule_id").autoIncrement()
@@ -100,23 +86,6 @@ public object SchedulesTable : Table("schedules") {
     public val createdAt: Column<Instant> = instantWithTimeZone("created_at")
 
     override val primaryKey: PrimaryKey = PrimaryKey(scheduleId)
-}
-
-/**
- * Canonical Exposed table mapping for private runtime projection `pending_ask_user_deliveries`.
- *
- * Stores only answered-but-undelivered `ask_user` entries so 1 Hz watchdog polling executes a
- * single O(active rows) index scan instead of scanning `agent_commits`.
- */
-public object PendingAskUserDeliveriesTable : Table("pending_ask_user_deliveries") {
-    public val agentId: Column<Int> =
-        integer("agent_id").references(AgentsTable.agentId, onDelete = ReferenceOption.CASCADE)
-    public val askId: Column<Int> = integer("ask_id")
-    public val answerJson: Column<String> = text("answer_json")
-    public val snapshotCommitIndex: Column<Int> = integer("snapshot_commit_index")
-    public val entryOrder: Column<Int> = integer("entry_order").default(0)
-
-    override val primaryKey: PrimaryKey = PrimaryKey(agentId, askId)
 }
 
 /**

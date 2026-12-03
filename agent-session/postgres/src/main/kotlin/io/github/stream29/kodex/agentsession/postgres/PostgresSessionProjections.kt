@@ -1,9 +1,6 @@
 package io.github.stream29.kodex.agentsession.postgres
 
 import io.github.oshai.kotlinlogging.KotlinLogging
-import io.github.stream29.kodex.agenteventbus.BackendMqExchanges
-import io.github.stream29.kodex.agenteventbus.BackendSignalKeys
-import io.github.stream29.kodex.agenteventbus.publishAfterCommit
 import io.github.stream29.kodex.agentruntime.contract.PendingAwaitDeadline
 import io.github.stream29.kodex.agentsession.contract.KodexAgentSession
 import io.github.stream29.kodex.agentsession.contract.KodexSessionEntry
@@ -11,21 +8,16 @@ import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.archi
 import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.lockAgent
 import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.requireRoot
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.contract.UndeliveredAskUserAnswer
 import io.github.stream29.kodex.agentstorage.postgres.AgentsTable
 import io.github.stream29.kodex.agentstorage.postgres.DefaultSessionEnvironmentId
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.agentstorage.postgres.SessionCatalogGroup
 import io.github.stream29.kodex.agentstorage.postgres.SessionCatalogViewTable
 import io.github.stream29.kodex.agentstorage.postgres.StoredAgentAwaitDeadline
-import io.github.stream29.kodex.agentstorage.postgres.decodePendingAskUserDeliveryRows
 import io.github.stream29.kodex.agentstorage.postgres.queryAgentAwaitDeadline
 import io.github.stream29.kodex.agentstorage.postgres.queryAllAgentAwaitDeadlines
-import io.github.stream29.kodex.agentstorage.postgres.queryPendingAskUserDeliveries
-import io.github.stream29.kodex.agentstorage.postgres.recordSessionGroupMutation
 import io.github.stream29.kodex.agentstorage.postgres.sessionCatalogGroup
 import io.github.stream29.kodex.agentturn.contract.TurnStore
-import io.github.stream29.kodex.utils.mq.MqBroker
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
@@ -54,37 +46,23 @@ import org.jetbrains.exposed.v1.jdbc.select
 
 private val AwaitProjectionLogger = KotlinLogging.logger {}
 
-internal val RepositoryBindings: Set<String> = setOf(
-    BackendSignalKeys.SessionGroups,
-    BackendSignalKeys.AllAgentRunning,
-    BackendSignalKeys.AllAgentTimelines,
-    BackendSignalKeys.AllAgentAwaitDeadlines,
-    BackendSignalKeys.AllAgentDeleted,
-)
-
 internal data class RepositoryInventory(
-    val entries: List<AgentId>,
     val deadlines: Map<AgentId, PendingAwaitDeadline>,
-    val groupNonces: Map<SessionCatalogGroup, Long>,
 )
 
 internal class PostgresSessionProjections(
     private val database: PostgresDatabase,
     private val dispatcher: CoroutineDispatcher,
     private val turnStore: TurnStore,
-    private val broker: MqBroker,
-    private val originHeaders: Map<String, String>,
     private val openSessions: StateFlow<Map<AgentId, KodexAgentSession>>,
     private val requireOpen: () -> Unit,
     initialInventory: RepositoryInventory,
 ) {
     val mutex: Mutex = Mutex()
 
-    private val mutableEntries = MutableStateFlow(initialInventory.entries)
     private val mutableAwaitDeadlines = MutableStateFlow(initialInventory.deadlines)
-    private val groupNonces = SessionGroupNonces(initialInventory.groupNonces)
+    private val groupNonces = SessionGroupNonces()
 
-    val entries: StateFlow<List<AgentId>> = mutableEntries.asStateFlow()
     val pendingAwaitDeadlines: StateFlow<Map<AgentId, PendingAwaitDeadline>> = mutableAwaitDeadlines.asStateFlow()
     val sessionGroupsNonce: Flow<Long> = groupNonces.groups
 
@@ -108,12 +86,14 @@ internal class PostgresSessionProjections(
     fun sessionGroupNonce(cwd: String?, environmentId: String): Flow<Long> =
         groupNonces.group(cwd, environmentId)
 
-    fun updateEntries(entries: List<AgentId>) {
-        mutableEntries.value = entries
-    }
-
     fun removeDeadline(agentId: AgentId) {
         mutableAwaitDeadlines.update { it - agentId }
+    }
+
+    fun setDeadline(agentId: AgentId, deadline: PendingAwaitDeadline?) {
+        mutableAwaitDeadlines.update { current ->
+            if (deadline == null) current - agentId else current + (agentId to deadline)
+        }
     }
 
     fun removeDeadlines(agentIds: Set<AgentId>) {
@@ -135,74 +115,38 @@ internal class PostgresSessionProjections(
     }
 
     fun publishGroupsCommitted(
-        changes: Map<SessionCatalogGroup, Boolean>,
+        changes: Set<SessionCatalogGroup>,
         activeTurnIds: Set<AgentId> = lastKnownActiveTurnIds,
     ) {
         if (changes.isEmpty()) return
-        database.transaction {
-            groupNonces.committed(
-                changes.mapValues { (group, exists) ->
-                    if (exists) readSessionGroupNonce(group) else null
-                },
-                runningGroups(activeTurnIds),
-            )
+        val hasRunning = activeTurnIds.isNotEmpty() || openSessions.value.values.any {
+            it.coroutineContext[Job]?.isActive == true && it.runtime.runningTurn.value != null
         }
+        val running = if (hasRunning) {
+            database.transaction { runningGroups(activeTurnIds) }
+        } else {
+            emptyMap()
+        }
+        groupNonces.committed(changes, running)
     }
 
     suspend fun observeRunningGroups() {
-        var previouslyRunning = emptySet<AgentId>()
-        observedRunningFlow().collect { observedRunning ->
+        combine(
+            observedRunningFlow(),
+            turnStore.subscribeActiveTurnAgents(),
+        ) { localRunning, redisActive ->
+            localRunning to redisActive
+        }.distinctUntilChanged().collect { (_, redisActive) ->
+            lastKnownActiveTurnIds = redisActive
             mutex.withLock {
                 if (closed) return@withLock
-                val activeTurnIds = queryActiveTurnIds()
                 withContext(dispatcher) {
                     if (closed) return@withContext
                     database.suspendTransaction(dispatcher) {
-                        groupNonces.runningChanged(runningGroups(activeTurnIds))
-                    }
-                    val changed = (observedRunning - previouslyRunning) + (previouslyRunning - observedRunning)
-                    previouslyRunning = observedRunning
-                    changed.forEach { tryPublishSignal(BackendSignalKeys.agentRunning(it)) }
-                }
-            }
-        }
-    }
-
-    suspend fun handleExternalSignal(
-        key: String,
-        onTimelineSignal: suspend (AgentId) -> Unit,
-        onDeletedSignal: suspend (AgentId) -> Unit,
-    ) {
-        if (key == BackendSignalKeys.SessionGroups) {
-            mutex.withLock {
-                if (closed) return@withLock
-                val activeTurnIds = queryActiveTurnIds()
-                withContext(dispatcher) {
-                    if (!closed) refreshGroupsLocked(activeTurnIds)
-                }
-            }
-            return
-        }
-        val parts = key.split('.')
-        if (parts.size != 3 || parts[0] != "agent") return
-        val agentId = parts[1].toIntOrNull()?.takeIf { it >= 0 }?.let(::AgentId) ?: return
-        when (key) {
-            BackendSignalKeys.agentRunning(agentId) -> mutex.withLock {
-                if (closed) return@withLock
-                val activeTurnIds = queryActiveTurnIds()
-                withContext(dispatcher) {
-                    if (!closed) {
-                        database.suspendTransaction(dispatcher) {
-                            groupNonces.runningChanged(runningGroups(activeTurnIds))
-                        }
+                        groupNonces.runningChanged(runningGroups(redisActive))
                     }
                 }
             }
-            BackendSignalKeys.agentTimeline(agentId) -> onTimelineSignal(agentId)
-            BackendSignalKeys.agentAwaitDeadline(agentId) -> withLockOnDispatcher {
-                if (!closed) refreshDeadline(agentId)
-            }
-            BackendSignalKeys.agentDeleted(agentId) -> onDeletedSignal(agentId)
         }
     }
 
@@ -214,8 +158,7 @@ internal class PostgresSessionProjections(
                 if (!closed) {
                     val deadlines = database.suspendTransaction(dispatcher) {
                         val currentDeadlines = queryAwaitDeadlines()
-                        mutableEntries.value = querySessionInventory()
-                        groupNonces.reconcile(readSessionGroupNonces(), runningGroups(activeTurnIds))
+                        groupNonces.resynced(runningGroups(activeTurnIds))
                         currentDeadlines
                     }
                     mutableAwaitDeadlines.update { deadlines }
@@ -245,7 +188,7 @@ internal class PostgresSessionProjections(
     suspend fun getEntry(rootAgentId: AgentId): KodexSessionEntry {
         requireOpen()
         val activeSessions = openSessions.value
-        val remoteRunning = turnStore.getTurnState(rootAgentId).isActive
+        val remoteRunning = turnStore.getTurnState(rootAgentId) != null
         val activeTurnIds = if (remoteRunning) setOf(rootAgentId) else emptySet()
         return database.suspendTransaction(dispatcher) {
             requireOpen()
@@ -269,7 +212,6 @@ internal class PostgresSessionProjections(
                 val groupKey = SessionCatalogGroup(cwd = row.cwd, environmentId = row.environmentId)
                 StoredSessionGroup(
                     cwd = row.cwd,
-                    groupNonce = row.nonce,
                     latestUpdatedAt = row.latestUpdatedAt,
                     hasRunning = groupKey in running,
                     hasUnarchived = row.hasUnarchived,
@@ -292,41 +234,16 @@ internal class PostgresSessionProjections(
             requireOpen()
             readSessionGroupPage(cwd, includeArchived, limit, environmentId)
         }
-        StoredSessionGroupPage(page.nonce, page.entries.map { toEntry(it, active, activeTurnIds) }, page.hiddenCount)
-    }
-
-    suspend fun listUndeliveredAskUserAnswers(limit: Int): List<UndeliveredAskUserAnswer> {
-        require(limit >= 0) { "Limit $limit must be non-negative." }
-        if (limit == 0) {
-            database.suspendTransaction(dispatcher) { requireOpen() }
-            return emptyList()
-        }
-        val rawRows = database.suspendTransaction(dispatcher) {
-            requireOpen()
-            queryPendingAskUserDeliveries(limit)
-        }
-        return decodePendingAskUserDeliveryRows(rawRows)
-    }
-
-    fun tryPublishSignal(routingKey: String) {
-        try {
-            broker.tryPublish(BackendMqExchanges.Broadcast, routingKey, byteArrayOf(), originHeaders)
-        } catch (_: Exception) {
-            // The mutation has already committed or completed; invalidation is best effort.
-        }
+        StoredSessionGroupPage(page.entries.map { toEntry(it, active, activeTurnIds) }, page.hiddenCount)
     }
 
     private suspend fun archive(rootAgentId: AgentId, value: Boolean): Unit = withLockOnDispatcher {
         requireOpen()
-        val groupChanges = broker.publishAfterCommit(originHeaders) { signals ->
-            database.transaction {
-                lockAgent(rootAgentId)
-                requireRoot(rootAgentId)
-                if (!archiveRoot(rootAgentId, value)) return@transaction emptyMap()
-                val group = checkNotNull(sessionCatalogGroup(rootAgentId))
-                signals.add(BackendSignalKeys.SessionGroups)
-                recordSessionGroupMutation(group, group)
-            }
+        val groupChanges = database.transaction {
+            lockAgent(rootAgentId)
+            requireRoot(rootAgentId)
+            if (!archiveRoot(rootAgentId, value)) return@transaction emptySet()
+            setOf(checkNotNull(sessionCatalogGroup(rootAgentId)))
         }
         publishGroupsCommitted(groupChanges)
     }
@@ -349,13 +266,6 @@ internal class PostgresSessionProjections(
             override val environmentId = row.environmentId
             override suspend fun archive() = archive(rootId, true)
             override suspend fun unarchive() = archive(rootId, false)
-        }
-    }
-
-    private fun refreshGroupsLocked(activeTurnIds: Set<AgentId>) {
-        database.transaction {
-            mutableEntries.value = querySessionInventory()
-            groupNonces.reconcile(readSessionGroupNonces(), runningGroups(activeTurnIds))
         }
     }
 
@@ -417,13 +327,6 @@ internal fun JdbcTransaction.queryAgentEnvironmentId(agentId: AgentId): String? 
         .where { AgentsTable.agentId eq agentId.value }
         .singleOrNull()
         ?.get(SessionCatalogViewTable.environmentId)
-
-internal fun JdbcTransaction.querySessionInventory(): List<AgentId> =
-    AgentsTable
-        .select(AgentsTable.agentId)
-        .where { AgentsTable.parentAgentId.isNull() }
-        .orderBy(AgentsTable.agentId to SortOrder.ASC)
-        .map { AgentId(it[AgentsTable.agentId]) }
 
 internal fun JdbcTransaction.queryAwaitDeadlines(): Map<AgentId, PendingAwaitDeadline> =
     queryAllAgentAwaitDeadlines().associate { stored ->

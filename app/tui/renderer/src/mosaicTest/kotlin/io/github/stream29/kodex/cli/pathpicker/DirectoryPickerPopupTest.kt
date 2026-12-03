@@ -41,9 +41,11 @@ val directoryPickerPopupTest by testSuite {
     test("typeahead commands read the current filter across consecutive keys before another snapshot") {
         val directory = Path("/fixture")
         val viewModel = ControlledDirectoryPickerViewModel(directory)
+        val alpha = Path(directory, "alpha").toString()
+        val zulu = Path(directory, "zulu").toString()
         viewModel.state.value = DirectoryPickerState(loadState = DirectoryPickerLoadState.Ready(
-            1, directory, directory, listOf(Path(directory, "alpha"), Path(directory, "zulu")),
-            directory.parent, listOf(Path(directory, "alpha"), Path(directory, "zulu")).associateWith { it.name },
+            1, directory.toString(), directory.toString(), listOf(alpha, zulu),
+            directory.parent?.toString(), mapOf(alpha to "alpha", zulu to "zulu"),
         ))
         runMosaicTest {
             setContentAndSnapshot {
@@ -70,7 +72,7 @@ val directoryPickerPopupTest by testSuite {
         val directory = Path("/tmp/directory-picker-default-focus")
         val viewModel = ControlledDirectoryPickerViewModel(directory)
         var dismissed = false
-        var selected: Path? = null
+        var selected: String? = null
 
         runMosaicTest {
             setContentAndSnapshot {
@@ -93,7 +95,7 @@ val directoryPickerPopupTest by testSuite {
             awaitSnapshotUntil { selected != null || dismissed }
         }
 
-        assertEquals(directory, selected)
+        assertEquals(directory.toString(), selected)
         assertFalse(dismissed)
     }
 
@@ -104,7 +106,7 @@ val directoryPickerPopupTest by testSuite {
         try {
             val viewModel = viewModels.create(directory, setOf(root, directory, Path(directory, "child")))
             var expanded by mutableStateOf(true)
-            var selected: Path? = null
+            var selected: String? = null
 
             runMosaicTest {
                 setContentAndSnapshot {
@@ -140,7 +142,7 @@ val directoryPickerPopupTest by testSuite {
                 awaitSnapshotUntil { selected != null }
             }
 
-            assertEquals(directory, selected)
+            assertEquals(directory.toString(), selected)
             assertFalse(expanded)
         } finally {
             viewModels.close()
@@ -210,7 +212,7 @@ val directoryPickerPopupTest by testSuite {
                     Path(root, "zulu"),
                 ),
             )
-            var selected: Path? = null
+            var selected: String? = null
 
             runMosaicTest {
                 setContentAndSnapshot {
@@ -249,7 +251,7 @@ val directoryPickerPopupTest by testSuite {
                 awaitSnapshotUntil { selected != null }
             }
 
-            assertEquals(matchingDirectory, selected)
+            assertEquals(matchingDirectory.toString(), selected)
         } finally {
             viewModels.close()
         }
@@ -336,7 +338,7 @@ private class DirectoryPickerViewModels {
 
     fun create(initialDirectory: Path, directories: Set<Path>): DirectoryPickerViewModel =
         createDirectoryPickerViewModel(
-            initialDirectory,
+            initialDirectory.toString(),
             object : DirectoryPickerDependencies {
                 override val browser: DirectoryPickerBrowser = InMemoryDirectoryPickerBrowser(directories)
             },
@@ -351,26 +353,29 @@ private class DirectoryPickerViewModels {
 private class InMemoryDirectoryPickerBrowser(
     private val directories: Set<Path>,
 ) : DirectoryPickerBrowser {
-    override suspend fun validate(directory: Path): DirectoryPickerValidationResult =
-        if (directory in directories) {
-            DirectoryPickerValidationResult.Success(directory)
+    override suspend fun validate(directory: String): DirectoryPickerValidationResult {
+        val path = Path(directory)
+        return if (path in directories) {
+            DirectoryPickerValidationResult.Success(path.toString())
         } else {
-            DirectoryPickerValidationResult.Failure(DirectoryPickerFailure.NotDirectory(directory), directory.parent)
+            DirectoryPickerValidationResult.Failure(DirectoryPickerFailure.NotDirectory(directory), path.parent?.toString())
         }
+    }
 
-    override suspend fun load(directory: Path): DirectoryPickerLoadResult {
-        if (directory !in directories) {
-            return DirectoryPickerLoadResult.Failure(DirectoryPickerFailure.NotDirectory(directory), directory.parent)
+    override suspend fun load(directory: String): DirectoryPickerLoadResult {
+        val path = Path(directory)
+        if (path !in directories) {
+            return DirectoryPickerLoadResult.Failure(DirectoryPickerFailure.NotDirectory(directory), path.parent?.toString())
         }
         val children = directories
-            .filter { it.parent == directory }
+            .filter { it.parent == path }
             .sortedWith(compareBy<Path> { it.name.lowercase() }.thenBy(Path::toString))
         return DirectoryPickerLoadResult.Success(
             DirectoryPickerListing(
-                directory = directory,
-                children = children,
-                parentDirectory = directory.parent,
-                childNames = children.associateWith { it.name },
+                directory = path.toString(),
+                children = children.map(Path::toString),
+                parentDirectory = path.parent?.toString(),
+                childNames = children.associate { it.toString() to it.name },
             ),
         )
     }
@@ -383,20 +388,20 @@ private class ControlledDirectoryPickerViewModel(
         DirectoryPickerState(
             loadState = DirectoryPickerLoadState.Loading(
                 requestId = 1,
-                requestedDirectory = directory,
+                requestedDirectory = directory.toString(),
             ),
         ),
     )
     private val effectChannel = Channel<DirectoryPickerEffect>(Channel.BUFFERED)
     override val effects = effectChannel.receiveAsFlow()
 
-    override fun navigateTo(directory: Path) {}
+    override fun navigateTo(directory: String) {}
     override fun navigateUp() {}
     override fun updateFilter(query: String) { state.value = state.value.copy(filterQuery = query) }
     override fun clearFilter() { updateFilter("") }
     override fun retry() {}
     override fun confirm() {
-        effectChannel.trySend(DirectoryPickerEffect.DirectorySelected(directory))
+        effectChannel.trySend(DirectoryPickerEffect.DirectorySelected(directory.toString()))
     }
     override fun close() {
         effectChannel.close()

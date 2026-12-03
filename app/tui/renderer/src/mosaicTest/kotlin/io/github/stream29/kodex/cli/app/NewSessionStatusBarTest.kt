@@ -320,7 +320,7 @@ val newSessionStatusBarTest by testSuite {
             displayName = "MacBook Pro",
             osPlatform = OsPlatform.Macos,
             hostname = "mac.local",
-            capabilities = EnvironmentCapabilities(emptySet()),
+            capabilities = EnvironmentCapabilities(),
             status = EnvironmentStatus.Online,
         )
         val remoteOffline = EnvironmentDescriptor(
@@ -328,7 +328,7 @@ val newSessionStatusBarTest by testSuite {
             displayName = "Xiaoxin Ubuntu",
             osPlatform = OsPlatform.Linux,
             hostname = "xiaoxin.lan",
-            capabilities = EnvironmentCapabilities(emptySet()),
+            capabilities = EnvironmentCapabilities(),
             status = EnvironmentStatus.Offline,
         )
         val environments = listOf(localEnv, remoteMac, remoteOffline)
@@ -419,7 +419,7 @@ val newSessionStatusBarTest by testSuite {
 
 private fun testSettings(workingDirectory: Path): KodexAgentSettings = KodexAgentSettings(
     model = OpenAiModelId("test-model"),
-    cwd = workingDirectory,
+    cwd = workingDirectory.toString(),
     reasoning = Reasoning(effort = ReasoningEffort.High),
 )
 

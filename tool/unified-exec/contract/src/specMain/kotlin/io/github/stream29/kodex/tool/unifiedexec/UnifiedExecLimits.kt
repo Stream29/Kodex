@@ -3,6 +3,9 @@ package io.github.stream29.kodex.tool.unifiedexec
 /** Minimum command yield in milliseconds on non-Windows hosts. */
 public const val UnifiedExecMinimumYieldTimeMillis: Long = 250L
 
+/** Minimum command yield in milliseconds on Windows hosts. */
+public const val UnifiedExecWindowsMinimumYieldTimeMillis: Long = 10_000L
+
 /** Maximum command yield in milliseconds (10 minutes). */
 public const val UnifiedExecMaximumYieldTimeMillis: Long = 600_000L
 
@@ -11,3 +14,47 @@ public const val UnifiedExecMaximumOutputByteCount: Int = 1_024 * 1_024
 
 /** Duration (10 minutes) a completed session remains in `activeSessions` for cursor reads before eviction. */
 public const val UnifiedExecCompletedSessionRetentionMillis: Long = 600_000L
+
+/** UTF-8 token-budget truncation result preserving the original approximate token count. */
+public data class TruncatedUnifiedExecOutput(
+    public val text: String,
+    public val originalTokenCount: Long,
+)
+
+/**
+ * Truncates this UTF-8 string to [maxOutputTokens] (4 bytes/token, capped at
+ * [UnifiedExecMaximumOutputByteCount]) while preserving UTF-8 codepoint boundaries
+ * and reporting the original approximate token count.
+ */
+public fun String.truncateUnifiedExecOutputToTokenBudget(maxOutputTokens: Long): TruncatedUnifiedExecOutput {
+    val bytes = encodeToByteArray()
+    val originalByteCount = bytes.size
+    val originalTokenCount = (originalByteCount.toLong() + 3L) / 4L
+    val byteBudget = minOf(
+        maxOutputTokens.coerceAtMost(UnifiedExecMaximumOutputByteCount.toLong() / 4L) * 4L,
+        UnifiedExecMaximumOutputByteCount.toLong(),
+    ).toInt()
+    if (originalByteCount <= byteBudget) {
+        return TruncatedUnifiedExecOutput(this, originalTokenCount)
+    }
+    if (byteBudget <= 0) {
+        return TruncatedUnifiedExecOutput("...${originalTokenCount} tokens truncated...", originalTokenCount)
+    }
+    val headBudget = byteBudget / 2
+    val tailBudget = byteBudget - headBudget
+    var headEnd = minOf(bytes.size, headBudget)
+    while (headEnd in 1 until bytes.size && (bytes[headEnd].toInt() and 0b1100_0000) == 0b1000_0000) {
+        headEnd -= 1
+    }
+    var tailStart = (bytes.size - tailBudget).coerceAtLeast(0)
+    while (tailStart < bytes.size && (bytes[tailStart].toInt() and 0b1100_0000) == 0b1000_0000) {
+        tailStart += 1
+    }
+    val omittedTokens = ((originalByteCount - byteBudget).toLong() + 3L) / 4L
+    val prefix = bytes.decodeToString(endIndex = headEnd)
+    val suffix = bytes.decodeToString(startIndex = tailStart)
+    return TruncatedUnifiedExecOutput(
+        text = "$prefix...$omittedTokens tokens truncated...$suffix",
+        originalTokenCount = originalTokenCount,
+    )
+}

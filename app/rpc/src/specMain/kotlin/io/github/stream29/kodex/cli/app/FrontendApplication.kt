@@ -7,7 +7,7 @@ import kotlinx.io.files.Path
 /** Actual production frontend assembly; no prepared Home handle or backend resource is owned here. */
 public expect suspend fun <R> withFrontendApplication(
     connection: FrontendRpcConnection,
-    workingDirectory: Path,
+    workingDirectory: String,
     applicationWidth: Int? = null,
     render: suspend CoroutineScope.(KodexApplication) -> R,
 ): R

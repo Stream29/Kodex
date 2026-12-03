@@ -15,14 +15,14 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
  * propagate; missing data is not synthesized and failed commands are not replayed.
  * [shutdown] ends the local registry, not the shared connection or Home scope.
  */
-public interface PersistedSessionViewModelRegistry : PersistedSessionViewModelFactory {
+public interface PersistedSessionViewModelRegistry {
     /**
      * Opens/reuses one child after idempotently unarchiving its root Session.
      * @throws IllegalStateException if the registry is closed.
      * @throws Exception if unarchive/initial activation/reads fail.
      * @throws kotlinx.coroutines.CancellationException if caller waiting or owner is cancelled.
      */
-    override suspend fun open(rootAgentId: AgentId): PersistedSessionViewModel
+    public suspend fun open(rootAgentId: AgentId): PersistedSessionViewModel
 
     /** Opens one exact Agent without changing persisted Session state. */
     public suspend fun openAgent(agentId: AgentId): AgentTabViewModel

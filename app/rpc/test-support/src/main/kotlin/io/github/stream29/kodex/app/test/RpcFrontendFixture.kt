@@ -17,8 +17,6 @@ import io.github.stream29.kodex.rpc.client.RestoringRpcClient
 import io.github.stream29.kodex.rpc.inmemory.withInMemoryRpc
 import io.github.stream29.kodex.rpc.server.*
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSystem
-import io.github.stream29.kodex.utils.mq.InMemoryMqBroker
-import io.github.stream29.kodex.utils.stream.InMemoryStreamService
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
 import kotlinx.io.files.Path
@@ -42,14 +40,14 @@ public class RpcFrontendFixture internal constructor(
     internal lateinit var completion: Deferred<Unit>
 
     public suspend fun create(name: String = "Test Session"): PersistedSessionViewModel {
-        val session = sessions.open(services.global.createSession(root))
+        val session = sessions.open(services.global.createSession(root.toString()))
         session.rename(name)
         session.settings.first { it.name == name }
         return session
     }
 
     public fun draft(): NewSessionViewModel =
-        drafts.create(NewSessionViewModelArguments(root))
+        drafts.create(NewSessionViewModelArguments(root.toString()))
 
     public suspend fun closeAndJoin(): Unit = withContext(NonCancellable) {
         finish.complete(Unit)
@@ -58,7 +56,7 @@ public class RpcFrontendFixture internal constructor(
 }
 
 public fun testSettings(name: String = "", cwd: Path = Path(".")): KodexAgentSettings =
-    KodexAgentSettings(model = OpenAiModelId("test-model"), cwd = cwd, name = name)
+    KodexAgentSettings(model = OpenAiModelId("test-model"), cwd = cwd.toString(), name = name)
 
 /**
  * Runs the backend on Default. A renderer test may supply its single interaction dispatcher
@@ -97,8 +95,6 @@ public suspend fun startRpcFrontendFixture(
                 },
                 createClient = { client },
                 createLoginClient = { TestLoginClient },
-                broker = InMemoryMqBroker(),
-                streamService = InMemoryStreamService(),
                 seed = { repository -> seed(repository, resolvedRoot) },
             ) { backend ->
                 withInMemoryRpc(backend::register) { raw ->

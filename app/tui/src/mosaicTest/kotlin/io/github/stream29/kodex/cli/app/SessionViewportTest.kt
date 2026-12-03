@@ -157,7 +157,6 @@ val sessionViewportTest by testSuite {
                                     side = SessionSidebarSide.Left,
                                     content = SidebarContent.HistoryIndex,
                                     selectedAgent = agent,
-                                    dropdownState = rememberTuiDropdownState(),
                                     columns = sidebarColumns,
                                     rows = 17,
                                     onHoverChanged = {},

@@ -42,7 +42,7 @@ val cliFailureLoggingTest by testSuite(compartment = { TestCompartment.RealTime 
         try {
             KotlinLoggingConfiguration.direct.logLevel = Level.OFF
             val messages = mutableListOf<String>()
-            val result = runCliSafely(false, ::processId, { logCliFailure(it, home) }, messages::add) { throw failure }
+            val result = runCliSafely({ logCliFailure(it, home) }, messages::add) { throw failure }
             assertEquals(1, result)
             assertEquals(listOf("Unable to run Kodex: outer failure marker"), messages)
             val stderr = mutableListOf<String>()

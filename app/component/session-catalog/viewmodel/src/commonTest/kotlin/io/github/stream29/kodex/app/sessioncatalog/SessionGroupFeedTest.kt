@@ -96,12 +96,11 @@ val sessionGroupFeedTest by testSuite {
 
             summaryGate.complete(Unit)
             runCurrent()
-            assertEquals(1L, feed.state.value.groups!!.single { it.cwd == "/recent" }.groupNonce)
             assertEquals(oldPages, feed.state.value.pages)
 
             pageGate.complete(Unit)
             runCurrent()
-            assertEquals(1L, feed.state.value.pages.getValue(recentKey).groupNonce)
+            assertEquals("revision 1", feed.state.value.pages.getValue(recentKey).entries.single().name)
             remount.cancelAndJoin()
         }
     }
@@ -126,7 +125,7 @@ val sessionGroupFeedTest by testSuite {
             assertEquals(3, reads.pageCalls.count { it.key == recentKey })
             assertEquals(1, reads.pageCalls.count { it.key == previousKey })
             assertEquals(1, reads.summaryCalls)
-            assertEquals(5L, feed.state.value.pages.getValue(recentKey).groupNonce)
+            assertEquals("revision 5", feed.state.value.pages.getValue(recentKey).entries.single().name)
 
             reads.summaryNonce.value++
             runCurrent()
@@ -242,9 +241,67 @@ val sessionGroupFeedTest by testSuite {
             reads.emit(envA)
             runCurrent()
             assertEquals(envBCallsBefore, reads.pageCalls.count { it.key == envB })
-            assertEquals(1L, feed.state.value.pages.getValue(envA).groupNonce)
-            assertEquals(0L, feed.state.value.pages.getValue(envB).groupNonce)
+            assertEquals("revision 1", feed.state.value.pages.getValue(envA).entries.single().name)
+            assertEquals("revision 0", feed.state.value.pages.getValue(envB).entries.single().name)
 
+            mount.cancelAndJoin()
+        }
+    }
+
+    test("equal token re-emitted after transport replacement still triggers summary and page refresh") {
+        runTest {
+            val summaryTokens = kotlinx.coroutines.flow.MutableSharedFlow<Long>(replay = 1)
+            val pageTokens = kotlinx.coroutines.flow.MutableSharedFlow<Long>(replay = 1)
+            summaryTokens.tryEmit(0L)
+            pageTokens.tryEmit(0L)
+            var generation = 1
+            var summaryCalls = 0
+            var pageCalls = 0
+            val reads = object : SessionGroupReads {
+                override fun getSessionGroupsNonceFlow(): Flow<Long> = summaryTokens
+                override suspend fun listSessionGroups(): List<SessionGroupSummary> {
+                    summaryCalls++
+                    return listOf(
+                        SessionGroupSummary(
+                            cwd = "/work",
+                            latestUpdatedAt = Instant.fromEpochSeconds(generation.toLong()),
+                            hasRunning = false,
+                            hasUnarchived = true,
+                        ),
+                    )
+                }
+
+                override fun getSessionGroupNonceFlow(cwd: String?, environmentId: String): Flow<Long> = pageTokens
+                override suspend fun listSessionsInGroup(
+                    cwd: String?,
+                    includeArchived: Boolean,
+                    limit: Int?,
+                    environmentId: String,
+                ): SessionGroupPage {
+                    pageCalls++
+                    return SessionGroupPage(
+                        cwd = cwd,
+                        entries = listOf(SessionCatalogEntry(AgentId(1), "gen $generation", archived = false)),
+                        hiddenCount = 0,
+                        environmentId = environmentId,
+                    )
+                }
+            }
+            val feed = SessionGroupFeed(reads)
+            val mount = launch { feed.observe(MutableStateFlow(null)) { throw it } }
+            runCurrent()
+            assertEquals(1, summaryCalls)
+            assertEquals(1, pageCalls)
+            assertEquals("gen 1", feed.state.value.pages.getValue(localKey("/work")).entries.single().name)
+
+            // Simulate backend restart / transport replacement emitting the same initial 0L token.
+            generation = 2
+            summaryTokens.emit(0L)
+            pageTokens.emit(0L)
+            runCurrent()
+            assertEquals(2, summaryCalls)
+            assertEquals(2, pageCalls)
+            assertEquals("gen 2", feed.state.value.pages.getValue(localKey("/work")).entries.single().name)
             mount.cancelAndJoin()
         }
     }
@@ -280,9 +337,8 @@ private class GroupReads(
         summaryGate?.await()
         return groups.mapIndexed { index, key ->
             SessionGroupSummary(
-                key.cwd,
-                nonces.getValue(key).value,
-                Instant.fromEpochSeconds(if (key.cwd == null) 9 else index.toLong()),
+                cwd = key.cwd,
+                latestUpdatedAt = Instant.fromEpochSeconds(if (key.cwd == null) 9 else index.toLong()),
                 hasRunning = false,
                 hasUnarchived = key !in archiveOnly,
                 environmentId = key.environmentId,
@@ -317,6 +373,6 @@ private class GroupReads(
                 environmentId = key.environmentId,
             ),
         )
-        return SessionGroupPage(cwd, nonce, entries, 0, environmentId = key.environmentId)
+        return SessionGroupPage(cwd, entries, 0, environmentId = key.environmentId)
     }
 }

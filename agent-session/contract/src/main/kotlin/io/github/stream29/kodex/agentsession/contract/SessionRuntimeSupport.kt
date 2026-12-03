@@ -114,7 +114,7 @@ public class SessionResidencyTable(
                     }
                     val expired = mutex.withLock {
                         if (openRoots[agentId] !== handle) return@launch
-                        if (session.runtime.runningTurn.value != null) {
+                        if (session.runtime.runningTurn.value != null || session.runtime.shouldHoldResidency()) {
                             renewLocked(handle)
                             false
                         } else if (handle.deadline > origin.elapsedNow()) {

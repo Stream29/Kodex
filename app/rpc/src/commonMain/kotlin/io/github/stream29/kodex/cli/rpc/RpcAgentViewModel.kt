@@ -247,7 +247,7 @@ internal class RpcAgentViewModel(
 
     override suspend fun updateModel(model: OpenAiModelId): Unit =
         edit({ it.model }, { it.copy(model = model) })
-    override suspend fun updateWorkingDirectory(workingDirectory: Path): Unit =
+    override suspend fun updateWorkingDirectory(workingDirectory: String): Unit =
         edit({ it.cwd }, { it.copy(cwd = workingDirectory) })
     override suspend fun updateReasoningEffort(reasoningEffort: ReasoningEffort): Unit =
         edit({ it.reasoning.effort }, { it.copy(reasoning = it.reasoning.copy(effort = reasoningEffort)) })

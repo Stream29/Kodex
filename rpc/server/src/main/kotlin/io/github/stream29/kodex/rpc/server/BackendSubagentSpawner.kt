@@ -23,7 +23,6 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.job
-import kotlinx.io.files.Path
 
 internal class BackendSubagentSpawner(
     private val repository: KodexSessionRepository,
@@ -49,26 +48,28 @@ internal class BackendSubagentSpawner(
         val parentSettings = parent.storage.getSettingsAtOrNull(Int.MAX_VALUE)
             ?: return SubagentSpawnResult.Rejected(SubagentSpawnRejection.InvalidSource)
         val sessionEnvId = repository.getSessionEnvironmentId(parentId)
-        val settings = when (val decision = decideSubagentCreationWithResolver(
+            ?.trim()
+            ?.takeIf(String::isNotEmpty)
+            ?: BuiltInLocalEnvironmentIdValue
+        val settings = when (val decision = decideSubagentCreation(
             parent = parentSettings,
             modelOverride = request.model,
             effortOverride = request.reasoningEffort,
             directoryOverride = request.workingDirectory,
             models = models,
             resolveDirectory = { value, mustBeAbsolute ->
-                if (sessionEnvId != null && sessionEnvId != BuiltInLocalEnvironmentIdValue) {
+                if (sessionEnvId != BuiltInLocalEnvironmentIdValue) {
                     val remoteResult = validateEnvironmentDirectory(
                         sessionEnvId,
                         DirectoryQuery(
                             path = value,
-                            launchBaseDirectory = parentSettings.cwd.toString(),
+                            launchBaseDirectory = parentSettings.cwd,
                             environmentId = sessionEnvId,
                         ),
                     )
                     when (remoteResult) {
-                        is DirectoryValidationResult.Directory -> Path(remoteResult.path)
-                        is DirectoryValidationResult.Failure -> null
-                        null -> resolveSpawnDirectory(value, mustBeAbsolute)
+                        is DirectoryValidationResult.Directory -> remoteResult.path
+                        is DirectoryValidationResult.Failure, null -> null
                     }
                 } else {
                     resolveSpawnDirectory(value, mustBeAbsolute)

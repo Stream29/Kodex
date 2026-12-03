@@ -9,8 +9,6 @@ import io.github.stream29.kodex.openai.TextControls
 import io.github.stream29.kodex.openai.ThreadGoal
 import io.github.stream29.kodex.openai.ToolChoice
 import io.github.stream29.kodex.openai.UpdatePlanArgs
-import io.github.stream29.kodex.utils.kotlinxioserialization.PathAsStringSerializer
-import kotlinx.io.files.Path
 import kotlinx.serialization.EncodeDefault
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
@@ -55,9 +53,8 @@ public data class KodexAgentSettings(
     public val previousWindowId: String? = null,
     /** Provider context-window id represented by this settings snapshot. */
     public val windowId: String = "",
-    @Serializable(with = PathAsStringSerializer::class)
     @EncodeDefault(EncodeDefault.Mode.ALWAYS)
-    public val cwd: Path = Path("."),
+    public val cwd: String = ".",
     public val name: String = "",
     public val autoCompactionTokenLimit: Long? = null,
     public val requestUserInputMode: RequestUserInputMode = RequestUserInputMode.AskUser,

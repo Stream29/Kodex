@@ -7,10 +7,12 @@ import io.github.stream29.kodex.agentstate.test.TestAgentContextSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePlanUpdate
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingPlanUpdate
 import io.github.stream29.kodex.agentstorage.contract.getCommitsIn
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
 import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
+import io.github.stream29.kodex.agentturn.inmemory.InMemoryTurnStore
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.PlanItemArg
@@ -53,14 +55,16 @@ val updatePlanToolTest by testSuite {
                     )
                 }
             }
+            val turnStore = InMemoryTurnStore()
             val state = KodexAgentState(
                 client = client,
                 storage = InMemoryKodexAgentStorage(
                     KodexAgentSettings(model = OpenAiModelId("test-model")),
                 ),
                 contextSettings = TestAgentContextSettings,
+                turnStore = turnStore,
             )
-            state.appendUserMessage(listOf(ContentItem.InputText("Update the plan.")))
+            state.modify { it.commit(StableUserMessage(listOf(ContentItem.InputText("Update the plan.")))) }
             state.requestResponseApi()
 
             val pending = assertIs<PendingPlanUpdate>(

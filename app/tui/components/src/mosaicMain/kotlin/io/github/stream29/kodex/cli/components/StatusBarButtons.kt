@@ -5,7 +5,6 @@ import com.jakewharton.mosaic.layout.background
 import com.jakewharton.mosaic.modifier.Modifier
 import io.github.stream29.kodex.utils.terminaltext.takeLastFittingTerminalWidth
 import io.github.stream29.kodex.utils.terminaltext.terminalCellWidth
-import kotlinx.io.files.Path
 
 @Composable
 public actual fun SettingsStatusButton(onOpenSettings: () -> Unit) {
@@ -20,7 +19,7 @@ public actual fun SettingsStatusButton(onOpenSettings: () -> Unit) {
 @Composable
 public actual fun WorkingDirectoryStatusButton(
     columns: Int,
-    workingDirectory: Path,
+    workingDirectory: String,
     enabled: Boolean,
     onBrowse: () -> Unit,
 ) {
@@ -34,11 +33,11 @@ public actual fun WorkingDirectoryStatusButton(
 }
 
 public actual fun workingDirectoryStatusLabel(
-    workingDirectory: Path,
+    workingDirectory: String,
     columns: Int,
 ): String {
     if (columns < WorkingDirectoryExpandedLabelMinimumColumns) return "cwd"
-    val path = workingDirectory.toString()
+    val path = workingDirectory
     val maximumPathWidth = if (columns >= WorkingDirectoryWideLabelMinimumColumns) {
         WorkingDirectoryWidePathMaximumWidth
     } else {

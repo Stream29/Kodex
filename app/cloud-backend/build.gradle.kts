@@ -7,6 +7,8 @@ import org.gradle.api.file.ConfigurableFileCollection
 import org.gradle.api.file.DirectoryProperty
 import org.gradle.api.file.DuplicatesStrategy
 import org.gradle.api.file.FileSystemOperations
+import org.gradle.api.provider.Property
+import org.gradle.api.tasks.Input
 import org.gradle.api.tasks.InputFiles
 import org.gradle.api.tasks.OutputDirectory
 import org.gradle.api.tasks.PathSensitive
@@ -38,6 +40,9 @@ abstract class PrecompressWebResourcesTask : DefaultTask() {
     @get:InputFiles
     @get:PathSensitive(PathSensitivity.RELATIVE)
     abstract val sourceDistribution: ConfigurableFileCollection
+
+    @get:Input
+    abstract val nodeCommand: Property<String>
 
     @get:OutputDirectory
     abstract val outputDirectory: DirectoryProperty
@@ -95,7 +100,7 @@ abstract class PrecompressWebResourcesTask : DefaultTask() {
                 walk(root);
             """.trimIndent()
             execOps.exec {
-                commandLine("node", "-e", brotliScript, staticWebDir.absolutePath)
+                commandLine(nodeCommand.get(), "-e", brotliScript, staticWebDir.absolutePath)
             }
         }
     }
@@ -103,6 +108,7 @@ abstract class PrecompressWebResourcesTask : DefaultTask() {
 
 val precompressWebResources = tasks.register<PrecompressWebResourcesTask>("precompressWebResources") {
     sourceDistribution.from(webDistribution)
+    nodeCommand.set(providers.gradleProperty("kodex.nodeCommand").orElse("node"))
     outputDirectory.set(layout.buildDirectory.dir("generated/web-static"))
 }
 
@@ -121,8 +127,7 @@ dependencies {
     api(project(":agent-turn-contract"))
     api(project(":agent-turn-core"))
     api(project(":agent-turn-redis"))
-    api(project(":utils-stream-redis"))
-    api(project(":utils-mq-rabbitmq"))
+    api(project(":utils-redis"))
     api(libs.kotlinx.coroutines.core)
     api(libs.kotlinx.serialization.json)
     implementation(project(":app-rpc-protocol"))
@@ -149,18 +154,16 @@ dependencies {
     implementation(project(":utils-images"))
     implementation(project(":utils-kotlinx-io-coroutines"))
     implementation(project(":utils-ktor-client-ext"))
-    implementation(project(":utils-oauth-loopback"))
     implementation(project(":utils-patch"))
     implementation(project(":utils-rpc-exception"))
     implementation(project(":utils-shell-client"))
+    implementation(project(":utils-shell-client-system"))
     implementation(libs.bcpkix.jdk18on)
     implementation(libs.clikt.core)
     implementation(libs.kotlin.logging)
     implementation(libs.kotlinx.rpc.krpc.ktor.server)
     implementation(libs.kotlinx.rpc.krpc.server)
     implementation(libs.kotlinx.rpc.krpc.serialization.json)
-    implementation(libs.ktor.client.core)
-    implementation(libs.ktor.client.java)
     implementation(libs.ktor.http)
     implementation(libs.ktor.serialization.kotlinx.json)
     implementation(libs.ktor.server.auth)
@@ -180,7 +183,6 @@ dependencies {
     implementation(libs.ktor.server.websockets)
     implementation(libs.postgresql)
     implementation(libs.hikaricp)
-    implementation(libs.sqlite.jdbc)
     runtimeOnly(libs.logback.classic)
     testImplementation(project(":agent-session-test"))
     testImplementation(project(":agent-turn-in-memory"))
@@ -205,7 +207,6 @@ val cloudE2eEnvNames = listOf(
     "KODEX_TEST_CLOUD_PG_RO_USER",
     "KODEX_TEST_CLOUD_PG_RO_PASSWORD",
     "KODEX_TEST_CLOUD_REDIS_URI",
-    "KODEX_TEST_CLOUD_RABBITMQ_URI",
     "KODEX_TEST_PG_HOST",
     "KODEX_TEST_PG_PORT",
     "KODEX_TEST_PG_DB",

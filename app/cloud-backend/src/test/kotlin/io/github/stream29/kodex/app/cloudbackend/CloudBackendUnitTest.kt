@@ -335,68 +335,68 @@ val cloudBackendUnitTest by testSuite(compartment = { TestCompartment.RealTime }
         }
     }
 
-    test("KtorOpenAiDeviceAuthGateway starts and polls OpenAI Device Code Auth via mock HttpClient") {
+    test("AgentCliCredentialRegistry supports host-bound issue, rotate, expiry, and immediate revocation") {
         withTimeout(10.seconds) {
-            var pollCount = 0
-            val engine = MockEngine { request ->
-                when (request.url.toString()) {
-                    "https://mock.openai.test/device/start" -> respond(
-                        content = """{"device_auth_id":"dev-123","user_code":"ABCD-EFGH","interval":7}""",
-                        status = HttpStatusCode.OK,
-                        headers = headersOf(HttpHeaders.ContentType, ContentType.Application.Json.toString()),
-                    )
-                    "https://mock.openai.test/device/poll" -> {
-                        pollCount++
-                        when (pollCount) {
-                            1 -> respond(
-                                content = """{"error":"authorization_pending"}""",
-                                status = HttpStatusCode.Forbidden,
-                                headers = headersOf(HttpHeaders.ContentType, ContentType.Application.Json.toString()),
-                            )
-                            2 -> respond(
-                                content = """{"authorization_code":"secret-auth-code-never-logged"}""",
-                                status = HttpStatusCode.OK,
-                                headers = headersOf(HttpHeaders.ContentType, ContentType.Application.Json.toString()),
-                            )
-                            else -> respond(
-                                content = """{"error":"expired_token"}""",
-                                status = HttpStatusCode.BadRequest,
-                                headers = headersOf(HttpHeaders.ContentType, ContentType.Application.Json.toString()),
-                            )
-                        }
-                    }
-                    else -> error("Unexpected URL: ${request.url}")
-                }
+            var now = kotlin.time.Instant.parse("2026-12-03T00:00:00Z")
+            val testClock = object : Clock {
+                override fun now(): kotlin.time.Instant = now
             }
-            val client = HttpClient(engine)
+            val registry = AgentCliCredentialRegistry(clock = testClock)
+            val revokedEvents = mutableListOf<Set<String>>()
+            registry.setRevocationListener { revokedEvents.add(it) }
+
+            val key1 = AgentCliHostKey(
+                agentId = io.github.stream29.kodex.agentstorage.cleanmodels.AgentId(7),
+                invocationId = "inv-1",
+                environmentId = io.github.stream29.kodex.env.protocol.EnvironmentId("env-alpha"),
+                connectionGeneration = io.github.stream29.kodex.env.protocol.ConnectionGeneration(1L),
+            )
+            val issued1 = registry.issue(key1, ttl = 10.seconds)
+            assertTrue(issued1.plaintextToken.startsWith("kdx_cli_"))
+            assertFalse(issued1.toString().contains(issued1.plaintextToken))
+            assertEquals(key1, registry.verify(issued1.plaintextToken)?.hostKey)
+
+            // Rotation revokes old credential for the same host key and issues a new one.
+            val rotated = registry.rotate(key1, ttl = 10.seconds)
+            assertNull(registry.verify(issued1.plaintextToken))
+            assertEquals(key1, registry.verify(rotated.plaintextToken)?.hostKey)
+            assertTrue(revokedEvents.any { issued1.credentialId in it })
+
+            // Generation supersession revokes only that generation.
+            val keyGen2 = key1.copy(connectionGeneration = io.github.stream29.kodex.env.protocol.ConnectionGeneration(2L))
+            val issuedGen2 = registry.issue(keyGen2, ttl = 10.seconds)
+            registry.revokeByEnvironment(key1.environmentId, key1.connectionGeneration)
+            assertNull(registry.verify(rotated.plaintextToken))
+            assertNotNull(registry.verify(issuedGen2.plaintextToken))
+
+            // Expiry invalidates credentials without DB churn.
+            now = kotlin.time.Instant.parse("2026-12-03T00:00:11Z")
+            assertNull(registry.verify(issuedGen2.plaintextToken))
+        }
+    }
+
+    test("CloudOAuthCallbackHub matches reverse-proxy path-prefixed redirect URIs by internal callback target") {
+        withTimeout(10.seconds) {
+            val hub = CloudOAuthCallbackHub()
+            val candidates = hub.candidateRedirectUris("https://proxy.example.com/kodex", OAuthTarget.OpenAi(io.github.stream29.kodex.cli.settings.KodexAuthSource.Kodex))
+            assertEquals(listOf("https://proxy.example.com/kodex/oauth/openai/callback"), candidates)
+
+            val listener = hub.openListener(this, OAuthTarget.OpenAi(io.github.stream29.kodex.cli.settings.KodexAuthSource.Kodex), candidates)
             try {
-                val gateway = KtorOpenAiDeviceAuthGateway(
-                    config = CloudOAuthOpenAiConfig(
-                        deviceAuthStartUrl = "https://mock.openai.test/device/start",
-                        deviceAuthPollUrl = "https://mock.openai.test/device/poll",
-                        verificationUri = "https://auth.openai.com/codex/device",
-                    ),
-                    httpClient = client,
+                listener.armStateWithAdmission("prefixed-state") { true }
+                val accepted = hub.handleCallback(
+                    target = CloudOAuthCallbackTarget.OpenAi,
+                    query = mapOf("state" to listOf("prefixed-state"), "code" to listOf("auth-code-123")),
+                    rawQuery = "state=prefixed-state&code=auth-code-123",
                 )
-                val started = gateway.startDeviceAuth()
-                assertEquals("dev-123", started.deviceAuthId)
-                assertEquals("ABCD-EFGH", started.userCode)
-                assertEquals("https://auth.openai.com/codex/device", started.verificationUri)
-                assertEquals(7, started.intervalSeconds)
-
-                val firstPoll = gateway.pollDeviceAuth("dev-123", "ABCD-EFGH")
-                assertEquals("pending", firstPoll.status)
-                assertNull(firstPoll.error)
-
-                val secondPoll = gateway.pollDeviceAuth("dev-123", "ABCD-EFGH")
-                assertEquals("completed", secondPoll.status)
-                assertNull(secondPoll.error)
-
-                val thirdPoll = gateway.pollDeviceAuth("dev-123", "ABCD-EFGH")
-                assertEquals("failed", thirdPoll.status)
-                assertNotNull(thirdPoll.error)
+                assertTrue(accepted)
+                val callbackUrl = listener.awaitCallback()
+                assertEquals(
+                    "https://proxy.example.com/kodex/oauth/openai/callback?state=prefixed-state&code=auth-code-123",
+                    callbackUrl,
+                )
             } finally {
-                client.close()
+                listener.closeAndJoin()
             }
         }
     }
@@ -478,10 +478,11 @@ val cloudBackendUnitTest by testSuite(compartment = { TestCompartment.RealTime }
                 }.bodyAsText()
                 assertEquals("https|kodex.example.com|443|https://kodex.example.com|true", xfwd)
 
+                // Forwarded (RFC 7239) plugin is removed (§1.6.1); only single-hop X-Forwarded-* is trusted.
                 val rfc7239 = client.get("http://127.0.0.1:$trustedPort/origin") {
                     header(HttpHeaders.Forwarded, """proto=https;host="kodex.example.com:8443"""")
                 }.bodyAsText()
-                assertEquals("https|kodex.example.com|8443|https://kodex.example.com:8443|true", rfc7239)
+                assertEquals("http|127.0.0.1|$trustedPort|http://127.0.0.1:$trustedPort|true", rfc7239)
 
                 val spoofed = client.get("http://127.0.0.1:$untrustedPort/origin") {
                     header(HttpHeaders.XForwardedProto, "https")
@@ -624,17 +625,17 @@ val cloudBackendUnitTest by testSuite(compartment = { TestCompartment.RealTime }
                 timeout = 2.seconds,
                 checkPostgres = { markStartedAndWait(); true },
                 checkRedis = { markStartedAndWait(); true },
-                checkRabbitMq = { markStartedAndWait(); true },
+                checkTurnWakeupWorker = { markStartedAndWait(); true },
             )
             assertEquals(Triple(true, true, true), healthy)
 
-            // Stalled Redis check times out strictly without failing healthy PG/RabbitMQ checks!
+            // Stalled Redis check times out strictly without failing healthy PG/wakeup worker checks!
             val startedAt = TimeSource.Monotonic.markNow()
             val degraded = runReadinessChecks(
                 timeout = 250.milliseconds,
                 checkPostgres = { true },
                 checkRedis = { delay(10.seconds); true },
-                checkRabbitMq = { true },
+                checkTurnWakeupWorker = { true },
             )
             val elapsed = startedAt.elapsedNow()
             assertEquals(Triple(true, false, true), degraded)

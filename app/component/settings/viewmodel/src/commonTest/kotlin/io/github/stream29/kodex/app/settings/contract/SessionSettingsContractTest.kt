@@ -10,7 +10,7 @@ import kotlinx.io.files.Path
 import kotlin.test.*
 
 val sessionSettingsContractTest by testSuite {
-    val configuration = SessionSettingsConfiguration(OpenAiModelId("current"), Path("/cwd"), ReasoningEffort.Medium,
+    val configuration = SessionSettingsConfiguration(OpenAiModelId("current"), "/cwd", ReasoningEffort.Medium,
         ServiceTier.Default, RequestUserInputMode.AskUser)
     test("snapshot constructors enforce authoritative revision and name invariants") {
         assertFailsWith<IllegalArgumentException> {
@@ -32,7 +32,7 @@ val sessionSettingsContractTest by testSuite {
         val directory = object : WorkingDirectoryViewModel {
             override val picker: DirectoryPickerViewModel get() = error("This invariant test never renders a browser.")
             override val isActive = true
-            override suspend fun select(directory: Path) = Unit
+            override suspend fun select(directory: String) = Unit
             override fun close() = Unit
         }
         val rename = object : SessionRenameViewModel {

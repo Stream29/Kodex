@@ -5,13 +5,12 @@ package io.github.stream29.kodex.rpc.server
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.agentcontext.contract.AgentContextSourceSettings
 import io.github.stream29.kodex.agenteventbus.AgentEventBus
-import io.github.stream29.kodex.agenteventbus.NotificationDelivery
-import io.github.stream29.kodex.agenteventbus.subscribeNotifications
 import io.github.stream29.kodex.agentruntime.contract.AgentStopEvent
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRepository
 import io.github.stream29.kodex.agentsession.contract.IndexedAgentStopEvent
 import io.github.stream29.kodex.agentsession.contract.KodexAgentDependencies
 import io.github.stream29.kodex.agentsession.contract.KodexSessionRepository
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentturn.contract.TurnStore
 import io.github.stream29.kodex.cli.auth.BackendFileSystemAuthStore
 import io.github.stream29.kodex.cli.notification.notifyUnhandledErrorHooks
@@ -37,18 +36,16 @@ import io.github.stream29.kodex.rpc.models.Notification
 import io.github.stream29.kodex.rpc.models.OAuthTarget
 import io.github.stream29.kodex.utils.coroutines.cancelAndJoin
 import io.github.stream29.kodex.utils.coroutines.supervisorChildScope
-import io.github.stream29.kodex.utils.mq.DefaultMqTopicBufferCapacity
-import io.github.stream29.kodex.utils.mq.MqBroker
-import io.github.stream29.kodex.utils.oauthloopback.OAuthLoopbackListener
 import io.github.stream29.kodex.utils.rpcexception.BackendLocalCredentialRequired
 import io.github.stream29.kodex.utils.shellclient.Shell
 import io.github.stream29.kodex.utils.shellclient.default
-import io.github.stream29.kodex.utils.stream.StreamService
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -67,7 +64,7 @@ import kotlin.time.Clock
  * and optional OAuth callback seam.
  *
  * Works on both JVM and Native targets without coupling the backend graph to any specific database.
- * When [openOAuthListener] is null, OAuth callbacks fall back to loopback listener binding.
+ * Callers must supply [openOAuthListener] to handle OAuth callbacks.
  * When [oauthCandidates] is null, default loopback / configured MCP redirect URIs are used.
  *
  * @throws CancellationException if the calling coroutine is cancelled; acquired resources are
@@ -84,15 +81,13 @@ public suspend fun <R> withBackendServicesWithPersistence(
     createClient: (OpenAiAuthStore) -> Client = { OpenAiClient(it) },
     checkAdmission: () -> Unit = {},
     clock: Clock = Clock.System,
-    broker: MqBroker,
-    streamService: StreamService,
     turnStore: TurnStore? = null,
-    openOAuthListener: (suspend (CoroutineScope, OAuthTarget, List<String>) -> OAuthLoopbackListener)? = null,
+    openOAuthListener: suspend (CoroutineScope, OAuthTarget, List<String>) -> OAuthLoopbackListener,
     oauthCandidates: ((OAuthTarget) -> List<String>)? = null,
+    localExecEnvironmentProvider: (suspend (AgentId, String) -> Map<String, String>)? = null,
     createPersistence: suspend (
         owner: CoroutineScope,
         dependencies: KodexAgentDependencies,
-        broker: MqBroker,
         checkAdmission: () -> Unit,
     ) -> BackendPersistence,
     block: suspend CoroutineScope.(BackendServices) -> R,
@@ -106,11 +101,10 @@ public suspend fun <R> withBackendServicesWithPersistence(
     createTitleGenerator = { OpenAiSessionTitleGenerator(it) },
     checkAdmission = checkAdmission,
     clock = clock,
-    broker = broker,
-    streamService = streamService,
     turnStore = turnStore,
     openOAuthListener = openOAuthListener,
     oauthCandidates = oauthCandidates,
+    localExecEnvironmentProvider = localExecEnvironmentProvider,
     createPersistence = createPersistence,
     block = block,
 )
@@ -125,15 +119,13 @@ internal suspend fun <R> withBackendServicesCore(
     createTitleGenerator: (Client) -> SessionTitleGenerator = { OpenAiSessionTitleGenerator(it) },
     checkAdmission: () -> Unit = {},
     clock: Clock = Clock.System,
-    broker: MqBroker,
-    streamService: StreamService,
     turnStore: TurnStore? = null,
-    openOAuthListener: (suspend (CoroutineScope, OAuthTarget, List<String>) -> OAuthLoopbackListener)? = null,
+    openOAuthListener: suspend (CoroutineScope, OAuthTarget, List<String>) -> OAuthLoopbackListener,
     oauthCandidates: ((OAuthTarget) -> List<String>)? = null,
+    localExecEnvironmentProvider: (suspend (AgentId, String) -> Map<String, String>)? = null,
     createPersistence: suspend (
         owner: CoroutineScope,
         dependencies: KodexAgentDependencies,
-        broker: MqBroker,
         checkAdmission: () -> Unit,
     ) -> BackendPersistence,
     block: suspend CoroutineScope.(BackendServices) -> R,
@@ -162,16 +154,14 @@ internal suspend fun <R> withBackendServicesCore(
             auth,
             mcpOAuth,
             mcpOAuth,
-            broker = broker,
         ) { global ->
             val account = BackendAccountState(owner, auth, api)
-            global.observeAccountChanges(owner, account)
             val oauth = BackendOAuth(
                 owner,
                 auth,
                 loginClient,
                 global.mcpManager,
-                allowCustomRedirect = openOAuthListener != null || oauthCandidates != null,
+                allowCustomRedirect = true,
             )
             val defaultCandidates: (OAuthTarget) -> List<String> = { target ->
                 when (target) {
@@ -198,7 +188,6 @@ internal suspend fun <R> withBackendServicesCore(
                 releaseInner = oauth::abandonPending,
                 openTargetListener = openOAuthListener,
                 reportCleanupFailure = { BackendLogger.warn { "OAuth resource cleanup failed." } },
-                streamService = streamService,
             )
             val errors = FrontendErrorQueue(owner, { unified.current.frontend.hooks }) { hooks, message ->
                 notifyUnhandledErrorHooks(message, hooks, home)
@@ -211,22 +200,27 @@ internal suspend fun <R> withBackendServicesCore(
                 global.contextSettings,
                 clock,
                 turnStore = turnStore,
+                localExecEnvironmentProvider = localExecEnvironmentProvider,
             )
             var persistence: BackendPersistence? = null
             var operationFailure: Throwable? = null
             try {
-                val activePersistence = createPersistence(owner, dependencies, broker, checkAdmission)
+                val activePersistence = createPersistence(owner, dependencies, checkAdmission)
                     .also { persistence = it }
+                val notificationBus = MutableSharedFlow<Notification>(
+                    replay = 0,
+                    extraBufferCapacity = 64,
+                    onBufferOverflow = BufferOverflow.DROP_OLDEST,
+                )
+                owner.launch(start = CoroutineStart.UNDISPATCHED) {
+                    activePersistence.sessionRepository.stopEvents.toNotifications().collect { notification ->
+                        notificationBus.tryEmit(notification)
+                    }
+                }
                 val eventBus = AgentEventBus(
                     repository = activePersistence.sessionRepository,
-                    broker = broker,
                     turnStore = turnStore,
                     readTargetEpoch = { agentId -> activePersistence.readAgentFrontier(agentId)?.epoch },
-                    answerAskUser = { agentId, askId, response ->
-                        val direct = activePersistence.answerAskUserDirect(agentId, askId, response)
-                            ?: throw IllegalArgumentException("Agent $agentId does not exist.")
-                        direct.first to direct.second.epoch
-                    },
                 )
                 activePersistence.startScheduleRunner(eventBus)
                 activePersistence.startAwaitDeadlineRunner(eventBus)
@@ -237,13 +231,18 @@ internal suspend fun <R> withBackendServicesCore(
                     titleGenerator = createTitleGenerator(api),
                     checkAdmission = activePersistence::ensureAdmission,
                     validateEnvironmentDirectory = activePersistence::validateEnvironmentDirectory,
+                    isEnvironmentRevoked = { envId ->
+                        activePersistence.getEnvironments().any {
+                            it.environmentId.value == envId &&
+                                it.status == io.github.stream29.kodex.env.protocol.EnvironmentStatus.Revoked
+                        }
+                    },
                 )
                 val runtime = BackendAgentRuntimeRpc(
                     repository = activePersistence.sessionRepository,
                     eventBus = eventBus,
                     client = api,
                     home = home,
-                    streamService = streamService,
                     checkAdmission = activePersistence::ensureAdmission,
                     subagentSpawner = BackendSubagentSpawner(
                         repository = activePersistence.sessionRepository,
@@ -257,8 +256,8 @@ internal suspend fun <R> withBackendServicesCore(
                     archiveSession = management::archiveSession,
                     markChildCompleted = activePersistence::markChildCompleted,
                     turnStore = turnStore,
-                    mqBroker = broker,
                     persistence = activePersistence,
+                    onNotification = { notificationBus.tryEmit(it) },
                 )
                 val service = BackendGlobalRpc(
                     scope = owner,
@@ -268,6 +267,7 @@ internal suspend fun <R> withBackendServicesCore(
                     sessions = management,
                     persistence = activePersistence,
                     home = home,
+                    clock = clock,
                 )
                 val services = BackendServices(
                     global = service,
@@ -275,7 +275,7 @@ internal suspend fun <R> withBackendServicesCore(
                     eventBus = eventBus,
                     schedules = activePersistence.scheduleRepository,
                     settings = global,
-                    broker = broker,
+                    notificationBus = notificationBus,
                     persistence = activePersistence,
                 )
                 coroutineScope {
@@ -331,7 +331,7 @@ public class BackendServices internal constructor(
     internal val eventBus: AgentEventBus,
     internal val schedules: ScheduleRepository,
     public val settings: BackendGlobalState,
-    broker: MqBroker,
+    private val notificationBus: MutableSharedFlow<Notification>,
     private val persistence: BackendPersistence,
 ) {
     private val subscriptions = MutableStateFlow(0)
@@ -340,11 +340,7 @@ public class BackendServices internal constructor(
     public val notifications: Flow<Notification> = flow {
         subscriptions.update { it + 1 }
         try {
-            broker.subscribeNotifications(DefaultMqTopicBufferCapacity).collect { delivery ->
-                if (delivery is NotificationDelivery.Signal) {
-                    persistence.projectNotification(delivery.signal)?.let { emit(it) }
-                }
-            }
+            notificationBus.collect { emit(it) }
         } finally {
             subscriptions.update { it - 1 }
         }
@@ -356,16 +352,29 @@ public class BackendServices internal constructor(
     /** Closes all open Sessions (draining accepted operations) before network teardown. */
     public suspend fun shutdownSessions(): Unit = persistence.shutdownSessions()
 
-    public fun register(server: RpcServer): Unit = register(server, allowAgentSql = false)
+    public fun register(server: RpcServer): Unit =
+        register(server, RpcCallerIdentity.Operator(allowAgentSql = false))
 
     /** [allowAgentSql] must reflect server-side connection admission, not a client claim. */
-    public fun register(server: RpcServer, allowAgentSql: Boolean) {
-        val connectionGlobal = if (allowAgentSql) global else object : GlobalRpc by global {
-            override suspend fun queryAgentSql(sql: String): AgentSqlQueryResult = throw BackendLocalCredentialRequired()
-            override suspend fun getAgentSqlSchema(): AgentSqlSchemaResult = throw BackendLocalCredentialRequired()
-        }
-        server.registerService(GlobalRpc::class) { connectionGlobal }
-        server.registerService(AgentRuntimeRpc::class) { runtime }
+    public fun register(server: RpcServer, allowAgentSql: Boolean): Unit =
+        register(server, RpcCallerIdentity.Operator(allowAgentSql = allowAgentSql))
+
+    /**
+     * Registers authorization-wrapped [GlobalRpc] and [AgentRuntimeRpc] enforcing the explicit
+     * default-deny policy for [caller].
+     */
+    public fun register(server: RpcServer, caller: RpcCallerIdentity) {
+        val authorizedGlobal: GlobalRpc = AuthorizedGlobalRpc(
+            delegate = global,
+            caller = caller,
+            schedules = schedules,
+        )
+        val authorizedRuntime: AgentRuntimeRpc = AuthorizedAgentRuntimeRpc(
+            delegate = runtime,
+            caller = caller,
+        )
+        server.registerService(GlobalRpc::class) { authorizedGlobal }
+        server.registerService(AgentRuntimeRpc::class) { authorizedRuntime }
     }
 }
 

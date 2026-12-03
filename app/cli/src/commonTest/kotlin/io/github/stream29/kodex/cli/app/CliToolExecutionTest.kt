@@ -55,6 +55,7 @@ import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.Duration.Companion.seconds
 import kotlin.time.Instant
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
@@ -213,7 +214,7 @@ val cliToolExecutionTest by testSuite(compartment = { TestCompartment.RealTime }
                         if (concurrentSettingsUpdate) {
                             concurrentSettingsUpdate = false
                             assertTrue(backend.runtime.compareAndSetSettings(agentId, expect,
-                                expect.copy(cwd = unrelatedDirectory, name = concurrentTitle ?: expect.name)))
+                                expect.copy(cwd = unrelatedDirectory.toString(), name = concurrentTitle ?: expect.name)))
                         }
                         return backend.runtime.compareAndSetSettings(agentId, expect, update)
                     }
@@ -691,7 +692,7 @@ val cliToolExecutionTest by testSuite(compartment = { TestCompartment.RealTime }
                 withInMemoryRpc(backend::register) { raw ->
                     val services = RpcServices(RestoringRpcClient(raw))
                     services.global.getModelsFlow().first { it.isNotEmpty() }
-                    val rootId = services.global.createSession(root)
+                    val rootId = services.global.createSession(root.toString())
                     val envMap = mapOf(
                         KodexAgentIdEnvironmentVariable to rootId.toString(),
                         KodexHomeEnvironmentVariable to root.toString(),
@@ -722,7 +723,7 @@ val cliToolExecutionTest by testSuite(compartment = { TestCompartment.RealTime }
                             assertTrue(it.ok)
                         }
 
-                    val archived = services.global.createSession(root)
+                    val archived = services.global.createSession(root.toString())
                     services.global.archiveSession(archived)
                     val expectedCatalog = services.global.getSessionCatalog(includeArchived = true)
                     val catalogResult = checkNotNull(query(listOf("session", "list")).result)
@@ -776,7 +777,7 @@ val cliToolExecutionTest by testSuite(compartment = { TestCompartment.RealTime }
                         runCli(listOf("schedule", "create", "-d", "Check build", "--delay-seconds", "60")).single(),
                     )
                     assertEquals(rootId, createdSchedule.agentId)
-                    assertEquals(Instant.parse("2099-01-01T00:01:00Z"), createdSchedule.triggerAt)
+                    assertEquals(createdSchedule.createdAt + 60.seconds, createdSchedule.triggerAt)
                     val schedules = CliToolJson.decodeFromString(
                         ListSerializer(ScheduleRecord.serializer()),
                         runCli(listOf("schedule", "list")).single(),

@@ -22,8 +22,6 @@ import io.github.stream29.kodex.app.session.contract.AgentTabViewModel
 import io.github.stream29.kodex.app.session.contract.PersistedSessionLifecycleState
 import io.github.stream29.kodex.app.session.contract.PersistedSessionViewModel
 import io.github.stream29.kodex.app.session.contract.PersistedSessionViewModelRegistry
-import io.github.stream29.kodex.app.sessioncatalog.contract.SessionCatalogDependencies
-import io.github.stream29.kodex.app.sessioncatalog.contract.SessionCatalogEntry
 import io.github.stream29.kodex.app.sessioncatalog.contract.defaultSessionCatalogEnvironmentsState
 import io.github.stream29.kodex.app.sessiontitlesettings.SessionTitleSettingsViewModel
 import io.github.stream29.kodex.app.settings.contract.GlobalSettingsEffect
@@ -126,17 +124,6 @@ public expect fun RpcNewSessionSettings(
     applicationScope: CoroutineScope,
 ): NewSessionSettingsViewModel
 
-/** Adapts Global RPC to the component's backend port without opening Session runtimes. */
-public expect class RpcSessionCatalogDependencies(
-    global: GlobalRpc,
-    deleteSession: suspend (AgentId) -> Boolean = global::deleteSession,
-) : SessionCatalogDependencies {
-    override suspend fun load(showArchived: Boolean): List<SessionCatalogEntry>
-    override suspend fun archive(rootAgentId: AgentId): Unit
-    override suspend fun unarchive(rootAgentId: AgentId): Unit
-    override suspend fun delete(rootAgentId: AgentId): Boolean
-}
-
 /** A disposable frontend read/command binding. It is neither AgentRuntime nor AgentState. */
 public expect class RpcSessionBinding {
     public val agentId: AgentId
@@ -229,7 +216,7 @@ public expect class RpcSessionView : PersistedSessionViewModel {
     override suspend fun readUpdatedAt(): Instant?
     override suspend fun rename(name: String): Unit
     override suspend fun updateModel(model: OpenAiModelId): Unit
-    override suspend fun updateWorkingDirectory(workingDirectory: Path): Unit
+    override suspend fun updateWorkingDirectory(workingDirectory: String): Unit
     override suspend fun updateReasoningEffort(reasoningEffort: ReasoningEffort): Unit
     override suspend fun updateServiceTier(serviceTier: ServiceTier): Unit
     override suspend fun updateRequestUserInputMode(mode: RequestUserInputMode): Unit
@@ -252,7 +239,7 @@ public expect class RpcSessionView : PersistedSessionViewModel {
  * or secondary error outlet.
  */
 public expect class RpcSessionDraft(
-    initialWorkingDirectory: Path,
+    initialWorkingDirectory: String,
     views: RpcSessionViews,
     global: RpcGlobalSettings,
     ownerScope: CoroutineScope,
@@ -269,8 +256,8 @@ public expect class RpcSessionDraft(
         replace: (KodexNewSessionSettings) -> KodexNewSessionSettings,
     ): Unit
 
-    override fun updateWorkingDirectory(path: Path): Unit
-    override fun updateEnvironmentAndDirectory(environmentId: String, path: Path): Unit
+    override fun updateWorkingDirectory(path: String): Unit
+    override fun updateEnvironmentAndDirectory(environmentId: String, path: String): Unit
     override suspend fun selectEnvironment(environmentId: String): Unit
 
     /**

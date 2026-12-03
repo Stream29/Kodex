@@ -16,6 +16,7 @@ import io.github.stream29.kodex.agentstorage.postgres.PostgresConfig
 import io.github.stream29.kodex.agentstorage.postgres.PostgresCredentials
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.agentstorage.postgres.PostgresSslMode
+import io.github.stream29.kodex.agentturn.inmemory.InMemoryTurnStore
 import io.github.stream29.kodex.agentstorage.postgres.grantReadOnlySqlRole
 import io.github.stream29.kodex.backend.BackendBusinessProtocol
 import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
@@ -62,8 +63,6 @@ import io.github.stream29.kodex.rpc.websocket.WebSocketRpcTransport
 import io.github.stream29.kodex.tool.applypatch.ApplyPatchTools
 import io.github.stream29.kodex.tool.readmedia.ReadMediaTools
 import io.github.stream29.kodex.tool.unifiedexec.UnifiedExecTools
-import io.github.stream29.kodex.utils.mq.InMemoryMqBroker
-import io.github.stream29.kodex.utils.stream.InMemoryStreamService
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.cio.CIO
 import io.ktor.client.plugins.websocket.WebSockets
@@ -100,6 +99,7 @@ import javax.net.ssl.TrustManagerFactory
 import javax.net.ssl.X509TrustManager
 import kotlin.random.Random
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertNotNull
@@ -210,8 +210,6 @@ val cloudRemoteToolExecutionEndToEndTest by testSuite(compartment = { TestCompar
 
                     val tokenStore = PostgresDeviceTokenStore(database)
                     val oauthHub = CloudOAuthCallbackHub()
-                    val broker = InMemoryMqBroker()
-                    val streamService = InMemoryStreamService()
 
                     val capturedRequests = CopyOnWriteArrayList<ResponsesApiRequest>()
                     val rootTurnStep = AtomicInteger(0)
@@ -400,8 +398,6 @@ val cloudRemoteToolExecutionEndToEndTest by testSuite(compartment = { TestCompar
                                 }
 
                                 5 -> flow {
-                                    readyForReconnectDisconnectTest.complete(Unit)
-                                    reconnectReady.await()
                                     val slowArgs = buildJsonObject {
                                         put(
                                             "cmd",
@@ -441,6 +437,9 @@ val cloudRemoteToolExecutionEndToEndTest by testSuite(compartment = { TestCompar
                         }
                     }
 
+                    val environmentBridge = CloudEnvironmentRuntimeBridge(dispatcher = database.ioDispatcher)
+                    val turnStore = InMemoryTurnStore()
+                    try {
                     withBackendServicesWithPersistence(
                         home = Path(File(tempRoot, "home").absolutePath),
                         codexHome = Path(File(tempRoot, "codex").absolutePath),
@@ -451,18 +450,17 @@ val cloudRemoteToolExecutionEndToEndTest by testSuite(compartment = { TestCompar
                         ),
                         createLoginClient = { RemoteToolStubLoginClient },
                         createClient = { openAiClient },
-                        broker = broker,
-                        streamService = streamService,
+                        turnStore = turnStore,
                         openOAuthListener = { scope, target, candidates ->
                             oauthHub.openListener(scope, target, candidates)
                         },
-                        createPersistence = { owner, deps, activeBroker, admission ->
+                        createPersistence = { owner, deps, admission ->
                             createPostgresBackendPersistence(
                                 owner = owner,
                                 database = database,
                                 dependencies = deps,
-                                broker = activeBroker,
                                 checkAdmission = admission,
+                                environmentBridge = environmentBridge,
                             )
                         },
                     ) { services ->
@@ -482,7 +480,8 @@ val cloudRemoteToolExecutionEndToEndTest by testSuite(compartment = { TestCompar
                             services = services,
                             oauthCallbackHub = oauthHub,
                             checkRedisReady = { true },
-                            checkRabbitMqReady = { true },
+                            checkTurnWakeupWorkerReady = { true },
+                            environmentBridge = environmentBridge,
                         ) { handle ->
                             val baseHttps = "https://127.0.0.1:${handle.boundPort}"
                             val baseWss = "wss://127.0.0.1:${handle.boundPort}"
@@ -646,25 +645,37 @@ val cloudRemoteToolExecutionEndToEndTest by testSuite(compartment = { TestCompar
                                         daemon1 = null
                                         exec1 = null
                                         offlineTestReady.complete(Unit)
+                                    }
 
-                                        readyForReconnectDisconnectTest.await()
-                                        val secondExec = DefaultClientAgentExecutor(
-                                            defaultWorkingDirectory = Path(remoteWorkspace.absolutePath),
-                                        )
-                                        val secondDaemon = ClientAgentDaemon(
-                                            config = agentConfig,
-                                            executor = secondExec,
-                                            httpClient = rpcHttpClient,
-                                        )
-                                        exec2 = secondExec
-                                        daemon2 = secondDaemon
-                                        secondDaemon.start()
-                                        withTimeout(15.seconds) {
-                                            secondDaemon.state.first { it is ClientAgentSessionState.Connected }
-                                        }
-                                        reconnectReady.complete(Unit)
+                                    // 4. Submit root turn: Steps 1-4 run, then daemon goes offline so offline tools fail
+                                    //    with FAILED_NOT_DISPATCHED and the next LLM context scan fails explicitly (no stale cache).
+                                    runtimeRpc.submit(
+                                        rootAgentId,
+                                        listOf(ContentItem.InputText("Run remote verification suite")),
+                                    )
+                                    withTimeout(45.seconds) {
+                                        runtimeRpc.getRunningTurnFlow(rootAgentId).first { it }
+                                        runtimeRpc.getRunningTurnFlow(rootAgentId).first { !it }
+                                    }
+                                    orchestratorJob.join()
 
-                                        // Wait for slow sleep command to start on remote daemon, then abruptly shut down!
+                                    // 5. Reconnect daemon2, resume for Step 5, and abruptly drop daemon2 mid-flight.
+                                    val secondExec = DefaultClientAgentExecutor(
+                                        defaultWorkingDirectory = Path(remoteWorkspace.absolutePath),
+                                    )
+                                    val secondDaemon = ClientAgentDaemon(
+                                        config = agentConfig,
+                                        executor = secondExec,
+                                        httpClient = rpcHttpClient,
+                                    )
+                                    exec2 = secondExec
+                                    daemon2 = secondDaemon
+                                    secondDaemon.start()
+                                    withTimeout(15.seconds) {
+                                        secondDaemon.state.first { it is ClientAgentSessionState.Connected }
+                                    }
+
+                                    val midflightDropJob = launch {
                                         withTimeout(15.seconds) {
                                             while (!disconnectStartedFile.isFile || disconnectStartedFile.readText().isBlank()) {
                                                 delay(25L)
@@ -681,17 +692,33 @@ val cloudRemoteToolExecutionEndToEndTest by testSuite(compartment = { TestCompar
                                             }
                                         }
                                     }
-
-                                    // 4. Submit root turn and await completion
-                                    runtimeRpc.submit(
-                                        rootAgentId,
-                                        listOf(ContentItem.InputText("Run remote verification suite")),
-                                    )
+                                    assertFailsWith<io.github.stream29.kodex.utils.rpcexception.AgentRunFailureReported> {
+                                        runtimeRpc.resume(rootAgentId)
+                                    }
                                     withTimeout(45.seconds) {
-                                        runtimeRpc.getRunningTurnFlow(rootAgentId).first { it }
                                         runtimeRpc.getRunningTurnFlow(rootAgentId).first { !it }
                                     }
-                                    orchestratorJob.join()
+                                    midflightDropJob.join()
+
+                                    // 6. Reconnect daemon3 so Step 6's live remote context scan succeeds and finishes the turn.
+                                    val thirdExec = DefaultClientAgentExecutor(
+                                        defaultWorkingDirectory = Path(remoteWorkspace.absolutePath),
+                                    )
+                                    val thirdDaemon = ClientAgentDaemon(
+                                        config = agentConfig,
+                                        executor = thirdExec,
+                                        httpClient = rpcHttpClient,
+                                    )
+                                    exec2 = thirdExec
+                                    daemon2 = thirdDaemon
+                                    thirdDaemon.start()
+                                    withTimeout(15.seconds) {
+                                        thirdDaemon.state.first { it is ClientAgentSessionState.Connected }
+                                    }
+                                    runtimeRpc.resume(rootAgentId)
+                                    withTimeout(45.seconds) {
+                                        runtimeRpc.getRunningTurnFlow(rootAgentId).first { !it }
+                                    }
 
                                     // Verify remote context (AGENTS.md + SKILL.md) was injected into request 1
                                     assertEquals(6, capturedRequests.size)
@@ -784,6 +811,9 @@ val cloudRemoteToolExecutionEndToEndTest by testSuite(compartment = { TestCompar
                                 rpcHttpClient.close()
                             }
                         }
+                    }
+                    } finally {
+                        turnStore.close()
                     }
                 }
             } finally {

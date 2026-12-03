@@ -14,7 +14,6 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAskUserEve
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
-import io.github.stream29.kodex.agentstorage.contract.UndeliveredAskUserAnswer
 import io.github.stream29.kodex.agentstorage.contract.ext.createAskUser
 import io.github.stream29.kodex.agentstorage.contract.ext.initialize
 import io.github.stream29.kodex.agentstorage.contract.getCommitAtOrBefore
@@ -34,7 +33,6 @@ import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputQuestion
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 import io.github.stream29.kodex.utils.coroutines.use
-import io.github.stream29.kodex.utils.mq.InMemoryMqBroker
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -78,16 +76,16 @@ val postgresRepositoryTest by testSuite(compartment = { TestCompartment.RealTime
     test("catalog writes explicitly invalidate only affected groups after commit") {
         pgFixture { db ->
             testKodexAgentDependencies().use { dependencies ->
-                PostgresKodexSessionRepository(db, dependencies, InMemoryMqBroker()).use { repo ->
+                PostgresKodexSessionRepository(db, dependencies).use { repo ->
                     assertEquals(0L, repo.sessionGroupsNonce.first())
                     val id = repo.create()
                     assertEquals(listOf(null), repo.listSessionGroups().map { it.cwd })
                     val storage = repo.open(id).storage
-                    val first = settings("original").copy(cwd = Path("/first"))
+                    val first = settings("original").copy(cwd = "/first")
                     storage.commit(listOf(first), Instant.fromEpochSeconds(1))
                     assertEquals(listOf("/first"), repo.listSessionGroups().map { it.cwd })
                     val firstNonce = repo.sessionGroupNonce("/first").first()
-                    val second = first.copy(name = "renamed", cwd = Path("/second"))
+                    val second = first.copy(name = "renamed", cwd = "/second")
                     storage.commit(listOf(second), Instant.fromEpochSeconds(1, 1_000))
                     assertTrue(repo.sessionGroupsNonce.first() > firstNonce)
                     assertEquals(listOf("/second"), repo.listSessionGroups().map { it.cwd })
@@ -97,7 +95,7 @@ val postgresRepositoryTest by testSuite(compartment = { TestCompartment.RealTime
                     val beforeChild = repo.sessionGroupsNonce.first()
                     val child = repo.createChild(id)
                     repo.openAgent(child.agentId)!!.storage.commit(
-                        listOf(settings("child").copy(cwd = Path("/child"))),
+                        listOf(settings("child").copy(cwd = "/child")),
                         Instant.fromEpochSeconds(2),
                     )
                     assertEquals(beforeChild, repo.sessionGroupsNonce.first())
@@ -107,9 +105,11 @@ val postgresRepositoryTest by testSuite(compartment = { TestCompartment.RealTime
                     assertEquals(beforeChild, repo.sessionGroupsNonce.first(), "No-op revert must not invalidate groups.")
                     storage.revert(1)
                     assertEquals(listOf("/first"), repo.listSessionGroups().map { it.cwd })
-                    val sourceBeforeFork = repo.listSessionGroups().single().groupNonce
-                    val fork = repo.createFork(id)
-                    assertTrue(repo.listSessionGroups().single().groupNonce > sourceBeforeFork)
+                    val sourceBeforeFork = repo.sessionGroupsNonce.first()
+                    val fork = checkNotNull(
+                        repo.createAgentFork(id, expectedOwner = repo.openSessions.value[id], untilExclusive = null),
+                    ).rootAgentId
+                    assertTrue(repo.sessionGroupsNonce.first() > sourceBeforeFork)
                     assertEquals(2, repo.listSessionsInGroup("/first", false, 5).entries.size)
                     repo.getEntry(fork).archive()
                     repo.getEntry(id).archive()
@@ -123,7 +123,7 @@ val postgresRepositoryTest by testSuite(compartment = { TestCompartment.RealTime
                     repo.delete(fork)
                     repo.delete(id)
                     assertTrue(repo.listSessionGroups().isEmpty())
-                    assertEquals(0L, repo.listSessionsInGroup("/first", true, 5).groupNonce)
+                    assertTrue(repo.listSessionsInGroup("/first", true, 5).entries.isEmpty())
                 }
             }
         }
@@ -132,8 +132,8 @@ val postgresRepositoryTest by testSuite(compartment = { TestCompartment.RealTime
     test("PostgreSQL catalog, fork, revert, archive, and persistence across reopen") {
         pgFixture { db ->
             testKodexAgentDependencies().use { dependencies ->
-                PostgresKodexSessionRepository(db, dependencies, InMemoryMqBroker()).use { repository ->
-                    assertTrue(repository.entries.value.isEmpty())
+                PostgresKodexSessionRepository(db, dependencies).use { repository ->
+                    assertTrue(repository.listEntries().isEmpty())
                     val first = repository.create()
                     assertEquals(AgentId(1), first)
                     val firstEntry = repository.getEntry(first)
@@ -154,7 +154,9 @@ val postgresRepositoryTest by testSuite(compartment = { TestCompartment.RealTime
                     val observable = session.storage
                     assertEquals(1, observable.latestIndexFlow.value)
                     val nonce = observable.cacheNonce.value
-                    val second = repository.createFork(first)
+                    val second = checkNotNull(
+                        repository.createAgentFork(first, expectedOwner = session, untilExclusive = null),
+                    ).rootAgentId
                     assertEquals(AgentId(2), second)
                     val fork = repository.open(second)
                     assertNotEquals(session.storage.agentId, fork.storage.agentId)
@@ -172,17 +174,17 @@ val postgresRepositoryTest by testSuite(compartment = { TestCompartment.RealTime
                     )
                     repository.getEntry(first).archive()
                     assertEquals(listOf(second), repository.listEntries(false).map { it.rootAgentId })
-                    assertEquals(listOf(first, second), repository.list())
+                    assertEquals(listOf(first, second), repository.listEntries(true).map { it.rootAgentId })
                     repository.getEntry(first).unarchive()
                     repository.closeAndJoin()
 
-                    PostgresKodexSessionRepository(db, dependencies, InMemoryMqBroker()).use { reopened ->
-                        assertEquals(listOf(first, second), reopened.list())
+                    PostgresKodexSessionRepository(db, dependencies).use { reopened ->
+                        assertEquals(listOf(first, second), reopened.listEntries(true).map { it.rootAgentId })
                         assertEquals("original", reopened.getEntry(first).name)
                         assertEquals(created, reopened.getEntry(second).createdAt)
                         assertEquals("original", reopened.open(second).storage.getSettingsAt(0).name)
                         reopened.delete(first)
-                        assertEquals(listOf(second), reopened.entries.value)
+                        assertEquals(listOf(second), reopened.listEntries(true).map { it.rootAgentId })
                         val third = reopened.create()
                         assertEquals(AgentId(3), third)
                         assertEquals(-1, reopened.open(third).storage.latestIndex())
@@ -204,7 +206,7 @@ val postgresRepositoryTest by testSuite(compartment = { TestCompartment.RealTime
                 }
             }
             testKodexAgentDependencies().use { dependencies ->
-                PostgresKodexSessionRepository(db, dependencies, InMemoryMqBroker()).use { repository ->
+                PostgresKodexSessionRepository(db, dependencies).use { repository ->
                     val session = repository.open(AgentId(0))
                     val observable = session.storage
                     val nonce = observable.cacheNonce.value
@@ -260,7 +262,7 @@ val postgresRepositoryTest by testSuite(compartment = { TestCompartment.RealTime
                     }
                     val originalCatalog = readCatalogSnapshot()
                     val message = StableUserMessage(listOf(ContentItem.InputText("batch fixture")))
-                    val renamed = settings("catalog batch").copy(cwd = Path("/batch/cwd"))
+                    val renamed = settings("catalog batch").copy(cwd = "/batch/cwd")
                     val timestamp = Instant.fromEpochSeconds(123)
                     assertFailsWith<PostgresFailure> { session.storage.commit(listOf(renamed, message), timestamp) }
                     assertEquals(0, session.storage.latestIndex())
@@ -281,13 +283,15 @@ val postgresRepositoryTest by testSuite(compartment = { TestCompartment.RealTime
     test("fork inside runtime modify and concurrent repository writes succeed cleanly") {
         pgFixture { db ->
             testKodexAgentDependencies().use { dependencies ->
-                PostgresKodexSessionRepository(db, dependencies, InMemoryMqBroker()).use { repository ->
+                PostgresKodexSessionRepository(db, dependencies).use { repository ->
                     val sourceId = repository.create()
                     val source = repository.open(sourceId)
                     source.runtime.modify { it.initialize(settings("source")) }
                     var targetId: AgentId? = null
                     source.runtime.modify {
-                        val forked = repository.createFork(sourceId)
+                        val forked = checkNotNull(
+                            repository.createAgentFork(sourceId, expectedOwner = source, untilExclusive = null),
+                        ).rootAgentId
                         targetId = forked
                         repository.open(forked).runtime.modify { target -> target.revert(1) }
                     }
@@ -314,14 +318,14 @@ val postgresRepositoryTest by testSuite(compartment = { TestCompartment.RealTime
             testKodexAgentDependencies().use { dependencies ->
                 val owner = SupervisorJob()
                 val scope = CoroutineScope(coroutineContext + owner)
-                val repository = scope.PostgresKodexSessionRepository(db, dependencies, InMemoryMqBroker())
+                val repository = scope.PostgresKodexSessionRepository(db, dependencies)
                 val index = repository.create()
                 val session = repository.open(index)
                 session.runtime.modify { it.initialize(settings("closed")) }
                 owner.cancelAndJoin()
                 assertFalse(session.coroutineContext[Job]!!.isActive)
                 assertFailsWith<IllegalStateException> { session.storage.latestIndex() }
-                assertFailsWith<IllegalStateException> { repository.list() }
+                assertFailsWith<IllegalStateException> { repository.listEntries() }
             }
         }
     }
@@ -333,7 +337,6 @@ val postgresRepositoryTest by testSuite(compartment = { TestCompartment.RealTime
                     val repository = PostgresKodexSessionRepository(
                         database = db,
                         dependencies = dependencies,
-                        broker = InMemoryMqBroker(),
                         sessionTtl = 40.milliseconds,
                     )
                     try {
@@ -359,89 +362,10 @@ val postgresRepositoryTest by testSuite(compartment = { TestCompartment.RealTime
         }
     }
 
-    test("listUndeliveredAskUserAnswers scans only agents with ask_user_snapshot and respects delivery, revert, and limit") {
-        pgFixture { db ->
-            testKodexAgentDependencies().use { dependencies ->
-                PostgresKodexSessionRepository(db, dependencies, InMemoryMqBroker()).use { repo ->
-                    // Agent 1 (root): no ask_user commits at all.
-                    val idleRoot = repo.create()
-                    repo.open(idleRoot).storage.initialize(settings("idle"))
-
-                    // Agent 2 (root): one answered + one unanswered.
-                    val rootA = repo.create()
-                    val storageA = repo.open(rootA).storage
-                    storageA.initialize(settings("root-a"))
-
-                    // Agent 3 (root): only unanswered.
-                    val rootB = repo.create()
-                    val storageB = repo.open(rootB).storage
-                    storageB.initialize(settings("root-b"))
-
-                    // Agent 4 (child of rootA): two answered, one already delivered.
-                    val childId = repo.createChild(rootA).agentId
-                    val storageChild = repo.openAgent(childId)!!.storage
-                    storageChild.initialize(settings("child-a"))
-
-                    val q1 = RequestUserInputArgs(
-                        questions = listOf(RequestUserInputQuestion(id = "q1", header = "Q1", question = "Continue?")),
-                    )
-                    val q2 = RequestUserInputArgs(
-                        questions = listOf(RequestUserInputQuestion(id = "q2", header = "Q2", question = "Confirm?")),
-                    )
-                    val resp1 = RequestUserInputResponse(answers = mapOf("q1" to RequestUserInputAnswer(listOf("yes"))))
-                    val resp2 = RequestUserInputResponse(answers = mapOf("q2" to RequestUserInputAnswer(listOf("done"))))
-
-                    val askA1 = storageA.createAskUser(q1, Instant.fromEpochSeconds(10))
-                    val askA2 = storageA.createAskUser(q2, Instant.fromEpochSeconds(11))
-                    val answeredA1 = askA1.copy(answer = AskUserAnswer(resp1, Instant.fromEpochSeconds(12)))
-                    storageA.commit(AskUserSnapshot(listOf(answeredA1, askA2)), Instant.fromEpochSeconds(12))
-
-                    storageB.createAskUser(q1, Instant.fromEpochSeconds(13))
-
-                    val askC1 = storageChild.createAskUser(q1, Instant.fromEpochSeconds(14))
-                    val askC2 = storageChild.createAskUser(q2, Instant.fromEpochSeconds(15))
-                    val answeredC1 = askC1.copy(answer = AskUserAnswer(resp1, Instant.fromEpochSeconds(16)))
-                    val answeredC2 = askC2.copy(answer = AskUserAnswer(resp2, Instant.fromEpochSeconds(17)))
-                    storageChild.commit(AskUserSnapshot(listOf(answeredC1, answeredC2)), Instant.fromEpochSeconds(17))
-                    // Deliver askC1, leaving askC2 undelivered.
-                    val evC1Idx = storageChild.commit(
-                        StableAskUserEvent(askC1.askId, q1, resp1),
-                        Instant.fromEpochSeconds(18),
-                    )
-
-                    val expected = listOf(
-                        UndeliveredAskUserAnswer(rootA, answeredA1),
-                        UndeliveredAskUserAnswer(childId, answeredC2),
-                    )
-                    assertEquals(expected, repo.listUndeliveredAskUserAnswers())
-                    assertEquals(listOf(UndeliveredAskUserAnswer(rootA, answeredA1)), repo.listUndeliveredAskUserAnswers(limit = 1))
-                    assertEquals(emptyList(), repo.listUndeliveredAskUserAnswers(limit = 0))
-
-                    // Deliver askA1 -> only askC2 remains.
-                    storageA.commit(StableAskUserEvent(askA1.askId, q1, resp1), Instant.fromEpochSeconds(19))
-                    assertEquals(
-                        listOf(UndeliveredAskUserAnswer(childId, answeredC2)),
-                        repo.listUndeliveredAskUserAnswers(),
-                    )
-
-                    // Revert child back before evC1Idx -> both askC1 and askC2 appear in snapshot order.
-                    storageChild.revert(evC1Idx)
-                    assertEquals(
-                        listOf(
-                            UndeliveredAskUserAnswer(childId, answeredC1),
-                            UndeliveredAskUserAnswer(childId, answeredC2),
-                        ),
-                        repo.listUndeliveredAskUserAnswers(),
-                    )
-                }
-            }
-        }
-    }
-
     test("create persists environmentId and resolves getSessionEnvironmentId across subagents and forks") {
         pgFixture { db ->
             testKodexAgentDependencies().use { dependencies ->
-                PostgresKodexSessionRepository(db, dependencies, InMemoryMqBroker()).use { repo ->
+                PostgresKodexSessionRepository(db, dependencies).use { repo ->
                     val boundRoot = repo.create(environmentId = "env-macbook-arm64")
                     repo.open(boundRoot).runtime.modify { it.initialize(settings("remote-root")) }
 
@@ -452,7 +376,9 @@ val postgresRepositoryTest by testSuite(compartment = { TestCompartment.RealTime
                     repo.openAgent(child.agentId)!!.runtime.modify { it.initialize(settings("remote-child")) }
                     assertEquals("env-macbook-arm64", repo.getSessionEnvironmentId(child.agentId))
 
-                    val forkedRoot = repo.createFork(boundRoot)
+                    val forkedRoot = checkNotNull(
+                        repo.createAgentFork(boundRoot, expectedOwner = repo.openSessions.value[boundRoot], untilExclusive = null),
+                    ).rootAgentId
                     assertEquals("env-macbook-arm64", repo.getSessionEnvironmentId(forkedRoot))
                     assertEquals("env-macbook-arm64", repo.getEntry(forkedRoot).environmentId)
                 }
@@ -463,8 +389,8 @@ val postgresRepositoryTest by testSuite(compartment = { TestCompartment.RealTime
     test("identical cwd on distinct environments produces separate StoredSessionGroup rows and isolated pages") {
         pgFixture { db ->
             testKodexAgentDependencies().use { dependencies ->
-                PostgresKodexSessionRepository(db, dependencies, InMemoryMqBroker()).use { repo ->
-                    val sharedPath = kotlinx.io.files.Path("/workspace/repo")
+                PostgresKodexSessionRepository(db, dependencies).use { repo ->
+                    val sharedPath = "/workspace/repo"
                     val rootEnvA = repo.create(environmentId = "env-a")
                     repo.open(rootEnvA).runtime.modify { it.initialize(settings("alpha").copy(cwd = sharedPath)) }
 
@@ -485,13 +411,13 @@ val postgresRepositoryTest by testSuite(compartment = { TestCompartment.RealTime
                     assertEquals(listOf(rootEnvA), pageA.entries.map { it.rootAgentId })
                     assertEquals(listOf(rootEnvB), pageB.entries.map { it.rootAgentId })
                     assertTrue(pageLocal.entries.isEmpty())
-                    assertEquals(0L, pageLocal.groupNonce)
+                    assertEquals(0, pageLocal.hiddenCount)
                 }
             }
         }
     }
 
-    test("createFork and createAgentFork sync pending_ask_user_deliveries and agent_await_deadlines projections across startup reload") {
+    test("createAgentFork syncs pending_ask_user_deliveries and agent_await_deadlines projections across startup reload") {
         pgFixture { db ->
             testKodexAgentDependencies().use { dependencies ->
                 val q1 = RequestUserInputArgs(
@@ -501,10 +427,9 @@ val postgresRepositoryTest by testSuite(compartment = { TestCompartment.RealTime
                 val deadlineAt = Instant.parse("2026-12-01T15:00:00Z")
 
                 var sourceId = AgentId(0)
-                var forkedRootId = AgentId(0)
                 var agentForkId = AgentId(0)
 
-                PostgresKodexSessionRepository(db, dependencies, InMemoryMqBroker()).use { repo ->
+                PostgresKodexSessionRepository(db, dependencies).use { repo ->
                     sourceId = repo.create()
                     val sourceSession = repo.open(sourceId)
                     val storage = sourceSession.storage
@@ -532,32 +457,18 @@ val postgresRepositoryTest by testSuite(compartment = { TestCompartment.RealTime
 
                     assertEquals(deadlineAt, repo.pendingAwaitDeadlines.value[sourceId]?.timeoutAt)
 
-                    forkedRootId = repo.createFork(sourceId)
                     agentForkId = checkNotNull(
                         repo.createAgentFork(sourceId, expectedOwner = sourceSession, untilExclusive = null),
                     ).rootAgentId
 
-                    // Forked agents copy undelivered ask_user answers independently, while NOT inheriting armed deadlines!
-                    assertNull(repo.pendingAwaitDeadlines.value[forkedRootId])
+                    // Forked agents do NOT inherit armed deadlines!
                     assertNull(repo.pendingAwaitDeadlines.value[agentForkId])
-                    assertEquals(
-                        listOf(
-                            UndeliveredAskUserAnswer(sourceId, answered1),
-                            UndeliveredAskUserAnswer(forkedRootId, answered1),
-                            UndeliveredAskUserAnswer(agentForkId, answered1),
-                        ),
-                        repo.listUndeliveredAskUserAnswers(),
-                    )
                 }
 
-                // Reopen a brand-new repository from PG: queryAwaitDeadlines() & listUndeliveredAskUserAnswers() read projections directly.
-                PostgresKodexSessionRepository(db, dependencies, InMemoryMqBroker()).use { reopened ->
+                // Reopen a brand-new repository from PG: queryAwaitDeadlines() reads projection directly.
+                PostgresKodexSessionRepository(db, dependencies).use { reopened ->
                     assertEquals(setOf(sourceId), reopened.pendingAwaitDeadlines.value.keys)
                     assertEquals(deadlineAt, reopened.pendingAwaitDeadlines.value.getValue(sourceId).timeoutAt)
-                    assertEquals(
-                        setOf(sourceId, forkedRootId, agentForkId),
-                        reopened.listUndeliveredAskUserAnswers().map { it.agentId }.toSet(),
-                    )
                 }
             }
         }

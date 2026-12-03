@@ -115,20 +115,7 @@ val sessionCatalogVisualTest by testSuite {
         }
     }
 
-    test("header trailing checkbox and loading animation helpers retain visual behavior") {
-        var archived by mutableStateOf(false)
-        runMosaicTest {
-            val snapshot = setContentAndSnapshot {
-                io.github.stream29.kodex.app.ui.WithMosaicComponentRenderers {
-                SessionCatalogHeader(archived, { archived = it }, Modifier.width(40))
-            }
-            }
-            assertTrue(snapshot.startsWith("Sessions"), snapshot)
-            assertTrue(snapshot.endsWith("[ ] Show archived"), snapshot)
-            sendKeyEvent(KeyboardEvent(13))
-            visualSnapshot("[x] Show archived")
-            assertTrue(archived)
-        }
+    test("loading animation helper retains visual behavior") {
         runMosaicTest {
             val first = setContentAndSnapshot {
                 io.github.stream29.kodex.app.ui.WithMosaicComponentRenderers { SessionCatalogLoadingIndicator() }

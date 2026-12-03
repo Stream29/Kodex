@@ -5,11 +5,9 @@ package io.github.stream29.kodex.cli.app
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Stable
 import com.jakewharton.mosaic.modifier.Modifier
-import com.jakewharton.mosaic.ui.BoxScope
 import com.jakewharton.mosaic.ui.unit.IntOffset
 import io.github.stream29.kodex.app.agent.contract.AgentShellSession
 import io.github.stream29.kodex.app.agent.contract.AgentViewModel
-import io.github.stream29.kodex.cli.components.TuiDropdownState
 import io.github.stream29.kodex.cli.components.TuiPopupAnchor
 import io.github.stream29.kodex.cli.historyindex.HistoryIndexInteractionRequest
 import io.github.stream29.kodex.cli.historyindex.HistoryIndexMenuRequest
@@ -49,7 +47,6 @@ public expect fun SessionSidebar(
     side: SessionSidebarSide,
     content: SidebarContent,
     selectedAgent: AgentViewModel?,
-    dropdownState: TuiDropdownState? = null,
     columns: Int,
     rows: Int,
     onHoverChanged: ((Boolean) -> Unit)? = null,
@@ -77,26 +74,6 @@ public expect fun SessionSidebarFrame(
     onResizeEnd: (Int) -> Unit = {},
     content: @Composable (Int) -> Unit,
 ): Unit
-
-@Composable
-public expect fun SessionSidebarExpandButton(
-    side: SessionSidebarSide,
-    onHoverChanged: (Boolean) -> Unit,
-    onExpand: () -> Unit,
-): Unit
-
-@Composable
-public expect fun BoxScope.SessionSidebarContentMenu(
-    dropdownState: TuiDropdownState,
-    selected: SidebarContent,
-    onSelect: (SidebarContent) -> Unit,
-): Unit
-
-public expect fun canExpandSessionSidebar(
-    columns: Int,
-    requestedColumns: Int,
-    oppositeColumns: Int,
-): Boolean
 
 public expect fun clampSessionSidebarResize(
     columns: Int,

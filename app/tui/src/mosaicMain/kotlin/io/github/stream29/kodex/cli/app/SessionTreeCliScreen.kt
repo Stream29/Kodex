@@ -228,7 +228,6 @@ public actual fun SessionTreeCliScreen(
                     projection = tabProjection,
                     renderer = rememberMosaicSessionTabBarRenderer(columns, runningFrame),
                     onOperationFailure = onOperationFailure,
-                    showSessions = false,
                     onBeforeNewOrCatalog = { overlays.clear() },
                     onOpenTabMenu = { request ->
                         overlays.openMenu(ApplicationOverlayMenu.Tab(request))
@@ -311,7 +310,7 @@ public actual fun SessionTreeCliScreen(
                                                 val agentSettings by selectedAgent.settings.collectAsState()
                                                 val agentEnvId by selectedAgent.environmentId.collectAsState()
                                                 SessionGroupFocus(
-                                                    cwd = agentSettings.cwd.toString(),
+                                                    cwd = agentSettings.cwd,
                                                     agentId = selectedTab.agentId,
                                                     environmentId = agentEnvId,
                                                 )
@@ -325,7 +324,7 @@ public actual fun SessionTreeCliScreen(
                                                 overlays.clear()
                                                 val groupCwd = group.cwd
                                                 if (groupCwd == null) viewModel.selectNewSessionInEnvironment(group.environmentId)
-                                                else viewModel.selectNewSessionInDirectory(Path(groupCwd), group.environmentId)
+                                                else viewModel.selectNewSessionInDirectory(groupCwd, group.environmentId)
                                             },
                                             onCollapse = { collapseWindow(ToolWindowSide.Left) },
                                             onFailure = onOperationFailure,

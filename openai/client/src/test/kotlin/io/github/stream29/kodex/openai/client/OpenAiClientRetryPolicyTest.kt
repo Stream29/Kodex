@@ -10,6 +10,7 @@ import io.ktor.client.request.get
 import io.ktor.http.HttpStatusCode
 import kotlinx.coroutines.CancellationException
 import kotlinx.io.IOException
+import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
@@ -85,7 +86,11 @@ val openAiClientRetryPolicyTest by testSuite {
         for ((body, expected) in bodies) {
             HttpClient(MockEngine { respond(body, HttpStatusCode.BadRequest) }).use { client ->
                 val response = client.get("https://example.test/responses")
-                assertTrue(ClientRequestException(response, "ignored").hasHttpPolicyBlock() == expected)
+                assertEquals(
+                    expected,
+                    ClientRequestException(response, "ignored").httpFailureDiagnostic()?.reason ==
+                        io.github.stream29.kodex.openai.OpenAiFailureReason.ContentPolicyViolation,
+                )
             }
         }
     }

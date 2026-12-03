@@ -10,7 +10,6 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
-import kotlinx.io.files.Path
 import kotlin.test.*
 
 val workingDirectoryViewModelTest by testSuite {
@@ -25,12 +24,12 @@ val workingDirectoryViewModelTest by testSuite {
         vm.close()
         assertEquals(1, browser.closes)
         assertEquals(0, calls)
-        assertFailsWith<IllegalStateException> { vm.select(Path("/selected")) }
+        assertFailsWith<IllegalStateException> { vm.select("/selected") }
     }
     test("hands off the unchanged selected path then closes the owned browser") {
         val browser = CountingBrowser()
-        val path = Path("/selected")
-        var selected: Path? = null
+        val path = "/selected"
+        var selected: String? = null
         val vm = createWorkingDirectoryViewModel(browser, WorkingDirectoryDependencies {
             assertEquals(0, browser.closes)
             selected = it
@@ -50,11 +49,11 @@ val workingDirectoryViewModelTest by testSuite {
             if (fail) throw failure
         })
         try {
-            assertSame(failure, assertFailsWith<IllegalArgumentException> { vm.select(Path("/selected")) })
+            assertSame(failure, assertFailsWith<IllegalArgumentException> { vm.select("/selected") })
             assertTrue(vm.isActive)
             assertEquals(0, browser.closes)
             fail = false
-            vm.select(Path("/retry"))
+            vm.select("/retry")
             assertFalse(vm.isActive)
         } finally { vm.close() }
     }
@@ -63,7 +62,7 @@ val workingDirectoryViewModelTest by testSuite {
         val cancelled = CancellationException("cancelled")
         val vm = createWorkingDirectoryViewModel(browser, WorkingDirectoryDependencies { throw cancelled })
         try {
-            assertSame(cancelled, assertFailsWith<CancellationException> { vm.select(Path("/selected")) })
+            assertSame(cancelled, assertFailsWith<CancellationException> { vm.select("/selected") })
             assertTrue(vm.isActive)
             assertEquals(0, browser.closes)
         } finally { vm.close() }
@@ -76,7 +75,7 @@ val workingDirectoryViewModelTest by testSuite {
             assertFalse(vm.isActive)
             assertEquals(1, browser.closes)
         })
-        vm.select(Path("/selected"))
+        vm.select("/selected")
         assertEquals(1, browser.closes)
     }
     test("a consumed dependency failure does not reopen the child") {
@@ -86,14 +85,14 @@ val workingDirectoryViewModelTest by testSuite {
             vm.close()
             error("failed after consumption")
         })
-        assertFailsWith<IllegalStateException> { vm.select(Path("/selected")) }
+        assertFailsWith<IllegalStateException> { vm.select("/selected") }
         assertFalse(vm.isActive)
         assertEquals(1, browser.closes)
     }
     test("close during selection does not cancel or roll back the caller operation") {
         runTest {
             val browser = CountingBrowser()
-            val started = CompletableDeferred<Path>()
+            val started = CompletableDeferred<String>()
             val finish = CompletableDeferred<Unit>()
             var applied = false
             val vm = createWorkingDirectoryViewModel(browser, WorkingDirectoryDependencies {
@@ -101,8 +100,8 @@ val workingDirectoryViewModelTest by testSuite {
                 finish.await()
                 applied = true
             })
-            val operation = launch { vm.select(Path("/selected")) }
-            assertEquals(Path("/selected"), started.await())
+            val operation = launch { vm.select("/selected") }
+            assertEquals("/selected", started.await())
             vm.close()
             finish.complete(Unit)
             operation.join()
@@ -114,10 +113,10 @@ val workingDirectoryViewModelTest by testSuite {
 }
 
 private class CountingBrowser : DirectoryPickerViewModel {
-    override val state = MutableStateFlow(DirectoryPickerState(loadState = DirectoryPickerLoadState.Loading(1, Path("/start"))))
+    override val state = MutableStateFlow(DirectoryPickerState(loadState = DirectoryPickerLoadState.Loading(1, "/start")))
     override val effects = emptyFlow<DirectoryPickerEffect>()
     var closes = 0
-    override fun navigateTo(directory: Path) = Unit
+    override fun navigateTo(directory: String) = Unit
     override fun navigateUp() = Unit
     override fun updateFilter(query: String) = Unit
     override fun clearFilter() = Unit

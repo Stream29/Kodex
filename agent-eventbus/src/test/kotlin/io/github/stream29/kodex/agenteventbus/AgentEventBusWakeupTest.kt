@@ -24,9 +24,6 @@ import io.github.stream29.kodex.agentstorage.contract.ext.answerAskUser
 import io.github.stream29.kodex.agentstorage.contract.ext.initialize
 import io.github.stream29.kodex.agentstorage.contract.getAskUsersAt
 import io.github.stream29.kodex.agentstorage.contract.getCommitsIn
-import io.github.stream29.kodex.agentturn.contract.TurnControlJson
-import io.github.stream29.kodex.agentturn.contract.TurnWakeupEvent
-import io.github.stream29.kodex.agentturn.contract.TurnWakeupQueue
 import io.github.stream29.kodex.agentturn.inmemory.InMemoryTurnStore
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.MessageRole
@@ -41,9 +38,6 @@ import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputQuestion
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 import io.github.stream29.kodex.utils.coroutines.cancelAndJoin
-import io.github.stream29.kodex.utils.mq.InMemoryMqBroker
-import io.github.stream29.kodex.utils.mq.MqBroker
-import io.github.stream29.kodex.utils.mq.MqMessage
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.flowOf
@@ -68,9 +62,7 @@ val agentEventBusWakeupTest by testSuite(testConfig = TestConfig.testScope(isEna
                 timeSource = testScheduler.timeSource,
             )
             try {
-                val broker = RecordingWakeupBroker()
-                val bus = AgentEventBus(repository, broker)
-                assertSame(broker, bus.broker)
+                val bus = AgentEventBus(repository)
                 val agentId = repository.create()
                 val session = repository.open(agentId).also { it.initialize() }
                 val entry = session.runtime.createAskUser(
@@ -99,9 +91,6 @@ val agentEventBusWakeupTest by testSuite(testConfig = TestConfig.testScope(isEna
                 bus.submitSubagentCompletion(agentId, creation.childAgentId)
                 session.runtime.runningTurn.value?.join()
 
-                assertTrue(broker.declaredQueues.none { it == "kodex.agent.inbox" })
-                assertEquals(0, broker.requestQueueCalls)
-
                 val history = session.storage.getCommitsIn(
                     0..session.storage.latestIndex(),
                     AgentCommitType.IndexTypes + AgentCommitType.WorkTypes,
@@ -117,15 +106,15 @@ val agentEventBusWakeupTest by testSuite(testConfig = TestConfig.testScope(isEna
         }
     }
 
-    test("distributed TurnStore mode enqueues Steer controls and publishes only to kodex.turn.wakeups without opening local sessions") {
+    test("distributed TurnStore mode atomically enqueues Steer controls and emits wakeups without opening local sessions") {
         runTest {
-            val turnStore = InMemoryTurnStore()
+            val wakeups = mutableListOf<AgentId>()
+            val turnStore = InMemoryTurnStore(onWakeup = { wakeups += it })
             val repository = InMemoryKodexSessionRepository(
-                testKodexAgentDependencies(),
+                testKodexAgentDependencies(turnStore = turnStore),
                 timeSource = testScheduler.timeSource,
             )
             try {
-                val broker = RecordingWakeupBroker()
                 val agentId = repository.create()
                 val session = repository.open(agentId).also { it.initialize() }
                 val askEntry = session.runtime.createAskUser(
@@ -139,13 +128,8 @@ val agentEventBusWakeupTest by testSuite(testConfig = TestConfig.testScope(isEna
 
                 val bus = AgentEventBus(
                     repository = repository,
-                    broker = broker,
                     turnStore = turnStore,
                     readTargetEpoch = { storage.currentFrontier().epoch },
-                    answerAskUser = { _, askId, response ->
-                        val answered = storage.answerAskUser(askId, response, Clock.System.now())
-                        answered to storage.currentFrontier().epoch
-                    },
                 )
 
                 val userContent = listOf(ContentItem.InputText("distributed steer"))
@@ -153,34 +137,26 @@ val agentEventBusWakeupTest by testSuite(testConfig = TestConfig.testScope(isEna
                 bus.submitUserMessage(agentId, userContent)
                 bus.submitScheduleTrigger(agentId, 7L, "cron-fire")
                 bus.submitSubagentCompletion(agentId, AgentId(55))
-                bus.submitAskUserAnswer(agentId, askEntry.askId, askResponse)
 
                 assertFailsWith<IllegalArgumentException> {
                     bus.submitUserMessage(AgentId(9999), userContent)
                 }
 
-                // No local session was opened on the submitting node.
+                // No local session was opened for the 3 pure-steer submissions.
                 assertTrue(repository.openSessions.value.isEmpty())
 
-                // All 4 steer controls landed in TurnStore.
+                // All 3 pure steer controls landed in TurnStore and emitted atomic wakeups.
                 val pending = turnStore.listPendingSteers(agentId)
-                assertEquals(4, pending.size)
+                assertEquals(3, pending.size)
                 assertEquals(StableUserMessage(userContent), pending[0])
                 assertEquals(StableScheduleEvent(7L, "cron-fire"), pending[1])
                 assertEquals(StableSubagentCompletedEvent(AgentId(55)), pending[2])
-                assertIs<StableAskUserEvent>(pending[3])
+                assertEquals(List(3) { agentId }, wakeups)
 
-                // Only kodex.turn.wakeups was declared and published to (zero kodex.agent.inbox / requestQueue).
-                assertEquals(setOf(TurnWakeupQueue), broker.declaredQueues.toSet())
-                assertEquals(0, broker.requestQueueCalls)
-                assertEquals(4, broker.published.size)
-                assertTrue(broker.published.all { it.routingKey == TurnWakeupQueue })
-                assertEquals(
-                    List(4) { TurnWakeupEvent(agentId) },
-                    broker.published.map {
-                        TurnControlJson.decodeFromString(TurnWakeupEvent.serializer(), it.body.decodeToString())
-                    },
-                )
+                // submitAskUserAnswer routes through single-Agent admission, enqueues StableAskUserEvent, and commits AskUserSnapshot.
+                bus.submitAskUserAnswer(agentId, askEntry.askId, askResponse)
+                assertTrue(agentId in repository.openSessions.value)
+                assertTrue(wakeups.size >= 4)
             } finally {
                 repository.cancelAndJoin()
                 turnStore.close()
@@ -225,7 +201,7 @@ val agentEventBusWakeupTest by testSuite(testConfig = TestConfig.testScope(isEna
                 timeSource = testScheduler.timeSource,
             )
             try {
-                val bus = AgentEventBus(repository, InMemoryMqBroker())
+                val bus = AgentEventBus(repository)
                 val agentId = repository.create()
                 val session = repository.open(agentId).also { it.initialize() }
                 bus.submitUserMessage(session, listOf(ContentItem.InputText("park")))
@@ -281,24 +257,3 @@ private fun assistantResponse() = flowOf(
     ),
     ResponsesStreamEvent.Completed(Response(id = "done", endTurn = true)),
 )
-
-private class RecordingWakeupBroker(private val delegate: MqBroker = InMemoryMqBroker()) : MqBroker by delegate {
-    val declaredQueues = mutableListOf<String>()
-    val published = mutableListOf<MqMessage>()
-    var requestQueueCalls: Int = 0
-
-    override suspend fun declareQueue(queue: String) {
-        declaredQueues += queue
-        delegate.declareQueue(queue)
-    }
-
-    override suspend fun publish(exchange: String, routingKey: String, body: ByteArray, headers: Map<String, String>) {
-        published += MqMessage(exchange, routingKey, body.copyOf(), headers)
-        delegate.publish(exchange, routingKey, body, headers)
-    }
-
-    override suspend fun requestQueue(queue: String, body: ByteArray, headers: Map<String, String>): MqMessage {
-        requestQueueCalls++
-        return delegate.requestQueue(queue, body, headers)
-    }
-}

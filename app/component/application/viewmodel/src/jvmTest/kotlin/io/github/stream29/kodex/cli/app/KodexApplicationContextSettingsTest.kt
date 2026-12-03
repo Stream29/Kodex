@@ -54,7 +54,7 @@ val kodexApplicationContextSettingsTest by testSuite(compartment = { TestCompart
                     createClient = { applicationClient() }, createLoginClient = { ApplicationLoginClient },
                 ) {
                     assertFalse(Fs.exists(Path(home, "missing-agents")))
-                    assertEquals(Fs.resolve(home), it.viewModel.newSession.settings.value.cwd)
+                    assertEquals(Fs.resolve(home).toString(), it.viewModel.newSession.settings.value.cwd)
                     "rendered"
                 }
                 assertEquals("rendered", value)

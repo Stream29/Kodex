@@ -217,55 +217,12 @@ val offscreenSidebarTest by testSuite {
                 val collapse = "Collapse ${side.name.lowercase()} sidebar"
                 scene.settle { scene.hasDescription(collapse) }
                 scene.key(Key.Tab)
-                if (side == SessionSidebarSide.Right) {
-                    scene.settle { focused("Sidebar content right") }
-                    scene.key(Key.Tab)
-                }
                 scene.settle { focused(collapse) }
                 scene.key(Key.Enter)
                 assertTrue(collapsed)
             } finally { scene.close() }
         } }
     }
-
-    test("right sidebar choice uses keyboard focus and emits only its exact side") { offscreenTest {
-        val choices = mutableListOf<Pair<SessionSidebarSide, SidebarContent>>()
-        val scene = OffscreenScene.create(width = 360, height = 240) {
-            rememberComposeSessionSidebarRenderer(onSelectContent = { side, choice -> choices += side to choice })
-                .Header(SessionSidebarSide.Right, SidebarContent.None, "None") {}
-        }
-        fun descendants(node: SemanticsNode): List<SemanticsNode> =
-            listOf(node) + node.children.flatMap(::descendants)
-        fun option(label: String) = scene.nodes().first { node ->
-            node.config.getOrNull(SemanticsActions.OnClick) != null &&
-                node.config.getOrNull(SemanticsProperties.Selected) != null &&
-                descendants(node).any { child ->
-                    child.config.getOrNull(SemanticsProperties.Text)?.any { it.text == label } == true
-                }
-        }
-        try {
-            scene.settle { scene.hasDescription("Sidebar content right") }
-            scene.clickDescription("Sidebar content right")
-            scene.settle { scene.hasText("Terminal sessions") }
-            scene.settle { option("None").config.getOrNull(SemanticsProperties.Focused) == true }
-            scene.key(Key.DirectionDown)
-            scene.settle { option("Terminal sessions").config.getOrNull(SemanticsProperties.Focused) == true }
-            assertTrue(choices.isEmpty())
-            scene.key(Key.Enter)
-            scene.settle { choices.size == 1 && !scene.hasText("Terminal sessions") }
-            assertEquals(listOf(SessionSidebarSide.Right to SidebarContent.TerminalSessions), choices)
-            fun triggerFocused() = scene.nodes().any {
-                it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains("Sidebar content right") == true &&
-                    it.config.getOrNull(SemanticsProperties.Focused) == true
-            }
-            scene.settle { triggerFocused() }
-            scene.key(Key.Spacebar)
-            scene.settle { option("None").config.getOrNull(SemanticsProperties.Focused) == true }
-            scene.escape()
-            scene.settle { !scene.hasText("Terminal sessions") && triggerFocused() }
-            assertEquals(1, choices.size)
-        } finally { scene.close() }
-    } }
 
     test("shell summary preserves a name's own status-like character") { offscreenTest {
         val shell = SidebarTestShell(23, "private command", "● user intent")
@@ -394,7 +351,7 @@ val offscreenSidebarTest by testSuite {
             scene.settle { scene.hasText("Close session") }
             shell.completed.value = true
             scene.settle { assertNotNull(overlays).menu == null && !scene.hasDescription("Shell session 19") && scene.nodes().any {
-                it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains("Sidebar content left") == true &&
+                it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains("Collapse left sidebar") == true &&
                     it.config.getOrNull(SemanticsProperties.Focused) == true
             } }
             assertEquals(0, shell.closeCount)
@@ -424,51 +381,31 @@ val offscreenSidebarTest by testSuite {
             scene.settle { scene.hasText("Go to") }
             index.window.value = index.window.value.copy(generation = 8, entries = emptyList())
             scene.settle { opening == null && !scene.hasDescription("History index 1") && scene.nodes().any {
-                it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains("Sidebar content left") == true &&
+                it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains("Collapse left sidebar") == true &&
                     it.config.getOrNull(SemanticsProperties.Focused) == true
             } }
             assertTrue(index.scrolled.isEmpty())
         } finally { scene.close(); index.close() }
     } }
 
-    test("controlled content menu switches exact borrowed Index and None and emits collapse only") { offscreenTest {
+    test("sidebar switches exact borrowed Index and None and emits collapse only") { offscreenTest {
         val shell = SidebarTestShell(1, "command")
         val index = IndexRenderFixture(listOf(3))
         val agent = SidebarTestAgent(MutableStateFlow(mapOf(1 to shell)), index)
         var content by mutableStateOf(SidebarContent.TerminalSessions)
-        val choices = mutableListOf<Pair<SessionSidebarSide, SidebarContent>>()
         var collapses = 0
         val scene = OffscreenScene.create {
-            val renderer = rememberComposeSessionSidebarRenderer(onSelectContent = { side, chosen ->
-                choices += side to chosen
-                content = chosen
-            })
+            val renderer = rememberComposeSessionSidebarRenderer()
             Box(Modifier.width(340.dp).height(260.dp)) {
                 SessionSidebarContent(SessionSidebarSide.Left, content, agent, renderer, { collapses++ })
             }
         }
         try {
             scene.settle { scene.hasDescription("Shell session 1") }
-            scene.clickDescription("Sidebar content left")
-            scene.settle { scene.hasText("History Index") }
-            fun descendants(node: SemanticsNode): List<SemanticsNode> =
-                listOf(node) + node.children.flatMap(::descendants)
-            val option = scene.nodes().first { node ->
-                node.config.getOrNull(SemanticsActions.OnClick) != null &&
-                    descendants(node).any { child ->
-                        child.config.getOrNull(SemanticsProperties.Text)?.any { it.text == "History Index" } == true
-                    }
-            }
-            assertTrue(option.boundsInWindow.height in 32f..40f, "Sidebar choice must use compact row geometry.")
-            assertEquals(false, option.config.getOrNull(SemanticsProperties.Selected))
-            scene.click("History Index")
+            content = SidebarContent.HistoryIndex
             scene.settle { scene.hasText("Row 3") && scene.shellNodes(1).isEmpty() }
-            assertEquals(listOf(SessionSidebarSide.Left to SidebarContent.HistoryIndex), choices)
-            scene.clickDescription("Sidebar content left")
-            scene.settle { scene.hasText("None") }
-            scene.click("None")
+            content = SidebarContent.None
             scene.settle { !scene.hasText("Row 3") }
-            assertEquals(SessionSidebarSide.Left to SidebarContent.None, choices.last())
             scene.clickDescription("Collapse left sidebar")
             assertEquals(1, collapses)
             assertEquals(0, shell.closeCount + agent.closeCount)
@@ -653,7 +590,7 @@ internal open class SidebarTestAgent(
     override val settings: StateFlow<KodexAgentSettings> get() = unused()
     override val models: StateFlow<List<ModelInfo>> get() = unused()
     override suspend fun updateModel(model: OpenAiModelId): Unit = unused()
-    override suspend fun updateWorkingDirectory(workingDirectory: Path): Unit = unused()
+    override suspend fun updateWorkingDirectory(workingDirectory: String): Unit = unused()
     override suspend fun updateReasoningEffort(reasoningEffort: ReasoningEffort): Unit = unused()
     override suspend fun updateServiceTier(serviceTier: ServiceTier): Unit = unused()
     override suspend fun updateRequestUserInputMode(mode: RequestUserInputMode): Unit = unused()

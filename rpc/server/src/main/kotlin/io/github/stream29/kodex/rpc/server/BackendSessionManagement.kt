@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.rpc.server
 
+import io.github.stream29.kodex.agentsession.contract.AgentForkCacheNonceMismatch
 import io.github.stream29.kodex.agentsession.contract.AgentForkCopy
 import io.github.stream29.kodex.agentsession.contract.AgentForkSourceChanged
 import io.github.stream29.kodex.agentsession.contract.KodexAgentSession
@@ -37,7 +38,6 @@ import kotlinx.coroutines.job
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
-import kotlinx.io.files.Path
 import kotlin.uuid.ExperimentalUuidApi
 import kotlin.uuid.Uuid
 
@@ -48,6 +48,7 @@ internal class BackendSessionManagement(
     private val titleGenerator: SessionTitleGenerator,
     private val checkAdmission: () -> Unit = {},
     private val validateEnvironmentDirectory: suspend (String, DirectoryQuery) -> DirectoryValidationResult? = { _, _ -> null },
+    private val isEnvironmentRevoked: suspend (String) -> Boolean = { false },
 ) {
     private val operations: CoroutineScope = repository.supervisorChildScope()
     private val commands = Mutex()
@@ -71,24 +72,28 @@ internal class BackendSessionManagement(
     }
 
     suspend fun createSession(
-        cwd: Path,
+        cwd: String,
         environmentId: String = BuiltInLocalEnvironmentIdValue,
     ): AgentId = inBackend {
         commands.withLock {
             val normalizedEnvId = environmentId.trim().ifEmpty { BuiltInLocalEnvironmentIdValue }
+            if (normalizedEnvId != BuiltInLocalEnvironmentIdValue && isEnvironmentRevoked(normalizedEnvId)) {
+                throw IllegalArgumentException("Environment '$normalizedEnvId' is revoked.")
+            }
             val resolvedCwd = if (normalizedEnvId == BuiltInLocalEnvironmentIdValue) {
-                cwd
+                resolveSpawnDirectory(cwd, mustBeAbsolute = false)
+                    ?: throw IllegalArgumentException("Invalid working directory '$cwd' on environment '$normalizedEnvId'.")
             } else {
                 val remoteValidated = validateEnvironmentDirectory(
                     normalizedEnvId,
                     DirectoryQuery(
-                        path = cwd.toString(),
+                        path = cwd,
                         launchBaseDirectory = "",
                         environmentId = normalizedEnvId,
                     ),
                 )
                 when (remoteValidated) {
-                    is DirectoryValidationResult.Directory -> Path(remoteValidated.path)
+                    is DirectoryValidationResult.Directory -> remoteValidated.path
                     is DirectoryValidationResult.Failure ->
                         throw IllegalArgumentException(
                             "Invalid working directory '$cwd' on environment '$normalizedEnvId': ${remoteValidated.reason}",
@@ -115,12 +120,11 @@ internal class BackendSessionManagement(
         }
     }
 
-    suspend fun getSessionEnvironmentId(rootAgentId: AgentId): String = inBackend {
-        requireRootSession(rootAgentId)
-        repository.getSessionEnvironmentId(rootAgentId)
+    suspend fun getSessionEnvironmentId(agentId: AgentId): String = inBackend {
+        repository.getSessionEnvironmentId(agentId)
             ?.trim()
             ?.takeIf(String::isNotEmpty)
-            ?: BuiltInLocalEnvironmentIdValue
+            ?: throw SessionNotFound()
     }
 
     suspend fun spawnSession(request: SessionSpawnRequest, models: () -> List<ModelInfo>): SessionSpawnResult = inBackend {
@@ -137,28 +141,40 @@ internal class BackendSessionManagement(
                 owner.storage.getSettingsAtOrNull(Int.MAX_VALUE)
                     ?: return@withLock SessionSpawnResult.Rejected(SessionSpawnRejection.InvalidSource)
             }
-            val effectiveEnvironmentId = requestedEnvironmentId?.trim()
-                ?: request.source?.let { source -> repository.getSessionEnvironmentId(source.agentId) }
-            val localRawDirectory = request.workingDirectory ?: inherited?.cwd?.toString() ?: request.launchDirectory
-            val cwd = if (effectiveEnvironmentId != null && effectiveEnvironmentId != BuiltInLocalEnvironmentIdValue) {
-                val remoteTargetPath = request.workingDirectory ?: inherited?.cwd?.toString() ?: "."
+            val sourceEnvId = request.source?.let { source ->
+                repository.getSessionEnvironmentId(source.agentId)?.trim()?.ifEmpty { BuiltInLocalEnvironmentIdValue }
+            }
+            val effectiveEnvironmentId = requestedEnvironmentId?.trim()?.ifEmpty { BuiltInLocalEnvironmentIdValue }
+                ?: sourceEnvId
+                ?: BuiltInLocalEnvironmentIdValue
+            if (effectiveEnvironmentId != BuiltInLocalEnvironmentIdValue && isEnvironmentRevoked(effectiveEnvironmentId)) {
+                return@withLock SessionSpawnResult.Rejected(SessionSpawnRejection.InvalidConfiguration)
+            }
+            // Forbid inheriting or rebasing cwd across different execution environments.
+            val canInheritCwd = inherited != null && (sourceEnvId == null || sourceEnvId == effectiveEnvironmentId)
+            val cwd = if (effectiveEnvironmentId != BuiltInLocalEnvironmentIdValue) {
+                val remoteTargetPath = request.workingDirectory
+                    ?: (if (canInheritCwd) inherited.cwd else null)
+                    ?: "~"
+                val remoteLaunchBase = if (canInheritCwd) inherited.cwd else ""
                 val remoteValidated = validateEnvironmentDirectory(
                     effectiveEnvironmentId,
                     DirectoryQuery(
                         path = remoteTargetPath,
-                        launchBaseDirectory = request.launchDirectory,
+                        launchBaseDirectory = remoteLaunchBase,
                         environmentId = effectiveEnvironmentId,
                     ),
                 )
                 when (remoteValidated) {
-                    is DirectoryValidationResult.Directory -> Path(remoteValidated.path)
-                    is DirectoryValidationResult.Failure ->
+                    is DirectoryValidationResult.Directory -> remoteValidated.path
+                    is DirectoryValidationResult.Failure, null ->
                         return@withLock SessionSpawnResult.Rejected(SessionSpawnRejection.InvalidDirectory)
-                    null -> resolveSpawnDirectory(localRawDirectory)
-                        ?: return@withLock SessionSpawnResult.Rejected(SessionSpawnRejection.InvalidDirectory)
                 }
             } else {
-                resolveSpawnDirectory(localRawDirectory)
+                val localRawDirectory = request.workingDirectory
+                    ?: (if (canInheritCwd) inherited.cwd else null)
+                    ?: request.launchDirectory
+                resolveSpawnDirectory(localRawDirectory, mustBeAbsolute = true)
                     ?: return@withLock SessionSpawnResult.Rejected(SessionSpawnRejection.InvalidDirectory)
             }
             val defaults = newSessionDefaults()
@@ -227,7 +243,12 @@ internal class BackendSessionManagement(
                 currentCoroutineContext().ensureActive()
                 // Keep the allocation receipt even if backend cancellation arrives during the copy.
                 withContext(NonCancellable) {
-                    copy = repository.createAgentFork(agentId, source, boundary) ?: throw AgentNotFound()
+                    copy = repository.createAgentFork(
+                        sourceAgentId = agentId,
+                        expectedOwner = source,
+                        untilExclusive = boundary,
+                        expectedCacheNonce = nonce,
+                    ) ?: throw AgentNotFound()
                 }
             }
             try {
@@ -259,6 +280,8 @@ internal class BackendSessionManagement(
                 targetRootAgentId
             } catch (_: AgentForkSourceChanged) {
                 throw AgentNotActive()
+            } catch (_: AgentForkCacheNonceMismatch) {
+                throw CacheNonceMismatch()
             } catch (failure: Throwable) {
                 copy?.let { (targetRootAgentId, _) ->
                     withContext(NonCancellable) {

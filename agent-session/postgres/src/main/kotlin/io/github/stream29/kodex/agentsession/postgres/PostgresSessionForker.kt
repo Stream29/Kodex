@@ -1,19 +1,16 @@
 package io.github.stream29.kodex.agentsession.postgres
 
-import io.github.stream29.kodex.agenteventbus.AfterCommitSignals
-import io.github.stream29.kodex.agenteventbus.BackendSignalKeys
+import io.github.stream29.kodex.agentsession.contract.AgentForkCacheNonceMismatch
 import io.github.stream29.kodex.agentsession.contract.AgentForkSourceChanged
 import io.github.stream29.kodex.agentsession.contract.KodexAgentSession
 import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.createRoot
-import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.lockAgent
+import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.lockAgentCacheNonce
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.postgres.AgentCommitsTable
 import io.github.stream29.kodex.agentstorage.postgres.SessionCatalogGroup
-import io.github.stream29.kodex.agentstorage.postgres.recomputeAskUserDeliveries
 import io.github.stream29.kodex.agentstorage.postgres.recomputeAwaitDeadline
 import io.github.stream29.kodex.agentstorage.postgres.recomputeSessionCatalog
-import io.github.stream29.kodex.agentstorage.postgres.recordSessionGroupMutation
 import io.github.stream29.kodex.agentstorage.postgres.sessionCatalogGroup
 import io.github.stream29.kodex.openai.jsoncodec.OpenAiJsonCodec
 import kotlinx.serialization.json.JsonArray
@@ -45,7 +42,7 @@ import org.jetbrains.exposed.v1.jdbc.select
 internal data class AgentForkTxOutcome(
     val targetAgent: AgentId,
     val settingsPayload: String,
-    val groupChanges: Map<SessionCatalogGroup, Boolean>,
+    val groupChanges: Set<SessionCatalogGroup>,
 )
 
 internal fun JdbcTransaction.executeAgentForkInTransaction(
@@ -54,11 +51,12 @@ internal fun JdbcTransaction.executeAgentForkInTransaction(
     expectedOwner: KodexAgentSession?,
     remoteRunning: Boolean,
     untilExclusive: Int?,
+    expectedCacheNonce: Long?,
     defaultEnvironmentId: String,
-    signals: AfterCommitSignals,
 ): AgentForkTxOutcome? {
-    if (!lockAgent(sourceAgentId)) return null
+    val sourceCacheNonce = lockAgentCacheNonce(sourceAgentId) ?: return null
     if (activeOwner !== expectedOwner) throw AgentForkSourceChanged()
+    if (expectedCacheNonce != null && sourceCacheNonce != expectedCacheNonce) throw AgentForkCacheNonceMismatch()
     require(activeOwner?.runtime?.runningTurn?.value == null && !remoteRunning) { "Cannot fork a running Agent." }
 
     val maxIdxExpr = AgentCommitsTable.commitIndex.max()
@@ -108,7 +106,6 @@ internal fun JdbcTransaction.executeAgentForkInTransaction(
     val (targetAgent, groups) = createCopyInTransaction(
         sourceAgent = sourceAgentId,
         window = checkpoint..last,
-        signals = signals,
         defaultEnvironmentId = defaultEnvironmentId,
     )
     return AgentForkTxOutcome(
@@ -121,35 +118,30 @@ internal fun JdbcTransaction.executeAgentForkInTransaction(
 internal fun JdbcTransaction.createCopyInTransaction(
     sourceAgent: AgentId?,
     window: IntRange?,
-    signals: AfterCommitSignals,
     defaultEnvironmentId: String,
     environmentIdOverride: String? = null,
-): Pair<AgentId, Map<SessionCatalogGroup, Boolean>> {
+): Pair<AgentId, Set<SessionCatalogGroup>> {
     val resolvedEnvironmentId = environmentIdOverride?.trim()?.takeIf(String::isNotEmpty)
         ?: sourceAgent?.let { queryAgentEnvironmentId(it) }
         ?: defaultEnvironmentId
     val targetAgent = createRoot(resolvedEnvironmentId)
     if (sourceAgent != null) {
+        val copyWindow = requireNotNull(window) { "Fork copy requires an explicit commit window." }
         val source = sourceAgent.value
         val target = targetAgent.value
-        val rangeFilter: Op<Boolean> = if (window == null) {
-            AgentCommitsTable.agentId eq source
-        } else {
-            (AgentCommitsTable.agentId eq source) and
-                ((AgentCommitsTable.commitIndex eq 0) or AgentCommitsTable.commitIndex.between(window.first, window.last))
-        }
+        val rangeFilter: Op<Boolean> = (AgentCommitsTable.agentId eq source) and
+            ((AgentCommitsTable.commitIndex eq 0) or AgentCommitsTable.commitIndex.between(copyWindow.first, copyWindow.last))
         copyForkRangeLocked(target, rangeFilter)
-        if (window != null && window.first > 0) {
-            carryForkSnapshotsLocked(source, target, window.first)
+        if (copyWindow.first > 0) {
+            carryForkSnapshotsLocked(source, target, copyWindow.first)
         }
         recomputeSessionCatalog(targetAgent)
-        recomputeAskUserDeliveries(targetAgent)
         recomputeAwaitDeadline(targetAgent)
-        signals.add(BackendSignalKeys.agentAwaitDeadline(targetAgent))
     }
-    signals.add(BackendSignalKeys.SessionGroups)
     val group = checkNotNull(sessionCatalogGroup(targetAgent))
-    return targetAgent to recordSessionGroupMutation(null, group)
+    val groupCwd = group.cwd
+    require(groupCwd == null || groupCwd.isNotEmpty()) { "An empty cwd is reserved for the unset-directory key." }
+    return targetAgent to setOf(group)
 }
 
 private fun JdbcTransaction.copyForkRangeLocked(target: Int, rangeCondition: Op<Boolean>) {

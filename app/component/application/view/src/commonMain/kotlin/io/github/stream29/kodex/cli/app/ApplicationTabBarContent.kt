@@ -80,7 +80,6 @@ public actual fun ApplicationTabBarContent(
     onOperationFailure: (Throwable) -> Unit,
     onOpenTabMenu: (ApplicationTabMenuTarget) -> Unit,
     onBeforeNewOrCatalog: () -> Unit,
-    showSessions: Boolean,
 ) {
     val scope = rememberCoroutineScope()
     val currentNavigation by rememberUpdatedState(navigation)
@@ -111,6 +110,5 @@ public actual fun ApplicationTabBarContent(
             val target = targetFor(request.identity)
             if (target != null) openMenu(ApplicationTabMenuTarget(target, request.label, request.placement))
         },
-        showSessions = showSessions,
     )
 }

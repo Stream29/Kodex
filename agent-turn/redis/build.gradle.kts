@@ -6,7 +6,7 @@ plugins {
 
 dependencies {
     api(project(":agent-turn-contract"))
-    api(project(":utils-stream-redis"))
+    api(project(":utils-redis"))
     implementation(libs.kotlin.logging)
     testImplementation(project(":agent-turn-test"))
     testImplementation(libs.kotlinx.coroutines.test)

@@ -27,8 +27,9 @@ internal data class KodexAgentFixedTools(
 internal fun KodexAgentState.fixedTools(
     dependencies: KodexAgentDependencies,
     invocationId: String,
+    environmentId: String = "local",
 ): KodexAgentFixedTools {
-    dependencies.toolSetFactory?.invoke(this, dependencies, invocationId)?.let { (customTools, customExecClient) ->
+    dependencies.toolSetFactory?.invoke(this, dependencies, invocationId, environmentId)?.let { (customTools, customExecClient) ->
         return KodexAgentFixedTools(
             tools = customTools,
             unifiedExecToolClient = customExecClient,
@@ -38,7 +39,7 @@ internal fun KodexAgentState.fixedTools(
         storage.getSettingsAt(storage.latestIndex())
     }
     val workingDirectoryProvider: suspend () -> Path = {
-        agentSettingsProvider().cwd
+        Path(agentSettingsProvider().cwd)
     }
     val environmentProvider: suspend () -> Map<String, String> = {
         buildMap {
@@ -46,6 +47,7 @@ internal fun KodexAgentState.fixedTools(
             agentId?.let { id ->
                 put(KodexAgentIdEnvironmentVariable, id.toString())
                 put(KodexInvocationIdEnvironmentVariable, invocationId)
+                dependencies.localExecEnvironmentProvider?.invoke(id, invocationId)?.let(::putAll)
             }
         }
     }

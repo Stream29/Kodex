@@ -1,24 +1,22 @@
 package io.github.stream29.kodex.clientagent
 
-import com.github.ajalt.clikt.core.BaseCliktCommand
-import com.github.ajalt.clikt.core.CliktError
-import com.github.ajalt.clikt.core.Context
-import com.github.ajalt.clikt.core.PrintHelpMessage
-import com.github.ajalt.clikt.core.context
-import com.github.ajalt.clikt.core.subcommands
-import com.github.ajalt.clikt.parameters.options.default
-import com.github.ajalt.clikt.parameters.options.flag
-import com.github.ajalt.clikt.parameters.options.option
-import com.github.ajalt.clikt.parameters.types.long
-import com.github.ajalt.clikt.parsers.CommandLineParser
 import io.github.stream29.kodex.env.protocol.BackendInstanceId
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSystem
 import io.github.stream29.kodex.utils.osenvironment.environmentVariable
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.io.files.Path
+
+private const val SignalPollIntervalMillis: Long = 50L
+private const val GracefulShutdownTimeoutMillis: Long = 5_000L
 
 public actual suspend fun executeClientAgentRegister(
     options: ClientAgentDaemonOptions,
@@ -29,16 +27,50 @@ public actual suspend fun executeClientAgentRegister(
     return try {
         val configPath = options.configPath?.trim()?.takeIf(String::isNotEmpty)?.let(::Path)
             ?: defaultClientAgentConfigFile(effectiveEnv)
+
+        // Pre-check any existing daemon.yml (enforcing §1.2.3 fail-closed legacy capabilities rule)
+        // and preserve existing tuning options ONLY when normalized endpoint & environmentId match.
+        val existingConfig = if (SystemCoroutineFileSystem.exists(configPath)) {
+            ClientAgentConfigStore.load(configPath)
+        } else {
+            null
+        }
+
+        val candidateBackendUrl = options.backendUrl
+            ?: effectiveEnv("KODEX_AGENT_BACKEND_URL")?.trim()?.takeIf(String::isNotEmpty)
+        val candidateEnvId = options.envId
+            ?: effectiveEnv("KODEX_AGENT_ENV_ID")?.trim()?.takeIf(String::isNotEmpty)
+
+        val sameTargetBase = if (existingConfig != null && candidateBackendUrl != null && candidateEnvId != null) {
+            val allowInsecure = options.allowInsecureLocal || existingConfig.allowInsecureLoopback
+            val existingNormalized = runCatching {
+                clientAgentWebSocketUrl(existingConfig.backendUrl, existingConfig.allowInsecureLoopback)
+            }.getOrNull()
+            val candidateNormalized = runCatching {
+                clientAgentWebSocketUrl(candidateBackendUrl, allowInsecure)
+            }.getOrNull()
+            if (existingNormalized != null &&
+                existingNormalized == candidateNormalized &&
+                existingConfig.environmentId.value == candidateEnvId
+            ) {
+                existingConfig
+            } else {
+                null
+            }
+        } else {
+            null
+        }
+
         val config = buildConfigFromOptions(
-            base = null,
+            base = sameTargetBase,
             backendUrl = options.backendUrl,
             token = options.token,
             envId = options.envId,
             displayName = options.displayName,
             expectedBackendInstanceId = options.expectedBackendInstanceId,
             hostname = options.hostname,
-            allowInsecureLoopback = options.allowInsecureLocal,
-            reconnectDelayMillis = options.reconnectDelayMillis ?: 1_000L,
+            allowInsecureLoopback = options.allowInsecureLocal || (sameTargetBase?.allowInsecureLoopback == true),
+            reconnectDelayMillis = options.reconnectDelayMillis ?: sameTargetBase?.reconnectDelayMillis ?: 1_000L,
             agentConfigFile = configPath,
             env = effectiveEnv,
         )
@@ -78,39 +110,6 @@ public actual suspend fun executeClientAgentRun(
     }
 }
 
-public actual suspend fun runClientAgentCli(
-    args: List<String>,
-    output: (message: String, error: Boolean) -> Unit,
-    env: ((String) -> String?)?,
-): Int {
-    val root = KodexDaemonRootCommand()
-    var selected: KodexDaemonLeafCommand? = null
-    try {
-        CommandLineParser.parseAndRun(root, args) { invoked ->
-            when (invoked) {
-                is KodexDaemonRootCommand -> {
-                    if (invoked.currentContext.invokedSubcommand == null) {
-                        throw PrintHelpMessage(invoked.currentContext)
-                    }
-                }
-                is KodexDaemonLeafCommand -> {
-                    selected = invoked
-                }
-            }
-        }
-    } catch (error: CliktError) {
-        root.getFormattedHelp(error)?.let { helpText ->
-            output(helpText, if (error is PrintHelpMessage) error.error else error.printError)
-        }
-        return error.statusCode
-    }
-
-    return when (val leaf = selected ?: return 0) {
-        is RegisterDaemonCommand -> executeClientAgentRegister(leaf.toOptions(), output, env)
-        is RunDaemonCommand -> executeClientAgentRun(leaf.toOptions(), output, env)
-    }
-}
-
 private suspend fun runDaemonLoop(
     options: ClientAgentDaemonOptions,
     output: (message: String, error: Boolean) -> Unit,
@@ -145,7 +144,41 @@ private suspend fun runDaemonLoop(
         env = env,
     )
 
+    val signalRegistration = installDaemonShutdownSignalHandler()
     val daemon = ClientAgentDaemon(config)
+    val statusLogJob = launch {
+        daemon.state.collect { state ->
+            when (state) {
+                ClientAgentSessionState.Disconnected -> Unit
+                ClientAgentSessionState.Connecting ->
+                    output("kodex daemon [${config.environmentId}]: connecting to ${config.backendUrl}", true)
+                is ClientAgentSessionState.Connected ->
+                    output(
+                        "kodex daemon [${config.environmentId}]: connected (backend=${state.backendInstanceId}, generation=${state.generation})",
+                        true,
+                    )
+                is ClientAgentSessionState.Reconnecting ->
+                    output("kodex daemon [${config.environmentId}]: reconnecting (${state.reason})", true)
+                is ClientAgentSessionState.Rejected ->
+                    output("kodex daemon [${config.environmentId}]: rejected (${state.code}): ${state.message}", true)
+                ClientAgentSessionState.Closed ->
+                    output("kodex daemon [${config.environmentId}]: stopped", true)
+            }
+        }
+    }
+    val signalWatchJob = launch {
+        while (isActive) {
+            if (isDaemonShutdownSignalRequested()) {
+                output("kodex daemon [${config.environmentId}]: shutdown signal received; draining...", true)
+                withTimeoutOrNull(GracefulShutdownTimeoutMillis) {
+                    daemon.shutdown("signal")
+                }
+                return@launch
+            }
+            delay(SignalPollIntervalMillis)
+        }
+    }
+
     daemon.start()
     try {
         val terminal = daemon.state.first { state ->
@@ -160,7 +193,14 @@ private suspend fun runDaemonLoop(
             else -> 0
         }
     } finally {
-        daemon.shutdown("cli-exit")
+        withContext(NonCancellable) {
+            signalWatchJob.cancel()
+            withTimeoutOrNull(GracefulShutdownTimeoutMillis) {
+                daemon.shutdown("cli-exit")
+            }
+            statusLogJob.cancel()
+            runCatching { signalRegistration.close() }
+        }
     }
 }
 
@@ -207,83 +247,6 @@ private fun buildConfigFromOptions(
         capabilities = base?.capabilities ?: defaultClientAgentCapabilities(),
         allowInsecureLoopback = allowInsecureLoopback,
         reconnectDelayMillis = reconnectDelayMillis,
-        localMcpServers = base?.localMcpServers ?: emptyMap(),
         agentConfigFile = agentConfigFile,
-    )
-}
-
-private sealed class KodexDaemonCliktCommand(
-    name: String,
-) : BaseCliktCommand<KodexDaemonCliktCommand>(name = name)
-
-private sealed class KodexDaemonLeafCommand(
-    name: String,
-    private val helpText: String,
-) : KodexDaemonCliktCommand(name = name) {
-    override fun help(context: Context): String = helpText
-    abstract fun toOptions(): ClientAgentDaemonOptions
-}
-
-private class KodexDaemonRootCommand : KodexDaemonCliktCommand(name = "daemon") {
-    init {
-        context { helpOptionNames = setOf("-h", "--help") }
-        subcommands(RunDaemonCommand(), RegisterDaemonCommand())
-    }
-
-    override fun help(context: Context): String =
-        "Kodex Client Agent daemon: host local PTY/Shell, filesystem, context, local MCP, and environment hooks."
-}
-
-private class RunDaemonCommand : KodexDaemonLeafCommand(
-    name = "run",
-    helpText = "Run the Client Agent outbound WebSocket daemon against a Kodex Cloud Backend.",
-) {
-    val backendUrl: String? by option("--backend-url", metavar = "URL", help = "Cloud Backend URL (https:// or wss://).")
-    val token: String? by option("--token", metavar = "TOKEN", help = "EnvironmentAgent Bearer token.")
-    val envId: String? by option("--env-id", metavar = "ID", help = "Registered environment identifier.")
-    val displayName: String? by option("--name", metavar = "NAME", help = "Human-readable environment display name.")
-    val expectedBackendInstanceId: String? by option("--backend-id", metavar = "ID", help = "Expected backend instance ID.")
-    val hostname: String? by option("--hostname", metavar = "HOST", help = "Override reported hostname.")
-    val configPath: String? by option("--config", metavar = "PATH", help = "Path to daemon.yml configuration file.")
-    val allowInsecureLocal: Boolean by option("--allow-insecure-local", help = "Allow ws:// or http:// on loopback hosts.").flag(default = false)
-    val reconnectDelayMillis: Long? by option("--reconnect-delay-ms", metavar = "MS", help = "Reconnect backoff delay in milliseconds.").long()
-
-    override fun toOptions(): ClientAgentDaemonOptions = ClientAgentDaemonOptions(
-        backendUrl = backendUrl,
-        token = token,
-        envId = envId,
-        displayName = displayName,
-        expectedBackendInstanceId = expectedBackendInstanceId,
-        hostname = hostname,
-        configPath = configPath,
-        allowInsecureLocal = allowInsecureLocal,
-        reconnectDelayMillis = reconnectDelayMillis,
-    )
-}
-
-private class RegisterDaemonCommand : KodexDaemonLeafCommand(
-    name = "register",
-    helpText = "Save Client Agent registration configuration to ~/.kodex/daemon.yml.",
-) {
-    val backendUrl: String? by option("--backend-url", metavar = "URL", help = "Cloud Backend URL (https:// or wss://).")
-    val token: String? by option("--token", metavar = "TOKEN", help = "EnvironmentAgent Bearer token.")
-    val envId: String? by option("--env-id", metavar = "ID", help = "Registered environment identifier.")
-    val displayName: String? by option("--name", metavar = "NAME", help = "Human-readable environment display name.")
-    val expectedBackendInstanceId: String? by option("--backend-id", metavar = "ID", help = "Expected backend instance ID.")
-    val hostname: String? by option("--hostname", metavar = "HOST", help = "Override reported hostname.")
-    val configPath: String? by option("--config", metavar = "PATH", help = "Path to daemon.yml configuration file.")
-    val allowInsecureLocal: Boolean by option("--allow-insecure-local", help = "Allow ws:// or http:// on loopback hosts.").flag(default = false)
-    val reconnectDelayMillis: Long by option("--reconnect-delay-ms", metavar = "MS", help = "Reconnect backoff delay in milliseconds.").long().default(1_000L)
-
-    override fun toOptions(): ClientAgentDaemonOptions = ClientAgentDaemonOptions(
-        backendUrl = backendUrl,
-        token = token,
-        envId = envId,
-        displayName = displayName,
-        expectedBackendInstanceId = expectedBackendInstanceId,
-        hostname = hostname,
-        configPath = configPath,
-        allowInsecureLocal = allowInsecureLocal,
-        reconnectDelayMillis = reconnectDelayMillis,
     )
 }

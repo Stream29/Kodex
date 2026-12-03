@@ -1,10 +1,15 @@
-@file:OptIn(ExperimentalCoroutinesApi::class, kotlin.time.ExperimentalTime::class, kotlin.uuid.ExperimentalUuidApi::class)
+@file:OptIn(
+    ExperimentalCoroutinesApi::class,
+    kotlin.time.ExperimentalTime::class,
+    kotlin.uuid.ExperimentalUuidApi::class,
+    kotlin.concurrent.atomics.ExperimentalAtomicApi::class,
+)
 
 package io.github.stream29.kodex.app.cloudbackend
 
+import io.github.stream29.kodex.agentcontext.contract.AgentContextSourceSettings
 import io.github.stream29.kodex.agentcontext.contract.RemoteContextDocument
 import io.github.stream29.kodex.agentsession.contract.KodexAgentDependencies
-import io.github.stream29.kodex.agentsession.contract.KodexSessionRepository
 import io.github.stream29.kodex.agentstate.contract.KodexAgentState
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
@@ -18,22 +23,14 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingPatch
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingReadMedia
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingToolCall
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
-import io.github.stream29.kodex.agentstorage.postgres.AgentsTable
 import io.github.stream29.kodex.agentstorage.postgres.DefaultSessionEnvironmentId
-import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
-import io.github.stream29.kodex.agentstorage.postgres.SessionCatalogViewTable
-import org.jetbrains.exposed.v1.core.eq
-import org.jetbrains.exposed.v1.core.innerJoin
-import org.jetbrains.exposed.v1.jdbc.select
-import io.github.stream29.kodex.env.protocol.DiscoveredContextFile
 import io.github.stream29.kodex.env.protocol.BuiltInLocalEnvironmentId
+import io.github.stream29.kodex.env.protocol.DisconnectReason
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentOperation
-import io.github.stream29.kodex.env.protocol.EnvironmentOperationResult
 import io.github.stream29.kodex.env.protocol.NotDispatchedReason
 import io.github.stream29.kodex.env.protocol.RemoteCallState
-import io.github.stream29.kodex.openai.ResponsesApiTool
 import io.github.stream29.kodex.openai.ToolSpec
 import io.github.stream29.kodex.rpc.models.BackendChildDirectory
 import io.github.stream29.kodex.rpc.models.DirectoryListResult
@@ -71,9 +68,10 @@ import io.github.stream29.kodex.utils.shellclient.StdoutSlice
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
@@ -82,121 +80,94 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.io.files.Path
-import java.util.concurrent.ConcurrentHashMap
+import kotlin.concurrent.atomics.AtomicInt
+import kotlin.concurrent.atomics.decrementAndFetch
+import kotlin.concurrent.atomics.incrementAndFetch
 import kotlin.io.encoding.Base64
 import kotlin.random.Random
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.TimeSource
 import kotlin.uuid.Uuid
 
-internal object CloudEnvironmentBridgeRegistry {
-    private val bridges = ConcurrentHashMap<KodexSessionRepository, CloudEnvironmentRuntimeBridge>()
+private const val CloseShellSessionTimeoutMillis: Long = 1_000L
 
-    fun register(repository: KodexSessionRepository, bridge: CloudEnvironmentRuntimeBridge) {
-        bridges[repository] = bridge
-    }
-
-    fun unregister(repository: KodexSessionRepository) {
-        bridges.remove(repository)
-    }
-
-    fun get(repository: KodexSessionRepository): CloudEnvironmentRuntimeBridge? = bridges[repository]
-}
-
-private data class CachedRemoteContextEntry(
-    val environmentId: String,
-    val fingerprint: String,
-    val content: String,
-)
-
-internal class CloudEnvironmentRuntimeBridge(
-    private val database: PostgresDatabase,
-    private val defaultEnvironmentId: String,
-    private val dispatcher: CoroutineDispatcher = database.ioDispatcher,
+/**
+ * Explicitly injected runtime bridge connecting Cloud Backend sessions to [EnvironmentConnectionHub].
+ *
+ * Holds zero static global registries, zero environment-ID caches, and zero context fingerprint caches;
+ * every session binds its immutable effective root `environmentId` on open.
+ */
+public class CloudEnvironmentRuntimeBridge(
+    private val dispatcher: CoroutineDispatcher = Dispatchers.IO,
     initialHub: EnvironmentConnectionHub? = null,
 ) {
     private val hubState: MutableStateFlow<EnvironmentConnectionHub?> = MutableStateFlow(initialHub)
-    private val contextCache: ConcurrentHashMap<String, CachedRemoteContextEntry> = ConcurrentHashMap()
-    private val agentEnvironmentCache: ConcurrentHashMap<AgentId, String> = ConcurrentHashMap()
     private val fallbackLocalDescriptor: EnvironmentDescriptor = buildHostLocalEnvironmentDescriptor()
 
-    fun attachHub(hub: EnvironmentConnectionHub) {
+    public fun attachHub(hub: EnvironmentConnectionHub) {
         hubState.value = hub
     }
 
-    fun detachHub(hub: EnvironmentConnectionHub) {
+    public fun detachHub(hub: EnvironmentConnectionHub) {
         hubState.compareAndSet(hub, null)
     }
 
-    suspend fun getEnvironments(): List<EnvironmentDescriptor> {
+    internal fun currentHub(): EnvironmentConnectionHub? = hubState.value
+
+    public suspend fun getEnvironments(): List<EnvironmentDescriptor> {
         val hub = hubState.value ?: return listOf(fallbackLocalDescriptor)
         return withContext(dispatcher) { hub.refreshEnvironments() }
     }
 
-    fun getEnvironmentsFlow(): Flow<List<EnvironmentDescriptor>> =
+    public fun getEnvironmentsFlow(): Flow<List<EnvironmentDescriptor>> =
         hubState.flatMapLatest { hub ->
             hub?.environments ?: flowOf(listOf(fallbackLocalDescriptor))
         }.distinctUntilChanged()
 
-    suspend fun revokeEnvironment(environmentId: EnvironmentId): Boolean {
+    public suspend fun revokeEnvironment(environmentId: EnvironmentId): Boolean {
         if (environmentId == BuiltInLocalEnvironmentId) return false
         val hub = hubState.value ?: return false
         return hub.revokeEnvironment(environmentId)
     }
 
-    fun wrapDependencies(base: KodexAgentDependencies): KodexAgentDependencies = KodexAgentDependencies(
+    public fun wrapDependencies(base: KodexAgentDependencies): KodexAgentDependencies = KodexAgentDependencies(
         client = base.client,
         modelCatalog = base.modelCatalog,
         contextSettings = base.contextSettings,
         shellSettings = base.shellSettings,
         clock = base.clock,
         turnStore = base.turnStore,
-        toolSetFactory = { state, dependencies, invocationId ->
-            base.toolSetFactory?.invoke(state, dependencies, invocationId)
-                ?: createToolSetIfRemote(state, invocationId)
+        toolSetFactory = { state, dependencies, invocationId, boundEnvironmentId ->
+            base.toolSetFactory?.invoke(state, dependencies, invocationId, boundEnvironmentId)
+                ?: createToolSetIfRemote(state, invocationId, boundEnvironmentId)
         },
-        remoteContextProvider = { agentId, cwd ->
-            base.remoteContextProvider?.invoke(agentId, cwd)
-                ?: provideRemoteContext(agentId, cwd)
+        remoteContextProvider = { agentId, boundEnvironmentId, cwd, sources ->
+            base.remoteContextProvider?.invoke(agentId, boundEnvironmentId, cwd, sources)
+                ?: provideRemoteContext(agentId, boundEnvironmentId, cwd, sources)
         },
     )
 
-    private fun queryAgentEnvironmentId(agentId: AgentId): String? =
-        AgentsTable
-            .innerJoin(SessionCatalogViewTable, { rootAgentId }, { rootAgentId })
-            .select(SessionCatalogViewTable.environmentId)
-            .where { AgentsTable.agentId eq agentId.value }
-            .singleOrNull()
-            ?.get(SessionCatalogViewTable.environmentId)
-
-    private fun resolveAgentEnvironmentIdCachedOrSync(agentId: AgentId): String? =
-        agentEnvironmentCache[agentId]
-            ?: database.transaction { queryAgentEnvironmentId(agentId) }
-                ?.also { resolved -> agentEnvironmentCache[agentId] = resolved }
-
-    private suspend fun resolveAgentEnvironmentIdSuspend(agentId: AgentId): String? =
-        agentEnvironmentCache[agentId]
-            ?: database.suspendTransaction(dispatcher) { queryAgentEnvironmentId(agentId) }
-                ?.also { resolved -> agentEnvironmentCache[agentId] = resolved }
-
-    fun createToolSetIfRemote(
+    internal fun createToolSetIfRemote(
         state: KodexAgentState,
         invocationId: String,
+        boundEnvironmentId: String,
     ): Pair<List<Tool>, UnifiedExecClient>? {
         val agentId = state.agentId ?: return null
-        val sessionEnvId = resolveAgentEnvironmentIdCachedOrSync(agentId) ?: defaultEnvironmentId
+        val sessionEnvId = boundEnvironmentId.trim()
+        require(sessionEnvId.isNotEmpty()) { "Missing environment binding for agent $agentId." }
         if (sessionEnvId == DefaultSessionEnvironmentId) return null
 
         val targetEnvId = EnvironmentId(sessionEnvId)
-        val workingDirectoryProvider: suspend () -> Path = {
+        val workingDirectoryProvider: suspend () -> String = {
             state.storage.getSettingsAt(state.storage.latestIndex()).cwd
         }
         val gatewayProvider: () -> RemoteEnvironmentExecutionGateway? = {
@@ -212,9 +183,7 @@ internal class CloudEnvironmentRuntimeBridge(
         val execClient = RemoteUnifiedExecClient(
             parentScope = state,
             environmentId = targetEnvId,
-            agentId = agentId,
             workingDirectoryProvider = workingDirectoryProvider,
-            hubFlow = hubState,
             gatewayProvider = gatewayProvider,
         )
         val tools = listOf(
@@ -234,89 +203,48 @@ internal class CloudEnvironmentRuntimeBridge(
         return tools to execClient
     }
 
-    suspend fun provideRemoteContext(
+    internal suspend fun provideRemoteContext(
         agentId: AgentId,
-        cwd: Path,
+        boundEnvironmentId: String,
+        cwd: String,
+        sources: AgentContextSourceSettings,
     ): List<RemoteContextDocument>? {
-        val sessionEnvId = resolveAgentEnvironmentIdSuspend(agentId) ?: defaultEnvironmentId
+        val sessionEnvId = boundEnvironmentId.trim()
+        require(sessionEnvId.isNotEmpty()) { "Missing environment binding for agent $agentId." }
         if (sessionEnvId == DefaultSessionEnvironmentId) return null
 
         val targetEnvId = EnvironmentId(sessionEnvId)
-        val hub = hubState.value ?: return emptyList()
+        val hub = hubState.value ?: throw IllegalStateException(
+            offlineGatewayFailureMessage(targetEnvId),
+        )
         val gateway = RemoteEnvironmentExecutionGateway(
             hub = hub,
             environmentId = targetEnvId,
             agentId = agentId,
         )
-        val knownFingerprints = buildMap {
-            for ((cacheKey, entry) in contextCache.entries) {
-                if (entry.environmentId == sessionEnvId) {
-                    val path = cacheKey.removePrefix("$sessionEnvId:")
-                    put(path, entry.fingerprint)
-                }
+        return when (
+            val result = gateway.scanEnvironmentContext(
+                EnvironmentOperation.ScanEnvironmentContext(
+                    workingDirectory = cwd,
+                    sources = sources,
+                ),
+            )
+        ) {
+            is RemoteExecutionResult.Success -> result.value.files.map { file ->
+                RemoteContextDocument(
+                    path = file.path,
+                    scope = file.scope,
+                    kind = file.kind,
+                    content = file.content,
+                )
             }
-        }
-
-        val initialResult = gateway.scanEnvironmentContext(
-            EnvironmentOperation.ScanEnvironmentContext(
-                workingDirectory = cwd.toString(),
-                knownFingerprints = knownFingerprints,
-            ),
-        )
-        val scanned = when (initialResult) {
-            is RemoteExecutionResult.Success -> initialResult.value
-            is RemoteExecutionResult.Failure -> return emptyList()
-        }
-
-        val resolved = materializeContextFiles(sessionEnvId, scanned.files)
-        if (resolved != null) return resolved
-
-        val fullRescan = gateway.scanEnvironmentContext(
-            EnvironmentOperation.ScanEnvironmentContext(
-                workingDirectory = cwd.toString(),
-                knownFingerprints = emptyMap(),
-            ),
-        )
-        return when (fullRescan) {
-            is RemoteExecutionResult.Success -> materializeContextFiles(sessionEnvId, fullRescan.value.files).orEmpty()
-            is RemoteExecutionResult.Failure -> emptyList()
-        }
-    }
-
-    private fun materializeContextFiles(
-        envIdValue: String,
-        files: List<DiscoveredContextFile>,
-    ): List<RemoteContextDocument>? {
-        val docs = ArrayList<RemoteContextDocument>(files.size)
-        for (file in files) {
-            val cacheKey = "$envIdValue:${file.path}"
-            val body = when {
-                file.content != null -> {
-                    contextCache[cacheKey] = CachedRemoteContextEntry(
-                        environmentId = envIdValue,
-                        fingerprint = file.fingerprint,
-                        content = file.content!!,
-                    )
-                    file.content!!
-                }
-                file.unchanged -> {
-                    val cached = contextCache[cacheKey]?.takeIf { it.fingerprint == file.fingerprint }
-                        ?: return null
-                    cached.content
-                }
-                else -> continue
-            }
-            docs += RemoteContextDocument(
-                path = file.path,
-                scope = file.scope,
-                kind = file.kind,
-                content = body,
+            is RemoteExecutionResult.Failure -> throw IllegalStateException(
+                "Failed to scan remote context on environment '${targetEnvId.value}': ${result.agentFacingMessage}",
             )
         }
-        return docs
     }
 
-    suspend fun validateEnvironmentDirectory(
+    public suspend fun validateEnvironmentDirectory(
         environmentId: String,
         query: DirectoryQuery,
     ): DirectoryValidationResult? {
@@ -334,14 +262,17 @@ internal class CloudEnvironmentRuntimeBridge(
                 if (validated.valid && !canonical.isNullOrBlank()) {
                     DirectoryValidationResult.Directory(canonical)
                 } else {
-                    DirectoryValidationResult.Failure(DirectoryQueryFailure.NotDirectory)
+                    DirectoryValidationResult.Failure(
+                        reason = DirectoryQueryFailure.NotDirectory,
+                        parentDirectory = validated.nearestExistingAncestor,
+                    )
                 }
             }
             is RemoteExecutionResult.Failure -> DirectoryValidationResult.Failure(DirectoryQueryFailure.FileSystem)
         }
     }
 
-    suspend fun listEnvironmentDirectories(
+    public suspend fun listEnvironmentDirectories(
         environmentId: String,
         query: DirectoryQuery,
     ): DirectoryListResult? {
@@ -380,102 +311,116 @@ internal class CloudEnvironmentRuntimeBridge(
 internal class RemoteUnifiedExecClient(
     parentScope: CoroutineScope,
     private val environmentId: EnvironmentId,
-    private val agentId: AgentId,
-    private val workingDirectoryProvider: suspend () -> Path,
-    hubFlow: StateFlow<EnvironmentConnectionHub?>,
+    private val workingDirectoryProvider: suspend () -> String,
     private val gatewayProvider: () -> RemoteEnvironmentExecutionGateway?,
 ) : UnifiedExecClient {
     private val clientScope: CoroutineScope = parentScope.supervisorChildScope()
+    private val inFlightStarts: AtomicInt = AtomicInt(0)
     private val mutableSessions: MutableStateFlow<Map<Int, RemoteUnifiedExecProcessSession>> =
         MutableStateFlow(emptyMap())
 
     override val activeSessions: StateFlow<Map<Int, UnifiedExecProcessSession>> =
         mutableSessions.asStateFlow()
 
-    init {
-        clientScope.launch(start = CoroutineStart.UNDISPATCHED) {
-            hubFlow.collectLatest { hub ->
-                hub?.terminalExitedEvents?.collect { event ->
-                    if (event.environmentId == environmentId && event.agentId == agentId) {
-                        mutableSessions.value[event.sessionId]?.onRemoteExited(event.exitCode)
-                    }
-                }
-            }
-        }
-    }
+    override val hasActiveResidencyClaim: Boolean
+        get() = inFlightStarts.load() > 0 || mutableSessions.value.values.any { it.isAlive }
 
     override suspend fun execCommand(arguments: ExecCommandArguments): UnifiedExecOutput {
         if (arguments.command.isBlank()) throw UnifiedExecToolException("`cmd` must not be blank.")
         if (arguments.yieldTimeMillis < 0) throw UnifiedExecToolException("`yield_time_ms` must not be negative.")
         if (arguments.maxOutputTokens < 0) throw UnifiedExecToolException("`max_output_tokens` must not be negative.")
 
-        val gateway = gatewayProvider() ?: throw UnifiedExecToolException(
-            offlineGatewayFailureMessage(environmentId),
-        )
-        val baseWorkdir = workingDirectoryProvider().toString()
-        val effectiveWorkdir = resolveRemoteSubpath(baseWorkdir, arguments.workdir)
-        val clampedYieldMillis = arguments.yieldTimeMillis.coerceIn(
-            UnifiedExecMinimumYieldTimeMillis,
-            UnifiedExecMaximumYieldTimeMillis,
-        )
-        val maxTokens = arguments.maxOutputTokens.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
-        val started = TimeSource.Monotonic.markNow()
+        // Hold residency claim BEFORE process start registration (§1.3).
+        inFlightStarts.incrementAndFetch()
+        try {
+            val gateway = gatewayProvider() ?: throw UnifiedExecToolException(
+                offlineGatewayFailureMessage(environmentId),
+            )
+            val baseWorkdir = workingDirectoryProvider()
+            val effectiveWorkdir = resolveRemoteSubpath(baseWorkdir, arguments.workdir)
+            val clampedYieldMillis = arguments.yieldTimeMillis.coerceIn(
+                UnifiedExecMinimumYieldTimeMillis,
+                UnifiedExecMaximumYieldTimeMillis,
+            )
+            val maxTokens = arguments.maxOutputTokens.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+            val started = TimeSource.Monotonic.markNow()
 
-        val result = gateway.execCommand(
-            EnvironmentOperation.ExecCommand(
-                command = arguments.command,
-                workingDirectory = effectiveWorkdir,
-                shell = arguments.shell?.path?.toString(),
-                login = true,
-                tty = true,
-                yieldTimeMillis = clampedYieldMillis,
-                maxOutputTokens = maxTokens,
-            ),
-        )
-        val wallSeconds = started.elapsedNow().inWholeNanoseconds / 1_000_000_000.0
-        return when (result) {
-            is RemoteExecutionResult.Failure -> throw UnifiedExecToolException(result.agentFacingMessage)
-            is RemoteExecutionResult.Success -> {
-                val shellOutput = result.value
-                val byteCount = if (shellOutput.totalBytes > 0uL) {
-                    shellOutput.totalBytes.coerceAtMost(Long.MAX_VALUE.toULong()).toLong()
-                } else {
-                    shellOutput.output.encodeToByteArray().size.toLong()
-                }
-                val approxTokens = (byteCount + 3L) / 4L
-                if (shellOutput.running && shellOutput.sessionId != null) {
-                    val sessionId = shellOutput.sessionId!!
-                    val nonce = shellOutput.registrationNonce ?: Uuid.random().toString()
-                    val remoteSession = RemoteUnifiedExecProcessSession(
-                        ownerScope = clientScope,
-                        environmentId = environmentId,
-                        sessionId = sessionId,
-                        registrationNonce = nonce,
-                        cwd = Path(effectiveWorkdir),
-                        arguments = arguments,
-                        gatewayProvider = gatewayProvider,
-                        onEvict = ::evictIfSame,
-                    )
-                    mutableSessions.update { current -> current + (sessionId to remoteSession) }
-                    UnifiedExecOutput(
-                        chunkId = nextRemoteChunkId(),
-                        wallTimeSeconds = wallSeconds,
-                        exitCode = null,
-                        sessionId = sessionId,
-                        originalTokenCount = approxTokens,
-                        output = shellOutput.output,
-                    )
-                } else {
-                    UnifiedExecOutput(
-                        chunkId = nextRemoteChunkId(),
-                        wallTimeSeconds = wallSeconds,
-                        exitCode = shellOutput.exitCode ?: 0,
-                        sessionId = null,
-                        originalTokenCount = approxTokens,
-                        output = shellOutput.output,
-                    )
+            val (result, ownerSession) = gateway.execCommandWithSession(
+                EnvironmentOperation.ExecCommand(
+                    command = arguments.command,
+                    workingDirectory = effectiveWorkdir,
+                    shell = arguments.shell?.path?.toString(),
+                    login = true,
+                    tty = true,
+                    yieldTimeMillis = clampedYieldMillis,
+                    maxOutputTokens = maxTokens,
+                ),
+            )
+            val wallSeconds = started.elapsedNow().inWholeNanoseconds / 1_000_000_000.0
+            return when (result) {
+                is RemoteExecutionResult.Failure -> throw UnifiedExecToolException(result.agentFacingMessage)
+                is RemoteExecutionResult.Success -> {
+                    val shellOutput = result.value
+                    val approxTokens = shellOutput.originalTokenCount ?: run {
+                        val byteCount = if (shellOutput.totalBytes > 0uL) {
+                            shellOutput.totalBytes.coerceAtMost(Long.MAX_VALUE.toULong()).toLong()
+                        } else {
+                            shellOutput.output.encodeToByteArray().size.toLong()
+                        }
+                        (byteCount + 3L) / 4L
+                    }
+                    if (shellOutput.running && shellOutput.sessionId != null) {
+                        val sessionId = shellOutput.sessionId!!
+                        val nonce = shellOutput.registrationNonce ?: Uuid.random().toString()
+                        val live = requireNotNull(ownerSession) {
+                            "Missing LiveAgentSession for running remote terminal $sessionId"
+                        }
+                        val remoteSession = RemoteUnifiedExecProcessSession(
+                            ownerScope = clientScope,
+                            environmentId = environmentId,
+                            hub = gateway.hub,
+                            ownerSession = live,
+                            sessionId = sessionId,
+                            registrationNonce = nonce,
+                            cwd = Path(effectiveWorkdir),
+                            arguments = arguments,
+                            gateway = gateway,
+                            onEvict = ::evictIfSame,
+                        )
+                        val registeredLive = synchronized(gateway.hub.stateLock) {
+                            if (!live.closed && gateway.hub.liveSessions[environmentId] === live) {
+                                live.terminals[sessionId] = remoteSession
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        mutableSessions.update { current -> current + (sessionId to remoteSession) }
+                        if (!registeredLive) {
+                            remoteSession.onConnectionLost(DisconnectReason.SocketClosed)
+                        }
+                        UnifiedExecOutput(
+                            chunkId = nextRemoteChunkId(),
+                            wallTimeSeconds = wallSeconds,
+                            exitCode = null,
+                            sessionId = sessionId,
+                            originalTokenCount = approxTokens,
+                            output = shellOutput.output,
+                        )
+                    } else {
+                        UnifiedExecOutput(
+                            chunkId = nextRemoteChunkId(),
+                            wallTimeSeconds = wallSeconds,
+                            exitCode = shellOutput.exitCode ?: 0,
+                            sessionId = null,
+                            originalTokenCount = approxTokens,
+                            output = shellOutput.output,
+                        )
+                    }
                 }
             }
+        } finally {
+            inFlightStarts.decrementAndFetch()
         }
     }
 
@@ -488,7 +433,20 @@ internal class RemoteUnifiedExecClient(
     override fun close() {
         val snapshot = mutableSessions.value.values.toList()
         mutableSessions.value = emptyMap()
+        val aliveSessions = snapshot.filter { it.isAlive }
         snapshot.forEach { it.cancelRetention() }
+        if (aliveSessions.isNotEmpty()) {
+            // Send bounded CloseShellSession to each alive terminal's exact live connection.
+            runCatching {
+                runBlocking {
+                    withTimeoutOrNull(CloseShellSessionTimeoutMillis) {
+                        for (session in aliveSessions) {
+                            session.closeBoundedOnOwnerSession()
+                        }
+                    }
+                }
+            }
+        }
         clientScope.cancel()
     }
 }
@@ -496,22 +454,46 @@ internal class RemoteUnifiedExecClient(
 internal class RemoteUnifiedExecProcessSession(
     private val ownerScope: CoroutineScope,
     private val environmentId: EnvironmentId,
+    private val hub: EnvironmentConnectionHub,
+    private val ownerSession: LiveAgentSession,
     override val sessionId: Int,
     override val registrationNonce: String,
     override val cwd: Path,
     override val arguments: ExecCommandArguments,
-    private val gatewayProvider: () -> RemoteEnvironmentExecutionGateway?,
+    private val gateway: RemoteEnvironmentExecutionGateway,
     private val onEvict: (RemoteUnifiedExecProcessSession) -> Unit,
-) : UnifiedExecProcessSession {
+) : UnifiedExecProcessSession, RemoteTerminalHandle {
     private val mutableExitCode: MutableStateFlow<Int?> = MutableStateFlow(null)
     override val exitCode: StateFlow<Int?> = mutableExitCode.asStateFlow()
+
+    private val mutableUnavailable: MutableStateFlow<String?> = MutableStateFlow(null)
+    override val unavailableState: StateFlow<String?> = mutableUnavailable.asStateFlow()
 
     @Volatile
     private var retentionJob: Job? = null
 
-    fun onRemoteExited(code: Int) {
-        if (mutableExitCode.compareAndSet(null, code)) {
+    override fun onRemoteExited(exitCode: Int) {
+        if (mutableExitCode.compareAndSet(null, exitCode)) {
+            unregisterFromOwnerSession()
             scheduleRetentionEviction()
+        }
+    }
+
+    override fun onConnectionLost(reason: DisconnectReason) {
+        if (mutableExitCode.value != null) return
+        val reasonText = "Remote environment '${environmentId.value}' disconnected ($reason); " +
+            "terminal $sessionId is unavailable."
+        if (mutableUnavailable.compareAndSet(null, reasonText)) {
+            unregisterFromOwnerSession()
+            scheduleRetentionEviction()
+        }
+    }
+
+    private fun unregisterFromOwnerSession() {
+        synchronized(hub.stateLock) {
+            if (ownerSession.terminals[sessionId] === this) {
+                ownerSession.terminals.remove(sessionId)
+            }
         }
     }
 
@@ -528,11 +510,12 @@ internal class RemoteUnifiedExecProcessSession(
     }
 
     override suspend fun readOutput(offset: ULong, limit: UInt): StdoutSlice {
-        val gateway = gatewayProvider() ?: throw UnifiedExecToolException(
-            offlineGatewayFailureMessage(environmentId),
-        )
-        val result = gateway.readShellOutput(
-            EnvironmentOperation.ReadShellOutput(
+        unavailableReason?.let { reason ->
+            throw UnifiedExecToolException(reason)
+        }
+        val result = gateway.readShellOutputOnSession(
+            session = ownerSession,
+            operation = EnvironmentOperation.ReadShellOutput(
                 sessionId = sessionId,
                 offset = offset,
                 limit = limit,
@@ -563,12 +546,14 @@ internal class RemoteUnifiedExecProcessSession(
     }
 
     override suspend fun writeStdin(chars: String, closeInput: Boolean) {
-        val gateway = gatewayProvider() ?: throw UnifiedExecToolException(
-            offlineGatewayFailureMessage(environmentId),
-        )
-        val result = gateway.writeStdin(
-            EnvironmentOperation.WriteStdin(
+        unavailableReason?.let { reason ->
+            throw UnifiedExecToolException(reason)
+        }
+        val result = gateway.writeStdinOnSession(
+            session = ownerSession,
+            operation = EnvironmentOperation.WriteStdin(
                 sessionId = sessionId,
+                registrationNonce = registrationNonce,
                 chars = chars,
                 yieldTimeMillis = 0L,
                 closeInput = closeInput,
@@ -585,30 +570,40 @@ internal class RemoteUnifiedExecProcessSession(
         }
     }
 
-    override fun close() {
-        val gateway = gatewayProvider()
-        if (gateway != null) {
-            ownerScope.launch {
-                val closed = runCatching {
-                    gateway.closeShellSession(
-                        EnvironmentOperation.CloseShellSession(
-                            sessionId = sessionId,
-                            registrationNonce = registrationNonce,
-                        ),
-                    )
-                }.getOrNull()
-                val exit = (closed as? RemoteExecutionResult.Success)?.value?.exitCode ?: -1
-                onRemoteExited(exit)
-            }
+    internal suspend fun closeBoundedOnOwnerSession() {
+        if (!isAlive) return
+        val closed = withTimeoutOrNull(CloseShellSessionTimeoutMillis) {
+            runCatching {
+                gateway.closeShellSessionOnSession(
+                    session = ownerSession,
+                    operation = EnvironmentOperation.CloseShellSession(
+                        sessionId = sessionId,
+                        registrationNonce = registrationNonce,
+                    ),
+                )
+            }.getOrNull()
+        }
+        val exit = (closed as? RemoteExecutionResult.Success)?.value?.exitCode
+        if (exit != null) {
+            onRemoteExited(exit)
         } else {
-            onRemoteExited(-1)
+            onConnectionLost(DisconnectReason.SocketClosed)
+        }
+    }
+
+    override fun close() {
+        if (!isAlive) return
+        ownerScope.launch {
+            withContext(NonCancellable) {
+                closeBoundedOnOwnerSession()
+            }
         }
     }
 }
 
 internal class RemoteApplyPatchTool(
     private val environmentId: EnvironmentId,
-    private val workingDirectoryProvider: suspend () -> Path,
+    private val workingDirectoryProvider: suspend () -> String,
     private val gatewayProvider: () -> RemoteEnvironmentExecutionGateway?,
 ) : Tool {
     override val spec: ToolSpec = ApplyPatchTools.spec
@@ -640,7 +635,7 @@ internal class RemoteApplyPatchTool(
             result = StablePatchToolExecutionResult.Failure(offlineGatewayFailureMessage(environmentId)),
         )
         val effectiveWorkdir = resolveRemoteSubpath(
-            baseWorkdir = workingDirectoryProvider().toString(),
+            baseWorkdir = workingDirectoryProvider(),
             overrideWorkdir = pending.diff.workdir,
         )
         val result = gateway.applyPatch(
@@ -670,7 +665,7 @@ internal class RemoteApplyPatchTool(
 
 internal fun createRemoteReadMediaTool(
     environmentId: EnvironmentId,
-    workingDirectoryProvider: suspend () -> Path,
+    workingDirectoryProvider: suspend () -> String,
     gatewayProvider: () -> RemoteEnvironmentExecutionGateway?,
     canRequestOriginalImageDetail: Boolean = true,
 ): Tool = typedTool(
@@ -691,7 +686,7 @@ internal fun createRemoteReadMediaTool(
         arguments = pending.arguments,
         result = StableReadMediaResult.Failure(offlineGatewayFailureMessage(environmentId)),
     )
-    val workingDir = workingDirectoryProvider().toString()
+    val workingDir = workingDirectoryProvider()
     val result = gateway.readMedia(
         EnvironmentOperation.ReadMedia(
             workingDirectory = workingDir,

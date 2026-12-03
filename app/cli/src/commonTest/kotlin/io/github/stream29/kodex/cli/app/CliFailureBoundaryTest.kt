@@ -7,7 +7,7 @@ import kotlin.test.assertSame
 
 val cliFailureBoundaryTest by testSuite {
     test("successful invocation does not log or print") {
-        assertEquals(17, runCliSafely(false, { 42 }, { error("unexpected report") }, { error("unexpected output") }) { 17 })
+        assertEquals(17, runCliSafely({ error("unexpected report") }, { error("unexpected output") }) { 17 })
     }
 
     test("failure is reported with original cause and existing terminal diagnostic") {
@@ -15,25 +15,25 @@ val cliFailureBoundaryTest by testSuite {
         val failure = IllegalStateException("failure marker", cause)
         var reported: Throwable? = null
         val output = mutableListOf<String>()
-        val code = runCliSafely(false, { 42 }, { reported = it }, { output += it }) { throw failure }
+        val code = runCliSafely({ reported = it }, { output += it }) { throw failure }
         assertEquals(1, code)
         assertSame(failure, reported)
         assertSame(cause, reported?.cause)
         assertEquals(listOf("Unable to run Kodex: failure marker"), output)
     }
 
-    test("backend startup retains pid diagnostic even when logging fails") {
+    test("diagnostic survives logger failure") {
         val output = mutableListOf<String>()
-        val code = runCliSafely(true, { 42 }, { error("logger unavailable") }, { output += it }) {
+        val code = runCliSafely({ error("logger unavailable") }, { output += it }) {
             throw IllegalStateException("startup failed")
         }
         assertEquals(1, code)
-        assertEquals(listOf("Unable to run Kodex [pid=42]: startup failed"), output)
+        assertEquals(listOf("Unable to run Kodex: startup failed"), output)
     }
 
     test("early initialization failure retains fallback diagnostic") {
         val output = mutableListOf<String>()
-        val code = runCliSafely(false, { 42 }, { error("cannot initialize file logging") }, { output += it }) {
+        val code = runCliSafely({ error("cannot initialize file logging") }, { output += it }) {
             throw IllegalStateException()
         }
         assertEquals(1, code)
@@ -41,7 +41,7 @@ val cliFailureBoundaryTest by testSuite {
     }
 
     test("cancellation remains status 130 without reporting or output") {
-        val code = runCliSafely(false, { 42 }, { error("unexpected report") }, { error("unexpected output") }) {
+        val code = runCliSafely({ error("unexpected report") }, { error("unexpected output") }) {
             throw CancellationException("cancelled")
         }
         assertEquals(130, code)
@@ -59,7 +59,7 @@ val cliFailureBoundaryTest by testSuite {
             val output = mutableListOf<String>()
             var reported: Throwable? = null
             val code = dispatchCli(arguments, { msg, err -> parserOutput += msg to err }) { _ ->
-                runCliSafely(false, { 42 }, { reported = it }, { output += it }) {
+                runCliSafely({ reported = it }, { output += it }) {
                     throw failure
                 }
             }

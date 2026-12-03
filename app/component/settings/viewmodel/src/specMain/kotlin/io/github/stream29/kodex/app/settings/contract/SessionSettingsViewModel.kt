@@ -6,12 +6,11 @@ import io.github.stream29.kodex.app.workingdirectory.contract.WorkingDirectoryVi
 import io.github.stream29.kodex.openai.*
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.io.files.Path
 
 /** Editable configuration fields of one persisted Session. */
 public data class SessionSettingsConfiguration(
     public val model: OpenAiModelId,
-    public val workingDirectory: Path,
+    public val workingDirectory: String,
     public val reasoningEffort: ReasoningEffort,
     public val serviceTier: ServiceTier,
     public val requestUserInputMode: RequestUserInputMode,
@@ -156,8 +155,8 @@ public class SessionSettingsRename(
 public data class SessionSettingsDependencies(
     public val source: SessionSettingsDataSource,
     public val models: StateFlow<List<ModelInfo>>,
-    public val createDirectoryPicker: (Path) -> DirectoryPickerViewModel? = { null },
-    public val reportUnhandledError: ((Throwable, Path) -> Unit)? = null,
+    public val createDirectoryPicker: (String) -> DirectoryPickerViewModel? = { null },
+    public val reportUnhandledError: ((Throwable, String) -> Unit)? = null,
 )
 
 /**

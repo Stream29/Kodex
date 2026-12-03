@@ -3,11 +3,6 @@
 package io.github.stream29.kodex.agentschedule.postgres
 
 import de.infix.testBalloon.framework.core.testSuite
-import io.github.stream29.kodex.agenteventbus.BackendMqExchanges
-import io.github.stream29.kodex.agenteventbus.BackendSignalKeys
-import io.github.stream29.kodex.agenteventbus.SignalDelivery
-import io.github.stream29.kodex.agenteventbus.publishSignal
-import io.github.stream29.kodex.agenteventbus.subscribeSignals
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.postgres.AgentsTable
 import io.github.stream29.kodex.agentstorage.postgres.PostgresChannelBinding
@@ -19,11 +14,6 @@ import io.github.stream29.kodex.agentstorage.postgres.PostgresPoolConfig
 import io.github.stream29.kodex.agentstorage.postgres.PostgresSslMode
 import io.github.stream29.kodex.agentstorage.postgres.SchedulesTable
 import io.github.stream29.kodex.agentstorage.postgres.initializeKodexPostgresSchema
-import io.github.stream29.kodex.utils.mq.DefaultMqTopicBufferCapacity
-import io.github.stream29.kodex.utils.mq.InMemoryMqBroker
-import io.github.stream29.kodex.utils.mq.MqBroker
-import io.github.stream29.kodex.utils.mq.MqHeaders
-import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
@@ -97,9 +87,8 @@ val postgresScheduleRepositoryTest by testSuite {
                         it[rootAgentId] = 7
                     }
                 }
-                val broker = InMemoryMqBroker()
                 val dispatcher = StandardTestDispatcher(testScheduler)
-                val repo = backgroundScope.PostgresScheduleRepository(db, broker, dispatcher)
+                val repo = backgroundScope.PostgresScheduleRepository(db, dispatcher)
                 assertNull(repo.nextTriggerAt.value)
 
                 val created = Instant.parse("2026-11-15T10:00:00Z")
@@ -115,7 +104,7 @@ val postgresScheduleRepositoryTest by testSuite {
                 assertEquals(listOf(earlier), repo.listDue(exactSecond))
                 assertEquals(listOf(earlier, later), repo.listDue(plusHalfSecond))
 
-                val reopened = backgroundScope.PostgresScheduleRepository(db, broker, dispatcher)
+                val reopened = backgroundScope.PostgresScheduleRepository(db, dispatcher)
                 assertEquals(exactSecond, reopened.nextTriggerAt.value)
 
                 assertTrue(reopened.delete(earlier.scheduleId))
@@ -163,7 +152,7 @@ val postgresScheduleRepositoryTest by testSuite {
                 }
 
                 val dispatcher = StandardTestDispatcher(testScheduler)
-                val repo = backgroundScope.PostgresScheduleRepository(db, InMemoryMqBroker(), dispatcher)
+                val repo = backgroundScope.PostgresScheduleRepository(db, dispatcher)
                 val created = Instant.parse("2026-11-15T10:00:00Z")
                 val t1 = Instant.parse("2026-11-15T10:01:00Z")
                 val t2 = Instant.parse("2026-11-15T10:02:00Z")
@@ -198,7 +187,7 @@ val postgresScheduleRepositoryTest by testSuite {
         }
     }
 
-    test("create, advance, and delete leave the projection and broker unchanged when COMMIT fails") {
+    test("create, advance, and delete leave the projection unchanged when COMMIT fails") {
         runTest {
             withIsolatedSchedulePostgres { db ->
                 db.transaction {
@@ -216,12 +205,7 @@ val postgresScheduleRepositoryTest by testSuite {
                         """.trimIndent(),
                     )
                 }
-                val broker = InMemoryMqBroker()
-                val observed = mutableListOf<SignalDelivery>()
-                backgroundScope.launch(start = CoroutineStart.UNDISPATCHED) {
-                    broker.subscribeSignals(setOf(BackendSignalKeys.Schedules), DefaultMqTopicBufferCapacity).collect { observed += it }
-                }
-                val repo = backgroundScope.PostgresScheduleRepository(db, broker, StandardTestDispatcher(testScheduler))
+                val repo = backgroundScope.PostgresScheduleRepository(db, StandardTestDispatcher(testScheduler))
                 val first = Instant.fromEpochSeconds(10)
                 val changed = Instant.fromEpochSeconds(20)
 
@@ -229,32 +213,28 @@ val postgresScheduleRepositoryTest by testSuite {
                 assertFailsWith<PostgresFailure> { repo.create(AgentId(7), first, null, "rollback", first) }
                 runCurrent()
                 assertNull(repo.nextTriggerAt.value)
-                assertTrue(observed.isEmpty())
                 assertTrue(repo.list(AgentId(7)).isEmpty())
 
                 db.transaction { exec("DROP TRIGGER reject_insert ON schedules") }
                 val saved = repo.create(AgentId(7), first, null, "saved", first)
                 runCurrent()
-                assertEquals(BackendSignalKeys.Schedules, (observed.single() as SignalDelivery.Signal).routingKey)
-                observed.clear()
+                assertEquals(first, repo.nextTriggerAt.value)
 
                 db.transaction { exec("CREATE TRIGGER reject_update AFTER UPDATE ON schedules FOR EACH ROW EXECUTE FUNCTION reject_sched_fn()") }
                 assertFailsWith<PostgresFailure> { repo.advance(saved.scheduleId, changed) }
                 runCurrent()
                 assertEquals(first, repo.nextTriggerAt.value)
-                assertTrue(observed.isEmpty())
 
                 db.transaction { exec("CREATE TRIGGER reject_delete AFTER DELETE ON schedules FOR EACH ROW EXECUTE FUNCTION reject_sched_fn()") }
                 assertFailsWith<PostgresFailure> { repo.delete(saved.scheduleId) }
                 runCurrent()
                 assertEquals(first, repo.nextTriggerAt.value)
                 assertEquals(listOf(saved), repo.list(AgentId(7)))
-                assertTrue(observed.isEmpty())
             }
         }
     }
 
-    test("shared broker refreshes scoped peers after schedule writes and session cleanup") {
+    test("deleteForSessionInTransaction updates local projection only after commit") {
         runTest {
             withIsolatedSchedulePostgres { db ->
                 db.transaction {
@@ -263,22 +243,9 @@ val postgresScheduleRepositoryTest by testSuite {
                         it[rootAgentId] = 7
                     }
                 }
-                val broker = InMemoryMqBroker()
                 val dispatcher = StandardTestDispatcher(testScheduler)
-                val writer = backgroundScope.PostgresScheduleRepository(db, broker, dispatcher)
-                val reader = backgroundScope.PostgresScheduleRepository(db, broker, dispatcher)
+                val writer = backgroundScope.PostgresScheduleRepository(db, dispatcher)
                 val first = Instant.fromEpochSeconds(10)
-                val second = Instant.fromEpochSeconds(20)
-                val saved = writer.create(AgentId(7), first, null, "schedule", first)
-                runCurrent()
-                assertEquals(first, reader.nextTriggerAt.value)
-                assertTrue(writer.advance(saved.scheduleId, second))
-                runCurrent()
-                assertEquals(second, reader.nextTriggerAt.value)
-                assertTrue(writer.delete(saved.scheduleId))
-                runCurrent()
-                assertNull(reader.nextTriggerAt.value)
-
                 writer.create(AgentId(7), first, null, "remove with session", first)
                 runCurrent()
                 assertFailsWith<IllegalStateException> {
@@ -288,28 +255,16 @@ val postgresScheduleRepositoryTest by testSuite {
                     }
                 }
                 assertEquals(first, writer.nextTriggerAt.value)
-                assertEquals(first, reader.nextTriggerAt.value)
 
-                val observed = mutableListOf<SignalDelivery>()
-                backgroundScope.launch(start = CoroutineStart.UNDISPATCHED) {
-                    broker.subscribeSignals(setOf(BackendSignalKeys.Schedules), DefaultMqTopicBufferCapacity).collect { observed += it }
-                }
                 val afterCommit = db.transaction { writer.deleteForSessionInTransaction(this, AgentId(7)) }
                 assertEquals(first, writer.nextTriggerAt.value, "Do not mutate before after-commit runs")
                 afterCommit()
                 assertNull(writer.nextTriggerAt.value, "Local projection updates synchronously after commit")
-                runCurrent()
-                assertNull(reader.nextTriggerAt.value)
-                assertEquals(1, observed.size)
-
-                db.transaction { writer.deleteForSessionInTransaction(this, AgentId(7)) }()
-                runCurrent()
-                assertEquals(1, observed.size, "No signal when session has no schedules")
             }
         }
     }
 
-    test("schedule overflow forces a reread even when the remaining hint is a loopback") {
+    test("conditional deleteIfAt and advanceIfAt match exact (scheduleId, triggerAt) and refresh nextTriggerAt under projectionMutex") {
         runTest {
             withIsolatedSchedulePostgres { db ->
                 db.transaction {
@@ -318,83 +273,30 @@ val postgresScheduleRepositoryTest by testSuite {
                         it[rootAgentId] = 7
                     }
                 }
-                val transport = InMemoryMqBroker()
-                val limited = object : MqBroker by transport {
-                    override fun subscribeTopic(exchange: String, bindingKeys: Set<String>, bufferCapacity: Int) =
-                        transport.subscribeTopic(exchange, bindingKeys, bufferCapacity = 1)
-                }
-                val repo = backgroundScope.PostgresScheduleRepository(db, limited, StandardTestDispatcher(testScheduler))
-                val observed = mutableListOf<SignalDelivery.Signal>()
-                backgroundScope.launch(start = CoroutineStart.UNDISPATCHED) {
-                    transport.subscribeSignals(setOf(BackendSignalKeys.Schedules), DefaultMqTopicBufferCapacity).collect {
-                        if (it is SignalDelivery.Signal) observed += it
-                    }
-                }
-                val first = Instant.fromEpochSeconds(10)
-                repo.create(AgentId(7), first, null, "schedule", first)
-                runCurrent()
-                val self = assertNotNull(observed.single().headers[MqHeaders.OriginId])
-                val originHeaders = mapOf(MqHeaders.OriginId to self)
-
-                db.transaction { SchedulesTable.deleteAll() }
-                transport.publishSignal(BackendSignalKeys.Schedules, originHeaders)
-                runCurrent()
-                assertEquals(first, repo.nextTriggerAt.value)
-
-                assertTrue(transport.tryPublish(BackendMqExchanges.Broadcast, BackendSignalKeys.Schedules, byteArrayOf()))
-                assertTrue(transport.tryPublish(BackendMqExchanges.Broadcast, BackendSignalKeys.Schedules, byteArrayOf(), originHeaders))
-                runCurrent()
-                assertNull(repo.nextTriggerAt.value)
-            }
-        }
-    }
-
-    test("claimDue uses FOR UPDATE SKIP LOCKED so concurrent replicas never double-fire due one-shot or cron schedules") {
-        runTest {
-            withIsolatedSchedulePostgres { db ->
-                db.transaction {
-                    AgentsTable.insert {
-                        it[agentId] = 7
-                        it[rootAgentId] = 7
-                    }
-                }
-                val broker = InMemoryMqBroker()
-                val replicas = List(4) { backgroundScope.PostgresScheduleRepository(db, broker) }
+                val repo = backgroundScope.PostgresScheduleRepository(db)
                 val created = Instant.parse("2026-11-15T10:00:00Z")
                 val dueAt = Instant.parse("2026-11-15T10:05:00Z")
+                val nextCron = Instant.parse("2026-11-15T10:10:00Z")
                 val futureAt = Instant.parse("2026-11-15T10:20:00Z")
 
-                val oneShots = (1..8).map { idx ->
-                    replicas[0].create(AgentId(7), dueAt, null, "oneshot-$idx", created)
-                }
-                val recurring = (1..4).map { idx ->
-                    replicas[0].create(AgentId(7), dueAt, "*/5 * * * *", "cron-$idx", created)
-                }
-                val notYetDue = replicas[0].create(AgentId(7), futureAt, null, "future", created)
+                val oneShot = repo.create(AgentId(7), dueAt, null, "oneshot", created)
+                val recurring = repo.create(AgentId(7), dueAt, "*/5 * * * *", "cron", created)
+                val notYetDue = repo.create(AgentId(7), futureAt, null, "future", created)
 
-                val claimedBatches = coroutineScope {
-                    (0 until 8).map { worker ->
-                        async(db.ioDispatcher) {
-                            replicas[worker % replicas.size].claimDue(dueAt, limit = 3)
-                        }
-                    }.awaitAll()
-                }
+                assertTrue(repo.existsAt(oneShot.scheduleId, dueAt))
+                assertFalse(repo.existsAt(oneShot.scheduleId, futureAt))
+                assertFalse(repo.deleteIfAt(oneShot.scheduleId, futureAt))
+                assertTrue(repo.deleteIfAt(oneShot.scheduleId, dueAt))
+                assertFalse(repo.existsAt(oneShot.scheduleId, dueAt))
 
-                val allClaimed = claimedBatches.flatten()
-                val expectedIds = (oneShots + recurring).map { it.scheduleId }.toSet()
-                assertEquals(expectedIds.size, allClaimed.size, "Expected each due schedule to be claimed exactly once")
-                assertEquals(expectedIds, allClaimed.map { it.scheduleId }.toSet())
+                assertFalse(repo.advanceIfAt(recurring.scheduleId, futureAt, nextCron))
+                assertTrue(repo.advanceIfAt(recurring.scheduleId, dueAt, nextCron))
 
-                // One-shots were deleted; recurring cron schedules were advanced to 10:10:00Z; future schedule untouched.
-                val expectedNextCron = Instant.parse("2026-11-15T10:10:00Z")
-                val remaining = replicas[0].list(AgentId(7))
-                assertEquals(recurring.size + 1, remaining.size)
-                assertEquals(expectedNextCron, replicas[0].nextTriggerAt.value)
+                val remaining = repo.list(AgentId(7))
+                assertEquals(2, remaining.size)
+                assertEquals(nextCron, repo.nextTriggerAt.value)
                 assertTrue(remaining.any { it.scheduleId == notYetDue.scheduleId && it.triggerAt == futureAt })
-                for (rec in recurring) {
-                    val updated = assertNotNull(remaining.firstOrNull { it.scheduleId == rec.scheduleId })
-                    assertEquals(expectedNextCron, updated.triggerAt)
-                }
+                assertEquals(nextCron, remaining.first { it.scheduleId == recurring.scheduleId }.triggerAt)
             }
         }
     }

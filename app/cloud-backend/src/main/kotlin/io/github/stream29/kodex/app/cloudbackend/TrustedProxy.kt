@@ -1,12 +1,12 @@
 package io.github.stream29.kodex.app.cloudbackend
 
+import io.github.stream29.kodex.env.protocol.parseNormalizedBackendEndpoint
 import io.ktor.http.HttpHeaders
 import io.ktor.http.RequestConnectionPoint
 import io.ktor.server.application.Application
 import io.ktor.server.application.ApplicationCall
 import io.ktor.server.application.install
 import io.ktor.server.plugins.MutableOriginConnectionPoint
-import io.ktor.server.plugins.forwardedheaders.ForwardedHeaders
 import io.ktor.server.plugins.forwardedheaders.XForwardedHeaders
 import io.ktor.server.plugins.origin
 import java.net.InetAddress
@@ -84,8 +84,15 @@ internal fun validateTransportConfig(config: CloudBackendServerConfig): TrustedP
         )
     }
     config.publicBaseUrl?.let { raw ->
-        require(parseNormalizedOrigin(raw.trimEnd('/')) != null) {
-            "Invalid publicBaseUrl '$raw': expected http://host[:port] or https://host[:port]."
+        val trimmed = raw.trim()
+        require(trimmed.startsWith("https://", ignoreCase = true) || trimmed.startsWith("http://", ignoreCase = true)) {
+            "Invalid publicBaseUrl '$raw': expected http://host[:port][/prefix] or https://host[:port][/prefix]."
+        }
+        runCatching { parseNormalizedBackendEndpoint(trimmed) }.getOrElse { failure ->
+            throw IllegalArgumentException(
+                "Invalid publicBaseUrl '$raw': expected http://host[:port][/prefix] or https://host[:port][/prefix].",
+                failure,
+            )
         }
     }
     return allowlist
@@ -100,18 +107,6 @@ internal fun Application.installTrustedForwardedHeaders(trustedProxies: TrustedP
                 rawProto = firstHeaderToken(headers.protoHeader),
                 rawHost = firstHeaderToken(headers.hostHeader),
                 rawPort = firstHeaderToken(headers.portHeader),
-            )
-        }
-    }
-    install(ForwardedHeaders) {
-        extractValue { connectionPoint, values ->
-            if (!trustedProxies.isTrustedPeer(connectionPoint)) return@extractValue
-            val first = values.firstOrNull() ?: return@extractValue
-            applyForwardedOrigin(
-                connectionPoint = connectionPoint,
-                rawProto = first.proto,
-                rawHost = first.host,
-                rawPort = null,
             )
         }
     }
@@ -160,6 +155,18 @@ internal fun resolveEffectiveOrigin(
     trustedProxies: TrustedProxyAllowlist,
 ): EffectiveRequestOrigin {
     val trusted = trustedProxies.isTrustedPeer(call.request.local)
+    val configuredPublic = config.publicBaseUrl?.trim()?.takeIf(String::isNotEmpty)
+        ?.let { parseNormalizedBackendEndpoint(it) }
+    if (configuredPublic != null) {
+        return EffectiveRequestOrigin(
+            scheme = configuredPublic.scheme,
+            host = configuredPublic.authority,
+            isSecure = configuredPublic.isSecure,
+            origin = configuredPublic.origin,
+            effectivePublicBaseUrl = configuredPublic.httpBaseUrl,
+            viaTrustedProxy = trusted,
+        )
+    }
     val originPoint = call.request.origin
     val scheme = when {
         config.tls != null -> "https"
@@ -173,14 +180,13 @@ internal fun resolveEffectiveOrigin(
             ?: formatHostPort(call.request.local.localHost, call.request.local.localPort, scheme)
     }
     val origin = "$scheme://$host"
-    val effectivePublicBaseUrl = config.publicBaseUrl?.trimEnd('/') ?: origin
 
     return EffectiveRequestOrigin(
         scheme = scheme,
         host = host,
         isSecure = scheme == "https",
         origin = origin,
-        effectivePublicBaseUrl = effectivePublicBaseUrl,
+        effectivePublicBaseUrl = origin,
         viaTrustedProxy = trusted,
     )
 }

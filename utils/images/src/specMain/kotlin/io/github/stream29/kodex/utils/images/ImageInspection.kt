@@ -9,6 +9,16 @@ package io.github.stream29.kodex.utils.images
 public expect fun ByteArray.detectImageMimeType(): ImageMimeType?
 
 /**
+ * Detects raw media MIME type from magic-byte signatures, covering prompt images
+ * (`image/png`, `image/jpeg`, `image/gif`) as well as non-prompt media (`image/webp`,
+ * `application/pdf`, `image/bmp`).
+ *
+ * Returns `null` when no known magic-byte signature matches; callers may apply their own
+ * extension fallback if desired.
+ */
+public expect fun ByteArray.detectRawMediaMimeType(): String?
+
+/**
  * Returns true when Codex can safely pass source bytes through byte-for-byte.
  */
 public expect val ImageMimeType.canPreserveSourceBytes: Boolean

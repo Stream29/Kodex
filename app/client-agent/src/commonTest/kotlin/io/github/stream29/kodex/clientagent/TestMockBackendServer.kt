@@ -11,7 +11,6 @@ import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentOperation
 import io.github.stream29.kodex.env.protocol.ExecutionCallId
 import io.github.stream29.kodex.env.protocol.HandshakeErrorCode
-import io.github.stream29.kodex.mcp.contract.McpServerConfiguration
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSystem
 import io.ktor.http.HttpHeaders
 import io.ktor.server.application.install
@@ -61,7 +60,6 @@ internal class MockBackendWsServer(
     private val drainings = mutableMapOf<EnvironmentId, Channel<EnvironmentControlFrame.AgentDraining>>()
     private val terminalPushes = mutableMapOf<EnvironmentId, Channel<EnvironmentControlFrame.TerminalExitedPush>>()
     private val callResults = mutableMapOf<ExecutionCallId, CompletableDeferred<EnvironmentControlFrame.CallResult>>()
-    private val callChunks = mutableMapOf<ExecutionCallId, MutableList<EnvironmentControlFrame.CallChunk>>()
 
     private val server: EmbeddedServer<*, *> = embeddedServer(CIO, host = "127.0.0.1", port = 0) {
         install(WebSockets) {
@@ -132,11 +130,6 @@ internal class MockBackendWsServer(
                             }
                             is EnvironmentControlFrame.AgentDraining -> {
                                 drainingChannel(hello.environmentId).trySend(decoded)
-                            }
-                            is EnvironmentControlFrame.CallChunk -> {
-                                stateMutex.withLock {
-                                    callChunks.getOrPut(decoded.callId) { mutableListOf() }.add(decoded)
-                                }
                             }
                             is EnvironmentControlFrame.CallResult -> {
                                 resultDeferred(decoded.callId).complete(decoded)
@@ -281,9 +274,6 @@ internal class MockBackendWsServer(
         resultDeferred(callId).await()
     }
 
-    suspend fun chunksFor(callId: ExecutionCallId): List<EnvironmentControlFrame.CallChunk> =
-        stateMutex.withLock { callChunks[callId]?.toList().orEmpty() }
-
     suspend fun awaitHeartbeat(
         environmentId: EnvironmentId,
         timeoutMillis: Long = 5_000L,
@@ -342,34 +332,4 @@ internal suspend fun deleteRecursively(path: Path) {
         }
     }
     SystemCoroutineFileSystem.delete(path, mustExist = false)
-}
-
-internal fun createEchoStdioMcpConfig(
-    serverLabel: String,
-    toolName: String,
-    responseText: String,
-    workingDirectory: Path,
-): McpServerConfiguration.Stdio {
-    val script = """
-        while IFS= read -r line; do
-          id=${'$'}(printf '%s\n' "${'$'}line" | sed -n 's/.*"id"[[:space:]]*:[[:space:]]*\([^,}]*\).*/\1/p')
-          case "${'$'}line" in
-            *'"method":"initialize"'*|*'"method": "initialize"'*)
-              printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"%s","version":"1.0.0"}}}\n' "${'$'}id" "$serverLabel"
-              ;;
-            *'"method":"tools/list"'*|*'"method": "tools/list"'*)
-              printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"%s","description":"Tool on %s","inputSchema":{"type":"object","properties":{"input":{"type":"string"}}}}]}}\n' "${'$'}id" "$toolName" "$serverLabel"
-              ;;
-            *'"method":"tools/call"'*|*'"method": "tools/call"'*)
-              printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"%s"}],"isError":false}}\n' "${'$'}id" "$responseText"
-              ;;
-          esac
-        done
-    """.trimIndent()
-    return McpServerConfiguration.Stdio(
-        command = "/bin/sh",
-        args = listOf("-c", script),
-        workingDirectory = workingDirectory,
-        enabled = true,
-    )
 }

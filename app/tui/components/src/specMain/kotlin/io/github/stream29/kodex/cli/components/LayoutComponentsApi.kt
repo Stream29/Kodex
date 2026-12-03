@@ -162,13 +162,13 @@ public expect fun SettingsStatusButton(onOpenSettings: () -> Unit): Unit
 @Composable
 public expect fun WorkingDirectoryStatusButton(
     columns: Int,
-    workingDirectory: Path,
+    workingDirectory: String,
     enabled: Boolean,
     onBrowse: () -> Unit,
 ): Unit
 
 public expect fun workingDirectoryStatusLabel(
-    workingDirectory: Path,
+    workingDirectory: String,
     columns: Int,
 ): String
 

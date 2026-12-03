@@ -37,9 +37,6 @@ import io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSys
 import io.github.stream29.kodex.utils.rpcexception.*
 import io.github.stream29.kodex.utils.shellclient.StdoutSlice
 import io.github.stream29.kodex.utils.shellclient.renderedBytes
-import io.github.stream29.kodex.utils.mq.InMemoryMqBroker
-import io.github.stream29.kodex.utils.stream.InMemoryStreamService
-import io.github.stream29.kodex.utils.stream.StreamService
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
 import kotlinx.io.files.Path
@@ -197,7 +194,6 @@ val backendRuntimeRpcTest by testSuite(compartment = { TestCompartment.RealTime 
         val added = ResponsesStreamEvent.OutputItemAdded(0, item)
         val release = CompletableDeferred<Unit>()
         val done = ResponsesStreamEvent.OutputItemDone(0, item.copy(content = listOf(ContentItem.OutputText("answer"))))
-        val streams = InMemoryStreamService()
         val client = mockOpenAiClient {
             createResponse {
                 flow {
@@ -208,15 +204,12 @@ val backendRuntimeRpcTest by testSuite(compartment = { TestCompartment.RealTime 
                 }
             }
         }
-        runtimeFixture(client, streamService = streams) { repository, index, backend ->
+        runtimeFixture(client) { repository, index, backend ->
             withInMemoryRpc(registerServices = { registerService(AgentRuntimeRpc::class) { backend } }) { raw ->
                 val rpc = RestoringRpcClient(raw).withService<AgentRuntimeRpc>()
                 repository.openSessions.value.getValue(index).runtime.appendUserMessage(listOf(ContentItem.InputText("question")))
                 val waiter = async { rpc.resume(index) }
                 val active = rpc.getStateFlow(index).filterIsInstance<AgentStateValue.RequestResponse.Message>().first()
-                val key = "agent:$index:output:${active.nonce}"
-                assertEquals(active, streams.latest("agent:$index:state")?.decode<AgentStateValue>())
-                assertEquals(added, streams.readValues<ResponsesStreamEvent>(key).first())
                 val replay = rpc.currentFlow(index, active.nonce).first()
                 assertEquals(added, replay)
                 assertEquals(active, rpc.getState(index))
@@ -233,13 +226,10 @@ val backendRuntimeRpcTest by testSuite(compartment = { TestCompartment.RealTime 
                 assertTrue(repository.openSessions.value.getValue(index).runtime.runningTurn.value != null)
                 release.complete(Unit)
                 assertEquals(listOf(added, done), values.await())
-                assertEquals(listOf(added, done), streams.readValues<ResponsesStreamEvent>(key).toList())
                 rpc.getRunningTurnFlow(index).first { !it }
                 assertFailsWith<NoMatchException> { rpc.currentFlow(index, active.nonce).first() }
                 assertEquals(AgentStateValue.AssistantMessage, rpc.getState(index))
                 repository.closeSession(index)
-                assertFalse(streams.exists(key))
-                assertFalse(streams.exists("agent:$index:state"))
             }
         }
     }
@@ -405,8 +395,7 @@ val backendRuntimeRpcTest by testSuite(compartment = { TestCompartment.RealTime 
     }
 
     test("shell completion output cursor and stdin write work over RPC") {
-        val streams = InMemoryStreamService()
-        runtimeFixture(streamService = streams) { repository, index, backend ->
+        runtimeFixture { repository, index, backend ->
             withInMemoryRpc(registerServices = { registerService(AgentRuntimeRpc::class) { backend } }) { raw ->
                 val rpc = RestoringRpcClient(raw).withService<AgentRuntimeRpc>()
                 val shell = repository.openSessions.value.getValue(index).runtime.unifiedExecToolClient
@@ -437,8 +426,6 @@ val backendRuntimeRpcTest by testSuite(compartment = { TestCompartment.RealTime 
                 rpc.writeShellSessionStdin(index, id, "hello\n", closeInput = true)
                 val finalMap = rpc.getShellSessionsFlow(index).first { it[id]?.completed == true }
                 val finalState = finalMap.getValue(id)
-                val key = "agent:$index:shells"
-                assertEquals(finalMap, streams.latest(key)?.decode<Map<Int, ShellSessionState>>())
                 assertEquals(0, finalState.exitCode)
                 assertTrue(finalState.completed)
                 assertEquals(initialState.registrationNonce, finalState.registrationNonce)
@@ -463,7 +450,6 @@ val backendRuntimeRpcTest by testSuite(compartment = { TestCompartment.RealTime 
                 watching.await()
                 repository.closeSession(index)
                 subscriber.await()
-                assertFalse(streams.exists(key))
             }
         }
     }
@@ -578,7 +564,6 @@ val backendRuntimeRpcTest by testSuite(compartment = { TestCompartment.RealTime 
         )
         val second = first.copy(id = ResponseItemId("second"))
         val next = CompletableDeferred<Unit>()
-        val streams = InMemoryStreamService()
         val client = mockOpenAiClient {
             createResponse {
                 flow {
@@ -590,7 +575,7 @@ val backendRuntimeRpcTest by testSuite(compartment = { TestCompartment.RealTime 
                 }
             }
         }
-        runtimeFixture(client, streamService = streams) { repository, index, rpc ->
+        runtimeFixture(client) { repository, index, rpc ->
             repository.openSessions.value.getValue(index).runtime.appendUserMessage(listOf(ContentItem.InputText("question")))
             assertTrue(rpc.requestResume(index))
             val states = rpc.getStateFlow(index).filterIsInstance<AgentStateValue.RequestResponse.Message>()
@@ -598,8 +583,6 @@ val backendRuntimeRpcTest by testSuite(compartment = { TestCompartment.RealTime 
             assertEquals(before, rpc.getState(index))
             next.complete(Unit)
             val after = states.first { it != before }
-            val newKey = "agent:$index:output:${after.nonce}"
-            assertFalse(streams.exists("agent:$index:output:${before.nonce}"))
             assertFailsWith<NoMatchException> { rpc.currentFlow(index, before.nonce).first() }
             val observed = CompletableDeferred<Unit>()
             val output = async {
@@ -611,10 +594,8 @@ val backendRuntimeRpcTest by testSuite(compartment = { TestCompartment.RealTime 
                 }
             }
             observed.await()
-            assertTrue(streams.exists(newKey))
             repository.closeSession(index)
             output.await()
-            assertFalse(streams.exists(newKey))
         }
     }
 
@@ -776,17 +757,15 @@ internal suspend fun runtimeFixture(
     client: OpenAiClient = mockOpenAiClient(),
     generator: SessionTitleGenerator = SessionTitleGenerator { _, _, _ -> error("Titles disabled in fixture") },
     settings: SessionTitleSettings = SessionTitleSettings(enabled = false),
-    streamService: StreamService = InMemoryStreamService(),
     block: suspend CoroutineScope.(KodexSessionRepository, AgentId, BackendAgentRuntimeRpc) -> Unit,
 ) = withTimeout(30.seconds) {
     val root = Path(SystemTemporaryDirectory, "kodex-rpc-runtime-${Random.nextLong()}")
     val repoOwner = CoroutineScope(coroutineContext + SupervisorJob())
     try {
         SystemCoroutineFileSystem.createDirectories(root)
-        val broker = InMemoryMqBroker()
         val repository = repoOwner.InMemoryKodexSessionRepository(testKodexAgentDependencies(client))
         try {
-            val eventBus = AgentEventBus(repository, broker)
+            val eventBus = AgentEventBus(repository)
             val index = repository.create()
             val session = repository.open(index)
             session.runtime.modify {
@@ -807,7 +786,6 @@ internal suspend fun runtimeFixture(
                         eventBus = eventBus,
                         client = client,
                         home = root,
-                        streamService = streamService,
                     ),
                 )
             }

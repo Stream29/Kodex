@@ -5,8 +5,36 @@ package io.github.stream29.kodex.agentschedule.contract
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.datetime.TimeZone
+import kotlinx.serialization.SerialName
+import kotlinx.serialization.Serializable
 import kotlin.time.Clock
 import kotlin.time.Instant
+
+/**
+ * Mutually exclusive schedule trigger specification evaluated against the backend's single clock.
+ */
+@Serializable
+public sealed interface ScheduleTriggerSpec {
+    @Serializable
+    @SerialName("at")
+    public data class At(public val triggerAt: Instant) : ScheduleTriggerSpec
+
+    @Serializable
+    @SerialName("delay")
+    public data class DelaySeconds(public val seconds: Long) : ScheduleTriggerSpec {
+        init {
+            require(seconds > 0L) { "Schedule delay must be a positive number of seconds: $seconds" }
+        }
+    }
+
+    @Serializable
+    @SerialName("cron")
+    public data class Cron(public val expression: String) : ScheduleTriggerSpec {
+        init {
+            require(expression.isNotBlank()) { "Schedule cron expression must not be blank." }
+        }
+    }
+}
 
 /**
  * Persistence repository for external one-shot timers and recurring cron schedules.

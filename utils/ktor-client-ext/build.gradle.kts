@@ -18,7 +18,7 @@ kotlin {
             api(libs.bundles.ktor.client.mingw.engines)
         }
         jvmMain.dependencies {
-            api(libs.ktor.client.java)
+            implementation(libs.ktor.client.okhttp)
         }
     }
 }

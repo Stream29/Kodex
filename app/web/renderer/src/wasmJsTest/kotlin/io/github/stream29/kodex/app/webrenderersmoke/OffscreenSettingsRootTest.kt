@@ -804,7 +804,7 @@ internal class RootGlobalFixture(owner: CoroutineScope) : GlobalSettingsViewMode
                 displayName = "Remote Mac",
                 osPlatform = OsPlatform.Macos,
                 hostname = "mac.local",
-                capabilities = EnvironmentCapabilities(emptySet()),
+                capabilities = EnvironmentCapabilities(),
                 status = EnvironmentStatus.Online,
                 lastHeartbeatEpochMillis = 5_000L,
             ),

@@ -25,7 +25,6 @@ import io.github.stream29.kodex.openai.TokenUsageInputDetails
 import io.github.stream29.kodex.openai.TokenUsageOutputDetails
 import io.github.stream29.kodex.openai.UpdatePlanArgs
 import io.github.stream29.kodex.openai.jsoncodec.OpenAiJsonCodec
-import kotlinx.io.files.Path
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
@@ -115,24 +114,26 @@ val agentCommitSerializationTest by testSuite {
     }
 
     test("agent settings serialize cwd as a string and use their declared defaults") {
-        val settings = KodexAgentSettings(
-            model = OpenAiModelId("test-model"),
-            cwd = Path("/workspace/project"),
-        )
-        val encoded = OpenAiJsonCodec
-            .encodeToJsonElement(KodexAgentSettings.serializer(), settings)
-            .jsonObject
-        assertEquals(JsonPrimitive("/workspace/project"), encoded["cwd"])
-        assertEquals(
-            settings,
-            OpenAiJsonCodec.decodeFromJsonElement(KodexAgentSettings.serializer(), encoded),
-        )
+        for (rawCwd in listOf("/workspace/project", "C:\\", "\\\\server\\share\\repo", "//server/share/repo", "/dir with spaces/a")) {
+            val settings = KodexAgentSettings(
+                model = OpenAiModelId("test-model"),
+                cwd = rawCwd,
+            )
+            val encoded = OpenAiJsonCodec
+                .encodeToJsonElement(KodexAgentSettings.serializer(), settings)
+                .jsonObject
+            assertEquals(JsonPrimitive(rawCwd), encoded["cwd"])
+            assertEquals(
+                settings,
+                OpenAiJsonCodec.decodeFromJsonElement(KodexAgentSettings.serializer(), encoded),
+            )
+        }
 
         val decoded = OpenAiJsonCodec.decodeFromJsonElement(
             KodexAgentSettings.serializer(),
             JsonObject(mapOf("model" to JsonPrimitive("test-model"))),
         )
-        assertEquals(Path("."), decoded.cwd)
+        assertEquals(".", decoded.cwd)
         assertEquals(RequestUserInputMode.AskUser, decoded.requestUserInputMode)
     }
 

@@ -22,16 +22,15 @@ import io.github.stream29.kodex.agentstorage.postgres.PostgresCredentials
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.agentstorage.postgres.PostgresSslMode
 import io.github.stream29.kodex.agentstorage.postgres.grantReadOnlySqlRole
+import io.github.stream29.kodex.agentturn.core.asTurnWakeupSource
 import io.github.stream29.kodex.agentturn.redis.RedisTurnStore
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.TokenRole
 import io.github.stream29.kodex.rpc.server.withBackendServicesWithPersistence
-import io.github.stream29.kodex.utils.mq.rabbitmq.RabbitMqBroker
-import io.github.stream29.kodex.utils.mq.rabbitmq.RabbitMqConfig
-import io.github.stream29.kodex.utils.stream.redis.RedisConnectionConfig
-import io.github.stream29.kodex.utils.stream.redis.RedisStreamService
-import io.github.stream29.kodex.utils.stream.redis.RedisTlsConfig
-import io.github.stream29.kodex.utils.stream.redis.SharedRedisClient
+import io.github.stream29.kodex.utils.redis.RedisConnectionConfig
+import io.github.stream29.kodex.utils.redis.RedisTlsConfig
+import io.github.stream29.kodex.utils.redis.RedisTurnWakeups
+import io.github.stream29.kodex.utils.redis.SharedRedisClient
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.runBlocking
 import kotlinx.io.files.Path
@@ -43,6 +42,7 @@ import kotlinx.serialization.json.put
 import java.io.File
 import java.util.UUID
 import kotlin.time.Clock
+import kotlin.time.Duration.Companion.seconds
 import kotlin.time.Duration.Companion.days
 
 private val cliLogger by lazy { KotlinLogging.logger {} }
@@ -54,14 +54,7 @@ private val CliJson: Json = Json {
     explicitNulls = false
 }
 
-@OptIn(ExperimentalSerializationApi::class)
-private val ImportReportJson: Json = Json {
-    prettyPrint = true
-    encodeDefaults = true
-    explicitNulls = true
-}
-
-/** CLI entrypoint for `kodex-cloud-backend` (`serve`, `import-sqlite`, `token create|list|revoke`, `env list|revoke`). */
+/** CLI entrypoint for `kodex-cloud-backend` (`serve`, `token create|list|revoke`, `env list|revoke`). */
 public fun main(args: Array<String>) {
     buildCloudBackendCli().cliktMain(args)
 }
@@ -69,7 +62,6 @@ public fun main(args: Array<String>) {
 internal fun buildCloudBackendCli(): CoreCliktCommand =
     KodexCloudBackendCommand().subcommands(
         ServeCommand(),
-        ImportSqliteCommand(),
         TokenCommand().subcommands(
             TokenCreateCommand(),
             TokenListCommand(),
@@ -96,7 +88,7 @@ internal class KodexCloudBackendCommand : CoreCliktCommand(name = "kodex-cloud-b
     override val printHelpOnEmptyArgs: Boolean = true
 
     override fun help(context: Context): String =
-        "Kodex Cloud JVM Backend (Ktor Netty + Pre-compressed Wasm + PostgreSQL + Redis + RabbitMQ)."
+        "Kodex Cloud JVM Backend (Ktor Netty + Pre-compressed Wasm + PostgreSQL + Redis)."
 
     override fun run() = Unit
 }
@@ -227,8 +219,6 @@ internal class ServeCommand : PostgresCliCommand(name = "serve") {
         envvar = "KODEX_REDIS_TLS_INSECURE",
         help = "Disable peer certificate verification for Redis TLS (local dev only)",
     ).flag(default = false)
-    private val rabbitMqUri: String by option("--rabbitmq-uri", envvar = "KODEX_RABBITMQ_URI", help = "RabbitMQ connection URI")
-        .default("amqp://guest:guest@127.0.0.1:5672/")
     private val sessionTtlSeconds: Long by option(
         "--session-ttl-seconds",
         envvar = "KODEX_SESSION_TTL_SECONDS",
@@ -262,7 +252,7 @@ internal class ServeCommand : PostgresCliCommand(name = "serve") {
     private val turnWakeupPrefetch: Int by option(
         "--turn-wakeup-prefetch",
         envvar = "KODEX_TURN_WAKEUP_PREFETCH",
-        help = "RabbitMQ TurnWakeupWorker prefetch concurrency",
+        help = "Redis Streams TurnWakeupWorker prefetch concurrency",
     ).int().default(CloudBackendServerConfig.DefaultTurnWakeupPrefetch)
 
     override fun run() {
@@ -304,13 +294,13 @@ internal class ServeCommand : PostgresCliCommand(name = "serve") {
                 verifyPeer = !redisTlsInsecure,
             ),
         )
-        val rabbitConfig = RabbitMqConfig(uri = rabbitMqUri)
+        val wakeupStreamKey = "${serverConfig.turnKeyPrefix.trimEnd(':')}:wakeups"
 
         cliLogger.info {
             "Starting kodex-cloud-backend host=$host port=$port tls=${tls != null} " +
                 "trustedProxies=${serverConfig.trustedProxies.size} insecureHttp=$insecureHttp " +
                 "pg=$pgHost:$pgPort/$pgDatabase redis=$redisConnectionConfig " +
-                "turnKeyPrefix=${serverConfig.turnKeyPrefix} rabbitmq=$rabbitConfig"
+                "turnKeyPrefix=${serverConfig.turnKeyPrefix} wakeupStreamKey=$wakeupStreamKey"
         }
 
         val shutdownSignal = CompletableDeferred<Unit>()
@@ -326,58 +316,79 @@ internal class ServeCommand : PostgresCliCommand(name = "serve") {
                 val tokenStore = PostgresDeviceTokenStore(database)
                 val oauthHub = CloudOAuthCallbackHub()
                 SharedRedisClient.open(redisConnectionConfig).use { sharedRedis ->
-                    RedisStreamService(sharedRedis).use { streamService ->
-                        RedisTurnStore(
-                            client = sharedRedis,
-                            keyPrefix = serverConfig.turnKeyPrefix,
-                            leaseTtlMs = serverConfig.turnLeaseTtlMs,
-                            claimTtlMs = serverConfig.turnClaimTtlMs,
-                        ).use { turnStore ->
-                            RabbitMqBroker(rabbitConfig).use { broker ->
-                                runBlocking {
-                                    val effectiveBase = publicBaseUrl?.trimEnd('/') ?: run {
-                                        val scheme = if (tls != null) "https" else "http"
-                                        "$scheme://$host:$port"
-                                    }
-                                    withBackendServicesWithPersistence(
-                                        home = Path(homeDir),
-                                        codexHome = Path(codexHomeDir),
-                                        agentsHome = Path(agentsHomeDir),
-                                        broker = broker,
-                                        streamService = streamService,
-                                        turnStore = turnStore,
-                                        oauthCandidates = { target -> oauthHub.candidateRedirectUris(effectiveBase, target) },
-                                        openOAuthListener = { scope, target, candidates ->
-                                            oauthHub.openListener(scope, target, candidates)
-                                        },
-                                        createPersistence = { owner, dependencies, activeBroker, checkAdmission ->
-                                            createPostgresBackendPersistence(
-                                                owner = owner,
-                                                database = database,
-                                                dependencies = dependencies,
-                                                broker = activeBroker,
-                                                checkAdmission = checkAdmission,
-                                                environmentId = environmentId,
-                                            )
-                                        },
-                                    ) { services ->
-                                        withCloudBackendServer(
-                                            config = serverConfig,
-                                            database = database,
-                                            tokenStore = tokenStore,
-                                            services = services,
-                                            oauthCallbackHub = oauthHub,
-                                            checkRedisReady = { streamService.ping() },
-                                            checkRabbitMqReady = { broker.isHealthy() },
-                                            turnStore = turnStore,
-                                            mqBroker = broker,
-                                        ) { handle ->
-                                            cliLogger.info {
-                                                "kodex-cloud-backend listening on ${if (handle.isTls) "https" else "http"}://$host:${handle.boundPort}"
-                                            }
-                                            shutdownSignal.await()
-                                            services.shutdownSessions()
+                    RedisTurnStore(
+                        client = sharedRedis,
+                        keyPrefix = serverConfig.turnKeyPrefix,
+                        wakeupStreamKey = wakeupStreamKey,
+                        leaseTtlMs = serverConfig.turnLeaseTtlMs,
+                        claimTtlMs = serverConfig.turnClaimTtlMs,
+                    ).use { turnStore ->
+                        RedisTurnWakeups(
+                            sharedClient = sharedRedis,
+                            streamKey = wakeupStreamKey,
+                        ).use { turnWakeups ->
+                            runBlocking {
+                                turnStore.reconcileLegacyStateOnStartup()
+                                val effectiveBase = publicBaseUrl?.trimEnd('/') ?: run {
+                                    val scheme = if (tls != null) "https" else "http"
+                                    "$scheme://$host:$port"
+                                }
+                                val backendInstanceIdValue = tokenStore.getBackendInstanceId().value
+                                val agentCliRegistry = AgentCliCredentialRegistry()
+                                val environmentBridge = CloudEnvironmentRuntimeBridge(dispatcher = database.ioDispatcher)
+                                withBackendServicesWithPersistence(
+                                    home = Path(homeDir),
+                                    codexHome = Path(codexHomeDir),
+                                    agentsHome = Path(agentsHomeDir),
+                                    turnStore = turnStore,
+                                    oauthCandidates = { target -> oauthHub.candidateRedirectUris(effectiveBase, target) },
+                                    openOAuthListener = { scope, target, candidates ->
+                                        oauthHub.openListener(scope, target, candidates)
+                                    },
+                                    localExecEnvironmentProvider = { agentId, invocationId ->
+                                        val issued = agentCliRegistry.rotate(
+                                            hostKey = AgentCliHostKey(
+                                                agentId = agentId,
+                                                invocationId = invocationId,
+                                                environmentId = io.github.stream29.kodex.env.protocol.BuiltInLocalEnvironmentId,
+                                                connectionGeneration = null,
+                                            ),
+                                            ttl = serverConfig.environmentHub.agentCliTokenTtlSeconds.seconds,
+                                        )
+                                        buildMap {
+                                            put("KODEX_BACKEND_URL", effectiveBase)
+                                            put("KODEX_BACKEND_ID", backendInstanceIdValue)
+                                            put("KODEX_BACKEND_TOKEN", issued.plaintextToken)
                                         }
+                                    },
+                                    createPersistence = { owner, dependencies, checkAdmission ->
+                                        createPostgresBackendPersistence(
+                                            owner = owner,
+                                            database = database,
+                                            dependencies = dependencies,
+                                            checkAdmission = checkAdmission,
+                                            environmentId = environmentId,
+                                            environmentBridge = environmentBridge,
+                                        )
+                                    },
+                                ) { services ->
+                                    withCloudBackendServer(
+                                        config = serverConfig,
+                                        database = database,
+                                        tokenStore = tokenStore,
+                                        services = services,
+                                        oauthCallbackHub = oauthHub,
+                                        checkRedisReady = { sharedRedis.ping() },
+                                        environmentBridge = environmentBridge,
+                                        agentCliRegistry = agentCliRegistry,
+                                        turnStore = turnStore,
+                                        turnWakeupSource = turnWakeups.asTurnWakeupSource(),
+                                    ) { handle ->
+                                        cliLogger.info {
+                                            "kodex-cloud-backend listening on ${if (handle.isTls) "https" else "http"}://$host:${handle.boundPort}"
+                                        }
+                                        shutdownSignal.await()
+                                        services.shutdownSessions()
                                     }
                                 }
                             }
@@ -522,57 +533,6 @@ internal class TokenRevokeCommand : PostgresCliCommand(name = "revoke") {
                         put("revoked", revoked)
                     },
                 ),
-            )
-        }
-    }
-}
-
-internal class ImportSqliteCommand : PostgresCliCommand(name = "import-sqlite") {
-    override fun help(context: Context): String =
-        "Perform a one-shot read-only import from a v0.9.x SQLite v5 database into an empty PostgreSQL target."
-
-    private val sqliteDbPath: String by option(
-        "--sqlite-db",
-        envvar = "KODEX_SQLITE_DB",
-        help = "Path to the read-only v0.9.x SQLite v5 database file",
-    ).required()
-
-    private val environmentId: String by option(
-        "--environment-id",
-        envvar = "KODEX_ENVIRONMENT_ID",
-        help = "Target session environment identifier",
-    ).default(DefaultSessionEnvironmentId)
-
-    override fun run() {
-        try {
-            val importConfig = SqliteImportConfig(
-                sqliteDbPath = sqliteDbPath,
-                environmentId = environmentId,
-            )
-            openPostgresDatabase(includeReadOnly = false).use { database ->
-                val report = runBlocking {
-                    importSqliteV5ToPostgres(importConfig, database)
-                }
-                pgRoUser?.takeIf { it.isNotBlank() }?.let { roUser ->
-                    grantReadOnlySqlRole(database, roUser, enforceReadOnlyRole = false)
-                }
-                echo(ImportReportJson.encodeToString(SqliteImportReport.serializer(), report))
-            }
-        } catch (error: SqliteImportException) {
-            val safeMessage = redactCliSecrets(error.message ?: error.code.name)
-            throw PrintMessage(
-                message = "Import failed [${error.code}]: $safeMessage",
-                statusCode = 1,
-                printError = true,
-            )
-        } catch (error: PrintMessage) {
-            throw error
-        } catch (error: Throwable) {
-            val safeMessage = redactCliSecrets(error.message ?: error::class.simpleName.orEmpty())
-            throw PrintMessage(
-                message = "Import failed [${SqliteImportErrorCode.IMPORT_FAILED}]: $safeMessage",
-                statusCode = 1,
-                printError = true,
             )
         }
     }

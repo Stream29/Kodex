@@ -43,7 +43,7 @@ val draftAndSettingsBoundaryTest by testSuite(compartment = { TestCompartment.Re
     test("supplied draft parent cancellation joins Composer and settings observations") {
         frontend {
             val parent = Job(coroutineContext[Job])
-            val draft = RpcSessionDraft(home, views, global, CoroutineScope(coroutineContext + parent))
+            val draft = RpcSessionDraft(home.toString(), views, global, CoroutineScope(coroutineContext + parent))
             draft.composer.update("retained")
             parent.cancelAndJoin()
             assertEquals(ComposerLifecycle.Closed, draft.composer.state.value.lifecycle)
@@ -64,10 +64,10 @@ val draftAndSettingsBoundaryTest by testSuite(compartment = { TestCompartment.Re
         }) {
             val parent = Job(coroutineContext[Job])
             val scope = CoroutineScope(coroutineContext + parent)
-            val first = RpcSessionDraft(home, views, global, scope)
-            val sibling = RpcSessionDraft(home, views, global, scope)
+            val first = RpcSessionDraft(home.toString(), views, global, scope)
+            val sibling = RpcSessionDraft(home.toString(), views, global, scope)
             try {
-                val index = services.global.createSession(home)
+                val index = services.global.createSession(home.toString())
                 val persisted = views.open(index)
                 persisted.current().submit(listOf(ContentItem.InputText("backend turn")))
                 try {
@@ -76,7 +76,7 @@ val draftAndSettingsBoundaryTest by testSuite(compartment = { TestCompartment.Re
                     assertTrue(parent.isActive)
                     assertEquals(ComposerLifecycle.Closed, first.composer.state.value.lifecycle)
                     sibling.composer.update("still editable")
-                    sibling.updateWorkingDirectory(SystemTemporaryDirectory)
+                    sibling.updateWorkingDirectory(SystemTemporaryDirectory.toString())
                     sibling.editDefaults({ it.serviceTier }, { it.copy(serviceTier = ServiceTier.Fast) })
                     assertTrue(services.runtime.getRunningTurn(persisted.agentId))
                     global.ensureActive()
@@ -96,7 +96,7 @@ val draftAndSettingsBoundaryTest by testSuite(compartment = { TestCompartment.Re
                 assertEquals(SessionSettingsState.Unavailable, vm.state.value)
                 assertFalse(source.tryRenameSession(0, "not a draft name"))
                 assertFalse(source.tryUpdateConfiguration(0, SessionSettingsConfiguration(
-                    OpenAiModelId("unused"), home, ReasoningEffort.Medium, ServiceTier.Default, RequestUserInputMode.AskUser,
+                    OpenAiModelId("unused"), home.toString(), ReasoningEffort.Medium, ServiceTier.Default, RequestUserInputMode.AskUser,
                 )))
                 vm.close()
                 assertEquals(SessionSettingsDataState.Unavailable, source.state.value)
@@ -125,7 +125,7 @@ val draftAndSettingsBoundaryTest by testSuite(compartment = { TestCompartment.Re
                     }
                 }
                 val observed = RpcGlobalSettings.open(rpc, this, 80)
-                val draft = RpcSessionDraft(home, views, observed, this)
+                val draft = RpcSessionDraft(home.toString(), views, observed, this)
                 try {
                     suspend fun edit() = draft.editDefaults(
                         { Triple(it.model, it.reasoningEffort, it.serviceTier) },
@@ -183,7 +183,7 @@ val draftAndSettingsBoundaryTest by testSuite(compartment = { TestCompartment.Re
     }
     test("zero length and stale revisions never create or open a Session") {
         frontend {
-            val draft = RpcSessionDraft(home, views, global, this)
+            val draft = RpcSessionDraft(home.toString(), views, global, this)
             var opens = 0
             try {
                 assertNull(draft.submit(draft.composer.state.value.revision) { opens++; views.open(it) })
@@ -206,7 +206,7 @@ val draftAndSettingsBoundaryTest by testSuite(compartment = { TestCompartment.Re
                 }
             }
             val observed = RpcGlobalSettings.open(rpc, this, 80)
-            val draft = RpcSessionDraft(home, views, observed, this)
+            val draft = RpcSessionDraft(home.toString(), views, observed, this)
             try {
                 val old = services.global.getSettings()
                 val actual = old.copy(newSession = old.newSession.copy(
@@ -218,7 +218,7 @@ val draftAndSettingsBoundaryTest by testSuite(compartment = { TestCompartment.Re
                 assertTrue(services.global.compareAndSetSettings(old, actual))
                 assertEquals(OpenAiModelId("test-model"), observed.settings.value.newSession.model)
                 assertEquals(OpenAiModelId("test-model"), draft.settings.value.model)
-                val cwd = SystemTemporaryDirectory
+                val cwd = SystemTemporaryDirectory.toString()
                 draft.updateWorkingDirectory(cwd)
                 val view = assertNotNull(withTimeout(5.seconds) {
                     draft.submit(draft.composer.update("no defaults barrier"), views::open)
@@ -231,14 +231,14 @@ val draftAndSettingsBoundaryTest by testSuite(compartment = { TestCompartment.Re
                 assertEquals(cwd, created.cwd)
                 assertFalse(release.isCompleted)
                 release.complete(Unit)
-                draft.settings.first { it.model == OpenAiModelId("backend-current") && it.cwd == home }
+                draft.settings.first { it.model == OpenAiModelId("backend-current") && it.cwd == home.toString() }
             } finally { release.complete(Unit); draft.close(); observed.close(); observed.join() }
         }
     }
     for ((label, text) in listOf("spaces" to "   ", "newlines" to "\n\n", "padded" to " \n first message \t\n")) {
         test("nonzero $label text is submitted byte-for-byte") {
             frontend {
-                val draft = RpcSessionDraft(home, views, global, this)
+                val draft = RpcSessionDraft(home.toString(), views, global, this)
                 try {
                     val revision = draft.composer.update(text)
                     val view = assertNotNull(draft.submit(revision, views::open))
@@ -268,8 +268,8 @@ val draftAndSettingsBoundaryTest by testSuite(compartment = { TestCompartment.Re
                     }
                 }
             }) {
-                val draft = RpcSessionDraft(home, views, global, this)
-                val capturedCwd = SystemTemporaryDirectory
+                val draft = RpcSessionDraft(home.toString(), views, global, this)
+                val capturedCwd = SystemTemporaryDirectory.toString()
                 draft.updateWorkingDirectory(capturedCwd)
                 val revision = draft.composer.update("captured")
                 val submitting = async {
@@ -281,7 +281,7 @@ val draftAndSettingsBoundaryTest by testSuite(compartment = { TestCompartment.Re
                     draft.settings.first { it.cwd == capturedCwd }
                     assertNull(withTimeout(2.seconds) { draft.submit(revision, views::open) })
                     val later = draft.composer.update("later")
-                    draft.updateWorkingDirectory(home)
+                    draft.updateWorkingDirectory(home.toString())
                     draft.updateWorkingDirectory(capturedCwd)
                     assertNull(withTimeout(2.seconds) { draft.submit(later, views::open) })
                     assertEquals(1, creations)
@@ -297,7 +297,7 @@ val draftAndSettingsBoundaryTest by testSuite(compartment = { TestCompartment.Re
                     assertNotEquals(first.rootAgentId, next.rootAgentId)
                     assertEquals(2, creations)
                     assertEquals("", draft.composer.state.value.text)
-                    draft.settings.first { it.cwd == home }
+                    draft.settings.first { it.cwd == home.toString() }
                 } finally { release.complete(Unit); submitting.cancelAndJoin(); draft.close() }
             }
         }
@@ -310,16 +310,16 @@ val draftAndSettingsBoundaryTest by testSuite(compartment = { TestCompartment.Re
             finish.await()
             emit(ResponsesStreamEvent.Completed(Response(id = "done", endTurn = true)))
         }) {
-            val draft = RpcSessionDraft(home, views, global, this)
+            val draft = RpcSessionDraft(home.toString(), views, global, this)
             try {
-                draft.updateWorkingDirectory(SystemTemporaryDirectory)
+                draft.updateWorkingDirectory(SystemTemporaryDirectory.toString())
                 val revision = draft.composer.update("accepted")
                 val view = assertNotNull(withTimeout(5.seconds) { draft.submit(revision, views::open) })
                 running.await()
                 assertTrue(services.runtime.getRunningTurn(view.agentId))
                 assertFalse(finish.isCompleted)
                 assertEquals("", draft.composer.state.value.text)
-                draft.settings.first { it.cwd == home }
+                draft.settings.first { it.cwd == home.toString() }
             } finally { finish.complete(Unit); draft.close() }
         }
     }
@@ -339,7 +339,7 @@ val draftAndSettingsBoundaryTest by testSuite(compartment = { TestCompartment.Re
         }) {
             val commandOwner = Job(coroutineContext[Job])
             val frontendScope = CoroutineScope(coroutineContext + commandOwner)
-            val draft = RpcSessionDraft(home, views, global, frontendScope)
+            val draft = RpcSessionDraft(home.toString(), views, global, frontendScope)
             val revision = draft.composer.update("surviving command")
             val accepted = frontendScope.async { draft.submit(revision, views::open) }
             val rendererWait = launch { accepted.await() }
@@ -378,9 +378,9 @@ val draftAndSettingsBoundaryTest by testSuite(compartment = { TestCompartment.Re
                     }
                 }
             }) {
-                val draft = RpcSessionDraft(home, views, global, this)
+                val draft = RpcSessionDraft(home.toString(), views, global, this)
                 try {
-                    val cwd = SystemTemporaryDirectory
+                    val cwd = SystemTemporaryDirectory.toString()
                     draft.updateWorkingDirectory(cwd)
                     val revision = draft.composer.update("keep exact input")
                     assertFailsWith<IllegalStateException> {
@@ -396,7 +396,7 @@ val draftAndSettingsBoundaryTest by testSuite(compartment = { TestCompartment.Re
                     assertEquals(if (phase == "submit") 1 else 0, submits)
                     assertEquals(1, services.global.getSessionCatalog(true).size)
                     draft.composer.update("still editable")
-                    draft.updateWorkingDirectory(home)
+                    draft.updateWorkingDirectory(home.toString())
                 } finally { draft.close() }
             }
         }
@@ -414,7 +414,7 @@ val draftAndSettingsBoundaryTest by testSuite(compartment = { TestCompartment.Re
                 }
             }
         }) {
-            val draft = RpcSessionDraft(home, views, global, this)
+            val draft = RpcSessionDraft(home.toString(), views, global, this)
             val revision = draft.composer.update("retained")
             val command = async { draft.submit(revision, views::open) }
             try {
@@ -433,7 +433,7 @@ val draftAndSettingsBoundaryTest by testSuite(compartment = { TestCompartment.Re
                 displayName = "Alice MacBook",
                 osPlatform = OsPlatform.Macos,
                 hostname = "alice-mbp",
-                capabilities = EnvironmentCapabilities(emptySet()),
+                capabilities = EnvironmentCapabilities(),
                 status = EnvironmentStatus.Online,
             )
             val remoteOffline = EnvironmentDescriptor(
@@ -441,14 +441,14 @@ val draftAndSettingsBoundaryTest by testSuite(compartment = { TestCompartment.Re
                 displayName = "Offline Linux",
                 osPlatform = OsPlatform.Linux,
                 hostname = "linux-box",
-                capabilities = EnvironmentCapabilities(emptySet()),
+                capabilities = EnvironmentCapabilities(),
                 status = EnvironmentStatus.Offline,
             )
             val envsFlow = MutableStateFlow(
                 listOf(createBuiltInLocalEnvironmentDescriptor(OsPlatform.Linux, "localhost"), remoteMac, remoteOffline),
             )
             val validateQueries = mutableListOf<DirectoryQuery>()
-            val createdEnvs = mutableMapOf<AgentId, Pair<Path, String>>()
+            val createdEnvs = mutableMapOf<AgentId, Pair<String, String>>()
             val customGlobal = object : GlobalRpc by services.global {
                 override suspend fun getEnvironments(): List<EnvironmentDescriptor> = envsFlow.value
                 override fun getEnvironmentsFlow(): Flow<List<EnvironmentDescriptor>> = envsFlow.asStateFlow()
@@ -467,8 +467,8 @@ val draftAndSettingsBoundaryTest by testSuite(compartment = { TestCompartment.Re
                         else -> services.global.validateDirectory(query)
                     }
                 }
-                override suspend fun createSession(cwd: Path, environmentId: String): AgentId =
-                    services.global.createSession(home, "local").also { id ->
+                override suspend fun createSession(cwd: String, environmentId: String): AgentId =
+                    services.global.createSession(home.toString(), "local").also { id ->
                         createdEnvs[id] = cwd to environmentId
                     }
                 override suspend fun getSessionEnvironmentId(rootAgentId: AgentId): String =
@@ -484,7 +484,7 @@ val draftAndSettingsBoundaryTest by testSuite(compartment = { TestCompartment.Re
                     this, customServices, customSettings.models, {}, environments = customSettings.environments,
                 )
                 val factory = DefaultNewSessionViewModelFactory(customViews, customViews, customSettings, this)
-                val vm = factory.create(NewSessionViewModelArguments(home))
+                val vm = factory.create(NewSessionViewModelArguments(home.toString()))
                 val editor = RpcGlobalEditor(customSettings, customServices.global, this, home.toString())
                 try {
                     assertEquals(3, vm.environments.value.size)
@@ -493,25 +493,25 @@ val draftAndSettingsBoundaryTest by testSuite(compartment = { TestCompartment.Re
                     vm.selectEnvironment("remote-mac")
                     assertEquals("remote-mac", vm.environmentId.value)
                     assertEquals(DirectoryQuery("~", "", "remote-mac"), validateQueries.last())
-                    vm.settings.first { it.cwd == Path("/Users/alice") }
+                    vm.settings.first { it.cwd == "/Users/alice" }
 
-                    // 2. Selecting offline remote falls back safely to Path("~")
+                    // 2. Selecting offline remote falls back safely to "~"
                     vm.selectEnvironment("remote-offline")
                     assertEquals("remote-offline", vm.environmentId.value)
                     assertEquals(DirectoryQuery("~", "", "remote-offline"), validateQueries.last())
-                    assertEquals(Path("~"), vm.settings.value.cwd)
+                    assertEquals("~", vm.settings.value.cwd)
 
                     // 3. Switching back to local restores initialWorkingDirectory (home)
                     vm.selectEnvironment("local")
                     assertEquals("local", vm.environmentId.value)
-                    vm.settings.first { it.cwd == home }
+                    vm.settings.first { it.cwd == home.toString() }
 
                     // 4. Switch to remote-mac again, submit, and verify persisted AgentViewModel tracks live EnvironmentDescriptor!
                     vm.selectEnvironment("remote-mac")
-                    vm.settings.first { it.cwd == Path("/Users/alice") }
+                    vm.settings.first { it.cwd == "/Users/alice" }
                     val rev = vm.composer.update("hello remote mac")
                     val session = assertNotNull(vm.submit(rev))
-                    assertEquals(Path("/Users/alice") to "remote-mac", createdEnvs[session.rootAgentId])
+                    assertEquals("/Users/alice" to "remote-mac", createdEnvs[session.rootAgentId])
                     assertEquals("remote-mac", session.environmentId.value)
                     val agent = assertNotNull(session.rootAgent.value)
                     assertEquals("remote-mac", agent.environmentId.value)

@@ -254,7 +254,7 @@ val subagentNavigationTest by testSuite(compartment = { TestCompartment.RealTime
     test("direct Agent open reuses the root without unarchiving its Session") {
         frontend {
             SystemCoroutineFileSystem.createDirectories(home)
-            val root = services.global.createSession(home)
+            val root = services.global.createSession(home.toString())
             services.global.archiveSession(root)
             val tab = application.openAgent(root)
             assertSame(tab, application.openAgent(root))

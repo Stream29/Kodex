@@ -47,13 +47,3 @@ public expect suspend fun executeClientAgentRun(
     output: (message: String, error: Boolean) -> Unit = { message, _ -> println(message) },
     env: ((String) -> String?)? = null,
 ): Int
-
-/**
- * Parses and executes `kodex daemon` subcommand arguments (`register` and `run`),
- * returning the process exit code.
- */
-public expect suspend fun runClientAgentCli(
-    args: List<String>,
-    output: (message: String, error: Boolean) -> Unit = { message, _ -> println(message) },
-    env: ((String) -> String?)? = null,
-): Int

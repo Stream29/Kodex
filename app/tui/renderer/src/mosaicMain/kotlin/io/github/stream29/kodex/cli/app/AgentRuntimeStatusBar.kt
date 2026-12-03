@@ -90,7 +90,7 @@ internal class MosaicAgentStatusRenderer(
     }
 
     @Composable
-    override fun Directory(directory: kotlinx.io.files.Path, onBrowse: () -> Unit) {
+    override fun Directory(directory: String, onBrowse: () -> Unit) {
         WorkingDirectoryStatusButton(columns, directory, enabled = true, onBrowse = onBrowse)
     }
 

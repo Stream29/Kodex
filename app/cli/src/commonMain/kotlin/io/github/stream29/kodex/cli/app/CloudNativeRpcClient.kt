@@ -1,13 +1,16 @@
 package io.github.stream29.kodex.cli.app
 
 import io.github.stream29.kodex.backend.BackendBusinessProtocol
+import io.github.stream29.kodex.env.protocol.HttpUpgradeRejection
+import io.github.stream29.kodex.env.protocol.classifyHttpUpgradeFailure
+import io.github.stream29.kodex.env.protocol.classifyHttpUpgradeStatus
+import io.github.stream29.kodex.env.protocol.parseNormalizedBackendEndpoint
 import io.github.stream29.kodex.rpc.client.RpcWireSerializers
 import io.github.stream29.kodex.rpc.local.ActiveRpcPeer
 import io.github.stream29.kodex.rpc.local.BackendConnectionState
 import io.github.stream29.kodex.rpc.local.FrontendRpcConnection
 import io.github.stream29.kodex.rpc.local.ManagedFrontendRpcConnection
 import io.github.stream29.kodex.rpc.websocket.WebSocketRpcTransport
-import io.github.stream29.kodex.utils.kodexhome.KodexHome
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.CoroutineFileSystem
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSystem
 import io.github.stream29.kodex.utils.osenvironment.environmentVariable
@@ -16,8 +19,14 @@ import io.ktor.client.plugins.HttpTimeout
 import io.ktor.client.plugins.ResponseException
 import io.ktor.client.plugins.websocket.WebSockets
 import io.ktor.client.plugins.websocket.webSocketSession
+import io.ktor.client.request.get
 import io.ktor.client.request.header
+import io.ktor.client.statement.bodyAsText
 import io.ktor.http.HttpHeaders
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
 import io.ktor.websocket.close
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -45,8 +54,6 @@ internal data class CloudBackendConfig(
 }
 
 internal const val CloudRpcEndpointPath: String = "/rpc/v1"
-private val CloudPortPattern = Regex("[1-9][0-9]{0,4}")
-private val CloudIpv6AuthorityPattern = Regex("""^\[([0-9A-Fa-f:]+)\](?::([1-9][0-9]{0,4}))?$""")
 
 internal class MissingCloudBackendConfigurationException(message: String) : IllegalStateException(message)
 
@@ -56,12 +63,12 @@ internal suspend fun resolveCloudBackendConfig(
     defaultHome: () -> Path = { KodexHome },
     fileSystem: CoroutineFileSystem = SystemCoroutineFileSystem,
 ): CloudBackendConfig {
-    val flagOrEnvUrl = target?.backendUrl
-        ?: env(KodexBackendUrlEnvironmentVariable)?.trim()?.takeIf { it.isNotEmpty() }
-    val flagOrEnvToken = target?.token
-        ?: env(KodexBackendTokenEnvironmentVariable)?.trim()?.takeIf { it.isNotEmpty() }
+    val explicitUrl = target?.backendUrl?.trim()?.takeIf { it.isNotEmpty() }
+    val envUrl = env(KodexBackendUrlEnvironmentVariable)?.trim()?.takeIf { it.isNotEmpty() }
+    val explicitToken = target?.token?.trim()?.takeIf { it.isNotEmpty() }
+    val envToken = env(KodexBackendTokenEnvironmentVariable)?.trim()?.takeIf { it.isNotEmpty() }
 
-    val savedConfig = if (flagOrEnvUrl == null || flagOrEnvToken == null) {
+    val savedConfig = if (explicitUrl == null && envUrl == null || explicitToken == null) {
         val configPath = resolveClientConfigPath(explicitPath = null, env = env, defaultHome = defaultHome)
         if (fileSystem.exists(configPath)) {
             ClientConfigStore.load(configPath, fileSystem)
@@ -72,17 +79,38 @@ internal suspend fun resolveCloudBackendConfig(
         null
     }
 
-    val rawUrl = flagOrEnvUrl
+    val rawUrl = explicitUrl
+        ?: envUrl
         ?: savedConfig?.backendUrl
         ?: throw MissingCloudBackendConfigurationException(
             "Missing cloud backend URL: run 'kodex config login --backend-url <url> --token <token>', " +
                 "pass --backend-url <url>, or set $KodexBackendUrlEnvironmentVariable.",
         )
     val url = parseCloudBackendUrl(rawUrl)
-    val rawToken = flagOrEnvToken
-        ?: savedConfig?.token
+    val resolvedEndpoint = parseNormalizedBackendEndpoint(url)
+
+    // Match implicit KODEX_BACKEND_TOKEN ONLY when normalized (origin, basePath) matches.
+    val matchedEnvToken = if (envToken != null) {
+        val envEndpoint = envUrl?.let { runCatching { parseNormalizedBackendEndpoint(it) }.getOrNull() }
+        if (envEndpoint == null || envEndpoint == resolvedEndpoint) {
+            envToken
+        } else {
+            null
+        }
+    } else {
+        null
+    }
+
+    val matchedSavedToken = savedConfig?.let { saved ->
+        val savedEndpoint = saved.backendUrl?.let { runCatching { parseNormalizedBackendEndpoint(it) }.getOrNull() }
+        if (savedEndpoint == resolvedEndpoint) saved.token else null
+    }
+
+    val rawToken = explicitToken
+        ?: matchedEnvToken
+        ?: matchedSavedToken
         ?: throw MissingCloudBackendConfigurationException(
-            "Missing cloud backend token: run 'kodex config login --backend-url <url> --token <token>', " +
+            "Missing cloud backend token for $url: run 'kodex config login --backend-url <url> --token <token>', " +
                 "pass --token <token>, or set $KodexBackendTokenEnvironmentVariable.",
         )
     val token = validateBackendTokenValue(rawToken)
@@ -90,92 +118,36 @@ internal suspend fun resolveCloudBackendConfig(
 }
 
 internal fun normalizeCloudBackendUrl(value: String): String {
-    val scheme = when {
-        value.startsWith("https://") -> "https://"
-        value.startsWith("http://") -> "http://"
-        else -> throw IllegalArgumentException(
-            "Cloud backend URL must use https:// or http:// (e.g. https://kodex.example.com).",
-        )
+    val trimmed = value.trim()
+    require(trimmed.startsWith("https://", ignoreCase = true) || trimmed.startsWith("http://", ignoreCase = true)) {
+        "Cloud backend URL must use https:// or http:// (e.g. https://kodex.example.com)."
     }
-    val remainder = value.removePrefix(scheme)
-    require(remainder.isNotEmpty()) { "Cloud backend URL host is empty." }
-    require(remainder.none { it <= ' ' || it == '?' || it == '#' || it == '@' || it == '\\' }) {
-        "Cloud backend URL must not contain query, fragment, credentials, or whitespace."
-    }
-    val slashIndex = remainder.indexOf('/')
-    val authority = if (slashIndex >= 0) remainder.substring(0, slashIndex) else remainder
-    val rawPath = if (slashIndex >= 0) remainder.substring(slashIndex) else ""
-    require(authority.isNotEmpty()) { "Cloud backend URL host is empty." }
-    if (authority.startsWith("[")) {
-        val match = requireNotNull(CloudIpv6AuthorityPattern.matchEntire(authority)) {
-            "Invalid IPv6 host or port in cloud backend URL."
-        }
-        val portText = match.groupValues[2]
-        if (portText.isNotEmpty()) {
-            val port = requireNotNull(portText.toIntOrNull()) { "Invalid cloud backend URL port." }
-            require(port in 1..65535) { "Invalid cloud backend URL port." }
-        }
-    } else {
-        val colonIndex = authority.indexOf(':')
-        if (colonIndex >= 0) {
-            require(authority.indexOf(':', colonIndex + 1) < 0) { "Invalid cloud backend URL authority." }
-            val host = authority.substring(0, colonIndex)
-            val portText = authority.substring(colonIndex + 1)
-            require(host.isNotEmpty()) { "Cloud backend URL host is empty." }
-            require(CloudPortPattern.matches(portText)) { "Invalid cloud backend URL port." }
-            val port = requireNotNull(portText.toIntOrNull()) { "Invalid cloud backend URL port." }
-            require(port in 1..65535) { "Invalid cloud backend URL port." }
-        }
-    }
-    val normalizedPath = rawPath.trimEnd('/')
-    return "$scheme$authority$normalizedPath"
+    return parseNormalizedBackendEndpoint(trimmed).httpBaseUrl
 }
 
 internal fun cloudBackendDisplayLabel(backendUrl: String): String =
-    normalizeCloudBackendUrl(backendUrl).substringAfter("://").substringBefore('/')
+    parseNormalizedBackendEndpoint(backendUrl).authority
 
 internal fun cloudBackendWebSocketUrl(
     backendUrl: String,
     protocol: String = BackendBusinessProtocol,
-): String {
-    val normalized = normalizeCloudBackendUrl(backendUrl)
-    val wsBase = when {
-        normalized.startsWith("https://") -> "wss://" + normalized.removePrefix("https://")
-        normalized.startsWith("http://") -> "ws://" + normalized.removePrefix("http://")
-        else -> throw IllegalArgumentException("Cloud backend URL must use https:// or http://.")
-    }
-    return "$wsBase$CloudRpcEndpointPath?protocol=$protocol"
-}
+): String = parseNormalizedBackendEndpoint(normalizeCloudBackendUrl(backendUrl))
+    .wsUrl("$CloudRpcEndpointPath?protocol=$protocol")
 
 private class CloudTerminalRejection(message: String) : IllegalStateException(message)
 private class CloudRecoveryFailed(val failure: Throwable) : IllegalStateException()
 
-internal fun terminalRejectionMessageForStatus(statusCode: Int): String? = when (statusCode) {
-    401 -> "Cloud backend rejected authentication (HTTP 401). Check your device token."
-    403 -> "Cloud backend refused access (HTTP 403)."
-    426 -> "Cloud backend protocol mismatch (HTTP 426). Expected protocol $BackendBusinessProtocol."
-    else -> null
-}
-
-private fun extractTerminalRejection(failure: Throwable): String? {
-    var current: Throwable? = failure
-    while (current != null) {
-        if (current is ResponseException) {
-            terminalRejectionMessageForStatus(current.response.status.value)?.let { return it }
-        }
-        val text = current.message.orEmpty()
-        when {
-            "401" in text && ("Unauthorized" in text || "status 401" in text || "code 401" in text || "received 401" in text) ->
-                return terminalRejectionMessageForStatus(401)
-            "403" in text && ("Forbidden" in text || "status 403" in text || "code 403" in text || "received 403" in text) ->
-                return terminalRejectionMessageForStatus(403)
-            "426" in text && ("Upgrade Required" in text || "status 426" in text || "code 426" in text || "received 426" in text) ->
-                return terminalRejectionMessageForStatus(426)
-        }
-        current = current.cause?.takeIf { it !== current }
+internal fun terminalRejectionMessageForStatus(statusCode: Int): String? =
+    when (classifyHttpUpgradeStatus(statusCode)) {
+        HttpUpgradeRejection.Unauthorized -> "Cloud backend rejected authentication (HTTP 401). Check your device token."
+        HttpUpgradeRejection.Forbidden -> "Cloud backend refused access (HTTP 403)."
+        HttpUpgradeRejection.UpgradeRequired -> "Cloud backend protocol mismatch (HTTP 426). Expected protocol $BackendBusinessProtocol."
+        null -> null
     }
-    return null
-}
+
+private fun extractTerminalRejection(failure: Throwable): String? =
+    classifyHttpUpgradeFailure(failure) { (it as? ResponseException)?.response?.status?.value }
+        ?.let { terminalRejectionMessageForStatus(it.statusCode) }
 
 internal fun createCloudRpcHttpClient(): HttpClient = HttpClient {
     followRedirects = false
@@ -183,6 +155,58 @@ internal fun createCloudRpcHttpClient(): HttpClient = HttpClient {
     install(HttpTimeout) {
         connectTimeoutMillis = 10_000
         requestTimeoutMillis = 30_000
+    }
+}
+
+/**
+ * Preflights `GET <backendUrl>/api/v1/auth/session` with host Bearer credentials and returns the
+ * backend-authoritative `"local"` default working directory.
+ */
+internal suspend fun preflightCloudBackendWorkingDirectory(
+    backendUrl: String,
+    token: String,
+): String {
+    val endpoint = parseNormalizedBackendEndpoint(normalizeCloudBackendUrl(backendUrl))
+    val validatedToken = validateBackendTokenValue(token)
+    val http = HttpClient {
+        followRedirects = false
+        install(HttpTimeout) {
+            connectTimeoutMillis = 10_000
+            requestTimeoutMillis = 15_000
+        }
+    }
+    try {
+        val response = withContext(Dispatchers.Default) {
+            try {
+                http.get("${endpoint.httpBaseUrl}/api/v1/auth/session") {
+                    header(HttpHeaders.Authorization, "Bearer $validatedToken")
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Throwable) {
+                throw IllegalStateException("Could not reach cloud backend at ${endpoint.httpBaseUrl}.", failure)
+            }
+        }
+        terminalRejectionMessageForStatus(response.status.value)?.let { throw CloudTerminalRejection(it) }
+        check(response.status.value in 200..299) {
+            "Cloud backend session preflight failed (HTTP ${response.status.value})."
+        }
+        val body = response.bodyAsText()
+        val root = (runCatching { Json.parseToJsonElement(body) }.getOrNull() as? JsonObject)
+            ?: error("Cloud backend returned an invalid session payload.")
+        val authenticated = (root["authenticated"] as? JsonPrimitive)?.takeUnless { it.isString }?.booleanOrNull == true
+        check(authenticated) { "Cloud backend rejected authentication. Check your device token." }
+        val protocol = (root["business_protocol"] as? JsonPrimitive)?.takeIf { it.isString }?.content?.trim()
+        check(protocol == BackendBusinessProtocol) {
+            "Cloud backend business protocol (${protocol ?: "missing"}) is incompatible with this client ($BackendBusinessProtocol)."
+        }
+        val cwd = (root["working_directory"] as? JsonPrimitive)?.takeIf { it.isString }?.content
+        check(!cwd.isNullOrBlank() && '\u0000' !in cwd) {
+            "Cloud backend returned an invalid authoritative working_directory."
+        }
+        return cwd
+    } finally {
+        withContext(NonCancellable) { http.close() }
     }
 }
 

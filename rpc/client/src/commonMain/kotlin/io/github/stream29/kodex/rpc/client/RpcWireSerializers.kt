@@ -11,7 +11,6 @@ import io.github.stream29.kodex.app.settings.contract.SettingsAccountUsageState
 import io.github.stream29.kodex.app.settings.contract.SettingsAuthenticationState
 import io.github.stream29.kodex.cli.settings.KodexAuthSource
 import io.github.stream29.kodex.env.protocol.EnvironmentCapabilities
-import io.github.stream29.kodex.env.protocol.EnvironmentCapability
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.env.protocol.OsPlatform
@@ -69,7 +68,6 @@ public actual val RpcWireSerializers: SerializersModule = SerializersModule {
     contextual(CodexRateLimitResetOutcome::class, CodexRateLimitResetOutcome.serializer())
     contextual(EnvironmentDescriptor::class, EnvironmentDescriptor.serializer())
     contextual(EnvironmentCapabilities::class, EnvironmentCapabilities.serializer())
-    contextual(EnvironmentCapability::class, EnvironmentCapability.serializer())
     contextual(EnvironmentStatus::class, EnvironmentStatus.serializer())
     contextual(OsPlatform::class, OsPlatform.serializer())
     contextual(SessionGroupSummary::class, SessionGroupSummary.serializer())

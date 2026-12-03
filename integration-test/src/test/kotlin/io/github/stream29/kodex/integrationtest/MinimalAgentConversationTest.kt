@@ -27,6 +27,7 @@ import io.github.stream29.kodex.agentstorage.contract.getCommitExact
 import io.github.stream29.kodex.agentstorage.contract.getCommitsIn
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
 import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
+import io.github.stream29.kodex.agentturn.inmemory.InMemoryTurnStore
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.FunctionCallOutputBody
 import io.github.stream29.kodex.openai.FunctionCallOutputContentItem
@@ -275,6 +276,10 @@ private fun testAuthStorage(): CodexCliStorage =
 
 internal fun testOpenAiModel(): OpenAiModelId = OpenAiModelId("gpt-5.6-sol")
 
+private suspend fun KodexAgentStateContract.appendUserMessage(content: List<ContentItem>): Int {
+    return modify { it.commit(StableUserMessage(content)) }
+}
+
 private suspend fun KodexAgentStateContract.appendUserMessage(text: String): Int {
     return appendUserMessage(listOf(ContentItem.InputText(text)))
 }
@@ -396,6 +401,7 @@ val minimalAgentConversationTest by testSuite {
             client = testClient,
             storage = testStorage,
             contextSettings = TestAgentContextSettings,
+            turnStore = InMemoryTurnStore(),
         )
         object {
             val storage = testStorage
@@ -449,6 +455,7 @@ val openAiStoryContinuationProbeTest by testSuite {
                 client = client,
                 storage = storage,
                 contextSettings = TestAgentContextSettings,
+                turnStore = InMemoryTurnStore(),
             )
             try {
                 agent.appendUserMessage("请用中文讲一个两句以内的微型故事，只讲故事本身。")
@@ -508,13 +515,14 @@ val openAiReadMediaToolRuntimeProbeTest by testSuite {
                 val storage = InMemoryKodexAgentStorage(
                     KodexAgentSettings(
                         model = testOpenAiModel(),
-                        cwd = imageRoot,
+                        cwd = imageRoot.toString(),
                     ),
                 )
                 val createdState = testScope.KodexAgentState(
                     client = openAiClient,
                     storage = storage,
                     contextSettings = TestAgentContextSettings,
+                    turnStore = InMemoryTurnStore(),
                 )
                 state = createdState
                 val runtime = createdState.integrationResumableAgent(openAiClient, modelCatalog)
@@ -599,6 +607,7 @@ val openAiForcedCompactProbeTest by testSuite {
                 client = client,
                 storage = storage,
                 contextSettings = TestAgentContextSettings,
+                turnStore = InMemoryTurnStore(),
             )
             try {
                 val compactIndex = agent.forcedCompact()

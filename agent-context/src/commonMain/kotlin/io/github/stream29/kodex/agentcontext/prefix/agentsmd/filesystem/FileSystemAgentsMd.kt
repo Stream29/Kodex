@@ -74,40 +74,43 @@ private suspend fun loadInstructions(
     var instructions: List<AgentsMdInstruction> = emptyList()
     var warnings: List<AgentsMdWarning> = emptyList()
     for (root in roots) {
-        if (remaining == 0) break
-        val source = Path(root, AgentsMdFileName)
-        if (fileSystem.metadataOrNull(source)?.isRegularFile != true) continue
-        val resolved = fileSystem.resolve(source)
-        if (!discoveredSources.add(resolved)) continue
-        val metadata = fileSystem.metadataOrNull(resolved) ?: continue
-        val bytes = when (
-            val result = readBytes(
-                fileSystem = fileSystem,
-                source = resolved,
-                maxByteCount = remaining?.toLong() ?: Long.MAX_VALUE,
-            )
-        ) {
-            is ReadBytesResult.Success -> result.bytes
-            is ReadBytesResult.Failure -> {
-                warnings = warnings + result.warning
-                continue
+        for (fileName in InstructionFileNames) {
+            if (remaining == 0) break
+            val source = Path(root, fileName)
+            if (fileSystem.metadataOrNull(source)?.isRegularFile != true) continue
+            val resolved = fileSystem.resolve(source)
+            if (!discoveredSources.add(resolved)) continue
+            val metadata = fileSystem.metadataOrNull(resolved) ?: continue
+            val bytes = when (
+                val result = readBytes(
+                    fileSystem = fileSystem,
+                    source = resolved,
+                    maxByteCount = remaining?.toLong() ?: Long.MAX_VALUE,
+                )
+            ) {
+                is ReadBytesResult.Success -> result.bytes
+                is ReadBytesResult.Failure -> {
+                    warnings = warnings + result.warning
+                    continue
+                }
             }
-        }
-        if (remaining != null && metadata.size > bytes.size) {
-            warnings = warnings + AgentsMdWarning.Truncated(
+            if (remaining != null && metadata.size > bytes.size) {
+                warnings = warnings + AgentsMdWarning.Truncated(
+                    source = resolved,
+                    originalByteCount = metadata.size,
+                    acceptedByteCount = bytes.size,
+                )
+            }
+            val decoded = decode(bytes, resolved)
+            warnings = warnings + decoded.warnings
+            if (decoded.value.isBlank()) continue
+            instructions = instructions + AgentsMdInstruction(
                 source = resolved,
-                originalByteCount = metadata.size,
-                acceptedByteCount = bytes.size,
+                text = decoded.value,
             )
+            if (remaining != null) remaining -= bytes.size
         }
-        val decoded = decode(bytes, resolved)
-        warnings = warnings + decoded.warnings
-        if (decoded.value.isBlank()) continue
-        instructions = instructions + AgentsMdInstruction(
-            source = resolved,
-            text = decoded.value,
-        )
-        if (remaining != null) remaining -= bytes.size
+        if (remaining == 0) break
     }
     return Loaded(instructions, warnings)
 }
@@ -168,4 +171,6 @@ private sealed interface ReadBytesResult {
 }
 
 private const val AgentsMdFileName: String = "AGENTS.md"
+private const val AgentsOverrideMdFileName: String = "AGENTS.override.md"
+private val InstructionFileNames: List<String> = listOf(AgentsMdFileName, AgentsOverrideMdFileName)
 private const val ReadSegmentByteCount: Long = 64 * 1024L

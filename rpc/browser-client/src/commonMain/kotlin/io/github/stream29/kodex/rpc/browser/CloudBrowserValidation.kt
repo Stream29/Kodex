@@ -114,16 +114,29 @@ internal fun parseCloudSessionStatus(text: String): CloudSessionStatus {
     )
 }
 
-internal fun parseCloudErrorMessage(text: String): String? {
-    if (text.isBlank()) return null
+internal data class CloudErrorDetails(
+    val message: String?,
+    val hostManagedAuth: Boolean,
+)
+
+internal fun parseCloudErrorDetails(text: String): CloudErrorDetails {
+    if (text.isBlank()) return CloudErrorDetails(message = null, hostManagedAuth = false)
     val root = try {
         Json.parseToJsonElement(text) as? JsonObject
     } catch (_: Exception) {
-        return null
-    } ?: return null
-    val errorElement = root["error"] as? JsonPrimitive ?: return null
-    return errorElement.takeIf { it.isString }?.content?.takeIf { it.isNotBlank() }
+        return CloudErrorDetails(message = null, hostManagedAuth = false)
+    } ?: return CloudErrorDetails(message = null, hostManagedAuth = false)
+    val errorElement = root["error"] as? JsonPrimitive
+    val message = errorElement?.takeIf { it.isString }?.content?.takeIf { it.isNotBlank() }
+    val hostManagedAuth = try {
+        parseOptionalBoolean(root, "hostManagedAuth")
+    } catch (_: Exception) {
+        false
+    }
+    return CloudErrorDetails(message = message, hostManagedAuth = hostManagedAuth)
 }
+
+internal fun parseCloudErrorMessage(text: String): String? = parseCloudErrorDetails(text).message
 
 internal fun encodeCloudLoginRequest(token: String): String =
     buildJsonObject { put("token", token) }.toString()

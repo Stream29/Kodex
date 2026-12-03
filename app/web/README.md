@@ -23,11 +23,7 @@ kodex app
 - `app` owns the same listener plus one Kauri native window. Window close or a cooperative process signal releases these frontend resources and revokes browser admission; it does not stop the backend or accepted work. The backend never owns the website or opens the window.
 - The executable embeds the same production website described below, including fonts and notices. It serves resources directly from bounded readers, without extracting an adjacent website directory.
 - `app` requires a display and a browser engine. Linux defaults to a separate Chrome application window; the system WebView can be selected explicitly. macOS and Windows default to the system WebView. Browser engines are not embedded; Linux loads GTK/WebKit only for the system WebView.
-- Native management authentication registers one random browser-only grant per frontend host, bound to its exact Origin, backend instance and canonical initial directory. The v3 bootstrap returns the same scoped endpoint and canonical directory to pages launched by that host. The grant cannot authorize management.
-- The URL fragment contains only the separate launch ticket. HTML removes it before Wasm starts and retains it in tab-scoped `sessionStorage` for refresh. The backend grant credential stays in page memory, never in a cookie or persistent browser storage. The ticket can survive browser session restore; denied storage permits initial launch but cannot support refresh.
-- Wasm connects directly to the backend's `/browser/rpc` and `/browser/heartbeat`. Management routes reject browser Origins; heartbeat CORS and the WebSocket hello enforce exact Origin/Host, instance and versions.
-- Only a successful browser heartbeat renews the 60-second grant and keeps the backend active. Static GETs, bootstrap, Origin probes, socket existence and an idle frontend server do not. A connected page normally renews within 20 seconds; suspension can let the grant expire. Refresh reuses a still-valid grant but cannot revive an expired one. Disconnect closes that page's transport and stops its renewal without stopping other pages or accepted backend work.
-- Cooperative host shutdown attempts to revoke admission and its transports. A failed revoke or killed/crashed host is bounded by the lease instead. An ended/restarted backend requires a new command too. Old pages never discover or retarget a replacement. A business mismatch or missing `browser_grant_protocol` fails explicitly; the launcher does not stop or replace an older backend automatically.
+- Launch handoff uses a single-use `/launch?ticket=...` exchange to issue an `HttpOnly; SameSite=Strict` session cookie (the legacy URL-fragment launch-ticket bootstrap has been removed).
 - Initial directory binding is not a filesystem sandbox. This trusts the local OS and listener.
 
 Build the matching Native executable using the verified toolchain, for example `:app-cli:linkReleaseExecutableLinuxX64`. Its task graph builds the production website, packs it and links the target resource object. `kodex.nodeCommand` and `kodex.assetClang` select the build-time Node/Clang executables; these are not product runtime requirements.
@@ -63,38 +59,11 @@ Use the repository's verified JDK/Gradle Daemon and toolchain conventions:
 
 - Tests below have different boundaries. Source preparation, compilation, offscreen rendering and real browser runs are separate results; none updates an installed executable.
 
-- Early launch-ticket removal: `node --test app/web/scripts/test-local-bootstrap.mjs`, without a browser or backend.
-- Single-file Linux entry: `node app/web/scripts/check-local-entry.mjs /path/to/kodex-cli.kexe /path/to/evidence`. This copies only the executable, creates a temporary Home, blocks runtime toolchain commands and owns a headless Chrome profile. Its private `xdg-open` adapter does not change the user's default browser configuration. The driver checks foreground-host lifetime, separate resource/business ports, no cookie, scoped admission, direct RPC, refresh and revocation without stopping the backend. A pass applies only to the executable actually supplied to that run.
-- Protocol/admission and original Native paths: `:app-rpc-protocol:linuxX64Test`, `:rpc-local-server:linuxX64Test`, `:app-cli:linuxX64Test`.
+- Sensitive-response scanner unit tests: `node --test app/web/scripts/test-sensitive-response-scanner.mjs`, without a browser or backend.
+- Protocol/admission and original Native paths: `:app-rpc-protocol:linuxX64Test`, `:app-cli:linuxX64Test`.
 - Connection routing/recovery: `:rpc-browser-client:wasmJsBrowserTest`, with a headless browser only as the batch test runtime.
 - Shared pages/capability degradation: renderer test-support's raster/offscreen suite, not repeated full business-browser sessions.
 - Framework compatibility: the independent producer's `binary-probe` build exercises raster owners and their DOM listener against staged Maven binaries, including pre-mirror dispatch and layout reuse. The publication workflow requires all four strict regressions and checks official-root/fork-leaf selection.
-- Product integration: `app-web-test-support-backend`'s separate `browser` executable wraps production `runBackendHost` with a temporary Home and offline SDK. It does not replace the admission route or business graph, and is never included in this package.
-
-For production capability checks, build the matching website and offline Native
-fixture, then use the owning controller with NVM-managed Node and an explicitly
-selected headless Chrome:
-
-```sh
-CHROME_BIN=/usr/bin/google-chrome \
-  node app/web/scripts/check-capabilities.mjs \
-  app/web/test-support/backend/build/bin/linuxX64/browserDebugExecutable/kodex-product-browser-fixture.kexe \
-  app/web/build/dist/wasmJs/productionExecutable \
-  build/wasm/package.json /path/to/evidence
-```
-
-- Keep the provider-supported OpenAI callback ports free. A conflict blocks the check; never stop another listener to make it pass.
-- The controller creates private OS/backend Homes, a fake external provider/model, an automatic frontend host and a Chrome profile, then cleans up its own resources. Never substitute a real Home or account.
-- The controller may read its own management record for status/cleanup and isolation assertions; Wasm receives only the scoped grant through bootstrap. `check-product.mjs` is its child driver.
-- Directory/Context operations, OpenAI/MCP login and settings use the production Wasm, shared ViewModels, backend graph and Native callback listener. A private `open`/`xdg-open` shim accepts only this fake provider's registered URL; it does not open the user's browser or change MIME defaults.
-- The controller checks separate backend Stop and frontend error-Hook markers. A deliberately failing Compact request against the fake provider must reach the frontend error Hook exactly once; a backend Stop marker is not proof of that path.
-- The driver retains real streaming, cursor/draft, runtime menu, narrow Settings, rename/delete, spinner raster and disconnect checks. Enabled buttons alone are not functional acceptance.
-- Recovery closes a real browser-owned WebSocket through a driver-only preloaded wrapper. It changes neither product assets nor backend routes; it is not proof of every offline/packet-loss timing. Chrome's offline emulation did not close the already-open WebSocket in the first run.
-- Functional results/screenshots are recorded separately from the final strict disabled-state accessibility assertion. A functional success followed by nonzero exit is not a whole-script pass; raster semantics do not replace browser AX acceptance.
-- An empty fixture stdin line stops its frontend host and backend and removes its Home. `restart` is an in-process backend restart and is only allowed without a frontend host, not an OS-process restart check.
-- `KODEX_BROWSER_FIXTURE_DELAY_MS` slows fake response parts (1–5000 ms, default 300). Such controls are test-support only, never product routes.
-- `check-history-product.mjs` uses its own automatic frontend launch file and private History fixture. It checks actual raster/text geometry, pagination, streaming reading anchors and recovery; a matrix-only or discovery result is not a strict pass.
-- The older `check-lifecycle.mjs` still uses retired import semantics. Its historical results are not current capability/credential-isolation evidence; migrate it before rerunning against this source.
 - Headless Chrome can retain a hidden document with animation frames paused after unfreeze. Focus/visibility restoration in a diagnostic is not proof of normal background-tab renewal.
 - To inspect that host behavior without Wasm, a backend or credentials, run `node app/web/scripts/check-lifecycle-host.mjs`. It prints visibility, focus, animation-frame and ordinary DOM-click observations; it is diagnostic, not product acceptance.
 - Expected fetch rejection is contained in connection recovery; cancellation still releases the connection owner. Runtime exceptions remain a strict failure, not an expected result to filter out.

@@ -160,7 +160,7 @@ private suspend fun sessionSettingsScene(
 internal class SessionSettingsSource : SessionSettingsDataSource {
     override val state = MutableStateFlow<SessionSettingsDataState>(SessionSettingsDataState.Available(
         SessionSettingsSnapshot(0, "Target", SessionSettingsConfiguration(
-            OpenAiModelId("orphan"), Path("/fixture"), ReasoningEffort.Custom("provider-effort"),
+            OpenAiModelId("orphan"), "/fixture", ReasoningEffort.Custom("provider-effort"),
             ServiceTier.Default, RequestUserInputMode.AskUser,
         ), editable = true),
     ))
@@ -177,14 +177,14 @@ internal class SessionSettingsSource : SessionSettingsDataSource {
     override fun close() { closes++ }
 }
 
-internal class SettingsDirectoryFixture(path: Path) : DirectoryPickerViewModel {
+internal class SettingsDirectoryFixture(path: String) : DirectoryPickerViewModel {
     override val state = MutableStateFlow(DirectoryPickerState(
         loadState = DirectoryPickerLoadState.Ready(1, path, path, emptyList(), null, emptyMap()),
     ))
     private val output = Channel<DirectoryPickerEffect>(Channel.BUFFERED)
     override val effects = output.receiveAsFlow()
     var closes = 0
-    override fun navigateTo(directory: Path) = Unit
+    override fun navigateTo(directory: String) = Unit
     override fun navigateUp() = Unit
     override fun retry() = Unit
     override fun updateFilter(query: String) = Unit

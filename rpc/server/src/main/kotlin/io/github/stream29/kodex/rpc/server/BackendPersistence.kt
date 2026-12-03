@@ -1,7 +1,6 @@
 package io.github.stream29.kodex.rpc.server
 
 import io.github.stream29.kodex.agenteventbus.AgentEventBus
-import io.github.stream29.kodex.agenteventbus.AgentNotificationSignal
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRepository
 import io.github.stream29.kodex.agentsession.contract.KodexAgentSession
 import io.github.stream29.kodex.agentsession.contract.KodexSessionEntry
@@ -32,7 +31,6 @@ import kotlin.time.Instant
 /** Summary of one session group keyed by `(environmentId, cwd)`. */
 public data class BackendSessionGroupSummary(
     public val cwd: String?,
-    public val groupNonce: Long,
     public val latestUpdatedAt: Instant?,
     public val hasRunning: Boolean,
     public val hasUnarchived: Boolean,
@@ -41,7 +39,6 @@ public data class BackendSessionGroupSummary(
 
 /** One page of session entries in an `(environmentId, cwd)` group. */
 public data class BackendSessionGroupPage(
-    public val groupNonce: Long,
     public val entries: List<KodexSessionEntry>,
     public val hiddenCount: Int,
     public val environmentId: String = BuiltInLocalEnvironmentIdValue,
@@ -95,19 +92,7 @@ public interface BackendPersistence {
 
     public suspend fun revokeEnvironment(environmentId: EnvironmentId): Boolean = false
 
-    public suspend fun projectNotification(signal: AgentNotificationSignal): Notification?
     public suspend fun readAgentFrontier(agentId: AgentId): StorageFrontier? = null
-    public suspend fun answerAskUserDirect(
-        agentId: AgentId,
-        askId: AskId,
-        response: RequestUserInputResponse,
-    ): Pair<AskUserEntry, StorageFrontier>? = null
-    public suspend fun revertHistoryDirect(
-        agentId: AgentId,
-        untilExclusive: Int,
-        expectedCacheNonce: Long,
-    ): Long? = null
-    public suspend fun clearPendingDirect(agentId: AgentId): Int? = null
     public suspend fun validateEnvironmentDirectory(
         environmentId: String,
         query: DirectoryQuery,

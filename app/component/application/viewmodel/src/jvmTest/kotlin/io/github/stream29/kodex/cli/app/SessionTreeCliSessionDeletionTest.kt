@@ -15,7 +15,7 @@ val sessionTreeCliSessionDeletionTest by testSuite {
             val session = vm.submitTestSession()
             vm.openDeleteSessionPopup(session.rootAgentId)
             vm.withMountedCatalog { catalog ->
-                val cwd = session.settings.value.cwd.toString()
+                val cwd = session.settings.value.cwd
                 val key = SessionGroupKey(cwd = cwd)
                 val row = catalog.state.first { it.pages[key]?.entries?.size == 1 }.pages.getValue(key).entries.single()
                 val delete = assertNotNull(catalog.requestDelete(SessionGroupTarget(key, row)))

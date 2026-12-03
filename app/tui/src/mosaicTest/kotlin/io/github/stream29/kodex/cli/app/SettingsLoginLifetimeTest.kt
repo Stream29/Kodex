@@ -710,7 +710,7 @@ private suspend fun withSettingsApplication(block: suspend (KodexApplication) ->
     try {
         withFakeKodexApplication(
             home = home,
-            workingDirectory = home,
+            workingDirectory = home.toString(),
             applicationWidth = 120,
             defaults = fakeDefaultBackendSettings(OpenAiModelId("test-model")),
             response = { testAnswer() },

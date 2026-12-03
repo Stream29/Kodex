@@ -158,6 +158,14 @@ public interface AgentRuntime : KodexAgentState {
     public val stopEvents: Flow<AgentStopEvent>
 
     public val unifiedExecToolClient: UnifiedExecClient
+
+    /**
+     * `true` when the owning session must remain resident (active turn, in-flight terminal start,
+     * alive managed terminal, or in-flight terminal exit handoff). Completed historical terminal
+     * entries in post-exit retention do NOT hold residency.
+     */
+    public fun shouldHoldResidency(): Boolean =
+        runningTurn.value != null || unifiedExecToolClient.hasActiveResidencyClaim
 }
 
 public class AgentResumeNotAdmittedException : IllegalStateException("The Agent cannot resume in its current state.")

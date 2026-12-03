@@ -13,24 +13,24 @@ import io.github.stream29.kodex.env.protocol.RemoteCallState
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.NonCancellable
-import kotlinx.coroutines.channels.BufferOverflow
-import kotlinx.coroutines.channels.Channel
-import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.UUID
 import kotlin.time.Duration.Companion.seconds
 
-private const val CallChunkChannelCapacity: Int = 256
 private const val CancelFrameSendTimeoutMillis: Long = 500L
 
 internal class PendingCallHandle(
+    val ownerSession: LiveAgentSession,
     val callId: ExecutionCallId,
-    val environmentId: EnvironmentId,
     val generation: ConnectionGeneration,
     val deferred: CompletableDeferred<RemoteCallState> = CompletableDeferred(),
-    val chunkChannel: Channel<EnvironmentControlFrame.CallChunk>?,
+    var cancelling: Boolean = false,
+)
+
+internal data class DispatchedCallOutcome(
+    val state: RemoteCallState,
+    val liveSession: LiveAgentSession?,
 )
 
 private data class DispatchedCallRegistration(
@@ -58,161 +58,173 @@ internal suspend fun EnvironmentConnectionHub.executeDispatchCall(
     operation: EnvironmentOperation,
     agentId: AgentId?,
     callId: ExecutionCallId?,
-    onChunk: RemoteCallChunkListener?,
     invocationId: String?,
-): RemoteCallState {
+    exactSession: LiveAgentSession?,
+): DispatchedCallOutcome {
     val effectiveCallId = callId ?: ExecutionCallId("call_${UUID.randomUUID()}")
     val registration = synchronized(stateLock) {
-        val state = tracker.beginCall(effectiveCallId, environmentId, operation)
-        if (state !is RemoteCallState.Dispatched) {
-            DispatchedCallRegistration(immediateState = state, liveSession = null, handle = null)
+        val live = if (exactSession != null) {
+            if (!exactSession.closed && liveSessions[environmentId] === exactSession) exactSession else null
         } else {
-            val live = liveSessions[environmentId]?.takeIf { it.generation == state.generation && !it.closed }
-            if (live == null) {
-                val reason = DisconnectReason.SocketClosed
-                val terminated = tracker.detachConnection(
-                    environmentId = environmentId,
-                    generation = state.generation,
-                    reason = reason,
-                    message = disconnectedUnknownOutcomeMessage(environmentId, state.generation, reason),
+            liveSessions[environmentId]?.takeIf { !it.closed }
+        }
+        when {
+            live == null -> {
+                val failed = RemoteCallState.FailedNotDispatched(
+                    reason = NotDispatchedReason.EnvironmentOffline,
+                    message = "Environment '${environmentId.value}' has no active connection.",
                 )
-                val failed = terminated[effectiveCallId] ?: RemoteCallState.FailedDisconnectedUnknownOutcome(
-                    generation = state.generation,
-                    reason = reason,
-                    message = disconnectedUnknownOutcomeMessage(environmentId, state.generation, reason),
+                recordTerminalCallStateLocked(effectiveCallId, failed)
+                DispatchedCallRegistration(immediateState = failed, liveSession = null, handle = null)
+            }
+            effectiveCallId in live.pendingCalls -> {
+                val failed = RemoteCallState.FailedNotDispatched(
+                    reason = NotDispatchedReason.DuplicateCallId,
+                    message = "Call ID '${effectiveCallId.value}' is already active on '${environmentId.value}'.",
                 )
                 DispatchedCallRegistration(immediateState = failed, liveSession = null, handle = null)
-            } else {
-                val handle = PendingCallHandle(
-                    callId = effectiveCallId,
-                    environmentId = environmentId,
-                    generation = state.generation,
-                    chunkChannel = if (onChunk != null) {
-                        Channel(capacity = CallChunkChannelCapacity, onBufferOverflow = BufferOverflow.SUSPEND)
-                    } else {
-                        null
-                    },
+            }
+            live.pendingCalls.size >= live.maxConcurrentCalls -> {
+                val failed = RemoteCallState.FailedNotDispatched(
+                    reason = NotDispatchedReason.ConcurrencyLimitReached,
+                    message = "Environment '${environmentId.value}' reached its concurrency limit (${live.maxConcurrentCalls}).",
                 )
-                pendingCalls[effectiveCallId] = handle
-                DispatchedCallRegistration(immediateState = state, liveSession = live, handle = handle)
+                recordTerminalCallStateLocked(effectiveCallId, failed)
+                DispatchedCallRegistration(immediateState = failed, liveSession = null, handle = null)
+            }
+            else -> {
+                val handle = PendingCallHandle(
+                    ownerSession = live,
+                    callId = effectiveCallId,
+                    generation = live.generation,
+                )
+                live.pendingCalls[effectiveCallId] = handle
+                DispatchedCallRegistration(
+                    immediateState = RemoteCallState.Dispatched(live.generation),
+                    liveSession = live,
+                    handle = handle,
+                )
             }
         }
     }
 
-    val live = registration.liveSession ?: return registration.immediateState
-    val handle = registration.handle ?: return registration.immediateState
+    val live = registration.liveSession ?: return DispatchedCallOutcome(registration.immediateState, null)
+    val handle = registration.handle ?: return DispatchedCallOutcome(registration.immediateState, null)
 
     var issuedCliTokenId: String? = null
-    val injectedEnv = if (operation is EnvironmentOperation.ExecCommand && agentId != null) {
-        val issuedCliToken = withContext(tokenStore.ioDispatcher) {
-            tokenStore.issueShortLivedAgentCliToken(
-                agentId = agentId,
-                environmentId = environmentId,
+    var frameSendAttempted = false
+    var retainCliTokenForBackgroundShell = false
+
+    try {
+        val injectedEnv = if (operation is EnvironmentOperation.ExecCommand && agentId != null) {
+            val issuedCli = agentCliRegistry.issue(
+                hostKey = AgentCliHostKey(
+                    agentId = agentId,
+                    invocationId = invocationId.orEmpty(),
+                    environmentId = environmentId,
+                    connectionGeneration = handle.generation,
+                ),
                 ttl = config.agentCliTokenTtlSeconds.seconds,
             )
+            issuedCliTokenId = issuedCli.credentialId
+            buildMap {
+                val backendUrl = backendUrlProvider().trim()
+                if (backendUrl.isNotEmpty()) put("KODEX_BACKEND_URL", backendUrl)
+                put("KODEX_BACKEND_ID", backendInstanceId.value)
+                put("KODEX_AGENT_ID", agentId.value.toString())
+                if (!invocationId.isNullOrBlank()) put("KODEX_INVOCATION_ID", invocationId)
+                put("KODEX_BACKEND_TOKEN", issuedCli.plaintextToken)
+            }
+        } else {
+            emptyMap()
         }
-        issuedCliTokenId = issuedCliToken.record.tokenId
-        buildMap {
-            val backendUrl = backendUrlProvider().trim()
-            if (backendUrl.isNotEmpty()) put("KODEX_BACKEND_URL", backendUrl)
-            put("KODEX_BACKEND_ID", backendInstanceId.value)
-            put("KODEX_AGENT_ID", agentId.value.toString())
-            if (!invocationId.isNullOrBlank()) put("KODEX_INVOCATION_ID", invocationId)
-            put("KODEX_BACKEND_TOKEN", issuedCliToken.plaintextToken)
+
+        val dispatchFrame = EnvironmentControlFrame.DispatchCall(
+            callId = effectiveCallId,
+            generation = handle.generation,
+            agentId = agentId,
+            operation = operation,
+            injectedEnv = injectedEnv,
+        )
+
+        frameSendAttempted = true
+        val sent = try {
+            live.outgoing.send(dispatchFrame)
+            true
+        } catch (cancel: CancellationException) {
+            throw cancel
+        } catch (_: Throwable) {
+            false
         }
-    } else {
-        emptyMap()
-    }
-
-    val dispatchFrame = EnvironmentControlFrame.DispatchCall(
-        callId = effectiveCallId,
-        generation = handle.generation,
-        agentId = agentId,
-        operation = operation,
-        injectedEnv = injectedEnv,
-    )
-
-    var retainCliTokenForBackgroundShell = false
-    try {
-        return coroutineScope {
-            val chunkJob = if (onChunk != null && handle.chunkChannel != null) {
-                launch {
-                    for (chunk in handle.chunkChannel) {
-                        onChunk.onChunk(chunk)
+        if (!sent) {
+            detachSession(live, DisconnectReason.SocketClosed)
+        }
+        val terminal = handle.deferred.await()
+        val shellResult = (terminal as? RemoteCallState.Succeeded)?.result as? EnvironmentOperationResult.ShellOutput
+        if (issuedCliTokenId != null && shellResult != null && shellResult.running && shellResult.sessionId != null) {
+            val bgKey = BackgroundShellKey(environmentId, handle.generation, shellResult.sessionId!!)
+            val stillLive = synchronized(stateLock) {
+                val active = liveSessions[environmentId]?.let { it === live && !it.closed } == true
+                if (active) backgroundShellCliTokens[bgKey] = issuedCliTokenId
+                active
+            }
+            retainCliTokenForBackgroundShell = stillLive
+        } else if (operation is EnvironmentOperation.WriteStdin && shellResult != null && !shellResult.running) {
+            val finishedSessionId = shellResult.sessionId ?: operation.sessionId
+            val bgKey = BackgroundShellKey(environmentId, handle.generation, finishedSessionId)
+            val bgTokenId = synchronized(stateLock) { backgroundShellCliTokens.remove(bgKey) }
+            if (bgTokenId != null) {
+                agentCliRegistry.revokeByCredentialId(bgTokenId)
+            }
+        }
+        return DispatchedCallOutcome(terminal, live)
+    } catch (cancel: CancellationException) {
+        withContext(NonCancellable) {
+            if (!frameSendAttempted) {
+                // Pre-send cancellation: roll back concurrency slot immediately.
+                synchronized(stateLock) {
+                    if (live.pendingCalls[effectiveCallId] === handle) {
+                        live.pendingCalls.remove(effectiveCallId)
                     }
                 }
             } else {
-                null
-            }
-            try {
-                val sent = try {
-                    live.outgoing.send(dispatchFrame)
-                    true
-                } catch (cancel: CancellationException) {
-                    throw cancel
-                } catch (_: Throwable) {
-                    false
-                }
-                if (!sent) {
-                    detachSession(live, DisconnectReason.SocketClosed)
-                }
-                val terminal = handle.deferred.await()
-                chunkJob?.join()
-                val shellResult = (terminal as? RemoteCallState.Succeeded)?.result as? EnvironmentOperationResult.ShellOutput
-                if (issuedCliTokenId != null && shellResult != null && shellResult.running && shellResult.sessionId != null) {
-                    val bgKey = BackgroundShellKey(environmentId, handle.generation, shellResult.sessionId!!)
-                    val stillLive = synchronized(stateLock) {
-                        val active = liveSessions[environmentId]?.let { it === live && !it.closed } == true
-                        if (active) backgroundShellCliTokens[bgKey] = issuedCliTokenId
-                        active
+                // Once a frame may have been sent, HOLD the concurrency slot until terminal
+                // CallResult or socket detach; mark handle cancelling and send CancelCall.
+                val shouldSendCancel = synchronized(stateLock) {
+                    val active = live.pendingCalls[effectiveCallId] === handle && !live.closed
+                    if (active) {
+                        handle.cancelling = true
                     }
-                    retainCliTokenForBackgroundShell = stillLive
-                } else if (operation is EnvironmentOperation.WriteStdin && shellResult != null && !shellResult.running) {
-                    val finishedSessionId = shellResult.sessionId ?: operation.sessionId
-                    val bgKey = BackgroundShellKey(environmentId, handle.generation, finishedSessionId)
-                    val bgTokenId = synchronized(stateLock) { backgroundShellCliTokens.remove(bgKey) }
-                    if (bgTokenId != null) {
-                        withContext(NonCancellable + tokenStore.ioDispatcher) {
-                            runCatching { tokenStore.deleteAgentCliToken(bgTokenId) }
+                    active
+                }
+                if (shouldSendCancel) {
+                    val cancelFrame = EnvironmentControlFrame.CancelCall(
+                        callId = effectiveCallId,
+                        generation = handle.generation,
+                        reason = cancel.message ?: "Cancelled by backend",
+                    )
+                    runCatching {
+                        withTimeoutOrNull(CancelFrameSendTimeoutMillis) {
+                            live.outgoing.send(cancelFrame)
                         }
                     }
                 }
-                terminal
-            } catch (cancel: CancellationException) {
-                withContext(NonCancellable) {
-                    val cancelTarget = synchronized(stateLock) {
-                        pendingCalls.remove(effectiveCallId)
-                        val cancelGen = tracker.onCancelRequested(effectiveCallId)
-                        val targetLive = cancelGen?.let { gen ->
-                            liveSessions[environmentId]?.takeIf { it.generation == gen && !it.closed }
-                        }
-                        cancelGen to targetLive
-                    }
-                    handle.chunkChannel?.close()
-                    chunkJob?.cancel()
-                    val (cancelGen, targetLive) = cancelTarget
-                    if (cancelGen != null && targetLive != null) {
-                        val cancelFrame = EnvironmentControlFrame.CancelCall(
-                            callId = effectiveCallId,
-                            generation = cancelGen,
-                            reason = cancel.message ?: "Cancelled by backend",
-                        )
-                        runCatching {
-                            withTimeoutOrNull(CancelFrameSendTimeoutMillis) {
-                                targetLive.outgoing.send(cancelFrame)
-                            }
-                        }
-                    }
-                }
-                throw cancel
             }
         }
+        throw cancel
+    } catch (failure: Throwable) {
+        if (!frameSendAttempted) {
+            synchronized(stateLock) {
+                if (live.pendingCalls[effectiveCallId] === handle) {
+                    live.pendingCalls.remove(effectiveCallId)
+                }
+            }
+        }
+        throw failure
     } finally {
         if (!retainCliTokenForBackgroundShell) {
-            issuedCliTokenId?.let { ephemeralTokenId ->
-                withContext(NonCancellable + tokenStore.ioDispatcher) {
-                    runCatching { tokenStore.deleteAgentCliToken(ephemeralTokenId) }
-                }
+            issuedCliTokenId?.let { ephemeralCredentialId ->
+                agentCliRegistry.revokeByCredentialId(ephemeralCredentialId)
             }
         }
     }
@@ -230,10 +242,6 @@ public fun formatRemoteCallFailureForAgent(
     is RemoteCallState.FailedNotDispatched -> when (state.reason) {
         NotDispatchedReason.EnvironmentOffline ->
             "FAILED_NOT_DISPATCHED: Environment '${environmentId.value}' is offline/unavailable; " +
-                "command was NOT dispatched and no side effects occurred. (${state.message})"
-
-        NotDispatchedReason.CapabilityUnsupported ->
-            "FAILED_NOT_DISPATCHED: Environment '${environmentId.value}' does not support the required capability; " +
                 "command was NOT dispatched and no side effects occurred. (${state.message})"
 
         NotDispatchedReason.ConcurrencyLimitReached ->
@@ -263,7 +271,6 @@ public fun formatRemoteCallFailureForAgent(
 
     RemoteCallState.PendingDispatch,
     is RemoteCallState.Dispatched,
-    is RemoteCallState.Streaming,
     is RemoteCallState.Cancelling,
     -> "Remote execution on environment '${environmentId.value}' ended in non-terminal state $state."
 }
@@ -271,33 +278,54 @@ public fun formatRemoteCallFailureForAgent(
 /**
  * Session-scoped remote execution gateway strictly bound to one [environmentId].
  *
- * Routes all side-effecting tool, filesystem, directory, context-discovery, local MCP, and
- * environment hook operations exclusively through [EnvironmentConnectionHub] to the bound
- * Environment Agent. Explicitly refuses to fall back to the Cloud host's local filesystem or shell.
+ * Routes all side-effecting tool, filesystem, directory, context-discovery, and environment hook
+ * operations exclusively through [EnvironmentConnectionHub] to the bound Environment Agent.
+ * Explicitly refuses to fall back to the Cloud host's local filesystem or shell.
  */
 public class RemoteEnvironmentExecutionGateway(
-    private val hub: EnvironmentConnectionHub,
+    internal val hub: EnvironmentConnectionHub,
     public val environmentId: EnvironmentId,
     public val agentId: AgentId? = null,
     public val invocationId: String? = null,
 ) {
     public suspend fun execCommand(
         operation: EnvironmentOperation.ExecCommand,
-        onChunk: RemoteCallChunkListener? = null,
-    ): RemoteExecutionResult<EnvironmentOperationResult.ShellOutput> = dispatchTyped(operation, onChunk)
+    ): RemoteExecutionResult<EnvironmentOperationResult.ShellOutput> = dispatchTyped(operation)
+
+    internal suspend fun execCommandWithSession(
+        operation: EnvironmentOperation.ExecCommand,
+    ): Pair<RemoteExecutionResult<EnvironmentOperationResult.ShellOutput>, LiveAgentSession?> =
+        dispatchTypedWithSession(operation, exactSession = null)
 
     public suspend fun writeStdin(
         operation: EnvironmentOperation.WriteStdin,
-        onChunk: RemoteCallChunkListener? = null,
-    ): RemoteExecutionResult<EnvironmentOperationResult.ShellOutput> = dispatchTyped(operation, onChunk)
+    ): RemoteExecutionResult<EnvironmentOperationResult.ShellOutput> = dispatchTyped(operation)
+
+    internal suspend fun writeStdinOnSession(
+        session: LiveAgentSession,
+        operation: EnvironmentOperation.WriteStdin,
+    ): RemoteExecutionResult<EnvironmentOperationResult.ShellOutput> =
+        dispatchTypedWithSession<EnvironmentOperationResult.ShellOutput>(operation, exactSession = session).first
 
     public suspend fun readShellOutput(
         operation: EnvironmentOperation.ReadShellOutput,
     ): RemoteExecutionResult<EnvironmentOperationResult.ShellOutput> = dispatchTyped(operation)
 
+    internal suspend fun readShellOutputOnSession(
+        session: LiveAgentSession,
+        operation: EnvironmentOperation.ReadShellOutput,
+    ): RemoteExecutionResult<EnvironmentOperationResult.ShellOutput> =
+        dispatchTypedWithSession<EnvironmentOperationResult.ShellOutput>(operation, exactSession = session).first
+
     public suspend fun closeShellSession(
         operation: EnvironmentOperation.CloseShellSession,
     ): RemoteExecutionResult<EnvironmentOperationResult.ShellOutput> = dispatchTyped(operation)
+
+    internal suspend fun closeShellSessionOnSession(
+        session: LiveAgentSession,
+        operation: EnvironmentOperation.CloseShellSession,
+    ): RemoteExecutionResult<EnvironmentOperationResult.ShellOutput> =
+        dispatchTypedWithSession<EnvironmentOperationResult.ShellOutput>(operation, exactSession = session).first
 
     public suspend fun applyPatch(
         operation: EnvironmentOperation.ApplyPatch,
@@ -305,8 +333,7 @@ public class RemoteEnvironmentExecutionGateway(
 
     public suspend fun readMedia(
         operation: EnvironmentOperation.ReadMedia,
-        onChunk: RemoteCallChunkListener? = null,
-    ): RemoteExecutionResult<EnvironmentOperationResult.MediaRead> = dispatchTyped(operation, onChunk)
+    ): RemoteExecutionResult<EnvironmentOperationResult.MediaRead> = dispatchTyped(operation)
 
     public suspend fun validateDirectory(
         operation: EnvironmentOperation.ValidateDirectory,
@@ -316,33 +343,9 @@ public class RemoteEnvironmentExecutionGateway(
         operation: EnvironmentOperation.ListDirectories,
     ): RemoteExecutionResult<EnvironmentOperationResult.DirectoryListing> = dispatchTyped(operation)
 
-    public suspend fun evaluateContextPaths(
-        operation: EnvironmentOperation.EvaluateContextPaths,
-    ): RemoteExecutionResult<EnvironmentOperationResult.ContextPathsEvaluated> = dispatchTyped(operation)
-
     public suspend fun scanEnvironmentContext(
         operation: EnvironmentOperation.ScanEnvironmentContext,
     ): RemoteExecutionResult<EnvironmentOperationResult.EnvironmentContextScanned> = dispatchTyped(operation)
-
-    public suspend fun listLocalMcpServers(): RemoteExecutionResult<EnvironmentOperationResult.LocalMcpServers> =
-        dispatchTyped(EnvironmentOperation.ListLocalMcpServers)
-
-    public suspend fun listLocalMcpTools(
-        serverName: String,
-    ): RemoteExecutionResult<EnvironmentOperationResult.LocalMcpTools> =
-        dispatchTyped(EnvironmentOperation.ListLocalMcpTools(serverName = serverName))
-
-    public suspend fun callLocalMcpTool(
-        serverName: String,
-        toolName: String,
-        argumentsJson: String,
-    ): RemoteExecutionResult<EnvironmentOperationResult.LocalMcpToolResult> =
-        dispatchTyped(EnvironmentOperation.CallLocalMcpTool(serverName, toolName, argumentsJson))
-
-    public suspend fun reconnectLocalMcpServer(
-        serverName: String,
-    ): RemoteExecutionResult<EnvironmentOperationResult.LocalMcpServers> =
-        dispatchTyped(EnvironmentOperation.ReconnectLocalMcpServer(serverName = serverName))
 
     public suspend fun invokeEnvironmentHook(
         operation: EnvironmentOperation.InvokeEnvironmentHook,
@@ -350,16 +353,20 @@ public class RemoteEnvironmentExecutionGateway(
 
     private suspend inline fun <reified T : EnvironmentOperationResult> dispatchTyped(
         operation: EnvironmentOperation,
-        onChunk: RemoteCallChunkListener? = null,
-    ): RemoteExecutionResult<T> {
-        val state = hub.dispatchCall(
+    ): RemoteExecutionResult<T> = dispatchTypedWithSession<T>(operation, exactSession = null).first
+
+    private suspend inline fun <reified T : EnvironmentOperationResult> dispatchTypedWithSession(
+        operation: EnvironmentOperation,
+        exactSession: LiveAgentSession?,
+    ): Pair<RemoteExecutionResult<T>, LiveAgentSession?> {
+        val outcome = hub.dispatchCallWithSession(
             environmentId = environmentId,
             operation = operation,
             agentId = agentId,
-            onChunk = onChunk,
             invocationId = invocationId,
+            exactSession = exactSession,
         )
-        return when (state) {
+        val result: RemoteExecutionResult<T> = when (val state = outcome.state) {
             is RemoteCallState.Succeeded -> {
                 val typed = state.result as? T
                 if (typed != null) {
@@ -383,5 +390,6 @@ public class RemoteEnvironmentExecutionGateway(
                 agentFacingMessage = formatRemoteCallFailureForAgent(environmentId, state),
             )
         }
+        return result to outcome.liveSession
     }
 }

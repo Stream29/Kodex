@@ -2,7 +2,6 @@ package io.github.stream29.kodex.cli.pathpicker
 
 import androidx.compose.runtime.Composable
 import io.github.stream29.kodex.app.pathpicker.contract.DirectoryPickerViewModel
-import kotlinx.io.files.Path
 
 public enum class DirectoryPickerRowRole { Parent, Directory, Text, Error }
 
@@ -18,7 +17,7 @@ public data class DirectoryPickerRow(
 public data class DirectoryPickerPresentation(
     public val title: String,
     public val directory: String,
-    public val listingIdentity: Path?,
+    public val listingIdentity: String?,
     public val filter: String,
     public val rows: List<DirectoryPickerRow>,
     public val selectLabel: String,
@@ -43,7 +42,7 @@ public expect fun DirectoryPickerContent(
     viewModel: DirectoryPickerViewModel,
     renderer: DirectoryPickerRenderer,
     onDismissRequest: () -> Unit,
-    onDirectorySelected: (Path) -> Unit,
+    onDirectorySelected: (String) -> Unit,
     closeOnDispose: Boolean = true,
     environmentLabel: String? = viewModel.environmentLabel,
 ): Unit

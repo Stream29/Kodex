@@ -15,7 +15,6 @@ import io.github.stream29.kodex.utils.shellclient.ShellType
 import kotlin.time.Clock
 import kotlinx.datetime.TimeZone
 import kotlinx.datetime.toLocalDateTime
-import kotlinx.io.files.Path
 
 public actual fun AgentContextPrefix.render(): List<ResponseItem.HistoryItem> {
     val developerSections = listOfNotNull(
@@ -107,7 +106,7 @@ private const val SkillsIntro: String =
 private const val AgentsMdOpeningMarker: String = "# AGENTS.md instructions"
 private const val ProjectDocSeparator: String = "\n\n--- project-doc ---\n\n"
 
-private fun AgentsMdInstructions.render(cwd: Path): String {
+private fun AgentsMdInstructions.render(cwd: String): String {
     val heading = buildString {
         append(AgentsMdOpeningMarker)
         if (projectInstructions.isNotEmpty()) {
@@ -146,8 +145,8 @@ private fun AgentContextPrefix.renderEnvironmentContext(): String = promptXml {
     }
 }
 
-private fun PromptXmlBuilder.render(cwd: Path) {
-    tag("cwd") { text(cwd.toString()) }
+private fun PromptXmlBuilder.render(cwd: String) {
+    tag("cwd") { text(cwd) }
 }
 
 private fun PromptXmlBuilder.render(shell: Shell) {

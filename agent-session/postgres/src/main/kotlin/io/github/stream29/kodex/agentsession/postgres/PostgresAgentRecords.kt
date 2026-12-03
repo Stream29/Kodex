@@ -49,11 +49,15 @@ internal object PostgresAgentRecords {
     }
 
     fun JdbcTransaction.lockAgent(agentId: AgentId): Boolean =
+        lockAgentCacheNonce(agentId) != null
+
+    fun JdbcTransaction.lockAgentCacheNonce(agentId: AgentId): Long? =
         AgentsTable
             .select(AgentsTable.cacheNonce)
             .where { AgentsTable.agentId eq agentId.value }
             .forUpdate()
-            .singleOrNull() != null
+            .singleOrNull()
+            ?.get(AgentsTable.cacheNonce)
 
     fun JdbcTransaction.idsInSession(rootAgentId: AgentId): List<AgentId> =
         AgentsTable

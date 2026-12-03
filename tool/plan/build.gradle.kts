@@ -12,6 +12,7 @@ dependencies {
     testImplementation(project(":agent-state-core"))
     testImplementation(project(":agent-state-test"))
     testImplementation(project(":agent-storage-core"))
+    testImplementation(project(":agent-turn-in-memory"))
     testImplementation(project(":openai-client-test"))
     testImplementation(project(":openai-json-codec"))
     testImplementation(project(":utils-coroutines"))

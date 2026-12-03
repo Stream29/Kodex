@@ -11,7 +11,6 @@ import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.openai.*
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
-import kotlinx.io.files.Path
 
 public actual class DefaultNewSessionViewModelFactory actual constructor(
     private val createDraft: (NewSessionViewModelArguments, CoroutineScope) -> NewSessionDraftPort,
@@ -49,9 +48,9 @@ private class RpcNewSessionViewModel(
 
     override suspend fun updateModel(model: OpenAiModelId): Unit =
         draft.editDefaults({ it.model }, { it.copy(model = model) })
-    override suspend fun updateWorkingDirectory(workingDirectory: Path): Unit =
+    override suspend fun updateWorkingDirectory(workingDirectory: String): Unit =
         draft.updateWorkingDirectory(workingDirectory)
-    override suspend fun updateEnvironmentAndDirectory(environmentId: String, workingDirectory: Path): Unit =
+    override suspend fun updateEnvironmentAndDirectory(environmentId: String, workingDirectory: String): Unit =
         draft.updateEnvironmentAndDirectory(environmentId, workingDirectory)
     override suspend fun selectEnvironment(environmentId: String): Unit =
         draft.selectEnvironment(environmentId)

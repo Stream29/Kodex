@@ -89,7 +89,7 @@ val compactionSettingsConsistencyTest by testSuite {
                         serviceTier = ServiceTier.Fast,
                         reasoning = Reasoning(effort = ReasoningEffort.High),
                         requestUserInputMode = RequestUserInputMode.NoQuestion,
-                        cwd = Path("different-cwd"),
+                        cwd = "different-cwd",
                         instructions = "next request only",
                         autoCompactionTokenLimit = 321L,
                         turnState = "latest-routing",

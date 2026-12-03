@@ -4,8 +4,6 @@ package io.github.stream29.kodex.rpc.server
 
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.agenteventbus.AgentEventBus
-import io.github.stream29.kodex.agenteventbus.AgentNotificationSignal
-import io.github.stream29.kodex.agenteventbus.publishNotification
 import io.github.stream29.kodex.agentruntime.contract.AgentRuntime
 import io.github.stream29.kodex.agentruntime.contract.ConcurrentAgentRuntimeResumeException
 import io.github.stream29.kodex.agentruntime.contract.AgentResumeNotAdmittedException
@@ -27,7 +25,6 @@ import io.github.stream29.kodex.agentstorage.contract.StorageFrontierMismatchExc
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
 import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.agentturn.contract.TurnStore
-import io.github.stream29.kodex.agentturn.core.publishTurnWakeup
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.RequestUserInputMode
 import io.github.stream29.kodex.openai.ResponsesStreamEvent
@@ -35,10 +32,15 @@ import io.github.stream29.kodex.openai.SearchCommands
 import io.github.stream29.kodex.openai.SearchResponse
 import io.github.stream29.kodex.openai.client.contract.OpenAiClient
 import io.github.stream29.kodex.openai.getOrThrow
+import io.github.stream29.kodex.env.protocol.BuiltInLocalEnvironmentIdValue
+import io.github.stream29.kodex.env.protocol.EnvironmentStatus
+import io.github.stream29.kodex.rpc.models.DirectoryQuery
+import io.github.stream29.kodex.rpc.models.DirectoryValidationResult
 import io.github.stream29.kodex.rpc.contract.AgentRuntimeRpc
 import io.github.stream29.kodex.rpc.models.AgentStateValue
-import io.github.stream29.kodex.rpc.models.GeneratedImageArtifact
+import io.github.stream29.kodex.rpc.models.GeneratedImagePayload
 import io.github.stream29.kodex.rpc.models.ImageGenToolArguments
+import io.github.stream29.kodex.rpc.models.Notification
 import io.github.stream29.kodex.rpc.models.ShellSessionState
 import io.github.stream29.kodex.rpc.models.SubagentSpawnRejection
 import io.github.stream29.kodex.rpc.models.SubagentSpawnRequest
@@ -61,10 +63,7 @@ import io.github.stream29.kodex.utils.rpcexception.AgentNotFound
 import io.github.stream29.kodex.utils.rpcexception.AgentCompleted
 import io.github.stream29.kodex.utils.rpcexception.ShellSessionNotRegistered
 import io.github.stream29.kodex.utils.rpcexception.SubagentCompletionNoticeFailed
-import io.github.stream29.kodex.utils.mq.MqBroker
 import io.github.stream29.kodex.utils.shellclient.StdoutSlice
-import io.github.stream29.kodex.utils.stream.StreamNotFoundException
-import io.github.stream29.kodex.utils.stream.StreamService
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -86,7 +85,6 @@ import kotlin.uuid.Uuid
 internal class BackendAgentRuntimeRpc(
     private val repository: KodexSessionRepository,
     private val eventBus: AgentEventBus,
-    private val streamService: StreamService,
     private val client: OpenAiClient? = null,
     private val home: Path? = null,
     private val checkAdmission: () -> Unit = {},
@@ -94,8 +92,8 @@ internal class BackendAgentRuntimeRpc(
     private val archiveSession: suspend (AgentId) -> Unit = { repository.getEntry(it).archive() },
     private val markChildCompleted: suspend (AgentId) -> AgentId? = { error("Subagent persistence is not configured.") },
     turnStore: TurnStore? = null,
-    private val mqBroker: MqBroker? = null,
     private val persistence: BackendPersistence? = null,
+    private val onNotification: (Notification) -> Unit = {},
 ) : AgentRuntimeRpc {
     private val effectiveTurnStore: TurnStore = turnStore ?: repository.turnStore
     private val hasSharedTurnStore: Boolean = turnStore != null
@@ -174,7 +172,7 @@ internal class BackendAgentRuntimeRpc(
                 return@withLock null
             }
             views.getOrPut(session) {
-                RuntimeView(session, agentId, streamService).also { created ->
+                RuntimeView(session).also { created ->
                     session.launch(start = CoroutineStart.UNDISPATCHED) {
                         try {
                             created.streams.observeRuntime()
@@ -280,7 +278,45 @@ internal class BackendAgentRuntimeRpc(
         update: KodexAgentSettings,
     ): Boolean =
         command(agentId) {
-            runtime.compareAndSetSettings(expect, update)
+            val validatedUpdate = if (update.cwd != expect.cwd) {
+                val envId = repository.getSessionEnvironmentId(agentId)
+                    ?.trim()
+                    ?.takeIf(String::isNotEmpty)
+                    ?: BuiltInLocalEnvironmentIdValue
+                val resolvedCwd = if (envId == BuiltInLocalEnvironmentIdValue) {
+                    resolveSpawnDirectory(update.cwd, mustBeAbsolute = false)
+                        ?: throw IllegalArgumentException("Invalid working directory '${update.cwd}' on environment '$envId'.")
+                } else {
+                    val activePersistence = persistence
+                        ?: throw IllegalArgumentException("Environment '$envId' directory validation is unavailable.")
+                    if (activePersistence.getEnvironments().any {
+                            it.environmentId.value == envId && it.status == EnvironmentStatus.Revoked
+                        }
+                    ) {
+                        throw IllegalArgumentException("Environment '$envId' is revoked.")
+                    }
+                    when (
+                        val result = activePersistence.validateEnvironmentDirectory(
+                            envId,
+                            DirectoryQuery(path = update.cwd, launchBaseDirectory = "", environmentId = envId),
+                        )
+                    ) {
+                        is DirectoryValidationResult.Directory -> result.path
+                        is DirectoryValidationResult.Failure ->
+                            throw IllegalArgumentException(
+                                "Invalid working directory '${update.cwd}' on environment '$envId': ${result.reason}",
+                            )
+                        null ->
+                            throw IllegalArgumentException(
+                                "Environment '$envId' is unavailable or cannot validate working directory '${update.cwd}'.",
+                            )
+                    }
+                }
+                update.copy(cwd = resolvedCwd)
+            } else {
+                update
+            }
+            runtime.compareAndSetSettings(expect, validatedUpdate)
         }
 
     override suspend fun getState(agentId: AgentId): AgentStateValue =
@@ -294,12 +330,7 @@ internal class BackendAgentRuntimeRpc(
     override fun currentFlow(agentId: AgentId, nonce: Long): Flow<ResponsesStreamEvent> = flow {
         val view = view(agentId)
         if (view.streams.currentOutput() != nonce) throw NoMatchException()
-        val source = view.streams.outputFlow(nonce).catch { failure ->
-            if (failure !is StreamNotFoundException) throw failure
-            if (!view.session.coroutineContext.job.isActive) throw AgentNotActive()
-            throw NoMatchException()
-        }
-        emitAll(view.session.observeActive(checkAdmission, source))
+        emitAll(view.session.observeActive(checkAdmission, view.streams.outputFlow(nonce)))
     }
 
     private fun activeLocalSession(agentId: AgentId): KodexAgentSession? =
@@ -361,10 +392,9 @@ internal class BackendAgentRuntimeRpc(
         askId: AskId,
         response: RequestUserInputResponse,
     ): Unit = translateAskErrors {
-        if (activeLocalSession(agentId) == null && hasSharedTurnStore) {
+        if (activeLocalSession(agentId) == null) {
             requireExistingAgent(agentId)
-            eventBus.submitAskUserAnswer(agentId, askId, response)
-            return@translateAskErrors
+            repository.openAgent(agentId) ?: throw AgentNotFound()
         }
         command(agentId) {
             eventBus.submitAskUserAnswer(agentId, askId, response)
@@ -391,15 +421,7 @@ internal class BackendAgentRuntimeRpc(
                 "Asking the user is disabled when RequestUserInputMode is NoQuestion."
             }
             val entry = runtime.createAskUser(arguments)
-            try {
-                eventBus.broker.publishNotification(
-                    AgentNotificationSignal.AskUserCreated(session.rootAgentId, agentId, entry.askId),
-                )
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (error: Exception) {
-                RuntimeRpcLogger.warn(error) { "Cannot publish AskUser notification for Agent $agentId." }
-            }
+            onNotification(Notification.AskUserCreated(session.rootAgentId, entry, agentId))
             entry
         }
 
@@ -420,17 +442,10 @@ internal class BackendAgentRuntimeRpc(
     override suspend fun generateImage(
         agentId: AgentId,
         arguments: ImageGenToolArguments,
-    ): GeneratedImageArtifact =
+    ): GeneratedImagePayload =
         command(agentId) {
             val openAi = checkNotNull(client) { "OpenAiClient is not configured on BackendAgentRuntimeRpc." }
-            val kodexHome = checkNotNull(home) { "Kodex Home is not configured on BackendAgentRuntimeRpc." }
-            ImageGenerationToolClient(
-                client = openAi,
-                workingDirectoryProvider = { runtime.storage.getSettingsAt(runtime.storage.latestIndex()).cwd },
-            ).generateToFile(
-                arguments = arguments,
-                outputDirectory = imageArtifactDirectory(kodexHome, session.rootAgentId.toString()),
-            )
+            ImageGenerationToolClient(client = openAi).generatePayload(arguments)
         }
 
     override suspend fun resume(agentId: AgentId): Unit = command(agentId) {
@@ -460,7 +475,7 @@ internal class BackendAgentRuntimeRpc(
     override suspend fun forcedCompact(agentId: AgentId): Int {
         if (hasSharedTurnStore && activeLocalSession(agentId) == null) {
             requireExistingAgent(agentId)
-            if (effectiveTurnStore.getTurnState(agentId).isActive) throw ConcurrentAgentRuntimeResumeException()
+            if (effectiveTurnStore.getTurnState(agentId) != null) throw ConcurrentAgentRuntimeResumeException()
             repository.openAgent(agentId) ?: throw AgentNotFound()
         }
         return command(agentId) {
@@ -469,23 +484,11 @@ internal class BackendAgentRuntimeRpc(
     }
 
     override suspend fun requestResume(agentId: AgentId): Boolean {
-        val broker = mqBroker
-        if (activeLocalSession(agentId) == null && hasSharedTurnStore && broker != null) {
+        if (activeLocalSession(agentId) == null) {
             checkAdmission()
             requireIncompleteAgent(agentId)
-            if (effectiveTurnStore.getTurnState(agentId).isActive) return false
-            val frontier = persistence?.readAgentFrontier(agentId)
-            val enqueued = effectiveTurnStore.enqueueControlIfIdle(
-                agentId = agentId,
-                control = TurnControl.Resume(
-                    commandId = Uuid.generateV7().toString(),
-                    targetEpoch = frontier?.epoch,
-                ),
-            )
-            if (enqueued) {
-                publishTurnWakeup(broker, agentId)
-            }
-            return enqueued
+            if (effectiveTurnStore.getTurnState(agentId) != null) return false
+            repository.openAgent(agentId) ?: throw AgentNotFound()
         }
         val accepted = CompletableDeferred<Boolean>()
         val run = startCommand(agentId, CoroutineStart.DEFAULT) {
@@ -534,16 +537,15 @@ internal class BackendAgentRuntimeRpc(
     }
 
     override suspend fun clearPending(agentId: AgentId): Int {
-        if (activeLocalSession(agentId) == null && hasSharedTurnStore) {
+        if (activeLocalSession(agentId) == null) {
             requireExistingAgent(agentId)
-            require(!effectiveTurnStore.getTurnState(agentId).isActive) {
+            require(effectiveTurnStore.getTurnState(agentId) == null) {
                 "Cannot clear pending tool calls while a Turn is active."
             }
-            persistence?.clearPendingDirect(agentId)?.let { return it }
             repository.openAgent(agentId) ?: throw AgentNotFound()
         }
         return command(agentId) {
-            require(!effectiveTurnStore.getTurnState(agentId).isActive) {
+            require(effectiveTurnStore.getTurnState(agentId) == null) {
                 "Cannot clear pending tool calls while a Turn is active."
             }
             runtime.clearPending()
@@ -555,22 +557,18 @@ internal class BackendAgentRuntimeRpc(
         untilExclusive: Int,
         expectedCacheNonce: Long,
     ) {
-        if (activeLocalSession(agentId) == null && hasSharedTurnStore) {
+        if (activeLocalSession(agentId) == null) {
             requireExistingAgent(agentId)
-            require(!effectiveTurnStore.getTurnState(agentId).isActive) { "Cannot replace running Agent history." }
-            if (persistence?.revertHistoryDirect(agentId, untilExclusive, expectedCacheNonce) != null) {
-                effectiveTurnStore.pruneControls(agentId, expectedCacheNonce)
-                return
-            }
+            require(effectiveTurnStore.getTurnState(agentId) == null) { "Cannot replace running Agent history." }
             repository.openAgent(agentId) ?: throw AgentNotFound()
         }
         command(agentId) {
             exclusive {
-                require(runtime.runningTurn.value == null && !effectiveTurnStore.getTurnState(agentId).isActive) {
+                require(runtime.runningTurn.value == null && effectiveTurnStore.getTurnState(agentId) == null) {
                     "Cannot replace running Agent history."
                 }
                 runtime.modify { storage ->
-                    require(runtime.runningTurn.value == null && !effectiveTurnStore.getTurnState(agentId).isActive) {
+                    require(runtime.runningTurn.value == null && effectiveTurnStore.getTurnState(agentId) == null) {
                         "Cannot replace running Agent history."
                     }
                     val observable = runtime.storage as ObservableKodexAgentStorage
@@ -584,6 +582,7 @@ internal class BackendAgentRuntimeRpc(
                         throw CacheNonceMismatch()
                     }
                 }
+                runCatching { effectiveTurnStore.pruneControls(agentId, expectedCacheNonce) }
             }
         }
     }
@@ -642,12 +641,12 @@ internal class BackendAgentRuntimeRpc(
         checkAdmission()
         val localSession = activeLocalSession(agentId)
         if (localSession == null && repository.getAgentRecord(agentId) == null) throw AgentNotFound()
-        return localSession?.runtime?.runningTurn?.value != null || effectiveTurnStore.getTurnState(agentId).isActive
+        return localSession?.runtime?.runningTurn?.value != null || effectiveTurnStore.getTurnState(agentId) != null
     }
 
     override fun getRunningTurnFlow(agentId: AgentId): Flow<Boolean> =
         observeTurnStore(agentId) { session ->
-            val storeFlow = effectiveTurnStore.subscribeTurnState(agentId).map { it.isActive }.distinctUntilChanged()
+            val storeFlow = effectiveTurnStore.subscribeTurnState(agentId).map { it != null }.distinctUntilChanged()
             if (session != null) {
                 combine(session.runtime.runningTurn.map { it != null }, storeFlow) { local, remote ->
                     local || remote
@@ -659,14 +658,25 @@ internal class BackendAgentRuntimeRpc(
 
     override suspend fun cancelRunningTurn(agentId: AgentId) {
         checkAdmission()
+        val currentLease = effectiveTurnStore.getTurnState(agentId)
         if (activeLocalSession(agentId) == null) {
             if (repository.getAgentRecord(agentId) == null) throw AgentNotFound()
-            effectiveTurnStore.signalCancel(agentId)
+            if (currentLease != null) {
+                effectiveTurnStore.signalCancel(agentId, expectedTurnId = currentLease.turnId)
+            }
             return
         }
         command(agentId) {
-            effectiveTurnStore.signalCancel(agentId)
-            runtime.runningTurn.value?.cancel()
+            val capturedLocalJob = runtime.runningTurn.value
+            val activeLease = effectiveTurnStore.getTurnState(agentId)
+            if (activeLease != null) {
+                effectiveTurnStore.signalCancel(agentId, expectedTurnId = activeLease.turnId)
+                if (capturedLocalJob != null && runtime.runningTurn.value === capturedLocalJob) {
+                    capturedLocalJob.cancel()
+                }
+            } else if (capturedLocalJob != null && runtime.runningTurn.value === capturedLocalJob) {
+                capturedLocalJob.cancel()
+            }
         }
     }
 }
@@ -690,9 +700,6 @@ internal fun <T> KodexAgentSession.observeActive(
         if (!sessionJob.isActive) throw AgentNotActive()
         source.collect { send(it) }
         if (!sessionJob.isActive) throw AgentNotActive()
-    } catch (error: StreamNotFoundException) {
-        if (!sessionJob.isActive) throw AgentNotActive()
-        throw error
     } finally {
         completionHandle.dispose()
         watcher.cancel()
@@ -711,14 +718,13 @@ internal fun Map<Int, UnifiedExecProcessSession>.registeredShell(
 }
 
 private val CompletionLogger = KotlinLogging.logger("SubagentCompletion")
-private val RuntimeRpcLogger = KotlinLogging.logger {}
 
-private class RuntimeView(val session: KodexAgentSession, agentId: AgentId, streamService: StreamService) {
+private class RuntimeView(val session: KodexAgentSession) {
     val operations: CoroutineScope = session.supervisorChildScope()
     val runtime: AgentRuntime get() = session.runtime
     val newWorkAdmission = Mutex()
     private val admission = Mutex()
-    val streams = RuntimeStreams(session, agentId, streamService, operations)
+    val streams = RuntimeStreams(session, operations)
 
     suspend fun <T> exclusive(block: suspend () -> T): T {
         check(admission.tryLock()) { "This Agent already has a running or history operation." }

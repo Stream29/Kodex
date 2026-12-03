@@ -63,7 +63,7 @@ public expect fun fakeDefaultBackendSettings(
     model: OpenAiModelId = OpenAiModelId("test-model"),
 ): BackendSettings
 
-public expect fun fakeTestSettings(name: String = "", cwd: Path = Path(".")): KodexAgentSettings
+public expect fun fakeTestSettings(name: String = "", cwd: String = "."): KodexAgentSettings
 
 public expect suspend fun FlowCollector<ResponsesStreamEvent>.fakeTestAnswer()
 
@@ -95,7 +95,7 @@ public expect suspend fun startFakeRpcFrontendFixture(
 
 public expect suspend fun <R> withFakeKodexApplication(
     home: Path,
-    workingDirectory: Path,
+    workingDirectory: String,
     applicationWidth: Int? = null,
     defaults: BackendSettings = fakeDefaultBackendSettings(),
     response: suspend FlowCollector<ResponsesStreamEvent>.() -> Unit = { fakeTestAnswer() },

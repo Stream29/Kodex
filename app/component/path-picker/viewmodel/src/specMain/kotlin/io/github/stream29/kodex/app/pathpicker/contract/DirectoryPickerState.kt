@@ -1,7 +1,5 @@
 package io.github.stream29.kodex.app.pathpicker.contract
 
-import kotlinx.io.files.Path
-
 /**
  * Atomic state for one independently owned directory-picker workflow.
  *
@@ -31,7 +29,7 @@ public data class DirectoryPickerState(
  */
 public sealed interface DirectoryPickerLoadState {
     public val requestId: Long
-    public val requestedDirectory: Path
+    public val requestedDirectory: String
 
     /**
      * A newly requested target whose children are not yet available.
@@ -39,7 +37,7 @@ public sealed interface DirectoryPickerLoadState {
      */
     public data class Loading(
         override val requestId: Long,
-        override val requestedDirectory: Path,
+        override val requestedDirectory: String,
     ) : DirectoryPickerLoadState {
         init {
             require(requestId > 0) { "A directory-picker request id must be positive." }
@@ -52,13 +50,13 @@ public sealed interface DirectoryPickerLoadState {
      */
     public data class Ready(
         override val requestId: Long,
-        override val requestedDirectory: Path,
-        public val directory: Path,
+        override val requestedDirectory: String,
+        public val directory: String,
         /** Direct child directories in the stable order chosen by the browser. */
-        public val children: List<Path>,
-        public val parentDirectory: Path?,
+        public val children: List<String>,
+        public val parentDirectory: String?,
         /** Display names supplied by the directory capability, keyed by exact child. */
-        public val childNames: Map<Path, String>,
+        public val childNames: Map<String, String>,
     ) : DirectoryPickerLoadState {
         init {
             require(requestId > 0) { "A directory-picker request id must be positive." }
@@ -72,10 +70,10 @@ public sealed interface DirectoryPickerLoadState {
      */
     public data class Failed(
         override val requestId: Long,
-        override val requestedDirectory: Path,
+        override val requestedDirectory: String,
         /** Typed failure that the renderer must make recoverable or dismissible. */
         public val failure: DirectoryPickerFailure,
-        public val parentDirectory: Path? = null,
+        public val parentDirectory: String? = null,
     ) : DirectoryPickerLoadState {
         init {
             require(requestId > 0) { "A directory-picker request id must be positive." }
@@ -90,7 +88,7 @@ public sealed interface DirectoryPickerFailure {
 
     /** The resolved path does not identify an existing directory. */
     public data class NotDirectory(
-        public val directory: Path,
+        public val directory: String,
     ) : DirectoryPickerFailure
 
     /**
@@ -107,7 +105,7 @@ public sealed interface DirectoryPickerFailure {
 }
 
 /** Directory displayed as the current navigation target. */
-public val DirectoryPickerState.currentDirectory: Path
+public val DirectoryPickerState.currentDirectory: String
     get() = when (val loadState = loadState) {
         is DirectoryPickerLoadState.Loading -> loadState.requestedDirectory
         is DirectoryPickerLoadState.Ready -> loadState.directory
@@ -115,13 +113,13 @@ public val DirectoryPickerState.currentDirectory: Path
     }
 
 /** Direct child directories matching the current case-insensitive filter. */
-public val DirectoryPickerState.visibleChildren: List<Path>
+public val DirectoryPickerState.visibleChildren: List<String>
     get() {
         val ready = loadState as? DirectoryPickerLoadState.Ready ?: return emptyList()
         val children = ready.children
         if (filterQuery.isEmpty()) return children
         return children.filter { child ->
-            ready.childNames.getValue(child).ifEmpty { child.toString() }.contains(filterQuery, ignoreCase = true)
+            ready.childNames.getValue(child).ifEmpty { child }.contains(filterQuery, ignoreCase = true)
         }
     }
 
@@ -130,7 +128,7 @@ public val DirectoryPickerState.canNavigateUp: Boolean
     get() = parentDirectory != null
 
 /** Parent supplied by the directory capability; loading never exposes navigation. */
-public val DirectoryPickerState.parentDirectory: Path?
+public val DirectoryPickerState.parentDirectory: String?
     get() = when (val load = loadState) {
         is DirectoryPickerLoadState.Loading -> null
         is DirectoryPickerLoadState.Ready -> load.parentDirectory

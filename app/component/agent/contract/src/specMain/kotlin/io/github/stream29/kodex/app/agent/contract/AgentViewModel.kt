@@ -51,7 +51,7 @@ public interface AgentSettingsViewModel {
      * @throws IllegalStateException when the edited baseline changed.
      * @throws Exception when the settings write fails; cancellation stops the caller's wait.
      */
-    public suspend fun updateWorkingDirectory(workingDirectory: Path): Unit
+    public suspend fun updateWorkingDirectory(workingDirectory: String): Unit
 
     /**
      * @throws CancellationException when the owner/binding is closed or the caller stops waiting.

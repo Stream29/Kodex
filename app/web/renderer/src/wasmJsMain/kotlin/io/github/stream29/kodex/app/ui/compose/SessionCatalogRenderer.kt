@@ -3,8 +3,6 @@
 package io.github.stream29.kodex.app.ui.compose
 
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -41,67 +39,9 @@ import io.github.stream29.kodex.app.sessiondelete.SessionDeleteContent
 import io.github.stream29.kodex.app.sessiondelete.contract.SessionDeleteViewModel
 import io.github.stream29.kodex.app.ui.*
 import io.github.stream29.kodex.cli.components.formatPopupTimestamp
-import io.github.stream29.kodex.cli.sessioncatalog.*
+import io.github.stream29.kodex.cli.sessioncatalog.SessionCatalogMenuOrigin
 import kotlinx.datetime.TimeZone
 import kotlin.math.roundToInt
-
-@Composable
-internal fun rememberComposeSessionCatalogRenderer(): SessionCatalogRenderer {
-    val scope = rememberCoroutineScope()
-    return remember(scope) { ComposeCatalogRenderer(RowMenuFocusRestoration(scope)) }
-}
-
-private class ComposeCatalogRenderer(private val restoration: RowMenuFocusRestoration) : SessionCatalogRenderer {
-    @Composable
-    override fun Dialog(
-        showArchived: Boolean, rows: SessionCatalogRows, onShowArchivedChange: (Boolean) -> Unit,
-        onDismiss: () -> Unit, onOpen: (SessionCatalogEntry) -> Unit,
-        onContextMenu: (SessionCatalogEntry, SessionCatalogMenuOrigin) -> Unit,
-    ) {
-        val fallback = remember { FocusRequester() }
-        ComposeDialog(onDismissRequest = onDismiss) {
-            Surface(shape = RoundedCornerShape(4.dp), color = MaterialTheme.colorScheme.surfaceContainerHigh) {
-                Column(
-                    Modifier.widthIn(max = 760.dp).heightIn(max = 720.dp).padding(12.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    UiText("Sessions", UiTextRole.Title)
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Checkbox(
-                            showArchived, onShowArchivedChange,
-                            modifier = Modifier.semantics { contentDescription = "Show archived" },
-                        )
-                        Text("Show archived")
-                    }
-                    LazyColumn(Modifier.fillMaxWidth().weight(1f, fill = false).heightIn(max = 480.dp)) {
-                        when (rows) {
-                            SessionCatalogRows.Loading -> item { UiText("Loading sessions…") }
-                            SessionCatalogRows.Empty -> item { UiText("No persisted sessions") }
-                            is SessionCatalogRows.Entries -> items(rows.entries, key = { it.rootAgentId.value }) { entry ->
-                                CatalogRow(entry, fallback, { onOpen(entry) }, showEnvironmentBadge = true) {
-                                    onContextMenu(entry, it)
-                                }
-                            }
-                        }
-                    }
-                    UiActions { Box(Modifier.focusRequester(fallback)) { UiAction("Close", onClick = onDismiss) } }
-                }
-            }
-        }
-    }
-
-    @Composable
-    override fun ContextMenu(
-        entry: SessionCatalogEntry, origin: SessionCatalogMenuOrigin, onDismiss: () -> Unit,
-        onArchive: () -> Unit, onUnarchive: () -> Unit, onDelete: () -> Unit,
-    ) = CatalogContextMenu(
-        entry, origin, restoration, onDismiss,
-        onToggleArchived = if (entry.archived) onUnarchive else onArchive, onDelete = onDelete,
-    )
-
-    @Composable
-    override fun Delete(viewModel: SessionDeleteViewModel, onDismiss: () -> Unit) = CatalogDelete(viewModel, onDismiss)
-}
 
 @Composable
 internal fun CatalogContextMenu(

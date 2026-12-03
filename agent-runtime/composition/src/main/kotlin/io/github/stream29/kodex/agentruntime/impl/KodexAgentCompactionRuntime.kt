@@ -7,6 +7,8 @@ import io.github.stream29.kodex.agentstate.contract.KodexAgentState
 import io.github.stream29.kodex.agentstate.contract.KodexAgentStateValue
 import io.github.stream29.kodex.agentstate.contract.RequestFinish
 import io.github.stream29.kodex.agentstate.contract.canAppendUserMessage
+import io.github.stream29.kodex.agentstate.contract.clearPending
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.openai.CompactionPhase
 import io.github.stream29.kodex.openai.CompactionReason
 import io.github.stream29.kodex.openai.CompactionTrigger
@@ -29,7 +31,6 @@ internal class KodexAgentCompactionRuntime(
     private val delegate: KodexAgentState,
     private val modelCatalog: OpenAiModelCatalogStore,
     private val logger: KLogger,
-    private val onSteerConsumed: (suspend () -> Unit)? = null,
 ) : ResumableAgentLayer, KodexAgentState by delegate {
 
     override suspend fun resume() {
@@ -41,9 +42,13 @@ internal class KodexAgentCompactionRuntime(
         }
 
         var responseRetryCount = 0
+        var consecutiveNoProgressContinuations = 0
         while (true) {
             // Also catches input queued during automatic compaction.
-            deliverPendingSteer()
+            if (deliverPendingSteer()) {
+                consecutiveNoProgressContinuations = 0
+            }
+            val indexBeforeRequest = latestIndex.value
             logger.info { "Agent response request started." }
             val finishReason = try {
                 requestResponseWithSteer().also { reason ->
@@ -57,6 +62,14 @@ internal class KodexAgentCompactionRuntime(
                 logger.info { "Agent response request cancelled." }
                 throw cancellation
             } catch (failure: Throwable) {
+                // [C3/P1] Never leave unsealed trailing tool calls executable after a failed stream.
+                if (state.value is KodexAgentStateValue.ToolPending) {
+                    withContext(NonCancellable) {
+                        runCatching {
+                            delegate.clearPending()
+                        }
+                    }
+                }
                 logger.error {
                     "Agent response request failed " +
                         "(type=${failure::class.simpleName}, " +
@@ -66,11 +79,35 @@ internal class KodexAgentCompactionRuntime(
                 throw failure
             }
 
+            // [C3/P1] Unsealed EOF/failure streams must clear trailing tool calls instead of executing them.
+            if (finishReason == RequestFinish.Retryable && state.value is KodexAgentStateValue.ToolPending) {
+                delegate.clearPending()
+            }
+
             if (state.value is KodexAgentStateValue.ToolPending) return
 
             when (finishReason) {
                 RequestFinish.Continue -> {
                     responseRetryCount = 0
+                    val currentLatest = latestIndex.value
+                    val hadSemanticProgress = currentLatest > indexBeforeRequest &&
+                        storage.getLastCommitsIn(
+                            (indexBeforeRequest + 1)..currentLatest,
+                            SemanticProgressCommitTypes,
+                            limit = 1,
+                        ).isNotEmpty()
+                    if (hadSemanticProgress) {
+                        consecutiveNoProgressContinuations = 0
+                    } else {
+                        consecutiveNoProgressContinuations += 1
+                        if (consecutiveNoProgressContinuations >= MAX_CONSECUTIVE_NO_PROGRESS_CONTINUATIONS) {
+                            val failure = IllegalStateException(
+                                "Exceeded maximum consecutive no-progress continuations ($MAX_CONSECUTIVE_NO_PROGRESS_CONTINUATIONS).",
+                            )
+                            logger.error(failure) { "Agent response continuation made no semantic progress." }
+                            throw failure
+                        }
+                    }
                     logger.info { "Agent response continuation requested." }
                 }
 
@@ -92,11 +129,17 @@ internal class KodexAgentCompactionRuntime(
                 }
 
                 // A finished response followed by new input starts with a fresh retry budget.
-                RequestFinish.Finish -> responseRetryCount = 0
+                RequestFinish.Finish -> {
+                    responseRetryCount = 0
+                    consecutiveNoProgressContinuations = 0
+                }
                 null -> Unit
             }
 
             val deliveredSteer = deliverPendingSteer()
+            if (deliveredSteer) {
+                consecutiveNoProgressContinuations = 0
+            }
             if (finishReason == RequestFinish.Finish && !deliveredSteer) return
 
             if (shouldAutoCompact()) {
@@ -155,7 +198,6 @@ internal class KodexAgentCompactionRuntime(
             if (inputs.isEmpty()) return@withContext false
             logger.info { "Agent steer delivery started (${inputs.size} input(s))." }
             logger.info { "Agent steer delivery completed (${inputs.size} input(s))." }
-            onSteerConsumed?.invoke()
             true
         }
         caller.ensureActive()
@@ -208,12 +250,15 @@ internal class KodexAgentCompactionRuntime(
 internal fun KodexAgentState.compactionRuntime(
     modelCatalog: OpenAiModelCatalogStore,
     logger: KLogger,
-    onSteerConsumed: (suspend () -> Unit)? = null,
 ): KodexAgentCompactionRuntime = KodexAgentCompactionRuntime(
     delegate = this,
     modelCatalog = modelCatalog,
     logger = logger,
-    onSteerConsumed = onSteerConsumed,
 )
+
+private const val MAX_CONSECUTIVE_NO_PROGRESS_CONTINUATIONS: Int = 8
+
+private val SemanticProgressCommitTypes: Set<AgentCommitType> =
+    AgentCommitType.All - AgentCommitType.LlmRequestMetaTypes - AgentCommitType.SettingsTypes
 
 private class SteerRequestCancellation : CancellationException("Preempted by pending steer.")

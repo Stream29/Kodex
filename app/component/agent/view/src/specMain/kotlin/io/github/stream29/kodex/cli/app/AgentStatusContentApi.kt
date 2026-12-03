@@ -29,7 +29,7 @@ public interface AgentStatusRenderer {
         environments: List<EnvironmentDescriptor>,
         onSelectEnvironment: (String) -> Unit,
     )
-    @Composable public fun Directory(directory: Path, onBrowse: () -> Unit)
+    @Composable public fun Directory(directory: String, onBrowse: () -> Unit)
     @Composable public fun Settings(onOpen: () -> Unit)
 }
 

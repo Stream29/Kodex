@@ -35,7 +35,7 @@ val offscreenDirectoryPickerTest by testSuite {
         val owner = CoroutineScope(currentCoroutineContext() + Job(currentCoroutineContext()[Job]))
         val picker = realPicker(browser, owner)
         val visible = MutableStateFlow(true)
-        val selected = mutableListOf<Path>()
+        val selected = mutableListOf<String>()
         var dismissals = 0
         val scene = OffscreenScene.create {
             if (visible.collectAsState().value) DirectoryPickerContent(
@@ -49,7 +49,7 @@ val offscreenDirectoryPickerTest by testSuite {
             assertFalse(scene.hasText(".."))
             scene.click("Select")
             scene.settle { selected.size == 1 }
-            assertEquals(listOf(Path("/fixture")), selected)
+            assertEquals(listOf("/fixture"), selected)
             browser.gate?.complete(Unit)
             scene.settle { scene.hasText("row0000/") }
             assertFalse(scene.hasText("row0999/"))
@@ -81,7 +81,7 @@ val offscreenDirectoryPickerTest by testSuite {
             owner.coroutineContext.job.cancelAndJoin()
         }
     } }
-    val directory = Path("/fixture")
+    val directory = "/fixture"
     val branches = listOf(
         DirectoryPickerState(loadState = fixtureReady(directory)) to "No child directories",
         DirectoryPickerState("missing", fixtureReady(directory, listOf("alpha"))) to "No matching directories",
@@ -168,7 +168,7 @@ val offscreenDirectoryPickerTest by testSuite {
             val owner = CoroutineScope(currentCoroutineContext() + Job(currentCoroutineContext()[Job]))
             val picker = realPicker(DirectoryBrowserFixture(), owner)
             val gate = CompletableDeferred<Unit>()
-            val selections = mutableListOf<Path>()
+            val selections = mutableListOf<String>()
             var cancelled = 0
             val working = createWorkingDirectoryViewModel(picker, WorkingDirectoryDependencies {
                 selections += it
@@ -189,7 +189,7 @@ val offscreenDirectoryPickerTest by testSuite {
                 if (!complete) visible.value = false
                 scene.settle { scene.hasText("closed") }
                 if (!complete) withTimeout(5_000) { while (cancelled == 0) delay(1) }
-                assertEquals(listOf(Path("/fixture")), selections)
+                assertEquals(listOf("/fixture"), selections)
                 assertEquals(if (complete) 1 else 0, selectedCallbacks)
                 assertEquals(if (complete) 0 else 1, cancelled)
                 assertEquals(1, picker.closeCalls)
@@ -205,12 +205,12 @@ val offscreenDirectoryPickerTest by testSuite {
     test("speed search letter keys filter and focus first match, guard no-match Enter, and double-Enter opens then selects") { offscreenTest {
         val owner = CoroutineScope(currentCoroutineContext() + Job(currentCoroutineContext()[Job]))
         val browser = object : DirectoryPickerBrowser {
-            override suspend fun validate(directory: Path): DirectoryPickerValidationResult =
+            override suspend fun validate(directory: String): DirectoryPickerValidationResult =
                 DirectoryPickerValidationResult.Success(directory)
-            override suspend fun load(directory: Path): DirectoryPickerLoadResult {
+            override suspend fun load(directory: String): DirectoryPickerLoadResult {
                 val names = when (directory) {
-                    Path("/fixture") -> listOf("app", "build", "checklist", "gradle", "kanban", "shared-context")
-                    Path("/fixture/checklist") -> listOf("architecture", "ui-compact")
+                    "/fixture" -> listOf("app", "build", "checklist", "gradle", "kanban", "shared-context")
+                    "/fixture/checklist" -> listOf("architecture", "ui-compact")
                     else -> emptyList()
                 }
                 val ready = fixtureReady(directory, names)
@@ -219,10 +219,10 @@ val offscreenDirectoryPickerTest by testSuite {
                 )
             }
         }
-        val picker = CountingPicker(createDirectoryPickerViewModel(Path("/fixture"), object : DirectoryPickerDependencies {
+        val picker = CountingPicker(createDirectoryPickerViewModel("/fixture", object : DirectoryPickerDependencies {
             override val browser = browser
         }, owner))
-        val selected = mutableListOf<Path>()
+        val selected = mutableListOf<String>()
         var dismissals = 0
         val scene = OffscreenScene.create(width = 560, height = 420) {
             DirectoryPickerContent(
@@ -283,7 +283,7 @@ val offscreenDirectoryPickerTest by testSuite {
             // Second Enter confirms /fixture/checklist via focused Select button
             scene.key(Key.Enter)
             scene.settle { selected.size == 1 }
-            assertEquals(listOf(Path("/fixture/checklist")), selected)
+            assertEquals(listOf("/fixture/checklist"), selected)
             assertEquals(0, dismissals)
         } finally {
             scene.close()
@@ -293,7 +293,7 @@ val offscreenDirectoryPickerTest by testSuite {
     } }
 
     test("directory picker displays target environment badge in modal header") { offscreenTest {
-        val remoteDirectory = Path("/Users/stream/ACodeSpace")
+        val remoteDirectory = "/Users/stream/ACodeSpace"
         val picker = object : DirectoryPickerViewModel by ControlledPicker(
             DirectoryPickerState(loadState = fixtureReady(remoteDirectory, listOf("Kodex"))),
         ) {
@@ -329,7 +329,7 @@ private fun OffscreenScene.directoryRowCount(): Int = nodes().flatMap {
 }.count { it.text.startsWith("row") && it.text.endsWith("/") }
 
 private fun realPicker(browser: DirectoryBrowserFixture, owner: CoroutineScope): CountingPicker =
-    CountingPicker(createDirectoryPickerViewModel(Path("/fixture"), object : DirectoryPickerDependencies {
+    CountingPicker(createDirectoryPickerViewModel("/fixture", object : DirectoryPickerDependencies {
         override val browser = browser
     }, owner))
 
@@ -340,19 +340,19 @@ private class CountingPicker(private val delegate: DirectoryPickerViewModel) : D
 
 private class DirectoryBrowserFixture : DirectoryPickerBrowser {
     var gate: CompletableDeferred<Unit>? = null
-    override suspend fun validate(directory: Path): DirectoryPickerValidationResult = DirectoryPickerValidationResult.Success(directory)
-    override suspend fun load(directory: Path): DirectoryPickerLoadResult {
+    override suspend fun validate(directory: String): DirectoryPickerValidationResult = DirectoryPickerValidationResult.Success(directory)
+    override suspend fun load(directory: String): DirectoryPickerLoadResult {
         gate?.await()
-        val ready = fixtureReady(directory, if (directory == Path("/fixture")) List(1_000) { "row${it.toString().padStart(4, '0')}" } else emptyList())
+        val ready = fixtureReady(directory, if (directory == "/fixture") List(1_000) { "row${it.toString().padStart(4, '0')}" } else emptyList())
         return DirectoryPickerLoadResult.Success(DirectoryPickerListing(
             directory, ready.children, ready.parentDirectory, ready.childNames,
         ))
     }
 }
 
-private fun fixtureReady(directory: Path, names: List<String> = emptyList()): DirectoryPickerLoadState.Ready {
-    val children = names.associate { Path("$directory/$it") to it }
-    val parent = if (directory == Path("/fixture")) Path("/") else Path("/fixture")
+private fun fixtureReady(directory: String, names: List<String> = emptyList()): DirectoryPickerLoadState.Ready {
+    val children = names.associate { "$directory/$it" to it }
+    val parent = if (directory == "/fixture") "/" else "/fixture"
     return DirectoryPickerLoadState.Ready(1, directory, directory, children.keys.toList(), parent, children)
 }
 
@@ -361,7 +361,7 @@ private class ControlledPicker(initial: DirectoryPickerState) : DirectoryPickerV
     private val output = Channel<DirectoryPickerEffect>(Channel.BUFFERED)
     override val effects = output.receiveAsFlow()
     var closeCalls = 0
-    override fun navigateTo(directory: Path) = Unit
+    override fun navigateTo(directory: String) = Unit
     override fun navigateUp() = Unit
     override fun retry() = Unit
     override fun updateFilter(query: String) { state.value = state.value.copy(filterQuery = query) }

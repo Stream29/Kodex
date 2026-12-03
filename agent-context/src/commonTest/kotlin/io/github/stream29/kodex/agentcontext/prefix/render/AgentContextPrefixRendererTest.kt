@@ -193,7 +193,7 @@ private fun contextPrefix(
         name = "Test session",
     ),
 ): AgentContextPrefix = AgentContextPrefix(
-    cwd = Path("/workspace"),
+    cwd = "/workspace",
     shell = Shell(ShellType.Bash, Path("/bin/bash")),
     agentMd = agentMd,
     availableSkills = availableSkills,

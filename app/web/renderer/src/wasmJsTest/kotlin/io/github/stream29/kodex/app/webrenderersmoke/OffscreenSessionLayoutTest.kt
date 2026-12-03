@@ -259,7 +259,7 @@ private object LayoutCatalog : SessionGroupReads, SessionGroupActions {
     private val nonce = MutableStateFlow(1L)
     override fun getSessionGroupsNonceFlow() = nonce
     override fun getSessionGroupNonceFlow(cwd: String?, environmentId: String) = nonce
-    override suspend fun listSessionGroups() = listOf(SessionGroupSummary("/opaque/project", 1L, null, false, true))
+    override suspend fun listSessionGroups() = listOf(SessionGroupSummary("/opaque/project", null, false, true))
     override suspend fun listSessionsInGroup(
         cwd: String?,
         includeArchived: Boolean,
@@ -267,7 +267,6 @@ private object LayoutCatalog : SessionGroupReads, SessionGroupActions {
         environmentId: String,
     ) = SessionGroupPage(
         cwd,
-        1L,
         listOf(SessionCatalogEntry(io.github.stream29.kodex.agentstorage.cleanmodels.AgentId(1), "Saved session")),
         0,
         environmentId = environmentId,

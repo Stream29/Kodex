@@ -269,16 +269,36 @@ val cliConfigAndDaemonTest by testSuite(compartment = { TestCompartment.RealTime
             assertEquals("https://file-backend.example.com:8443", fromFile.backendUrl)
             assertEquals("file-secret-token", fromFile.token)
 
-            // Per-field mixed: URL from env, token from client.yml
-            val envUrlPlusFileToken = resolveCloudBackendConfig(
+            // Matching normalized (origin, basePath) reuses saved token from client.yml
+            val matchingEnvUrlPlusFileToken = resolveCloudBackendConfig(
                 target = null,
-                env = (baseEnv + (KodexBackendUrlEnvironmentVariable to "https://env-backend.example.com/"))::get,
+                env = (baseEnv + (KodexBackendUrlEnvironmentVariable to "HTTPS://FILE-BACKEND.EXAMPLE.COM:8443/"))::get,
                 fileSystem = fs,
             )
-            assertEquals("https://env-backend.example.com", envUrlPlusFileToken.backendUrl)
-            assertEquals("file-secret-token", envUrlPlusFileToken.token)
+            assertEquals("https://file-backend.example.com:8443", matchingEnvUrlPlusFileToken.backendUrl)
+            assertEquals("file-secret-token", matchingEnvUrlPlusFileToken.token)
 
-            // Per-field mixed: URL from CLI flag, token from env (overriding client.yml)
+            // Mismatched (origin, basePath) refuses to leak saved token or implicit KODEX_BACKEND_TOKEN
+            assertFailsWith<MissingCloudBackendConfigurationException> {
+                resolveCloudBackendConfig(
+                    target = null,
+                    env = (baseEnv + (KodexBackendUrlEnvironmentVariable to "https://env-backend.example.com/"))::get,
+                    fileSystem = fs,
+                )
+            }
+            assertFailsWith<MissingCloudBackendConfigurationException> {
+                resolveCloudBackendConfig(
+                    target = CliBackendTarget(backendUrl = "https://other-backend.example.com"),
+                    env = (
+                        baseEnv +
+                            (KodexBackendUrlEnvironmentVariable to "https://env-backend.example.com/") +
+                            (KodexBackendTokenEnvironmentVariable to "env-secret-token")
+                        )::get,
+                    fileSystem = fs,
+                )
+            }
+
+            // Explicit URL with matching KODEX_BACKEND_URL (or standalone KODEX_BACKEND_TOKEN) uses env token
             val cliUrlPlusEnvToken = resolveCloudBackendConfig(
                 target = CliBackendTarget(backendUrl = "https://cli-backend.example.com"),
                 env = (baseEnv + (KodexBackendTokenEnvironmentVariable to "env-secret-token"))::get,

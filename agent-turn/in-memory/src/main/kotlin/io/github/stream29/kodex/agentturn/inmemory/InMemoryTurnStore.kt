@@ -1,4 +1,4 @@
-@file:OptIn(kotlin.time.ExperimentalTime::class, kotlin.uuid.ExperimentalUuidApi::class)
+@file:OptIn(kotlin.time.ExperimentalTime::class)
 
 package io.github.stream29.kodex.agentturn.inmemory
 
@@ -7,77 +7,30 @@ import io.github.stream29.kodex.agentturn.contract.TurnAlreadyActiveException
 import io.github.stream29.kodex.agentturn.contract.TurnCancellingException
 import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.agentturn.contract.TurnControlEnvelope
-import io.github.stream29.kodex.agentturn.contract.TurnControlInterruptMode
 import io.github.stream29.kodex.agentturn.contract.TurnControlJson
-import io.github.stream29.kodex.agentturn.contract.TurnControlReply
 import io.github.stream29.kodex.agentturn.contract.TurnHasPendingControlsException
 import io.github.stream29.kodex.agentturn.contract.TurnInvalidException
 import io.github.stream29.kodex.agentturn.contract.TurnLease
-import io.github.stream29.kodex.agentturn.contract.TurnNotLatestException
-import io.github.stream29.kodex.agentturn.contract.TurnState
-import io.github.stream29.kodex.agentturn.contract.TurnStateMismatchException
-import io.github.stream29.kodex.agentturn.contract.TurnSteeredException
+import io.github.stream29.kodex.agentturn.contract.TurnLeaseState
 import io.github.stream29.kodex.agentturn.contract.TurnStore
-import io.github.stream29.kodex.agentturn.contract.TurnStreamingType
 import io.github.stream29.kodex.agentturn.contract.WatchdogEntry
-import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
-import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.concurrent.Volatile
 import kotlin.time.Clock
-import kotlin.uuid.Uuid
-
-private class ActiveTurn(
-    val turnId: String,
-    var state: TurnState,
-    var flowId: String?,
-)
-
-private class StreamBuffer(
-    val flowId: String,
-) {
-    val chunks: MutableList<String> = mutableListOf()
-    val subscribers: MutableList<Channel<String>> = mutableListOf()
-    var closed: Boolean = false
-
-    fun closeAll() {
-        if (closed) return
-        closed = true
-        for (ch in subscribers) {
-            ch.close()
-        }
-        subscribers.clear()
-    }
-}
 
 private class AgentSlot {
-    var activeTurn: ActiveTurn? = null
-    var activeStream: StreamBuffer? = null
+    var activeTurn: TurnLeaseState? = null
     val controls: MutableList<TurnControlEnvelope> = mutableListOf()
-    val turnStateSubscribers: MutableList<Channel<TurnState>> = mutableListOf()
+    val scheduleReceipts: MutableSet<String> = mutableSetOf()
+    val turnStateSubscribers: MutableList<Channel<TurnLeaseState?>> = mutableListOf()
     val controlSubscribers: MutableList<Channel<List<TurnControlEnvelope>>> = mutableListOf()
 
-    fun currentState(): TurnState = activeTurn?.state ?: TurnState.NotActive
-
-    fun closeStreamIfDifferent(nextFlowId: String?) {
-        val current = activeStream ?: return
-        if (current.flowId != nextFlowId) {
-            current.closeAll()
-            activeStream = null
-        }
-    }
-
-    fun closeActiveStream() {
-        activeStream?.closeAll()
-        activeStream = null
-    }
-
-    fun notifyTurnState(state: TurnState) {
+    fun notifyTurnState(state: TurnLeaseState?) {
         val iterator = turnStateSubscribers.iterator()
         while (iterator.hasNext()) {
             val ch = iterator.next()
@@ -99,7 +52,6 @@ private class AgentSlot {
     }
 
     fun closeAllSubscribers() {
-        closeActiveStream()
         for (ch in turnStateSubscribers) {
             ch.close()
         }
@@ -111,11 +63,6 @@ private class AgentSlot {
     }
 }
 
-private data class StoredReply(
-    val reply: TurnControlReply,
-    val expiresAtMs: Long,
-)
-
 /**
  * Process-local in-memory [TurnStore] implementing exact parity with the Redis Lua atomic semantics.
  */
@@ -123,19 +70,17 @@ public class InMemoryTurnStore(
     private val leaseTtlMs: Long = 5_000L,
     private val claimTtlMs: Long = 10_000L,
     private val nowMs: () -> Long = { Clock.System.now().toEpochMilliseconds() },
-    private val replyTtlMs: Long = 120_000L,
+    private val onWakeup: ((AgentId) -> Unit)? = null,
 ) : TurnStore {
     init {
         require(leaseTtlMs > 0L) { "leaseTtlMs must be positive, got $leaseTtlMs" }
         require(claimTtlMs > 0L) { "claimTtlMs must be positive, got $claimTtlMs" }
-        require(replyTtlMs > 0L) { "replyTtlMs must be positive, got $replyTtlMs" }
     }
 
     private val mutex = Mutex()
     private val agents = mutableMapOf<AgentId, AgentSlot>()
     private val watchdog = mutableMapOf<AgentId, Long>()
-    private val replies = mutableMapOf<String, StoredReply>()
-    private val replyWaiters = mutableMapOf<String, MutableList<CompletableDeferred<TurnControlReply>>>()
+    private val activeAgentsSubscribers = mutableListOf<Channel<Set<AgentId>>>()
 
     @Volatile
     private var closed: Boolean = false
@@ -150,29 +95,49 @@ public class InMemoryTurnStore(
     private fun encodeControl(control: TurnControl): String =
         TurnControlJson.encodeToString(TurnControl.serializer(), control)
 
+    private fun validateControl(control: TurnControl) {
+        require(control.commandId.isNotBlank()) { "TurnControl.commandId must not be blank." }
+        if (control is TurnControl.Steer) {
+            require(control.events.isNotEmpty()) { "TurnControl.Steer must contain at least one event." }
+        }
+    }
+
+    private fun activeAgentIdsLocked(): Set<AgentId> =
+        agents.entries
+            .asSequence()
+            .filter { it.value.activeTurn != null }
+            .map { it.key }
+            .toSet()
+
+    private fun notifyActiveAgentsLocked() {
+        if (activeAgentsSubscribers.isEmpty()) return
+        val snapshot = activeAgentIdsLocked()
+        val iterator = activeAgentsSubscribers.iterator()
+        while (iterator.hasNext()) {
+            val ch = iterator.next()
+            if (ch.trySend(snapshot).isClosed) {
+                iterator.remove()
+            }
+        }
+    }
+
     public override suspend fun startTurn(
         agentId: AgentId,
         turnId: String,
-        initialState: TurnState,
     ): TurnLease {
         require(turnId.isNotBlank()) { "turnId must not be blank" }
-        require(initialState.isActive) { "initialState must be active, got NotActive" }
         return mutex.withLock {
             checkNotClosed()
             val slot = slotFor(agentId)
             if (slot.activeTurn != null) {
                 throw TurnAlreadyActiveException("Active turn already exists for agent ${agentId.value}")
             }
-            val initialFlowId = (initialState as? TurnState.RequestLlm.Streaming)?.flowId?.takeIf { it.isNotEmpty() }
-            slot.activeTurn = ActiveTurn(
-                turnId = turnId,
-                state = initialState,
-                flowId = initialFlowId,
-            )
-            slot.activeStream = initialFlowId?.let { StreamBuffer(it) }
+            val state = TurnLeaseState(turnId = turnId, cancelling = false)
+            slot.activeTurn = state
             val deadlineMs = nowMs() + leaseTtlMs
             watchdog[agentId] = deadlineMs
-            slot.notifyTurnState(initialState)
+            slot.notifyTurnState(state)
+            notifyActiveAgentsLocked()
             TurnLease(turnId = turnId, deadlineEpochMs = deadlineMs)
         }
     }
@@ -180,8 +145,7 @@ public class InMemoryTurnStore(
     public override suspend fun heartbeatTurn(agentId: AgentId, turnId: String): TurnLease =
         mutex.withLock {
             checkNotClosed()
-            val slot = agents[agentId]
-            val active = slot?.activeTurn
+            val active = agents[agentId]?.activeTurn
             if (active == null || active.turnId != turnId) {
                 throw TurnInvalidException("Turn $turnId is not active for agent ${agentId.value}")
             }
@@ -190,158 +154,25 @@ public class InMemoryTurnStore(
             TurnLease(turnId = turnId, deadlineEpochMs = deadlineMs)
         }
 
-    public override suspend fun getTurnState(agentId: AgentId): TurnState =
+    public override suspend fun getTurnState(agentId: AgentId): TurnLeaseState? =
         mutex.withLock {
             checkNotClosed()
-            agents[agentId]?.currentState() ?: TurnState.NotActive
-        }
-
-    public override suspend fun checkTurn(agentId: AgentId, turnId: String): TurnState =
-        mutex.withLock {
-            checkNotClosed()
-            val active = agents[agentId]?.activeTurn
-            if (active == null || active.turnId != turnId) {
-                throw TurnInvalidException("Turn $turnId is not active for agent ${agentId.value}")
-            }
-            active.state
+            agents[agentId]?.activeTurn
         }
 
     public override suspend fun listActiveAgentIds(): Set<AgentId> =
         mutex.withLock {
             checkNotClosed()
-            agents.entries
-                .asSequence()
-                .filter { it.value.activeTurn != null }
-                .map { it.key }
-                .toSet()
+            activeAgentIdsLocked()
         }
 
-    public override suspend fun transitionTurnState(
-        agentId: AgentId,
-        turnId: String,
-        expectedKind: String?,
-        nextState: TurnState,
-    ) {
-        require(nextState.isActive) { "Use finishTurn to transition to NotActive" }
-        mutex.withLock {
-            checkNotClosed()
-            val slot = agents[agentId]
-            val active = slot?.activeTurn
-            if (active == null || active.turnId != turnId) {
-                throw TurnInvalidException("Turn $turnId is not active for agent ${agentId.value}")
-            }
-            val curKind = active.state.stateKind
-            if (active.state.isCancelling) {
-                throw TurnCancellingException("Turn $turnId is cancelling ($curKind)")
-            }
-            if (!expectedKind.isNullOrEmpty() && curKind != expectedKind) {
-                if (curKind == TurnState.KIND_REQUEST_LLM_STEERED) {
-                    throw TurnSteeredException("Turn $turnId was steered while expecting $expectedKind")
-                }
-                throw TurnStateMismatchException("Expected $expectedKind but found $curKind")
-            }
-            val nextFlowId = (nextState as? TurnState.RequestLlm.Streaming)?.flowId?.takeIf { it.isNotEmpty() }
-            slot.closeStreamIfDifferent(nextFlowId)
-            if (nextFlowId != null && slot.activeStream == null) {
-                slot.activeStream = StreamBuffer(nextFlowId)
-            }
-            active.state = nextState
-            active.flowId = nextFlowId
-            slot.notifyTurnState(nextState)
-        }
-    }
-
-    public override suspend fun openStreaming(
-        agentId: AgentId,
-        turnId: String,
-        epoch: Long,
-        latestIndex: Int,
-        streamingType: TurnStreamingType,
-    ): String {
-        val flowId = Uuid.random().toString()
-        mutex.withLock {
-            checkNotClosed()
-            val slot = agents[agentId]
-            val active = slot?.activeTurn
-            if (active == null || active.turnId != turnId) {
-                throw TurnInvalidException("Turn $turnId is not active for agent ${agentId.value}")
-            }
-            if (active.state.isCancelling) {
-                throw TurnCancellingException("Turn $turnId is cancelling")
-            }
-            val curKind = active.state.stateKind
-            if (curKind == TurnState.KIND_REQUEST_LLM_STEERED) {
-                throw TurnSteeredException("Turn $turnId was steered")
-            }
-            if (curKind != TurnState.KIND_REQUEST_LLM_STREAMING) {
-                throw TurnStateMismatchException("Expected RequestLlm.Streaming but found $curKind")
-            }
-            slot.closeActiveStream()
-            val nextState = TurnState.RequestLlm.Streaming(
-                epoch = epoch,
-                latestIndex = latestIndex,
-                streamingType = streamingType,
-                flowId = flowId,
-            )
-            active.state = nextState
-            active.flowId = flowId
-            slot.activeStream = StreamBuffer(flowId)
-            slot.notifyTurnState(nextState)
-        }
-        return flowId
-    }
-
-    public override suspend fun appendStreamChunk(
-        agentId: AgentId,
-        turnId: String,
-        flowId: String,
-        chunk: String,
-    ) {
-        if (chunk.isEmpty()) {
-            checkNotClosed()
-            return
-        }
-        if (flowId.isBlank()) {
-            checkNotClosed()
-            throw TurnNotLatestException("Blank flowId")
-        }
-        mutex.withLock {
-            checkNotClosed()
-            val slot = agents[agentId]
-            val active = slot?.activeTurn
-            if (active == null || active.turnId != turnId) {
-                throw TurnInvalidException("Turn $turnId is not active for agent ${agentId.value}")
-            }
-            if (active.state.isCancelling) {
-                throw TurnCancellingException("Turn $turnId is cancelling")
-            }
-            if (active.state is TurnState.RequestLlm.Steered) {
-                throw TurnSteeredException("Turn $turnId was steered")
-            }
-            val curState = active.state
-            if (curState !is TurnState.RequestLlm.Streaming || active.flowId != flowId) {
-                throw TurnNotLatestException("Flow $flowId is not latest (active=${active.flowId})")
-            }
-            val buffer = slot.activeStream?.takeIf { it.flowId == flowId }
-                ?: StreamBuffer(flowId).also { slot.activeStream = it }
-            buffer.chunks.add(chunk)
-            val iterator = buffer.subscribers.iterator()
-            while (iterator.hasNext()) {
-                val ch = iterator.next()
-                if (ch.trySend(chunk).isClosed) {
-                    iterator.remove()
-                }
-            }
-        }
-    }
-
-    public override fun subscribeTurnState(agentId: AgentId): Flow<TurnState> = flow {
-        val channel = Channel<TurnState>(capacity = 64, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+    public override fun subscribeTurnState(agentId: AgentId): Flow<TurnLeaseState?> = flow {
+        val channel = Channel<TurnLeaseState?>(capacity = 64, onBufferOverflow = BufferOverflow.DROP_OLDEST)
         val initial = mutex.withLock {
             checkNotClosed()
             val slot = slotFor(agentId)
             slot.turnStateSubscribers.add(channel)
-            slot.currentState()
+            slot.activeTurn
         }
         try {
             emit(initial)
@@ -356,35 +187,21 @@ public class InMemoryTurnStore(
         }
     }
 
-    public override fun subscribeStreamChunks(agentId: AgentId, flowId: String): Flow<String> = flow {
-        checkNotClosed()
-        if (flowId.isBlank()) return@flow
-
-        val channel = Channel<String>(capacity = Channel.UNLIMITED)
-        var attachedStream: StreamBuffer? = null
-        val snapshot: List<String> = mutex.withLock {
+    public override fun subscribeActiveTurnAgents(): Flow<Set<AgentId>> = flow {
+        val channel = Channel<Set<AgentId>>(capacity = 32, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+        val initial = mutex.withLock {
             checkNotClosed()
-            val slot = agents[agentId]
-            val active = slot?.activeTurn
-            val stream = slot?.activeStream
-            if (active == null || active.state !is TurnState.RequestLlm.Streaming || active.flowId != flowId || stream == null || stream.flowId != flowId || stream.closed) {
-                return@flow
-            }
-            attachedStream = stream
-            stream.subscribers.add(channel)
-            stream.chunks.toList()
+            activeAgentsSubscribers.add(channel)
+            activeAgentIdsLocked()
         }
-
         try {
-            for (chunk in snapshot) {
-                emit(chunk)
-            }
-            for (chunk in channel) {
-                emit(chunk)
+            emit(initial)
+            for (snapshot in channel) {
+                emit(snapshot)
             }
         } finally {
             mutex.withLock {
-                attachedStream?.subscribers?.remove(channel)
+                activeAgentsSubscribers.remove(channel)
             }
             channel.close()
         }
@@ -393,58 +210,80 @@ public class InMemoryTurnStore(
     public override suspend fun enqueueControl(
         agentId: AgentId,
         control: TurnControl,
-        interruptMode: TurnControlInterruptMode,
     ): String {
+        validateControl(control)
         val raw = encodeControl(control)
-        mutex.withLock {
+        val resultRaw = mutex.withLock {
             checkNotClosed()
             val slot = slotFor(agentId)
-            slot.controls.add(TurnControlEnvelope(raw = raw, control = control))
-            slot.notifyControls()
-
-            val active = slot.activeTurn
-            if (active != null) {
-                val nextState = computeInterruptState(active.state, interruptMode)
-                if (nextState != null) {
-                    slot.closeActiveStream()
-                    active.state = nextState
-                    active.flowId = null
-                    slot.notifyTurnState(nextState)
+            val existing = slot.controls.firstOrNull { it.control.commandId == control.commandId }
+            if (existing != null) {
+                if (slot.activeTurn == null && agentId !in watchdog) {
+                    watchdog[agentId] = nowMs() + claimTtlMs
                 }
+                existing.raw
+            } else {
+                slot.controls.add(TurnControlEnvelope(raw = raw, control = control))
+                if (slot.activeTurn == null && agentId !in watchdog) {
+                    watchdog[agentId] = nowMs() + claimTtlMs
+                }
+                slot.notifyControls()
+                raw
             }
         }
-        return raw
+        onWakeup?.invoke(agentId)
+        return resultRaw
     }
 
-    public override suspend fun enqueueControlIfIdle(agentId: AgentId, control: TurnControl): Boolean {
+    public override suspend fun enqueueControlIfIdle(
+        agentId: AgentId,
+        control: TurnControl,
+    ): Boolean {
+        validateControl(control)
         val raw = encodeControl(control)
-        return mutex.withLock {
+        val enqueued = mutex.withLock {
             checkNotClosed()
             val slot = slotFor(agentId)
             if (slot.activeTurn != null) {
                 return@withLock false
             }
-            slot.controls.add(TurnControlEnvelope(raw = raw, control = control))
-            slot.notifyControls()
+            val existing = slot.controls.firstOrNull { it.control.commandId == control.commandId }
+            if (existing == null) {
+                slot.controls.add(TurnControlEnvelope(raw = raw, control = control))
+                slot.notifyControls()
+            }
+            if (agentId !in watchdog) {
+                watchdog[agentId] = nowMs() + claimTtlMs
+            }
             true
         }
+        if (enqueued) {
+            onWakeup?.invoke(agentId)
+        }
+        return enqueued
     }
 
-    public override suspend fun signalCancel(agentId: AgentId): Boolean =
-        mutex.withLock {
-            checkNotClosed()
-            val slot = agents[agentId] ?: return@withLock false
-            val active = slot.activeTurn ?: return@withLock false
-            val nextState = computeInterruptState(active.state, TurnControlInterruptMode.Cancel)
-                ?: return@withLock false
-            slot.closeActiveStream()
-            active.state = nextState
-            active.flowId = null
-            slot.notifyTurnState(nextState)
-            true
+    public override suspend fun signalCancel(
+        agentId: AgentId,
+        expectedTurnId: String?,
+    ): Boolean = mutex.withLock {
+        checkNotClosed()
+        val slot = agents[agentId] ?: return@withLock false
+        val active = slot.activeTurn ?: return@withLock false
+        if (expectedTurnId != null && active.turnId != expectedTurnId) {
+            return@withLock false
         }
+        if (active.cancelling) {
+            return@withLock false
+        }
+        val next = active.copy(cancelling = true)
+        slot.activeTurn = next
+        slot.notifyTurnState(next)
+        true
+    }
 
     public override suspend fun finishTurn(agentId: AgentId, turnId: String, force: Boolean) {
+        var shouldWakeup = false
         mutex.withLock {
             checkNotClosed()
             val slot = agents[agentId]
@@ -452,15 +291,28 @@ public class InMemoryTurnStore(
             if (active == null || active.turnId != turnId) {
                 throw TurnInvalidException("Turn $turnId is not active for agent ${agentId.value}")
             }
-            if (!force && slot.controls.isNotEmpty()) {
-                throw TurnHasPendingControlsException(
-                    "Cannot finish turn $turnId for agent ${agentId.value}: ${slot.controls.size} pending controls",
-                )
+            if (!force) {
+                if (active.cancelling) {
+                    throw TurnCancellingException("Turn $turnId is cancelling for agent ${agentId.value}")
+                }
+                if (slot.controls.isNotEmpty()) {
+                    throw TurnHasPendingControlsException(
+                        "Pending control commands remain for agent ${agentId.value}",
+                    )
+                }
             }
-            slot.closeActiveStream()
             slot.activeTurn = null
-            watchdog.remove(agentId)
-            slot.notifyTurnState(TurnState.NotActive)
+            if (slot.controls.isNotEmpty()) {
+                watchdog[agentId] = nowMs() + claimTtlMs
+                shouldWakeup = true
+            } else {
+                watchdog.remove(agentId)
+            }
+            slot.notifyTurnState(null)
+            notifyActiveAgentsLocked()
+        }
+        if (shouldWakeup) {
+            onWakeup?.invoke(agentId)
         }
     }
 
@@ -477,7 +329,7 @@ public class InMemoryTurnStore(
         }
 
     public override fun subscribeControls(agentId: AgentId): Flow<List<TurnControlEnvelope>> = flow {
-        val channel = Channel<List<TurnControlEnvelope>>(capacity = 64, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+        val channel = Channel<List<TurnControlEnvelope>>(capacity = 32, onBufferOverflow = BufferOverflow.DROP_OLDEST)
         val initial = mutex.withLock {
             checkNotClosed()
             val slot = slotFor(agentId)
@@ -502,9 +354,7 @@ public class InMemoryTurnStore(
             checkNotClosed()
             val slot = agents[agentId] ?: return@withLock false
             val head = slot.controls.firstOrNull() ?: return@withLock false
-            if (head.raw != expectedRaw) {
-                return@withLock false
-            }
+            if (head.raw != expectedRaw) return@withLock false
             slot.controls.removeAt(0)
             slot.notifyControls()
             true
@@ -514,26 +364,23 @@ public class InMemoryTurnStore(
         mutex.withLock {
             checkNotClosed()
             val slot = agents[agentId] ?: return@withLock false
-            val idx = slot.controls.indexOfFirst { it.raw == targetRaw }
-            if (idx < 0) return@withLock false
-            slot.controls.removeAt(idx)
+            val index = slot.controls.indexOfFirst { it.raw == targetRaw }
+            if (index < 0) return@withLock false
+            slot.controls.removeAt(index)
             slot.notifyControls()
             true
         }
 
-    public override suspend fun removeControlsBatch(agentId: AgentId, targetsRaw: List<String>): Int {
-        if (targetsRaw.isEmpty()) {
+    public override suspend fun removeControlsBatch(agentId: AgentId, targetsRaw: List<String>): Int =
+        mutex.withLock {
             checkNotClosed()
-            return 0
-        }
-        return mutex.withLock {
-            checkNotClosed()
+            if (targetsRaw.isEmpty()) return@withLock 0
             val slot = agents[agentId] ?: return@withLock 0
             var removed = 0
             for (target in targetsRaw) {
-                val idx = slot.controls.indexOfFirst { it.raw == target }
-                if (idx >= 0) {
-                    slot.controls.removeAt(idx)
+                val index = slot.controls.indexOfFirst { it.raw == target }
+                if (index >= 0) {
+                    slot.controls.removeAt(index)
                     removed++
                 }
             }
@@ -542,26 +389,22 @@ public class InMemoryTurnStore(
             }
             removed
         }
-    }
 
     public override suspend fun pruneControls(agentId: AgentId, maxEpoch: Long): List<TurnControlEnvelope> =
         mutex.withLock {
             checkNotClosed()
             val slot = agents[agentId] ?: return@withLock emptyList()
-            if (slot.controls.isEmpty()) return@withLock emptyList()
-            val kept = mutableListOf<TurnControlEnvelope>()
             val removed = mutableListOf<TurnControlEnvelope>()
-            for (env in slot.controls) {
-                val targetEpoch = env.control.targetEpoch
-                if (targetEpoch != null && targetEpoch <= maxEpoch) {
+            val iterator = slot.controls.iterator()
+            while (iterator.hasNext()) {
+                val env = iterator.next()
+                val ep = env.control.targetEpoch
+                if (ep != null && ep <= maxEpoch) {
                     removed.add(env)
-                } else {
-                    kept.add(env)
+                    iterator.remove()
                 }
             }
             if (removed.isNotEmpty()) {
-                slot.controls.clear()
-                slot.controls.addAll(kept)
                 slot.notifyControls()
             }
             removed
@@ -584,94 +427,105 @@ public class InMemoryTurnStore(
             agents[agentId]?.controls?.isNotEmpty() == true
         }
 
-    public override suspend fun publishCommandReply(commandId: String, reply: TurnControlReply) {
-        if (commandId.isBlank()) {
-            checkNotClosed()
-            return
-        }
+    public override suspend fun claimExpiredWatchdog(limit: Int): List<WatchdogEntry> =
         mutex.withLock {
             checkNotClosed()
-            pruneExpiredRepliesLocked()
-            replies[commandId] = StoredReply(reply = reply, expiresAtMs = nowMs() + replyTtlMs)
-            val waiters = replyWaiters.remove(commandId)
-            waiters?.forEach { it.complete(reply) }
-        }
-    }
-
-    public override suspend fun awaitCommandReply(commandId: String, timeoutMs: Long): TurnControlReply? {
-        if (commandId.isBlank()) {
-            checkNotClosed()
-            return null
-        }
-        val deferred: CompletableDeferred<TurnControlReply> = mutex.withLock {
-            checkNotClosed()
-            pruneExpiredRepliesLocked()
-            replies[commandId]?.let { return it.reply }
-            if (timeoutMs <= 0L) return null
-            val waiter = CompletableDeferred<TurnControlReply>()
-            replyWaiters.getOrPut(commandId) { mutableListOf() }.add(waiter)
-            waiter
-        }
-        return try {
-            withTimeoutOrNull(timeoutMs) {
-                deferred.await()
-            }
-        } finally {
-            mutex.withLock {
-                replyWaiters[commandId]?.let { list ->
-                    list.remove(deferred)
-                    if (list.isEmpty()) {
-                        replyWaiters.remove(commandId)
-                    }
-                }
-            }
-        }
-    }
-
-    public override suspend fun claimExpiredWatchdog(limit: Int): List<WatchdogEntry> {
-        val effectiveLimit = if (limit <= 0) 64 else limit
-        return mutex.withLock {
-            checkNotClosed()
+            val effectiveLimit = if (limit <= 0) 64 else limit
             val now = nowMs()
-            val claimUntilMs = now + claimTtlMs
-            val expired = watchdog.entries
+            val claimUntil = now + claimTtlMs
+            val expiredIds = watchdog.entries
                 .asSequence()
                 .filter { it.value <= now }
-                .sortedWith(compareBy<Map.Entry<AgentId, Long>>({ it.value }, { it.key.value }))
+                .sortedBy { it.value }
                 .take(effectiveLimit)
                 .map { it.key }
                 .toList()
-
-            val result = mutableListOf<WatchdogEntry>()
-            for (agentId in expired) {
-                watchdog[agentId] = claimUntilMs
+            var anyEvicted = false
+            val claimed = ArrayList<WatchdogEntry>(expiredIds.size)
+            for (agentId in expiredIds) {
+                watchdog[agentId] = claimUntil
                 val slot = agents[agentId]
-                if (slot != null) {
-                    slot.closeActiveStream()
-                    if (slot.activeTurn != null) {
-                        slot.activeTurn = null
-                        slot.notifyTurnState(TurnState.NotActive)
-                    }
+                if (slot?.activeTurn != null) {
+                    slot.activeTurn = null
+                    slot.notifyTurnState(null)
+                    anyEvicted = true
                 }
-                result.add(WatchdogEntry(agentId = agentId, expectedDeadlineMs = claimUntilMs))
+                claimed.add(WatchdogEntry(agentId = agentId, expectedDeadlineMs = claimUntil))
             }
-            result
+            if (anyEvicted) {
+                notifyActiveAgentsLocked()
+            }
+            claimed
         }
-    }
 
     public override suspend fun removeWatchdogIfClaimed(entry: WatchdogEntry): Boolean =
         mutex.withLock {
             checkNotClosed()
-            if (agents[entry.agentId]?.activeTurn != null) {
-                return@withLock false
-            }
-            val currentDeadline = watchdog[entry.agentId] ?: return@withLock false
-            if (currentDeadline != entry.expectedDeadlineMs) {
-                return@withLock false
-            }
+            val slot = agents[entry.agentId]
+            if (slot?.activeTurn != null) return@withLock false
+            if (slot?.controls?.isNotEmpty() == true) return@withLock false
+            val currentScore = watchdog[entry.agentId] ?: return@withLock false
+            if (currentScore != entry.expectedDeadlineMs) return@withLock false
             watchdog.remove(entry.agentId)
             true
         }
+
+    public override suspend fun enqueueScheduleTriggerIfNotRecorded(
+        agentId: AgentId,
+        receiptKey: String,
+        control: TurnControl.Steer,
+    ): Boolean {
+        require(receiptKey.isNotBlank()) { "receiptKey must not be blank." }
+        validateControl(control)
+        val raw = encodeControl(control)
+        val enqueued = mutex.withLock {
+            checkNotClosed()
+            val slot = slotFor(agentId)
+            if (!slot.scheduleReceipts.add(receiptKey)) return@withLock false
+            if (slot.controls.none { it.control.commandId == control.commandId }) {
+                slot.controls.add(TurnControlEnvelope(raw = raw, control = control))
+                slot.notifyControls()
+            }
+            if (slot.activeTurn == null && agentId !in watchdog) {
+                watchdog[agentId] = nowMs() + claimTtlMs
+            }
+            true
+        }
+        if (enqueued) {
+            onWakeup?.invoke(agentId)
+        }
+        return enqueued
+    }
+
+    public override suspend fun clearScheduleTriggerReceipt(
+        agentId: AgentId,
+        receiptKey: String,
+    ) {
+        mutex.withLock {
+            checkNotClosed()
+            agents[agentId]?.scheduleReceipts?.remove(receiptKey)
+        }
+    }
+
+    public override suspend fun deleteAgentState(agentId: AgentId) {
+        mutex.withLock {
+            checkNotClosed()
+            watchdog.remove(agentId)
+            val slot = agents[agentId] ?: return@withLock
+            val hadActive = slot.activeTurn != null
+            val hadControls = slot.controls.isNotEmpty()
+            slot.activeTurn = null
+            slot.controls.clear()
+            slot.scheduleReceipts.clear()
+            if (hadActive) {
+                slot.notifyTurnState(null)
+                notifyActiveAgentsLocked()
+            }
+            if (hadControls) {
+                slot.notifyControls()
+            }
+        }
+    }
 
     public override fun close() {
         if (closed) return
@@ -679,58 +533,11 @@ public class InMemoryTurnStore(
         for (slot in agents.values) {
             slot.closeAllSubscribers()
         }
-        for (waiters in replyWaiters.values) {
-            for (waiter in waiters) {
-                waiter.cancel()
-            }
+        agents.clear()
+        watchdog.clear()
+        for (ch in activeAgentsSubscribers) {
+            ch.close()
         }
-        replyWaiters.clear()
-    }
-
-    private fun pruneExpiredRepliesLocked() {
-        val now = nowMs()
-        val iterator = replies.entries.iterator()
-        while (iterator.hasNext()) {
-            if (iterator.next().value.expiresAtMs <= now) {
-                iterator.remove()
-            }
-        }
-    }
-}
-
-private fun computeInterruptState(
-    current: TurnState,
-    interruptMode: TurnControlInterruptMode,
-): TurnState? = when (interruptMode) {
-    TurnControlInterruptMode.None -> null
-    TurnControlInterruptMode.Steer -> when (current) {
-        is TurnState.RequestLlm.Streaming -> TurnState.RequestLlm.Steered(
-            epoch = current.epoch,
-            latestIndex = current.latestIndex,
-        )
-        else -> null
-    }
-    TurnControlInterruptMode.Cancel -> when (current) {
-        is TurnState.RequestLlm.Streaming -> TurnState.RequestLlm.Cancelling(
-            epoch = current.epoch,
-            latestIndex = current.latestIndex,
-        )
-        is TurnState.RequestLlm.Steered -> TurnState.RequestLlm.Cancelling(
-            epoch = current.epoch,
-            latestIndex = current.latestIndex,
-        )
-        is TurnState.ExecuteTool.Dispatched -> TurnState.ExecuteTool.Cancelling(
-            epoch = current.epoch,
-            latestIndex = current.latestIndex,
-        )
-        is TurnState.ExecuteTool.Executing -> TurnState.ExecuteTool.Cancelling(
-            epoch = current.epoch,
-            latestIndex = current.latestIndex,
-        )
-        is TurnState.Compacting.Running -> TurnState.Compacting.Cancelling(
-            epoch = current.epoch,
-            latestIndex = current.latestIndex,
-        )
-        else -> null
+        activeAgentsSubscribers.clear()
     }
 }

@@ -24,7 +24,7 @@ class EnvironmentHandshakeAndRoleTest {
         displayName = displayName,
         osPlatform = OsPlatform.Macos,
         hostname = hostname,
-        capabilities = EnvironmentCapabilities(setOf(EnvironmentCapability.Shell, EnvironmentCapability.Filesystem)),
+        capabilities = EnvironmentCapabilities(),
     )
 
     private fun sampleAgentToken(
@@ -153,33 +153,30 @@ class EnvironmentHandshakeAndRoleTest {
     }
 
     @Test
-    fun frontendRoleValidationSeparatesFrontendAgentAndAgentCliTokens() {
-        val frontendToken = AuthenticatedTokenContext(
-            tokenId = "tok-fe",
-            role = TokenRole.FrontendClient,
-            boundEnvironmentId = null,
+    fun normalizedBackendEndpointAndUpgradeClassifierHandlePrefixesAndStatuses() {
+        val publicEndpoint = parseNormalizedBackendEndpoint("HTTPS://Example.COM:443/kodex/")
+        val agentEndpoint = parseNormalizedBackendEndpoint(
+            "wss://example.com/kodex/agent/v1/connect",
+            stripAgentConnectSuffix = true,
         )
-        val agentToken = AuthenticatedTokenContext(
-            tokenId = "tok-agent",
-            role = TokenRole.EnvironmentAgent,
-            boundEnvironmentId = envId,
+        assertEquals(publicEndpoint, agentEndpoint)
+        assertEquals("https://example.com", publicEndpoint.origin)
+        assertEquals("/kodex", publicEndpoint.basePath)
+        assertEquals("https://example.com/kodex", publicEndpoint.httpBaseUrl)
+        assertEquals("wss://example.com/kodex/rpc/v1", publicEndpoint.wsUrl("/rpc/v1"))
+
+        assertEquals(HttpUpgradeRejection.Unauthorized, classifyHttpUpgradeStatus(401))
+        assertEquals(HttpUpgradeRejection.Forbidden, classifyHttpUpgradeStatus(403))
+        assertEquals(HttpUpgradeRejection.UpgradeRequired, classifyHttpUpgradeStatus(426))
+        assertEquals(null, classifyHttpUpgradeStatus(503))
+
+        assertEquals(
+            HttpUpgradeRejection.UpgradeRequired,
+            classifyHttpUpgradeFailure(IllegalStateException("Handshake failed: received 426 Upgrade Required")),
         )
-        val agentCliToken = AuthenticatedTokenContext(
-            tokenId = "tok-cli",
-            role = TokenRole.AgentCli,
-            boundEnvironmentId = envId,
+        assertEquals(
+            HttpUpgradeRejection.Unauthorized,
+            classifyHttpUpgradeFailure(RuntimeException("outer", IllegalStateException("HTTP status 401"))),
         )
-
-        assertTrue(validateFrontendRole(frontendToken, allowAgentSql = false))
-        assertTrue(validateFrontendRole(frontendToken, allowAgentSql = true))
-
-        assertFalse(validateFrontendRole(agentToken, allowAgentSql = false))
-        assertFalse(validateFrontendRole(agentToken, allowAgentSql = true))
-
-        assertFalse(validateFrontendRole(agentCliToken, allowAgentSql = false))
-        assertTrue(validateFrontendRole(agentCliToken, allowAgentSql = true))
-
-        assertFalse(validateFrontendRole(frontendToken.copy(revoked = true), allowAgentSql = false))
-        assertFalse(validateFrontendRole(agentCliToken.copy(revoked = true), allowAgentSql = true))
     }
 }

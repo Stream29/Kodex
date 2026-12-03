@@ -20,17 +20,6 @@ public actual fun normalizePathForPlatform(path: String, platform: OsPlatform): 
     }
 }
 
-public actual fun arePathsEquivalent(left: EnvironmentPath, right: EnvironmentPath): Boolean {
-    if (left.environmentId != right.environmentId) return false
-    if (left.platform != right.platform) return false
-    val normalizedLeft = normalizePathForPlatform(left.path, left.platform)
-    val normalizedRight = normalizePathForPlatform(right.path, right.platform)
-    return when (left.platform) {
-        OsPlatform.Windows -> normalizedLeft.equals(normalizedRight, ignoreCase = true)
-        OsPlatform.Linux, OsPlatform.Macos -> normalizedLeft == normalizedRight
-    }
-}
-
 public actual fun validateRemoteBackendUrl(url: String, allowInsecureLoopback: Boolean): Unit {
     require(url.isNotBlank()) { "Remote backend URL must not be blank" }
     require(url.none { ch -> ch.isWhitespace() || ch.code < 0x20 || ch.code == 0x7F }) {
@@ -182,4 +171,116 @@ private fun rejectSecretKeyValuePairs(encoded: String, location: String) {
             "Remote backend URL must not carry credentials in $location parameter '$rawKey'"
         }
     }
+}
+
+public actual fun parseNormalizedBackendEndpoint(
+    rawUrl: String,
+    stripAgentConnectSuffix: Boolean,
+): NormalizedBackendEndpoint {
+    val trimmed = rawUrl.trim()
+    require(trimmed.isNotEmpty()) { "Backend URL must not be blank." }
+    require(trimmed.none { ch -> ch <= ' ' || ch == '?' || ch == '#' || ch == '@' || ch == '\\' || ch.code == 0x7F }) {
+        "Backend URL must not contain query, fragment, credentials, or whitespace."
+    }
+    val schemeIndex = trimmed.indexOf("://")
+    require(schemeIndex > 0) { "Backend URL must include an explicit scheme (https:// or http://)." }
+    val rawScheme = trimmed.substring(0, schemeIndex).lowercase()
+    val scheme = when (rawScheme) {
+        "https", "wss" -> "https"
+        "http", "ws" -> "http"
+        else -> throw IllegalArgumentException("Unsupported backend URL scheme '$rawScheme'.")
+    }
+    val remainder = trimmed.substring(schemeIndex + 3)
+    require(remainder.isNotEmpty()) { "Backend URL host is empty." }
+    val slashIndex = remainder.indexOf('/')
+    val authority = if (slashIndex >= 0) remainder.substring(0, slashIndex) else remainder
+    val rawPath = if (slashIndex >= 0) remainder.substring(slashIndex) else ""
+    require(authority.isNotEmpty()) { "Backend URL host is empty." }
+
+    val defaultPort = if (scheme == "https") 443 else 80
+    val (host, port) = if (authority.startsWith("[")) {
+        val closeIdx = authority.indexOf(']')
+        require(closeIdx > 1) { "Invalid IPv6 host literal in backend URL authority '$authority'." }
+        val parsedHost = authority.substring(0, closeIdx + 1).lowercase()
+        val trailing = authority.substring(closeIdx + 1)
+        val parsedPort = when {
+            trailing.isEmpty() -> defaultPort
+            trailing.startsWith(":") -> {
+                val p = trailing.substring(1).toIntOrNull()
+                require(p != null && p in 1..65535) { "Invalid backend URL port." }
+                p
+            }
+            else -> throw IllegalArgumentException("Invalid IPv6 authority '$authority'.")
+        }
+        parsedHost to parsedPort
+    } else {
+        val colonIdx = authority.indexOf(':')
+        if (colonIdx < 0) {
+            authority.lowercase() to defaultPort
+        } else {
+            require(authority.indexOf(':', colonIdx + 1) < 0) { "Invalid backend URL authority '$authority'." }
+            val parsedHost = authority.substring(0, colonIdx).lowercase()
+            require(parsedHost.isNotEmpty()) { "Backend URL host is empty." }
+            val portText = authority.substring(colonIdx + 1)
+            val parsedPort = portText.toIntOrNull()
+            require(parsedPort != null && parsedPort in 1..65535 && portText == parsedPort.toString()) {
+                "Invalid backend URL port '$portText'."
+            }
+            parsedHost to parsedPort
+        }
+    }
+
+    var basePath = rawPath.trimEnd('/')
+    if (stripAgentConnectSuffix && basePath.endsWith(AgentConnectWebSocketPath)) {
+        basePath = basePath.removeSuffix(AgentConnectWebSocketPath).trimEnd('/')
+    }
+    return NormalizedBackendEndpoint(
+        scheme = scheme,
+        host = host,
+        port = port,
+        basePath = basePath,
+    )
+}
+
+public actual fun classifyHttpUpgradeStatus(statusCode: Int): HttpUpgradeRejection? = when (statusCode) {
+    401 -> HttpUpgradeRejection.Unauthorized
+    403 -> HttpUpgradeRejection.Forbidden
+    426 -> HttpUpgradeRejection.UpgradeRequired
+    else -> null
+}
+
+public actual fun classifyHttpUpgradeFailure(
+    failure: Throwable,
+    statusCodeExtractor: (Throwable) -> Int?,
+): HttpUpgradeRejection? {
+    var current: Throwable? = failure
+    while (current != null) {
+        statusCodeExtractor(current)?.let(::classifyHttpUpgradeStatus)?.let { return it }
+        val text = current.message.orEmpty()
+        when {
+            "426" in text && (
+                "Upgrade Required" in text ||
+                    "status 426" in text ||
+                    "code 426" in text ||
+                    "received 426" in text ||
+                    "was 426" in text
+                ) -> return HttpUpgradeRejection.UpgradeRequired
+            "401" in text && (
+                "Unauthorized" in text ||
+                    "status 401" in text ||
+                    "code 401" in text ||
+                    "received 401" in text ||
+                    "was 401" in text
+                ) -> return HttpUpgradeRejection.Unauthorized
+            "403" in text && (
+                "Forbidden" in text ||
+                    "status 403" in text ||
+                    "code 403" in text ||
+                    "received 403" in text ||
+                    "was 403" in text
+                ) -> return HttpUpgradeRejection.Forbidden
+        }
+        current = current.cause?.takeIf { it !== current }
+    }
+    return null
 }

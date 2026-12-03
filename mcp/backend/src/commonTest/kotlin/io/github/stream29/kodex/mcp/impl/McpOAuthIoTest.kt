@@ -7,7 +7,7 @@ import io.github.stream29.kodex.mcp.contract.McpOAuthConfiguration
 import io.github.stream29.kodex.mcp.contract.McpSecret
 import io.github.stream29.kodex.mcp.contract.McpServerConfiguration
 import io.github.stream29.kodex.mcp.streamablehttp.McpStreamableHttpClient
-import io.github.stream29.kodex.utils.oauthloopback.pkceS256CodeChallenge
+import io.github.stream29.kodex.mcp.pkceS256CodeChallenge
 import io.ktor.client.request.get
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders

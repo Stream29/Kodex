@@ -3,7 +3,6 @@
 package io.github.stream29.kodex.app.cloudbackend
 
 import io.github.stream29.kodex.agenteventbus.AgentEventBus
-import io.github.stream29.kodex.agenteventbus.AgentNotificationSignal
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRepository
 import io.github.stream29.kodex.agentschedule.postgres.PostgresScheduleRepository
 import io.github.stream29.kodex.agentsession.contract.KodexAgentDependencies
@@ -22,14 +21,12 @@ import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.rpc.models.DirectoryListResult
 import io.github.stream29.kodex.rpc.models.DirectoryQuery
 import io.github.stream29.kodex.rpc.models.DirectoryValidationResult
-import io.github.stream29.kodex.rpc.models.Notification
 import io.github.stream29.kodex.rpc.server.BackendAgentSqlService
 import io.github.stream29.kodex.rpc.server.BackendPersistence
 import io.github.stream29.kodex.rpc.server.BackendSessionGroupPage
 import io.github.stream29.kodex.rpc.server.BackendSessionGroupSummary
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 import io.github.stream29.kodex.utils.coroutines.cancelAndJoin
-import io.github.stream29.kodex.utils.mq.MqBroker
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
@@ -43,31 +40,31 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
-/** Creates a PostgreSQL-backed [BackendPersistence] borrowing caller-owned [database] and [broker]. */
+/** Creates a PostgreSQL-backed [BackendPersistence] borrowing caller-owned [database]. */
 public suspend fun createPostgresBackendPersistence(
     owner: CoroutineScope,
     database: PostgresDatabase,
     dependencies: KodexAgentDependencies,
-    broker: MqBroker,
     checkAdmission: () -> Unit = {},
     environmentId: String = DefaultSessionEnvironmentId,
     dispatcher: CoroutineDispatcher = database.ioDispatcher,
     environmentHub: EnvironmentConnectionHub? = null,
+    environmentBridge: CloudEnvironmentRuntimeBridge? = null,
 ): BackendPersistence {
     val persistenceScope = CoroutineScope(owner.coroutineContext.minusKey(Job) + SupervisorJob())
-    val environmentBridge = CloudEnvironmentRuntimeBridge(
-        database = database,
-        defaultEnvironmentId = environmentId,
+    val activeBridge = environmentBridge ?: CloudEnvironmentRuntimeBridge(
         dispatcher = dispatcher,
         initialHub = environmentHub,
     )
-    val effectiveDependencies = environmentBridge.wrapDependencies(dependencies)
+    if (environmentHub != null && environmentBridge != null) {
+        activeBridge.attachHub(environmentHub)
+    }
+    val effectiveDependencies = activeBridge.wrapDependencies(dependencies)
     lateinit var schedules: PostgresScheduleRepository
     val sessions = try {
         persistenceScope.PostgresKodexSessionRepository(
             database = database,
             dependencies = effectiveDependencies,
-            broker = broker,
             environmentId = environmentId,
             dispatcher = dispatcher,
             onDeleteInTransaction = { tx, rootAgentId ->
@@ -81,7 +78,6 @@ public suspend fun createPostgresBackendPersistence(
     try {
         schedules = persistenceScope.PostgresScheduleRepository(
             database = database,
-            broker = broker,
             dispatcher = dispatcher,
             requireAccess = {
                 persistenceScope.ensureActive()
@@ -95,17 +91,15 @@ public suspend fun createPostgresBackendPersistence(
         }
         throw failure
     }
-    CloudEnvironmentBridgeRegistry.register(sessions, environmentBridge)
     return PostgresBackendPersistence(
         persistenceScope = persistenceScope,
         database = database,
         dependencies = effectiveDependencies,
-        broker = broker,
         sessions = sessions,
         schedules = schedules,
         checkAdmission = checkAdmission,
         dispatcher = dispatcher,
-        environmentBridge = environmentBridge,
+        environmentBridge = activeBridge,
     )
 }
 
@@ -113,7 +107,6 @@ internal class PostgresBackendPersistence(
     private val persistenceScope: CoroutineScope,
     private val database: PostgresDatabase,
     private val dependencies: KodexAgentDependencies,
-    private val broker: MqBroker,
     private val sessions: PostgresKodexSessionRepository,
     private val schedules: PostgresScheduleRepository,
     private val checkAdmission: () -> Unit,
@@ -172,7 +165,6 @@ internal class PostgresBackendPersistence(
         return sessions.listSessionGroups().map { group ->
             BackendSessionGroupSummary(
                 cwd = group.cwd,
-                groupNonce = group.groupNonce,
                 latestUpdatedAt = group.latestUpdatedAt,
                 hasRunning = group.hasRunning,
                 hasUnarchived = group.hasUnarchived,
@@ -190,7 +182,6 @@ internal class PostgresBackendPersistence(
         ensureAdmission()
         val page = sessions.listSessionsInGroup(cwd, includeArchived, limit, environmentId)
         return BackendSessionGroupPage(
-            groupNonce = page.groupNonce,
             entries = page.entries,
             hiddenCount = page.hiddenCount,
             environmentId = environmentId,
@@ -210,51 +201,9 @@ internal class PostgresBackendPersistence(
         return environmentBridge.revokeEnvironment(environmentId)
     }
 
-    override suspend fun projectNotification(signal: AgentNotificationSignal): Notification? =
-        projectCloudNotification(database, dispatcher, { stopping }, signal)
-
     override suspend fun readAgentFrontier(agentId: AgentId): StorageFrontier? {
         ensureAdmission()
         return readCloudAgentFrontier(database, dispatcher, agentId)
-    }
-
-    override suspend fun answerAskUserDirect(
-        agentId: AgentId,
-        askId: AskId,
-        response: RequestUserInputResponse,
-    ): Pair<AskUserEntry, StorageFrontier>? {
-        ensureAdmission()
-        return answerCloudAskUserDirect(
-            storageFactory = { openDirectCloudStorage(database, agentId, dispatcher, broker, ::ensureAdmission) },
-            askId = askId,
-            response = response,
-            clock = dependencies.clock,
-        )
-    }
-
-    override suspend fun revertHistoryDirect(
-        agentId: AgentId,
-        untilExclusive: Int,
-        expectedCacheNonce: Long,
-    ): Long? {
-        ensureAdmission()
-        return revertCloudHistoryDirect(
-            storageFactory = { openDirectCloudStorage(database, agentId, dispatcher, broker, ::ensureAdmission) },
-            untilExclusive = untilExclusive,
-            expectedCacheNonce = expectedCacheNonce,
-        )
-    }
-
-    override suspend fun clearPendingDirect(agentId: AgentId): Int? {
-        ensureAdmission()
-        return clearPendingCallsInPostgres(
-            database = database,
-            agentId = agentId,
-            reason = "user interrupt",
-            clock = dependencies.clock,
-            dispatcher = dispatcher,
-            storageFactory = { openDirectCloudStorage(database, agentId, dispatcher, broker, ::ensureAdmission) },
-        )
     }
 
     override suspend fun validateEnvironmentDirectory(
@@ -278,7 +227,6 @@ internal class PostgresBackendPersistence(
             scope = persistenceScope,
             schedules = schedules,
             sessions = sessions,
-            eventBus = eventBus,
             clock = dependencies.clock,
             isStopping = { stopping },
             ensureOpen = ::ensureOpen,
@@ -340,7 +288,6 @@ internal class PostgresBackendPersistence(
                 runStep { schedJob?.join() }
                 runStep { awaitJob?.join() }
                 runStep { sessions.closeAndJoin() }
-                runStep { CloudEnvironmentBridgeRegistry.unregister(sessions) }
                 runStep { persistenceScope.cancelAndJoin() }
                 firstError?.let { throw it }
                 Unit

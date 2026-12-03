@@ -191,7 +191,7 @@ internal open class NavigationApplication(tabs: List<AgentTabViewModel>) : Appli
         newSessionIntents++
         navigation.value = navigation.value.copy(selection = ApplicationTabSelection.NewSession)
     }
-    override suspend fun selectNewSessionInDirectory(cwd: Path): Unit = unused()
+    override suspend fun selectNewSessionInDirectory(cwd: String): Unit = unused()
     override fun close() { closeCount++ }
     override suspend fun openSession(rootAgentId: AgentId): PersistedSessionViewModel = unused()
     override suspend fun openAgent(agentId: AgentId): AgentTabViewModel = unused()

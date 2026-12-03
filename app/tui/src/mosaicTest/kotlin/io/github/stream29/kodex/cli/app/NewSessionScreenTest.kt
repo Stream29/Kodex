@@ -242,7 +242,7 @@ val newSessionScreenTest by testSuite {
         try {
             val draft = fixture.newSession()
             draft.composer.update("not submitted", 4)
-            val cwd = Path(fixture.rpc.root, "retained-cwd")
+            val cwd = Path(fixture.rpc.root, "retained-cwd").toString()
             draft.updateWorkingDirectory(cwd)
             draft.settings.first { it.cwd == cwd }
             var visible by mutableStateOf(true)
@@ -459,7 +459,7 @@ val newSessionScreenTest by testSuite {
             val draft = fixture.newSession()
             val composer = draft.composer
             val initialCwd = draft.settings.value.cwd
-            draft.updateWorkingDirectory(Path(fixture.rpc.root, "submitted-cwd"))
+            draft.updateWorkingDirectory(Path(fixture.rpc.root, "submitted-cwd").toString())
             val revision = composer.update("first")
             var visible by mutableStateOf(true)
             runMosaicTest {

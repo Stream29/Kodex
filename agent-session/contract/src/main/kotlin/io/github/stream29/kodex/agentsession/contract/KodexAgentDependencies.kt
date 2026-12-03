@@ -1,6 +1,7 @@
 package io.github.stream29.kodex.agentsession.contract
 
 import io.github.stream29.kodex.agentcontext.contract.AgentContextSettings
+import io.github.stream29.kodex.agentcontext.contract.AgentContextSourceSettings
 import io.github.stream29.kodex.agentcontext.contract.RemoteContextDocument
 import io.github.stream29.kodex.agentstate.contract.KodexAgentState
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
@@ -28,8 +29,9 @@ public class KodexAgentDependencies(
     public val shellSettings: StateFlow<ShellSettings>,
     public val clock: Clock = Clock.System,
     public val turnStore: TurnStore? = null,
-    public val toolSetFactory: ((state: KodexAgentState, dependencies: KodexAgentDependencies, invocationId: String) -> Pair<List<Tool>, UnifiedExecClient>?)? = null,
-    public val remoteContextProvider: (suspend (agentId: AgentId, cwd: Path) -> List<RemoteContextDocument>?)? = null,
+    public val toolSetFactory: ((state: KodexAgentState, dependencies: KodexAgentDependencies, invocationId: String, environmentId: String) -> Pair<List<Tool>, UnifiedExecClient>?)? = null,
+    public val remoteContextProvider: (suspend (agentId: AgentId, environmentId: String, cwd: String, sources: AgentContextSourceSettings) -> List<RemoteContextDocument>?)? = null,
+    public val localExecEnvironmentProvider: (suspend (agentId: AgentId, invocationId: String) -> Map<String, String>)? = null,
 ) : AutoCloseable {
     /**
      * Stops higher-level consumers before closing the OpenAI client they use.

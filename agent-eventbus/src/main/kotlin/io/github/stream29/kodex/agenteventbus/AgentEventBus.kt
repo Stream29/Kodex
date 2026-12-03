@@ -11,24 +11,19 @@ import io.github.stream29.kodex.agentstorage.contract.ext.AskUserEntryNotFound
 import io.github.stream29.kodex.agentturn.contract.TurnStore
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
-import io.github.stream29.kodex.utils.mq.MqBroker
 
 /**
  * Backend-global event delivery bus enumerating all external wakeup paths into an Agent.
  *
- * When a distributed [TurnStore] is configured, ID-addressed steer submissions enqueue
- * `TurnControl.Steer` into [TurnStore] and publish a `TurnWakeupEvent` on `kodex.turn.wakeups`
- * (a single consolidated RabbitMQ wakeup pipeline). When no external [TurnStore] is wired
- * (single-process / in-memory mode), submissions resolve the target directly via
- * [KodexSessionRepository.openAgent] and invoke the runtime synchronously.
+ * When a distributed [TurnStore] is configured, ID-addressed steer submissions atomically
+ * enqueue `TurnControl.Steer` + arm Watchdog + emit a wakeup into [TurnStore]. When no external
+ * [TurnStore] is wired (single-process / in-memory mode), submissions resolve the target directly
+ * via [KodexSessionRepository.openAgent] and invoke the runtime synchronously.
  *
  * Deadline submissions open only a matching await. Captured-session operations and watched
  * terminal exits stay local.
  */
 public interface AgentEventBus {
-    /** Broker shared by turn wakeups and backend broadcast publishers and subscribers. */
-    public val broker: MqBroker
-
     /**
      * Delivers a user message (`StableUserMessage`) to [agentId].
      *

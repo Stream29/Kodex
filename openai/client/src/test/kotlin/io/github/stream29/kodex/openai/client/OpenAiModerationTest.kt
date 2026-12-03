@@ -17,20 +17,25 @@ import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
+internal suspend fun <T> retryOpenAiStreamingTransport(
+    retry: OpenAiClientRetryConfig,
+    block: suspend () -> T,
+): T = retryOpenAiStreamingTransportWithBudget(retry) { block() }
+
 val openAiModerationTest by testSuite {
     test("only explicit moderation markers and codes are blocked") {
         fun metadata(json: String) = ResponsesStreamEvent.Metadata(metadata = Json.parseToJsonElement(json).jsonObject)
-        assertTrue(metadata("""{"openai_chatgpt_moderation_metadata":{"prompt":{"cyber_security":{"outputs":[{"is_blocked":true,"cyber_trusted_access":false}]}}}}""").isExplicitModerationBlock())
-        assertFalse(metadata("""{"openai_chatgpt_moderation_metadata":{"prompt":{"cyber_security":{"outputs":[{"cyber_trusted_access":false}]}}}}""").isExplicitModerationBlock())
-        assertFalse(metadata("""{"openai_chatgpt_moderation_metadata":{"prompt":{"cyber_security":{"outputs":[{"is_blocked":"true"}]}}}}""").isExplicitModerationBlock())
-        assertFalse(metadata("""{"unrelated":{"is_blocked":true}}""").isExplicitModerationBlock())
-        assertTrue(metadata("""{"openai_chatgpt_moderation_metadata":{"response":{"other_policy":{"outputs":[{"is_blocked":true}]}}}}""").isExplicitModerationBlock())
-        assertFalse(metadata("""{"openai_chatgpt_moderation_metadata":{"prompt":{"other_policy":{"is_blocked":true}}}}""").isExplicitModerationBlock())
-        assertTrue(ResponsesStreamEvent.Failed(FailedResponse(ResponseError(code = "content_policy_violation"))).isExplicitModerationBlock())
-        assertFalse(ResponsesStreamEvent.Failed(FailedResponse(ResponseError(message = "blocked"))).isExplicitModerationBlock())
-        assertTrue(ResponsesStreamEvent.Other(Json.parseToJsonElement("""{"type":"error","code":"content_policy_violation"}""")).isExplicitModerationBlock())
-        assertTrue(ResponsesStreamEvent.Other(Json.parseToJsonElement("""{"type":"error","error":{"code":"content_policy_violation"}}""")).isExplicitModerationBlock())
-        assertFalse(ResponsesStreamEvent.Other(Json.parseToJsonElement("""{"type":"other","code":"content_policy_violation"}""")).isExplicitModerationBlock())
+        assertTrue(metadata("""{"openai_chatgpt_moderation_metadata":{"prompt":{"cyber_security":{"outputs":[{"is_blocked":true,"cyber_trusted_access":false}]}}}}""").explicitModerationReason() != null)
+        assertFalse(metadata("""{"openai_chatgpt_moderation_metadata":{"prompt":{"cyber_security":{"outputs":[{"cyber_trusted_access":false}]}}}}""").explicitModerationReason() != null)
+        assertFalse(metadata("""{"openai_chatgpt_moderation_metadata":{"prompt":{"cyber_security":{"outputs":[{"is_blocked":"true"}]}}}}""").explicitModerationReason() != null)
+        assertFalse(metadata("""{"unrelated":{"is_blocked":true}}""").explicitModerationReason() != null)
+        assertTrue(metadata("""{"openai_chatgpt_moderation_metadata":{"response":{"other_policy":{"outputs":[{"is_blocked":true}]}}}}""").explicitModerationReason() != null)
+        assertFalse(metadata("""{"openai_chatgpt_moderation_metadata":{"prompt":{"other_policy":{"is_blocked":true}}}}""").explicitModerationReason() != null)
+        assertTrue(ResponsesStreamEvent.Failed(FailedResponse(ResponseError(code = "content_policy_violation"))).explicitModerationReason() != null)
+        assertFalse(ResponsesStreamEvent.Failed(FailedResponse(ResponseError(message = "blocked"))).explicitModerationReason() != null)
+        assertTrue(ResponsesStreamEvent.Other(Json.parseToJsonElement("""{"type":"error","code":"content_policy_violation"}""")).explicitModerationReason() != null)
+        assertTrue(ResponsesStreamEvent.Other(Json.parseToJsonElement("""{"type":"error","error":{"code":"content_policy_violation"}}""")).explicitModerationReason() != null)
+        assertFalse(ResponsesStreamEvent.Other(Json.parseToJsonElement("""{"type":"other","code":"content_policy_violation"}""")).explicitModerationReason() != null)
     }
 
     test("blocked compaction stops without retries and does not expose echoed text") {
@@ -103,11 +108,11 @@ val openAiModerationTest by testSuite {
     test("HTTP reasons require exact structured string values") {
         assertEquals(
             OpenAiFailureReason.RateLimitExceeded,
-            """{"error":{"code":"rate_limit_exceeded","message":"Bearer secret"}}""".safeHttpFailureReason(),
+            """{"error":{"code":"rate_limit_exceeded","message":"Bearer secret"}}""".httpFailureDiagnostic()?.reason,
         )
         assertEquals(
             OpenAiFailureReason.ContentPolicyViolation,
-            """{"error":{"code":"server_error","type":"content_policy_violation"}}""".safeHttpFailureReason(),
+            """{"error":{"code":"server_error","type":"content_policy_violation"}}""".httpFailureDiagnostic()?.reason,
         )
         for (body in listOf(
             """{"error":{"code":"rate_limit_exceeded private prompt"}}""",
@@ -116,7 +121,7 @@ val openAiModerationTest by testSuite {
             "{\"error\":{\"code\":\"content_policy_violation\"",
             """{"error":{"message":"content_policy_violation"}}""",
         )) {
-            assertEquals(null, body.safeHttpFailureReason())
+            assertEquals(null, body.httpFailureDiagnostic()?.reason)
         }
     }
 

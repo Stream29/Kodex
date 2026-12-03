@@ -3,28 +3,8 @@ package io.github.stream29.kodex.env.protocol
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
-import kotlin.test.assertFalse
-import kotlin.test.assertNotEquals
-import kotlin.test.assertTrue
 
 class EnvironmentPathAndUrlTest {
-
-    @Test
-    fun identicalPathStringsAcrossTwoEnvironmentsRemainDistinct() {
-        val envA = EnvironmentId("env-a")
-        val envB = EnvironmentId("env-b")
-
-        val keyA = SessionGroupKey(environmentId = envA, cwd = "/home/user/repo")
-        val keyB = SessionGroupKey(environmentId = envB, cwd = "/home/user/repo")
-        assertNotEquals(keyA, keyB)
-
-        val pathA = EnvironmentPath(envA, "/home/user/repo", OsPlatform.Linux)
-        val pathB = EnvironmentPath(envB, "/home/user/repo", OsPlatform.Linux)
-        assertFalse(arePathsEquivalent(pathA, pathB))
-
-        val sameEnvDifferentPlatform = EnvironmentPath(envA, "/home/user/repo", OsPlatform.Macos)
-        assertFalse(arePathsEquivalent(pathA, sameEnvDifferentPlatform))
-    }
 
     @Test
     fun posixNormalizationCollapsesSlashesResolvesDotAndPreservesTildeAndCase() {
@@ -44,30 +24,10 @@ class EnvironmentPathAndUrlTest {
                 normalizePathForPlatform("   ", platform)
             }
         }
-
-        val env = EnvironmentId("env-posix")
-        assertTrue(
-            arePathsEquivalent(
-                EnvironmentPath(env, "/home//user/./Repo/", OsPlatform.Linux),
-                EnvironmentPath(env, "/home/user/Repo", OsPlatform.Linux),
-            ),
-        )
-        assertFalse(
-            arePathsEquivalent(
-                EnvironmentPath(env, "/home/user/Repo", OsPlatform.Linux),
-                EnvironmentPath(env, "/home/user/repo", OsPlatform.Linux),
-            ),
-        )
-        assertFalse(
-            arePathsEquivalent(
-                EnvironmentPath(env, "/Users/Alice/Repo", OsPlatform.Macos),
-                EnvironmentPath(env, "/Users/alice/repo", OsPlatform.Macos),
-            ),
-        )
     }
 
     @Test
-    fun windowsNormalizationHandlesDrivesRootsUncAndCaseInsensitivity() {
+    fun windowsNormalizationHandlesDrivesRootsUncAndInvalidChars() {
         assertEquals("C:\\repo\\sub", normalizePathForPlatform("c:/repo/sub/", OsPlatform.Windows))
         assertEquals("C:\\", normalizePathForPlatform("c:/", OsPlatform.Windows))
         assertEquals("C:\\", normalizePathForPlatform("c:\\\\\\.\\", OsPlatform.Windows))
@@ -83,23 +43,6 @@ class EnvironmentPathAndUrlTest {
         assertFailsWith<IllegalArgumentException> {
             normalizePathForPlatform("C:\\repo\\\u0000bad", OsPlatform.Windows)
         }
-        assertFailsWith<IllegalArgumentException> {
-            EnvironmentPath(EnvironmentId("env-win"), "C:\\bad\u0000path", OsPlatform.Windows)
-        }
-
-        val envWin = EnvironmentId("env-win")
-        assertTrue(
-            arePathsEquivalent(
-                EnvironmentPath(envWin, "c:/Repo/./Sub/", OsPlatform.Windows),
-                EnvironmentPath(envWin, "C:\\repo\\sub", OsPlatform.Windows),
-            ),
-        )
-        assertTrue(
-            arePathsEquivalent(
-                EnvironmentPath(envWin, "//Server/Share/Dir/", OsPlatform.Windows),
-                EnvironmentPath(envWin, "\\\\server\\share\\dir", OsPlatform.Windows),
-            ),
-        )
     }
 
     @Test

@@ -1,12 +1,10 @@
 package io.github.stream29.kodex.rpc.server
 
 import io.github.stream29.kodex.agentcontext.contract.AgentContextSettings
-import io.github.stream29.kodex.agenteventbus.BackendSignalKeys
-import io.github.stream29.kodex.agenteventbus.SignalDelivery
-import io.github.stream29.kodex.agenteventbus.publishSignal
-import io.github.stream29.kodex.agenteventbus.subscribeSignals
 import io.github.stream29.kodex.cli.settings.BackendSettingsStore
 import io.github.stream29.kodex.cli.settings.UnifiedSettingsStore
+import io.github.stream29.kodex.mcp.contract.McpAuthenticationState
+import io.github.stream29.kodex.mcp.contract.McpClientState
 import io.github.stream29.kodex.mcp.contract.McpCodexImportCandidate
 import io.github.stream29.kodex.mcp.contract.McpConfigurationStore
 import io.github.stream29.kodex.mcp.contract.McpManagedServerState
@@ -14,6 +12,7 @@ import io.github.stream29.kodex.mcp.contract.McpOAuthTokenRefresher
 import io.github.stream29.kodex.mcp.contract.McpServerConfiguration
 import io.github.stream29.kodex.mcp.contract.McpService
 import io.github.stream29.kodex.mcp.contract.McpSettings
+import io.github.stream29.kodex.mcp.contract.McpTransportKind
 import io.github.stream29.kodex.mcp.impl.McpManagerImpl
 import io.github.stream29.kodex.mcp.impl.McpOAuthLoginPreparer
 import io.github.stream29.kodex.mcp.impl.McpServiceImpl
@@ -27,21 +26,17 @@ import io.github.stream29.kodex.rpc.models.BackendSettings
 import io.github.stream29.kodex.rpc.models.CliFrontendSettings
 import io.github.stream29.kodex.utils.coroutines.cancelAndJoin
 import io.github.stream29.kodex.utils.coroutines.supervisorChildScope
-import io.github.stream29.kodex.utils.mq.DefaultMqTopicBufferCapacity
-import io.github.stream29.kodex.utils.mq.MqBroker
-import io.github.stream29.kodex.utils.mq.MqHeaders
-import io.github.oshai.kotlinlogging.KotlinLogging
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
-import kotlinx.coroutines.launch
 import kotlinx.io.files.Path
-import kotlin.uuid.Uuid
 
 /**
  * Backend resources for the settings/models/MCP slice of GlobalRpc.
@@ -57,7 +52,6 @@ internal suspend fun <R> withBackendGlobalState(
     authStore: OpenAiAuthStore,
     tokenRefresher: McpOAuthTokenRefresher,
     loginPreparer: McpOAuthLoginPreparer,
-    broker: MqBroker,
     block: suspend CoroutineScope.(BackendGlobalState) -> R,
 ): R = withBackendGlobalState(
     unified = unified,
@@ -67,7 +61,6 @@ internal suspend fun <R> withBackendGlobalState(
     client = client,
     authStore = authStore,
     loginPreparer = loginPreparer,
-    broker = broker,
     serviceFactory = { settings, configurations ->
         McpServiceImpl(settings, configurations, tokenRefresher)
     },
@@ -83,7 +76,6 @@ internal suspend fun <R> withBackendGlobalState(
     authStore: OpenAiAuthStore,
     loginPreparer: McpOAuthLoginPreparer,
     serviceFactory: CoroutineScope.(StateFlow<McpSettings>, McpConfigurationStore) -> McpService,
-    broker: MqBroker,
     block: suspend CoroutineScope.(BackendGlobalState) -> R,
 ): R = coroutineScope {
     val store = unified.backendStore
@@ -93,8 +85,7 @@ internal suspend fun <R> withBackendGlobalState(
     var models: OpenAiModelCatalogStore? = null
     var failure: Throwable? = null
     try {
-        val signals = BackendGlobalSignals(broker)
-        val configurations = BackendMcpConfigurationStore(store, owner, signals)
+        val configurations = BackendMcpConfigurationStore(store, owner)
         val mcpSettings = store.settings.project(owner) { McpSnapshot(it.mcpServers) }
         val context = store.settings.project(owner) {
             ContextSnapshot(agentsHome, kodexHome, codexHome, it)
@@ -106,10 +97,7 @@ internal suspend fun <R> withBackendGlobalState(
             loginPreparer = loginPreparer,
         )
         models = owner.ownedOpenAiModelCatalog(client, authStore)
-        val global = BackendGlobalState(unified, configurations, context, service, manager, models, codexHome, signals)
-        signals.observe(owner, global.models, BackendSignalKeys.GlobalModels)
-        signals.observe(owner, global.mcpServers, BackendSignalKeys.GlobalMcpServers)
-        signals.observeExternalSettings(owner, global::reloadFromBroadcast)
+        val global = BackendGlobalState(unified, configurations, context, service, manager, models, codexHome)
         coroutineScope {
             block(global)
         }
@@ -138,31 +126,51 @@ public class BackendGlobalState internal constructor(
     internal val mcpManager: McpManagerImpl,
     internal val modelCatalog: OpenAiModelCatalogStore,
     private val codexHome: Path,
-    private val signals: BackendGlobalSignals,
 ) {
     internal val store: BackendSettingsStore get() = unified.backendStore
     internal val settings: StateFlow<BackendSettings> get() = store.settings
     internal val models: StateFlow<List<ModelInfo>> get() = modelCatalog.models
     internal val mcpServers: StateFlow<List<McpManagedServerState>> get() = mcpManager.servers
 
+    /** Synchronously projects configured-not-yet-ready servers in the same generation. */
+    internal fun projectedMcpServers(): List<McpManagedServerState> =
+        mergeConfiguredMcpServers(settings.value.mcpServers, mcpServers.value)
+
+    internal val projectedMcpServersFlow: Flow<List<McpManagedServerState>> =
+        combine(settings, mcpServers) { currentSettings, managerStates ->
+            mergeConfiguredMcpServers(currentSettings.mcpServers, managerStates)
+        }.distinctUntilChanged()
+
+    internal suspend fun setMcpServerEnabled(serverName: String, enabled: Boolean): McpManagedServerState {
+        while (true) {
+            val current = settings.value
+            val existing = current.mcpServers[serverName]
+                ?: throw IllegalArgumentException("MCP server '$serverName' is not configured.")
+            if (existing.enabled != enabled) {
+                val updatedConfig = when (existing) {
+                    is McpServerConfiguration.StreamableHttp -> existing.copy(enabled = enabled)
+                    is McpServerConfiguration.Stdio -> existing.copy(enabled = enabled)
+                }
+                val updated = current.copy(mcpServers = current.mcpServers + (serverName to updatedConfig))
+                if (!compareAndSetSettings(current, updated)) {
+                    delay(25)
+                    continue
+                }
+            }
+            return projectedMcpServers().firstOrNull { it.serverName == serverName }
+                ?: throw IllegalArgumentException("MCP server '$serverName' is not configured.")
+        }
+    }
+
     internal suspend fun compareAndSetSettings(expect: BackendSettings, update: BackendSettings): Boolean =
         mcpManager.commitConfigurationChange(expect.mcpServers, update.mcpServers) {
             store.compareAndSet(expect, update) { current, proposed ->
                 validateMcpConfigurationUpdate(current.mcpServers, proposed.mcpServers)
-            }.also { accepted ->
-                if (accepted && expect != update) signals.publish(BackendSignalKeys.GlobalSettingsBackend)
             }
         }
 
     internal suspend fun compareAndSetFrontendSettings(expect: CliFrontendSettings, update: CliFrontendSettings): Boolean =
-        unified.compareAndSetFrontend(expect, update).also { accepted ->
-            if (accepted && expect != update) signals.publish(BackendSignalKeys.GlobalSettingsFrontend)
-        }
-
-    internal fun observeAccountChanges(owner: CoroutineScope, account: BackendAccountState) {
-        signals.observe(owner, account.authentication, BackendSignalKeys.GlobalAuthentication)
-        signals.observe(owner, account.accountUsage, BackendSignalKeys.GlobalAccountUsage)
-    }
+        unified.compareAndSetFrontend(expect, update)
 
     internal suspend fun reconnectMcpServer(name: String): Unit = mcpManager.reconnect(name)
 
@@ -172,11 +180,7 @@ public class BackendGlobalState internal constructor(
      * @throws IllegalStateException if settings changed while the reload candidate was read.
      * @throws Throwable if reading, validation, persistence or MCP coordination fails.
      */
-    public suspend fun reloadSettings(): Unit = reloadSettings(publish = true)
-
-    internal suspend fun reloadFromBroadcast(): Unit = reloadSettings(publish = false)
-
-    private suspend fun reloadSettings(publish: Boolean) {
+    public suspend fun reloadSettings() {
         val expected = unified.current
         val candidate = unified.readCandidate()
         val accepted = mcpManager.commitConfigurationChange(expected.backend.mcpServers, candidate.backend.mcpServers) {
@@ -185,10 +189,6 @@ public class BackendGlobalState internal constructor(
             }
         }
         check(accepted) { "Settings changed during reload; retry the explicit reload." }
-        if (publish) {
-            if (expected.backend != candidate.backend) signals.publish(BackendSignalKeys.GlobalSettingsBackend)
-            if (expected.frontend != candidate.frontend) signals.publish(BackendSignalKeys.GlobalSettingsFrontend)
-        }
     }
 
     internal suspend fun getCodexMcpSettings(): List<McpCodexImportCandidate> =
@@ -199,7 +199,6 @@ public class BackendGlobalState internal constructor(
 internal class BackendMcpConfigurationStore(
     private val store: BackendSettingsStore,
     owner: CoroutineScope,
-    private val signals: BackendGlobalSignals,
 ) : McpConfigurationStore {
     override val configurations: StateFlow<Map<String, McpServerConfiguration>> =
         store.settings.project(owner) { it.mcpServers }
@@ -207,60 +206,13 @@ internal class BackendMcpConfigurationStore(
     override suspend fun update(
         transform: (Map<String, McpServerConfiguration>) -> Map<String, McpServerConfiguration>,
     ): Map<String, McpServerConfiguration> {
-        var changed = false
         val next = store.update { current ->
             val updated = transform(current.mcpServers)
-            changed = updated != current.mcpServers
             current.copy(mcpServers = updated)
         }
-        if (changed) signals.publish(BackendSignalKeys.GlobalSettingsBackend)
         return next.mcpServers
     }
 }
-
-internal class BackendGlobalSignals(private val broker: MqBroker) {
-    @OptIn(kotlin.uuid.ExperimentalUuidApi::class)
-    private val origin = Uuid.random().toString()
-
-    suspend fun publish(key: String) {
-        try {
-            broker.publishSignal(key, mapOf(MqHeaders.OriginId to origin))
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (error: Exception) {
-            GlobalSignalLogger.warn(error) { "Could not publish global invalidation $key." }
-        }
-    }
-
-    fun <T> observe(owner: CoroutineScope, state: StateFlow<T>, key: String) {
-        var previous = state.value
-        owner.launch(start = CoroutineStart.UNDISPATCHED) {
-            state.collect { next ->
-                if (next != previous) {
-                    previous = next
-                    publish(key)
-                }
-            }
-        }
-    }
-
-    fun observeExternalSettings(owner: CoroutineScope, reload: suspend () -> Unit) {
-        owner.launch(start = CoroutineStart.UNDISPATCHED) {
-            broker.subscribeSignals(setOf(BackendSignalKeys.AllGlobalSettings), DefaultMqTopicBufferCapacity).collect { delivery ->
-                if (delivery is SignalDelivery.Signal && delivery.headers[MqHeaders.OriginId] == origin) return@collect
-                try {
-                    reload()
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (error: Exception) {
-                    GlobalSignalLogger.warn(error) { "Could not reload settings after a global invalidation." }
-                }
-            }
-        }
-    }
-}
-
-private val GlobalSignalLogger = KotlinLogging.logger {}
 
 private fun <T, R> StateFlow<T>.project(owner: CoroutineScope, transform: (T) -> R): StateFlow<R> =
     map(transform).stateIn(owner, SharingStarted.Eagerly, transform(value))
@@ -275,4 +227,45 @@ private data class ContextSnapshot(
 ) : AgentContextSettings {
     override val shell get() = settings.shell
     override val sources get() = settings.contextSources
+}
+
+private fun mergeConfiguredMcpServers(
+    configured: Map<String, McpServerConfiguration>,
+    managerStates: List<McpManagedServerState>,
+): List<McpManagedServerState> {
+    if (configured.isEmpty()) return emptyList()
+    val byName = managerStates.associateBy { it.serverName }
+    return configured.entries
+        .sortedBy { it.key }
+        .map { (name, config) ->
+            val existing = byName[name]
+            if (existing != null && existing.enabled == config.enabled) {
+                existing
+            } else {
+                when (config) {
+                    is McpServerConfiguration.StreamableHttp -> McpManagedServerState(
+                        serverName = name,
+                        transport = McpTransportKind.StreamableHttp,
+                        enabled = config.enabled,
+                        authentication = existing?.authentication ?: McpAuthenticationState.NotConfigured,
+                        connection = if (config.enabled) existing?.connection ?: McpClientState.Connecting else null,
+                        toolCount = if (config.enabled) existing?.toolCount ?: 0 else 0,
+                        headerNames = config.headers.keys.distinct().sorted(),
+                        streamableHttpUrl = config.url,
+                    )
+                    is McpServerConfiguration.Stdio -> McpManagedServerState(
+                        serverName = name,
+                        transport = McpTransportKind.Stdio,
+                        enabled = config.enabled,
+                        authentication = McpAuthenticationState.NotConfigured,
+                        connection = if (config.enabled) existing?.connection ?: McpClientState.Connecting else null,
+                        toolCount = if (config.enabled) existing?.toolCount ?: 0 else 0,
+                        environmentNames = config.environment.keys.distinct().sorted(),
+                        stdioCommand = config.command,
+                        stdioArguments = config.args,
+                        stdioWorkingDirectory = config.workingDirectory,
+                    )
+                }
+            }
+        }
 }

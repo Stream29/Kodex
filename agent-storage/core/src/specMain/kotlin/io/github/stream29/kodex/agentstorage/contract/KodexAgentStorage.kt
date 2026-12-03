@@ -37,15 +37,6 @@ public class StorageFrontierMismatchException(
 ) : IllegalStateException(message)
 
 /**
- * An answered [AskUserEntry] present in an agent's latest [AskUserSnapshot] whose corresponding
- * [StableAskUserEvent] has not yet been committed to that agent's timeline.
- */
-public data class UndeliveredAskUserAnswer(
-    public val agentId: AgentId,
-    public val entry: AskUserEntry,
-)
-
-/**
  * Persisted commit history for one agent thread.
  *
  * Exposes atomic index-level and type-filtered query primitives directly over
@@ -71,26 +62,6 @@ public interface KodexAgentStorage {
      */
     public suspend fun currentFrontier(): StorageFrontier =
         StorageFrontier(epoch = cacheNonce(), latestIndex = latestIndex())
-
-    /**
-     * Returns every answered [AskUserEntry] in the latest [AskUserSnapshot] whose `askId` has not
-     * yet been committed as a [StableAskUserEvent] in this agent's commit history.
-     *
-     * Uses [agentId] when backed by a session repository, or `AgentId(0)` for standalone storage
-     * instances without an assigned identifier.
-     */
-    public suspend fun listUndeliveredAskUserAnswers(): List<UndeliveredAskUserAnswer> {
-        val latest = latestIndex()
-        if (latest < 0) return emptyList()
-        val answered = getAskUsersAt(latest).filter { it.answer != null }
-        if (answered.isEmpty()) return emptyList()
-        val deliveredAskIds = getCommitsIn(0..latest, setOf(AgentCommitType.EventAskUser))
-            .mapNotNullTo(HashSet()) { (it.commit as? StableAskUserEvent)?.askId }
-        val ownerAgentId = agentId ?: AgentId(0)
-        return answered
-            .filter { it.askId !in deliveredAskIds }
-            .map { UndeliveredAskUserAnswer(agentId = ownerAgentId, entry = it) }
-    }
 
     /**
      * Returns the number of commits stored in [range] whose type is in [types],

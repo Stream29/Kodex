@@ -126,7 +126,6 @@ private fun GraphicalApplication(
     }
     val rightSide = SessionSidebarSide.Right
     val rightRenderer = rememberComposeSessionSidebarRenderer(
-        showContentMenu = false,
         onShellHoverChanged = { origin, entered -> overlays.hoverChanged(ApplicationOverlayHover.Shell(rightSide, origin), entered) },
         onOpenShellMenu = { overlays.openMenu(ApplicationOverlayMenu.Shell(rightSide, it)) },
         onIndexHoverChanged = { origin, entered -> overlays.hoverChanged(ApplicationOverlayHover.Index(rightSide, origin), entered) },
@@ -149,7 +148,6 @@ private fun GraphicalApplication(
                         viewModel, frame.navigation, frame.tabs, rememberComposeSessionTabBarRenderer(),
                         onOperationFailure, { overlays.openMenu(ApplicationOverlayMenu.Tab(it)) },
                         onBeforeNewOrCatalog = { overlays.clear() },
-                        showSessions = false,
                     )
                 }
                 BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
@@ -205,7 +203,7 @@ private fun GraphicalApplication(
                             val catalog = viewModel.sessionCatalog
                             if (catalog != null) {
                                 val focus = frame.selectedAgent?.let { agent ->
-                                    val cwd = agent.settings.collectAsState().value.cwd.toString()
+                                    val cwd = agent.settings.collectAsState().value.cwd
                                     val envId = agent.environmentId.collectAsState().value
                                     frame.navigation.selectedTab?.let { SessionGroupFocus(cwd, it.agentId, envId) }
                                 }
@@ -215,7 +213,7 @@ private fun GraphicalApplication(
                                         overlays.clear()
                                         val groupCwd = group.cwd
                                         if (groupCwd == null) viewModel.selectNewSessionInEnvironment(group.environmentId)
-                                        else viewModel.selectNewSessionInDirectory(Path(groupCwd), group.environmentId)
+                                        else viewModel.selectNewSessionInDirectory(groupCwd, group.environmentId)
                                     },
                                     onCollapse = { collapsePanel(ToolWindowSide.Left) },
                                     onFailure = onOperationFailure,

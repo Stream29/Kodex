@@ -109,12 +109,15 @@ internal class ClientAgentPathResolver(
                     valid = true,
                     canonicalPath = resolved.logical,
                     error = null,
+                    nearestExistingAncestor = null,
                 )
             } else {
+                val nearestAncestor = findNearestExistingAncestor(resolved.physical)
                 EnvironmentOperationResult.DirectoryValidation(
                     valid = false,
                     canonicalPath = null,
                     error = "Directory does not exist or is not a directory: $rawPath",
+                    nearestExistingAncestor = nearestAncestor,
                 )
             }
         } catch (cancelled: CancellationException) {
@@ -145,6 +148,24 @@ internal class ClientAgentPathResolver(
             parentPath = parentLogicalPath(resolved.logical, osPlatform),
             entries = children,
         )
+    }
+
+    private suspend fun findNearestExistingAncestor(physical: Path): String? {
+        val boundary = virtualRootDirectory?.let { root ->
+            runCatching { fileSystem.resolve(root) }.getOrDefault(root)
+        }
+        var cursor = physical.parent
+        while (cursor != null) {
+            if (fileSystem.metadataOrNull(cursor)?.isDirectory == true) {
+                val resolved = runCatching { fileSystem.resolve(cursor) }.getOrDefault(cursor)
+                return formatPhysicalAsLogical(resolved)
+            }
+            if (boundary != null && cursor == boundary) break
+            val next = cursor.parent
+            if (next == null || next == cursor) break
+            cursor = next
+        }
+        return null
     }
 
     private suspend fun defaultLogicalDirectory(): String {

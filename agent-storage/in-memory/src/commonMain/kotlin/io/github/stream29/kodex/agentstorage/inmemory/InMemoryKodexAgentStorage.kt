@@ -3,19 +3,15 @@
 package io.github.stream29.kodex.agentstorage.inmemory
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAskUserEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
 import io.github.stream29.kodex.agentstorage.contract.MutableObservableKodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.StorageFrontier
 import io.github.stream29.kodex.agentstorage.contract.StorageFrontierMismatchException
-import io.github.stream29.kodex.agentstorage.contract.UndeliveredAskUserAnswer
 import io.github.stream29.kodex.agentstorage.contract.validateCommitBatch
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -89,26 +85,6 @@ public actual class InMemoryKodexAgentStorage private constructor(
 
     public actual override suspend fun currentFrontier(): StorageFrontier = access {
         StorageFrontier(epoch = timeline.nonce.value, latestIndex = tailIndex())
-    }
-
-    public actual override suspend fun listUndeliveredAskUserAnswers(): List<UndeliveredAskUserAnswer> = access {
-        val latestAskSnapshot = rowsByIndex.asReversed().firstNotNullOfOrNull { row ->
-            row.commits.filterIsInstance<AskUserSnapshot>().singleOrNull()
-        } ?: return@access emptyList()
-        val answered = latestAskSnapshot.entries.filter { it.answer != null }
-        if (answered.isEmpty()) return@access emptyList()
-        val deliveredAskIds = HashSet<AskId>()
-        for (row in rowsByIndex) {
-            for (commit in row.commits) {
-                if (commit is StableAskUserEvent) {
-                    deliveredAskIds.add(commit.askId)
-                }
-            }
-        }
-        val ownerAgentId = agentId ?: AgentId(0)
-        answered
-            .filter { it.askId !in deliveredAskIds }
-            .map { UndeliveredAskUserAnswer(agentId = ownerAgentId, entry = it) }
     }
 
     private fun tailIndex(): Int = rowsByIndex.lastOrNull()?.index ?: -1
@@ -235,8 +211,8 @@ public actual class InMemoryKodexAgentStorage private constructor(
             if (!deleted) return@access
             check(timeline.nonce.value < Long.MAX_VALUE) { "Agent storage cache nonce is exhausted." }
             rowsByIndex.subList(start, rowsByIndex.size).clear()
-            timeline.nonce.value++
             timeline.tail.value = tailIndex()
+            timeline.nonce.value++
             val latest = rowsByIndex.asReversed().firstNotNullOfOrNull { row ->
                 row.commits.filterIsInstance<UnstableSnapshot>().singleOrNull()
                     ?.let { IndexedAgentCommit(row.index, it, row.createdAt) }
@@ -263,8 +239,8 @@ public actual class InMemoryKodexAgentStorage private constructor(
                 rowsByIndex.subList(start, rowsByIndex.size).clear()
             }
             val nextEpoch = currentEpoch + 1
-            timeline.nonce.value = nextEpoch
             timeline.tail.value = tailIndex()
+            timeline.nonce.value = nextEpoch
             if (deleted) {
                 val latest = rowsByIndex.asReversed().firstNotNullOfOrNull { row ->
                     row.commits.filterIsInstance<UnstableSnapshot>().singleOrNull()

@@ -28,9 +28,9 @@ import org.jetbrains.exposed.v1.core.eq
 import org.jetbrains.exposed.v1.jdbc.insertReturning
 import org.jetbrains.exposed.v1.jdbc.selectAll
 import io.github.stream29.kodex.agentturn.contract.TurnControl
-import io.github.stream29.kodex.agentturn.contract.TurnControlInterruptMode
-import io.github.stream29.kodex.agentturn.contract.TurnState
+import io.github.stream29.kodex.agentturn.contract.TurnLeaseState
 import io.github.stream29.kodex.agentturn.contract.TurnStore
+import io.github.stream29.kodex.agentturn.core.asTurnWakeupSource
 import io.github.stream29.kodex.agentturn.redis.RedisTurnStore
 import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
 import io.github.stream29.kodex.cli.settings.SessionTitleSettings
@@ -58,11 +58,9 @@ import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputAnswer
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputQuestion
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
-import io.github.stream29.kodex.utils.mq.rabbitmq.RabbitMqBroker
-import io.github.stream29.kodex.utils.mq.rabbitmq.RabbitMqConfig
-import io.github.stream29.kodex.utils.stream.redis.RedisConnectionConfig
-import io.github.stream29.kodex.utils.stream.redis.RedisStreamService
-import io.github.stream29.kodex.utils.stream.redis.SharedRedisClient
+import io.github.stream29.kodex.utils.redis.RedisConnectionConfig
+import io.github.stream29.kodex.utils.redis.RedisTurnWakeups
+import io.github.stream29.kodex.utils.redis.SharedRedisClient
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -97,16 +95,14 @@ import kotlin.time.Duration.Companion.seconds
 
 private const val PG_CONTAINER_505 = "kodex-test-pg-505"
 private const val REDIS_CONTAINER_505 = "kodex-test-redis-505"
-private const val RMQ_CONTAINER_505 = "kodex-test-rmq-505"
 
-private class ManagedThreePieceStack(
+private class ManagedTwoPieceStack(
     val pgHost: String,
     val pgPort: Int,
     val pgDb: String,
     val pgUser: String,
     val pgPassword: String,
     val redisUri: String,
-    val rabbitMqUri: String,
     private val managedContainers: List<String>,
 ) {
     private val shutdownHook: Thread? = if (managedContainers.isNotEmpty()) {
@@ -125,8 +121,8 @@ private class ManagedThreePieceStack(
     }
 
     companion object {
-        fun start(): ManagedThreePieceStack {
-            val allContainers = listOf(PG_CONTAINER_505, REDIS_CONTAINER_505, RMQ_CONTAINER_505)
+        fun start(): ManagedTwoPieceStack {
+            val allContainers = listOf(PG_CONTAINER_505, REDIS_CONTAINER_505)
             removeContainersQuietly(allContainers)
 
             try {
@@ -152,21 +148,14 @@ private class ManagedThreePieceStack(
                 )
                 check(redisRun.exitCode == 0) { "Failed to start Redis 7 container: ${redisRun.output}" }
 
-                // 3. RabbitMQ 4
-                val rmqRun = execCommand(
-                    "docker", "run", "-d",
-                    "--name", RMQ_CONTAINER_505,
-                    "-p", "127.0.0.1:0:5672",
-                    "rabbitmq:4-alpine",
-                )
-                check(rmqRun.exitCode == 0) { "Failed to start RabbitMQ 4 container: ${rmqRun.output}" }
-
                 val pgPort = mappedHostPort(PG_CONTAINER_505, "5432/tcp")
                 val redisPort = mappedHostPort(REDIS_CONTAINER_505, "6379/tcp")
-                val rmqPort = mappedHostPort(RMQ_CONTAINER_505, "5672/tcp")
 
                 waitUntilReady("PostgreSQL 17", maxAttempts = 60, sleepMs = 250L) {
-                    val res = execCommand("docker", "exec", PG_CONTAINER_505, "pg_isready", "-U", "postgres", "-d", "kodex_test")
+                    val res = execCommand(
+                        "docker", "exec", PG_CONTAINER_505,
+                        "psql", "-h", "127.0.0.1", "-U", "postgres", "-d", "kodex_test", "-c", "SELECT 1",
+                    )
                     res.exitCode == 0
                 }
                 waitUntilReady("Redis 7 (AOF)", maxAttempts = 60, sleepMs = 150L) {
@@ -175,28 +164,14 @@ private class ManagedThreePieceStack(
                     val aof = execCommand("docker", "exec", REDIS_CONTAINER_505, "redis-cli", "config", "get", "appendonly")
                     aof.exitCode == 0 && aof.output.lines().any { it.trim().equals("yes", ignoreCase = true) }
                 }
-                val rabbitUri = "amqp://guest:guest@127.0.0.1:$rmqPort/"
-                waitUntilReady("RabbitMQ 4", maxAttempts = 90, sleepMs = 500L) {
-                    val diag = execCommand("docker", "exec", RMQ_CONTAINER_505, "rabbitmq-diagnostics", "-q", "check_port_connectivity")
-                    if (diag.exitCode != 0) return@waitUntilReady false
-                    runCatching {
-                        RabbitMqBroker(RabbitMqConfig(uri = rabbitUri)).use { broker ->
-                            kotlinx.coroutines.runBlocking {
-                                broker.declareQueue("kodex.505.readyz")
-                            }
-                        }
-                        true
-                    }.getOrDefault(false)
-                }
 
-                return ManagedThreePieceStack(
+                return ManagedTwoPieceStack(
                     pgHost = "127.0.0.1",
                     pgPort = pgPort,
                     pgDb = "kodex_test",
                     pgUser = "postgres",
                     pgPassword = "postgres",
                     redisUri = "redis://127.0.0.1:$redisPort",
-                    rabbitMqUri = rabbitUri,
                     managedContainers = allContainers,
                 )
             } catch (e: Throwable) {
@@ -260,7 +235,6 @@ private data class CloudNodeContext(
     val services: BackendServices,
     val handle: CloudBackendHandle,
     val turnStore: TurnStore,
-    val broker: RabbitMqBroker,
 )
 
 private data class DualCloudContext(
@@ -270,7 +244,7 @@ private data class DualCloudContext(
 )
 
 private suspend fun withDualCloudBackend(
-    stack: ManagedThreePieceStack,
+    stack: ManagedTwoPieceStack,
     clientA: () -> OpenAiClient = {
         mockOpenAiClient { listModels { OpenAiResult.Success(ModelsResponse(emptyList())) } }
     },
@@ -290,7 +264,7 @@ private suspend fun withDualCloudBackend(
     val workspaceB = File(tempRoot, "ws-b").apply { mkdirs() }
     val schemaName = "turn_505_${Random.nextLong().toULong().toString(16)}"
     val turnPrefix = "kodex:turn:505:${UUID.randomUUID()}"
-    val streamPrefix = "kodex:stream:505:${UUID.randomUUID()}:"
+    val wakeupStreamKey = "$turnPrefix:wakeups"
 
     val adminConfig = PostgresConfig(
         host = stack.pgHost,
@@ -309,127 +283,122 @@ private suspend fun withDualCloudBackend(
             ensureKodexCloudPostgresSchema(database)
             val tokenStore = PostgresDeviceTokenStore(database)
             val redisCfg = RedisConnectionConfig(uri = stack.redisUri)
-            val rabbitCfg = RabbitMqConfig(uri = stack.rabbitMqUri)
 
             SharedRedisClient.open(redisCfg).use { redisA ->
                 SharedRedisClient.open(redisCfg).use { redisB ->
-                    RedisStreamService(redisA, keyPrefix = streamPrefix).use { streamA ->
-                        RedisStreamService(redisB, keyPrefix = streamPrefix).use { streamB ->
-                            RedisTurnStore(
-                                client = redisA,
-                                keyPrefix = turnPrefix,
-                                leaseTtlMs = turnLeaseTtlMs,
-                                claimTtlMs = turnClaimTtlMs,
-                            ).use { turnStoreA ->
-                                RedisTurnStore(
-                                    client = redisB,
-                                    keyPrefix = turnPrefix,
-                                    leaseTtlMs = turnLeaseTtlMs,
-                                    claimTtlMs = turnClaimTtlMs,
-                                ).use { turnStoreB ->
-                                    RabbitMqBroker(rabbitCfg).use { brokerA ->
-                                        RabbitMqBroker(rabbitCfg).use { brokerB ->
-                                            val oauthA = CloudOAuthCallbackHub()
-                                            val oauthB = CloudOAuthCallbackHub()
-                                            withBackendServicesWithPersistence(
-                                                home = Path(File(tempRoot, "home-a").absolutePath),
-                                                codexHome = Path(File(tempRoot, "codex-a").absolutePath),
-                                                agentsHome = Path(File(tempRoot, "agents-a").absolutePath),
-                                                defaults = defaultBackendSettings().copy(
-                                                    sessionTitle = SessionTitleSettings(enabled = false),
-                                                    newSession = KodexNewSessionSettings(model = OpenAiModelId("test-model")),
-                                                ),
-                                                createLoginClient = { TurnTestLoginClient },
-                                                createClient = { clientA() },
-                                                broker = brokerA,
-                                                streamService = streamA,
+                    RedisTurnStore(
+                        client = redisA,
+                        keyPrefix = turnPrefix,
+                        wakeupStreamKey = wakeupStreamKey,
+                        leaseTtlMs = turnLeaseTtlMs,
+                        claimTtlMs = turnClaimTtlMs,
+                    ).use { turnStoreA ->
+                        RedisTurnStore(
+                            client = redisB,
+                            keyPrefix = turnPrefix,
+                            wakeupStreamKey = wakeupStreamKey,
+                            leaseTtlMs = turnLeaseTtlMs,
+                            claimTtlMs = turnClaimTtlMs,
+                        ).use { turnStoreB ->
+                            RedisTurnWakeups(sharedClient = redisA, streamKey = wakeupStreamKey).use { wakeupsA ->
+                                RedisTurnWakeups(sharedClient = redisB, streamKey = wakeupStreamKey).use { wakeupsB ->
+                                    val oauthA = CloudOAuthCallbackHub()
+                                    val oauthB = CloudOAuthCallbackHub()
+                                    withBackendServicesWithPersistence(
+                                        home = Path(File(tempRoot, "home-a").absolutePath),
+                                        codexHome = Path(File(tempRoot, "codex-a").absolutePath),
+                                        agentsHome = Path(File(tempRoot, "agents-a").absolutePath),
+                                        defaults = defaultBackendSettings().copy(
+                                            sessionTitle = SessionTitleSettings(enabled = false),
+                                            newSession = KodexNewSessionSettings(model = OpenAiModelId("test-model")),
+                                        ),
+                                        createLoginClient = { TurnTestLoginClient },
+                                        createClient = { clientA() },
+                                        turnStore = turnStoreA,
+                                        openOAuthListener = { scope, target, candidates ->
+                                            oauthA.openListener(scope, target, candidates)
+                                        },
+                                        createPersistence = { owner, deps, admission ->
+                                            createPostgresBackendPersistence(
+                                                owner = owner,
+                                                database = database,
+                                                dependencies = deps,
+                                                checkAdmission = admission,
+                                            )
+                                        },
+                                    ) { servicesA ->
+                                        withBackendServicesWithPersistence(
+                                            home = Path(File(tempRoot, "home-b").absolutePath),
+                                            codexHome = Path(File(tempRoot, "codex-b").absolutePath),
+                                            agentsHome = Path(File(tempRoot, "agents-b").absolutePath),
+                                            defaults = defaultBackendSettings().copy(
+                                                sessionTitle = SessionTitleSettings(enabled = false),
+                                                newSession = KodexNewSessionSettings(model = OpenAiModelId("test-model")),
+                                            ),
+                                            createLoginClient = { TurnTestLoginClient },
+                                            createClient = { clientB() },
+                                            turnStore = turnStoreB,
+                                            openOAuthListener = { scope, target, candidates ->
+                                                oauthB.openListener(scope, target, candidates)
+                                            },
+                                            createPersistence = { owner, deps, admission ->
+                                                createPostgresBackendPersistence(
+                                                    owner = owner,
+                                                    database = database,
+                                                    dependencies = deps,
+                                                    checkAdmission = admission,
+                                                )
+                                            },
+                                        ) { servicesB ->
+                                            val cfgA = CloudBackendServerConfig(
+                                                host = "127.0.0.1",
+                                                port = 0,
+                                                insecureHttp = true,
+                                                workingDirectory = workspaceA.absolutePath,
+                                                turnKeyPrefix = turnPrefix,
+                                                turnLeaseTtlMs = turnLeaseTtlMs,
+                                                turnClaimTtlMs = turnClaimTtlMs,
+                                            )
+                                            val cfgB = CloudBackendServerConfig(
+                                                host = "127.0.0.1",
+                                                port = 0,
+                                                insecureHttp = true,
+                                                workingDirectory = workspaceB.absolutePath,
+                                                turnKeyPrefix = turnPrefix,
+                                                turnLeaseTtlMs = turnLeaseTtlMs,
+                                                turnClaimTtlMs = turnClaimTtlMs,
+                                            )
+                                            withCloudBackendServer(
+                                                config = cfgA,
+                                                database = database,
+                                                tokenStore = tokenStore,
+                                                services = servicesA,
+                                                oauthCallbackHub = oauthA,
+                                                checkRedisReady = { true },
                                                 turnStore = turnStoreA,
-                                                createPersistence = { owner, deps, activeBroker, admission ->
-                                                    createPostgresBackendPersistence(
-                                                        owner = owner,
-                                                        database = database,
-                                                        dependencies = deps,
-                                                        broker = activeBroker,
-                                                        checkAdmission = admission,
-                                                    )
-                                                },
-                                            ) { servicesA ->
-                                                withBackendServicesWithPersistence(
-                                                    home = Path(File(tempRoot, "home-b").absolutePath),
-                                                    codexHome = Path(File(tempRoot, "codex-b").absolutePath),
-                                                    agentsHome = Path(File(tempRoot, "agents-b").absolutePath),
-                                                    defaults = defaultBackendSettings().copy(
-                                                        sessionTitle = SessionTitleSettings(enabled = false),
-                                                        newSession = KodexNewSessionSettings(model = OpenAiModelId("test-model")),
-                                                    ),
-                                                    createLoginClient = { TurnTestLoginClient },
-                                                    createClient = { clientB() },
-                                                    broker = brokerB,
-                                                    streamService = streamB,
+                                                turnWakeupSource = wakeupsA.asTurnWakeupSource(),
+                                                enableTurnWakeupWorker = enableWakeupWorkerA,
+                                                enableTurnWatchdog = enableWatchdogA,
+                                            ) { handleA ->
+                                                withCloudBackendServer(
+                                                    config = cfgB,
+                                                    database = database,
+                                                    tokenStore = tokenStore,
+                                                    services = servicesB,
+                                                    oauthCallbackHub = oauthB,
+                                                    checkRedisReady = { true },
                                                     turnStore = turnStoreB,
-                                                    createPersistence = { owner, deps, activeBroker, admission ->
-                                                        createPostgresBackendPersistence(
-                                                            owner = owner,
+                                                    turnWakeupSource = wakeupsB.asTurnWakeupSource(),
+                                                    enableTurnWakeupWorker = enableWakeupWorkerB,
+                                                    enableTurnWatchdog = enableWatchdogB,
+                                                ) { handleB ->
+                                                    block(
+                                                        DualCloudContext(
                                                             database = database,
-                                                            dependencies = deps,
-                                                            broker = activeBroker,
-                                                            checkAdmission = admission,
-                                                        )
-                                                    },
-                                                ) { servicesB ->
-                                                    val cfgA = CloudBackendServerConfig(
-                                                        host = "127.0.0.1",
-                                                        port = 0,
-                                                        insecureHttp = true,
-                                                        workingDirectory = workspaceA.absolutePath,
-                                                        turnKeyPrefix = turnPrefix,
-                                                        turnLeaseTtlMs = turnLeaseTtlMs,
-                                                        turnClaimTtlMs = turnClaimTtlMs,
+                                                            nodeA = CloudNodeContext(servicesA, handleA, turnStoreA),
+                                                            nodeB = CloudNodeContext(servicesB, handleB, turnStoreB),
+                                                        ),
                                                     )
-                                                    val cfgB = CloudBackendServerConfig(
-                                                        host = "127.0.0.1",
-                                                        port = 0,
-                                                        insecureHttp = true,
-                                                        workingDirectory = workspaceB.absolutePath,
-                                                        turnKeyPrefix = turnPrefix,
-                                                        turnLeaseTtlMs = turnLeaseTtlMs,
-                                                        turnClaimTtlMs = turnClaimTtlMs,
-                                                    )
-                                                    withCloudBackendServer(
-                                                        config = cfgA,
-                                                        database = database,
-                                                        tokenStore = tokenStore,
-                                                        services = servicesA,
-                                                        oauthCallbackHub = oauthA,
-                                                        checkRedisReady = { true },
-                                                        checkRabbitMqReady = { true },
-                                                        turnStore = turnStoreA,
-                                                        mqBroker = brokerA,
-                                                        enableTurnWakeupWorker = enableWakeupWorkerA,
-                                                        enableTurnWatchdog = enableWatchdogA,
-                                                    ) { handleA ->
-                                                        withCloudBackendServer(
-                                                            config = cfgB,
-                                                            database = database,
-                                                            tokenStore = tokenStore,
-                                                            services = servicesB,
-                                                            oauthCallbackHub = oauthB,
-                                                            checkRedisReady = { true },
-                                                            checkRabbitMqReady = { true },
-                                                            turnStore = turnStoreB,
-                                                            mqBroker = brokerB,
-                                                            enableTurnWakeupWorker = enableWakeupWorkerB,
-                                                            enableTurnWatchdog = enableWatchdogB,
-                                                        ) { handleB ->
-                                                            block(
-                                                                DualCloudContext(
-                                                                    database = database,
-                                                                    nodeA = CloudNodeContext(servicesA, handleA, turnStoreA, brokerA),
-                                                                    nodeB = CloudNodeContext(servicesB, handleB, turnStoreB, brokerB),
-                                                                ),
-                                                            )
-                                                        }
-                                                    }
                                                 }
                                             }
                                         }
@@ -459,7 +428,7 @@ private suspend fun createInitializedUnopenedRootAgent(
     val agentId = repoA.create()
     val session = repoA.open(agentId)
     session.runtime.modify { storage ->
-        storage.initialize(KodexAgentSettings(model = OpenAiModelId("test-model"), cwd = Path(cwd)))
+        storage.initialize(KodexAgentSettings(model = OpenAiModelId("test-model"), cwd = cwd))
     }
     repoA.closeSession(agentId)
     assertNull(repoA.openSessions.value[agentId], "Node A must not retain a local openSession")
@@ -486,7 +455,7 @@ private fun assistantFinalFlow(text: String) = flow {
 
 val cloudTurnControlEndToEndTest by testSuite(compartment = { TestCompartment.RealTime }) {
     val stackFixture = testFixture {
-        ManagedThreePieceStack.start()
+        ManagedTwoPieceStack.start()
     } closeWith {
         stop()
     }
@@ -544,7 +513,7 @@ val cloudTurnControlEndToEndTest by testSuite(compartment = { TestCompartment.Re
                 assertTrue(ctx.nodeA.services.sessionRepository.getEntry(agentId).running)
                 assertTrue(ctx.nodeA.services.sessionRepository.listEntries().single { it.rootAgentId == agentId }.running)
                 assertTrue(ctx.nodeA.services.global.listSessionGroups().single { it.cwd == "/scenario-1" }.hasRunning)
-                assertIs<TurnState.RequestLlm.Streaming>(ctx.nodeA.turnStore.getTurnState(agentId))
+                assertNotNull(ctx.nodeA.turnStore.getTurnState(agentId))
                 assertEquals(emptyList(), ctx.nodeA.services.runtime.getPendingSteer(agentId))
 
                 // Cross-instance delete() check: seed an active Turn lease on a child subagent and verify Node A refuses deletion.
@@ -557,7 +526,7 @@ val cloudTurnControlEndToEndTest by testSuite(compartment = { TestCompartment.Re
                         AgentId(nextId)
                     }
                 }
-                ctx.nodeB.turnStore.startTurn(childId, "child-turn-b", TurnState.RequestLlm.Streaming(0L, 0))
+                ctx.nodeB.turnStore.startTurn(childId, "child-turn-b")
                 try {
                     assertFailsWith<RunningSubagentsPreventDeletion> {
                         ctx.nodeA.services.sessionRepository.delete(agentId)
@@ -628,8 +597,8 @@ val cloudTurnControlEndToEndTest by testSuite(compartment = { TestCompartment.Re
             ) { ctx ->
                 val agentId = createInitializedUnopenedRootAgent(ctx, cwd = "/scenario-2")
 
-                // Subscribe to Redis TurnState transitions on Node A BEFORE submitting.
-                val observedStates = CopyOnWriteArrayList<TurnState>()
+                // Subscribe to Redis TurnLeaseState transitions on Node A BEFORE submitting.
+                val observedStates = CopyOnWriteArrayList<TurnLeaseState?>()
                 val stateWatcher = launch(start = CoroutineStart.UNDISPATCHED) {
                     ctx.nodeA.turnStore.subscribeTurnState(agentId).collect { state ->
                         observedStates.add(state)
@@ -638,9 +607,9 @@ val cloudTurnControlEndToEndTest by testSuite(compartment = { TestCompartment.Re
                 try {
                     ctx.nodeA.services.runtime.submit(agentId, listOf(ContentItem.InputText("initial prompt")))
                     firstCallStreaming.await()
-                    assertIs<TurnState.RequestLlm.Streaming>(ctx.nodeA.turnStore.getTurnState(agentId))
+                    assertNotNull(ctx.nodeA.turnStore.getTurnState(agentId))
 
-                    // While Node B is streaming, Node A enqueues a steer -> atomic RequestLlm.Streaming -> RequestLlm.Steered.
+                    // While Node B is streaming, Node A enqueues a steer -> preempts LLM call 1 in same Turn.
                     ctx.nodeA.services.runtime.submit(agentId, listOf(ContentItem.InputText("urgent steer from A")))
 
                     firstCallCancelled.await()
@@ -650,16 +619,17 @@ val cloudTurnControlEndToEndTest by testSuite(compartment = { TestCompartment.Re
                     stateWatcher.cancelAndJoin()
                 }
 
-                // Verify atomic RequestLlm.Streaming -> RequestLlm.Steered occurred, and Turn never went idle between call 1 & call 2.
-                val activeStates = observedStates.dropWhile { it is TurnState.NotActive }
-                    .takeWhile { it !is TurnState.NotActive }
+                // Verify Turn stayed active with a single turnId across both LLM calls.
+                val activeStates = observedStates.dropWhile { it == null }
+                    .takeWhile { it != null }
                 assertTrue(
-                    activeStates.any { it is TurnState.RequestLlm.Streaming },
-                    "Expected RequestLlm.Streaming in $observedStates",
+                    activeStates.isNotEmpty(),
+                    "Expected active TurnLeaseState in $observedStates",
                 )
-                assertTrue(
-                    activeStates.any { it is TurnState.RequestLlm.Steered },
-                    "Expected RequestLlm.Steered in $observedStates",
+                assertEquals(
+                    1,
+                    activeStates.map { it!!.turnId }.distinct().size,
+                    "Expected same turnId across steer preemption in $observedStates",
                 )
                 assertEquals(2, callCount.get())
                 assertEquals(emptyList(), ctx.nodeA.services.runtime.getPendingSteer(agentId))
@@ -724,7 +694,7 @@ val cloudTurnControlEndToEndTest by testSuite(compartment = { TestCompartment.Re
                 // Calling cancelRunningTurn() when idle is a no-op and starts ZERO Turns.
                 ctx.nodeA.services.runtime.cancelRunningTurn(agentId)
                 delay(200)
-                assertEquals(TurnState.NotActive, ctx.nodeA.turnStore.getTurnState(agentId))
+                assertNull(ctx.nodeA.turnStore.getTurnState(agentId))
                 assertTrue(ctx.nodeA.turnStore.listControls(agentId).isEmpty())
                 assertEquals(0, llmCalls.get())
 
@@ -738,7 +708,7 @@ val cloudTurnControlEndToEndTest by testSuite(compartment = { TestCompartment.Re
                 ctx.nodeA.services.runtime.cancelRunningTurn(agentId)
                 cancelledOnB.await()
                 ctx.nodeA.services.runtime.getRunningTurnFlow(agentId).first { !it }
-                assertEquals(TurnState.NotActive, ctx.nodeA.turnStore.getTurnState(agentId))
+                assertNull(ctx.nodeA.turnStore.getTurnState(agentId))
                 assertFalse(ctx.nodeA.services.runtime.getRunningTurn(agentId))
                 assertEquals(1, llmCalls.get())
             }
@@ -796,7 +766,6 @@ val cloudTurnControlEndToEndTest by testSuite(compartment = { TestCompartment.Re
                 ctx.nodeB.turnStore.startTurn(
                     agentId = agentId,
                     turnId = "dead-worker-turn",
-                    initialState = TurnState.ExecuteTool.Executing(frontier.epoch, frontier.latestIndex),
                 )
                 delay(550) // Exceed 400ms leaseTtlMs.
 
@@ -834,7 +803,7 @@ val cloudTurnControlEndToEndTest by testSuite(compartment = { TestCompartment.Re
         }
     }
 
-    test("Scenario 5: AskUser PG + TurnWatchdog fallback recovers answer written without Redis/MQ push") {
+    test("Scenario 5: AskUser single-Agent admission commits AskUserSnapshot, enqueues Redis Steer, and drives turn") {
         val stack = stackFixture()
         withTimeout(60.seconds) {
             val llmCompleted = CompletableDeferred<Unit>()
@@ -862,7 +831,6 @@ val cloudTurnControlEndToEndTest by testSuite(compartment = { TestCompartment.Re
             ) { ctx ->
                 val agentId = createInitializedUnopenedRootAgent(ctx, cwd = "/scenario-5")
 
-                // Commit an AskUser entry AND its answer directly in PG WITHOUT pushing to Redis or RabbitMQ.
                 val directStorage = io.github.stream29.kodex.agentstorage.postgres.PostgresAgentStorage(ctx.database, agentId)
                 val now = Clock.System.now()
                 val created = directStorage.createAskUser(
@@ -877,28 +845,18 @@ val cloudTurnControlEndToEndTest by testSuite(compartment = { TestCompartment.Re
                     ),
                     timestamp = now,
                 )
-                directStorage.answerAskUser(
+                // Submit answer via single-Agent admission on nodeB: enqueues StableAskUserEvent in Redis + commits AskUserSnapshot in PG.
+                ctx.nodeB.services.runtime.submitAskUserAnswer(
+                    agentId = agentId,
                     askId = created.askId,
                     response = RequestUserInputResponse(
                         answers = mapOf("q1" to RequestUserInputAnswer(listOf("yes"))),
                     ),
-                    timestamp = now,
                 )
 
-                // Redis has NO pending steer yet, while PG reports 1 undelivered ask_user answer.
-                assertEquals(emptyList(), ctx.nodeA.turnStore.listPendingSteers(agentId))
-                val undeliveredBefore = ctx.nodeA.services.sessionRepository.listUndeliveredAskUserAnswers(16)
-                assertEquals(1, undeliveredBefore.size)
-                assertEquals(created.askId, undeliveredBefore.single().entry.askId)
-
-                // TurnWatchdog.reconcileUndeliveredAskUser() scans PG, pushes StableAskUserEvent to Redis + RabbitMQ wakeup.
-                val watchdog = assertNotNull(ctx.nodeA.handle.turnWatchdog)
-                val recovered = watchdog.reconcileUndeliveredAskUser()
-                assertEquals(1, recovered)
-
-                // Worker on Node B consumes the wakeup, commits event_ask_user in PG, runs LLM, and finishes.
+                // Consumes the steer, commits event_ask_user in PG, runs LLM, and finishes.
                 llmCompleted.await()
-                ctx.nodeA.services.runtime.getRunningTurnFlow(agentId).first { !it }
+                ctx.nodeB.services.runtime.getRunningTurnFlow(agentId).first { !it }
 
                 val askCommits = directStorage.getFirstCommitsIn(
                     0..directStorage.latestIndex(),
@@ -909,10 +867,6 @@ val cloudTurnControlEndToEndTest by testSuite(compartment = { TestCompartment.Re
                 val askEvent = assertIs<StableAskUserEvent>(askCommits.single().commit)
                 assertEquals(created.askId, askEvent.askId)
                 assertEquals(listOf("yes"), askEvent.response.answers.getValue("q1").answers)
-
-                // Subsequent reconciliation is a complete no-op (returns 0).
-                assertEquals(0, watchdog.reconcileUndeliveredAskUser())
-                assertEquals(emptyList(), ctx.nodeA.services.sessionRepository.listUndeliveredAskUserAnswers(16))
                 assertEquals(0, countSteerSnapshotRows(ctx.database))
             }
         }
@@ -945,7 +899,6 @@ val cloudTurnControlEndToEndTest by testSuite(compartment = { TestCompartment.Re
                         targetEpoch = initialEpoch,
                         events = listOf(staleSteer),
                     ),
-                    interruptMode = TurnControlInterruptMode.None,
                 )
                 ctx.nodeA.turnStore.enqueueControl(
                     agentId = agentId,
@@ -954,7 +907,6 @@ val cloudTurnControlEndToEndTest by testSuite(compartment = { TestCompartment.Re
                         targetEpoch = initialEpoch + 1L,
                         events = listOf(newerSteer),
                     ),
-                    interruptMode = TurnControlInterruptMode.None,
                 )
 
                 // Execute stateless revertHistory from Node A (uses PG revertIfAt + Redis pruneControls).

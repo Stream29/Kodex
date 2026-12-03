@@ -31,7 +31,7 @@ val workingDirectoryOwnershipTest by testSuite {
                 assertEquals(7L, current.expectedRevision)
                 assertFalse(old.selection.isActive)
                 assertEquals(1, browsers[0].closes)
-                assertFailsWith<IllegalStateException> { old.selection.select(Path("/late")) }
+                assertFailsWith<IllegalStateException> { old.selection.select("/late") }
                 assertFalse(editor.dismissWorkingDirectoryPicker(old))
                 assertSame(current, editor.directoryPicker.value)
                 assertTrue(current.selection.isActive)
@@ -42,7 +42,7 @@ val workingDirectoryOwnershipTest by testSuite {
     test("selection consumes its exact handle and browser before queued configuration write") {
         runTest {
             val source = DirectorySettingsSource()
-            val browser = OwnershipSettingsBrowser(Path("/initial"))
+            val browser = OwnershipSettingsBrowser("/initial")
             val editor = createSessionSettingsViewModel(SessionSettingsDependencies(source, MutableStateFlow(emptyList()), { browser }), this)
             try {
                 editor.requestWorkingDirectory(7)
@@ -52,11 +52,11 @@ val workingDirectoryOwnershipTest by testSuite {
                     assertFalse(handle.selection.isActive)
                     assertEquals(1, browser.closes)
                 }
-                handle.selection.select(Path("/selected"))
+                handle.selection.select("/selected")
                 assertNull(editor.directoryPicker.value)
                 assertEquals(1, browser.closes)
                 runCurrent()
-                assertEquals(listOf(7L to source.configuration.copy(workingDirectory = Path("/selected"))), source.writes)
+                assertEquals(listOf(7L to source.configuration.copy(workingDirectory = "/selected")), source.writes)
             } finally { editor.close() }
         }
     }
@@ -69,7 +69,7 @@ val workingDirectoryOwnershipTest by testSuite {
                 val handle = assertNotNull(editor.directoryPicker.value)
                 source.publish(revision = 8)
                 runCurrent()
-                handle.selection.select(Path("/stale"))
+                handle.selection.select("/stale")
                 runCurrent()
                 assertNull(editor.directoryPicker.value)
                 assertFalse(handle.selection.isActive)
@@ -86,7 +86,7 @@ val workingDirectoryOwnershipTest by testSuite {
                 val handle = assertNotNull(editor.directoryPicker.value)
                 source.state.value = SessionSettingsDataState.Unavailable
                 runCurrent()
-                handle.selection.select(Path("/lost"))
+                handle.selection.select("/lost")
                 runCurrent()
                 assertNull(editor.directoryPicker.value)
                 assertFalse(handle.selection.isActive)
@@ -141,7 +141,7 @@ val workingDirectoryOwnershipTest by testSuite {
 
 private class DirectorySettingsSource : SessionSettingsDataSource {
     val configuration = SessionSettingsConfiguration(
-        OpenAiModelId("test"), Path("/initial"), ReasoningEffort.High, ServiceTier.Default, RequestUserInputMode.AskUser,
+        OpenAiModelId("test"), "/initial", ReasoningEffort.High, ServiceTier.Default, RequestUserInputMode.AskUser,
     )
     override val state = MutableStateFlow<SessionSettingsDataState>(snapshot())
     val writes = mutableListOf<Pair<Long, SessionSettingsConfiguration>>()
@@ -160,11 +160,11 @@ private class DirectorySettingsSource : SessionSettingsDataSource {
     override fun close() { closed = true }
 }
 
-private class OwnershipSettingsBrowser(directory: Path) : DirectoryPickerViewModel {
+private class OwnershipSettingsBrowser(directory: String) : DirectoryPickerViewModel {
     override val state = MutableStateFlow(DirectoryPickerState(loadState = DirectoryPickerLoadState.Loading(1, directory)))
     override val effects = emptyFlow<DirectoryPickerEffect>()
     var closes = 0
-    override fun navigateTo(directory: Path) = Unit
+    override fun navigateTo(directory: String) = Unit
     override fun navigateUp() = Unit
     override fun updateFilter(query: String) = Unit
     override fun clearFilter() = Unit

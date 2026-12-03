@@ -15,6 +15,7 @@ import io.github.stream29.kodex.utils.coroutines.closeOnFailure
 import io.github.stream29.kodex.utils.coroutines.supervisorChildScope
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.CoroutineFileSystem
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSystem
+import io.github.stream29.kodex.utils.kotlinxiocoroutines.writePrivateStringAtomically
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.NonCancellable
@@ -214,24 +215,7 @@ internal class BackendFileSystemAuthStore internal constructor(
             )
         }
         fileSystem.createDirectories(directory)
-        val temporary = Path(directory, ".${destination.name}.${Uuid.generateV7()}.tmp")
-        var primaryFailure: Throwable? = null
-        try {
-            fileSystem.writePrivateString(temporary, "$text\n", mustCreate = true)
-            fileSystem.atomicMove(temporary, destination)
-        } catch (failure: Throwable) {
-            primaryFailure = failure
-            throw failure
-        } finally {
-            val cleanupFailure = withContext(NonCancellable) {
-                runCatching { fileSystem.delete(temporary, mustExist = false) }.exceptionOrNull()
-            }
-            if (cleanupFailure != null) {
-                val primary = primaryFailure
-                if (primary == null) throw cleanupFailure
-                if (cleanupFailure !== primary) primary.addSuppressed(cleanupFailure)
-            }
-        }
+        fileSystem.writePrivateStringAtomically(destination, "$text\n")
     }
 
     private fun path(source: KodexAuthSource): Path = when (source) {

@@ -521,7 +521,7 @@ val kodexToolRuntimeTest by testSuite {
             )
             val initialSettings = KodexAgentSettings(
                 model = OpenAiModelId("test-model"),
-                cwd = initialRoot,
+                cwd = initialRoot.toString(),
             )
             val fixture = testStateWithCalls(
                 settings = initialSettings,
@@ -529,7 +529,7 @@ val kodexToolRuntimeTest by testSuite {
             )
             try {
                 val runtime = RequestOnlyRuntime(fixture.state).testToolRuntime()
-                fixture.state.updateSettings(initialSettings.copy(cwd = updatedRoot))
+                fixture.state.updateSettings(initialSettings.copy(cwd = updatedRoot.toString()))
 
                 runtime.resume()
 
@@ -692,7 +692,7 @@ private class ToolRuntimeTestContext(
             add(
                 ApplyPatchTool(
                     ApplyPatchToolClient(
-                        workingDirectoryProvider = { storage.getSettingsAt(storage.latestIndex()).cwd },
+                        workingDirectoryProvider = { Path(storage.getSettingsAt(storage.latestIndex()).cwd) },
                     ),
                 ),
             )
@@ -701,7 +701,7 @@ private class ToolRuntimeTestContext(
                 UnifiedExecTools.createTool(
                     UnifiedExecToolClient(
                         settingsProvider = { TestShellSettings() },
-                        workingDirectoryProvider = { storage.getSettingsAt(storage.latestIndex()).cwd },
+                        workingDirectoryProvider = { Path(storage.getSettingsAt(storage.latestIndex()).cwd) },
                     ),
                 ),
             )

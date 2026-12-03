@@ -3,13 +3,11 @@
 package io.github.stream29.kodex.clientagent
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.env.protocol.ChunkStream
 import io.github.stream29.kodex.env.protocol.EnvironmentControlFrame
 import io.github.stream29.kodex.env.protocol.EnvironmentOperation
 import io.github.stream29.kodex.env.protocol.EnvironmentOperationResult
 import io.github.stream29.kodex.env.protocol.ExecutionCallId
 import io.github.stream29.kodex.env.protocol.OsPlatform
-import io.github.stream29.kodex.mcp.contract.McpServerConfiguration
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.Flow
 import kotlinx.io.files.Path
@@ -31,8 +29,15 @@ public interface ClientAgentExecutor : AutoCloseable {
         agentId: AgentId?,
         operation: EnvironmentOperation,
         injectedEnv: Map<String, String>,
-        onChunk: suspend (ChunkStream, ByteArray) -> Unit,
     ): EnvironmentOperationResult
+
+    /**
+     * Notifies the executor that the [EnvironmentControlFrame.CallResult] frame for [callId]
+     * has been written (or failed to write) to the control WebSocket, releasing any deferred
+     * [EnvironmentControlFrame.TerminalExitedPush] so initial shell output is always ordered
+     * ahead of exit pushes.
+     */
+    public fun onCallResultSent(callId: ExecutionCallId) {}
 
     /**
      * Requests immediate termination and handle cleanup for the in-flight call [callId].
@@ -51,7 +56,7 @@ public interface ClientAgentExecutor : AutoCloseable {
     public val terminalExitPushes: Flow<EnvironmentControlFrame.TerminalExitedPush>
 
     /**
-     * Permanently releases all owned shells, local MCP servers, and background scopes.
+     * Permanently releases all owned shells and background scopes.
      */
     public override fun close()
 }
@@ -59,7 +64,7 @@ public interface ClientAgentExecutor : AutoCloseable {
 /**
  * Default device-side [ClientAgentExecutor] hosting PTY/Shell, `apply_patch`, `read_media`,
  * OS-accurate directory browsing, host/project `AGENTS.md`/`skills/` context scanning,
- * local MCP servers, and environment business hooks.
+ * and environment business hooks.
  */
 public expect class DefaultClientAgentExecutor : ClientAgentExecutor {
     public override suspend fun execute(
@@ -67,8 +72,9 @@ public expect class DefaultClientAgentExecutor : ClientAgentExecutor {
         agentId: AgentId?,
         operation: EnvironmentOperation,
         injectedEnv: Map<String, String>,
-        onChunk: suspend (ChunkStream, ByteArray) -> Unit,
     ): EnvironmentOperationResult
+
+    public override fun onCallResultSent(callId: ExecutionCallId)
 
     public override suspend fun cancelCall(callId: ExecutionCallId)
 
@@ -83,7 +89,6 @@ public expect class DefaultClientAgentExecutor : ClientAgentExecutor {
  * Creates a [DefaultClientAgentExecutor] owned by this [CoroutineScope].
  *
  * @param osPlatform OS platform whose lexical path rules govern directory and context operations.
- * @param localMcpServers Device-local MCP server definitions hosted on this node.
  * @param userContextRoots Optional explicit user-level context directories (defaults to `~/.kodex`,
  * `~/.agents`, `~/.codex` under [userHomeOverride] or the detected OS home directory).
  * @param userHomeOverride Optional override for the user home directory (used for `~` expansion and
@@ -94,7 +99,6 @@ public expect class DefaultClientAgentExecutor : ClientAgentExecutor {
  */
 public expect fun CoroutineScope.DefaultClientAgentExecutor(
     osPlatform: OsPlatform = currentOsPlatform(),
-    localMcpServers: Map<String, McpServerConfiguration> = emptyMap(),
     userContextRoots: List<Path>? = null,
     userHomeOverride: Path? = null,
     defaultWorkingDirectory: Path? = null,

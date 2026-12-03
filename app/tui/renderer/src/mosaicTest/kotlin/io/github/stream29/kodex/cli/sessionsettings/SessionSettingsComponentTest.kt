@@ -102,7 +102,7 @@ val sessionSettingsComponentTest by testSuite {
                 assertEquals(ReasoningEffort.Max, settings.reasoningEffort)
                 assertEquals(ServiceTier.Ultrafast, settings.serviceTier)
                 assertEquals(RequestUserInputMode.NoQuestion, settings.requestUserInputMode)
-                assertEquals(Path("/original"), settings.workingDirectory)
+                assertEquals("/original", settings.workingDirectory)
             }
         }
     }
@@ -329,7 +329,7 @@ private class SessionRenderSource : SessionSettingsDataSource {
     private val initial = SessionSettingsSnapshot(
         0, "Target",
         SessionSettingsConfiguration(
-            OpenAiModelId("orphan"), Path("/original"), ReasoningEffort.Medium, ServiceTier.Default,
+            OpenAiModelId("orphan"), "/original", ReasoningEffort.Medium, ServiceTier.Default,
             RequestUserInputMode.AskUser,
         ),
         true,
@@ -366,18 +366,18 @@ private class SessionRenderSource : SessionSettingsDataSource {
     override fun close() { closes++ }
 }
 
-private class RenderBrowser(path: Path) : DirectoryPickerViewModel {
+private class RenderBrowser(path: String) : DirectoryPickerViewModel {
     override val state = MutableStateFlow(
         DirectoryPickerState(
             loadState = DirectoryPickerLoadState.Ready(
-                1, path, path, listOf(Path(path, "Alpha")), path.parent, mapOf(Path(path, "Alpha") to "Alpha"),
+                1, path, path, listOf("$path/Alpha"), "/", mapOf("$path/Alpha" to "Alpha"),
             ),
         ),
     )
     private val output = Channel<DirectoryPickerEffect>(Channel.BUFFERED)
     override val effects = output.receiveAsFlow()
     var closes = 0
-    override fun navigateTo(directory: Path) = Unit
+    override fun navigateTo(directory: String) = Unit
     override fun navigateUp() = Unit
     override fun retry() = Unit
     override fun updateFilter(query: String) { state.value = state.value.copy(filterQuery = query) }

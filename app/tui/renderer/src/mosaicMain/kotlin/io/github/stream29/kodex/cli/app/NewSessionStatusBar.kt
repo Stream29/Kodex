@@ -80,10 +80,12 @@ public actual fun BoxScope.NewSessionEnvironmentMenu(
     ) {
         environments.forEach { env ->
             val envId = env.environmentId.value
+            val isSelectable = env.status != EnvironmentStatus.Revoked
             TuiPopupMenuItem(
                 key = envId,
                 selected = envId == resolvedId,
-                onClick = { onSelectEnvironment(envId) },
+                enabled = isSelectable,
+                onClick = { if (isSelectable) onSelectEnvironment(envId) },
             ) {
                 Text(environmentMenuOptionLabel(env))
             }

@@ -2,11 +2,9 @@ package io.github.stream29.kodex.clientagent
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.env.protocol.BackendInstanceId
-import io.github.stream29.kodex.env.protocol.ChunkStream
 import io.github.stream29.kodex.env.protocol.ConnectionGeneration
 import io.github.stream29.kodex.env.protocol.EnvironmentCallOutcome
 import io.github.stream29.kodex.env.protocol.EnvironmentCapabilities
-import io.github.stream29.kodex.env.protocol.EnvironmentCapability
 import io.github.stream29.kodex.env.protocol.EnvironmentControlFrame
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentOperation
@@ -138,7 +136,6 @@ class ClientAgentDaemonLifecycleTest {
                 agentId: AgentId?,
                 operation: EnvironmentOperation,
                 injectedEnv: Map<String, String>,
-                onChunk: suspend (ChunkStream, ByteArray) -> Unit,
             ): EnvironmentOperationResult {
                 executionCount += 1
                 return EnvironmentOperationResult.ShellOutput(
@@ -224,7 +221,6 @@ class ClientAgentDaemonLifecycleTest {
                 agentId: AgentId?,
                 operation: EnvironmentOperation,
                 injectedEnv: Map<String, String>,
-                onChunk: suspend (ChunkStream, ByteArray) -> Unit,
             ): EnvironmentOperationResult {
                 invokedCount += 1
                 firstStarted.complete(Unit)
@@ -247,7 +243,6 @@ class ClientAgentDaemonLifecycleTest {
                     environmentId = envId,
                     displayName = "Single Slot Node",
                     capabilities = EnvironmentCapabilities(
-                        capabilities = EnvironmentCapability.entries.toSet(),
                         maxConcurrentCalls = 1,
                     ),
                     allowInsecureLoopback = true,
@@ -411,7 +406,7 @@ class ClientAgentDaemonLifecycleTest {
                 assertEquals(0, shellOut.exitCode)
                 assertFalse(shellOut.running)
                 assertTrue(
-                    "https://cloud.kodex.example|backend-prod-99|42|cli-short-lived-token-xyz" in shellOut.output,
+                    "${httpBaseUrlFromAgentBackendUrl(baseUrl)}|backend-prod-99|42|cli-short-lived-token-xyz" in shellOut.output,
                     "Unexpected env injection output: ${shellOut.output}",
                 )
             } finally {
@@ -469,6 +464,7 @@ class ClientAgentDaemonLifecycleTest {
                     agentId = AgentId(7),
                     operation = EnvironmentOperation.WriteStdin(
                         sessionId = sessionId,
+                        registrationNonce = nonce,
                         chars = "hello-pty\n",
                         yieldTimeMillis = 3_000L,
                     ),
@@ -479,11 +475,12 @@ class ClientAgentDaemonLifecycleTest {
                 assertFalse(writeShell.running)
                 assertTrue("GOT:hello-pty" in writeShell.output, "Unexpected WriteStdin output: ${writeShell.output}")
 
-                // Verify TerminalExitedPush was forwarded over WSS with generation 1.
+                // Verify TerminalExitedPush was forwarded over WSS with generation 1 and exact registrationNonce.
                 val push = server.awaitTerminalExitedPush(envId)
                 assertEquals(ConnectionGeneration(1L), push.generation)
                 assertEquals(AgentId(7), push.agentId)
                 assertEquals(sessionId, push.sessionId)
+                assertEquals(nonce, push.registrationNonce)
                 assertEquals(0, push.exitCode)
                 assertTrue("GOT:hello-pty" in push.tailOutput)
 
@@ -602,9 +599,6 @@ class ClientAgentDaemonLifecycleTest {
                 assertEquals("image/png", mediaRead.mimeType)
                 assertEquals(pngBytes.size.toLong(), mediaRead.byteSize)
                 assertContentEquals(pngBytes, Base64.decode(mediaRead.dataBase64))
-                val mediaChunks = server.chunksFor(mediaOkCall)
-                assertTrue(mediaChunks.isNotEmpty())
-                assertEquals(ChunkStream.MediaBytes, mediaChunks.first().stream)
 
                 val mediaTooBigCall = ExecutionCallId("call-media-too-big")
                 server.dispatch(

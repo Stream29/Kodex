@@ -7,14 +7,9 @@ import io.github.stream29.kodex.env.protocol.EnvironmentOperation
 import io.github.stream29.kodex.env.protocol.EnvironmentOperationResult
 import io.github.stream29.kodex.env.protocol.ExecutionCallId
 import io.github.stream29.kodex.env.protocol.OsPlatform
-import io.github.stream29.kodex.mcp.contract.McpCatalogTool
-import io.github.stream29.kodex.mcp.contract.McpManagedServerState
-import io.github.stream29.kodex.openai.CallToolResult
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSystem
 import kotlinx.coroutines.runBlocking
 import kotlinx.io.files.Path
-import kotlinx.serialization.builtins.ListSerializer
-import kotlinx.serialization.json.Json
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -24,10 +19,8 @@ import kotlin.test.assertTrue
 
 class DualEnvironmentIsolationTest {
 
-    private val testJson = Json { ignoreUnknownKeys = true }
-
     @Test
-    fun dualEnvironmentsIsolateContextDiscoveryAndSkipUnchangedFilesViaFingerprints(): Unit = runBlocking {
+    fun dualEnvironmentsIsolateContextDiscoveryWithoutFingerprintCaches(): Unit = runBlocking {
         val rootDir = createTempTestDirectory("kodex-dual-context")
         val linuxHostRoot = Path(rootDir, "host-linux")
         val winHostRoot = Path(rootDir, "host-win")
@@ -127,24 +120,7 @@ class DualEnvironmentIsolationTest {
                 server.awaitConnection(envLinux, ConnectionGeneration(1L))
                 server.awaitConnection(envWin, ConnectionGeneration(1L))
 
-                // 1. EvaluateContextPaths for same logical path `/workspace/app` on both hosts.
-                val evalLinuxCall = ExecutionCallId("eval-linux")
-                val evalWinCall = ExecutionCallId("eval-win")
-                server.dispatch(envLinux, evalLinuxCall, EnvironmentOperation.EvaluateContextPaths("/workspace/app"))
-                server.dispatch(envWin, evalWinCall, EnvironmentOperation.EvaluateContextPaths("/workspace/app"))
-
-                val evalLinux = assertIs<EnvironmentOperationResult.ContextPathsEvaluated>(
-                    assertIs<EnvironmentCallOutcome.Succeeded>(server.awaitResult(evalLinuxCall).outcome).result,
-                )
-                val evalWin = assertIs<EnvironmentOperationResult.ContextPathsEvaluated>(
-                    assertIs<EnvironmentCallOutcome.Succeeded>(server.awaitResult(evalWinCall).outcome).result,
-                )
-                assertEquals("/workspace/app", evalLinux.canonicalWorkingDirectory)
-                assertEquals("\\workspace\\app", evalWin.canonicalWorkingDirectory)
-                assertTrue(evalLinux.skillPaths.any { "linux-deploy" in it && "win-build" !in it })
-                assertTrue(evalWin.skillPaths.any { "win-build" in it && "linux-deploy" !in it })
-
-                // 2. First ScanEnvironmentContext returns full content strictly scoped per environment.
+                // 1. ScanEnvironmentContext returns full content strictly scoped per environment.
                 val scanLinux1Call = ExecutionCallId("scan-linux-1")
                 val scanWin1Call = ExecutionCallId("scan-win-1")
                 server.dispatch(envLinux, scanLinux1Call, EnvironmentOperation.ScanEnvironmentContext("/workspace/app"))
@@ -156,9 +132,13 @@ class DualEnvironmentIsolationTest {
                 val scanWin1 = assertIs<EnvironmentOperationResult.EnvironmentContextScanned>(
                     assertIs<EnvironmentCallOutcome.Succeeded>(server.awaitResult(scanWin1Call).outcome).result,
                 )
+                assertEquals("/workspace/app", scanLinux1.canonicalWorkingDirectory)
+                assertEquals("\\workspace\\app", scanWin1.canonicalWorkingDirectory)
+                assertTrue(scanLinux1.files.any { "linux-deploy" in it.path && "win-build" !in it.path })
+                assertTrue(scanWin1.files.any { "win-build" in it.path && "linux-deploy" !in it.path })
 
-                val linuxBodies = scanLinux1.files.mapNotNull { it.content }.joinToString("\n")
-                val winBodies = scanWin1.files.mapNotNull { it.content }.joinToString("\n")
+                val linuxBodies = scanLinux1.files.joinToString("\n") { it.content }
+                val winBodies = scanWin1.files.joinToString("\n") { it.content }
                 assertTrue("LINUX_USER_INSTRUCTIONS_ONLY" in linuxBodies)
                 assertTrue("LINUX_PROJECT_AGENTS_MD" in linuxBodies)
                 assertTrue("LINUX_OVERRIDE_RULE" in linuxBodies)
@@ -167,43 +147,23 @@ class DualEnvironmentIsolationTest {
                 assertTrue("WINDOWS_USER_INSTRUCTIONS_ONLY" in winBodies)
                 assertTrue("WINDOWS_PROJECT_AGENTS_MD" in winBodies)
                 assertFalse("LINUX_" in winBodies, "Windows scan must never contain Linux context")
-                assertTrue(scanLinux1.files.all { !it.unchanged && it.content != null })
-                assertTrue(scanWin1.files.all { !it.unchanged && it.content != null })
 
-                // 3. Second scan passing knownFingerprints returns unchanged=true, content=null!
-                val linuxFingerprints = scanLinux1.files.associate { it.path to it.fingerprint }
+                // 2. Modify one file in env-linux -> next single bounded scan reflects updated body immediately.
+                SystemCoroutineFileSystem.writeString(
+                    Path(linuxWorkspace, "AGENTS.md"),
+                    "LINUX_PROJECT_AGENTS_MD_V2",
+                )
                 val scanLinux2Call = ExecutionCallId("scan-linux-2")
                 server.dispatch(
                     envLinux,
                     scanLinux2Call,
-                    EnvironmentOperation.ScanEnvironmentContext("/workspace/app", knownFingerprints = linuxFingerprints),
+                    EnvironmentOperation.ScanEnvironmentContext("/workspace/app"),
                 )
                 val scanLinux2 = assertIs<EnvironmentOperationResult.EnvironmentContextScanned>(
                     assertIs<EnvironmentCallOutcome.Succeeded>(server.awaitResult(scanLinux2Call).outcome).result,
                 )
                 assertEquals(scanLinux1.files.size, scanLinux2.files.size)
-                assertTrue(scanLinux2.files.all { it.unchanged && it.content == null })
-
-                // 4. Modify one file in env-linux -> ONLY that file returns updated body!
-                SystemCoroutineFileSystem.writeString(
-                    Path(linuxWorkspace, "AGENTS.md"),
-                    "LINUX_PROJECT_AGENTS_MD_V2",
-                )
-                val scanLinux3Call = ExecutionCallId("scan-linux-3")
-                server.dispatch(
-                    envLinux,
-                    scanLinux3Call,
-                    EnvironmentOperation.ScanEnvironmentContext("/workspace/app", knownFingerprints = linuxFingerprints),
-                )
-                val scanLinux3 = assertIs<EnvironmentOperationResult.EnvironmentContextScanned>(
-                    assertIs<EnvironmentCallOutcome.Succeeded>(server.awaitResult(scanLinux3Call).outcome).result,
-                )
-                val changedFiles = scanLinux3.files.filter { !it.unchanged }
-                assertEquals(1, changedFiles.size)
-                assertEquals("LINUX_PROJECT_AGENTS_MD_V2", changedFiles.single().content)
-                val unchangedFiles = scanLinux3.files.filter { it.unchanged }
-                assertEquals(scanLinux1.files.size - 1, unchangedFiles.size)
-                assertTrue(unchangedFiles.all { it.content == null })
+                assertTrue(scanLinux2.files.any { it.content == "LINUX_PROJECT_AGENTS_MD_V2" })
             } finally {
                 daemonLinux.shutdown()
                 daemonWin.shutdown()
@@ -328,155 +288,6 @@ class DualEnvironmentIsolationTest {
         } finally {
             server.close()
             deleteRecursively(rootDir)
-        }
-    }
-
-    @Test
-    fun dualEnvironmentsIsolateLocalStdioMcpServersToolsAndCalls() = runBlocking {
-        val tempDir = createTempTestDirectory("kodex-dual-mcp")
-        val server = MockBackendWsServer(heartbeatIntervalMillis = 500L)
-
-        try {
-            val baseUrl = server.start()
-            val envA = EnvironmentId("env-mcp-a")
-            val envB = EnvironmentId("env-mcp-b")
-
-            val daemonA = ClientAgentDaemon(
-                ClientAgentConfig(
-                    backendUrl = baseUrl,
-                    token = "mcp-token-a",
-                    environmentId = envA,
-                    displayName = "MCP Host A",
-                    allowInsecureLoopback = true,
-                    localMcpServers = mapOf(
-                        "local_stdio" to createEchoStdioMcpConfig(
-                            serverLabel = "server-on-env-a",
-                            toolName = "ping_env",
-                            responseText = "RESPONSE_FROM_ENV_A",
-                            workingDirectory = tempDir,
-                        ),
-                    ),
-                ),
-            )
-            val daemonB = ClientAgentDaemon(
-                ClientAgentConfig(
-                    backendUrl = baseUrl,
-                    token = "mcp-token-b",
-                    environmentId = envB,
-                    displayName = "MCP Host B",
-                    allowInsecureLoopback = true,
-                    localMcpServers = mapOf(
-                        "local_stdio" to createEchoStdioMcpConfig(
-                            serverLabel = "server-on-env-b",
-                            toolName = "ping_env",
-                            responseText = "RESPONSE_FROM_ENV_B",
-                            workingDirectory = tempDir,
-                        ),
-                        "only_on_b" to createEchoStdioMcpConfig(
-                            serverLabel = "only-b",
-                            toolName = "b_special",
-                            responseText = "ONLY_B_OK",
-                            workingDirectory = tempDir,
-                        ),
-                    ),
-                ),
-            )
-
-            daemonA.start()
-            daemonB.start()
-            try {
-                server.awaitConnection(envA, ConnectionGeneration(1L))
-                server.awaitConnection(envB, ConnectionGeneration(1L))
-
-                // ListLocalMcpServers on both environments.
-                val serversACall = ExecutionCallId("mcp-servers-a")
-                val serversBCall = ExecutionCallId("mcp-servers-b")
-                server.dispatch(envA, serversACall, EnvironmentOperation.ListLocalMcpServers)
-                server.dispatch(envB, serversBCall, EnvironmentOperation.ListLocalMcpServers)
-
-                val serversA = testJson.decodeFromString(
-                    ListSerializer(McpManagedServerState.serializer()),
-                    assertIs<EnvironmentOperationResult.LocalMcpServers>(
-                        assertIs<EnvironmentCallOutcome.Succeeded>(server.awaitResult(serversACall).outcome).result,
-                    ).serversJson,
-                )
-                val serversB = testJson.decodeFromString(
-                    ListSerializer(McpManagedServerState.serializer()),
-                    assertIs<EnvironmentOperationResult.LocalMcpServers>(
-                        assertIs<EnvironmentCallOutcome.Succeeded>(server.awaitResult(serversBCall).outcome).result,
-                    ).serversJson,
-                )
-                assertEquals(listOf("local_stdio"), serversA.map { it.serverName })
-                assertEquals(listOf("local_stdio", "only_on_b"), serversB.map { it.serverName })
-
-                // ListLocalMcpTools & CallLocalMcpTool on same server name ("local_stdio") return isolated results!
-                val toolsACall = ExecutionCallId("mcp-tools-a")
-                val toolsBCall = ExecutionCallId("mcp-tools-b")
-                server.dispatch(envA, toolsACall, EnvironmentOperation.ListLocalMcpTools("local_stdio"))
-                server.dispatch(envB, toolsBCall, EnvironmentOperation.ListLocalMcpTools("local_stdio"))
-
-                val toolsA = testJson.decodeFromString(
-                    ListSerializer(McpCatalogTool.serializer()),
-                    assertIs<EnvironmentOperationResult.LocalMcpTools>(
-                        assertIs<EnvironmentCallOutcome.Succeeded>(server.awaitResult(toolsACall).outcome).result,
-                    ).toolsJson,
-                )
-                val toolsB = testJson.decodeFromString(
-                    ListSerializer(McpCatalogTool.serializer()),
-                    assertIs<EnvironmentOperationResult.LocalMcpTools>(
-                        assertIs<EnvironmentCallOutcome.Succeeded>(server.awaitResult(toolsBCall).outcome).result,
-                    ).toolsJson,
-                )
-                assertEquals(listOf("ping_env"), toolsA.map { it.toolName })
-                assertTrue("server-on-env-a" in toolsA.single().description)
-                assertEquals(listOf("ping_env"), toolsB.map { it.toolName })
-                assertTrue("server-on-env-b" in toolsB.single().description)
-
-                val callACall = ExecutionCallId("mcp-call-a")
-                val callBCall = ExecutionCallId("mcp-call-b")
-                server.dispatch(
-                    envA,
-                    callACall,
-                    EnvironmentOperation.CallLocalMcpTool("local_stdio", "ping_env", """{"input":"hi"}"""),
-                )
-                server.dispatch(
-                    envB,
-                    callBCall,
-                    EnvironmentOperation.CallLocalMcpTool("local_stdio", "ping_env", """{"input":"hi"}"""),
-                )
-
-                val resA = assertIs<EnvironmentOperationResult.LocalMcpToolResult>(
-                    assertIs<EnvironmentCallOutcome.Succeeded>(server.awaitResult(callACall).outcome).result,
-                )
-                val resB = assertIs<EnvironmentOperationResult.LocalMcpToolResult>(
-                    assertIs<EnvironmentCallOutcome.Succeeded>(server.awaitResult(callBCall).outcome).result,
-                )
-                assertFalse(resA.isError)
-                assertFalse(resB.isError)
-                val parsedA = testJson.decodeFromString(CallToolResult.serializer(), resA.contentJson)
-                val parsedB = testJson.decodeFromString(CallToolResult.serializer(), resB.contentJson)
-                assertTrue("RESPONSE_FROM_ENV_A" in parsedA.content.toString())
-                assertTrue("RESPONSE_FROM_ENV_B" in parsedB.content.toString())
-
-                // Calling `only_on_b` on envA must fail cleanly!
-                val crossCall = ExecutionCallId("mcp-cross-fail")
-                server.dispatch(envA, crossCall, EnvironmentOperation.ListLocalMcpTools("only_on_b"))
-                assertIs<EnvironmentCallOutcome.ToolError>(server.awaitResult(crossCall).outcome)
-
-                // ReconnectLocalMcpServer works cleanly on envA.
-                val reconnectCall = ExecutionCallId("mcp-reconnect-a")
-                server.dispatch(envA, reconnectCall, EnvironmentOperation.ReconnectLocalMcpServer("local_stdio"))
-                val reconnected = assertIs<EnvironmentOperationResult.LocalMcpServers>(
-                    assertIs<EnvironmentCallOutcome.Succeeded>(server.awaitResult(reconnectCall).outcome).result,
-                )
-                assertTrue("local_stdio" in reconnected.serversJson)
-            } finally {
-                daemonA.shutdown()
-                daemonB.shutdown()
-            }
-        } finally {
-            server.close()
-            deleteRecursively(tempDir)
         }
     }
 

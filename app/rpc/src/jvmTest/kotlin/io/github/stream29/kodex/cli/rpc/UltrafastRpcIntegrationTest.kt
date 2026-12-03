@@ -21,7 +21,7 @@ val ultrafastRpcIntegrationTest by testSuite(compartment = { TestCompartment.Rea
             val defaults = old.copy(newSession = old.newSession.copy(serviceTier = ServiceTier.Ultrafast))
             assertTrue(services.global.compareAndSetSettings(old, defaults))
             assertEquals(ServiceTier.Ultrafast, services.global.getSettings().newSession.serviceTier)
-            val draft = RpcSessionDraft(home, views, global, this)
+            val draft = RpcSessionDraft(home.toString(), views, global, this)
             try {
                 assertTrue(services.global.getSessionCatalog(true).isEmpty())
                 val revision = draft.composer.update("first message")
@@ -63,7 +63,7 @@ val ultrafastRpcIntegrationTest by testSuite(compartment = { TestCompartment.Rea
             assertTrue(services.global.compareAndSetSettings(old, old.copy(
                 newSession = old.newSession.copy(model = OpenAiModelId("captured"), serviceTier = ServiceTier.Ultrafast),
             )))
-            val view = views.open(services.global.createSession(home))
+            val view = views.open(services.global.createSession(home.toString()))
             val binding = view.current()
             val agent = requireNotNull(view.rootAgent.value)
             try {
@@ -112,7 +112,7 @@ val ultrafastRpcIntegrationTest by testSuite(compartment = { TestCompartment.Rea
             assertTrue(services.global.compareAndSetSettings(old, old.copy(
                 newSession = old.newSession.copy(model = OpenAiModelId("test"), serviceTier = ServiceTier.Ultrafast),
             )))
-            val view = views.open(services.global.createSession(home))
+            val view = views.open(services.global.createSession(home.toString()))
             val binding = view.current()
             val agent = requireNotNull(view.rootAgent.value)
             try {
@@ -140,7 +140,7 @@ val ultrafastRpcIntegrationTest by testSuite(compartment = { TestCompartment.Rea
                 assertTrue(services.global.compareAndSetSettings(old, old.copy(
                     newSession = old.newSession.copy(model = OpenAiModelId("captured"), serviceTier = ServiceTier.Ultrafast),
                 )))
-                val view = views.open(services.global.createSession(home))
+                val view = views.open(services.global.createSession(home.toString()))
                 val binding = view.current()
                 val agent = requireNotNull(view.rootAgent.value)
                 agent.submit(listOf(ContentItem.InputText("test response")))

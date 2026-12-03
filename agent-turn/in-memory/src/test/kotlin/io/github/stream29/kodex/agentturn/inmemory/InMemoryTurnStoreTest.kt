@@ -4,7 +4,6 @@ import de.infix.testBalloon.framework.core.TestConfig
 import de.infix.testBalloon.framework.core.testScope
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.agentturn.test.TurnStoreContractTests
 import kotlin.test.assertFailsWith
 
@@ -28,28 +27,10 @@ val inMemoryTurnStoreTest by testSuite(
         }
     }
 
-    test("transitionTurnState CAS semantics") {
+    test("enqueueControl idempotency and control/steer subscriptions") {
         val store = InMemoryTurnStore()
         try {
-            TurnStoreContractTests.testTransitionTurnStateCas(store)
-        } finally {
-            store.close()
-        }
-    }
-
-    test("openStreaming, appendStreamChunk, subscribeStreamChunks replay and invalidation") {
-        val store = InMemoryTurnStore()
-        try {
-            TurnStoreContractTests.testStreamingReplayAndInvalidation(store)
-        } finally {
-            store.close()
-        }
-    }
-
-    test("enqueueControl interrupt modes and control/steer subscriptions") {
-        val store = InMemoryTurnStore()
-        try {
-            TurnStoreContractTests.testEnqueueControlInterruptModesAndSubscriptions(store)
+            TurnStoreContractTests.testEnqueueControlIdempotencyAndSubscriptions(store)
         } finally {
             store.close()
         }
@@ -64,25 +45,26 @@ val inMemoryTurnStoreTest by testSuite(
         }
     }
 
-    test("signalCancel transitions every active non-cancelling state and is no-op when idle") {
+    test("signalCancel checks exact turnId and finishTurn(false) rejects cancelling") {
         val store = InMemoryTurnStore()
         try {
-            TurnStoreContractTests.testSignalCancelAcrossStates(store)
+            TurnStoreContractTests.testSignalCancelWithExactTurnId(store)
         } finally {
             store.close()
         }
     }
 
-    test("finishTurn pending-controls guard and force release") {
-        val store = InMemoryTurnStore()
+    test("finishTurn pending-controls guard and force re-arm") {
+        val clock = FakeClock()
+        val store = InMemoryTurnStore(leaseTtlMs = 5_000L, claimTtlMs = 10_000L, nowMs = clock::now)
         try {
-            TurnStoreContractTests.testFinishTurnAndPendingControlsGuard(store)
+            TurnStoreContractTests.testFinishTurnPendingControlsAndForceRearm(store) { delta -> clock.advance(delta) }
         } finally {
             store.close()
         }
     }
 
-    test("ackControlHead, removeControlMatching, removeControlsBatch, pruneControls, clearControls") {
+    test("ackControlHead, removeControlMatching, removeControlsBatch, lossless 64-bit pruneControls, clearControls") {
         val store = InMemoryTurnStore()
         try {
             TurnStoreContractTests.testControlQueueAckRemoveBatchPruneClear(store)
@@ -101,20 +83,10 @@ val inMemoryTurnStoreTest by testSuite(
         }
     }
 
-    test("publishCommandReply and awaitCommandReply before/after/timeout") {
+    test("subscribeActiveTurnAgents, cancelling stays active, queued-only stays idle, deleteAgentState") {
         val store = InMemoryTurnStore()
         try {
-            TurnStoreContractTests.testCommandReplyBeforeAndAfterAwait(store)
-        } finally {
-            store.close()
-        }
-    }
-
-    test("listActiveAgentIds and multi-agent isolation") {
-        val clock = FakeClock()
-        val store = InMemoryTurnStore(leaseTtlMs = 5_000L, claimTtlMs = 10_000L, nowMs = clock::now)
-        try {
-            TurnStoreContractTests.testListActiveAgentIdsAndMultiAgentIsolation(store) { delta -> clock.advance(delta) }
+            TurnStoreContractTests.testActiveTurnAgentsSubscriptionAndDelete(store)
         } finally {
             store.close()
         }
@@ -123,12 +95,12 @@ val inMemoryTurnStoreTest by testSuite(
     test("closed InMemoryTurnStore rejects subsequent operations") {
         val store = InMemoryTurnStore()
         store.close()
-        store.close() // idempotent
+        store.close()
         assertFailsWith<IllegalStateException> {
             store.getTurnState(AgentId(1))
         }
         assertFailsWith<IllegalStateException> {
-            store.startTurn(AgentId(1), "t", TurnState.RequestLlm.Streaming(1L, 0))
+            store.startTurn(AgentId(1), "t")
         }
     }
 }

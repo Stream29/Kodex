@@ -3,21 +3,22 @@
 package io.github.stream29.kodex.clientagent
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.env.protocol.ChunkStream
 import io.github.stream29.kodex.env.protocol.ConnectionGeneration
 import io.github.stream29.kodex.env.protocol.EnvironmentControlFrame
 import io.github.stream29.kodex.env.protocol.EnvironmentOperation
 import io.github.stream29.kodex.env.protocol.EnvironmentOperationResult
 import io.github.stream29.kodex.env.protocol.ExecutionCallId
 import io.github.stream29.kodex.env.protocol.OsPlatform
-import io.github.stream29.kodex.mcp.contract.McpServerConfiguration
 import io.github.stream29.kodex.tool.applypatch.ApplyPatchToolClient
 import io.github.stream29.kodex.tool.unifiedexec.UnifiedExecCompletedSessionRetentionMillis
 import io.github.stream29.kodex.tool.unifiedexec.UnifiedExecDefaultMaxOutputTokens
-import io.github.stream29.kodex.tool.unifiedexec.UnifiedExecMaximumOutputByteCount
 import io.github.stream29.kodex.tool.unifiedexec.UnifiedExecMaximumYieldTimeMillis
+import io.github.stream29.kodex.tool.unifiedexec.UnifiedExecMinimumYieldTimeMillis
+import io.github.stream29.kodex.tool.unifiedexec.UnifiedExecWindowsMinimumYieldTimeMillis
+import io.github.stream29.kodex.tool.unifiedexec.truncateUnifiedExecOutputToTokenBudget
 import io.github.stream29.kodex.utils.applypatch.parsePatch
 import io.github.stream29.kodex.utils.coroutines.supervisorChildScope
+import io.github.stream29.kodex.utils.images.detectRawMediaMimeType
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.CoroutineFileSystem
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSystem
 import io.github.stream29.kodex.utils.shellclient.ProcessSession
@@ -28,6 +29,7 @@ import io.github.stream29.kodex.utils.shellclient.default
 import io.github.stream29.kodex.utils.shellclient.renderedBytes
 import io.github.stream29.kodex.utils.shellclient.shellTypeOrNull
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
@@ -54,8 +56,7 @@ import kotlin.time.Duration.Companion.seconds
 
 public actual class DefaultClientAgentExecutor internal constructor(
     parentScope: CoroutineScope,
-    osPlatform: OsPlatform,
-    localMcpServers: Map<String, McpServerConfiguration>,
+    private val osPlatform: OsPlatform,
     userContextRoots: List<Path>?,
     userHomeOverride: Path?,
     defaultWorkingDirectory: Path?,
@@ -76,14 +77,11 @@ public actual class DefaultClientAgentExecutor internal constructor(
         userContextRoots = userContextRoots,
         virtualRootDirectory = virtualRootDirectory,
     )
-    private val localMcpHost: ClientAgentLocalMcpHost = ClientAgentLocalMcpHost(
-        parentScope = ownerScope,
-        initialServers = localMcpServers,
-    )
 
     private val processMutex: Mutex = Mutex()
     private val inFlightCallProcesses: MutableMap<ExecutionCallId, ProcessSession> = linkedMapOf()
     private val activeShellSessions: MutableMap<Int, TrackedShellSession> = linkedMapOf()
+    private val pendingResultSentGates: MutableMap<ExecutionCallId, CompletableDeferred<Unit>> = linkedMapOf()
     private var nextSessionId: Int = 1
 
     private val mutableTerminalExitPushes: MutableSharedFlow<EnvironmentControlFrame.TerminalExitedPush> =
@@ -97,33 +95,29 @@ public actual class DefaultClientAgentExecutor internal constructor(
         agentId: AgentId?,
         operation: EnvironmentOperation,
         injectedEnv: Map<String, String>,
-        onChunk: suspend (ChunkStream, ByteArray) -> Unit,
     ): EnvironmentOperationResult = when (operation) {
-        is EnvironmentOperation.ExecCommand -> executeShellCommand(callId, agentId, operation, injectedEnv, onChunk)
+        is EnvironmentOperation.ExecCommand -> executeShellCommand(callId, agentId, operation, injectedEnv)
         is EnvironmentOperation.WriteStdin -> executeWriteStdin(operation)
         is EnvironmentOperation.ReadShellOutput -> executeReadShellOutput(operation)
         is EnvironmentOperation.CloseShellSession -> executeCloseShellSession(operation)
         is EnvironmentOperation.ApplyPatch -> executeApplyPatch(operation)
-        is EnvironmentOperation.ReadMedia -> executeReadMedia(operation, onChunk)
+        is EnvironmentOperation.ReadMedia -> executeReadMedia(operation)
         is EnvironmentOperation.ValidateDirectory -> pathResolver.validateDirectory(operation.path)
         is EnvironmentOperation.ListDirectories -> pathResolver.listDirectories(operation.path)
-        is EnvironmentOperation.EvaluateContextPaths -> contextScanner.evaluateContextPaths(operation.workingDirectory)
         is EnvironmentOperation.ScanEnvironmentContext -> contextScanner.scanEnvironmentContext(
             workingDirectory = operation.workingDirectory,
-            knownFingerprints = operation.knownFingerprints,
+            sources = operation.sources,
         )
-        EnvironmentOperation.ListLocalMcpServers -> localMcpHost.listServers()
-        is EnvironmentOperation.ListLocalMcpTools -> localMcpHost.listTools(operation.serverName)
-        is EnvironmentOperation.CallLocalMcpTool -> localMcpHost.callTool(
-            serverName = operation.serverName,
-            toolName = operation.toolName,
-            argumentsJson = operation.argumentsJson,
-        )
-        is EnvironmentOperation.ReconnectLocalMcpServer -> localMcpHost.reconnectServer(operation.serverName)
         is EnvironmentOperation.InvokeEnvironmentHook -> executeEnvironmentHook(callId, operation, injectedEnv)
     }
 
+    public actual override fun onCallResultSent(callId: ExecutionCallId) {
+        val gate = pendingResultSentGates.remove(callId)
+        gate?.complete(Unit)
+    }
+
     public actual override suspend fun cancelCall(callId: ExecutionCallId) {
+        pendingResultSentGates.remove(callId)?.complete(Unit)
         val process = processMutex.withLock { inFlightCallProcesses.remove(callId) } ?: return
         terminateAndAwaitProcess(process)
     }
@@ -136,9 +130,12 @@ public actual class DefaultClientAgentExecutor internal constructor(
             inFlightCallProcesses.clear()
             sessionsToCleanup += activeShellSessions.values
             activeShellSessions.clear()
+            pendingResultSentGates.values.forEach { it.complete(Unit) }
+            pendingResultSentGates.clear()
         }
         for (session in sessionsToCleanup) {
             session.disconnected = true
+            session.resultSentGate.complete(Unit)
             session.exitWatcherJob?.cancel()
             processesToTerminate += session.process
         }
@@ -150,7 +147,6 @@ public actual class DefaultClientAgentExecutor internal constructor(
     }
 
     public actual override fun close() {
-        runCatching { localMcpHost.close() }
         runCatching { shellClient.close() }
         ownerScope.cancel()
     }
@@ -160,7 +156,6 @@ public actual class DefaultClientAgentExecutor internal constructor(
         agentId: AgentId?,
         operation: EnvironmentOperation.ExecCommand,
         injectedEnv: Map<String, String>,
-        onChunk: suspend (ChunkStream, ByteArray) -> Unit,
     ): EnvironmentOperationResult.ShellOutput {
         require(operation.command.isNotBlank()) { "ExecCommand.command must not be blank" }
         require(operation.yieldTimeMillis >= 0L) { "ExecCommand.yieldTimeMillis must not be negative" }
@@ -180,13 +175,23 @@ public actual class DefaultClientAgentExecutor internal constructor(
         )
 
         val process = shellClient.start(command)
-        processMutex.withLock {
-            inFlightCallProcesses[callId] = process
-        }
-
+        var registeredInFlight = false
         var promotedToBackground = false
         return try {
-            val yieldMillis = operation.yieldTimeMillis.coerceIn(0L, UnifiedExecMaximumYieldTimeMillis)
+            processMutex.withLock {
+                inFlightCallProcesses[callId] = process
+                registeredInFlight = true
+            }
+            val minYield = if (osPlatform == OsPlatform.Windows) {
+                UnifiedExecWindowsMinimumYieldTimeMillis
+            } else {
+                UnifiedExecMinimumYieldTimeMillis
+            }
+            val yieldMillis = if (operation.yieldTimeMillis == 0L) {
+                0L
+            } else {
+                operation.yieldTimeMillis.coerceIn(minYield, UnifiedExecMaximumYieldTimeMillis)
+            }
             val completedExitCode = if (yieldMillis == 0L) {
                 if (process.exitCode.isCompleted) process.exitCode.await() else null
             } else {
@@ -197,37 +202,44 @@ public actual class DefaultClientAgentExecutor internal constructor(
 
             val slice = process.stdout.read(offset = 0uL, limit = UInt.MAX_VALUE)
             val rawBytes = slice.renderedBytes()
-            if (rawBytes.isNotEmpty()) {
-                emitChunked(ChunkStream.Stdout, rawBytes, onChunk)
-            }
             val tokenBudget = operation.maxOutputTokens?.toLong() ?: UnifiedExecDefaultMaxOutputTokens
-            val outputText = rawBytes.decodeToString().truncateToTokenBudget(tokenBudget)
+            val truncated = rawBytes.decodeToString().truncateUnifiedExecOutputToTokenBudget(tokenBudget)
 
-            if (completedExitCode != null) {
+            // Re-check exit completion synchronously before promoting to background so initial ShellOutput
+            // is serialized with exit state.
+            val finalExitCode = completedExitCode
+                ?: if (process.exitCode.isCompleted) runCatching { process.exitCode.await() }.getOrNull() else null
+
+            if (finalExitCode != null) {
                 terminateAndAwaitProcess(process)
                 EnvironmentOperationResult.ShellOutput(
                     sessionId = null,
                     registrationNonce = null,
-                    output = outputText,
-                    exitCode = completedExitCode,
+                    output = truncated.text,
+                    exitCode = finalExitCode,
                     running = false,
                     totalBytes = slice.totalByteCount,
+                    originalTokenCount = truncated.originalTokenCount,
                 )
             } else {
+                val resultSentGate = CompletableDeferred<Unit>()
                 val tracked = registerBackgroundSession(
+                    callId = callId,
                     process = process,
                     agentId = agentId,
                     commandName = deriveCommandName(operation.command),
                     initialOffset = slice.nextOffset,
+                    resultSentGate = resultSentGate,
                 )
                 promotedToBackground = true
                 EnvironmentOperationResult.ShellOutput(
                     sessionId = tracked.sessionId,
                     registrationNonce = tracked.registrationNonce,
-                    output = outputText,
+                    output = truncated.text,
                     exitCode = null,
                     running = true,
                     totalBytes = slice.totalByteCount,
+                    originalTokenCount = truncated.originalTokenCount,
                 )
             }
         } catch (cancelled: CancellationException) {
@@ -246,9 +258,11 @@ public actual class DefaultClientAgentExecutor internal constructor(
             throw failure
         } finally {
             withContext(NonCancellable) {
-                processMutex.withLock {
-                    if (inFlightCallProcesses[callId] === process) {
-                        inFlightCallProcesses.remove(callId)
+                if (registeredInFlight) {
+                    processMutex.withLock {
+                        if (inFlightCallProcesses[callId] === process) {
+                            inFlightCallProcesses.remove(callId)
+                        }
                     }
                 }
             }
@@ -264,6 +278,9 @@ public actual class DefaultClientAgentExecutor internal constructor(
         }
         val session = processMutex.withLock { activeShellSessions[operation.sessionId] }
             ?: throw IllegalArgumentException("Shell session ${operation.sessionId} does not exist or has expired")
+        require(session.registrationNonce == operation.registrationNonce) {
+            "Shell session ${operation.sessionId} registrationNonce mismatch"
+        }
 
         val readOffset = session.lastReadOffset
         if (operation.chars.isNotEmpty()) {
@@ -286,14 +303,15 @@ public actual class DefaultClientAgentExecutor internal constructor(
         val slice = session.process.stdout.read(offset = readOffset, limit = UInt.MAX_VALUE)
         session.lastReadOffset = slice.nextOffset
         val tokenBudget = operation.maxOutputTokens?.toLong() ?: UnifiedExecDefaultMaxOutputTokens
-        val outputText = slice.renderedBytes().decodeToString().truncateToTokenBudget(tokenBudget)
+        val truncated = slice.renderedBytes().decodeToString().truncateUnifiedExecOutputToTokenBudget(tokenBudget)
         return EnvironmentOperationResult.ShellOutput(
             sessionId = session.sessionId,
             registrationNonce = session.registrationNonce,
-            output = outputText,
+            output = truncated.text,
             exitCode = completedExitCode,
             running = completedExitCode == null,
             totalBytes = slice.totalByteCount,
+            originalTokenCount = truncated.originalTokenCount,
         )
     }
 
@@ -334,6 +352,7 @@ public actual class DefaultClientAgentExecutor internal constructor(
             found
         }
         session.closedByClient = true
+        session.resultSentGate.complete(Unit)
         session.exitWatcherJob?.cancel()
         val exitCode = terminateAndAwaitProcess(session.process) ?: session.exitCode
         val slice = runCatching { session.process.stdout.read(offset = session.lastReadOffset, limit = UInt.MAX_VALUE) }
@@ -349,14 +368,17 @@ public actual class DefaultClientAgentExecutor internal constructor(
     }
 
     private suspend fun registerBackgroundSession(
+        callId: ExecutionCallId,
         process: ProcessSession,
         agentId: AgentId?,
         commandName: String,
         initialOffset: ULong,
+        resultSentGate: CompletableDeferred<Unit>,
     ): TrackedShellSession {
         val tracked = processMutex.withLock {
             val allocatedId = allocateSessionIdLocked()
             val nonce = randomHexNonce()
+            pendingResultSentGates[callId] = resultSentGate
             TrackedShellSession(
                 sessionId = allocatedId,
                 registrationNonce = nonce,
@@ -364,6 +386,7 @@ public actual class DefaultClientAgentExecutor internal constructor(
                 commandName = commandName,
                 process = process,
                 lastReadOffset = initialOffset,
+                resultSentGate = resultSentGate,
             ).also { created ->
                 activeShellSessions[allocatedId] = created
             }
@@ -378,6 +401,10 @@ public actual class DefaultClientAgentExecutor internal constructor(
                 return@launch
             }
             tracked.exitCode = exitCode
+            // Ensure initial CallResult(ShellOutput) has been sent before pushing TerminalExitedPush.
+            withTimeoutOrNull(ResultSentGateTimeoutMillis) {
+                tracked.resultSentGate.await()
+            }
             if (!tracked.closedByClient && !tracked.disconnected && tracked.agentId != null) {
                 val tailOutput = readTailOutput(process)
                 mutableTerminalExitPushes.tryEmit(
@@ -385,6 +412,7 @@ public actual class DefaultClientAgentExecutor internal constructor(
                         generation = ConnectionGeneration(1L),
                         agentId = tracked.agentId,
                         sessionId = tracked.sessionId,
+                        registrationNonce = tracked.registrationNonce,
                         commandName = tracked.commandName,
                         tailOutput = tailOutput,
                         exitCode = exitCode,
@@ -439,10 +467,12 @@ public actual class DefaultClientAgentExecutor internal constructor(
 
     private suspend fun executeReadMedia(
         operation: EnvironmentOperation.ReadMedia,
-        onChunk: suspend (ChunkStream, ByteArray) -> Unit,
     ): EnvironmentOperationResult.MediaRead {
         require(operation.path.isNotBlank()) { "ReadMedia.path must not be blank" }
         require(operation.maxBytes > 0L) { "ReadMedia.maxBytes must be positive: ${operation.maxBytes}" }
+        val maxEncodedPayloadBytes = 10 * 1024 * 1024
+        val maxRawBytesForBudget = (maxEncodedPayloadBytes.toLong() / 4L) * 3L
+        val effectiveMaxBytes = minOf(operation.maxBytes, maxRawBytesForBudget)
 
         val resolved = pathResolver.resolveFile(operation.workingDirectory, operation.path)
         val metadata = fileSystem.metadataOrNull(resolved.physical)
@@ -450,22 +480,23 @@ public actual class DefaultClientAgentExecutor internal constructor(
         require(metadata.isRegularFile) {
             "Media path is not a regular file: ${operation.path}"
         }
-        require(metadata.size <= operation.maxBytes) {
-            "Media file size (${metadata.size} bytes) exceeds maxBytes limit (${operation.maxBytes} bytes)"
+        require(metadata.size <= effectiveMaxBytes) {
+            "Media file size (${metadata.size} bytes) exceeds maxBytes limit ($effectiveMaxBytes bytes; 10 MiB encoded budget)"
         }
 
-        val bytes = fileSystem.readBytes(resolved.physical, maxByteCount = operation.maxBytes + 1L)
-        require(bytes.size.toLong() <= operation.maxBytes) {
-            "Media file size (${bytes.size} bytes) exceeds maxBytes limit (${operation.maxBytes} bytes)"
+        val bytes = fileSystem.readBytes(resolved.physical, maxByteCount = effectiveMaxBytes + 1L)
+        require(bytes.size.toLong() <= effectiveMaxBytes) {
+            "Media file size (${bytes.size} bytes) exceeds maxBytes limit ($effectiveMaxBytes bytes; 10 MiB encoded budget)"
         }
 
         val mimeType = detectMediaMimeType(bytes, resolved.physical.name)
-        if (bytes.isNotEmpty()) {
-            emitChunked(ChunkStream.MediaBytes, bytes, onChunk)
+        val encoded = Base64.encode(bytes)
+        require(encoded.length <= maxEncodedPayloadBytes) {
+            "Encoded media payload (${encoded.length} bytes) exceeds 10 MiB budget"
         }
         return EnvironmentOperationResult.MediaRead(
             mimeType = mimeType,
-            dataBase64 = Base64.encode(bytes),
+            dataBase64 = encoded,
             byteSize = bytes.size.toLong(),
         )
     }
@@ -546,25 +577,10 @@ public actual class DefaultClientAgentExecutor internal constructor(
             ?: throw IllegalArgumentException("Unsupported shell: '$requestedShell'")
         return Shell(type = shellType, path = Path(requestedShell))
     }
-
-    private suspend fun emitChunked(
-        stream: ChunkStream,
-        bytes: ByteArray,
-        onChunk: suspend (ChunkStream, ByteArray) -> Unit,
-    ) {
-        var offset = 0
-        while (offset < bytes.size) {
-            val end = minOf(offset + StreamChunkSizeBytes, bytes.size)
-            val slice = if (offset == 0 && end == bytes.size) bytes else bytes.copyOfRange(offset, end)
-            onChunk(stream, slice)
-            offset = end
-        }
-    }
 }
 
 public actual fun CoroutineScope.DefaultClientAgentExecutor(
     osPlatform: OsPlatform,
-    localMcpServers: Map<String, McpServerConfiguration>,
     userContextRoots: List<Path>?,
     userHomeOverride: Path?,
     defaultWorkingDirectory: Path?,
@@ -572,7 +588,6 @@ public actual fun CoroutineScope.DefaultClientAgentExecutor(
 ): DefaultClientAgentExecutor = DefaultClientAgentExecutor(
     parentScope = this,
     osPlatform = osPlatform,
-    localMcpServers = localMcpServers,
     userContextRoots = userContextRoots,
     userHomeOverride = userHomeOverride,
     defaultWorkingDirectory = defaultWorkingDirectory,
@@ -586,6 +601,7 @@ private class TrackedShellSession(
     val commandName: String,
     val process: ProcessSession,
     var lastReadOffset: ULong,
+    val resultSentGate: CompletableDeferred<Unit>,
 ) {
     var exitCode: Int? = null
     var closedByClient: Boolean = false
@@ -608,69 +624,8 @@ private fun randomHexNonce(): String {
     return chars.concatToString()
 }
 
-private fun String.truncateToTokenBudget(maxOutputTokens: Long): String {
-    val bytes = encodeToByteArray()
-    val byteBudget = minOf(
-        maxOutputTokens.coerceAtMost(UnifiedExecMaximumOutputByteCount.toLong() / 4L) * 4L,
-        UnifiedExecMaximumOutputByteCount.toLong(),
-    ).toInt()
-    if (bytes.size <= byteBudget) return this
-    if (byteBudget <= 0) {
-        val originalTokens = (bytes.size.toLong() + 3L) / 4L
-        return "...$originalTokens tokens truncated..."
-    }
-    val headBudget = byteBudget / 2
-    val tailBudget = byteBudget - headBudget
-    var headEnd = minOf(bytes.size, headBudget)
-    while (headEnd in 1 until bytes.size && (bytes[headEnd].toInt() and 0b1100_0000) == 0b1000_0000) {
-        headEnd -= 1
-    }
-    var tailStart = (bytes.size - tailBudget).coerceAtLeast(0)
-    while (tailStart < bytes.size && (bytes[tailStart].toInt() and 0b1100_0000) == 0b1000_0000) {
-        tailStart += 1
-    }
-    val omittedTokens = ((bytes.size - byteBudget).toLong() + 3L) / 4L
-    val prefix = bytes.decodeToString(endIndex = headEnd)
-    val suffix = bytes.decodeToString(startIndex = tailStart)
-    return "$prefix...$omittedTokens tokens truncated...$suffix"
-}
-
 internal fun detectMediaMimeType(bytes: ByteArray, fileName: String): String {
-    if (bytes.size >= 8 &&
-        bytes[0] == 0x89.toByte() &&
-        bytes[1] == 0x50.toByte() &&
-        bytes[2] == 0x4E.toByte() &&
-        bytes[3] == 0x47.toByte() &&
-        bytes[4] == 0x0D.toByte() &&
-        bytes[5] == 0x0A.toByte() &&
-        bytes[6] == 0x1A.toByte() &&
-        bytes[7] == 0x0A.toByte()
-    ) {
-        return "image/png"
-    }
-    if (bytes.size >= 3 &&
-        bytes[0] == 0xFF.toByte() &&
-        bytes[1] == 0xD8.toByte() &&
-        bytes[2] == 0xFF.toByte()
-    ) {
-        return "image/jpeg"
-    }
-    if (bytes.size >= 6) {
-        val header = bytes.decodeToString(startIndex = 0, endIndex = 6)
-        if (header == "GIF87a" || header == "GIF89a") return "image/gif"
-    }
-    if (bytes.size >= 12) {
-        val riff = bytes.decodeToString(startIndex = 0, endIndex = 4)
-        val webp = bytes.decodeToString(startIndex = 8, endIndex = 12)
-        if (riff == "RIFF" && webp == "WEBP") return "image/webp"
-    }
-    if (bytes.size >= 5 && bytes.decodeToString(startIndex = 0, endIndex = 5) == "%PDF-") {
-        return "application/pdf"
-    }
-    if (bytes.size >= 2 && bytes[0] == 0x42.toByte() && bytes[1] == 0x4D.toByte()) {
-        return "image/bmp"
-    }
-
+    bytes.detectRawMediaMimeType()?.let { return it }
     return when (fileName.substringAfterLast('.', missingDelimiterValue = "").lowercase()) {
         "png" -> "image/png"
         "jpg", "jpeg" -> "image/jpeg"
@@ -690,5 +645,5 @@ internal fun detectMediaMimeType(bytes: ByteArray, fileName: String): String {
 
 private val EnvironmentHookTimeout = 10.seconds
 private const val ProcessShutdownWaitMillis: Long = 3_000L
-private const val StreamChunkSizeBytes: Int = 64 * 1024
+private const val ResultSentGateTimeoutMillis: Long = 2_000L
 private const val TerminalExitTailMaxBytes: ULong = 4096uL

@@ -9,6 +9,7 @@ import io.github.stream29.kodex.openai.ReasoningEffort
 import io.github.stream29.kodex.openai.ServiceTier
 import io.github.stream29.kodex.openai.availableServiceTiers
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSystem
+import io.github.stream29.kodex.utils.osenvironment.userHomeDirectory
 import kotlinx.coroutines.CancellationException
 import kotlinx.io.files.Path
 
@@ -22,40 +23,22 @@ internal sealed interface SubagentCreationDecision {
     }
 }
 
-/** Decides from one captured parent settings snapshot. Does not open or create an Agent. */
+/** Decides from one captured parent settings snapshot using an authoritative host directory resolver. */
 internal suspend fun decideSubagentCreation(
     parent: KodexAgentSettings,
     modelOverride: OpenAiModelId?,
     effortOverride: ReasoningEffort?,
     directoryOverride: String?,
     models: () -> List<ModelInfo>,
-): SubagentCreationDecision = decideSubagentCreationWithResolver(
-    parent = parent,
-    modelOverride = modelOverride,
-    effortOverride = effortOverride,
-    directoryOverride = directoryOverride,
-    models = models,
-    resolveDirectory = null,
-)
-
-internal suspend fun decideSubagentCreationWithResolver(
-    parent: KodexAgentSettings,
-    modelOverride: OpenAiModelId?,
-    effortOverride: ReasoningEffort?,
-    directoryOverride: String?,
-    models: () -> List<ModelInfo>,
-    resolveDirectory: (suspend (value: String, mustBeAbsolute: Boolean) -> Path?)?,
+    resolveDirectory: suspend (value: String, mustBeAbsolute: Boolean) -> String?,
 ): SubagentCreationDecision {
     if (parent.subagentCreationMode == SubagentCreationMode.Reject) {
         return SubagentCreationDecision.Rejected.CreationRejected
     }
-    val rawTarget = directoryOverride ?: parent.cwd.toString()
+    val rawTarget = directoryOverride ?: parent.cwd
     val mustBeAbsolute = directoryOverride != null
-    val cwd = (if (resolveDirectory != null) {
-        resolveDirectory(rawTarget, mustBeAbsolute)
-    } else {
-        resolveSpawnDirectory(rawTarget, mustBeAbsolute)
-    }) ?: return SubagentCreationDecision.Rejected.InvalidDirectory
+    val cwd = resolveDirectory(rawTarget, mustBeAbsolute)
+        ?: return SubagentCreationDecision.Rejected.InvalidDirectory
     val model = modelOverride ?: parent.model
     val effort = effortOverride ?: parent.reasoning.effort
     if (!supportsSpawnConfiguration(models(), model, modelOverride != null, effort, parent.serviceTier)) {
@@ -83,13 +66,23 @@ internal fun supportsSpawnConfiguration(
         tier in info.availableServiceTiers()
 }
 
-internal suspend fun resolveSpawnDirectory(value: String, mustBeAbsolute: Boolean = true): Path? {
+internal suspend fun resolveSpawnDirectory(value: String, mustBeAbsolute: Boolean = true): String? {
     if (value.isBlank() || '\u0000' in value) return null
     return try {
-        val path = Path(value)
-        if (mustBeAbsolute && !path.isAbsolute) return null
+        val path = when {
+            value == "~" -> userHomeDirectory() ?: return null
+            value.startsWith("~/") || value.startsWith("~\\") -> {
+                val home = userHomeDirectory() ?: return null
+                Path(home, value.substring(2))
+            }
+            else -> {
+                val raw = Path(value)
+                if (mustBeAbsolute && !raw.isAbsolute) return null
+                raw
+            }
+        }
         val resolved = SystemCoroutineFileSystem.resolve(path)
-        resolved.takeIf { SystemCoroutineFileSystem.metadataOrNull(it)?.isDirectory == true }
+        resolved.takeIf { SystemCoroutineFileSystem.metadataOrNull(it)?.isDirectory == true }?.toString()
     } catch (cancelled: CancellationException) {
         throw cancelled
     } catch (_: Exception) {

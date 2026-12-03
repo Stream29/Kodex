@@ -140,14 +140,14 @@ val sessionSettingsComponentViewModelTest by testSuite {
                 val next = assertNotNull(vm.directoryPicker.value)
                 assertSame(browsers[1], next.selection.picker)
                 assertEquals(1, browsers[0].closes)
-                assertFailsWith<IllegalStateException> { first.selection.select(Path("/late")) }
+                assertFailsWith<IllegalStateException> { first.selection.select("/late") }
                 assertFalse(vm.dismissWorkingDirectoryPicker(first))
                 assertSame(next, vm.directoryPicker.value)
-                next.selection.select(Path("/chosen"))
+                next.selection.select("/chosen")
                 assertNull(vm.directoryPicker.value)
                 assertEquals(1, browsers[1].closes)
                 runCurrent()
-                assertEquals(listOf(7L to source.configuration.copy(workingDirectory = Path("/chosen"))), source.writes)
+                assertEquals(listOf(7L to source.configuration.copy(workingDirectory = "/chosen")), source.writes)
             } finally { vm.close() }
         }
     }
@@ -163,9 +163,9 @@ val sessionSettingsComponentViewModelTest by testSuite {
                     "target" -> source.state.value = SessionSettingsDataState.Unavailable
                     else -> source.publish(editable = false)
                 }
-                handle.selection.select(Path("/ignored"))
+                handle.selection.select("/ignored")
                 assertNull(vm.directoryPicker.value)
-                assertFailsWith<IllegalStateException> { handle.selection.select(Path("/twice")) }
+                assertFailsWith<IllegalStateException> { handle.selection.select("/twice") }
                 assertFalse(handle.selection.isActive)
                 runCurrent()
                 assertTrue(source.writes.isEmpty())
@@ -175,7 +175,7 @@ val sessionSettingsComponentViewModelTest by testSuite {
     test("null browser factory preserves old child while thrown failure is observable") {
         runTest {
             val source = SettingsSource()
-            var result: DirectoryPickerViewModel? = SettingsBrowser(Path("/initial"))
+            var result: DirectoryPickerViewModel? = SettingsBrowser("/initial")
             var failure: Throwable? = null
             val vm = createSessionSettingsViewModel(SessionSettingsDependencies(source, MutableStateFlow(emptyList()), {
                 failure?.let { throw it }; result
@@ -218,16 +218,16 @@ val sessionSettingsComponentViewModelTest by testSuite {
     test("ordinary failures report frozen cwd once and do not block the next command") {
         runTest {
             val source = SettingsSource()
-            val failures = mutableListOf<Pair<Throwable, Path>>()
+            val failures = mutableListOf<Pair<Throwable, String>>()
             val expected = IllegalStateException("fake")
             source.onWrite = { throw expected }
             val vm = createSessionSettingsViewModel(SessionSettingsDependencies(source, MutableStateFlow(emptyList()),
                 reportUnhandledError = { error, cwd -> failures += error to cwd }), this)
             try {
                 vm.updateServiceTier(7, ServiceTier.Fast)
-                source.publish(revision = 8, cwd = Path("/new"))
+                source.publish(revision = 8, cwd = "/new")
                 runCurrent()
-                assertEquals(listOf<Pair<Throwable, Path>>(expected to Path("/initial")), failures)
+                assertEquals(listOf<Pair<Throwable, String>>(expected to "/initial"), failures)
                 source.onWrite = {}
                 vm.requestRename(8)
                 val rename = assertNotNull(vm.rename.value)
@@ -323,7 +323,7 @@ val sessionSettingsComponentViewModelTest by testSuite {
 private fun model(id: String) = ModelInfo(OpenAiModelId(id), id)
 private class SettingsSource : SessionSettingsDataSource {
     val configuration = SessionSettingsConfiguration(
-        OpenAiModelId("current"), Path("/initial"), ReasoningEffort.Medium, ServiceTier.Default,
+        OpenAiModelId("current"), "/initial", ReasoningEffort.Medium, ServiceTier.Default,
         RequestUserInputMode.AskUser,
     )
     private val initial = SessionSettingsSnapshot(7, "Original", configuration, true)
@@ -333,7 +333,7 @@ private class SettingsSource : SessionSettingsDataSource {
     var closes = 0
     var result = true
     var onWrite: suspend () -> Unit = {}
-    fun publish(revision: Long = 7, editable: Boolean = true, cwd: Path = Path("/initial")) {
+    fun publish(revision: Long = 7, editable: Boolean = true, cwd: String = "/initial") {
         state.value = SessionSettingsDataState.Available(
             initial.copy(revision = revision, editable = editable, configuration = configuration.copy(workingDirectory = cwd)),
         )
@@ -349,13 +349,13 @@ private class SettingsSource : SessionSettingsDataSource {
     }
     override fun close() { closes++ }
 }
-private class SettingsBrowser(path: Path) : DirectoryPickerViewModel {
+private class SettingsBrowser(path: String) : DirectoryPickerViewModel {
     override val state = MutableStateFlow(DirectoryPickerState(
         loadState = DirectoryPickerLoadState.Ready(1, path, path, emptyList(), null, emptyMap()),
     ))
     override val effects = emptyFlow<DirectoryPickerEffect>()
     var closes = 0
-    override fun navigateTo(directory: Path) = Unit
+    override fun navigateTo(directory: String) = Unit
     override fun navigateUp() = Unit
     override fun updateFilter(query: String) = Unit
     override fun clearFilter() = Unit

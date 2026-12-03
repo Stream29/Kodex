@@ -3,7 +3,6 @@ package io.github.stream29.kodex.agentsession.postgres
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.postgres.AgentsTable
 import io.github.stream29.kodex.agentstorage.postgres.SessionCatalogViewTable
-import io.github.stream29.kodex.agentstorage.postgres.SessionGroupsTable
 import org.jetbrains.exposed.v1.core.eq
 import org.jetbrains.exposed.v1.jdbc.batchInsert
 import org.jetbrains.exposed.v1.jdbc.update
@@ -15,19 +14,6 @@ val postgresSessionGroupReadsTest by testSuite {
     test("group pages use explicit DESC NULLS LAST ordering, independent Session numbers, exact hidden count, and composite (environmentId, cwd) isolation") {
         withIsolatedSessionPostgres { db ->
             db.transaction {
-                val groupsSeed = listOf(
-                    Triple("local", "p:/a" to "/a", 3L),
-                    Triple("env-remote", "p:/a" to "/a", 9L),
-                    Triple("local", "p:/archived" to "/archived", 7L),
-                    Triple("local", "null" to null, 1L),
-                )
-                SessionGroupsTable.batchInsert(groupsSeed, shouldReturnGeneratedValues = false) { (env, cwdPair, nonce) ->
-                    this[SessionGroupsTable.environmentId] = env
-                    this[SessionGroupsTable.cwdKey] = cwdPair.first
-                    this[SessionGroupsTable.cwd] = cwdPair.second
-                    this[SessionGroupsTable.groupNonce] = nonce
-                }
-
                 val agentsSeed = listOf(
                     10 to false,
                     11 to false,
@@ -93,13 +79,11 @@ val postgresSessionGroupReadsTest by testSuite {
                 AgentsTable.update({ AgentsTable.agentId eq 15 }) { it[completed] = false }
 
                 val limited = readSessionGroupPage("/a", false, 2, environmentId = "local")
-                assertEquals(3L, limited.nonce)
                 assertEquals(listOf(11, 10), limited.entries.map { it.rootAgentId.value })
                 assertEquals(1, limited.hiddenCount)
 
                 // Remote /a page is completely isolated from local /a!
                 val remotePage = readSessionGroupPage("/a", true, null, environmentId = "env-remote")
-                assertEquals(9L, remotePage.nonce)
                 assertEquals(listOf(16), remotePage.entries.map { it.rootAgentId.value })
                 assertEquals(0, remotePage.hiddenCount)
 
@@ -110,8 +94,9 @@ val postgresSessionGroupReadsTest by testSuite {
 
                 assertTrue(readSessionGroupPage("/archived", false, 5).entries.isEmpty())
                 assertEquals(listOf(15), readSessionGroupPage(null, false, 5).entries.map { it.rootAgentId.value })
-                assertEquals(0L, readSessionGroupPage("/missing", true, 5).nonce)
-                assertEquals(0L, readSessionGroupPage("/archived", true, 5, environmentId = "env-remote").nonce)
+                assertTrue(readSessionGroupPage("/missing", true, 5).entries.isEmpty())
+                assertEquals(0, readSessionGroupPage("/missing", true, 0).hiddenCount)
+                assertTrue(readSessionGroupPage("/archived", true, 5, environmentId = "env-remote").entries.isEmpty())
             }
         }
     }

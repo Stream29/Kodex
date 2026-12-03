@@ -3,19 +3,20 @@
 package io.github.stream29.kodex.app.cloudbackend
 
 import io.github.oshai.kotlinlogging.KotlinLogging
+import io.github.stream29.kodex.agentruntime.contract.AgentResumeNotAdmittedException
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.agentturn.contract.TurnStore
+import io.github.stream29.kodex.agentturn.core.TurnWakeupSource
 import io.github.stream29.kodex.agentturn.core.TurnWakeupWorker
 import io.github.stream29.kodex.agentturn.core.TurnWatchdog
 import io.github.stream29.kodex.env.protocol.AgentConnectWebSocketPath
 import io.github.stream29.kodex.env.protocol.EnvironmentControlJson
+import io.github.stream29.kodex.env.protocol.TokenRole
 import io.github.stream29.kodex.rpc.client.RpcWireSerializers
 import io.github.stream29.kodex.rpc.server.BackendServices
+import io.github.stream29.kodex.rpc.server.RpcCallerIdentity
 import io.github.stream29.kodex.utils.coroutines.cancelAndJoin
 import io.github.stream29.kodex.utils.coroutines.supervisorChildScope
-import io.github.stream29.kodex.utils.ktorclientext.createPlatformHttpClient
-import io.github.stream29.kodex.utils.mq.MqBroker
-import io.ktor.client.plugins.HttpTimeout
 import io.ktor.http.HttpStatusCode
 import io.ktor.serialization.kotlinx.KotlinxWebsocketSerializationConverter
 import io.ktor.server.application.install
@@ -45,6 +46,8 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -56,7 +59,9 @@ import kotlinx.rpc.krpc.ktor.server.KrpcRoute
 import kotlinx.rpc.krpc.ktor.server.rpc
 import kotlinx.rpc.krpc.serialization.json.json as krpcJson
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.reflect.KClass
+import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 
 private val serverLogger = KotlinLogging.logger {}
@@ -65,7 +70,7 @@ private val serverLogger = KotlinLogging.logger {}
  * Starts the Ktor Netty Cloud Backend server serving static pre-compressed Wasm assets,
  * health/readiness probes, role-scoped device-token / cookie authentication, same-origin kRPC
  * WebSocket (`/rpc/v1`), Environment Agent execution control WebSocket (`/agent/v1/connect`),
- * environment management APIs, and Cloud OAuth endpoints, and stops it cleanly when [block] completes.
+ * and Cloud OAuth callback endpoints, and stops it cleanly when [block] completes.
  */
 public suspend fun <R> withCloudBackendServer(
     config: CloudBackendServerConfig,
@@ -74,11 +79,12 @@ public suspend fun <R> withCloudBackendServer(
     services: BackendServices,
     oauthCallbackHub: CloudOAuthCallbackHub,
     checkRedisReady: suspend () -> Boolean,
-    checkRabbitMqReady: suspend () -> Boolean,
-    openAiDeviceAuthGateway: OpenAiDeviceAuthGateway? = null,
+    checkTurnWakeupWorkerReady: (suspend () -> Boolean)? = null,
     environmentHub: EnvironmentConnectionHub? = null,
+    environmentBridge: CloudEnvironmentRuntimeBridge? = null,
+    agentCliRegistry: AgentCliCredentialRegistry? = null,
     turnStore: TurnStore? = null,
-    mqBroker: MqBroker? = null,
+    turnWakeupSource: TurnWakeupSource? = null,
     enableTurnWakeupWorker: Boolean = true,
     enableTurnWatchdog: Boolean = true,
     block: suspend CoroutineScope.(CloudBackendHandle) -> R,
@@ -87,32 +93,71 @@ public suspend fun <R> withCloudBackendServer(
     val loadedTls = config.tls?.let(::loadPemKeyStore)
 
     var resolvedBackendUrl = config.publicBaseUrl?.trimEnd('/').orEmpty()
+    val effectiveRegistry = environmentHub?.agentCliRegistry ?: agentCliRegistry ?: AgentCliCredentialRegistry()
     val activeHub = environmentHub ?: EnvironmentConnectionHub(
         tokenStore = tokenStore,
         config = config.environmentHub,
         backendUrlProvider = { resolvedBackendUrl },
+        agentCliRegistry = effectiveRegistry,
     )
-    val boundEnvironmentBridge = CloudEnvironmentBridgeRegistry.get(services.sessionRepository)
-    boundEnvironmentBridge?.attachHub(activeHub)
-
-    val ownedOpenAiHttpClient = if (openAiDeviceAuthGateway == null) {
-        createPlatformHttpClient {
-            followRedirects = false
-            install(HttpTimeout) {
-                connectTimeoutMillis = 15_000
-                requestTimeoutMillis = 30_000
-                socketTimeoutMillis = 30_000
-            }
-        }
-    } else {
-        null
-    }
-    val deviceAuthGateway = openAiDeviceAuthGateway
-        ?: KtorOpenAiDeviceAuthGateway(config.openAiOAuth, requireNotNull(ownedOpenAiHttpClient))
+    environmentBridge?.attachHub(activeHub)
 
     val connectionsMutex = Mutex()
-    val activeRpcSessions: MutableSet<DefaultWebSocketServerSession> = ConcurrentHashMap.newKeySet()
+    val activeRpcSessions = ConcurrentHashMap<DefaultWebSocketServerSession, AuthenticatedPrincipal>()
     var stopping = false
+    val activeWakeupWorkerRef = AtomicReference<TurnWakeupWorker?>(null)
+    val effectiveCheckTurnWakeupWorkerReady: suspend () -> Boolean = checkTurnWakeupWorkerReady ?: {
+        if (turnStore != null && turnWakeupSource != null && enableTurnWakeupWorker) {
+            activeWakeupWorkerRef.get()?.isReady == true
+        } else {
+            true
+        }
+    }
+
+    val backgroundScope = supervisorChildScope()
+
+    suspend fun closeRpcSessionBounded(
+        wsSession: DefaultWebSocketServerSession,
+        reason: CloseReason,
+    ) {
+        runCatching {
+            val closedCleanly = withTimeoutOrNull(1.seconds) {
+                wsSession.close(reason)
+                wsSession.coroutineContext[Job]?.join()
+                true
+            }
+            if (closedCleanly != true) {
+                wsSession.cancel()
+                withTimeoutOrNull(500.milliseconds) {
+                    wsSession.coroutineContext[Job]?.join()
+                }
+            }
+        }
+    }
+
+    suspend fun closeRpcSessionsMatching(
+        reason: CloseReason,
+        predicate: (AuthenticatedPrincipal) -> Boolean,
+    ) {
+        val matching = activeRpcSessions.entries
+            .filter { predicate(it.value) }
+            .map { it.key }
+        if (matching.isEmpty()) return
+        coroutineScope {
+            matching.map { ws ->
+                async { closeRpcSessionBounded(ws, reason) }
+            }.awaitAll()
+        }
+    }
+
+    effectiveRegistry.setRevocationListener { revokedIds ->
+        if (revokedIds.isEmpty()) return@setRevocationListener
+        backgroundScope.launch(CoroutineName("agentcli-revocation-close")) {
+            closeRpcSessionsMatching(CloseReason(CloseReason.Codes.VIOLATED_POLICY, "Credential revoked")) { principal ->
+                principal.agentCliCredential?.credentialId in revokedIds
+            }
+        }
+    }
 
     val engine = embeddedServer(
         factory = Netty,
@@ -138,7 +183,7 @@ public suspend fun <R> withCloudBackendServer(
         installTrustedForwardedHeaders(trustedProxies)
         installCloudJsonAndStatusPages()
         installCloudCallObservabilityAndCompression()
-        installCloudSecurityAndAuthPlugins(config, trustedProxies, database, tokenStore)
+        installCloudSecurityAndAuthPlugins(config, trustedProxies, database, tokenStore, effectiveRegistry)
 
         install(WebSockets) {
             maxFrameSize = 16L * 1024L * 1024L
@@ -163,11 +208,16 @@ public suspend fun <R> withCloudBackendServer(
                 trustedProxies = trustedProxies,
                 database = database,
                 tokenStore = tokenStore,
+                agentCliRegistry = effectiveRegistry,
                 activeHub = activeHub,
                 oauthCallbackHub = oauthCallbackHub,
-                deviceAuthGateway = deviceAuthGateway,
+                onBrowserSessionRevoked = { revokedSessionId ->
+                    closeRpcSessionsMatching(CloseReason(CloseReason.Codes.NORMAL, "Logged out")) { principal ->
+                        principal.viaCookie && principal.sessionId == revokedSessionId
+                    }
+                },
                 checkRedisReady = checkRedisReady,
-                checkRabbitMqReady = checkRabbitMqReady,
+                checkTurnWakeupWorkerReady = effectiveCheckTurnWakeupWorkerReady,
             )
 
             route("/rpc/v1") {
@@ -181,7 +231,7 @@ public suspend fun <R> withCloudBackendServer(
                             if (stopping) {
                                 false
                             } else {
-                                activeRpcSessions.add(wsSession)
+                                activeRpcSessions[wsSession] = principal
                                 true
                             }
                         }
@@ -192,7 +242,14 @@ public suspend fun <R> withCloudBackendServer(
                         coroutineContext[Job]?.invokeOnCompletion {
                             activeRpcSessions.remove(wsSession)
                         }
-                        services.register(this, allowAgentSql = principal.allowAgentSql)
+                        val caller: RpcCallerIdentity = principal.agentCliCredential?.let { cred ->
+                            RpcCallerIdentity.AgentCli(
+                                boundAgentId = cred.hostKey.agentId,
+                                boundInvocationId = cred.hostKey.invocationId,
+                                boundEnvironmentId = cred.hostKey.environmentId.value,
+                            )
+                        } ?: RpcCallerIdentity.Operator(allowAgentSql = principal.allowAgentSql)
+                        services.register(this, caller = caller)
                     }
                     get {
                         call.respond(HttpStatusCode.BadRequest, CloudErrorResponse("WebSocket upgrade required."))
@@ -219,14 +276,62 @@ public suspend fun <R> withCloudBackendServer(
 
     var primaryError: Throwable? = null
     var turnWorkerScope: CoroutineScope? = null
+    val notificationHookDispatcher = CloudNotificationHookDispatcher(
+        parentScope = this,
+        notifications = services.notifications,
+        hooksProvider = { services.settings.unified.current.backend.hooks },
+        database = database,
+        sessionRepository = services.sessionRepository,
+        hub = activeHub,
+    )
     try {
+        // Register in-process bounded notification hook dispatcher BEFORE readiness (§2.3.4).
+        notificationHookDispatcher.start()
         engine.startSuspend(wait = false)
         val boundPort = engine.engine.resolvedConnectors().single().port
         if (resolvedBackendUrl.isEmpty()) {
             val scheme = if (loadedTls != null) "https" else "http"
             resolvedBackendUrl = "$scheme://${config.host}:$boundPort"
         }
-        val activeTurnWatchdog = if (turnStore != null && mqBroker != null) {
+        // Start bounded periodic PG re-verification for active persistent frontend & daemon connections (§1.5.3).
+        backgroundScope.launch(CoroutineName("cloud-auth-reverify")) {
+            while (isActive) {
+                delay(config.authReverifyIntervalMs)
+                runCatching {
+                    val rpcSnapshot = activeRpcSessions.entries.map { it.key to it.value }
+                    for ((wsSession, principal) in rpcSnapshot) {
+                        val stillValid = withTimeoutOrNull(2.seconds) {
+                            when {
+                                principal.agentCliCredential != null ->
+                                    effectiveRegistry.isActive(principal.agentCliCredential.credentialId)
+                                principal.viaCookie && principal.sessionId != null ->
+                                    withContext(database.ioDispatcher) {
+                                        tokenStore.verifyBrowserSession(principal.sessionId) != null
+                                    }
+                                principal.role == TokenRole.FrontendClient ->
+                                    withContext(database.ioDispatcher) {
+                                        tokenStore.isTokenActive(principal.tokenId)
+                                    }
+                                else -> false
+                            }
+                        }
+                        if (stillValid == false) {
+                            closeRpcSessionBounded(
+                                wsSession,
+                                CloseReason(CloseReason.Codes.VIOLATED_POLICY, "Authentication revoked"),
+                            )
+                        }
+                    }
+                    withTimeoutOrNull(3.seconds) {
+                        activeHub.reverifyActiveConnections()
+                    }
+                }.onFailure { failure ->
+                    if (failure is CancellationException) throw failure
+                    serverLogger.warn(failure) { "Periodic auth/environment PG re-verification failed." }
+                }
+            }
+        }
+        val activeTurnWatchdog = if (turnStore != null) {
             val workerScope = supervisorChildScope().also { turnWorkerScope = it }
             startCloudTurnWorkers(
                 workerScope = workerScope,
@@ -234,7 +339,8 @@ public suspend fun <R> withCloudBackendServer(
                 database = database,
                 services = services,
                 turnStore = turnStore,
-                mqBroker = mqBroker,
+                turnWakeupSource = turnWakeupSource,
+                activeWakeupWorkerRef = activeWakeupWorkerRef,
                 enableTurnWakeupWorker = enableTurnWakeupWorker,
                 enableTurnWatchdog = enableTurnWatchdog,
             )
@@ -248,6 +354,7 @@ public suspend fun <R> withCloudBackendServer(
                 backendInstanceId = activeHub.backendInstanceId,
                 environmentHub = activeHub,
                 turnWatchdog = activeTurnWatchdog,
+                agentCliRegistry = effectiveRegistry,
             ),
         )
     } catch (failure: Throwable) {
@@ -256,25 +363,26 @@ public suspend fun <R> withCloudBackendServer(
     } finally {
         try {
             withContext(NonCancellable) {
+                effectiveRegistry.setRevocationListener(null)
+                effectiveRegistry.revokeAll()
                 val toClose = connectionsMutex.withLock {
                     stopping = true
-                    activeRpcSessions.toList()
+                    activeRpcSessions.keys.toList()
                 }
                 try {
                     try {
+                        backgroundScope.cancelAndJoin()
                         turnWorkerScope?.cancelAndJoin()
                     } finally {
-                        boundEnvironmentBridge?.detachHub(activeHub)
+                        runCatching { notificationHookDispatcher.closeAndJoin() }
+                        environmentBridge?.detachHub(activeHub)
                         coroutineScope {
                             val rpcClosers = toClose.map { wsSession ->
                                 async {
-                                    runCatching {
-                                        val closedCleanly = withTimeoutOrNull(1.seconds) {
-                                            wsSession.close(CloseReason(CloseReason.Codes.NORMAL, ""))
-                                            true
-                                        }
-                                        if (closedCleanly != true) wsSession.cancel()
-                                    }
+                                    closeRpcSessionBounded(
+                                        wsSession = wsSession,
+                                        reason = CloseReason(CloseReason.Codes.GOING_AWAY, "Server stopping"),
+                                    )
                                 }
                             }
                             val hubCloser = async { activeHub.closeAll() }
@@ -282,11 +390,7 @@ public suspend fun <R> withCloudBackendServer(
                         }
                     }
                 } finally {
-                    try {
-                        engine.stopSuspend(gracePeriodMillis = 200, timeoutMillis = 2_000)
-                    } finally {
-                        ownedOpenAiHttpClient?.close()
-                    }
+                    engine.stopSuspend(gracePeriodMillis = 200, timeoutMillis = 2_000)
                 }
             }
         } catch (cleanup: Throwable) {
@@ -301,20 +405,20 @@ private fun startCloudTurnWorkers(
     database: PostgresDatabase,
     services: BackendServices,
     turnStore: TurnStore,
-    mqBroker: MqBroker,
+    turnWakeupSource: TurnWakeupSource?,
+    activeWakeupWorkerRef: AtomicReference<TurnWakeupWorker?>,
     enableTurnWakeupWorker: Boolean,
     enableTurnWatchdog: Boolean,
 ): TurnWatchdog {
     val watchdog = TurnWatchdog(
         turnStore = turnStore,
-        mq = mqBroker,
-        sessionRepository = services.sessionRepository,
         inspectAgent = { agentId -> inspectPostgresAgentSnapshot(database, agentId) },
     )
-    if (enableTurnWakeupWorker) {
+    if (enableTurnWakeupWorker && turnWakeupSource != null) {
         val wakeupWorker = TurnWakeupWorker(
-            mq = mqBroker,
+            source = turnWakeupSource,
             prefetch = config.turnWakeupPrefetch,
+            isTerminalRejection = { it is AgentResumeNotAdmittedException },
         ) { agentId ->
             handleCloudTurnWakeup(
                 agentId = agentId,
@@ -323,6 +427,7 @@ private fun startCloudTurnWorkers(
                 sessionRepository = services.sessionRepository,
             )
         }
+        activeWakeupWorkerRef.set(wakeupWorker)
         workerScope.launch(CoroutineName("cloud-turn-wakeup-worker")) {
             try {
                 wakeupWorker.run()
@@ -347,7 +452,7 @@ private fun startCloudTurnWorkers(
     return watchdog
 }
 
-private fun BackendServices.register(route: KrpcRoute, allowAgentSql: Boolean) {
+private fun BackendServices.register(route: KrpcRoute, caller: RpcCallerIdentity) {
     register(
         server = object : RpcServer {
             override fun <Service : Any> registerService(
@@ -361,6 +466,6 @@ private fun BackendServices.register(route: KrpcRoute, allowAgentSql: Boolean) {
                 throw UnsupportedOperationException("KrpcRoute does not support deregisterService.")
             }
         },
-        allowAgentSql = allowAgentSql,
+        caller = caller,
     )
 }

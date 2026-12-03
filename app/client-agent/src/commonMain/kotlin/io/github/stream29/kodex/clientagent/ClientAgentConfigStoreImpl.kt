@@ -6,29 +6,42 @@ import com.charleskorn.kaml.PolymorphismStyle
 import com.charleskorn.kaml.SingleLineStringStyle
 import com.charleskorn.kaml.Yaml
 import com.charleskorn.kaml.YamlConfiguration
+import com.charleskorn.kaml.YamlList
+import com.charleskorn.kaml.YamlMap
+import com.charleskorn.kaml.YamlNull
+import com.charleskorn.kaml.YamlScalar
+import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.env.protocol.BackendInstanceId
 import io.github.stream29.kodex.env.protocol.DefaultEnvironmentMaxConcurrentCalls
 import io.github.stream29.kodex.env.protocol.DefaultEnvironmentMaxFrameBytes
 import io.github.stream29.kodex.env.protocol.EnvironmentCapabilities
-import io.github.stream29.kodex.env.protocol.EnvironmentCapability
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.OsPlatform
-import io.github.stream29.kodex.mcp.contract.McpServerConfiguration
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.CoroutineFileSystem
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSystem
+import io.github.stream29.kodex.utils.kotlinxiocoroutines.writePrivateStringAtomically
 import io.github.stream29.kodex.utils.osenvironment.environmentVariable
 import io.github.stream29.kodex.utils.osenvironment.userHomeDirectory
-import kotlinx.coroutines.NonCancellable
-import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeout
 import kotlinx.io.files.Path
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
-import kotlin.time.Duration.Companion.seconds
-import kotlin.uuid.ExperimentalUuidApi
-import kotlin.uuid.Uuid
+
+private val ConfigStoreLogger = KotlinLogging.logger {}
+
+/**
+ * Standard remaining daemon capabilities surface after retiring `LocalMcp`.
+ * Legacy `daemon.yml` files specifying a restricted non-empty subset or unknown entries
+ * must fail closed rather than silently widening permissions.
+ */
+private val StandardRemainingCapabilities: Set<String> = setOf(
+    "Shell",
+    "Filesystem",
+    "Directory",
+    "ContextDiscovery",
+    "Hooks",
+)
+
+private const val RetiredLocalMcpCapability: String = "LocalMcp"
 
 public actual fun defaultClientAgentConfigFile(
     env: ((String) -> String?)?,
@@ -40,6 +53,56 @@ public actual fun defaultClientAgentConfigFile(
     }
     val home = userHomeDirectory() ?: Path(".")
     return Path(home, DefaultClientAgentConfigRelativePath)
+}
+
+internal fun preCheckLegacyDaemonYaml(yamlText: String, sourceLabel: String = "daemon.yml") {
+    val root = runCatching { ClientAgentYaml.parseToYamlNode(yamlText) }.getOrNull() as? YamlMap ?: return
+
+    val legacyMcp = root.get<com.charleskorn.kaml.YamlNode>("local_mcp_servers")
+    if (legacyMcp != null && legacyMcp !is YamlNull) {
+        val nonEmpty = when (legacyMcp) {
+            is YamlMap -> legacyMcp.entries.isNotEmpty()
+            is YamlList -> legacyMcp.items.isNotEmpty()
+            else -> true
+        }
+        if (nonEmpty) {
+            ConfigStoreLogger.warn {
+                "Ignoring retired 'local_mcp_servers' key in $sourceLabel; device-local MCP hosting has been removed."
+            }
+        }
+    }
+
+    val legacyCaps = root.get<com.charleskorn.kaml.YamlNode>("capabilities")
+    if (legacyCaps != null && legacyCaps !is YamlNull) {
+        if (legacyCaps !is YamlList) {
+            throw IllegalArgumentException(
+                "Legacy 'capabilities' key in $sourceLabel is invalid (expected a list). " +
+                    "Capability subset negotiation has been retired; remove the 'capabilities' key to migrate.",
+            )
+        }
+        val rawNames = legacyCaps.items.map { item ->
+            (item as? YamlScalar)?.content?.trim()
+                ?: throw IllegalArgumentException(
+                    "Legacy 'capabilities' entry in $sourceLabel must be a scalar capability name. " +
+                        "Remove the 'capabilities' key to migrate.",
+                )
+        }
+        val withoutRetired = rawNames.filter { it != RetiredLocalMcpCapability }.toSet()
+        val unknown = withoutRetired - StandardRemainingCapabilities
+        val missing = StandardRemainingCapabilities - withoutRetired
+        if (rawNames.isEmpty() || unknown.isNotEmpty() || missing.isNotEmpty()) {
+            val detail = buildList {
+                if (rawNames.isEmpty()) add("empty list")
+                if (missing.isNotEmpty()) add("missing ${missing.sorted().joinToString(", ")}")
+                if (unknown.isNotEmpty()) add("unknown ${unknown.sorted().joinToString(", ")}")
+            }.joinToString("; ")
+            throw IllegalArgumentException(
+                "Refusing to load legacy $sourceLabel with restricted 'capabilities' ($detail). " +
+                    "Per-daemon capability subset negotiation has been retired in 0.10.0; " +
+                    "remove the 'capabilities' key after verifying full standard daemon execution is intended.",
+            )
+        }
+    }
 }
 
 public actual object ClientAgentConfigStore {
@@ -55,8 +118,8 @@ public actual object ClientAgentConfigStore {
         fileSystem: CoroutineFileSystem,
     ): ClientAgentConfig {
         val yamlText = fileSystem.readString(path)
+        preCheckLegacyDaemonYaml(yamlText, path.toString())
         val parsed = ClientAgentYaml.decodeFromString(ClientAgentYamlFile.serializer(), yamlText)
-        val capabilitySet = parsed.capabilities ?: EnvironmentCapability.entries.toSet()
         return ClientAgentConfig(
             backendUrl = parsed.backendUrl,
             token = parsed.token,
@@ -66,18 +129,15 @@ public actual object ClientAgentConfigStore {
             hostname = parsed.hostname ?: defaultHostname(),
             osPlatform = parsed.osPlatform ?: currentOsPlatform(),
             capabilities = EnvironmentCapabilities(
-                capabilities = capabilitySet,
                 maxFrameBytes = parsed.maxFrameBytes,
                 maxConcurrentCalls = parsed.maxConcurrentCalls,
             ),
             allowInsecureLoopback = parsed.allowInsecureLoopback,
             reconnectDelayMillis = parsed.reconnectDelayMillis,
-            localMcpServers = parsed.localMcpServers,
             agentConfigFile = path,
         )
     }
 
-    @OptIn(ExperimentalUuidApi::class)
     internal suspend fun saveToFileSystem(
         path: Path,
         config: ClientAgentConfig,
@@ -95,37 +155,11 @@ public actual object ClientAgentConfigStore {
             reconnectDelayMillis = config.reconnectDelayMillis,
             maxFrameBytes = config.capabilities.maxFrameBytes,
             maxConcurrentCalls = config.capabilities.maxConcurrentCalls,
-            capabilities = config.capabilities.capabilities,
-            localMcpServers = config.localMcpServers,
         )
         val encoded = ClientAgentYaml.encodeToString(ClientAgentYamlFile.serializer(), payload)
         val contents = if (encoded.endsWith("\n")) encoded else "$encoded\n"
-        val directory = path.parent ?: Path(".")
-        val temporary = Path(directory, ".${path.name}.${Uuid.generateV7()}.tmp")
-        var primaryFailure: Throwable? = null
-        try {
-            if (path.parent != null) {
-                fileSystem.createDirectories(directory, mustCreate = false)
-            }
-            fileSystem.writePrivateString(temporary, contents, mustCreate = true)
-            currentCoroutineContext().ensureActive()
-            fileSystem.atomicMove(temporary, path)
-        } catch (failure: Throwable) {
-            primaryFailure = failure
-            throw failure
-        } finally {
-            try {
-                withContext(NonCancellable) {
-                    withTimeout(10.seconds) {
-                        fileSystem.delete(temporary, mustExist = false)
-                    }
-                }
-            } catch (cleanupFailure: Throwable) {
-                val primary = primaryFailure
-                if (primary == null) throw cleanupFailure
-                primary.addSuppressed(cleanupFailure)
-            }
-        }
+        path.parent?.let { fileSystem.createDirectories(it, mustCreate = false) }
+        fileSystem.writePrivateStringAtomically(path, contents)
     }
 }
 
@@ -151,9 +185,6 @@ private data class ClientAgentYamlFile(
     val maxFrameBytes: Int = DefaultEnvironmentMaxFrameBytes,
     @SerialName("max_concurrent_calls")
     val maxConcurrentCalls: Int = DefaultEnvironmentMaxConcurrentCalls,
-    val capabilities: Set<EnvironmentCapability>? = null,
-    @SerialName("local_mcp_servers")
-    val localMcpServers: Map<String, McpServerConfiguration> = emptyMap(),
 )
 
 private val ClientAgentYaml: Yaml = Yaml(

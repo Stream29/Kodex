@@ -9,7 +9,7 @@ import io.github.stream29.kodex.mcp.contract.McpOAuthTokenRefresher
 import io.github.stream29.kodex.mcp.contract.McpSecret
 import io.github.stream29.kodex.mcp.contract.McpServerConfiguration
 import io.github.stream29.kodex.mcp.streamablehttp.McpStreamableHttpClient
-import io.github.stream29.kodex.utils.oauthloopback.pkceS256CodeChallenge
+import io.github.stream29.kodex.mcp.pkceS256CodeChallenge
 import io.ktor.client.HttpClient
 import io.ktor.client.request.forms.submitForm
 import io.ktor.client.request.get

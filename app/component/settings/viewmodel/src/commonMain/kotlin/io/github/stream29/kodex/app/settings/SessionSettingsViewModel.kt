@@ -10,7 +10,6 @@ import io.github.stream29.kodex.openai.*
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.*
-import kotlinx.io.files.Path
 
 public actual fun createSessionSettingsViewModel(
     dependencies: SessionSettingsDependencies,
@@ -26,7 +25,7 @@ private class SessionSettingsViewModelImpl(
     private val scope = CoroutineScope(ownerScope.coroutineContext + owner)
     private var closed = false
     private val active get() = !closed && owner.isActive
-    private class Command(val cwd: Path, val execute: suspend () -> Unit)
+    private class Command(val cwd: String, val execute: suspend () -> Unit)
     private val commands = Channel<Command>(Channel.UNLIMITED)
     private val mutableState = MutableStateFlow(project())
     private val mutableDirectoryPicker = MutableStateFlow<SessionWorkingDirectoryPicker?>(null)
@@ -113,7 +112,7 @@ private class SessionSettingsViewModelImpl(
         hidePage()
         mutableDirectoryPicker.value = handle
     }
-    private fun selectWorkingDirectory(expected: SessionWorkingDirectoryPicker, workingDirectory: Path): Boolean {
+    private fun selectWorkingDirectory(expected: SessionWorkingDirectoryPicker, workingDirectory: String): Boolean {
         if (!dismissWorkingDirectoryPicker(expected)) return false
         updateConfiguration(expected.expectedRevision) { copy(workingDirectory = workingDirectory) }
         return true

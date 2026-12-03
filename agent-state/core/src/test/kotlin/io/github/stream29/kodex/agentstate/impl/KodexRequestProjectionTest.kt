@@ -7,8 +7,6 @@ import io.github.stream29.kodex.openai.jsoncodec.OpenAiJsonCodec
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonObject
 import kotlin.test.assertEquals
-import kotlin.test.assertNotEquals
-import kotlin.uuid.Uuid
 
 val kodexRequestProjectionTest by testSuite {
     test("default cache key follows thread only and overrides remain untouched") {
@@ -30,12 +28,5 @@ val kodexRequestProjectionTest by testSuite {
                 }
             }
         }
-    }
-    test("storage identity projects to a stable provider thread id") {
-        val first = "filesystem:/tmp/kodex/session-1".toCodexThreadId()
-
-        assertEquals(first, "filesystem:/tmp/kodex/session-1".toCodexThreadId())
-        assertNotEquals(first, "filesystem:/tmp/kodex/session-2".toCodexThreadId())
-        assertEquals(first, Uuid.parse(first).toString())
     }
 }

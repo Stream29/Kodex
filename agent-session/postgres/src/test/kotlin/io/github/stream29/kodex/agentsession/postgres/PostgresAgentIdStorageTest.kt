@@ -20,16 +20,19 @@ import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
 import io.github.stream29.kodex.agentstorage.postgres.AgentCommitsTable
 import io.github.stream29.kodex.agentstorage.postgres.AgentsTable
 import io.github.stream29.kodex.agentstorage.postgres.SessionCatalogViewTable
-import io.github.stream29.kodex.agentstorage.postgres.alignAgentIdSequence
+import org.jetbrains.exposed.v1.core.LongColumnType
 import org.jetbrains.exposed.v1.core.and
+import org.jetbrains.exposed.v1.core.count
 import org.jetbrains.exposed.v1.core.eq
+import org.jetbrains.exposed.v1.core.max
+import org.jetbrains.exposed.v1.jdbc.JdbcTransaction
 import org.jetbrains.exposed.v1.jdbc.batchInsert
+import org.jetbrains.exposed.v1.jdbc.select
 import org.jetbrains.exposed.v1.jdbc.update
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
 import io.github.stream29.kodex.utils.coroutines.use
-import io.github.stream29.kodex.utils.mq.InMemoryMqBroker
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
@@ -52,6 +55,22 @@ import kotlin.time.Duration.Companion.seconds
 
 private fun settings(name: String) = KodexAgentSettings(model = OpenAiModelId("test"), name = name)
 
+private fun JdbcTransaction.alignAgentIdSequenceForTest(minWatermark: Long? = null) {
+    val maxExpr = AgentsTable.agentId.max()
+    val countExpr = AgentsTable.agentId.count()
+    val row = AgentsTable.select(maxExpr, countExpr).single()
+    val maxId = if (row[countExpr] == 0L) null else row[maxExpr]?.toLong()
+    val watermark = listOfNotNull(maxId, minWatermark).maxOrNull()
+    if (watermark == null) {
+        exec("SELECT setval(pg_get_serial_sequence('agents', 'agent_id'), 1, false)")
+    } else {
+        exec(
+            "SELECT setval(pg_get_serial_sequence('agents', 'agent_id'), ?, true)",
+            listOf(LongColumnType() to watermark),
+        )
+    }
+}
+
 val postgresAgentIdStorageTest by testSuite(compartment = { TestCompartment.RealTime }) {
     test("concurrent Agent opens share an owner; root close and running-child delete do not stop it") {
         withIsolatedSessionPostgres { db ->
@@ -62,7 +81,7 @@ val postgresAgentIdStorageTest by testSuite(compartment = { TestCompartment.Real
                     createResponse { flow { running.complete(Unit); awaitCancellation() } }
                 }
                 testKodexAgentDependencies(client).use { dependencies ->
-                    scope.PostgresKodexSessionRepository(db, dependencies, InMemoryMqBroker()).use { repository ->
+                    scope.PostgresKodexSessionRepository(db, dependencies).use { repository ->
                         val rootId = repository.create()
                         assertTrue(repository.isRootAgent(rootId))
                         val root = repository.open(rootId)
@@ -113,12 +132,12 @@ val postgresAgentIdStorageTest by testSuite(compartment = { TestCompartment.Real
                 SessionCatalogViewTable.batchInsert(listOf(12, 90), shouldReturnGeneratedValues = false) { id ->
                     this[SessionCatalogViewTable.rootAgentId] = id
                 }
-                alignAgentIdSequence()
+                alignAgentIdSequenceForTest()
             }
             val scope = CoroutineScope(currentCoroutineContext() + SupervisorJob())
             try {
                 testKodexAgentDependencies().use { dependencies ->
-                    scope.PostgresKodexSessionRepository(db, dependencies, InMemoryMqBroker()).use { repository ->
+                    scope.PostgresKodexSessionRepository(db, dependencies).use { repository ->
                         assertEquals(StoredAgent(AgentId(90), AgentId(90), null, false), repository.getAgentRecord(AgentId(90)))
                         assertEquals(StoredAgent(AgentId(12), AgentId(12), null, false), repository.getAgentRecord(AgentId(12)))
                         assertTrue(repository.openSessions.value.isEmpty())
@@ -155,14 +174,17 @@ val postgresAgentIdStorageTest by testSuite(compartment = { TestCompartment.Real
                                 storage.commit(StableUserMessage(listOf(ContentItem.InputText("after")))),
                             )
                         }
-                        val forkId = repository.createFork(AgentId(90))
+                        val forkId = checkNotNull(
+                            repository.createAgentFork(AgentId(90), expectedOwner = root, untilExclusive = null),
+                        ).rootAgentId
                         val fork = repository.open(forkId)
                         assertEquals(AgentId(94), forkId)
                         assertEquals(AgentId(94), fork.runtime.agentId)
                         assertEquals("real root", fork.storage.getSettingsAt(0).name)
+                        assertNull(fork.storage.getCommitExact(before, AgentCommitType.IndexTypes))
                         assertNull(fork.storage.getCommitExact(spawnAt, AgentCommitType.IndexTypes))
                         assertEquals(creation, root.storage.getCommitExact(spawnAt, AgentCommitType.IndexTypes)?.commit)
-                        for (retained in listOf(before, packedAt, completedAt, after)) {
+                        for (retained in listOf(packedAt, completedAt, after)) {
                             val allTypes = AgentCommitType.IndexTypes + AgentCommitType.WorkTypes
                             val source = root.storage.getCommitExact(retained, allTypes)
                             assertTrue(source != null)
@@ -175,7 +197,7 @@ val postgresAgentIdStorageTest by testSuite(compartment = { TestCompartment.Real
                         assertFalse(repository.getEntry(AgentId(12)).archived)
                         repository.closeAndJoin()
                     }
-                    scope.PostgresKodexSessionRepository(db, dependencies, InMemoryMqBroker()).use { repository ->
+                    scope.PostgresKodexSessionRepository(db, dependencies).use { repository ->
                         assertEquals(AgentId(90), repository.getEntry(AgentId(90)).rootAgentId)
                         assertEquals("real root", repository.getEntry(AgentId(90)).name)
                         assertEquals("unrelated root", repository.getEntry(AgentId(12)).name)
@@ -199,7 +221,7 @@ val postgresAgentIdStorageTest by testSuite(compartment = { TestCompartment.Real
             val scope = CoroutineScope(currentCoroutineContext() + SupervisorJob())
             try {
                 testKodexAgentDependencies().use { dependencies ->
-                    scope.PostgresKodexSessionRepository(db, dependencies, InMemoryMqBroker()).use { repository ->
+                    scope.PostgresKodexSessionRepository(db, dependencies).use { repository ->
                         val agentId = repository.create()
                         val source = repository.open(agentId)
                         source.runtime.modify {
@@ -216,7 +238,7 @@ val postgresAgentIdStorageTest by testSuite(compartment = { TestCompartment.Real
                         }
                         val reopened = repository.open(agentId)
                         assertFailsWith<AgentForkSourceChanged> { repository.createAgentFork(agentId, source, 4) }
-                        assertEquals(listOf(agentId), repository.list())
+                        assertEquals(listOf(agentId), repository.listEntries().map { it.rootAgentId })
                         val fork = reopened.runtime.modify { checkNotNull(repository.createAgentFork(agentId, reopened, 4)) }
                         assertEquals("initial settings", fork.boundarySettings.name)
                         val target = repository.open(fork.rootAgentId).storage

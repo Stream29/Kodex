@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.env.protocol
 
+import io.github.stream29.kodex.agentcontext.contract.AgentContextSourceSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.decodeFromString
@@ -37,10 +38,10 @@ class EnvironmentControlFramesTest {
         assertFailsWith<IllegalArgumentException> { ExecutionCallId("c".repeat(129)) }
 
         assertFailsWith<IllegalArgumentException> {
-            EnvironmentCapabilities(capabilities = emptySet(), maxFrameBytes = 0)
+            EnvironmentCapabilities(maxFrameBytes = 0)
         }
         assertFailsWith<IllegalArgumentException> {
-            EnvironmentCapabilities(capabilities = emptySet(), maxConcurrentCalls = 0)
+            EnvironmentCapabilities(maxConcurrentCalls = 0)
         }
     }
 
@@ -51,7 +52,6 @@ class EnvironmentControlFramesTest {
         val gen = ConnectionGeneration(3L)
         val callId = ExecutionCallId("call-42")
         val capabilities = EnvironmentCapabilities(
-            capabilities = EnvironmentCapability.entries.toSet(),
             maxFrameBytes = DefaultEnvironmentMaxFrameBytes,
             maxConcurrentCalls = DefaultEnvironmentMaxConcurrentCalls,
         )
@@ -109,13 +109,6 @@ class EnvironmentControlFramesTest {
                 generation = gen,
                 reason = "user aborted turn",
             ),
-            EnvironmentControlFrame.CallChunk(
-                callId = callId,
-                generation = gen,
-                sequence = 12L,
-                stream = ChunkStream.Stdout,
-                dataBase64 = "aGVsbG8K",
-            ),
             EnvironmentControlFrame.CallResult(
                 callId = callId,
                 generation = gen,
@@ -127,6 +120,7 @@ class EnvironmentControlFramesTest {
                         exitCode = 0,
                         running = false,
                         totalBytes = 18uL,
+                        originalTokenCount = 5L,
                     ),
                 ),
             ),
@@ -134,6 +128,7 @@ class EnvironmentControlFramesTest {
                 generation = gen,
                 agentId = AgentId(7),
                 sessionId = 9,
+                registrationNonce = "nonce-123",
                 commandName = "gradle test",
                 tailOutput = "BUILD SUCCESSFUL",
                 exitCode = 0,
@@ -152,74 +147,58 @@ class EnvironmentControlFramesTest {
     }
 
     @Test
-    fun allEnvironmentOperationsRoundTripAndReportRequiredCapability() {
-        val expected: List<Pair<EnvironmentOperation, EnvironmentCapability>> = listOf(
+    fun allEnvironmentOperationsRoundTripThroughJson() {
+        val operations: List<EnvironmentOperation> = listOf(
             EnvironmentOperation.ExecCommand(
                 command = "ls -la",
                 workingDirectory = "/repo",
-            ) to EnvironmentCapability.Shell,
+            ),
             EnvironmentOperation.WriteStdin(
                 sessionId = 1,
+                registrationNonce = "nonce-1",
                 chars = "y\n",
                 yieldTimeMillis = 300L,
                 maxOutputTokens = 512,
-            ) to EnvironmentCapability.Shell,
+            ),
             EnvironmentOperation.ReadShellOutput(
                 sessionId = 1,
                 offset = 1024uL,
                 limit = 4096u,
                 registrationNonce = "nonce-a",
-            ) to EnvironmentCapability.Shell,
+            ),
             EnvironmentOperation.CloseShellSession(
                 sessionId = 1,
                 registrationNonce = "nonce-a",
-            ) to EnvironmentCapability.Shell,
+            ),
             EnvironmentOperation.ApplyPatch(
                 workingDirectory = "/repo",
                 patch = "*** Begin Patch\n*** End Patch",
-            ) to EnvironmentCapability.Filesystem,
+            ),
             EnvironmentOperation.ReadMedia(
                 workingDirectory = "/repo",
                 path = "diagram.png",
                 maxBytes = 1024L * 1024L,
-            ) to EnvironmentCapability.Filesystem,
+            ),
             EnvironmentOperation.ValidateDirectory(
                 path = "/repo",
-            ) to EnvironmentCapability.Directory,
+            ),
             EnvironmentOperation.ListDirectories(
                 path = "/repo",
-            ) to EnvironmentCapability.Directory,
-            EnvironmentOperation.EvaluateContextPaths(
-                workingDirectory = "/repo",
-            ) to EnvironmentCapability.ContextDiscovery,
+            ),
             EnvironmentOperation.ScanEnvironmentContext(
                 workingDirectory = "/repo",
-                knownFingerprints = mapOf("/repo/AGENTS.md" to "sha256:abc"),
-            ) to EnvironmentCapability.ContextDiscovery,
-            EnvironmentOperation.ListLocalMcpServers to EnvironmentCapability.LocalMcp,
-            EnvironmentOperation.ListLocalMcpTools(
-                serverName = "idea",
-            ) to EnvironmentCapability.LocalMcp,
-            EnvironmentOperation.CallLocalMcpTool(
-                serverName = "idea",
-                toolName = "execute_tool",
-                argumentsJson = """{"name":"status"}""",
-            ) to EnvironmentCapability.LocalMcp,
-            EnvironmentOperation.ReconnectLocalMcpServer(
-                serverName = "idea",
-            ) to EnvironmentCapability.LocalMcp,
+                sources = AgentContextSourceSettings(codexHomeEnabled = false),
+            ),
             EnvironmentOperation.InvokeEnvironmentHook(
                 hookName = "on_turn_finished",
                 command = "notify-send",
                 workingDirectory = "/repo",
                 payloadJson = """{"status":"ok"}""",
-            ) to EnvironmentCapability.Hooks,
+            ),
         )
 
-        for ((operation, capability) in expected) {
-            assertEquals(capability, operation.requiredCapability)
+        for (operation in operations) {
             val encoded = EnvironmentControlJson.encodeToString<EnvironmentOperation>(operation)
-            assertFalse("requiredCapability" in encoded, "Computed requiredCapability must not serialize: $encoded")
             val decoded = EnvironmentControlJson.decodeFromString<EnvironmentOperation>(encoded)
             assertEquals(operation, decoded)
         }
@@ -235,6 +214,7 @@ class EnvironmentControlFramesTest {
                 exitCode = 0,
                 running = false,
                 totalBytes = 2uL,
+                originalTokenCount = 1L,
             ),
             EnvironmentOperationResult.PatchApplied(
                 summary = "Updated 1 file",
@@ -249,16 +229,12 @@ class EnvironmentControlFramesTest {
                 valid = true,
                 canonicalPath = "/home/user/repo",
                 error = null,
+                nearestExistingAncestor = null,
             ),
             EnvironmentOperationResult.DirectoryListing(
                 path = "/home/user/repo",
                 parentPath = "/home/user",
                 entries = listOf("src", "build.gradle.kts"),
-            ),
-            EnvironmentOperationResult.ContextPathsEvaluated(
-                canonicalWorkingDirectory = "/home/user/repo",
-                instructionPaths = listOf("/home/user/repo/AGENTS.md"),
-                skillPaths = listOf("/home/user/repo/.agents/skills/build/SKILL.md"),
             ),
             EnvironmentOperationResult.EnvironmentContextScanned(
                 canonicalWorkingDirectory = "/home/user/repo",
@@ -266,26 +242,10 @@ class EnvironmentControlFramesTest {
                     DiscoveredContextFile(
                         path = "/home/user/repo/AGENTS.md",
                         scope = "project",
-                        kind = "instructions",
-                        fingerprint = "sha256:111",
+                        kind = "agents_md",
                         content = "# Rules",
-                        unchanged = false,
-                    ),
-                    DiscoveredContextFile(
-                        path = "/home/user/.agents/AGENTS.md",
-                        scope = "user",
-                        kind = "instructions",
-                        fingerprint = "sha256:222",
-                        content = null,
-                        unchanged = true,
                     ),
                 ),
-            ),
-            EnvironmentOperationResult.LocalMcpServers(serversJson = """["idea"]"""),
-            EnvironmentOperationResult.LocalMcpTools(toolsJson = """[{"name":"run"}]"""),
-            EnvironmentOperationResult.LocalMcpToolResult(
-                contentJson = """{"text":"done"}""",
-                isError = false,
             ),
             EnvironmentOperationResult.HookInvoked(exitCode = 0),
         )
@@ -311,23 +271,19 @@ class EnvironmentControlFramesTest {
     }
 
     @Test
-    fun descriptorAndSessionGroupKeyRoundTripAndUnknownKeysFail() {
+    fun descriptorRoundTripsAndUnknownKeysFail() {
         val descriptor = EnvironmentDescriptor(
             environmentId = EnvironmentId("env-win-01"),
             displayName = "Windows Workstation",
             osPlatform = OsPlatform.Windows,
             hostname = "WIN-DEV",
-            capabilities = EnvironmentCapabilities(setOf(EnvironmentCapability.Shell, EnvironmentCapability.Directory)),
+            capabilities = EnvironmentCapabilities(),
             status = EnvironmentStatus.Online,
             connectionGeneration = ConnectionGeneration(5L),
             lastHeartbeatEpochMillis = 1_760_000_123_000L,
         )
         val encodedDescriptor = EnvironmentControlJson.encodeToString(descriptor)
         assertEquals(descriptor, EnvironmentControlJson.decodeFromString<EnvironmentDescriptor>(encodedDescriptor))
-
-        val key = SessionGroupKey(environmentId = EnvironmentId("env-win-01"), cwd = "C:\\repo")
-        val encodedKey = EnvironmentControlJson.encodeToString(key)
-        assertEquals(key, EnvironmentControlJson.decodeFromString<SessionGroupKey>(encodedKey))
 
         val unknownFieldPayload =
             """{"frame_type":"heartbeat","generation":1,"timestampEpochMillis":100,"unexpected":true}"""

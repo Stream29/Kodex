@@ -26,6 +26,10 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.io.files.Path
+import kotlin.concurrent.atomics.AtomicInt
+import kotlin.concurrent.atomics.ExperimentalAtomicApi
+import kotlin.concurrent.atomics.decrementAndFetch
+import kotlin.concurrent.atomics.incrementAndFetch
 import kotlin.random.Random
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
@@ -33,8 +37,7 @@ import kotlin.time.TimeSource
 import kotlin.uuid.ExperimentalUuidApi
 import kotlin.uuid.Uuid
 
-internal const val UnifiedExecWindowsMinimumYieldTimeMillis: Long = 10_000L
-
+@OptIn(ExperimentalAtomicApi::class)
 public actual class UnifiedExecToolClient internal constructor(
     private val workingDirectoryProvider: suspend () -> Path,
     private val settingsProvider: suspend () -> ShellSettings,
@@ -42,45 +45,54 @@ public actual class UnifiedExecToolClient internal constructor(
     private val shellClient: ShellClient,
 ) : UnifiedExecClient {
     private val registryMutex: Mutex = Mutex()
+    private val inFlightStarts: AtomicInt = AtomicInt(0)
     private val mutableSessions: MutableStateFlow<Map<Int, ManagedProcessSession>> =
         MutableStateFlow(emptyMap())
 
     public actual override val activeSessions: StateFlow<Map<Int, UnifiedExecProcessSession>> =
         mutableSessions.asStateFlow()
 
+    public actual override val hasActiveResidencyClaim: Boolean
+        get() = inFlightStarts.load() > 0 || mutableSessions.value.values.any { it.isAlive }
+
     public actual override suspend fun execCommand(arguments: ExecCommandArguments): UnifiedExecOutput {
         arguments.validate()
         val started = TimeSource.Monotonic.markNow()
-        val shellCommand = runUnifiedExecProcessOperation {
-            arguments.toShellProcessCommand(
-                defaultWorkingDirectory = workingDirectoryProvider(),
-                defaultShell = settingsProvider().shell,
-                environment = environmentProvider(),
-            )
-        }
-        val session = runUnifiedExecProcessOperation {
-            shellClient.start(shellCommand)
-        }
+        inFlightStarts.incrementAndFetch()
         val managed = try {
-            registryMutex.withLock {
-                discardInactiveSessions()
-                val sessions = mutableSessions.value
-                if (!session.scope.isActive && !session.exitCode.isCompleted) {
-                    throw UnifiedExecToolException("Unified exec tool client is closed.")
-                }
-                ManagedProcessSession(
-                    sessionId = allocateSessionId(sessions),
-                    cwd = shellCommand.workingDirectory,
-                    arguments = arguments,
-                    session = session,
-                ).also { created ->
-                    mutableSessions.update { current -> current + (created.sessionId to created) }
-                    created.retentionJob = launchExitWatcher(created)
-                }
+            val shellCommand = runUnifiedExecProcessOperation {
+                arguments.toShellProcessCommand(
+                    defaultWorkingDirectory = workingDirectoryProvider(),
+                    defaultShell = settingsProvider().shell,
+                    environment = environmentProvider(),
+                )
             }
-        } catch (error: Throwable) {
-            session.close()
-            throw error
+            val session = runUnifiedExecProcessOperation {
+                shellClient.start(shellCommand)
+            }
+            try {
+                registryMutex.withLock {
+                    discardInactiveSessions()
+                    val sessions = mutableSessions.value
+                    if (!session.scope.isActive && !session.exitCode.isCompleted) {
+                        throw UnifiedExecToolException("Unified exec tool client is closed.")
+                    }
+                    ManagedProcessSession(
+                        sessionId = allocateSessionId(sessions),
+                        cwd = shellCommand.workingDirectory,
+                        arguments = arguments,
+                        session = session,
+                    ).also { created ->
+                        mutableSessions.update { current -> current + (created.sessionId to created) }
+                        created.retentionJob = launchExitWatcher(created)
+                    }
+                }
+            } catch (error: Throwable) {
+                session.close()
+                throw error
+            }
+        } finally {
+            inFlightStarts.decrementAndFetch()
         }
 
         return try {
@@ -106,7 +118,7 @@ public actual class UnifiedExecToolClient internal constructor(
             removeAndClose(managed)
             null
         }
-        val truncated = read.output.truncatedToTokenBudget(maxOutputTokens)
+        val truncated = read.output.truncateUnifiedExecOutputToTokenBudget(maxOutputTokens)
         return UnifiedExecOutput(
             chunkId = nextChunkId(),
             wallTimeSeconds = wallTime.inWholeNanoseconds / 1_000_000_000.0,
@@ -284,58 +296,6 @@ internal fun normalizedExecYieldTimeMillis(
         },
         maximumValue = UnifiedExecMaximumYieldTimeMillis,
     )
-
-private data class TruncatedProcessOutput(
-    val text: String,
-    val originalTokenCount: Long,
-)
-
-private fun String.truncatedToTokenBudget(maxOutputTokens: Long): TruncatedProcessOutput {
-    val originalByteCount = encodeToByteArray().size
-    val originalTokenCount = originalByteCount.approximateTokenCount()
-    val byteBudget = minOf(
-        maxOutputTokens.coerceAtMost(UnifiedExecMaximumOutputByteCount.toLong() / 4) * 4,
-        UnifiedExecMaximumOutputByteCount.toLong(),
-    ).toInt()
-    if (originalByteCount <= byteBudget) {
-        return TruncatedProcessOutput(this, originalTokenCount)
-    }
-    if (byteBudget == 0) {
-        return TruncatedProcessOutput("...${originalTokenCount} tokens truncated...", originalTokenCount)
-    }
-
-    val prefix = prefixWithinUtf8Budget(byteBudget / 2)
-    val suffix = suffixWithinUtf8Budget(byteBudget - byteBudget / 2)
-    val omittedTokens = (originalByteCount - byteBudget).approximateTokenCount()
-    return TruncatedProcessOutput(
-        text = "$prefix...$omittedTokens tokens truncated...$suffix",
-        originalTokenCount = originalTokenCount,
-    )
-}
-
-private fun String.prefixWithinUtf8Budget(byteBudget: Int): String = buildString {
-    val bytes = this@prefixWithinUtf8Budget.encodeToByteArray()
-    var end = minOf(bytes.size, byteBudget)
-    while (end in 1 until bytes.size && bytes[end].isUtf8ContinuationByte()) {
-        end -= 1
-    }
-    append(bytes.decodeToString(endIndex = end))
-}
-
-private fun String.suffixWithinUtf8Budget(byteBudget: Int): String = buildString {
-    val bytes = this@suffixWithinUtf8Budget.encodeToByteArray()
-    var start = (bytes.size - byteBudget).coerceAtLeast(0)
-    while (start < bytes.size && bytes[start].isUtf8ContinuationByte()) {
-        start += 1
-    }
-    append(bytes.decodeToString(startIndex = start))
-}
-
-private fun Byte.isUtf8ContinuationByte(): Boolean =
-    toInt() and 0b1100_0000 == 0b1000_0000
-
-private fun Int.approximateTokenCount(): Long =
-    (toLong() + 3L) / 4L
 
 private fun nextChunkId(): String = buildString(6) {
     repeat(6) { append(Random.nextInt(16).toString(16)) }

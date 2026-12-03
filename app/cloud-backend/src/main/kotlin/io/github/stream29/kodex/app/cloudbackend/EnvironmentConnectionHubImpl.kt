@@ -10,7 +10,6 @@ import io.github.stream29.kodex.env.protocol.BuiltInLocalEnvironmentId
 import io.github.stream29.kodex.env.protocol.BuiltInLocalEnvironmentIdValue
 import io.github.stream29.kodex.env.protocol.ConnectionGeneration
 import io.github.stream29.kodex.env.protocol.DisconnectReason
-import io.github.stream29.kodex.env.protocol.EnvironmentCallTracker
 import io.github.stream29.kodex.env.protocol.EnvironmentCapabilities
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentId
@@ -31,6 +30,8 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.net.InetAddress
 import java.util.concurrent.ConcurrentHashMap
@@ -57,8 +58,8 @@ internal fun buildHostLocalEnvironmentDescriptor(): EnvironmentDescriptor {
 
 /**
  * Central Cloud Backend hub managing outbound Environment Agent WebSocket connections
- * (`/agent/v1/connect`), connection generations, heartbeat liveness, environment inventory,
- * and remote execution dispatch.
+ * (`/agent/v1/connect`), socket-owned [LiveAgentSession] call handles and concurrency slots,
+ * heartbeat liveness, environment inventory, and remote execution dispatch.
  */
 public class EnvironmentConnectionHub(
     internal val tokenStore: PostgresDeviceTokenStore,
@@ -66,11 +67,13 @@ public class EnvironmentConnectionHub(
     internal val backendUrlProvider: () -> String = { "" },
     internal val clock: Clock = Clock.System,
     private val onTerminalExited: (suspend (EnvironmentTerminalExitedEvent) -> Unit)? = null,
+    public val agentCliRegistry: AgentCliCredentialRegistry = AgentCliCredentialRegistry(clock),
 ) {
     internal val stateLock: Any = Any()
-    internal val tracker: EnvironmentCallTracker = EnvironmentCallTracker()
+    private val admissionLocks: ConcurrentHashMap<EnvironmentId, Mutex> = ConcurrentHashMap()
+    private val lastAssignedGenerations: MutableMap<EnvironmentId, ConnectionGeneration> = mutableMapOf()
     internal val liveSessions: MutableMap<EnvironmentId, LiveAgentSession> = mutableMapOf()
-    internal val pendingCalls: MutableMap<ExecutionCallId, PendingCallHandle> = mutableMapOf()
+    internal val terminalCallStates: LinkedHashMap<ExecutionCallId, RemoteCallState> = LinkedHashMap()
     private val lastHeartbeatPersistMs: ConcurrentHashMap<EnvironmentId, Long> = ConcurrentHashMap()
     internal val backgroundShellCliTokens: ConcurrentHashMap<BackgroundShellKey, String> = ConcurrentHashMap()
     private val localEnvironmentDescriptor: EnvironmentDescriptor = buildHostLocalEnvironmentDescriptor()
@@ -89,6 +92,24 @@ public class EnvironmentConnectionHub(
 
     init {
         refreshEnvironments()
+    }
+
+    internal fun admissionLockFor(environmentId: EnvironmentId): Mutex =
+        admissionLocks.computeIfAbsent(environmentId) { Mutex() }
+
+    internal fun allocateNextGenerationLocked(environmentId: EnvironmentId): ConnectionGeneration {
+        val next = lastAssignedGenerations[environmentId]?.next() ?: ConnectionGeneration(1L)
+        lastAssignedGenerations[environmentId] = next
+        return next
+    }
+
+    internal fun recordTerminalCallStateLocked(callId: ExecutionCallId, state: RemoteCallState) {
+        terminalCallStates.remove(callId)
+        terminalCallStates[callId] = state
+        while (terminalCallStates.size > MaxRetainedTerminalCallStates) {
+            val eldest = terminalCallStates.keys.firstOrNull() ?: break
+            terminalCallStates.remove(eldest)
+        }
     }
 
     public fun listEnvironments(): List<EnvironmentDescriptor> = _environments.value
@@ -140,33 +161,97 @@ public class EnvironmentConnectionHub(
     }
 
     public fun activeGeneration(environmentId: EnvironmentId): ConnectionGeneration? =
-        synchronized(stateLock) { tracker.activeGeneration(environmentId) }
+        synchronized(stateLock) { liveSessions[environmentId]?.takeIf { !it.closed }?.generation }
+
+    public fun activeCallCount(environmentId: EnvironmentId): Int =
+        synchronized(stateLock) { liveSessions[environmentId]?.takeIf { !it.closed }?.pendingCalls?.size ?: 0 }
 
     public fun callState(callId: ExecutionCallId): RemoteCallState? =
-        synchronized(stateLock) { tracker.callState(callId) }
+        synchronized(stateLock) {
+            for (live in liveSessions.values) {
+                val handle = live.pendingCalls[callId]
+                if (handle != null) {
+                    return@synchronized if (handle.cancelling) {
+                        RemoteCallState.Cancelling(handle.generation)
+                    } else {
+                        RemoteCallState.Dispatched(handle.generation)
+                    }
+                }
+            }
+            terminalCallStates[callId]
+        }
 
     public suspend fun dispatchCall(
         environmentId: EnvironmentId,
         operation: EnvironmentOperation,
         agentId: AgentId? = null,
         callId: ExecutionCallId? = null,
-        onChunk: RemoteCallChunkListener? = null,
         invocationId: String? = null,
-    ): RemoteCallState = executeDispatchCall(environmentId, operation, agentId, callId, onChunk, invocationId)
+    ): RemoteCallState = executeDispatchCall(
+        environmentId = environmentId,
+        operation = operation,
+        agentId = agentId,
+        callId = callId,
+        invocationId = invocationId,
+        exactSession = null,
+    ).state
+
+    internal suspend fun dispatchCallWithSession(
+        environmentId: EnvironmentId,
+        operation: EnvironmentOperation,
+        agentId: AgentId? = null,
+        callId: ExecutionCallId? = null,
+        invocationId: String? = null,
+        exactSession: LiveAgentSession? = null,
+    ): DispatchedCallOutcome = executeDispatchCall(
+        environmentId = environmentId,
+        operation = operation,
+        agentId = agentId,
+        callId = callId,
+        invocationId = invocationId,
+        exactSession = exactSession,
+    )
 
     public suspend fun revokeEnvironment(environmentId: EnvironmentId): Boolean {
         if (environmentId == BuiltInLocalEnvironmentId || environmentId.value.trim() == BuiltInLocalEnvironmentIdValue) {
             return false
         }
-        val revokedInDb = withContext(tokenStore.ioDispatcher) {
-            tokenStore.revokeEnvironment(environmentId)
+        return admissionLockFor(environmentId).withLock {
+            val revokedInDb = withContext(tokenStore.ioDispatcher) {
+                tokenStore.revokeEnvironment(environmentId)
+            }
+            agentCliRegistry.revokeByEnvironment(environmentId)
+            val active = synchronized(stateLock) { liveSessions[environmentId] }
+            if (active != null) {
+                detachSession(active, DisconnectReason.EnvironmentRevoked)
+            }
+            withContext(tokenStore.ioDispatcher) { refreshEnvironments() }
+            revokedInDb || active != null
         }
-        val active = synchronized(stateLock) { liveSessions[environmentId] }
-        if (active != null) {
-            detachSession(active, DisconnectReason.EnvironmentRevoked)
+    }
+
+    /**
+     * Bounded periodic PG re-verification for active daemon connections: detaches any live socket
+     * whose environment or daemon token was revoked out-of-band (e.g. via admin CLI `env revoke`
+     * or `token revoke`) and refreshes the published environment snapshot.
+     */
+    public suspend fun reverifyActiveConnections() {
+        val snapshot = synchronized(stateLock) { liveSessions.values.filter { !it.closed }.toList() }
+        val persisted = withContext(tokenStore.ioDispatcher) { tokenStore.listEnvironments() }
+        val revokedEnvIds = persisted.filter { it.revokedAt != null }.map { it.environmentId }.toSet()
+        for (live in snapshot) {
+            val envRevoked = live.environmentId in revokedEnvIds
+            val tokenActive = if (envRevoked) {
+                false
+            } else {
+                withContext(tokenStore.ioDispatcher) { tokenStore.isTokenActive(live.tokenId) }
+            }
+            if (envRevoked || !tokenActive) {
+                agentCliRegistry.revokeByEnvironment(live.environmentId, live.generation)
+                detachSession(live, DisconnectReason.EnvironmentRevoked)
+            }
         }
         withContext(tokenStore.ioDispatcher) { refreshEnvironments() }
-        return revokedInDb || active != null
     }
 
     public suspend fun closeAll() {
@@ -256,24 +341,27 @@ public class EnvironmentConnectionHub(
     ) {
         val message = disconnectedUnknownOutcomeMessage(live.environmentId, live.generation, reason)
         val failedHandles = mutableListOf<Pair<PendingCallHandle, RemoteCallState.FailedDisconnectedUnknownOutcome>>()
+        val detachedTerminals = mutableListOf<RemoteTerminalHandle>()
         val orphanedBgTokenIds = mutableListOf<String>()
         val shouldClose: Boolean
         synchronized(stateLock) {
             if (liveSessions[live.environmentId] === live) {
                 liveSessions.remove(live.environmentId)
             }
-            val terminated = tracker.detachConnection(
-                environmentId = live.environmentId,
-                generation = live.generation,
-                reason = reason,
-                message = message,
-            )
-            for ((callId, failedState) in terminated) {
-                val handle = pendingCalls.remove(callId)
-                if (handle != null) {
-                    failedHandles.add(handle to failedState)
-                }
+            shouldClose = !live.closed
+            live.closed = true
+            for ((callId, handle) in live.pendingCalls) {
+                val failedState = RemoteCallState.FailedDisconnectedUnknownOutcome(
+                    generation = live.generation,
+                    reason = reason,
+                    message = message,
+                )
+                recordTerminalCallStateLocked(callId, failedState)
+                failedHandles.add(handle to failedState)
             }
+            live.pendingCalls.clear()
+            detachedTerminals.addAll(live.terminals.values)
+            live.terminals.clear()
             val iter = backgroundShellCliTokens.entries.iterator()
             while (iter.hasNext()) {
                 val entry = iter.next()
@@ -282,18 +370,18 @@ public class EnvironmentConnectionHub(
                     iter.remove()
                 }
             }
-            shouldClose = !live.closed
-            live.closed = true
         }
-        if (orphanedBgTokenIds.isNotEmpty()) {
-            withContext(NonCancellable + tokenStore.ioDispatcher) {
-                for (tokenId in orphanedBgTokenIds) {
-                    runCatching { tokenStore.deleteAgentCliToken(tokenId) }
-                }
-            }
+        // Mark all managed terminals on this connection unavailable BEFORE completing call deferreds
+        // (never forging exitCode = -1, releasing stale residency immediately).
+        for (terminal in detachedTerminals) {
+            runCatching { terminal.onConnectionLost(reason) }
+        }
+        // Immediately revoke all in-memory AgentCli credentials bound to this connection generation.
+        agentCliRegistry.revokeByEnvironment(live.environmentId, live.generation)
+        for (tokenId in orphanedBgTokenIds) {
+            agentCliRegistry.revokeByCredentialId(tokenId)
         }
         for ((handle, failedState) in failedHandles) {
-            handle.chunkChannel?.close()
             handle.deferred.complete(failedState)
         }
         if (shouldClose) {
@@ -304,3 +392,5 @@ public class EnvironmentConnectionHub(
         }
     }
 }
+
+private const val MaxRetainedTerminalCallStates: Int = 1024

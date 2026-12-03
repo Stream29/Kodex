@@ -66,7 +66,7 @@ val backendSessionManagementTest by testSuite(compartment = { TestCompartment.Re
             assertEquals(previous.model, fresh.model)
             assertEquals(previous.reasoning.effort, fresh.reasoning.effort)
             assertEquals(previous.requestUserInputMode, fresh.requestUserInputMode)
-            assertEquals(directory, fresh.cwd)
+            assertEquals(directory.toString(), fresh.cwd)
             assertEquals(ServiceTier.Default, fresh.serviceTier)
             assertEquals("Session ${copied.rootAgentId}", fresh.name)
             assertNotEquals(previous.windowId, fresh.windowId)
@@ -76,14 +76,14 @@ val backendSessionManagementTest by testSuite(compartment = { TestCompartment.Re
                 runtime.submit(copied.rootAgentId, listOf(ContentItem.InputText("wrong owner")), source.invocationId)
             }
             assertEquals(0, runtime.getLatestIndex(copied.rootAgentId))
-            val unchanged = repository.list()
+            val unchanged = repository.listEntries().map { it.rootAgentId }
             val request = SessionSpawnRequest(directory.toString(), source = SessionSpawnSource(source.rootAgentId, "other-backend"))
             assertEquals(SessionSpawnResult.Rejected(SessionSpawnRejection.InvalidSource), management.spawnSession(request) { emptyList() })
             repository.closeSession(source.rootAgentId)
             repository.open(source.rootAgentId)
             assertEquals(SessionSpawnResult.Rejected(SessionSpawnRejection.InvalidSource),
                 management.spawnSession(request.copy(source = SessionSpawnSource(source.rootAgentId, source.invocationId))) { emptyList() })
-            assertEquals(unchanged, repository.list())
+            assertEquals(unchanged, repository.listEntries().map { it.rootAgentId })
             assertEquals(SessionSpawnResult.Rejected(SessionSpawnRejection.InvalidDirectory),
                 management.spawnSession(SessionSpawnRequest("relative-path")) { emptyList() })
             assertEquals(SessionSpawnResult.Rejected(SessionSpawnRejection.InvalidConfiguration),
@@ -115,7 +115,9 @@ val backendSessionManagementTest by testSuite(compartment = { TestCompartment.Re
             var defaults = testNewSessionDefaults()
             var captures = 0
             val management = testSessionManagement(repository, { captures++; defaults })
-            val cwd = Path("/fixture/项目 with spaces")
+            val cwdDir = Path(SystemTemporaryDirectory, "kodex-session-mgmt-项目 with spaces-${kotlin.random.Random.nextInt(1_000_000)}")
+            SystemCoroutineFileSystem.createDirectories(cwdDir)
+            val cwd = SystemCoroutineFileSystem.resolve(cwdDir).toString()
             val first = management.createSession(cwd)
             val original = repository.openSessions.value.getValue(first).storage.getSettingsAt(0)
             defaults = KodexNewSessionSettings(
@@ -363,13 +365,13 @@ val backendSessionManagementTest by testSuite(compartment = { TestCompartment.Re
             assertFailsWith<CacheNonceMismatch> { management.forkAgentHistory(agentId, 1, nonce xor 1) }
             assertFailsWith<IllegalArgumentException> { management.forkAgentHistory(agentId, 0, nonce) }
             assertFailsWith<IllegalArgumentException> { management.forkAgentHistory(agentId, 2, nonce) }
-            assertEquals(listOf(agentId), repository.entries.value)
+            assertEquals(listOf(agentId), repository.listEntries().map { it.rootAgentId })
             repository.closeSession(agentId)
             assertFailsWith<AgentNotActive> { management.forkAgentHistory(agentId, 1, nonce) }
             assertFailsWith<AgentNotFound> { management.forkAgent(AgentId(agentId.value + 999)) }
             assertFailsWith<AgentNotFound> { management.forkAgentHistory(AgentId(agentId.value + 999), 1, nonce) }
             assertEquals(nonce, repository.open(agentId).storage.cacheNonce())
-            assertEquals(listOf(agentId), repository.entries.value)
+            assertEquals(listOf(agentId), repository.listEntries().map { it.rootAgentId })
         }
     }
 
@@ -378,11 +380,11 @@ val backendSessionManagementTest by testSuite(compartment = { TestCompartment.Re
             val sqlite = repository as InMemoryKodexSessionRepository
             val management = testSessionManagement(repository)
             val child = sqlite.createChild(root)
-            val unrelatedSession = management.createSession(Path("."))
+            val unrelatedSession = management.createSession(".")
             assertNotEquals(child.agentId, unrelatedSession)
             val grandchild = sqlite.createChild(child.agentId)
             val source = checkNotNull(sqlite.openAgent(child.agentId))
-            val initial = KodexAgentSettings(model = OpenAiModelId("child-model"), name = "Child title", cwd = Path("/child"))
+            val initial = KodexAgentSettings(model = OpenAiModelId("child-model"), name = "Child title", cwd = "/child")
             source.runtime.modify { it.initialize(initial) }
             val childMessage = source.runtime.appendUserMessage(listOf(ContentItem.InputText("child history")))
             val childSpawn = source.runtime.modify { it.commit(StableSubagentCreatedEvent(grandchild.agentId)) }
@@ -417,7 +419,7 @@ val backendSessionManagementTest by testSuite(compartment = { TestCompartment.Re
             assertFailsWith<IllegalArgumentException> {
                 management.forkAgentHistory(child.agentId, 1, active.storage.cacheNonce.value)
             }
-            assertEquals(listOf(root), repository.list())
+            assertEquals(listOf(root), repository.listEntries().map { it.rootAgentId })
             assertEquals(-1, active.storage.latestIndex())
         }
     }
@@ -431,7 +433,7 @@ val backendSessionManagementTest by testSuite(compartment = { TestCompartment.Re
             }
             val failure = assertFailsWith<IllegalStateException> { testSessionManagement(failingRepository).forkAgent(agentId) }
             assertEquals("Injected fork target open failure.", failure.message)
-            assertEquals(listOf(agentId), original.list())
+            assertEquals(listOf(agentId), original.listEntries().map { it.rootAgentId })
             assertSame(source, original.openSessions.value[agentId])
             assertEquals(before, source.storage.getCommitsIn(0..source.storage.latestIndex()))
         }
@@ -446,8 +448,9 @@ val backendSessionManagementTest by testSuite(compartment = { TestCompartment.Re
                     sourceAgentId: AgentId,
                     expectedOwner: KodexAgentSession?,
                     untilExclusive: Int?,
+                    expectedCacheNonce: Long?,
                 ): AgentForkCopy? {
-                    val result = original.createAgentFork(sourceAgentId, expectedOwner, untilExclusive)
+                    val result = original.createAgentFork(sourceAgentId, expectedOwner, untilExclusive, expectedCacheNonce)
                     copied.complete(Unit)
                     release.await()
                     return result
@@ -507,14 +510,14 @@ val backendSessionManagementTest by testSuite(compartment = { TestCompartment.Re
             assertTrue(management.deleteSession(agentId))
             assertEquals(emptyList(), management.getSessionCatalog(false))
             assertFalse(management.deleteSession(agentId))
-            assertNotEquals(agentId, management.createSession(Path(".")))
+            assertNotEquals(agentId, management.createSession("."))
         }
     }
 
     test("created session remains when later submission fails") {
         runtimeFixture { repository, _, _ ->
             val management = testSessionManagement(repository)
-            val created = management.createSession(Path("."))
+            val created = management.createSession(".")
             assertFailsWith<IllegalStateException> {
                 error("separate submission failed")
             }
@@ -532,10 +535,10 @@ val backendSessionManagementTest by testSuite(compartment = { TestCompartment.Re
                 }
                 val management = testSessionManagement(failingRepository)
                 val failure = assertFailsWith<IllegalStateException> {
-                    management.createSession(Path("."))
+                    management.createSession(".")
                 }
                 assertEquals("load failed", failure.message)
-                assertTrue(original.entries.value.isEmpty())
+                assertTrue(original.listEntries().isEmpty())
             } finally {
                 original.cancelAndJoin()
             }
@@ -560,7 +563,7 @@ val backendSessionManagementTest by testSuite(compartment = { TestCompartment.Re
                 val captured = defaults
                 var captures = 0
                 val management = testSessionManagement(delayedRepository, { captures++; defaults })
-                val waiter = async { management.createSession(Path(".")) }
+                val waiter = async { management.createSession(".") }
                 val session = opened.await()
                 defaults = defaults.copy(
                     model = OpenAiModelId("changed-during-initialization"),
@@ -578,7 +581,7 @@ val backendSessionManagementTest by testSuite(compartment = { TestCompartment.Re
                 assertEquals(captured.reasoningEffort, initialized.reasoning.effort)
                 assertEquals(captured.serviceTier, initialized.serviceTier)
                 assertEquals(captured.requestUserInputMode, initialized.requestUserInputMode)
-                assertEquals(1, original.entries.value.size)
+                assertEquals(1, original.listEntries().size)
             } finally {
                 release.complete(Unit)
                 original.cancelAndJoin()

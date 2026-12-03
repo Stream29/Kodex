@@ -15,7 +15,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertTrue
 
 val fileSystemAgentsMdTest by testSuite {
-    test("loads the four endpoint layers, ignores overrides, and refreshes") {
+    test("loads the four endpoint layers, honors overrides, and refreshes") {
         val root = temporaryDirectory("agents-md-layers")
         val agentsHome = Path(root, "agents-home")
         val kodexHome = Path(root, "kodex-home")
@@ -29,38 +29,41 @@ val fileSystemAgentsMdTest by testSuite {
         SystemCoroutineFileSystem.createDirectories(cwd)
         try {
             SystemCoroutineFileSystem.writeString(Path(agentsHome, "AGENTS.md"), "Agents rules")
-            SystemCoroutineFileSystem.writeString(Path(agentsHome, "AGENTS.override.md"), "Ignored Agents override")
+            SystemCoroutineFileSystem.writeString(Path(agentsHome, "AGENTS.override.md"), "Agents override")
             SystemCoroutineFileSystem.writeString(Path(kodexHome, "AGENTS.md"), "Kodex rules")
-            SystemCoroutineFileSystem.writeString(Path(kodexHome, "AGENTS.override.md"), "Ignored Kodex override")
+            SystemCoroutineFileSystem.writeString(Path(kodexHome, "AGENTS.override.md"), "Kodex override")
             SystemCoroutineFileSystem.writeString(Path(project, "AGENTS.md"), "Git rules")
             SystemCoroutineFileSystem.writeString(Path(intermediate, "AGENTS.md"), "Ignored intermediate rules")
             SystemCoroutineFileSystem.writeString(Path(cwd, "AGENTS.md"), "Cwd rules")
-            SystemCoroutineFileSystem.writeString(Path(cwd, "AGENTS.override.md"), "Ignored cwd override")
+            SystemCoroutineFileSystem.writeString(Path(cwd, "AGENTS.override.md"), "Cwd override")
             val context = testSettings(agentsHome, kodexHome)
             val initial = loadAgentsMd(resolveSourcePlan(context, cwd))
 
             assertEquals(
-                listOf("Agents rules", "Kodex rules"),
+                listOf("Agents rules", "Agents override", "Kodex rules", "Kodex override"),
                 initial.instructions.globalInstructions.map(AgentsMdInstruction::text),
             )
             assertEquals(
-                listOf("Git rules", "Cwd rules"),
+                listOf("Git rules", "Cwd rules", "Cwd override"),
                 initial.instructions.projectInstructions.map(AgentsMdInstruction::text),
             )
             assertEquals(
                 listOf(
                     SystemCoroutineFileSystem.resolve(Path(agentsHome, "AGENTS.md")),
+                    SystemCoroutineFileSystem.resolve(Path(agentsHome, "AGENTS.override.md")),
                     SystemCoroutineFileSystem.resolve(Path(kodexHome, "AGENTS.md")),
+                    SystemCoroutineFileSystem.resolve(Path(kodexHome, "AGENTS.override.md")),
                     SystemCoroutineFileSystem.resolve(Path(project, "AGENTS.md")),
                     SystemCoroutineFileSystem.resolve(Path(cwd, "AGENTS.md")),
+                    SystemCoroutineFileSystem.resolve(Path(cwd, "AGENTS.override.md")),
                 ),
                 initial.instructions.globalInstructions.map(AgentsMdInstruction::source) +
                     initial.instructions.projectInstructions.map(AgentsMdInstruction::source),
             )
 
-            SystemCoroutineFileSystem.writeString(Path(cwd, "AGENTS.md"), "Updated cwd rules")
+            SystemCoroutineFileSystem.writeString(Path(cwd, "AGENTS.override.md"), "Updated cwd override")
             val refreshed = loadAgentsMd(resolveSourcePlan(context, cwd))
-            assertEquals("Updated cwd rules", refreshed.instructions.projectInstructions.last().text)
+            assertEquals("Updated cwd override", refreshed.instructions.projectInstructions.last().text)
             assertTrue(refreshed.warnings.isEmpty())
         } finally {
             deleteRecursively(root)

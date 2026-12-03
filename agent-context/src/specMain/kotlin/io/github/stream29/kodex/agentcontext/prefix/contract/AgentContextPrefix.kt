@@ -5,7 +5,6 @@ import io.github.stream29.kodex.agentcontext.prefix.skill.contract.AvailableSkil
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.openai.RequestUserInputMode
 import io.github.stream29.kodex.utils.shellclient.Shell
-import kotlinx.io.files.Path
 
 /** Stable identity metadata for the Agent that owns one context prefix. */
 public data class AgentSessionMeta(
@@ -24,7 +23,7 @@ public data class AgentSessionMeta(
  * @property requestUserInputMode Current user-question policy controlling whether `kodex ask` is allowed.
  */
 public data class AgentContextPrefix(
-    public val cwd: Path,
+    public val cwd: String,
     public val shell: Shell,
     public val agentMd: AgentsMdInstructions,
     public val availableSkills: List<AvailableSkill>,

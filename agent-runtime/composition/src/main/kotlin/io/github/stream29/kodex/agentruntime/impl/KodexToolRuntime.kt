@@ -5,6 +5,7 @@ import io.github.stream29.kodex.agentstate.contract.KodexAgentStateValue
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.InvalidToolInvocation
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableInvalidToolCall
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.callId
 import io.github.stream29.kodex.agentstorage.cleanmodels.toFailedToolEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingInvalidToolCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingInvalidToolInvocation
@@ -73,7 +74,13 @@ internal class KodexToolRuntime(
     ) {
         var executionFailure: Exception? = null
         val completed = try {
-            operation().also { currentCoroutineContext().ensureActive() }
+            operation().also { result ->
+                currentCoroutineContext().ensureActive()
+                // [C8] Exact call-id identity validation prevents a tool from completing another pending call.
+                require(result.callId == pending.callId) {
+                    "Tool returned mismatched call id: expected ${pending.callId}, got ${result.callId}."
+                }
+            }
         } catch (cancellation: CancellationException) {
             throw cancellation
         } catch (failure: Exception) {

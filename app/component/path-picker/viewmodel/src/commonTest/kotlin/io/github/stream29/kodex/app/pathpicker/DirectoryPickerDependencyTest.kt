@@ -8,7 +8,6 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
-import kotlinx.io.files.Path
 import kotlin.test.assertEquals
 import kotlin.test.assertIs
 import kotlin.test.assertTrue
@@ -16,13 +15,13 @@ import kotlin.test.assertTrue
 val directoryPickerDependencyTest by testSuite {
     test("names and parent targets come from directory metadata rather than frontend path syntax") {
         runTest {
-            val directory = Path("/opaque")
-            val child = Path("/entry-token")
-            val parent = Path("/parent-token")
-            val requests = mutableListOf<Path>()
+            val directory = "/opaque"
+            val child = "/entry-token"
+            val parent = "/parent-token"
+            val requests = mutableListOf<String>()
             val dependencies = object : DirectoryPickerDependencies {
                 override val browser = object : DirectoryPickerBrowser {
-                    override suspend fun load(directory: Path): DirectoryPickerLoadResult {
+                    override suspend fun load(directory: String): DirectoryPickerLoadResult {
                         requests += directory
                         return if (directory == parent) {
                             DirectoryPickerLoadResult.Failure(DirectoryPickerFailure.FileSystem("Unavailable"), child)
@@ -32,7 +31,7 @@ val directoryPickerDependencyTest by testSuite {
                             ))
                         }
                     }
-                    override suspend fun validate(directory: Path): DirectoryPickerValidationResult =
+                    override suspend fun validate(directory: String): DirectoryPickerValidationResult =
                         DirectoryPickerValidationResult.Failure(DirectoryPickerFailure.NotDirectory(directory), child)
                 }
             }
@@ -59,13 +58,13 @@ val directoryPickerDependencyTest by testSuite {
 
     test("declared dependency alone supports loading retry filtering and confirmation") {
         runTest {
-            val directory = Path("/picker")
-            val child = Path("/picker/Alpha")
+            val directory = "/picker"
+            val child = "/picker/Alpha"
             var loads = 0
             var validations = 0
             val dependencies = object : DirectoryPickerDependencies {
                 override val browser = object : DirectoryPickerBrowser {
-                    override suspend fun load(directory: Path): DirectoryPickerLoadResult {
+                    override suspend fun load(directory: String): DirectoryPickerLoadResult {
                         loads++
                         return if (loads == 1) {
                             DirectoryPickerLoadResult.Failure(DirectoryPickerFailure.NotDirectory(directory))
@@ -74,7 +73,7 @@ val directoryPickerDependencyTest by testSuite {
                         }
                     }
 
-                    override suspend fun validate(directory: Path): DirectoryPickerValidationResult {
+                    override suspend fun validate(directory: String): DirectoryPickerValidationResult {
                         validations++
                         return DirectoryPickerValidationResult.Success(directory)
                     }
@@ -114,7 +113,7 @@ val directoryPickerDependencyTest by testSuite {
             var cancelled = false
             val dependencies = object : DirectoryPickerDependencies {
                 override val browser = object : DirectoryPickerBrowser {
-                    override suspend fun load(directory: Path): DirectoryPickerLoadResult {
+                    override suspend fun load(directory: String): DirectoryPickerLoadResult {
                         started.complete(Unit)
                         return try {
                             pending.await()
@@ -123,17 +122,17 @@ val directoryPickerDependencyTest by testSuite {
                         }
                     }
 
-                    override suspend fun validate(directory: Path) =
+                    override suspend fun validate(directory: String) =
                         DirectoryPickerValidationResult.Success(directory)
                 }
             }
-            val picker = createDirectoryPickerViewModel(Path("/picker"), dependencies, this)
+            val picker = createDirectoryPickerViewModel("/picker", dependencies, this)
             runCurrent()
             started.await()
             val before = picker.state.value
             picker.close()
             picker.close()
-            picker.navigateTo(Path("/other"))
+            picker.navigateTo("/other")
             picker.navigateUp()
             picker.updateFilter("ignored")
             picker.retry()

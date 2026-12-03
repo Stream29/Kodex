@@ -41,7 +41,7 @@ val newSessionViewModelTest by testSuite {
             val parent = Job(coroutineContext[Job])
             val factory = DefaultNewSessionViewModelFactory(views, sessions, global,
                 CoroutineScope(coroutineContext + parent))
-            val model = factory.create(NewSessionViewModelArguments(root))
+            val model = factory.create(NewSessionViewModelArguments(root.toString()))
             model.composer.update("retained")
             parent.cancelAndJoin()
             assertEquals(ComposerLifecycle.Closed, model.composer.state.value.lifecycle)
@@ -78,7 +78,7 @@ val newSessionViewModelTest by testSuite {
             val persisted = create()
             val original = persisted.settings.value
             try {
-                val cwd = SystemTemporaryDirectory
+                val cwd = SystemTemporaryDirectory.toString()
                 draft.updateWorkingDirectory(cwd)
                 draft.composer.update("retained")
                 val child = draft.runtimeConfiguration
@@ -124,7 +124,8 @@ val newSessionViewModelTest by testSuite {
         withRpcFrontend {
             val draft = draft()
             try {
-                draft.updateWorkingDirectory(SystemTemporaryDirectory)
+                val tmpDir = SystemTemporaryDirectory.toString()
+                draft.updateWorkingDirectory(tmpDir)
                 draft.updateModel(OpenAiModelId("shared-model"))
                 global.settings.first { it.newSession.model == OpenAiModelId("shared-model") }
                 val revision = draft.composer.update("first message")
@@ -132,9 +133,9 @@ val newSessionViewModelTest by testSuite {
                 assertSame(first, sessions.open(first.rootAgentId))
                 assertEquals("Session ${first.rootAgentId}", first.settings.value.name)
                 assertEquals(OpenAiModelId("shared-model"), first.settings.value.model)
-                assertEquals(SystemTemporaryDirectory, first.settings.value.cwd)
+                assertEquals(tmpDir, first.settings.value.cwd)
                 assertEquals("", draft.composer.state.value.text)
-                draft.settings.first { it.cwd == root }
+                draft.settings.first { it.cwd == root.toString() }
                 assertEquals(ComposerLifecycle.Open, draft.composer.state.value.lifecycle)
                 assertNull(draft.submit(revision))
                 val next = draft.composer.update("second message")
@@ -142,7 +143,7 @@ val newSessionViewModelTest by testSuite {
                 assertEquals("second message", draft.composer.state.value.text)
                 val second = assertNotNull(draft.submit(next))
                 assertNotEquals(first.rootAgentId, second.rootAgentId)
-                assertEquals(root, second.settings.value.cwd)
+                assertEquals(root.toString(), second.settings.value.cwd)
                 assertEquals(2, services.global.getSessionCatalog(true).size)
             } finally { draft.close() }
         }
@@ -155,34 +156,35 @@ val newSessionViewModelTest by testSuite {
                 assertTrue(draft.environments.value.any { it.environmentId.value == BuiltInLocalEnvironmentIdValue })
 
                 // Selecting online remote environment transitions environmentId and resolves "~" on backend,
-                // offline remote falls back safely to Path("~"), and switching back to local restores root.
+                // offline remote falls back safely to "~", and switching back to local restores root.
                 draft.selectEnvironment("remote-mac")
                 assertEquals("remote-mac", draft.environmentId.value)
-                draft.settings.first { it.cwd == Path("/home/remote-mac") }
+                draft.settings.first { it.cwd == "/home/remote-mac" }
 
                 draft.selectEnvironment("remote-offline")
                 assertEquals("remote-offline", draft.environmentId.value)
-                assertEquals(Path("~"), draft.settings.value.cwd)
+                assertEquals("~", draft.settings.value.cwd)
 
                 draft.selectEnvironment(BuiltInLocalEnvironmentIdValue)
                 assertEquals(BuiltInLocalEnvironmentIdValue, draft.environmentId.value)
-                draft.settings.first { it.cwd == root }
+                draft.settings.first { it.cwd == root.toString() }
 
                 // Atomically pre-selecting (environmentId, cwd) submits to that exact environment and resets to local.
-                draft.updateEnvironmentAndDirectory("remote-mac", SystemTemporaryDirectory)
+                val tmpDir = SystemTemporaryDirectory.toString()
+                draft.updateEnvironmentAndDirectory("remote-mac", tmpDir)
                 assertEquals("remote-mac", draft.environmentId.value)
-                draft.settings.first { it.cwd == SystemTemporaryDirectory }
+                draft.settings.first { it.cwd == tmpDir }
 
                 val rev = draft.composer.update("run on remote mac")
                 val created = assertNotNull(draft.submit(rev))
                 assertEquals("remote-mac", services.global.getSessionEnvironmentId(created.rootAgentId))
                 assertEquals("remote-mac", created.environmentId.value)
                 assertEquals("remote-mac", assertNotNull(created.rootAgent.value).environmentId.value)
-                assertEquals(SystemTemporaryDirectory, created.settings.value.cwd)
+                assertEquals(tmpDir, created.settings.value.cwd)
 
                 // Singleton resets both environmentId and cwd back to initial defaults ("local", root).
                 draft.environmentId.first { it == BuiltInLocalEnvironmentIdValue }
-                draft.settings.first { it.cwd == root }
+                draft.settings.first { it.cwd == root.toString() }
             } finally {
                 draft.close()
             }

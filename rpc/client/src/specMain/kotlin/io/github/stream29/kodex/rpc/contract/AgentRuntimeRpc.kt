@@ -12,7 +12,7 @@ import io.github.stream29.kodex.openai.ResponsesStreamEvent
 import io.github.stream29.kodex.openai.SearchCommands
 import io.github.stream29.kodex.openai.SearchResponse
 import io.github.stream29.kodex.rpc.models.AgentStateValue
-import io.github.stream29.kodex.rpc.models.GeneratedImageArtifact
+import io.github.stream29.kodex.rpc.models.GeneratedImagePayload
 import io.github.stream29.kodex.rpc.models.ImageGenToolArguments
 import io.github.stream29.kodex.rpc.models.ShellSessionState
 import io.github.stream29.kodex.rpc.models.SubagentSpawnRequest
@@ -203,15 +203,15 @@ public interface AgentRuntimeRpc {
 
     /**
      * Generates or edits a PNG image using the backend's authenticated OpenAI client and
-     * [agentId]'s current working directory, persisting the PNG under `<KodexHome>/media/generated/<rootAgentId>/`
-     * and returning its file artifact metadata (`kodex image`).
+     * client-supplied [arguments], returning the encoded PNG payload (`<= 10 MiB`) without
+     * writing any media files to the backend host (`kodex image`).
      *
      * Requires an active Agent (`AgentNotActive` otherwise) without renewing TTL.
      */
     public suspend fun generateImage(
         agentId: AgentId,
         arguments: ImageGenToolArguments,
-    ): GeneratedImageArtifact
+    ): GeneratedImagePayload
 
     /**
      * Runs one complete runtime operation, preserving AgentRuntime.resume's waiting semantics.

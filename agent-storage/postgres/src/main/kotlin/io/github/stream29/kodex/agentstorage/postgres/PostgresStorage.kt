@@ -3,17 +3,14 @@ package io.github.stream29.kodex.agentstorage.postgres
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAskUserEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.decodePayloadJson
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.encodePayloadJson
 import io.github.stream29.kodex.agentstorage.contract.MutableObservableKodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.StorageFrontier
 import io.github.stream29.kodex.agentstorage.contract.StorageFrontierMismatchException
-import io.github.stream29.kodex.agentstorage.contract.UndeliveredAskUserAnswer
 import io.github.stream29.kodex.agentstorage.contract.validateCommitBatch
 import io.github.stream29.kodex.openai.jsoncodec.OpenAiJsonCodec
 import kotlinx.coroutines.CoroutineDispatcher
@@ -94,7 +91,7 @@ private fun JdbcTransaction.readTimelineStateFor(sqlAgentId: Int): TimelineState
  * [onHistoryChanged] runs after commit and after publishing observable state, for appends and
  * reverts that actually changed history. It receives changed types or `null` for a revert.
  * [onSessionGroupsChanged] has the same after-commit boundary and is called only for roots
- * with a catalog change; the map reports affected `(environmentId, cwd)` group keys and whether each still exists.
+ * with a catalog change; the set reports affected `(environmentId, cwd)` group keys.
  */
 public class PostgresAgentStorage private constructor(
     private val database: PostgresDatabase,
@@ -102,7 +99,7 @@ public class PostgresAgentStorage private constructor(
     private val dispatcher: CoroutineDispatcher,
     private val requireAccess: () -> Unit,
     private val onHistoryChanged: ((Set<AgentCommitType>?) -> Unit)?,
-    private val onSessionGroupsChanged: ((Map<SessionCatalogGroup, Boolean>) -> Unit)?,
+    private val onSessionGroupsChanged: ((Set<SessionCatalogGroup>) -> Unit)?,
     initialState: TimelineState,
 ) : MutableObservableKodexAgentStorage {
     public constructor(
@@ -111,7 +108,7 @@ public class PostgresAgentStorage private constructor(
         dispatcher: CoroutineDispatcher = database.ioDispatcher,
         requireAccess: () -> Unit = {},
         onHistoryChanged: ((Set<AgentCommitType>?) -> Unit)? = null,
-        onSessionGroupsChanged: ((Map<SessionCatalogGroup, Boolean>) -> Unit)? = null,
+        onSessionGroupsChanged: ((Set<SessionCatalogGroup>) -> Unit)? = null,
     ) : this(
         database = database,
         agentId = agentId.also { require(it.value >= 0) { "Agent ID must be non-negative: $it" } },
@@ -133,7 +130,7 @@ public class PostgresAgentStorage private constructor(
             dispatcher: CoroutineDispatcher = database.ioDispatcher,
             requireAccess: () -> Unit = {},
             onHistoryChanged: ((Set<AgentCommitType>?) -> Unit)? = null,
-            onSessionGroupsChanged: ((Map<SessionCatalogGroup, Boolean>) -> Unit)? = null,
+            onSessionGroupsChanged: ((Set<SessionCatalogGroup>) -> Unit)? = null,
         ): PostgresAgentStorage {
             require(agentId.value >= 0) { "Agent ID must be non-negative: $agentId" }
             val initialState = database.suspendTransaction(dispatcher) {
@@ -203,10 +200,17 @@ public class PostgresAgentStorage private constructor(
                         val locked = lockAgentRow()
                         val before = if (locked.isRoot) sessionCatalogGroup(agentId) else null
                         val outcome = block(locked)
-                        val groups = if (outcome.catalogChanged && before != null) {
-                            recordSessionGroupMutation(before, sessionCatalogGroup(agentId))
+                        val groups = if (outcome.catalogChanged && locked.isRoot) {
+                            val after = sessionCatalogGroup(agentId)
+                            setOfNotNull(before, after).also { affected ->
+                                for (group in affected) {
+                                    require(group.cwd == null || group.cwd.isNotEmpty()) {
+                                        "An empty cwd is reserved for the unset-directory key."
+                                    }
+                                }
+                            }
                         } else {
-                            emptyMap()
+                            emptySet()
                         }
                         Triple(outcome.state, groups, outcome.timelineChanged)
                     }
@@ -238,13 +242,6 @@ public class PostgresAgentStorage private constructor(
     public override suspend fun currentFrontier(): StorageFrontier = read {
         val state = readTimelineState()
         StorageFrontier(epoch = state.nonce, latestIndex = state.latestIndex)
-    }
-
-    public override suspend fun listUndeliveredAskUserAnswers(): List<UndeliveredAskUserAnswer> {
-        val rawRows = read {
-            queryPendingAskUserDeliveriesForAgent(sqlAgentId)
-        }
-        return decodePendingAskUserDeliveryRows(rawRows)
     }
 
     public override suspend fun countCommitsIn(
@@ -342,15 +339,15 @@ public class PostgresAgentStorage private constructor(
             commit.commitType.wireName to commit.encodePayloadJson(OpenAiJsonCodec)
         }
         val settings = sorted.filterIsInstance<KodexAgentSettings>().singleOrNull()
-        val askSnapshot = sorted.filterIsInstance<AskUserSnapshot>().singleOrNull()
-        val askEvent = sorted.filterIsInstance<StableAskUserEvent>().singleOrNull()
         val unstableSnapshot = sorted.filterIsInstance<UnstableSnapshot>().singleOrNull()
         return writeTimeline(onHistoryChanged?.let { sorted.mapTo(mutableSetOf()) { it.commitType } }) { locked ->
             val actualLatestIndex = tailUnsafe()
             check(actualLatestIndex < Int.MAX_VALUE) { "Agent storage index is exhausted." }
             val nextIndex = actualLatestIndex + 1
             insertEncodedCommits(nextIndex, timestamp, encoded)
-            syncRuntimeProjectionsOnCommit(nextIndex, askSnapshot, askEvent, unstableSnapshot)
+            if (unstableSnapshot != null) {
+                syncAwaitDeadlineFromSnapshot(agentId, nextIndex, unstableSnapshot)
+            }
             if (locked.isRoot) {
                 appendSessionCatalog(sqlAgentId, nextIndex, timestamp, settings)
             }
@@ -376,8 +373,6 @@ public class PostgresAgentStorage private constructor(
             commit.commitType.wireName to commit.encodePayloadJson(OpenAiJsonCodec)
         }
         val settings = sorted.filterIsInstance<KodexAgentSettings>().singleOrNull()
-        val askSnapshot = sorted.filterIsInstance<AskUserSnapshot>().singleOrNull()
-        val askEvent = sorted.filterIsInstance<StableAskUserEvent>().singleOrNull()
         val unstableSnapshot = sorted.filterIsInstance<UnstableSnapshot>().singleOrNull()
         return writeTimeline(onHistoryChanged?.let { sorted.mapTo(mutableSetOf()) { it.commitType } }) { locked ->
             val actualLatestIndex = tailUnsafe()
@@ -388,7 +383,9 @@ public class PostgresAgentStorage private constructor(
             check(actualLatestIndex < Int.MAX_VALUE) { "Agent storage index is exhausted." }
             val nextIndex = actualLatestIndex + 1
             insertEncodedCommits(nextIndex, timestamp, encoded)
-            syncRuntimeProjectionsOnCommit(nextIndex, askSnapshot, askEvent, unstableSnapshot)
+            if (unstableSnapshot != null) {
+                syncAwaitDeadlineFromSnapshot(agentId, nextIndex, unstableSnapshot)
+            }
             if (locked.isRoot) {
                 appendSessionCatalog(sqlAgentId, nextIndex, timestamp, settings)
             }
@@ -398,20 +395,6 @@ public class PostgresAgentStorage private constructor(
                 catalogChanged = locked.isRoot,
             )
         }.latestIndex
-    }
-
-    private fun JdbcTransaction.syncRuntimeProjectionsOnCommit(
-        commitIndex: Int,
-        askSnapshot: AskUserSnapshot?,
-        askEvent: StableAskUserEvent?,
-        unstableSnapshot: UnstableSnapshot?,
-    ) {
-        if (askSnapshot != null || askEvent != null) {
-            syncAskUserDeliveriesOnCommit(sqlAgentId, commitIndex, askSnapshot, askEvent)
-        }
-        if (unstableSnapshot != null) {
-            syncAwaitDeadlineFromSnapshot(agentId, commitIndex, unstableSnapshot)
-        }
     }
 
     private fun JdbcTransaction.insertEncodedCommits(
@@ -453,7 +436,6 @@ public class PostgresAgentStorage private constructor(
             AgentsTable.update({ AgentsTable.agentId eq sqlAgentId }) {
                 it[cacheNonce] = cacheNonce + 1L
             }
-            recomputeAskUserDeliveries(agentId)
             recomputeAwaitDeadline(agentId)
             if (locked.isRoot) {
                 recomputeSessionCatalog(agentId)
@@ -489,7 +471,6 @@ public class PostgresAgentStorage private constructor(
                 it[cacheNonce] = cacheNonce + 1L
             }
             if (changed) {
-                recomputeAskUserDeliveries(agentId)
                 recomputeAwaitDeadline(agentId)
                 if (locked.isRoot) {
                     recomputeSessionCatalog(agentId)

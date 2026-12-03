@@ -87,19 +87,3 @@ public interface PersistedSessionViewModel : AgentSettingsViewModel, AgentTabVie
 }
 
 public enum class AgentParentAnchor { Creation, Completion }
-
-/**
- * Opens one persisted Session and returns its stable frontend handle.
- *
- * Opening failures before the first hierarchy escape from this factory. Later
- * read failures publish through the handle; recovery replaces its borrowed Agent.
- * Cancelling one opener only cancels that caller's wait, not a still-initializing
- * shared RPC view. Implementations retain original typed dependency inputs.
- */
-public fun interface PersistedSessionViewModelFactory {
-    /**
-     * @throws Exception if initial activation/reads fail; no successful handle is returned.
-     * @throws kotlinx.coroutines.CancellationException if caller waiting or owner is cancelled.
-     */
-    public suspend fun open(rootAgentId: AgentId): PersistedSessionViewModel
-}

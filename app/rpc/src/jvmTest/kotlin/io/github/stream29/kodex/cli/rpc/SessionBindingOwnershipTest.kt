@@ -1,7 +1,5 @@
 package io.github.stream29.kodex.cli.rpc
 
-import io.github.stream29.kodex.utils.mq.InMemoryMqBroker
-import io.github.stream29.kodex.utils.stream.InMemoryStreamService
 
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
@@ -104,7 +102,7 @@ val sessionBindingOwnershipTest by testSuite(compartment = { TestCompartment.Rea
             }
         }) {
             try {
-                val index = services.global.createSession(home)
+                val index = services.global.createSession(home.toString())
                 val cancelled = async(start = CoroutineStart.UNDISPATCHED) { views.open(index) }
                 entered.await()
                 val next = async(start = CoroutineStart.UNDISPATCHED) { views.open(index) }
@@ -225,7 +223,7 @@ private class SessionFrontendFixture(
     val home: Path,
 ) : CoroutineScope {
     suspend fun create(name: String = "Test Session"): RpcSessionView {
-        val session = views.open(services.global.createSession(home))
+        val session = views.open(services.global.createSession(home.toString()))
         session.rename(name)
         session.name.first { it == name }
         session.settings.first { it.name == name }
@@ -239,6 +237,7 @@ private suspend fun sessionFrontend(
     block: suspend SessionFrontendFixture.() -> Unit,
 ) = withContext(Dispatchers.Default.limitedParallelism(1)) { withTimeout(40.seconds) {
     val home = Path(SystemTemporaryDirectory, "kodex-session-ownership-${Random.nextLong()}")
+    io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSystem.createDirectories(home)
     val client = mockOpenAiClient {
         listModels { OpenAiResult.Success(ModelsResponse(listOf(ModelInfo(
             OpenAiModelId("test-model"), "Test Model", contextWindow = 100_000, maxContextWindow = 100_000,
@@ -255,8 +254,6 @@ private suspend fun sessionFrontend(
                 )
             },
             createClient = { client }, createLoginClient = { OwnershipLoginClient },
-            broker = InMemoryMqBroker(),
-            streamService = InMemoryStreamService(),
         ) { backend ->
             withInMemoryRpc(backend::register) { raw ->
                 val services = RpcServices(decorate(RestoringRpcClient(raw)))

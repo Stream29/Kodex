@@ -8,9 +8,9 @@ import io.github.stream29.kodex.clientagent.ClientAgentDaemonOptions
 import io.github.stream29.kodex.clientagent.executeClientAgentRegister
 import io.github.stream29.kodex.clientagent.executeClientAgentRun
 import io.github.stream29.kodex.rpc.client.RestoringRpcClient
-import io.github.stream29.kodex.utils.kodexhome.KodexHome
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.CoroutineFileSystem
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSystem
+import io.github.stream29.kodex.utils.kotlinxiocoroutines.writePrivateStringAtomically
 import io.github.stream29.kodex.utils.osenvironment.environmentVariable
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
@@ -118,39 +118,14 @@ internal object ClientConfigStore {
     }
 }
 
-@OptIn(ExperimentalUuidApi::class)
 internal suspend fun writePrivateFileAtomically(
     fileSystem: CoroutineFileSystem,
     path: Path,
     contents: String,
 ) {
-    val directory = path.parent ?: Path(".")
-    val temporary = Path(directory, ".${path.name}.${Uuid.generateV7()}.tmp")
-    var primaryFailure: Throwable? = null
-    try {
-        if (path.parent != null) {
-            fileSystem.createDirectories(directory)
-        }
-        val normalizedContents = if (contents.endsWith("\n")) contents else "$contents\n"
-        fileSystem.writePrivateString(temporary, normalizedContents, mustCreate = true)
-        currentCoroutineContext().ensureActive()
-        fileSystem.atomicMove(temporary, path)
-    } catch (failure: Throwable) {
-        primaryFailure = failure
-        throw failure
-    } finally {
-        try {
-            withContext(NonCancellable) {
-                withTimeout(10.seconds) {
-                    fileSystem.delete(temporary, mustExist = false)
-                }
-            }
-        } catch (cleanupFailure: Throwable) {
-            val primary = primaryFailure
-            if (primary == null) throw cleanupFailure
-            primary.addSuppressed(cleanupFailure)
-        }
-    }
+    path.parent?.let { fileSystem.createDirectories(it) }
+    val normalizedContents = if (contents.endsWith("\n")) contents else "$contents\n"
+    fileSystem.writePrivateStringAtomically(path, normalizedContents)
 }
 
 internal suspend fun executeCliConfigCommand(

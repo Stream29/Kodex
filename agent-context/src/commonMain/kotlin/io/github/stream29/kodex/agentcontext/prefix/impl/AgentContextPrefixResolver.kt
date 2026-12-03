@@ -5,6 +5,7 @@ package io.github.stream29.kodex.agentcontext.prefix.impl
 import io.github.stream29.kodex.agentcontext.contract.AgentContextCustomSource
 import io.github.stream29.kodex.agentcontext.contract.AgentContextSettings
 import io.github.stream29.kodex.agentcontext.contract.AgentContextSourcePlan
+import io.github.stream29.kodex.agentcontext.contract.AgentContextSourceSettings
 import io.github.stream29.kodex.agentcontext.contract.RemoteContextDocument
 import io.github.stream29.kodex.agentcontext.prefix.agentsmd.contract.AgentsMdInstruction
 import io.github.stream29.kodex.agentcontext.prefix.agentsmd.contract.AgentsMdInstructions
@@ -29,14 +30,14 @@ private const val RemoteProjectDocMaxBytes: Int = 32 * 1024
 
 public actual class AgentContextPrefixResolver actual constructor(
     private val contextSettings: StateFlow<AgentContextSettings>,
-    private val remoteContextProvider: (suspend (agentId: AgentId?, cwd: Path) -> List<RemoteContextDocument>?)?,
+    private val remoteContextProvider: (suspend (agentId: AgentId?, cwd: String, sources: AgentContextSourceSettings) -> List<RemoteContextDocument>?)?,
 ) {
     private val skillsResolver = FileSystemSkillsResolver()
 
     public actual suspend fun resolve(settings: KodexAgentSettings, agentId: AgentId?): AgentContextPrefix {
         val context = contextSettings.value
         val cwd = settings.cwd
-        val remoteDocuments = remoteContextProvider?.invoke(agentId, cwd)
+        val remoteDocuments = remoteContextProvider?.invoke(agentId, cwd, context.sources)
         if (remoteDocuments != null) {
             return resolveRemotePrefix(
                 context = context,
@@ -45,7 +46,7 @@ public actual class AgentContextPrefixResolver actual constructor(
                 documents = remoteDocuments,
             )
         }
-        val plan = resolveSourcePlan(context, cwd)
+        val plan = resolveSourcePlan(context, Path(cwd))
         val agentsMd = loadAgentsMd(plan)
         val skills = skillsResolver.resolve(plan)
         return AgentContextPrefix(

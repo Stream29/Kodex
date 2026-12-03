@@ -46,8 +46,9 @@ val applicationNewSessionTest by testSuite(compartment = { TestCompartment.RealT
             val singleton = vm.newSession
             val composer = singleton.composer
             val configuration = singleton.runtimeConfiguration
-            val cwd = Path(home, "draft-cwd")
-            Fs.createDirectories(cwd)
+            val cwdPath = Path(home, "draft-cwd")
+            Fs.createDirectories(cwdPath)
+            val cwd = Fs.resolve(cwdPath).toString()
             singleton.updateWorkingDirectory(cwd)
             singleton.settings.first { it.cwd == cwd }
             composer.update(" \n unsent draft \n ", 4)
@@ -64,7 +65,7 @@ val applicationNewSessionTest by testSuite(compartment = { TestCompartment.RealT
             assertEquals(listOf(tab, created), vm.navigation.value.tabs)
             assertEquals(cwd, created.settings.value.cwd)
             assertEquals("", composer.state.value.text)
-            singleton.settings.first { it.cwd == Fs.resolve(home) }
+            singleton.settings.first { it.cwd == Fs.resolve(home).toString() }
             assertEquals(ComposerLifecycle.Open, composer.state.value.lifecycle)
             assertFalse(configuration.state.value.closed)
         }
@@ -76,8 +77,9 @@ val applicationNewSessionTest by testSuite(compartment = { TestCompartment.RealT
             val draft = vm.newSession
             draft.composer.update("still being drafted")
             val input = draft.composer.state.value
-            val target = Path(home, "another-directory")
-            Fs.createDirectories(target)
+            val targetPath = Path(home, "another-directory")
+            Fs.createDirectories(targetPath)
+            val target = Fs.resolve(targetPath).toString()
             val originalCwd = root.settings.value.cwd
             vm.selectNewSessionInDirectory(target)
             draft.settings.first { it.cwd == target }
@@ -89,15 +91,15 @@ val applicationNewSessionTest by testSuite(compartment = { TestCompartment.RealT
             val created = assertNotNull(vm.submitNewSession(input.revision))
             assertEquals(target, created.settings.value.cwd)
             // The same draft resets to the launch directory, not the selected group's directory.
-            draft.settings.first { it.cwd == Fs.resolve(home) }
+            draft.settings.first { it.cwd == Fs.resolve(home).toString() }
         }
     }
     test("selecting a sidebar group with remote environmentId prefills both environmentId and cwd then resets on submit") {
         withRpcFrontend {
-            val pickedEnvs = mutableListOf<Pair<Path, String>>()
+            val pickedEnvs = mutableListOf<Pair<String, String>>()
             val noopBrowser = object : io.github.stream29.kodex.app.pathpicker.contract.DirectoryPickerBrowser {
-                override suspend fun validate(directory: Path) = DirectoryPickerValidationResult.Success(directory)
-                override suspend fun load(directory: Path) = DirectoryPickerLoadResult.Failure(
+                override suspend fun validate(directory: String) = DirectoryPickerValidationResult.Success(directory)
+                override suspend fun load(directory: String) = DirectoryPickerLoadResult.Failure(
                     io.github.stream29.kodex.app.pathpicker.contract.DirectoryPickerFailure.HomeDirectoryUnavailable,
                 )
             }
@@ -115,12 +117,12 @@ val applicationNewSessionTest by testSuite(compartment = { TestCompartment.RealT
                         environmentId = envId,
                     )
                 },
-                newSessionArguments = NewSessionViewModelArguments(root),
+                newSessionArguments = NewSessionViewModelArguments(root.toString()),
                 ownerScope = this,
             )
             try {
                 val draft = vm.newSession
-                val target = Path("/remote/workspace/repo")
+                val target = "/remote/workspace/repo"
                 draft.composer.update("remote group prompt")
                 val input = draft.composer.state.value
 
@@ -140,12 +142,12 @@ val applicationNewSessionTest by testSuite(compartment = { TestCompartment.RealT
                 assertEquals(target, created.settings.value.cwd)
 
                 draft.environmentId.first { it == "local" }
-                draft.settings.first { it.cwd == root }
+                draft.settings.first { it.cwd == root.toString() }
 
                 // selectNewSessionInEnvironment resolves the remote environment's home directory!
                 vm.selectNewSessionInEnvironment("remote-mac")
                 assertEquals("remote-mac", draft.environmentId.value)
-                draft.settings.first { it.cwd == Path("/home/remote-mac") }
+                draft.settings.first { it.cwd == "/home/remote-mac" }
             } finally {
                 vm.shutdown()
             }

@@ -34,21 +34,18 @@ import kotlinx.coroutines.flow.StateFlow
 
 @Composable
 internal fun rememberComposeSessionSidebarRenderer(
-    onSelectContent: (SessionSidebarSide, SidebarContent) -> Unit = { _, _ -> },
     onShellHoverChanged: (SidebarShellInteraction, Boolean) -> Unit = { _, _ -> },
     onOpenShellMenu: (SidebarShellMenuOpening) -> Unit = {},
     onIndexHoverChanged: (HistoryIndexInteraction, Boolean) -> Unit = { _, _ -> },
     onOpenIndexMenu: (HistoryIndexMenuOpening) -> Unit = {},
-    showContentMenu: Boolean = true, // Standalone sidebar callers can still exercise the legacy header.
 ): SessionSidebarRenderer {
-    val select = rememberUpdatedState(onSelectContent)
     val shellHover = rememberUpdatedState(onShellHoverChanged)
     val shellMenu = rememberUpdatedState(onOpenShellMenu)
     val indexHover = rememberUpdatedState(onIndexHoverChanged)
     val indexMenu = rememberUpdatedState(onOpenIndexMenu)
     val scope = rememberCoroutineScope()
-    return remember(scope, showContentMenu) {
-        ComposeSessionSidebarRenderer(select, shellHover, shellMenu, indexHover, indexMenu, RowMenuFocusRestoration(scope), showContentMenu)
+    return remember(scope) {
+        ComposeSessionSidebarRenderer(shellHover, shellMenu, indexHover, indexMenu, RowMenuFocusRestoration(scope))
     }
 }
 
@@ -76,13 +73,11 @@ private class ComposeShellMenuOrigin(
 }
 
 private class ComposeSessionSidebarRenderer(
-    private val select: State<(SessionSidebarSide, SidebarContent) -> Unit>,
     private val hover: State<(SidebarShellInteraction, Boolean) -> Unit>,
     private val menu: State<(SidebarShellMenuOpening) -> Unit>,
     private val indexHover: State<(HistoryIndexInteraction, Boolean) -> Unit>,
     private val indexMenu: State<(HistoryIndexMenuOpening) -> Unit>,
     private val restoration: RowMenuFocusRestoration,
-    private val showContentMenu: Boolean,
 ) : SessionSidebarRenderer {
     override val canShowHover: Boolean get() = true
 
@@ -100,59 +95,20 @@ private class ComposeSessionSidebarRenderer(
 
     @Composable override fun Header(side: SessionSidebarSide, content: SidebarContent, label: String, onToggleExpanded: () -> Unit) {
         val fallback = LocalRowMenuFallback.current
-        if (!showContentMenu) {
-            Row(
-                Modifier.fillMaxWidth().padding(horizontal = 4.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    label, Modifier.weight(1f).padding(start = 4.dp), style = MaterialTheme.typography.titleSmall,
-                    maxLines = 1, overflow = TextOverflow.Ellipsis,
-                )
-                ToolWindowIconButton(
-                    "Collapse ${side.name.lowercase()} sidebar", ToolWindowIcon.Collapse, onToggleExpanded,
-                    modifier = if (fallback == null) Modifier else Modifier.focusRequester(fallback),
-                )
-            }
-            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-            return
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                label, Modifier.weight(1f).padding(start = 4.dp), style = MaterialTheme.typography.titleSmall,
+                maxLines = 1, overflow = TextOverflow.Ellipsis,
+            )
+            ToolWindowIconButton(
+                "Collapse ${side.name.lowercase()} sidebar", ToolWindowIcon.Collapse, onToggleExpanded,
+                modifier = if (fallback == null) Modifier else Modifier.focusRequester(fallback),
+            )
         }
-        var expanded by remember(side) { mutableStateOf(false) }
-        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            @Composable fun Collapse() {
-                CompactTextButton(
-                    onToggleExpanded, Modifier.widthIn(min = 32.dp).semantics { contentDescription = "Collapse ${side.name.lowercase()} sidebar" },
-                ) { Text(if (side == SessionSidebarSide.Left) "←" else "→") }
-            }
-            if (side == SessionSidebarSide.Left) Collapse()
-            Box(Modifier.weight(1f)) {
-                CompactTextButton(
-                    onClick = { expanded = !expanded },
-                    modifier = Modifier.fillMaxWidth()
-                        .then(if (fallback == null) Modifier else Modifier.focusRequester(fallback))
-                        .semantics { contentDescription = "Sidebar content ${side.name.lowercase()}" },
-                ) { Text(label, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelLarge) }
-                SessionSidebarContentMenuContent(content, { select.value(side, it) }, object : SidebarContentMenuRenderer {
-                    @Composable override fun Menu(
-                        options: List<SidebarContent>, selected: SidebarContent, label: (SidebarContent) -> String,
-                        onSelect: (SidebarContent) -> Unit,
-                    ) {
-                        DropdownMenu(expanded, { expanded = false }) {
-                            options.forEach { option ->
-                                CompactChoiceMenuItem(
-                                    label = label(option),
-                                    selected = option == selected,
-                                    autoFocus = option == (options.firstOrNull { it == selected } ?: options.firstOrNull()),
-                                    enabled = expanded,
-                                    onClick = { expanded = false; onSelect(option) },
-                                )
-                            }
-                        }
-                    }
-                })
-            }
-            if (side == SessionSidebarSide.Right) Collapse()
-        }
+        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
     }
 
     @Composable override fun Shells(sessions: List<AgentShellSession>, content: (SidebarShellListScope) -> Unit) {

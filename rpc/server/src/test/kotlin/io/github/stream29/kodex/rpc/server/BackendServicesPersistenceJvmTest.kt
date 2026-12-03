@@ -24,9 +24,6 @@ import io.github.stream29.kodex.rpc.inmemory.withInMemoryRpc
 import io.github.stream29.kodex.rpc.models.OAuthLoginEvent
 import io.github.stream29.kodex.rpc.models.OAuthTarget
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSystem
-import io.github.stream29.kodex.utils.mq.InMemoryMqBroker
-import io.github.stream29.kodex.utils.oauthloopback.OAuthLoopbackListener
-import io.github.stream29.kodex.utils.stream.InMemoryStreamService
 import io.ktor.http.URLBuilder
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.toList
@@ -63,10 +60,9 @@ val backendServicesPersistenceJvmTest by testSuite(compartment = { TestCompartme
                             listModels { OpenAiResult.Success(ModelsResponse(emptyList())) }
                         }
                     },
-                    broker = InMemoryMqBroker(),
-                    streamService = InMemoryStreamService(),
-                    createPersistence = { owner, dependencies, broker, checkAdmission ->
-                        InMemoryBackendPersistence(owner, dependencies, checkAdmission, broker)
+                    openOAuthListener = { _, _, _ -> error("OAuth listener not configured in test.") },
+                    createPersistence = { owner, dependencies, checkAdmission ->
+                        InMemoryBackendPersistence(owner, dependencies, checkAdmission)
                     },
                 ) { services ->
                     withInMemoryRpc(services::register) { raw ->
@@ -76,7 +72,7 @@ val backendServicesPersistenceJvmTest by testSuite(compartment = { TestCompartme
 
                         assertEquals(emptyList(), global.getSessionCatalog(includeArchived = true))
 
-                        val sessionId = global.createSession(workspace)
+                        val sessionId = global.createSession(workspace.toString())
                         assertTrue(global.isRootAgent(sessionId))
 
                         val catalog = global.getSessionCatalog(includeArchived = false)
@@ -137,8 +133,6 @@ val backendServicesPersistenceJvmTest by testSuite(compartment = { TestCompartme
                             listModels { OpenAiResult.Success(ModelsResponse(emptyList())) }
                         }
                     },
-                    broker = InMemoryMqBroker(),
-                    streamService = InMemoryStreamService(),
                     oauthCandidates = { listOf(cloudCallback) },
                     openOAuthListener = { _, target, candidates ->
                         observedTarget = target
@@ -168,8 +162,8 @@ val backendServicesPersistenceJvmTest by testSuite(compartment = { TestCompartme
                             override suspend fun closeAndJoin() {}
                         }
                     },
-                    createPersistence = { owner, dependencies, broker, checkAdmission ->
-                        InMemoryBackendPersistence(owner, dependencies, checkAdmission, broker)
+                    createPersistence = { owner, dependencies, checkAdmission ->
+                        InMemoryBackendPersistence(owner, dependencies, checkAdmission)
                     },
                 ) { services ->
                     val target = OAuthTarget.OpenAi(KodexAuthSource.Kodex)

@@ -12,7 +12,6 @@ import io.github.stream29.kodex.app.settings.contract.SettingsAccountUsageState
 import io.github.stream29.kodex.app.settings.contract.SettingsAuthenticationState
 import io.github.stream29.kodex.cli.settings.KodexAuthSource
 import io.github.stream29.kodex.env.protocol.EnvironmentCapabilities
-import io.github.stream29.kodex.env.protocol.EnvironmentCapability
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.env.protocol.OsPlatform
@@ -77,7 +76,6 @@ val rpcWireSerializersTest by testSuite {
         checkLookup<CodexRateLimitResetOutcome>(CodexRateLimitResetOutcome.serializer())
         checkLookup<EnvironmentDescriptor>(EnvironmentDescriptor.serializer())
         checkLookup<EnvironmentCapabilities>(EnvironmentCapabilities.serializer())
-        checkLookup<EnvironmentCapability>(EnvironmentCapability.serializer())
         checkLookup<EnvironmentStatus>(EnvironmentStatus.serializer())
         checkLookup<OsPlatform>(OsPlatform.serializer())
         checkLookup<SessionGroupSummary>(SessionGroupSummary.serializer())

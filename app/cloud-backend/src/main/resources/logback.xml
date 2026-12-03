@@ -9,7 +9,6 @@
     <logger name="io.netty" level="WARN"/>
     <logger name="com.zaxxer.hikari" level="INFO"/>
     <logger name="io.lettuce.core" level="WARN"/>
-    <logger name="com.rabbitmq" level="WARN"/>
     <logger name="org.jetbrains.exposed" level="WARN"/>
 
     <root level="${KODEX_LOG_LEVEL:-INFO}">

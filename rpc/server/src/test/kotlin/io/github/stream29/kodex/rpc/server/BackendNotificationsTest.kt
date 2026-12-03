@@ -1,15 +1,8 @@
 package io.github.stream29.kodex.rpc.server
 
-import io.github.stream29.kodex.utils.mq.DefaultMqTopicBufferCapacity
-import io.github.stream29.kodex.utils.mq.InMemoryMqBroker
-import io.github.stream29.kodex.utils.stream.InMemoryStreamService
-
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agenteventbus.AgentEventBus
-import io.github.stream29.kodex.agenteventbus.AgentNotificationSignal
-import io.github.stream29.kodex.agenteventbus.NotificationDelivery
-import io.github.stream29.kodex.agenteventbus.subscribeNotifications
 import io.github.stream29.kodex.agentruntime.contract.AgentStopEvent
 import io.github.stream29.kodex.agentstorage.contract.getCommitExact
 import io.github.stream29.kodex.openai.*
@@ -88,20 +81,13 @@ val backendNotificationsTest by testSuite(compartment = { TestCompartment.RealTi
             }
         }
         runtimeFixture(client) { repository, index, _ ->
-            val eventBus = AgentEventBus(repository, InMemoryMqBroker())
-            val createdSignals = async(start = CoroutineStart.UNDISPATCHED) {
-                eventBus.broker.subscribeNotifications(DefaultMqTopicBufferCapacity)
-                    .filterIsInstance<NotificationDelivery.Signal>()
-                    .map { it.signal }
-                    .filterIsInstance<AgentNotificationSignal.AskUserCreated>()
-                    .take(2)
-                    .toList()
-            }
+            val eventBus = AgentEventBus(repository)
+            val createdNotifications = mutableListOf<Notification.AskUserCreated>()
             val rpc = BackendAgentRuntimeRpc(
                 repository = repository,
                 eventBus = eventBus,
-                streamService = InMemoryStreamService(),
                 client = client,
+                onNotification = { if (it is Notification.AskUserCreated) createdNotifications += it },
             )
             repository.openSessions.value.getValue(index).runtime.appendUserMessage(listOf(ContentItem.InputText("start turn")))
             val running = async { rpc.resume(index) }
@@ -115,10 +101,10 @@ val backendNotificationsTest by testSuite(compartment = { TestCompartment.RealTi
             val entry2 = rpc.createAskUser(index, args)
             assertEquals(
                 listOf(
-                    AgentNotificationSignal.AskUserCreated(index, index, entry1.askId),
-                    AgentNotificationSignal.AskUserCreated(index, index, entry2.askId),
+                    Notification.AskUserCreated(index, entry1, index),
+                    Notification.AskUserCreated(index, entry2, index),
                 ),
-                createdSignals.await(),
+                createdNotifications,
             )
 
             releaseTurn.complete(Unit)

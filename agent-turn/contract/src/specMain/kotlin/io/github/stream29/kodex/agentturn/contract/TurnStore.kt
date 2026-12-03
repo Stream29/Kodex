@@ -6,13 +6,13 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 
 /**
- * Pure-Redis (and in-memory parity) runtime store for exclusive Turn leases, TurnState CAS
- * transitions, replayable streaming buffers, persistent per-Agent control channels, cross-instance
- * command replies, and Watchdog lease reconciliation.
+ * Pure-Redis (and in-memory parity) runtime store for exclusive Turn leases, persistent
+ * per-Agent control channels, atomic wakeup delivery, active-lease observation, and Watchdog
+ * lease reconciliation.
  */
 public interface TurnStore : AutoCloseable {
     /**
-     * Atomically claims the unique active Turn slot for [agentId] with [initialState] and registers
+     * Atomically claims the unique active Turn slot for [agentId] with [turnId] and registers
      * the initial Watchdog lease deadline.
      *
      * @throws TurnAlreadyActiveException if another Turn is already active for [agentId].
@@ -20,7 +20,6 @@ public interface TurnStore : AutoCloseable {
     public suspend fun startTurn(
         agentId: AgentId,
         turnId: String,
-        initialState: TurnState,
     ): TurnLease
 
     /**
@@ -33,99 +32,39 @@ public interface TurnStore : AutoCloseable {
         turnId: String,
     ): TurnLease
 
-    /** Returns the current [TurnState] for [agentId], or [TurnState.NotActive] if idle. */
-    public suspend fun getTurnState(agentId: AgentId): TurnState
+    /** Returns the current [TurnLeaseState] for [agentId], or `null` if idle. */
+    public suspend fun getTurnState(agentId: AgentId): TurnLeaseState?
 
-    /**
-     * Verifies that [turnId] still owns the active Turn for [agentId] and returns its current [TurnState].
-     *
-     * @throws TurnInvalidException if [turnId] no longer owns the active Turn.
-     */
-    public suspend fun checkTurn(
-        agentId: AgentId,
-        turnId: String,
-    ): TurnState
-
-    /** Returns the set of [AgentId]s that currently have an active Turn. */
+    /** Returns the set of [AgentId]s that currently have an active Turn lease. */
     public suspend fun listActiveAgentIds(): Set<AgentId>
 
     /**
-     * Atomically transitions the active Turn owned by [turnId] to [nextState], optionally checking
-     * that the current `stateKind` equals [expectedKind] (when non-null and non-empty).
-     *
-     * @throws TurnInvalidException if [turnId] does not own the active Turn.
-     * @throws TurnCancellingException if the Turn is already in a Cancelling state.
-     * @throws TurnSteeredException if [expectedKind] failed because the Turn is in `RequestLlm.Steered`.
-     * @throws TurnStateMismatchException if [expectedKind] does not match the current state kind.
+     * Subscribes to [TurnLeaseState] changes for [agentId], emitting the current state (`null` when idle)
+     * immediately and subsequent transitions as they occur.
      */
-    public suspend fun transitionTurnState(
-        agentId: AgentId,
-        turnId: String,
-        expectedKind: String?,
-        nextState: TurnState,
-    )
+    public fun subscribeTurnState(agentId: AgentId): Flow<TurnLeaseState?>
 
     /**
-     * Atomically opens a new replayable display stream bound to ([epoch], [latestIndex], [streamingType])
-     * while in `RequestLlm.Streaming`, invalidating any previous stream and returning an opaque `flowId`.
-     *
-     * @throws TurnInvalidException if [turnId] does not own the active Turn.
-     * @throws TurnCancellingException if the Turn is in a Cancelling state.
-     * @throws TurnSteeredException if the Turn is in `RequestLlm.Steered`.
-     * @throws TurnStateMismatchException if the Turn is not in `RequestLlm.Streaming`.
+     * Subscribes to the set of [AgentId]s holding an active Turn lease (including `cancelling` leases,
+     * excluding queued-only Watchdog members). Uses subscribe-before-read and retains the last valid
+     * snapshot across transient read failures.
      */
-    public suspend fun openStreaming(
-        agentId: AgentId,
-        turnId: String,
-        epoch: Long,
-        latestIndex: Int,
-        streamingType: TurnStreamingType,
-    ): String
+    public fun subscribeActiveTurnAgents(): Flow<Set<AgentId>>
 
     /**
-     * Appends [chunk] to the active stream identified by [flowId] if [turnId] still owns the
-     * matching `RequestLlm.Streaming` state. Empty chunks are a no-op.
-     *
-     * @throws TurnInvalidException if [turnId] does not own the active Turn.
-     * @throws TurnCancellingException if the Turn is in a Cancelling state.
-     * @throws TurnSteeredException if the Turn is in `RequestLlm.Steered`.
-     * @throws TurnNotLatestException if [flowId] is not the active streaming flow.
-     */
-    public suspend fun appendStreamChunk(
-        agentId: AgentId,
-        turnId: String,
-        flowId: String,
-        chunk: String,
-    )
-
-    /**
-     * Subscribes to [TurnState] changes for [agentId], emitting the current state immediately and
-     * subsequent transitions as they occur.
-     */
-    public fun subscribeTurnState(agentId: AgentId): Flow<TurnState>
-
-    /**
-     * Replays all existing chunks of [flowId] from the beginning and streams newly appended chunks
-     * until [flowId] is no longer active or the collector cancels.
-     */
-    public fun subscribeStreamChunks(
-        agentId: AgentId,
-        flowId: String,
-    ): Flow<String>
-
-    /**
-     * Atomically appends [control] to [agentId]'s persistent control queue, notifies subscribers,
-     * and applies [interruptMode] to any active Turn. Returns the exact raw JSON string pushed.
+     * Atomically validates and appends [control] to [agentId]'s persistent control queue
+     * (idempotent by [TurnControl.commandId]), arms the Watchdog ZSET when idle, publishes
+     * `controls_events`, and emits a wakeup entry. Returns the exact raw JSON string in the queue.
      */
     public suspend fun enqueueControl(
         agentId: AgentId,
         control: TurnControl,
-        interruptMode: TurnControlInterruptMode = TurnControlInterruptMode.None,
     ): String
 
     /**
-     * Atomically appends [control] to [agentId]'s control queue ONLY if no active Turn exists.
-     * Returns `true` if enqueued, `false` if a Turn is currently active.
+     * Atomically appends [control] to [agentId]'s control queue ONLY if no active Turn exists
+     * (idempotent by [TurnControl.commandId]), arming Watchdog and emitting a wakeup.
+     * Returns `true` if enqueued (or already present by `commandId`), `false` if a Turn is active.
      */
     public suspend fun enqueueControlIfIdle(
         agentId: AgentId,
@@ -133,17 +72,49 @@ public interface TurnStore : AutoCloseable {
     ): Boolean
 
     /**
-     * Directly transitions an active Turn into its corresponding Cancelling state without queueing
-     * a control command. Returns `true` if a state transition occurred, `false` if idle or already cancelling.
+     * Atomically records a non-FIFO schedule trigger receipt [receiptKey] (outside `:controls` so
+     * `consumeSteer` and `revert` never interact with it) and enqueues [control] with wakeup if
+     * [receiptKey] was not already recorded. Returns `true` if newly recorded and enqueued,
+     * `false` if [receiptKey] was already recorded.
      */
-    public suspend fun signalCancel(agentId: AgentId): Boolean
+    public suspend fun enqueueScheduleTriggerIfNotRecorded(
+        agentId: AgentId,
+        receiptKey: String,
+        control: TurnControl.Steer,
+    ): Boolean {
+        enqueueControl(agentId, control)
+        return true
+    }
+
+    /** Removes a previously recorded schedule trigger receipt after conditional PG settlement. */
+    public suspend fun clearScheduleTriggerReceipt(
+        agentId: AgentId,
+        receiptKey: String,
+    ) {}
 
     /**
-     * Atomically releases the active Turn owned by [turnId] and removes its Watchdog entry.
-     * When [force] is `false`, fails with [TurnHasPendingControlsException] if any control commands
-     * remain queued.
+     * Marks an active Turn as `cancelling = true`. When [expectedTurnId] is non-null, verifies
+     * atomically that the active lease owns [expectedTurnId].
+     * Returns `true` if a transition from `cancelling = false` to `true` occurred, `false` otherwise.
+     */
+    public suspend fun signalCancel(
+        agentId: AgentId,
+        expectedTurnId: String? = null,
+    ): Boolean
+
+    /**
+     * Atomically releases the active Turn owned by [turnId] and updates its Watchdog entry.
+     *
+     * When [force] is `false`:
+     * - fails with [TurnCancellingException] if the lease is marked `cancelling == true`
+     * - fails with [TurnHasPendingControlsException] if any control commands remain queued
+     *
+     * When [force] is `true`:
+     * - releases the lease even if `cancelling == true` or controls remain queued
+     * - if controls remain queued, atomically re-arms the Watchdog ZSET score and emits a wakeup
      *
      * @throws TurnInvalidException if [turnId] does not own the active Turn.
+     * @throws TurnCancellingException if [force] is `false` and the lease is cancelling.
      * @throws TurnHasPendingControlsException if [force] is `false` and the control queue is non-empty.
      */
     public suspend fun finishTurn(
@@ -206,8 +177,9 @@ public interface TurnStore : AutoCloseable {
     ): Int
 
     /**
-     * Atomically drops queued control commands with `targetEpoch != null && targetEpoch <= maxEpoch`,
-     * preserving null-epoch and newer-epoch commands. Returns the dropped commands in FIFO order.
+     * Atomically drops queued control commands with `targetEpoch != null && targetEpoch <= maxEpoch`
+     * using lossless decimal comparison, preserving null-epoch and newer-epoch commands.
+     * Returns the dropped commands in FIFO order.
      */
     public suspend fun pruneControls(
         agentId: AgentId,
@@ -220,32 +192,24 @@ public interface TurnStore : AutoCloseable {
     /** Reports whether [agentId]'s control queue currently contains at least one command. */
     public suspend fun hasPendingControls(agentId: AgentId): Boolean
 
-    /** Stores a short-TTL [reply] for [commandId] and wakes any concurrent waiters. */
-    public suspend fun publishCommandReply(
-        commandId: String,
-        reply: TurnControlReply,
-    )
-
-    /**
-     * Awaits the [TurnControlReply] for [commandId] up to [timeoutMs] milliseconds, returning
-     * immediately if the reply was already published or `null` if the timeout elapses.
-     */
-    public suspend fun awaitCommandReply(
-        commandId: String,
-        timeoutMs: Long,
-    ): TurnControlReply?
-
     /**
      * Atomically claims up to [limit] expired Watchdog entries, extends their score to `now + claimTtl`,
-     * evicts their dead Turn keys (and active streams), and publishes [TurnState.NotActive].
+     * evicts their dead Turn keys, and publishes idle & active-lease updates.
      */
     public suspend fun claimExpiredWatchdog(limit: Int = 64): List<WatchdogEntry>
 
     /**
      * Atomically removes [entry] from the Watchdog set ONLY if no active Turn exists for
-     * [WatchdogEntry.agentId] AND its current score still equals [WatchdogEntry.expectedDeadlineMs].
+     * [WatchdogEntry.agentId], the control queue is empty (`LLEN == 0`), AND its current score
+     * still equals [WatchdogEntry.expectedDeadlineMs].
      */
     public suspend fun removeWatchdogIfClaimed(entry: WatchdogEntry): Boolean
+
+    /**
+     * Atomically deletes all TurnStore state (lease, controls, watchdog entry) for a deleted Agent
+     * and publishes idle / active-lease updates.
+     */
+    public suspend fun deleteAgentState(agentId: AgentId)
 
     public override fun close()
 }

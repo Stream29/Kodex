@@ -1,7 +1,5 @@
 package io.github.stream29.kodex.cli.rpc
 
-import io.github.stream29.kodex.utils.mq.InMemoryMqBroker
-import io.github.stream29.kodex.utils.stream.InMemoryStreamService
 
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
@@ -14,8 +12,6 @@ import io.github.stream29.kodex.app.agent.contract.ComposerSubmissionState
 import io.github.stream29.kodex.app.agent.contract.RequestUserInputState
 import io.github.stream29.kodex.app.application.contract.ApplicationViewModel
 import io.github.stream29.kodex.app.session.contract.NewSessionViewModelArguments
-import io.github.stream29.kodex.app.sessioncatalog.DefaultSessionCatalogViewModel
-import io.github.stream29.kodex.app.sessioncatalog.contract.SessionCatalogState
 import io.github.stream29.kodex.cli.app.createApplicationViewModel
 import io.github.stream29.kodex.cli.newsession.DefaultNewSessionViewModelFactory
 import io.github.stream29.kodex.cli.settings.SessionTitleSettings
@@ -82,7 +78,7 @@ val rpcSessionViewsTest by testSuite(compartment = { TestCompartment.RealTime })
                     }
                 }
             }) {
-                val view = views.open(services.global.createSession(home))
+                val view = views.open(services.global.createSession(home.toString()))
                 val old = view.current()
                 val oldAgent = requireNotNull(view.rootAgent.value)
                 old.submit(listOf(ContentItem.InputText("accepted once")))
@@ -113,8 +109,8 @@ val rpcSessionViewsTest by testSuite(compartment = { TestCompartment.RealTime })
     }
     test("root binding addresses each Session directly by its unique root AgentId") {
         frontend {
-            val first = services.global.createSession(home)
-            val second = services.global.createSession(home)
+            val first = services.global.createSession(home.toString())
+            val second = services.global.createSession(home.toString())
             assertNotEquals(first, second)
             val firstView = views.open(first)
             val secondView = views.open(second)
@@ -128,8 +124,8 @@ val rpcSessionViewsTest by testSuite(compartment = { TestCompartment.RealTime })
     test("a live-transport reactivation failure affects only its captured Session owner") {
         lateinit var client: RpcClient
         frontend(decorate = { delegate -> client = delegate; delegate }) {
-            val bad = views.open(services.global.createSession(home))
-            val healthy = views.open(services.global.createSession(home))
+            val bad = views.open(services.global.createSession(home.toString()))
+            val healthy = views.open(services.global.createSession(home.toString()))
             val retainedAgent = healthy.rootAgent.value
             var activations = 0
             val replacement = RpcServices(object : RpcClient by client {
@@ -151,7 +147,7 @@ val rpcSessionViewsTest by testSuite(compartment = { TestCompartment.RealTime })
     test("a lost replacement transport is not recorded as a Session business failure") {
         lateinit var client: RpcClient
         frontend(decorate = { delegate -> client = delegate; delegate }) {
-            val view = views.open(services.global.createSession(home))
+            val view = views.open(services.global.createSession(home.toString()))
             val retained = view.rootAgent.value
             val replacement = RpcServices(object : RpcClient by client {
                 override suspend fun <T> call(call: RpcCall): T = error("fixture socket ended")
@@ -161,24 +157,20 @@ val rpcSessionViewsTest by testSuite(compartment = { TestCompartment.RealTime })
             assertSame(retained, view.rootAgent.value)
         }
     }
-    test("blank drafts and catalog construction allocate nothing") {
+    test("blank drafts allocate nothing") {
         frontend {
-            val draft = RpcSessionDraft(home, views, global, this)
+            val draft = RpcSessionDraft(home.toString(), views, global, this)
             draft.composer.update("draft")
-            draft.updateWorkingDirectory(Path(home, "local"))
-            val catalog = DefaultSessionCatalogViewModel(this, RpcSessionCatalogDependencies(services.global))
+            draft.updateWorkingDirectory(Path(home, "local").toString())
             try {
-                assertEquals(SessionCatalogState.Unloaded, catalog.state.value)
                 assertTrue(services.global.getSessionCatalog(true).isEmpty())
-                catalog.refresh()
-                assertTrue(catalog.state.value.sessions.isEmpty())
-            } finally { catalog.close(); draft.close() }
+            } finally { draft.close() }
         }
     }
 
     test("concurrent opens share a view and local release leaves backend and connection alive") {
         frontend {
-            val index = services.global.createSession(home)
+            val index = services.global.createSession(home.toString())
             val first = async { views.open(index) }
             val second = async { views.open(index) }
             val view = first.await()
@@ -214,7 +206,7 @@ val rpcSessionViewsTest by testSuite(compartment = { TestCompartment.RealTime })
                 }
             }
         }) {
-            val index = services.global.createSession(home)
+            val index = services.global.createSession(home.toString())
             assertFailsWith<IllegalStateException> { views.open(index) }
             val view = views.open(index)
             assertEquals(SessionViewStatus.Ready, view.status.value)
@@ -235,7 +227,7 @@ val rpcSessionViewsTest by testSuite(compartment = { TestCompartment.RealTime })
                 }
             }
         }) {
-            val index = services.global.createSession(home)
+            val index = services.global.createSession(home.toString())
             assertFailsWith<SessionNotFound> { views.open(index) }
             val view = views.open(index)
             assertEquals(SessionViewStatus.Ready, view.status.value)
@@ -260,7 +252,7 @@ val rpcSessionViewsTest by testSuite(compartment = { TestCompartment.RealTime })
                 }
             }
         }) {
-            val index = services.global.createSession(home)
+            val index = services.global.createSession(home.toString())
             val first = async { runCatching { views.open(index) } }
             entered.await()
             val second = async(start = CoroutineStart.UNDISPATCHED) { runCatching { views.open(index) } }
@@ -290,7 +282,7 @@ val rpcSessionViewsTest by testSuite(compartment = { TestCompartment.RealTime })
                 }
             }
         }) {
-            val index = services.global.createSession(home)
+            val index = services.global.createSession(home.toString())
             val waiter = launch { views.open(index) }
             entered.await()
             waiter.cancelAndJoin()
@@ -304,7 +296,7 @@ val rpcSessionViewsTest by testSuite(compartment = { TestCompartment.RealTime })
 
     test("delete invalidates all old bindings and terminates automatic recovery") {
         frontend {
-            val index = services.global.createSession(home)
+            val index = services.global.createSession(home.toString())
             val view = views.open(index)
             val binding = view.current()
             services.global.deleteSession(index)
@@ -318,7 +310,7 @@ val rpcSessionViewsTest by testSuite(compartment = { TestCompartment.RealTime })
 
     test("settings and token projection observe real values and successful CAS never fabricates a reply value") {
         frontend {
-            val view = views.open(services.global.createSession(home))
+            val view = views.open(services.global.createSession(home.toString()))
             val binding = view.current()
             val initial = binding.settings.value
             assertEquals(0, binding.latestIndex.value)
@@ -335,7 +327,7 @@ val rpcSessionViewsTest by testSuite(compartment = { TestCompartment.RealTime })
 
     test("submit and rollback refresh the original history using the backend nonce") {
         frontend {
-            val view = views.open(services.global.createSession(home))
+            val view = views.open(services.global.createSession(home.toString()))
             val binding = view.current()
             val agent = requireNotNull(view.rootAgent.value)
             binding.submit(listOf(ContentItem.InputText("history")))
@@ -367,38 +359,28 @@ val rpcSessionViewsTest by testSuite(compartment = { TestCompartment.RealTime })
 
     test("catalog dates use the snapshot while mutations are backend commands") {
         frontend {
-            val index = services.global.createSession(home)
-            val catalog = DefaultSessionCatalogViewModel(this, RpcSessionCatalogDependencies(services.global))
-            try {
-                catalog.refresh()
-                val entry = catalog.state.value.sessions.single()
-                assertNotNull(entry.createdAt)
-                assertNotNull(entry.updatedAt)
-                catalog.archive(index)
-                assertTrue(catalog.state.value.sessions.isEmpty())
-                catalog.setShowArchived(true)
-                assertTrue(catalog.state.value.sessions.single().archived)
-                catalog.unarchive(index)
-                assertFalse(catalog.state.value.sessions.single().archived)
-                val otherIndex = services.global.createSession(home)
-                catalog.refresh()
-                assertTrue(
-                    requireNotNull(
-                        catalog.requestDelete(catalog.state.value.sessions.single { it.rootAgentId == otherIndex }),
-                    ).viewModel.delete(),
-                )
-                assertEquals(index, catalog.state.value.sessions.single().rootAgentId)
-            } finally { catalog.close() }
+            val index = services.global.createSession(home.toString())
+            val entry = services.global.getSessionCatalog(false).single()
+            assertNotNull(entry.createdAt)
+            assertNotNull(entry.updatedAt)
+            services.global.archiveSession(index)
+            assertTrue(services.global.getSessionCatalog(false).isEmpty())
+            assertTrue(services.global.getSessionCatalog(true).single().archived)
+            services.global.unarchiveSession(index)
+            assertFalse(services.global.getSessionCatalog(false).single().archived)
+            val otherIndex = services.global.createSession(home.toString())
+            assertTrue(services.global.deleteSession(otherIndex))
+            assertEquals(index, services.global.getSessionCatalog(false).single().rootAgentId)
         }
     }
 
     test("runtime component binds exact Agent and atomically preserves unrelated fields") {
         frontend {
-            val view = views.open(services.global.createSession(home))
+            val view = views.open(services.global.createSession(home.toString()))
             val initial = view.current().settings
             initial.update { it.copy(name = "fixed", instructions = "keep") }
             initial.first { it.name == "fixed" && it.instructions == "keep" }
-            val other = views.open(services.global.createSession(home))
+            val other = views.open(services.global.createSession(home.toString()))
             other.current().settings.update { it.copy(name = "other") }
             other.current().settings.first { it.name == "other" }
             val agent = requireNotNull(view.rootAgent.value)
@@ -434,7 +416,7 @@ val rpcSessionViewsTest by testSuite(compartment = { TestCompartment.RealTime })
                 }
             }
         }) {
-            val view = views.open(services.global.createSession(home))
+            val view = views.open(services.global.createSession(home.toString()))
             val composer = requireNotNull(view.rootAgent.value).composer
             val original = composer.update("original")
             val current = composer.update("current")
@@ -469,7 +451,7 @@ val rpcSessionViewsTest by testSuite(compartment = { TestCompartment.RealTime })
                 }
             }
         }) {
-            val view = views.open(services.global.createSession(home))
+            val view = views.open(services.global.createSession(home.toString()))
             val binding = view.current()
             val agent = requireNotNull(view.rootAgent.value)
             val revision = agent.composer.update("  retained cancellation draft  ", 4)
@@ -503,7 +485,7 @@ val rpcSessionViewsTest by testSuite(compartment = { TestCompartment.RealTime })
                 }
             }
         }) {
-            val view = views.open(services.global.createSession(home))
+            val view = views.open(services.global.createSession(home.toString()))
             val agent = requireNotNull(view.rootAgent.value)
             try {
                 val revision = agent.composer.update("  persisted but retained  ", 6)
@@ -535,7 +517,7 @@ val rpcSessionViewsTest by testSuite(compartment = { TestCompartment.RealTime })
                 }
             }
         }) {
-            val view = views.open(services.global.createSession(home))
+            val view = views.open(services.global.createSession(home.toString()))
             val binding = view.current()
             val agent = requireNotNull(view.rootAgent.value)
             try {
@@ -568,7 +550,7 @@ val rpcSessionViewsTest by testSuite(compartment = { TestCompartment.RealTime })
                 }
             }
         }) {
-            val view = views.open(services.global.createSession(home))
+            val view = views.open(services.global.createSession(home.toString()))
             val binding = view.current()
             binding.submit(listOf(ContentItem.InputText("start")))
             entered.await()
@@ -591,7 +573,7 @@ val rpcSessionViewsTest by testSuite(compartment = { TestCompartment.RealTime })
 
     test("reusable draft rejects a consumed revision and creates a second Session for a new revision") {
         frontend {
-            val draft = RpcSessionDraft(home, views, global, this)
+            val draft = RpcSessionDraft(home.toString(), views, global, this)
             try {
                 val revision = draft.composer.update("first")
                 val view = assertNotNull(draft.submit(revision, views::open))
@@ -620,7 +602,7 @@ val rpcSessionViewsTest by testSuite(compartment = { TestCompartment.RealTime })
             finish.await()
             answer()
         }) {
-            val view = views.open(services.global.createSession(home))
+            val view = views.open(services.global.createSession(home.toString()))
             val binding = view.current()
             binding.submit(listOf(ContentItem.InputText("stream please")))
             emitted.await()
@@ -660,7 +642,7 @@ val rpcSessionViewsTest by testSuite(compartment = { TestCompartment.RealTime })
                 }
             }
         }) {
-            val view = views.open(services.global.createSession(home))
+            val view = views.open(services.global.createSession(home.toString()))
             val old = view.current()
             val oldAgent = requireNotNull(view.rootAgent.value)
             val oldComposer = oldAgent.composer
@@ -714,7 +696,7 @@ val rpcSessionViewsTest by testSuite(compartment = { TestCompartment.RealTime })
                 }
             }
         }) {
-            val view = views.open(services.global.createSession(home))
+            val view = views.open(services.global.createSession(home.toString()))
             fail.complete(Unit)
             reactivating.await()
             views.release(view)
@@ -747,7 +729,7 @@ val rpcSessionViewsTest by testSuite(compartment = { TestCompartment.RealTime })
                 }
             }
         }) {
-            val view = views.open(services.global.createSession(home))
+            val view = views.open(services.global.createSession(home.toString()))
             fail.complete(Unit)
             val failure = view.status.filterIsInstance<SessionViewStatus.Failed>().first()
             assertEquals("observer failure", failure.cause.message)
@@ -771,7 +753,7 @@ val rpcSessionViewsTest by testSuite(compartment = { TestCompartment.RealTime })
                 }
             }
         }) {
-            val draft = RpcSessionDraft(home, views, global, this)
+            val draft = RpcSessionDraft(home.toString(), views, global, this)
             try {
                 val revision = draft.composer.update("keep me")
                 assertFailsWith<IllegalStateException> { draft.submit(revision, views::open) }
@@ -796,7 +778,7 @@ val rpcSessionViewsTest by testSuite(compartment = { TestCompartment.RealTime })
                 }
             }
         }) {
-            val view = views.open(services.global.createSession(home))
+            val view = views.open(services.global.createSession(home.toString()))
             withTimeout(25.seconds) { renewed.await() }
             views.release(view)
             assertEquals(2, keepalives)
@@ -871,7 +853,7 @@ val rpcSessionViewsTest by testSuite(compartment = { TestCompartment.RealTime })
 
     test("history confirmation retains its selected nonce rather than upgrading a stale target") {
         frontend {
-            val view = views.open(services.global.createSession(home))
+            val view = views.open(services.global.createSession(home.toString()))
             val binding = view.current()
             val agent = requireNotNull(view.rootAgent.value)
             binding.submit(listOf(ContentItem.InputText("one")))
@@ -916,7 +898,7 @@ val rpcSessionViewsTest by testSuite(compartment = { TestCompartment.RealTime })
                     else delegate.callServerStreaming(call)
             }
         }) {
-            val view = views.open(services.global.createSession(home))
+            val view = views.open(services.global.createSession(home.toString()))
             val registry = requireNotNull(view.rootAgent.value).shellSessions
             val shell = registry.activeSessions.value.getValue(9)
             shell.close()
@@ -965,7 +947,7 @@ val rpcSessionViewsTest by testSuite(compartment = { TestCompartment.RealTime })
                     else delegate.callServerStreaming(call)
             }
         }) {
-            val view = views.open(services.global.createSession(home))
+            val view = views.open(services.global.createSession(home.toString()))
             val registry = requireNotNull(view.rootAgent.value).shellSessions
             val old = registry.activeSessions.value.getValue(9)
             coroutineScope {
@@ -1004,7 +986,7 @@ val rpcSessionViewsTest by testSuite(compartment = { TestCompartment.RealTime })
                 }
             }
         }) {
-            val index = services.global.createSession(home)
+            val index = services.global.createSession(home.toString())
             val opening = async { views.open(index) }
             entered.await()
             views.release(index)
@@ -1016,7 +998,7 @@ val rpcSessionViewsTest by testSuite(compartment = { TestCompartment.RealTime })
 
     test("revision-bound secret answer drafts submit through AskUserSnapshot and steer the Agent") {
         frontend {
-            val sessionIndex = services.global.createSession(home)
+            val sessionIndex = services.global.createSession(home.toString())
             val view = views.open(sessionIndex)
             val created = services.runtime.createAskUser(
                 view.current().agentId,
@@ -1057,7 +1039,7 @@ internal class FrontendFixture(
             { error("Fixture did not install a Settings editor.") },
             { error("Fixture did not install Login.") },
             { error("Fixture did not install a directory picker.") },
-            NewSessionViewModelArguments(home),
+            NewSessionViewModelArguments(home.toString()),
             this,
             sessionGroups = RpcApplicationSessionCatalog(services, views),
         )
@@ -1066,7 +1048,7 @@ internal class FrontendFixture(
     fun releaseApplication() { if (navigationApp.isInitialized()) application.close() }
 
     suspend fun create(name: String = "Test Session"): RpcSessionView {
-        val session = views.open(services.global.createSession(home))
+        val session = views.open(services.global.createSession(home.toString()))
         session.rename(name)
         session.name.first { it == name }
         session.settings.first { it.name == name }
@@ -1086,6 +1068,7 @@ internal suspend fun frontend(
     // Interaction commands and child observations share a serialized owner dispatcher,
     // matching the component contracts rather than racing initial emissions on Default.
     val root = Path(SystemTemporaryDirectory, "kodex-rpc-frontend-${Random.nextLong()}")
+    SystemCoroutineFileSystem.createDirectories(root)
     val client = mockOpenAiClient {
         listModels { OpenAiResult.Success(ModelsResponse(listOf(ModelInfo(
             OpenAiModelId("test-model"), "Test Model", contextWindow = 100_000, maxContextWindow = 100_000,
@@ -1107,8 +1090,6 @@ internal suspend fun frontend(
             },
             createClient = { client },
             createLoginClient = { login },
-            broker = InMemoryMqBroker(),
-            streamService = InMemoryStreamService(),
         ) { backend ->
             withInMemoryRpc(backend::register) { raw ->
                 val services = RpcServices(decorate(RestoringRpcClient(raw)))

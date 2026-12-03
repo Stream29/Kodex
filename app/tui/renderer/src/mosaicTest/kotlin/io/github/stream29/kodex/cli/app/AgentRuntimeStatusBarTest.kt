@@ -97,7 +97,7 @@ val agentRuntimeStatusBarTest by testSuite {
                     displayName = "MacBook Pro",
                     osPlatform = OsPlatform.Macos,
                     hostname = "mac.local",
-                    capabilities = EnvironmentCapabilities(emptySet()),
+                    capabilities = EnvironmentCapabilities(),
                     status = status,
                 )
                 for (columns in listOf(40, 60, 80, 120)) {

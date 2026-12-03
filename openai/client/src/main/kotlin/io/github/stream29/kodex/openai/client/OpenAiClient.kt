@@ -992,11 +992,6 @@ internal fun <Success> decodeOpenAiResponseResult(
     )
 }
 
-internal suspend fun <T> retryOpenAiStreamingTransport(
-    retry: OpenAiClientRetryConfig,
-    block: suspend () -> T,
-): T = retryOpenAiStreamingTransportWithBudget(retry) { block() }
-
 internal suspend fun <T> retryOpenAiStreamingTransportWithBudget(
     retry: OpenAiClientRetryConfig,
     block: suspend (RemoteCompactionRetryBudget) -> T,
@@ -1152,10 +1147,7 @@ private fun Throwable.openAiHttpResponse(): HttpResponse? {
     return successfulResponse
 }
 
-internal suspend fun Throwable.hasHttpPolicyBlock(): Boolean =
-    httpFailureDiagnostic()?.reason == OpenAiFailureReason.ContentPolicyViolation
-
-private suspend fun Throwable.httpFailureDiagnostic(): OpenAiFailureDiagnostic? =
+internal suspend fun Throwable.httpFailureDiagnostic(): OpenAiFailureDiagnostic? =
     openAiHttpResponse()?.httpFailureDiagnostic()
 
 private suspend fun HttpResponse.httpFailureDiagnostic(): OpenAiFailureDiagnostic? =
@@ -1167,11 +1159,7 @@ private suspend fun HttpResponse.httpFailureDiagnostic(): OpenAiFailureDiagnosti
         null
     }
 
-internal fun String.safeHttpFailureReason(): OpenAiFailureReason? {
-    return httpFailureDiagnostic()?.reason
-}
-
-private fun String.httpFailureDiagnostic(): OpenAiFailureDiagnostic? {
+internal fun String.httpFailureDiagnostic(): OpenAiFailureDiagnostic? {
     if (length > MaxOpenAiErrorBodyBytes || !hasSafeJsonDepth()) return null
     return try {
         val payload = Json.parseToJsonElement(this) as? JsonObject

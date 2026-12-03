@@ -4,7 +4,6 @@ import org.jetbrains.kotlin.konan.target.Family
 plugins {
     id("kodex.spec-api-module")
     id("kodex.kmp-spec-impl")
-    id("kodex.krpc-utils-patch")
     id("kodex.kmp-host")
     id("kodex.kmp-tests")
 }
@@ -20,21 +19,21 @@ kotlin {
     }
     sourceSets {
         named("specMain").dependencies {
-            api(project(":rpc-connection"))
             api(libs.kotlinx.coroutines.core)
             api(libs.kotlinx.io.core)
         }
         commonMain.dependencies {
+            implementation(project(":app-rpc-protocol"))
+            implementation(project(":env-control-protocol"))
             implementation(project(":utils-kauri"))
             implementation(project(":utils-external-url"))
+            implementation(project(":utils-ktor-client-ext"))
             implementation(project(":utils-process-client"))
             implementation(project(":utils-kotlinx-io-coroutines"))
             implementation(project(":utils-os-environment"))
-            implementation(project(":rpc-client"))
-            implementation(project(":rpc-websocket"))
-            implementation(libs.kotlinx.rpc.krpc.server)
-            implementation(libs.kotlinx.rpc.krpc.serialization.json)
             implementation(libs.kotlinx.serialization.json)
+            implementation(libs.ktor.client.core)
+            implementation(libs.ktor.client.websockets)
             implementation(libs.ktor.server.core)
             implementation(libs.ktor.server.cio)
             implementation(libs.ktor.server.websockets)
@@ -46,9 +45,6 @@ kotlin {
             implementation(libs.ktor.client.core)
             implementation(libs.ktor.client.cio)
             implementation(libs.ktor.client.websockets)
-            implementation(libs.kotlinx.rpc.krpc.client)
-            implementation(libs.kotlinx.rpc.krpc.serialization.json)
-            implementation(project(":utils-rpc-exception"))
         }
     }
 }

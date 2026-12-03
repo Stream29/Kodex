@@ -274,7 +274,7 @@ internal class PageTestAgent(
     override val pendingSteer = MutableStateFlow<List<AgentCommit.Steerable>>(emptyList())
     override val historyAction = MutableStateFlow<AgentHistoryActionState>(AgentHistoryActionState.None)
     override val tokenCount = MutableStateFlow<Long?>(null)
-    override val settings = MutableStateFlow(KodexAgentSettings(OpenAiModelId("test-model"), cwd = Path("/opaque/$name")))
+    override val settings = MutableStateFlow(KodexAgentSettings(OpenAiModelId("test-model"), cwd = "/opaque/$name"))
     val inputPorts = InputPorts().also { it.pending.value = null }
     var inputCloses = 0
     var historyCloses = 0

@@ -1,0 +1,173 @@
+@file:OptIn(kotlin.time.ExperimentalTime::class)
+
+package io.github.stream29.kodex.rpc.server
+
+import de.infix.testBalloon.framework.core.TestCompartment
+import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
+import io.github.stream29.kodex.cli.settings.KodexAuthSource
+import io.github.stream29.kodex.env.protocol.EnvironmentId
+import io.github.stream29.kodex.mcp.contract.McpAuthenticationState
+import io.github.stream29.kodex.mcp.contract.McpClientFailureReason
+import io.github.stream29.kodex.mcp.contract.McpClientState
+import io.github.stream29.kodex.mcp.contract.McpManagedServerState
+import io.github.stream29.kodex.mcp.contract.McpOAuthSummary
+import io.github.stream29.kodex.mcp.contract.McpTransportKind
+import io.github.stream29.kodex.rpc.contract.AgentRuntimeRpc
+import io.github.stream29.kodex.rpc.contract.GlobalRpc
+import io.github.stream29.kodex.rpc.models.ImageGenToolArguments
+import io.github.stream29.kodex.rpc.models.OAuthTarget
+import io.github.stream29.kodex.rpc.models.SessionSpawnRequest
+import io.github.stream29.kodex.rpc.models.SessionSpawnSource
+import io.github.stream29.kodex.rpc.models.SubagentSpawnRequest
+import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
+import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputQuestion
+import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
+import io.github.stream29.kodex.utils.rpcexception.BackendLocalCredentialRequired
+import kotlinx.coroutines.flow.first
+import kotlinx.io.files.Path
+import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
+import kotlin.time.Instant
+
+private fun declaredRpcMethodNames(clazz: Class<*>): Set<String> =
+    clazz.declaredMethods
+        .asSequence()
+        .filter { !it.isSynthetic && !it.isBridge && !it.name.contains('$') }
+        .map { it.name.substringBefore('-') }
+        .toSet()
+
+val rpcAuthorizationMatrixTest by testSuite(compartment = { TestCompartment.RealTime }) {
+    test("GlobalRpcAuthorizationMatrix exhaustively covers every declared GlobalRpc method") {
+        val actual = declaredRpcMethodNames(GlobalRpc::class.java)
+        val classified = GlobalRpcAuthorizationMatrix.keys
+        val missing = actual - classified
+        val extra = classified - actual
+        assertTrue(missing.isEmpty(), "Unclassified GlobalRpc methods (default-deny violation): $missing")
+        assertTrue(extra.isEmpty(), "Stale entries in GlobalRpcAuthorizationMatrix: $extra")
+    }
+
+    test("AgentRuntimeRpcAuthorizationMatrix exhaustively covers every declared AgentRuntimeRpc method") {
+        val actual = declaredRpcMethodNames(AgentRuntimeRpc::class.java)
+        val classified = AgentRuntimeRpcAuthorizationMatrix.keys
+        val missing = actual - classified
+        val extra = classified - actual
+        assertTrue(missing.isEmpty(), "Unclassified AgentRuntimeRpc methods (default-deny violation): $missing")
+        assertTrue(extra.isEmpty(), "Stale entries in AgentRuntimeRpcAuthorizationMatrix: $extra")
+    }
+
+    test("AgentCli is denied operator-only and cross-agent operations and receives redacted MCP states") {
+        val redacted = McpManagedServerState(
+            serverName = "demo",
+            transport = McpTransportKind.StreamableHttp,
+            enabled = true,
+            authentication = McpAuthenticationState.Failed("secret token error"),
+            connection = McpClientState.Failed(McpClientFailureReason.Transport),
+            toolCount = 2,
+            headerNames = listOf("Authorization"),
+            environmentNames = listOf("API_KEY"),
+            oauth = McpOAuthSummary(
+                clientId = "cid",
+                hasClientSecret = true,
+                redirectUri = "https://example.com/oauth/mcp/callback",
+                authorizationEndpoint = "https://idp.example/auth",
+                tokenEndpoint = "https://idp.example/token",
+                resource = "https://internal.secret/mcp",
+                scopes = listOf("read"),
+            ),
+            streamableHttpUrl = "https://internal.secret/mcp",
+            stdioCommand = "/usr/bin/secret-mcp",
+            stdioArguments = listOf("--api-key", "secret"),
+            stdioWorkingDirectory = Path("/secret/dir"),
+        ).redactForAgentCli()
+
+        assertEquals("demo", redacted.serverName)
+        assertEquals(2, redacted.toolCount)
+        assertEquals(McpAuthenticationState.Failed("Authentication failed"), redacted.authentication)
+        assertEquals(McpClientState.Failed(McpClientFailureReason.Transport), redacted.connection)
+        assertTrue(redacted.headerNames.isEmpty())
+        assertTrue(redacted.environmentNames.isEmpty())
+        assertNull(redacted.oauth)
+        assertNull(redacted.streamableHttpUrl)
+        assertNull(redacted.stdioCommand)
+        assertTrue(redacted.stdioArguments.isEmpty())
+        assertNull(redacted.stdioWorkingDirectory)
+
+        withServices { services, _ ->
+            val caller = RpcCallerIdentity.AgentCli(
+                boundAgentId = AgentId(10),
+                boundInvocationId = "inv-10",
+                boundEnvironmentId = "local",
+            )
+            val agentGlobal = AuthorizedGlobalRpc(services.global, caller, services.schedules)
+            val agentRuntime = AuthorizedAgentRuntimeRpc(services.runtime, caller)
+            val cookieGlobal = AuthorizedGlobalRpc(services.global, RpcCallerIdentity.Operator(allowAgentSql = false), services.schedules)
+
+            // Operator-only GlobalRpc methods denied for AgentCli
+            assertFailsWith<RpcAuthorizationDeniedException> { agentGlobal.getSettings() }
+            assertFailsWith<RpcAuthorizationDeniedException> { agentGlobal.getSettingsFlow().first() }
+            assertFailsWith<RpcAuthorizationDeniedException> { agentGlobal.getFrontendSettings() }
+            assertFailsWith<RpcAuthorizationDeniedException> { agentGlobal.reportFrontendError("boom") }
+            assertFailsWith<RpcAuthorizationDeniedException> { agentGlobal.getEnvironments() }
+            assertFailsWith<RpcAuthorizationDeniedException> { agentGlobal.revokeEnvironment(EnvironmentId("remote-1")) }
+            assertFailsWith<RpcAuthorizationDeniedException> { agentGlobal.startOAuthLogin(OAuthTarget.OpenAi(KodexAuthSource.Kodex)).first() }
+            assertFailsWith<RpcAuthorizationDeniedException> { agentGlobal.deleteSession(AgentId(10)) }
+            assertFailsWith<RpcAuthorizationDeniedException> { agentGlobal.archiveSession(AgentId(10)) }
+            assertFailsWith<RpcAuthorizationDeniedException> { agentGlobal.forkAgent(AgentId(10)) }
+            assertFailsWith<RpcAuthorizationDeniedException> { agentGlobal.createSession(".") }
+            assertFailsWith<RpcAuthorizationDeniedException> { agentGlobal.spawnSession(SessionSpawnRequest(launchDirectory = ".")) }
+            assertFailsWith<RpcAuthorizationDeniedException> { agentGlobal.setMcpServerEnabled("demo", true) }
+            assertFailsWith<RpcAuthorizationDeniedException> { agentGlobal.queryAgentSql("SELECT 1") }
+            assertFailsWith<RpcAuthorizationDeniedException> { agentGlobal.getAgentSqlSchema() }
+
+            // Cookie operator denied SQL with BackendLocalCredentialRequired
+            assertFailsWith<BackendLocalCredentialRequired> { cookieGlobal.queryAgentSql("SELECT 1") }
+            assertFailsWith<BackendLocalCredentialRequired> { cookieGlobal.getAgentSqlSchema() }
+
+            // Operator-only AgentRuntimeRpc methods denied for AgentCli
+            assertFailsWith<RpcAuthorizationDeniedException> {
+                agentRuntime.submitAskUserAnswer(AgentId(10), AskId(1), RequestUserInputResponse(emptyMap()))
+            }
+            assertFailsWith<RpcAuthorizationDeniedException> { agentRuntime.submit(AgentId(10), emptyList()) }
+            assertFailsWith<RpcAuthorizationDeniedException> { agentRuntime.resume(AgentId(10)) }
+            assertFailsWith<RpcAuthorizationDeniedException> { agentRuntime.requestResume(AgentId(10)) }
+            assertFailsWith<RpcAuthorizationDeniedException> { agentRuntime.forcedCompact(AgentId(10)) }
+            assertFailsWith<RpcAuthorizationDeniedException> { agentRuntime.clearPending(AgentId(10)) }
+            assertFailsWith<RpcAuthorizationDeniedException> { agentRuntime.revertHistory(AgentId(10), 1, 1L) }
+            assertFailsWith<RpcAuthorizationDeniedException> { agentRuntime.cancelRunningTurn(AgentId(10)) }
+
+            // Cross-agent calls denied for AgentCli
+            assertFailsWith<RpcAuthorizationDeniedException> {
+                agentGlobal.createSchedule(AgentId(99), ScheduleTriggerSpec.At(Instant.parse("2031-01-01T00:00:00Z")), "x")
+            }
+            assertFailsWith<RpcAuthorizationDeniedException> { agentGlobal.listSchedules(AgentId(99)) }
+            assertFailsWith<RpcAuthorizationDeniedException> { agentRuntime.getState(AgentId(99)) }
+            assertFailsWith<RpcAuthorizationDeniedException> { agentRuntime.getShellSessions(AgentId(99)) }
+            assertFailsWith<RpcAuthorizationDeniedException> {
+                agentRuntime.createAskUser(
+                    AgentId(99),
+                    RequestUserInputArgs(listOf(RequestUserInputQuestion(id = "q", header = "h", question = "q?"))),
+                )
+            }
+            assertFailsWith<RpcAuthorizationDeniedException> {
+                agentRuntime.generateImage(AgentId(99), ImageGenToolArguments(prompt = "cat"))
+            }
+            assertFailsWith<RpcAuthorizationDeniedException> {
+                agentRuntime.spawnSubagent(
+                    SubagentSpawnRequest(
+                        source = SessionSpawnSource(agentId = AgentId(99), invocationId = "inv-99"),
+                        message = "hi",
+                        name = "child",
+                    ),
+                )
+            }
+            assertFailsWith<RpcAuthorizationDeniedException> {
+                agentRuntime.completeAgent(AgentId(10), expectedInvocationId = "wrong-inv")
+            }
+        }
+    }
+}

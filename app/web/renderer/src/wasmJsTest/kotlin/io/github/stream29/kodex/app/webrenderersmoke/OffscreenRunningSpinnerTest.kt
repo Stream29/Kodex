@@ -14,9 +14,9 @@ import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionCatalogEntry
 import io.github.stream29.kodex.app.sessiontabbar.contract.SessionTabIdentity
 import io.github.stream29.kodex.app.sessiontabbar.contract.SessionTabPresentation
-import io.github.stream29.kodex.app.ui.compose.rememberComposeSessionCatalogRenderer
+import io.github.stream29.kodex.app.ui.compose.rememberComposeSessionGroupsRenderer
 import io.github.stream29.kodex.app.ui.compose.rememberComposeSessionTabBarRenderer
-import io.github.stream29.kodex.cli.sessioncatalog.SessionCatalogRows
+import io.github.stream29.kodex.cli.sessioncatalog.SessionGroupRow
 import kotlinx.coroutines.delay
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
@@ -27,8 +27,18 @@ val offscreenRunningSpinnerTest by testSuite {
     test("catalog draws an animated running spinner and removes it for idle resident or archived rows") { offscreenTest {
         var entry by mutableStateOf(SessionCatalogEntry(io.github.stream29.kodex.agentstorage.cleanmodels.AgentId(7), "catalog spinner", isActive = true))
         val scene = OffscreenScene.create(width = 320, height = 240) {
-            rememberComposeSessionCatalogRenderer().Dialog(
-                false, SessionCatalogRows.Entries(listOf(entry)), {}, {}, {}, { _, _ -> },
+            rememberComposeSessionGroupsRenderer().Panel(
+                rows = listOf(SessionGroupRow.Entry(null, entry, selected = false)),
+                showArchivedDirectories = false,
+                onToggleArchivedDirectories = {},
+                onRefresh = {},
+                onCollapse = {},
+                onToggleGroup = {},
+                onNewInGroup = {},
+                onToggleArchived = {},
+                onToggleLimit = {},
+                onOpen = {},
+                onContextMenu = { _, _ -> },
             )
         }
         try {

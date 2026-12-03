@@ -2,6 +2,8 @@ package io.github.stream29.kodex.agentsession.test
 
 import io.github.stream29.kodex.agentsession.contract.KodexAgentDependencies
 import io.github.stream29.kodex.agentstate.test.TestAgentContextSettings
+import io.github.stream29.kodex.agentturn.contract.TurnStore
+import io.github.stream29.kodex.agentturn.inmemory.InMemoryTurnStore
 import io.github.stream29.kodex.openai.ModelInfo
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.client.contract.OpenAiClient
@@ -15,6 +17,7 @@ import kotlin.time.Clock
 public fun testKodexAgentDependencies(
     client: OpenAiClient = mockOpenAiClient(),
     clock: Clock = Clock.System,
+    turnStore: TurnStore = InMemoryTurnStore(),
 ): KodexAgentDependencies {
     val model = ModelInfo(
         slug = OpenAiModelId(TestModel),
@@ -28,6 +31,7 @@ public fun testKodexAgentDependencies(
         contextSettings = TestAgentContextSettings,
         shellSettings = TestAgentContextSettings,
         clock = clock,
+        turnStore = turnStore,
     )
 }
 

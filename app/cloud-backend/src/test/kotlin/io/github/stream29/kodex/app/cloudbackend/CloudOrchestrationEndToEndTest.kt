@@ -17,9 +17,7 @@ import io.github.stream29.kodex.clientagent.ClientAgentConfig
 import io.github.stream29.kodex.clientagent.ClientAgentDaemon
 import io.github.stream29.kodex.clientagent.ClientAgentSessionState
 import io.github.stream29.kodex.clientagent.DefaultClientAgentExecutor
-import io.github.stream29.kodex.env.protocol.ChunkStream
 import io.github.stream29.kodex.env.protocol.ConnectionGeneration
-import io.github.stream29.kodex.env.protocol.EnvironmentCapability
 import io.github.stream29.kodex.env.protocol.EnvironmentControlFrame
 import io.github.stream29.kodex.env.protocol.EnvironmentControlJson
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
@@ -48,11 +46,9 @@ import io.github.stream29.kodex.rpc.server.BackendServices
 import io.github.stream29.kodex.rpc.server.defaultBackendSettings
 import io.github.stream29.kodex.rpc.server.withBackendServicesWithPersistence
 import io.github.stream29.kodex.rpc.websocket.WebSocketRpcTransport
-import io.github.stream29.kodex.utils.mq.rabbitmq.RabbitMqBroker
-import io.github.stream29.kodex.utils.mq.rabbitmq.RabbitMqConfig
+import io.github.stream29.kodex.utils.redis.RedisConnectionConfig
+import io.github.stream29.kodex.utils.redis.SharedRedisClient
 import io.github.stream29.kodex.utils.rpcexception.BackendLocalCredentialRequired
-import io.github.stream29.kodex.utils.stream.redis.RedisStreamConfig
-import io.github.stream29.kodex.utils.stream.redis.RedisStreamService
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.cio.CIO
 import io.ktor.client.plugins.websocket.DefaultClientWebSocketSession
@@ -117,13 +113,11 @@ private data class OrchestrationCloudEnv(
     val pgRoUser: String,
     val pgRoPassword: String,
     val redisUri: String,
-    val rabbitMqUri: String,
 )
 
 private fun loadOrchestrationCloudEnvOrNull(): OrchestrationCloudEnv? {
     val pgHost = System.getenv("KODEX_TEST_CLOUD_PG_HOST")?.takeIf { it.isNotBlank() } ?: return null
     val redisUri = System.getenv("KODEX_TEST_CLOUD_REDIS_URI")?.takeIf { it.isNotBlank() } ?: return null
-    val rabbitUri = System.getenv("KODEX_TEST_CLOUD_RABBITMQ_URI")?.takeIf { it.isNotBlank() } ?: return null
     return OrchestrationCloudEnv(
         pgHost = pgHost,
         pgPort = System.getenv("KODEX_TEST_CLOUD_PG_PORT")?.toIntOrNull() ?: 5432,
@@ -133,7 +127,6 @@ private fun loadOrchestrationCloudEnvOrNull(): OrchestrationCloudEnv? {
         pgRoUser = System.getenv("KODEX_TEST_CLOUD_PG_RO_USER")?.takeIf { it.isNotBlank() } ?: "kodex_sql_ro",
         pgRoPassword = System.getenv("KODEX_TEST_CLOUD_PG_RO_PASSWORD") ?: "kodex_ro_pass",
         redisUri = redisUri,
-        rabbitMqUri = rabbitUri,
     )
 }
 
@@ -220,88 +213,75 @@ private suspend fun withLiveTlsCloudBackend(
 
             val tokenStore = PostgresDeviceTokenStore(database)
             val oauthHub = CloudOAuthCallbackHub()
-            RedisStreamService(
-                RedisStreamConfig(
-                    uri = env.redisUri,
-                    keyPrefix = "kodex:c3:$schemaName:",
-                ),
-            ).use { streamService ->
-                RabbitMqBroker(RabbitMqConfig(uri = env.rabbitMqUri)).use { broker ->
-                    withBackendServicesWithPersistence(
-                        home = Path(File(tempRoot, "home").absolutePath),
-                        codexHome = Path(File(tempRoot, "codex").absolutePath),
-                        agentsHome = Path(File(tempRoot, "agents").absolutePath),
-                        defaults = defaultBackendSettings().copy(
-                            sessionTitle = SessionTitleSettings(enabled = false),
-                            newSession = KodexNewSessionSettings(model = OpenAiModelId("test-model")),
-                        ),
-                        createLoginClient = { OrchestrationStubLoginClient },
-                        createClient = {
-                            mockOpenAiClient {
-                                listModels { OpenAiResult.Success(ModelsResponse(emptyList())) }
-                            }
-                        },
-                        broker = broker,
-                        streamService = streamService,
-                        openOAuthListener = { scope, target, candidates ->
-                            oauthHub.openListener(scope, target, candidates)
-                        },
-                        createPersistence = { owner, deps, activeBroker, admission ->
-                            createPostgresBackendPersistence(
-                                owner = owner,
-                                database = database,
-                                dependencies = deps,
-                                broker = activeBroker,
-                                checkAdmission = admission,
-                            )
-                        },
-                    ) { services ->
-                        val serverConfig = CloudBackendServerConfig(
-                            host = "127.0.0.1",
-                            port = 0,
-                            tls = CloudTlsConfig(
-                                certificatePath = certFile.absolutePath,
-                                privateKeyPath = keyFile.absolutePath,
-                            ),
-                            workingDirectory = defaultWorkspace.absolutePath,
-                            environmentHub = hubConfig,
-                        )
-                        withCloudBackendServer(
-                            config = serverConfig,
+            SharedRedisClient.open(RedisConnectionConfig(uri = env.redisUri)).use { sharedRedis ->
+                val environmentBridge = CloudEnvironmentRuntimeBridge(dispatcher = database.ioDispatcher)
+                withBackendServicesWithPersistence(
+                    home = Path(File(tempRoot, "home").absolutePath),
+                    codexHome = Path(File(tempRoot, "codex").absolutePath),
+                    agentsHome = Path(File(tempRoot, "agents").absolutePath),
+                    defaults = defaultBackendSettings().copy(
+                        sessionTitle = SessionTitleSettings(enabled = false),
+                        newSession = KodexNewSessionSettings(model = OpenAiModelId("test-model")),
+                    ),
+                    createLoginClient = { OrchestrationStubLoginClient },
+                    createClient = {
+                        mockOpenAiClient {
+                            listModels { OpenAiResult.Success(ModelsResponse(emptyList())) }
+                        }
+                    },
+                    openOAuthListener = { scope, target, candidates ->
+                        oauthHub.openListener(scope, target, candidates)
+                    },
+                    createPersistence = { owner, deps, admission ->
+                        createPostgresBackendPersistence(
+                            owner = owner,
                             database = database,
-                            tokenStore = tokenStore,
-                            services = services,
-                            oauthCallbackHub = oauthHub,
-                            checkRedisReady = {
-                                streamService.exists("__kodex_readyz__")
-                                true
-                            },
-                            checkRabbitMqReady = {
-                                broker.publish("kodex.readyz", "readyz.ping", ByteArray(0))
-                                true
-                            },
-                        ) { handle ->
-                            assertTrue(handle.isTls, "Expected Direct TLS HTTPS/WSS server")
-                            val baseHttps = "https://127.0.0.1:${handle.boundPort}"
-                            val baseWss = "wss://127.0.0.1:${handle.boundPort}"
-                            val httpClient = newOrchestrationTrustingClient(certFile)
-                            try {
-                                block(
-                                    LiveTlsCloudContext(
-                                        tempRoot = tempRoot,
-                                        certFile = certFile,
-                                        database = database,
-                                        tokenStore = tokenStore,
-                                        services = services,
-                                        handle = handle,
-                                        httpClient = httpClient,
-                                        baseHttps = baseHttps,
-                                        baseWss = baseWss,
-                                    ),
-                                )
-                            } finally {
-                                httpClient.close()
-                            }
+                            dependencies = deps,
+                            checkAdmission = admission,
+                            environmentBridge = environmentBridge,
+                        )
+                    },
+                ) { services ->
+                    val serverConfig = CloudBackendServerConfig(
+                        host = "127.0.0.1",
+                        port = 0,
+                        tls = CloudTlsConfig(
+                            certificatePath = certFile.absolutePath,
+                            privateKeyPath = keyFile.absolutePath,
+                        ),
+                        workingDirectory = defaultWorkspace.absolutePath,
+                        environmentHub = hubConfig,
+                    )
+                    withCloudBackendServer(
+                        config = serverConfig,
+                        database = database,
+                        tokenStore = tokenStore,
+                        services = services,
+                        oauthCallbackHub = oauthHub,
+                        checkRedisReady = { sharedRedis.ping() },
+                        checkTurnWakeupWorkerReady = { true },
+                        environmentBridge = environmentBridge,
+                    ) { handle ->
+                        assertTrue(handle.isTls, "Expected Direct TLS HTTPS/WSS server")
+                        val baseHttps = "https://127.0.0.1:${handle.boundPort}"
+                        val baseWss = "wss://127.0.0.1:${handle.boundPort}"
+                        val httpClient = newOrchestrationTrustingClient(certFile)
+                        try {
+                            block(
+                                LiveTlsCloudContext(
+                                    tempRoot = tempRoot,
+                                    certFile = certFile,
+                                    database = database,
+                                    tokenStore = tokenStore,
+                                    services = services,
+                                    handle = handle,
+                                    httpClient = httpClient,
+                                    baseHttps = baseHttps,
+                                    baseWss = baseWss,
+                                ),
+                            )
+                        } finally {
+                            httpClient.close()
                         }
                     }
                 }
@@ -392,14 +372,13 @@ private suspend fun fetchEnvironmentsApi(
     baseHttps: String,
     bearerToken: String,
 ): List<EnvironmentDescriptor> {
-    val resp = httpClient.get("$baseHttps/api/v1/environments") {
-        header(HttpHeaders.Authorization, "Bearer $bearerToken")
+    val baseWss = baseHttps.replaceFirst("https://", "wss://").replaceFirst("http://", "ws://")
+    val rpc = openBearerRpcSession(httpClient, baseWss, bearerToken)
+    return try {
+        rpc.global.getEnvironments()
+    } finally {
+        rpc.closeCleanly()
     }
-    assertEquals(HttpStatusCode.OK, resp.status, "GET /api/v1/environments failed: ${resp.bodyAsText()}")
-    return EnvironmentControlJson.decodeFromString(
-        ListSerializer(EnvironmentDescriptor.serializer()),
-        resp.bodyAsText(),
-    )
 }
 
 private fun generateOrchestrationLoopbackCert(certFile: File, keyFile: File) {
@@ -601,18 +580,16 @@ val cloudOrchestrationEndToEndTest by testSuite(compartment = { TestCompartment.
                     assertEquals(EnvironmentStatus.Online, envAlphaDesc.status)
                     assertEquals(ConnectionGeneration(1L), envAlphaDesc.connectionGeneration)
                     assertEquals("alpha-host.local", envAlphaDesc.hostname)
-                    assertEquals(EnvironmentCapability.entries.toSet(), envAlphaDesc.capabilities.capabilities)
 
                     assertEquals(EnvironmentStatus.Online, envBetaDesc.status)
                     assertEquals(ConnectionGeneration(1L), envBetaDesc.connectionGeneration)
                     assertEquals("beta-host.local", envBetaDesc.hostname)
-                    assertEquals(EnvironmentCapability.entries.toSet(), envBetaDesc.capabilities.capabilities)
 
                     // Create a real persisted Session in PG via frontend-1 so `agents` table has a row.
                     val sessionId = run {
                         val fe1 = openBearerRpcSession(ctx.httpClient, ctx.baseWss, frontend1Token.plaintextToken)
                         try {
-                            fe1.global.createSession(Path(alphaWork.absolutePath))
+                            fe1.global.createSession(alphaWork.absolutePath)
                         } finally {
                             fe1.closeCleanly()
                         }
@@ -668,31 +645,17 @@ val cloudOrchestrationEndToEndTest by testSuite(compartment = { TestCompartment.
                         ),
                     ).value as io.github.stream29.kodex.env.protocol.EnvironmentOperationResult.EnvironmentContextScanned
 
-                    val alphaContextText = scanAlpha1.files.mapNotNull { it.content }.joinToString("\n")
-                    val betaContextText = scanBeta1.files.mapNotNull { it.content }.joinToString("\n")
+                    val alphaContextText = scanAlpha1.files.joinToString("\n") { it.content }
+                    val betaContextText = scanBeta1.files.joinToString("\n") { it.content }
                     assertTrue("ALPHA_USER_INSTRUCTIONS" in alphaContextText)
                     assertTrue("ALPHA_PROJECT_AGENTS" in alphaContextText)
                     assertTrue("alpha-user-skill" in alphaContextText && "alpha-repo-skill" in alphaContextText)
                     assertFalse("BETA_" in alphaContextText)
-                    assertTrue(scanAlpha1.files.all { !it.unchanged && it.content != null })
 
                     assertTrue("BETA_USER_INSTRUCTIONS" in betaContextText)
                     assertTrue("BETA_PROJECT_AGENTS" in betaContextText)
                     assertTrue("beta-user-skill" in betaContextText && "beta-repo-skill" in betaContextText)
                     assertFalse("ALPHA_" in betaContextText)
-                    assertTrue(scanBeta1.files.all { !it.unchanged && it.content != null })
-
-                    val alphaFingerprints = scanAlpha1.files.associate { it.path to it.fingerprint }
-                    val scanAlpha2 = assertIs<RemoteExecutionResult.Success<*>>(
-                        gatewayAlpha.scanEnvironmentContext(
-                            EnvironmentOperation.ScanEnvironmentContext(
-                                workingDirectory = alphaWork.absolutePath,
-                                knownFingerprints = alphaFingerprints,
-                            ),
-                        ),
-                    ).value as io.github.stream29.kodex.env.protocol.EnvironmentOperationResult.EnvironmentContextScanned
-                    assertEquals(scanAlpha1.files.size, scanAlpha2.files.size)
-                    assertTrue(scanAlpha2.files.all { it.unchanged && it.content == null })
 
                     // 4. ApplyPatch isolation on both environments.
                     val alphaPatch = """
@@ -736,8 +699,7 @@ val cloudOrchestrationEndToEndTest by testSuite(compartment = { TestCompartment.
                     assertEquals("header\nalpha_patched_v2\nfooter\n", File(alphaWork, "notes.txt").readText())
                     assertEquals("header\nbeta_patched_v2\nfooter\n", File(betaWork, "notes.txt").readText())
 
-                    // 5. ReadMedia isolation & chunk streaming on both environments.
-                    val alphaMediaChunks = mutableListOf<EnvironmentControlFrame.CallChunk>()
+                    // 5. ReadMedia isolation on both environments.
                     val alphaMedia = assertIs<RemoteExecutionResult.Success<*>>(
                         gatewayAlpha.readMedia(
                             operation = EnvironmentOperation.ReadMedia(
@@ -745,12 +707,10 @@ val cloudOrchestrationEndToEndTest by testSuite(compartment = { TestCompartment.
                                 workingDirectory = alphaWork.absolutePath,
                                 maxBytes = 1024L * 1024L,
                             ),
-                            onChunk = { chunk -> alphaMediaChunks.add(chunk) },
                         ),
                     ).value as io.github.stream29.kodex.env.protocol.EnvironmentOperationResult.MediaRead
                     assertEquals("image/png", alphaMedia.mimeType)
                     assertContentEquals(pngBytes, Base64.getDecoder().decode(alphaMedia.dataBase64))
-                    assertTrue(alphaMediaChunks.isNotEmpty() && alphaMediaChunks.all { it.stream == ChunkStream.MediaBytes })
 
                     val betaMedia = assertIs<RemoteExecutionResult.Success<*>>(
                         gatewayBeta.readMedia(
@@ -767,7 +727,6 @@ val cloudOrchestrationEndToEndTest by testSuite(compartment = { TestCompartment.
                     // 6. ExecCommand on env-alpha verifies real injected KODEX_BACKEND_* vars and uses EXACT AgentCliToken for PG kodex_sql_ro while running, then revokes it upon completion!
                     val cliEnvFile = File(alphaWork, ".cli_env").apply { delete() }
                     val cliDoneFile = File(alphaWork, ".cli_sql_done").apply { delete() }
-                    val stdoutChunks = java.util.Collections.synchronizedList(mutableListOf<EnvironmentControlFrame.CallChunk>())
                     val alphaExecDeferred = async {
                         gatewayAlpha.execCommand(
                             operation = EnvironmentOperation.ExecCommand(
@@ -779,7 +738,6 @@ val cloudOrchestrationEndToEndTest by testSuite(compartment = { TestCompartment.
                                 tty = false,
                                 yieldTimeMillis = 15_000L,
                             ),
-                            onChunk = { chunk -> stdoutChunks.add(chunk) },
                         )
                     }
                     lateinit var injectedCliToken: String
@@ -800,24 +758,19 @@ val cloudOrchestrationEndToEndTest by testSuite(compartment = { TestCompartment.
                         assertEquals(sessionId.value.toString(), envMap["AGENT"])
                         assertEquals(alphaWork.canonicalPath, envMap["PWD"])
                         injectedCliToken = assertNotNull(envMap["TOKEN"])
-                        assertTrue(injectedCliToken.startsWith("kdx_"), "Expected injected AgentCliToken, got: $injectedCliToken")
+                        assertTrue(injectedCliToken.startsWith("kdx_cli_"), "Expected injected in-memory AgentCli token, got: $injectedCliToken")
 
-                        // Open a REAL /rpc/v1 WebSocket using that EXACT injected AgentCliToken while ExecCommand is in-flight -> execute PG kodex_sql_ro query!
+                        // Open a REAL /rpc/v1 WebSocket using that EXACT injected AgentCli token while ExecCommand is in-flight:
+                        // own-agent calls succeed while operator-only calls (queryAgentSql, getSettings) are default-denied!
                         val cliRpc = openBearerRpcSession(ctx.httpClient, ctx.baseWss, injectedCliToken)
                         try {
-                            val sqlRes = cliRpc.global.queryAgentSql("SELECT agent_id, root_agent_id FROM agents")
-                            assertNull(sqlRes.error, "Expected AgentCliToken SQL query to succeed: $sqlRes")
-                            assertEquals("postgresql", sqlRes.engine)
-                            assertEquals(listOf("agent_id", "root_agent_id"), sqlRes.columns)
-                            val rows = assertNotNull(sqlRes.rows)
-                            assertTrue(
-                                rows.any { row ->
-                                    val cell = row.firstOrNull()?.jsonObject
-                                    cell?.get("type")?.jsonPrimitive?.content == "integer" &&
-                                        cell["value"]?.jsonPrimitive?.content == sessionId.value.toString()
-                                },
-                                "Expected agents table query to contain session ${sessionId.value}, got: $rows",
-                            )
+                            assertTrue(cliRpc.global.listSchedules(sessionId).isEmpty())
+                            assertFailsWith<Throwable> {
+                                cliRpc.global.queryAgentSql("SELECT agent_id, root_agent_id FROM agents")
+                            }
+                            assertFailsWith<Throwable> {
+                                cliRpc.global.getSettings()
+                            }
                         } finally {
                             cliRpc.closeCleanly()
                         }
@@ -828,10 +781,9 @@ val cloudOrchestrationEndToEndTest by testSuite(compartment = { TestCompartment.
                         .value as io.github.stream29.kodex.env.protocol.EnvironmentOperationResult.ShellOutput
                     assertEquals(0, alphaExec.exitCode)
                     assertFalse(alphaExec.running)
-                    assertTrue(stdoutChunks.any { it.stream == ChunkStream.Stdout })
                     assertNull(
-                        ctx.tokenStore.verifyTokenContext(injectedCliToken),
-                        "Ephemeral AgentCli token must be deleted immediately once ExecCommand completes",
+                        ctx.handle.agentCliRegistry?.verify(injectedCliToken),
+                        "In-memory AgentCli credential must be revoked immediately once ExecCommand completes",
                     )
 
                     // ExecCommand on env-beta runs strictly in betaWork.
@@ -856,7 +808,7 @@ val cloudOrchestrationEndToEndTest by testSuite(compartment = { TestCompartment.
                         assertFailsWith<BackendLocalCredentialRequired> {
                             browserRpc.global.queryAgentSql("SELECT agent_id, root_agent_id FROM agents")
                         }
-                        val cookieSessionId = browserRpc.global.createSession(Path(betaWork.absolutePath))
+                        val cookieSessionId = browserRpc.global.createSession(betaWork.absolutePath)
                         assertTrue(browserRpc.global.isRootAgent(cookieSessionId))
                         val catalog = browserRpc.global.getSessionCatalog(includeArchived = false)
                         assertTrue(catalog.any { it.rootAgentId == sessionId })
@@ -960,7 +912,7 @@ val cloudOrchestrationEndToEndTest by testSuite(compartment = { TestCompartment.
 
                     // 1. frontend-1 connects via Bearer /rpc/v1, creates a Session, keeps alive, and mutates persisted settings.
                     val fe1 = openBearerRpcSession(ctx.httpClient, ctx.baseWss, fe1Token.plaintextToken)
-                    val sessionId = fe1.global.createSession(Path(alphaWork.absolutePath))
+                    val sessionId = fe1.global.createSession(alphaWork.absolutePath)
                     fe1.runtime.keepAgentAlive(sessionId)
                     val nonce1 = fe1.runtime.getCacheNonce(sessionId)
                     val latestIdx1 = fe1.runtime.getLatestIndex(sessionId)
@@ -1238,15 +1190,14 @@ val cloudOrchestrationEndToEndTest by testSuite(compartment = { TestCompartment.
                     ).value as io.github.stream29.kodex.env.protocol.EnvironmentOperationResult.ShellOutput
                     assertEquals("ALPHA_GEN2_OK", gen2Check.output.trim())
 
-                    // C. Revoke env-beta via POST /api/v1/environments/env-beta/revoke ->
+                    // C. Revoke env-beta via GlobalRpc.revokeEnvironment ->
                     //    env-beta immediately disconnects & fails to reconnect (Rejected), while env-alpha remains unaffected!
-                    val revokeResp = ctx.httpClient.post("${ctx.baseHttps}/api/v1/environments/${envBetaId.value}/revoke") {
-                        header(HttpHeaders.Authorization, "Bearer ${frontendToken.plaintextToken}")
+                    val revokeRpc = openBearerRpcSession(ctx.httpClient, ctx.baseWss, frontendToken.plaintextToken)
+                    try {
+                        assertTrue(revokeRpc.global.revokeEnvironment(envBetaId))
+                    } finally {
+                        revokeRpc.closeCleanly()
                     }
-                    assertEquals(HttpStatusCode.OK, revokeResp.status, "Revoke failed: ${revokeResp.bodyAsText()}")
-                    val revokeJson = OrchestrationJson.parseToJsonElement(revokeResp.bodyAsText()).jsonObject
-                    assertEquals(envBetaId.value, revokeJson["environment_id"]?.jsonPrimitive?.content)
-                    assertTrue(revokeJson["revoked"]?.jsonPrimitive?.boolean == true)
 
                     // daemonBeta immediately disconnects and enters terminal Rejected state upon reconnect attempt!
                     val rejectedState = withTimeout(15.seconds) {

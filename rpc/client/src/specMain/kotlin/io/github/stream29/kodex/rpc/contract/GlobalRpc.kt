@@ -3,6 +3,7 @@
 package io.github.stream29.kodex.rpc.contract
 
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRecord
+import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionCatalogEntry
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupPage
@@ -33,9 +34,7 @@ import io.github.stream29.kodex.rpc.models.DirectoryValidationResult
 import io.github.stream29.kodex.rpc.models.FrontendErrorAdmission
 import io.github.stream29.kodex.rpc.models.OAuthLoginEvent
 import io.github.stream29.kodex.rpc.models.OAuthTarget
-import io.github.stream29.kodex.utils.kotlinxioserialization.PathAsStringSerializer
 import kotlinx.coroutines.flow.Flow
-import kotlinx.io.files.Path
 import kotlinx.rpc.annotations.Rpc
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonObject
@@ -223,6 +222,12 @@ public interface GlobalRpc {
     public fun getMcpServersFlow(): Flow<List<McpManagedServerState>>
 
     /**
+     * Operator-only narrow RPC to enable or disable an already-configured MCP server without
+     * exposing raw `BackendSettings` to CLI callers.
+     */
+    public suspend fun setMcpServerEnabled(serverName: String, enabled: Boolean): McpManagedServerState
+
+    /**
      * Reconnects the existing backend-owned client identified by its exact global server name.
      * Missing clients fail rather than implicitly adding or enabling a server.
      * Replaces the connection and refreshes its catalog; failure retains the previous catalog
@@ -350,7 +355,7 @@ public interface GlobalRpc {
      * Does not select tabs, consume the frontend composer or establish a keepalive lease.
      */
     public suspend fun createSession(
-        cwd: @Serializable(with = PathAsStringSerializer::class) Path,
+        cwd: String,
         environmentId: String = BuiltInLocalEnvironmentIdValue,
     ): AgentId
 
@@ -364,13 +369,13 @@ public interface GlobalRpc {
     public suspend fun getAgentSqlSchema(): AgentSqlSchemaResult
 
     /**
-     * Creates and persists an external one-shot (`cron == null`) or recurring 5-field cron schedule
-     * targeting [agentId] (`kodex schedule create`).
+     * Creates and persists an external one-shot or recurring 5-field cron schedule
+     * targeting [agentId] (`kodex schedule create`), computing the trigger instant on the
+     * backend's single clock.
      */
     public suspend fun createSchedule(
         agentId: AgentId,
-        triggerAt: Instant,
-        cron: String? = null,
+        trigger: ScheduleTriggerSpec,
         description: String,
     ): ScheduleRecord
 

@@ -2,7 +2,6 @@ package io.github.stream29.kodex.app.pathpicker.contract
 
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.io.files.Path
 
 /**
  * UI-framework-free state machine for one short-lived directory-picker
@@ -45,7 +44,7 @@ public interface DirectoryPickerViewModel : AutoCloseable {
      * @throws IllegalStateException only when the implementation cannot
      * represent another request id.
      */
-    public fun navigateTo(directory: Path): Unit
+    public fun navigateTo(directory: String): Unit
 
     /**
      * Requests the parent of the current non-loading directory.

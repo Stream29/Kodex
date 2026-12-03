@@ -39,7 +39,7 @@ val offscreenAgentStatusTest by testSuite {
             Box(Modifier.width(width)) {
                 AgentRuntimeStatusContent(
                     agent, AgentStateValue.AssistantMessage, false,
-                    KodexAgentSettings(model = child.state.value.configuration.model, cwd = Path("/cwd")),
+                    KodexAgentSettings(model = child.state.value.configuration.model, cwd = "/cwd"),
                     123, rememberComposeAgentStatusRenderer(), {}, {},
                 )
             }
@@ -70,7 +70,7 @@ val offscreenAgentStatusTest by testSuite {
         var settings = 0
         val scene = OffscreenScene.create {
             AgentRuntimeStatusContent(
-                agent, phase, running, KodexAgentSettings(model = ports.configuration.value.model, cwd = Path("/opaque/backend/cwd")), tokens,
+                agent, phase, running, KodexAgentSettings(model = ports.configuration.value.model, cwd = "/opaque/backend/cwd"), tokens,
                 rememberComposeAgentStatusRenderer(), { browse++ }, { settings++ },
             )
         }
@@ -126,7 +126,7 @@ val offscreenAgentStatusTest by testSuite {
                 }
             }
             AgentRuntimeStatusContent(
-                selected, AgentStateValue.AssistantMessage, false, KodexAgentSettings(model = child.state.value.configuration.model, cwd = Path("/opaque")), null,
+                selected, AgentStateValue.AssistantMessage, false, KodexAgentSettings(model = child.state.value.configuration.model, cwd = "/opaque"), null,
                 renderer, {}, {},
             )
         }
@@ -221,7 +221,7 @@ val offscreenAgentStatusTest by testSuite {
                         viewModel = agent,
                         state = AgentStateValue.AssistantMessage,
                         running = false,
-                        settings = KodexAgentSettings(model = child.state.value.configuration.model, cwd = Path("/workspace/app")),
+                        settings = KodexAgentSettings(model = child.state.value.configuration.model, cwd = "/workspace/app"),
                         tokenCount = 42L,
                         renderer = rememberComposeAgentStatusRenderer(),
                         onBrowseWorkingDirectory = {},
@@ -232,7 +232,7 @@ val offscreenAgentStatusTest by testSuite {
                             displayName = "MacBook Pro",
                             osPlatform = OsPlatform.Macos,
                             hostname = "macbook.local",
-                            capabilities = EnvironmentCapabilities(emptySet()),
+                            capabilities = EnvironmentCapabilities(),
                             status = status,
                         ),
                     )

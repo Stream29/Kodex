@@ -10,6 +10,7 @@ plugins {
 kotlin {
     sourceSets {
         named("specMain").dependencies {
+            api(project(":agent-context-settings"))
             api(project(":agent-storage-clean-models"))
             api(libs.kotlinx.coroutines.core)
             api(libs.kotlinx.serialization.core)

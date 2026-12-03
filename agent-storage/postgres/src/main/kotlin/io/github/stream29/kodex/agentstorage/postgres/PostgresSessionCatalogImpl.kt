@@ -16,6 +16,26 @@ import org.jetbrains.exposed.v1.jdbc.update
 import org.jetbrains.exposed.v1.jdbc.upsert
 import kotlin.time.Instant
 
+/** A catalog row exists in this `(environmentId, cwd)` group; a null wrapper means the root has no catalog row. */
+public data class SessionCatalogGroup(
+    public val cwd: String?,
+    public val environmentId: String = DefaultSessionEnvironmentId,
+)
+
+/** Captures one root's `(environmentId, cwd)` group within the Exposed transaction that will change the catalog or archive flag. */
+public fun JdbcTransaction.sessionCatalogGroup(rootAgentId: AgentId): SessionCatalogGroup? =
+    SessionCatalogViewTable
+        .select(SessionCatalogViewTable.cwd, SessionCatalogViewTable.environmentId)
+        .where { SessionCatalogViewTable.rootAgentId eq rootAgentId.value }
+        .singleOrNull()
+        ?.let { row ->
+            SessionCatalogGroup(
+                cwd = row[SessionCatalogViewTable.cwd],
+                environmentId = row[SessionCatalogViewTable.environmentId].takeIf(String::isNotBlank)
+                    ?: DefaultSessionEnvironmentId,
+            )
+        }
+
 internal fun JdbcTransaction.appendSessionCatalog(
     rootAgentId: Int,
     commitIndex: Int,
@@ -33,7 +53,7 @@ internal fun JdbcTransaction.appendSessionCatalog(
             it[SessionCatalogViewTable.updatedAt] = timestamp
             if (settings != null) {
                 it[SessionCatalogViewTable.name] = settings.name
-                it[SessionCatalogViewTable.cwd] = settings.cwd.toString()
+                it[SessionCatalogViewTable.cwd] = settings.cwd
             }
         },
     ) {
@@ -43,7 +63,7 @@ internal fun JdbcTransaction.appendSessionCatalog(
         it[SessionCatalogViewTable.updatedAt] = timestamp
         if (settings != null) {
             it[SessionCatalogViewTable.name] = settings.name
-            it[SessionCatalogViewTable.cwd] = settings.cwd.toString()
+            it[SessionCatalogViewTable.cwd] = settings.cwd
         }
     }
 }
