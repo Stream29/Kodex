@@ -5,6 +5,7 @@ import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
+import io.github.stream29.kodex.app.faketest.FakeDaemonId
 import io.github.stream29.kodex.app.faketest.withFakeBackendServices
 import io.github.stream29.kodex.cli.rpc.RpcServices
 import io.github.stream29.kodex.openai.ContentItem
@@ -38,7 +39,9 @@ val cliAgentTargetingTest by testSuite(compartment = { TestCompartment.RealTime 
                 response = { awaitCancellation() },
             ) { backend ->
                 suspend fun newSession() = assertIs<SessionSpawnResult.Created>(
-                    backend.global.spawnSession(SessionSpawnRequest(root.toString())),
+                    backend.global.spawnSession(
+                        SessionSpawnRequest("", workingDirectory = root.toString(), environmentId = FakeDaemonId),
+                    ),
                 )
                 val parent = newSession()
                 val child = assertIs<SubagentSpawnResult.Created>(backend.runtime.spawnSubagent(SubagentSpawnRequest(

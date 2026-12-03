@@ -439,7 +439,7 @@ private class CommandApplicationFixture(
         return first.composer.state.value.revision
     }
     suspend fun openPersisted(): PersistedSessionViewModel =
-        application.openSession(backend.services.global.createSession(backend.root.toString()))
+        application.openSession(backend.services.global.createSession(backend.root.toString(), "test-daemon"))
 
     suspend fun readFirstUserMessage(agentId: AgentId): StableUserMessage = withTimeout(5.seconds) {
         while (true) {

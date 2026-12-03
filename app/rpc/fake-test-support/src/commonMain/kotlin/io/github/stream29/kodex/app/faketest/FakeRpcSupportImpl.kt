@@ -44,13 +44,12 @@ import io.github.stream29.kodex.cli.rpc.RpcSessionViews
 import io.github.stream29.kodex.cli.settings.KodexAuthSource
 import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
 import io.github.stream29.kodex.cli.settings.SessionTitleSettings
-import io.github.stream29.kodex.env.protocol.BuiltInLocalEnvironmentId
-import io.github.stream29.kodex.env.protocol.BuiltInLocalEnvironmentIdValue
+import io.github.stream29.kodex.env.protocol.ConnectionGeneration
+import io.github.stream29.kodex.env.protocol.EnvironmentCapabilities
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.env.protocol.OsPlatform
-import io.github.stream29.kodex.env.protocol.createBuiltInLocalEnvironmentDescriptor
 import io.github.stream29.kodex.mcp.contract.McpCatalogTool
 import io.github.stream29.kodex.mcp.contract.McpCodexImportCandidate
 import io.github.stream29.kodex.mcp.contract.McpManagedServerState
@@ -74,6 +73,9 @@ import io.github.stream29.kodex.rpc.contract.GlobalRpc
 import io.github.stream29.kodex.rpc.inmemory.withInMemoryRpc
 import io.github.stream29.kodex.rpc.local.BackendConnectionState
 import io.github.stream29.kodex.rpc.local.FrontendRpcConnection
+import io.github.stream29.kodex.rpc.models.AccessDeviceToken
+import io.github.stream29.kodex.rpc.models.AccessPasskey
+import io.github.stream29.kodex.rpc.models.AccessPasswordChangeResult
 import io.github.stream29.kodex.rpc.models.AgentSqlDiagnostic
 import io.github.stream29.kodex.rpc.models.AgentSqlError
 import io.github.stream29.kodex.rpc.models.AgentSqlQueryResult
@@ -82,7 +84,9 @@ import io.github.stream29.kodex.rpc.models.AgentStateValue
 import io.github.stream29.kodex.rpc.models.BackendChildDirectory
 import io.github.stream29.kodex.rpc.models.BackendSettings
 import io.github.stream29.kodex.rpc.models.CliFrontendSettings
+import io.github.stream29.kodex.rpc.models.ChangeAccessPassword
 import io.github.stream29.kodex.rpc.models.ContextPathQuery
+import io.github.stream29.kodex.rpc.models.CreateAccessDeviceToken
 import io.github.stream29.kodex.rpc.models.DirectoryListResult
 import io.github.stream29.kodex.rpc.models.DirectoryQuery
 import io.github.stream29.kodex.rpc.models.DirectoryQueryFailure
@@ -90,6 +94,7 @@ import io.github.stream29.kodex.rpc.models.DirectoryValidationResult
 import io.github.stream29.kodex.rpc.models.FrontendErrorAdmission
 import io.github.stream29.kodex.rpc.models.GeneratedImagePayload
 import io.github.stream29.kodex.rpc.models.ImageGenToolArguments
+import io.github.stream29.kodex.rpc.models.IssuedAccessDeviceToken
 import io.github.stream29.kodex.rpc.models.OAuthLoginEvent
 import io.github.stream29.kodex.rpc.models.OAuthTarget
 import io.github.stream29.kodex.rpc.models.SessionSpawnRejection
@@ -192,7 +197,7 @@ private class FakeAgent(
     val invocationId: String,
     val storage: InMemoryKodexAgentStorage,
     val createdAt: Instant,
-    val environmentId: String = BuiltInLocalEnvironmentIdValue,
+    val environmentId: String,
 ) {
     val turnMutex = Mutex()
     var archived: Boolean = false
@@ -230,7 +235,10 @@ public actual class FakeBackendServices internal constructor(
     private val usageFlow = MutableStateFlow<SettingsAccountUsageState>(SettingsAccountUsageState.Unavailable)
     private val mcpFlow = MutableStateFlow<List<McpManagedServerState>>(emptyList())
     private val environmentsFlow = MutableStateFlow(
-        listOf(createBuiltInLocalEnvironmentDescriptor(OsPlatform.Linux, "localhost")),
+        listOf(EnvironmentDescriptor(
+            EnvironmentId(FakeDaemonId), "Fixture daemon", OsPlatform.Linux, "fixture",
+            EnvironmentCapabilities(), EnvironmentStatus.Online, ConnectionGeneration(1),
+        )),
     )
     private val groupsNonce = MutableStateFlow(1L)
     private val perGroupNonces = linkedMapOf<FakeSessionGroupKey, MutableStateFlow<Long>>()
@@ -244,9 +252,6 @@ public actual class FakeBackendServices internal constructor(
     }
 
     public actual fun upsertEnvironment(descriptor: EnvironmentDescriptor) {
-        check(descriptor.environmentId != BuiltInLocalEnvironmentId) {
-            "Built-in 'local' environment cannot be overwritten."
-        }
         environmentsFlow.update { current ->
             val withoutTarget = current.filterNot { it.environmentId == descriptor.environmentId }
             withoutTarget + descriptor
@@ -257,7 +262,7 @@ public actual class FakeBackendServices internal constructor(
         perGroupNonces.getOrPut(key) { MutableStateFlow(0L) }
 
     private fun bumpGroupLocked(environmentId: String, cwd: String?) {
-        val normEnv = environmentId.trim().ifEmpty { BuiltInLocalEnvironmentIdValue }
+        val normEnv = environmentId.trim()
         groupNonceStateLocked(FakeSessionGroupKey(normEnv, cwd)).update { it + 1L }
         groupsNonce.update { it + 1L }
     }
@@ -268,7 +273,7 @@ public actual class FakeBackendServices internal constructor(
         events: Map<Int, IndexCommit>,
         environmentId: String,
     ): AgentId = mutex.withLock {
-        val normEnv = environmentId.trim().ifEmpty { BuiltInLocalEnvironmentIdValue }
+        val normEnv = environmentId.trim()
         val id = AgentId(nextAgentId++)
         val storage = InMemoryKodexAgentStorage.empty(id)
         val now = Clock.System.now()
@@ -311,9 +316,9 @@ public actual class FakeBackendServices internal constructor(
 
     private suspend fun createRootLocked(
         settings: KodexAgentSettings,
-        environmentId: String = BuiltInLocalEnvironmentIdValue,
+        environmentId: String,
     ): FakeAgent {
-        val normEnv = environmentId.trim().ifEmpty { BuiltInLocalEnvironmentIdValue }
+        val normEnv = environmentId.trim()
         val id = AgentId(nextAgentId++)
         val resolvedName = settings.name.ifBlank { "Session $id" }
         val storage = InMemoryKodexAgentStorage(settings.copy(name = resolvedName), id)
@@ -390,7 +395,19 @@ public actual class FakeBackendServices internal constructor(
     }
 
     private inner class FakeGlobalRpc : GlobalRpc {
+        override suspend fun listDeviceTokens(): List<AccessDeviceToken> = emptyList()
+        override suspend fun createDeviceToken(request: CreateAccessDeviceToken): IssuedAccessDeviceToken =
+            error("No cloud token store in this fixture.")
+        override suspend fun revokeDeviceToken(id: String): Boolean = false
+        override suspend fun listPasskeys(): List<AccessPasskey> = emptyList()
+        override suspend fun deletePasskey(id: String): Boolean = false
+        override suspend fun changeAccessPassword(request: ChangeAccessPassword): AccessPasswordChangeResult =
+            AccessPasswordChangeResult.Uninitialized
+        override suspend fun logoutAllBrowserSessions() = Unit
+
         override suspend fun validateDirectory(query: DirectoryQuery): DirectoryValidationResult {
+            val envId = query.environmentId ?: return DirectoryValidationResult.Failure(DirectoryQueryFailure.EnvironmentRequired)
+            directoryFailure(envId)?.let { return DirectoryValidationResult.Failure(it) }
             val raw = query.path.trim()
             if (raw.isEmpty()) return DirectoryValidationResult.Failure(DirectoryQueryFailure.InvalidPath)
             val resolved = resolvePath(raw, query.launchBaseDirectory)
@@ -402,6 +419,8 @@ public actual class FakeBackendServices internal constructor(
         }
 
         override suspend fun listDirectories(query: DirectoryQuery): DirectoryListResult {
+            val envId = query.environmentId ?: return DirectoryListResult.Failure(DirectoryQueryFailure.EnvironmentRequired)
+            directoryFailure(envId)?.let { return DirectoryListResult.Failure(it) }
             val resolved = resolvePath(query.path.trim(), query.launchBaseDirectory)
                 ?: return DirectoryListResult.Failure(DirectoryQueryFailure.InvalidPath)
             val meta = SystemCoroutineFileSystem.metadataOrNull(resolved)
@@ -459,9 +478,6 @@ public actual class FakeBackendServices internal constructor(
         override suspend fun getEnvironments(): List<EnvironmentDescriptor> = environmentsFlow.value
         override fun getEnvironmentsFlow(): Flow<List<EnvironmentDescriptor>> = environmentsFlow.asStateFlow()
         override suspend fun revokeEnvironment(environmentId: EnvironmentId): Boolean {
-            if (environmentId == BuiltInLocalEnvironmentId || environmentId.value.trim() == BuiltInLocalEnvironmentIdValue) {
-                return false
-            }
             var changed = false
             environmentsFlow.update { current ->
                 current.map { desc ->
@@ -477,7 +493,7 @@ public actual class FakeBackendServices internal constructor(
         }
 
         override suspend fun getSessionEnvironmentId(rootAgentId: AgentId): String =
-            requireRootAgent(rootAgentId).environmentId
+            requireAgent(rootAgentId).environmentId
 
         override suspend fun getSessionCatalog(includeArchived: Boolean): List<SessionCatalogEntry> {
             val roots = mutex.withLock {
@@ -510,7 +526,7 @@ public actual class FakeBackendServices internal constructor(
         }
 
         override fun getSessionGroupNonceFlow(cwd: String?, environmentId: String): Flow<Long> = flow {
-            val normEnv = environmentId.trim().ifEmpty { BuiltInLocalEnvironmentIdValue }
+            val normEnv = environmentId.trim()
             val state = mutex.withLock { groupNonceStateLocked(FakeSessionGroupKey(normEnv, cwd)) }
             state.collect { emit(it) }
         }
@@ -521,7 +537,7 @@ public actual class FakeBackendServices internal constructor(
             limit: Int?,
             environmentId: String,
         ): SessionGroupPage {
-            val normEnv = environmentId.trim().ifEmpty { BuiltInLocalEnvironmentIdValue }
+            val normEnv = environmentId.trim()
             val roots = mutex.withLock {
                 agents.values.filter {
                     it.agentId == it.rootAgentId &&
@@ -544,6 +560,7 @@ public actual class FakeBackendServices internal constructor(
             mutex.withLock { agents[agentId]?.let { it.agentId == it.rootAgentId } == true }
 
         override suspend fun createSession(cwd: String, environmentId: String): AgentId = mutex.withLock {
+            require(directoryFailure(environmentId) == null) { "Fixture environment '$environmentId' is unavailable." }
             val defaults = backendSettings.value.newSession
             val settings = KodexAgentSettings(
                 model = defaults.model,
@@ -557,13 +574,24 @@ public actual class FakeBackendServices internal constructor(
 
         override suspend fun spawnSession(request: SessionSpawnRequest): SessionSpawnResult = mutex.withLock {
             val source = request.source
-            if (source != null) {
-                val owner = agents[source.agentId]
+            val owner = source?.let {
+                val owner = agents[it.agentId]
                 if (owner == null || owner.invocationId != source.invocationId) {
                     return@withLock SessionSpawnResult.Rejected(SessionSpawnRejection.InvalidSource)
                 }
+                owner
             }
-            val dir = request.workingDirectory ?: request.launchDirectory
+            val targetEnv = request.environmentId ?: owner?.environmentId
+                ?: return@withLock SessionSpawnResult.Rejected(SessionSpawnRejection.EnvironmentRequired)
+            when (directoryFailure(targetEnv)) {
+                DirectoryQueryFailure.UnknownEnvironment -> return@withLock SessionSpawnResult.Rejected(SessionSpawnRejection.UnknownEnvironment)
+                DirectoryQueryFailure.EnvironmentOffline -> return@withLock SessionSpawnResult.Rejected(SessionSpawnRejection.EnvironmentOffline)
+                DirectoryQueryFailure.EnvironmentRevoked -> return@withLock SessionSpawnResult.Rejected(SessionSpawnRejection.EnvironmentRevoked)
+                else -> Unit
+            }
+            val dir = request.workingDirectory
+                ?: owner?.takeIf { it.environmentId == targetEnv }?.storage?.getSettingsAtOrNull(Int.MAX_VALUE)?.cwd
+                ?: home?.toString() ?: "~"
             val defaults = backendSettings.value.newSession
             val settings = KodexAgentSettings(
                 model = request.model ?: defaults.model,
@@ -572,7 +600,6 @@ public actual class FakeBackendServices internal constructor(
                 requestUserInputMode = request.requestUserInputMode ?: defaults.requestUserInputMode,
                 cwd = dir,
             )
-            val targetEnv = request.environmentId?.trim()?.takeIf(String::isNotEmpty) ?: BuiltInLocalEnvironmentIdValue
             val created = createRootLocked(settings, targetEnv)
             SessionSpawnResult.Created(created.rootAgentId, created.invocationId)
         }
@@ -737,7 +764,7 @@ public actual class FakeBackendServices internal constructor(
                 )
                 val storage = InMemoryKodexAgentStorage(settings, childId)
                 storage.commit(listOf(StableUserMessage(listOf(ContentItem.InputText(request.message)))))
-                val created = FakeAgent(childId, parent.rootAgentId, parent.agentId, "inv-${childId.value}", storage, Clock.System.now())
+                val created = FakeAgent(childId, parent.rootAgentId, parent.agentId, "inv-${childId.value}", storage, Clock.System.now(), parent.environmentId)
                 created.state.value = AgentStateValue.UserMessage
                 agents[childId] = created
                 created
@@ -1003,6 +1030,15 @@ public actual class FakeBackendServices internal constructor(
         }
     }
 
+    private fun directoryFailure(environmentId: String): DirectoryQueryFailure? = when (
+        environmentsFlow.value.firstOrNull { it.environmentId.value == environmentId }?.status
+    ) {
+        null -> DirectoryQueryFailure.UnknownEnvironment
+        EnvironmentStatus.Online -> null
+        EnvironmentStatus.Offline -> DirectoryQueryFailure.EnvironmentOffline
+        EnvironmentStatus.Revoked -> DirectoryQueryFailure.EnvironmentRevoked
+    }
+
     private suspend fun resolvePath(raw: String, launchBase: String): Path? {
         val candidate = when {
             raw == "~" -> home ?: return null
@@ -1053,7 +1089,7 @@ public actual class FakeRpcFrontendFixture internal constructor(
     internal lateinit var completion: Deferred<Unit>
 
     public actual suspend fun create(name: String): PersistedSessionViewModel {
-        val session = sessions.open(services.global.createSession(root.toString()))
+        val session = sessions.open(services.global.createSession(root.toString(), FakeDaemonId))
         session.rename(name)
         session.settings.first { it.name == name }
         return session

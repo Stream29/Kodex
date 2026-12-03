@@ -94,8 +94,8 @@ val applicationNewSessionTest by testSuite(compartment = { TestCompartment.RealT
             draft.settings.first { it.cwd == Fs.resolve(home).toString() }
         }
     }
-    test("selecting a sidebar group with remote environmentId prefills both environmentId and cwd then resets on submit") {
-        withRpcFrontend {
+    test("selecting a sidebar group prefills both environment and cwd, then resets to the last daemon's home") {
+        withRpcFrontend(additionalDaemons = listOf("remote-linux", "remote-mac")) {
             val pickedEnvs = mutableListOf<Pair<String, String>>()
             val noopBrowser = object : io.github.stream29.kodex.app.pathpicker.contract.DirectoryPickerBrowser {
                 override suspend fun validate(directory: String) = DirectoryPickerValidationResult.Success(directory)
@@ -141,8 +141,8 @@ val applicationNewSessionTest by testSuite(compartment = { TestCompartment.RealT
                 assertEquals("remote-linux", created.environmentId.value)
                 assertEquals(target, created.settings.value.cwd)
 
-                draft.environmentId.first { it == "local" }
-                draft.settings.first { it.cwd == root.toString() }
+                assertEquals("remote-linux", draft.environmentId.value)
+                draft.settings.first { it.cwd == "/home/remote-linux" }
 
                 // selectNewSessionInEnvironment resolves the remote environment's home directory!
                 vm.selectNewSessionInEnvironment("remote-mac")

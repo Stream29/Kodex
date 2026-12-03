@@ -29,6 +29,10 @@ public actual fun SettingsContent(
         }
         renderer.PreparePage(selectedPage)
         val fields = renderer.fields
+        val access = viewModel.access?.takeIf { selectedPage == SettingsPage.Access }
+        val accessPresentation = access?.let { remember(it) { AccessPagePresentation() } }
+        val tokenReveal = access?.tokenReveal?.collectAsState()?.value
+        if (access != null) DisposableEffect(access) { onDispose(access::dismissTokenReveal) }
         renderer.Frame(
             selectedPage, SettingsPage.entries.map { SettingsNavigationEntry(it, it.settingsLabel()) },
             viewModel::selectPage, onDismissRequest,
@@ -44,6 +48,9 @@ public actual fun SettingsContent(
                     AuthenticationSettingsPage(viewModel.global.authenticationSettings, fields.authentication, capabilities.providerLogin)
                     AccountUsageComponent(viewModel.global.accountUsage)
                 }
+                SettingsPage.Access -> if (access != null && accessPresentation != null) {
+                    AccessSettingsContent(access, renderer.access, accessPresentation, tokenReveal != null)
+                } else UiText("Access management is unavailable in this host.")
                 SettingsPage.Mcp -> McpSettingsPage(viewModel.global.mcpSettings, fields.preferences)
                 SettingsPage.Hooks -> {
                     UiText("Backend notifications")
@@ -75,6 +82,10 @@ public actual fun SettingsContent(
                     renderer.Modal(SettingsModalFrame.UsageReset, title, dismiss, content)
                 }
             }
+            SettingsPage.Access -> if (access != null && accessPresentation != null) {
+                renderer.Menus(SettingsFieldGroup.Access)
+                AccessDialogHost(access, renderer, accessPresentation, tokenReveal)
+            }
             SettingsPage.CurrentSession -> {
                 renderer.Menus(SettingsFieldGroup.Session)
                 SessionSettingsChildren(
@@ -100,6 +111,7 @@ public actual fun SettingsPage.settingsLabel(): String = when (this) {
     SettingsPage.Environments -> "Environments"
     SettingsPage.ContextSources -> "Context sources"
     SettingsPage.OpenAi -> "OpenAI"
+    SettingsPage.Access -> "Access / Security"
     SettingsPage.Mcp -> "MCP"
     SettingsPage.Hooks -> "Hooks"
     SettingsPage.CurrentSession -> "Current session"

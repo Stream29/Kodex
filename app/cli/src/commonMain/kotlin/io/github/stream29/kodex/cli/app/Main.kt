@@ -1,6 +1,5 @@
 package io.github.stream29.kodex.cli.app
 
-import dev.kauri.framework.openEmbeddedResource
 import io.github.oshai.kotlinlogging.DirectLoggerFactory
 import io.github.oshai.kotlinlogging.KotlinLoggingConfiguration
 import io.github.oshai.kotlinlogging.Level
@@ -49,13 +48,12 @@ private suspend fun runLeafCommand(
     ) {
         when (command) {
             is TuiCommand -> {
-                val config = resolveCloudBackendConfig(command.backend.resolve(), defaultHome = { home })
-                val cwd = preflightCloudBackendWorkingDirectory(config.backendUrl, config.token)
+                val config = resolveTuiCloudBackendConfig(command.backend.resolve(), home)
                 if (SystemCoroutineFileSystem.exists(home)) {
                     initializeTuiLogging(resolveCliLoggingHome(home)) { it == processId() }
                 }
                 withCloudRpcClient(config.backendUrl, config.token) { connection ->
-                    withFrontendApplication(connection, cwd) { application ->
+                    withFrontendApplication(connection, backendUrl = config.backendUrl) { application ->
                         runTuiApplication(application)
                     }
                 }
@@ -75,23 +73,7 @@ private suspend fun runLeafCommand(
                     is WebCommand -> command.backend.resolve()
                     is AppCommand -> command.backend.resolve()
                 }
-                val config = resolveCloudBackendConfig(target, defaultHome = { home })
-                val backendLabel = cloudBackendDisplayLabel(config.backendUrl)
-                installDesktopSignals()
-                withCloudDesktopFrontendHost(
-                    backendUrl = config.backendUrl,
-                    token = config.token,
-                    backendLabel = backendLabel,
-                    openResource = ::openEmbeddedResource,
-                    newSecret = ::newDesktopSecret,
-                ) { launchUrl ->
-                    result = runLocalWebFrontend(
-                        url = launchUrl,
-                        window = command is AppCommand,
-                        stopRequested = ::desktopStopSignalReceived,
-                        engine = resolvedEngine,
-                    )
-                }
+                result = runDesktopFrontendWithLogin(target, home, window = command is AppCommand, engine = resolvedEngine)
             }
             is ConfigLeafCommand -> {
                 result = executeCliConfigCommand(command, defaultHome = { home })

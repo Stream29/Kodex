@@ -142,7 +142,7 @@ public interface AgentViewModel :
     public val pendingSteer: StateFlow<List<AgentCommit.Steerable>>
     public val historyAction: StateFlow<AgentHistoryActionState>
     public val lifecycle: StateFlow<AgentLifecycleState>
-    /** Bound execution environment identifier for this Agent's root Session (defaults to `"local"`). */
+    /** Daemon binding of this Agent's root Session, or empty until loaded. */
     public val environmentId: StateFlow<String>
         get() = defaultAgentEnvironmentIdState()
     /** Live status snapshot for [environmentId] when present in the Backend's environment inventory. */

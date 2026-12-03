@@ -14,7 +14,9 @@ import com.jakewharton.mosaic.terminal.KeyboardEvent
 import com.jakewharton.mosaic.terminal.MouseEvent
 import com.jakewharton.mosaic.testing.TestMosaic
 import com.jakewharton.mosaic.testing.runMosaicTest
+import com.jakewharton.mosaic.ui.Column
 import com.jakewharton.mosaic.ui.Row
+import com.jakewharton.mosaic.ui.Text
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.cli.components.TuiPopupHost
 import io.github.stream29.kodex.env.protocol.EnvironmentCapabilities
@@ -22,7 +24,6 @@ import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.env.protocol.OsPlatform
-import io.github.stream29.kodex.env.protocol.createBuiltInLocalEnvironmentDescriptor
 import io.github.stream29.kodex.openai.ModelInfo
 import io.github.stream29.kodex.openai.ModelServiceTier
 import io.github.stream29.kodex.openai.OpenAiModelId
@@ -67,6 +68,31 @@ private fun configurationViewModel(settings: KodexAgentSettings): RuntimeConfigu
     }
 
 val newSessionStatusBarTest by testSuite {
+    test("the onboarding copy action sends the full UTF-8 command in OSC 52") {
+        val command = "kodex daemon register --env-id café"
+        var writes by mutableStateOf(emptyList<String>())
+        runMosaicTest {
+            val snapshot = setContentAndSnapshot {
+                Column {
+                    NewSessionDaemonOnboarding(command, columns = 75, onOpenSettings = null) {
+                        writes += terminalClipboardControlSequence(it)
+                    }
+                    if (writes.isNotEmpty()) Text("Copy callback delivered")
+                }
+            }
+            assertTrue(command in snapshot, snapshot)
+            val label = "[Copy registration command]"
+            val row = snapshot.lines().indexOfFirst { label in it }
+            assertTrue(row >= 0, snapshot)
+            val column = snapshot.lines()[row].indexOf(label) + 1
+            sendMouseEvent(MouseEvent(column, row, MouseEvent.Type.Press, MouseEvent.Button.Left))
+            awaitSnapshot()
+            sendMouseEvent(MouseEvent(column, row, MouseEvent.Type.Release))
+            awaitSnapshotContaining("Copy callback delivered")
+        }
+        assertEquals(listOf("\u001B]52;c;a29kZXggZGFlbW9uIHJlZ2lzdGVyIC0tZW52LWlkIGNhZsOp\u0007"), writes)
+    }
+
     test("requestUserInputModesUseExplicitLabels") {
         assertEquals("ask user", runtimeRequestUserInputModeLabel(RequestUserInputMode.AskUser))
         assertEquals("no question", runtimeRequestUserInputModeLabel(RequestUserInputMode.NoQuestion))
@@ -313,8 +339,11 @@ val newSessionStatusBarTest by testSuite {
         }
     }
 
-    test("environmentSelectorOpensMenuSelectsRemoteEnvironmentAndPreservesRowMeasurementParity") {
-        val localEnv = createBuiltInLocalEnvironmentDescriptor(OsPlatform.Linux, "cloud-box")
+    test("environment selector only offers online daemons and preserves row measurement parity") {
+        val linuxDaemon = EnvironmentDescriptor(
+            EnvironmentId("workstation"), "Workstation", OsPlatform.Linux, "workstation.lan",
+            EnvironmentCapabilities(), EnvironmentStatus.Online,
+        )
         val remoteMac = EnvironmentDescriptor(
             environmentId = EnvironmentId("macbook"),
             displayName = "MacBook Pro",
@@ -331,8 +360,9 @@ val newSessionStatusBarTest by testSuite {
             capabilities = EnvironmentCapabilities(),
             status = EnvironmentStatus.Offline,
         )
-        val environments = listOf(localEnv, remoteMac, remoteOffline)
-        var selectedEnvId by mutableStateOf("local")
+        val revoked = remoteOffline.copy(environmentId = EnvironmentId("retired"), displayName = "Retired daemon", status = EnvironmentStatus.Revoked)
+        val environments = listOf(linuxDaemon, remoteMac, remoteOffline, revoked)
+        var selectedEnvId by mutableStateOf("workstation")
         val selectedCalls = mutableListOf<String>()
 
         runMosaicTest {
@@ -367,7 +397,7 @@ val newSessionStatusBarTest by testSuite {
                     }
                 }
             }
-            val triggerText = "[env: local (cloud-box)]"
+            val triggerText = "[env: Workstation]"
             assertTrue(triggerText in initial, initial)
             val triggerRow = initial.lines().indexOfFirst { triggerText in it }
             assertTrue(triggerRow >= 0, initial)
@@ -377,7 +407,8 @@ val newSessionStatusBarTest by testSuite {
             awaitSnapshot()
             sendMouseEvent(MouseEvent(triggerCol, triggerRow, MouseEvent.Type.Release))
             val menu = awaitSnapshotContaining("MacBook Pro · macOS · mac.local · Online")
-            assertTrue("Xiaoxin Ubuntu · Linux · xiaoxin.lan · Offline" in menu, menu)
+            assertFalse("Xiaoxin Ubuntu" in menu, menu)
+            assertFalse("Retired daemon" in menu, menu)
 
             sendKeyEvent(KeyboardEvent(KeyboardEvent.Down))
             sendKeyEvent(KeyboardEvent(codepoint = 13))
@@ -388,7 +419,7 @@ val newSessionStatusBarTest by testSuite {
         assertEquals("macbook", selectedEnvId)
 
         // Verify newSessionStatusBarRows measurement parity across narrow and wide viewports & statuses
-        for (envId in listOf("local", "macbook", "xiaoxin")) {
+        for (envId in listOf("", "workstation", "macbook", "xiaoxin", "retired")) {
             for (columns in listOf(40, 60, 80, 120)) {
                 runMosaicTest {
                     val settings = testSettings(Path("/Users/stream/proj"))

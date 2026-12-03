@@ -12,6 +12,8 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentComm
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
 import io.github.stream29.kodex.cli.rpc.RpcServices
+import io.github.stream29.kodex.env.protocol.EnvironmentStatus
+import io.github.stream29.kodex.env.protocol.daemonRegistrationCommand
 import io.github.stream29.kodex.mcp.contract.McpAuthenticationState
 import io.github.stream29.kodex.mcp.contract.McpCatalogTool
 import io.github.stream29.kodex.mcp.contract.McpClientState
@@ -155,15 +157,18 @@ internal suspend fun dispatchCliWithToolRpc(
                 use(RpcServices(RestoringRpcClient(connection)))
             }
         },
-    executeTool: suspend (KodexToolLeafCommand, RpcServices) -> Int = { command, services ->
-        executeCliToolCommand(command, services, env = env)
-    },
+    executeTool: (suspend (KodexToolLeafCommand, RpcServices) -> Int)? = null,
     executeLeaf: suspend (
         command: KodexLeafCommand,
         invokeTool: suspend (KodexToolLeafCommand) -> Int,
     ) -> Int,
 ): Int {
-    var preopened: Pair<CliBackendTarget?, RpcServices>? = null
+    suspend fun executeWithBackend(command: KodexToolLeafCommand, services: RpcServices, backendUrl: String): Int =
+        executeTool?.invoke(command, services) ?: executeCliToolCommand(
+            command, services, env = env, writeStdout = { output(it, false) }, backendUrl = backendUrl,
+        )
+
+    var preopened: Triple<CliBackendTarget?, RpcServices, String>? = null
     return dispatchCli(
         arguments = arguments,
         output = output,
@@ -178,7 +183,7 @@ internal suspend fun dispatchCliWithToolRpc(
                     when (val resolution = resolveDynamicMcpDomains(services, serverName, mcpConnectTimeout)) {
                         is DynamicMcpResolution.Available -> {
                             enteredBlock = true
-                            preopened = target to services
+                            preopened = Triple(target, services, config.backendUrl)
                             try {
                                 block(resolution.domains)
                             } finally {
@@ -205,7 +210,7 @@ internal suspend fun dispatchCliWithToolRpc(
                 val target = toolLeaf.backend.resolve()
                 val current = preopened
                 if (current != null && current.first == target) {
-                    executeTool(toolLeaf, current.second)
+                    executeWithBackend(toolLeaf, current.second, current.third)
                 } else {
                     var entered = false
                     var exitCode: Int? = null
@@ -213,7 +218,7 @@ internal suspend fun dispatchCliWithToolRpc(
                         val config = resolveBackend(target)
                         openServices(config) { services ->
                             entered = true
-                            executeTool(toolLeaf, services).also { exitCode = it }
+                            executeWithBackend(toolLeaf, services, config.backendUrl).also { exitCode = it }
                         }
                     } catch (cancelled: CancellationException) {
                         throw cancelled
@@ -363,6 +368,7 @@ internal suspend fun executeCliToolCommand(
     },
     writeStdout: (String) -> Unit = ::println,
     now: () -> Instant = Clock.System::now,
+    backendUrl: String? = null,
 ): Int {
     when (command) {
         is TerminalListCommand -> {
@@ -479,7 +485,7 @@ internal suspend fun executeCliToolCommand(
                 ),
             )
         }
-        is SessionAgentOperation -> return executeSessionAgentOperation(command, services, writeStdout, now, env, readStdin)
+        is SessionAgentOperation -> return executeSessionAgentOperation(command, services, writeStdout, now, env, readStdin, backendUrl)
         is AgentSqlCommand -> return executeAgentSql(command, services, readStdin, writeStdout)
         is SearchCommand -> {
             val agentId = resolveTargetAgentId(command.agent, env)
@@ -579,7 +585,7 @@ private class OperationRejected(val code: String, val diagnostic: String) : Exce
 
 private suspend fun executeSessionAgentOperation(
     command: SessionAgentOperation, services: RpcServices, write: (String) -> Unit, now: () -> Instant,
-    env: (String) -> String?, readStdin: () -> String,
+    env: (String) -> String?, readStdin: () -> String, backendUrl: String?,
 ): Int {
     var agentId = (command as? ExplicitAgentOperation)?.agentId ?: (command as? AgentCompleteCommand)?.agentId
     var rootAgentId = (command as? ExplicitSessionOperation)?.rootAgentId
@@ -654,6 +660,12 @@ private suspend fun executeSessionAgentOperation(
                             OperationRejected("invalid_configuration", "The child's name or model configuration is invalid.")
                         SubagentSpawnRejection.InvalidMessage ->
                             OperationRejected("invalid_message", "A nonblank task is required.")
+                        SubagentSpawnRejection.UnknownEnvironment ->
+                            OperationRejected("unknown_environment", "The calling Agent's daemon is not registered.")
+                        SubagentSpawnRejection.EnvironmentOffline ->
+                            OperationRejected("environment_offline", "The calling Agent's daemon is offline.")
+                        SubagentSpawnRejection.EnvironmentRevoked ->
+                            OperationRejected("environment_revoked", "The calling Agent's daemon has been revoked.")
                     }
                     is SubagentSpawnResult.Partial -> {
                         rootAgentId = reply.rootAgentId
@@ -670,22 +682,38 @@ private suspend fun executeSessionAgentOperation(
             is SessionSpawnCommand -> {
                 val message = command.message?.readText(readStdin)
                 val source = readInvocationSource(env)
-                val launch = SystemCoroutineFileSystem.resolve(Path("."))
-                val targetEnvId = command.envId?.trim()
-                val overrideDir = command.cwd?.let { raw ->
-                    require('\u0000' !in raw)
-                    if (targetEnvId != null || raw == "~" || raw.startsWith("~/") || raw.startsWith("~\\")) {
-                        raw
-                    } else {
-                        val path = Path(raw)
-                        (if (path.isAbsolute) path else Path(launch, raw)).toString()
+                val overrideDir = command.cwd?.also { require('\u0000' !in it) }
+                // Source inheritance is resolved and verified by the backend, not by the
+                // operator-only environment inventory. Explicit targets also need no lookup here.
+                val targetEnvId = command.envId?.trim() ?: if (source != null) null else {
+                    phase = "select_environment"
+                    val online = services.global.getEnvironments()
+                        .filter { it.status == EnvironmentStatus.Online }
+                        .map { it.environmentId.value }
+                    when (online.size) {
+                        0 -> throw OperationRejected(
+                            "environment_required",
+                            "No Kodex daemons are online. Start an existing daemon or register one on the execution machine:\n" +
+                                daemonRegistrationCommand(backendUrl) + "\nThen start it with `kodex daemon run`.",
+                        )
+                        1 -> online.single()
+                        else -> throw OperationRejected(
+                            "environment_required",
+                            "Multiple Kodex daemons are online. Choose one with --env-id <id>: ${online.sorted().joinToString()}.",
+                        )
                     }
                 }
                 phase = "create"
                 mutationStarted = true
                 val response = services.global.spawnSession(SessionSpawnRequest(
-                    launch.toString(), overrideDir, source, command.model, command.reasoningEffort,
-                    command.serviceTier, command.requestUserInputMode, targetEnvId,
+                    launchDirectory = "",
+                    workingDirectory = overrideDir,
+                    source = source,
+                    model = command.model,
+                    reasoningEffort = command.reasoningEffort,
+                    serviceTier = command.serviceTier,
+                    requestUserInputMode = command.requestUserInputMode,
+                    environmentId = targetEnvId,
                 ))
                 val created = when (response) {
                     is SessionSpawnResult.Created -> response
@@ -693,6 +721,18 @@ private suspend fun executeSessionAgentOperation(
                         SessionSpawnRejection.InvalidSource -> throw OperationRejected("invalid_source", "The calling Agent is not live on the selected backend.")
                         SessionSpawnRejection.InvalidDirectory -> throw OperationRejected("invalid_directory", "The initial working directory is not a valid directory.")
                         SessionSpawnRejection.InvalidConfiguration -> throw OperationRejected("invalid_configuration", "The selected model does not support the requested configuration.")
+                        SessionSpawnRejection.EnvironmentRequired -> throw OperationRejected(
+                            "environment_required", "An online Kodex daemon is required. Specify one with --env-id <id>.",
+                        )
+                        SessionSpawnRejection.UnknownEnvironment -> throw OperationRejected(
+                            "unknown_environment", "The selected environment is not registered. Specify a registered daemon with --env-id <id>.",
+                        )
+                        SessionSpawnRejection.EnvironmentOffline -> throw OperationRejected(
+                            "environment_offline", "The selected daemon is offline. Start it or specify another online daemon with --env-id <id>.",
+                        )
+                        SessionSpawnRejection.EnvironmentRevoked -> throw OperationRejected(
+                            "environment_revoked", "The selected daemon has been revoked. Specify another online daemon with --env-id <id>.",
+                        )
                     }
                 }
                 rootAgentId = created.rootAgentId

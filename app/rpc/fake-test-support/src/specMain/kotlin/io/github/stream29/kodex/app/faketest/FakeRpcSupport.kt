@@ -13,7 +13,6 @@ import io.github.stream29.kodex.cli.newsession.DefaultNewSessionViewModelFactory
 import io.github.stream29.kodex.cli.rpc.RpcGlobalSettings
 import io.github.stream29.kodex.cli.rpc.RpcServices
 import io.github.stream29.kodex.cli.rpc.RpcSessionViews
-import io.github.stream29.kodex.env.protocol.BuiltInLocalEnvironmentIdValue
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.openai.ModelInfo
 import io.github.stream29.kodex.openai.OpenAiModelId
@@ -31,6 +30,8 @@ import kotlinx.io.files.Path
 import kotlinx.rpc.RpcServer
 import kotlin.coroutines.CoroutineContext
 
+public const val FakeDaemonId: String = "test-daemon"
+
 public expect class FakeBackendServices {
     public val global: GlobalRpc
     public val runtime: AgentRuntimeRpc
@@ -40,7 +41,7 @@ public expect class FakeBackendServices {
         cwd: Path,
         name: String,
         events: Map<Int, IndexCommit>,
-        environmentId: String = BuiltInLocalEnvironmentIdValue,
+        environmentId: String = FakeDaemonId,
     ): AgentId
 }
 

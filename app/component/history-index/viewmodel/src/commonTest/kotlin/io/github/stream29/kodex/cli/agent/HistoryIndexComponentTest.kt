@@ -120,11 +120,12 @@ val historyIndexComponentTest by testSuite(compartment = { TestCompartment.RealT
             val old = vm.awaitInitial(true)
             deps.timeline.values[2] = message("replaced")
             deps.cacheNonce!!.value = -75
-            val next = vm.awaitWindow { it.generation == -75L }
+            assertFalse(vm.checkOut(old.generation, 2))
+            // An overlapping initial scan can publish this nonce before its collector invalidates
+            // that revision. Wait for the action to accept the new window, not just its first emission.
+            val next = vm.awaitWindow { it.generation == -75L && vm.checkOut(it.generation, 2) }
             assertEquals(listOf(2), next.indexes)
             assertEquals("replaced", assertNotNull(next.entryAtOrNull(2)).summary)
-            assertFalse(vm.checkOut(old.generation, 2))
-            assertTrue(vm.checkOut(next.generation, 2))
             assertEquals(listOf(2), deps.scrolled)
         }
     }

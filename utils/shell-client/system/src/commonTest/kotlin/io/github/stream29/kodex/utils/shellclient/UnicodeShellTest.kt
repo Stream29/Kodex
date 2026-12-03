@@ -49,7 +49,7 @@ val unicodeShellTest by testSuite(
     compartment = { TestCompartment.RealTime },
 ) {
     testFixture { unicodeShellTestRoot() } closeWith { deleteUnicodeShellTestRoot(this) } asParameterForEach {
-        test("preserves Unicode commands and working directories for pipes and PTYs") { root ->
+        test("preserves Unicode commands and working directories in supported execution modes") { root ->
             val workingDirectory = Path(root, "工作目录-Русский-日本語")
             val markerFileName = "结果-данные.bin"
             val marker = Path(workingDirectory, markerFileName)
@@ -57,7 +57,7 @@ val unicodeShellTest by testSuite(
             val expected = content.encodeToByteArray()
             SystemCoroutineFileSystem.createDirectories(workingDirectory)
 
-            for (tty in listOf(false, true)) {
+            for (tty in shellTestTtyModes) {
                 val probe = unicodeProbeProcessCommand(markerFileName, content)
                 val client = testShellClient()
                 try {

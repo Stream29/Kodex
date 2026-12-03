@@ -13,9 +13,9 @@ Give your coding agent this prompt:
 ## Command-line entry points
 
 - `kodex tui` opens the terminal interface.
-- `kodex web` opens the browser interface; `kodex app` opens the system WebView.
-- `kodex config login --backend-url <url> --token <token>` verifies `/rpc/v1` authentication (pass `--no-verify` to skip) and saves client credentials to `~/.kodex/client.yml` (`0600`); `kodex config status` shows effective configuration (`CLI flag > Env var > ~/.kodex/client.yml`) without printing tokens; `kodex config logout` removes `~/.kodex/client.yml`.
-- `kodex daemon register` saves local Client Agent settings to `~/.kodex/daemon.yml` (`0600`), and `kodex daemon run` connects the outbound local execution daemon to `kodex-cloud-backend`.
+- `kodex web` opens the browser interface; `kodex app` opens the system WebView. If credentials are missing or rejected, they open a local **Connect & Sign In** screen. Running `kodex` in a terminal offers sign-in before starting the TUI.
+- `kodex config login --backend-url <url>` uses browser approval or a hidden password prompt (`--password`) and saves the issued device token to `~/.kodex/client.yml` (`0600`). `--token` still accepts a preissued credential. `kodex config status` reports the effective configuration without printing tokens; `kodex config logout` removes the saved config.
+- `kodex daemon register --backend-url <url> --env-id <id> --name <name>` can authorize a new environment token the same way and save it to `~/.kodex/daemon.yml` (`0600`). `kodex daemon run` connects the outbound local execution daemon to `kodex-cloud-backend`.
 - `kodex --help` shows the command tree.
 
 The next release changes the terminal entry point: update scripts and aliases from
@@ -25,10 +25,12 @@ The next release changes the terminal entry point: update scripts and aliases fr
 ### Sessions and Agents
 
 These commands connect to an already-running backend; they do not start or switch it.
+To create a session, connect a `kodex daemon` from the intended execution machine,
+even if that machine also hosts the backend. See [daemon registration](app/cloud-backend/README.md#4-issuing--revoking-tokens-and-environments).
 
 ```sh
 kodex session list --include-archived
-kodex session spawn --cwd ./project
+kodex session spawn --env-id workstation --cwd '~/project'
 printf '%s\n' 'Run the test suite' | kodex agent submit --agent 12 --stdin
 kodex agent status --agent 12
 kodex agent fork --agent 12
@@ -38,7 +40,10 @@ kodex agent fork --agent 12
 `root_agent_id` for Agent commands and the `session_id` for Session management.
 `submit` and `resume` return when the backend accepts the work, not when it
 finishes. Inside an Agent shell, `spawn` inherits the calling Session's model
-configuration and working directory; explicit options override those values.
+configuration and, if the execution environment is unchanged, its working directory.
+Outside an Agent shell, `spawn` automatically selects a sole online daemon, or
+requires `--env-id` when more than one is online. Without `--cwd`, a new standalone
+session starts in the selected daemon's home, not the CLI or backend directory.
 
 `agent fork` copies the explicitly selected root or child Agent's current effective
 history into a new independent Session. The JSON result contains the new

@@ -16,7 +16,6 @@ import io.github.stream29.kodex.app.agent.contract.ComposerViewModel
 import io.github.stream29.kodex.cli.agent.createComposerViewModel
 import io.github.stream29.kodex.cli.newsession.NewSessionDraftPort
 import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
-import io.github.stream29.kodex.env.protocol.BuiltInLocalEnvironmentIdValue
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.openai.ContentItem
@@ -34,8 +33,12 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 
 public actual class RpcSessionDraft actual constructor(
@@ -45,11 +48,18 @@ public actual class RpcSessionDraft actual constructor(
     ownerScope: CoroutineScope,
     initialEnvironmentId: String,
 ) : NewSessionDraftPort {
-    private val normalizedInitialEnvironmentId: String =
-        initialEnvironmentId.trim().ifEmpty { BuiltInLocalEnvironmentIdValue }
+    private val preferredEnvironmentId = initialEnvironmentId.trim()
+    private val seedEnvironmentId = chooseEnvironment(global.environments.value.onlineIds(), preferredEnvironmentId)
     private val submission = Mutex()
-    private data class DraftLocation(val environmentId: String, val path: String, val revision: Long)
-    private val location = MutableStateFlow(DraftLocation(normalizedInitialEnvironmentId, initialWorkingDirectory, 0))
+    private data class DraftLocation(
+        val environmentId: String,
+        val path: String,
+        val revision: Long,
+        val lastEnvironmentId: String,
+    )
+    private val location = MutableStateFlow(
+        DraftLocation(seedEnvironmentId, defaultPath(seedEnvironmentId), 0, seedEnvironmentId.ifEmpty { preferredEnvironmentId }),
+    )
     private val owner = SupervisorJob(requireNotNull(ownerScope.coroutineContext[Job]) {
         "A draft requires an explicit coroutine owner."
     })
@@ -58,7 +68,7 @@ public actual class RpcSessionDraft actual constructor(
     actual override val environments: StateFlow<List<EnvironmentDescriptor>> = global.environments
     actual override val settings: StateFlow<KodexAgentSettings> =
         combine(global.settings.projectState { it.newSession }, location) { defaults, loc -> project(defaults, loc.path) }
-            .stateIn(composerScope, SharingStarted.Eagerly, project(global.settings.value.newSession, initialWorkingDirectory))
+            .stateIn(composerScope, SharingStarted.Eagerly, project(global.settings.value.newSession, location.value.path))
 
     private fun project(defaults: KodexNewSessionSettings, cwd: String): KodexAgentSettings =
         KodexAgentSettings(
@@ -91,6 +101,33 @@ public actual class RpcSessionDraft actual constructor(
 
     init {
         owner.invokeOnCompletion { close() }
+        composerScope.launch {
+            environments.map { it.onlineIds() }.distinctUntilChanged().collectLatest { online ->
+                resolveHome(reconcileEnvironment(online))
+            }
+        }
+    }
+
+    private fun reconcileEnvironment(online: List<String>): DraftLocation {
+        while (true) {
+            val before = location.value
+            val target = chooseEnvironment(online, before.lastEnvironmentId)
+            if (target == before.environmentId) return before
+            val next = before.next(target, defaultPath(target))
+            if (location.compareAndSet(before, next)) return next
+        }
+    }
+
+    private fun defaultPath(environmentId: String): String = when {
+        environmentId.isEmpty() -> ""
+        environmentId == seedEnvironmentId && initialWorkingDirectory.isNotBlank() &&
+            (preferredEnvironmentId.isBlank() || environmentId == preferredEnvironmentId) -> initialWorkingDirectory
+        else -> "~"
+    }
+
+    private fun DraftLocation.next(environmentId: String, path: String): DraftLocation {
+        check(revision < Long.MAX_VALUE) { "Working directory revisions exhausted." }
+        return DraftLocation(environmentId, path, revision + 1, environmentId.ifEmpty { lastEnvironmentId })
     }
 
     private fun checkOpen() {
@@ -112,59 +149,42 @@ public actual class RpcSessionDraft actual constructor(
 
     actual override fun updateWorkingDirectory(path: String) {
         checkOpen()
-        location.update {
-            check(it.revision < Long.MAX_VALUE) { "Working directory revisions exhausted." }
-            DraftLocation(it.environmentId, path, it.revision + 1)
-        }
+        location.update { it.next(it.environmentId, path) }
     }
 
     actual override fun updateEnvironmentAndDirectory(environmentId: String, path: String) {
         checkOpen()
-        val normalized = environmentId.trim().ifEmpty { BuiltInLocalEnvironmentIdValue }
-        location.update {
-            check(it.revision < Long.MAX_VALUE) { "Working directory revisions exhausted." }
-            DraftLocation(normalized, path, it.revision + 1)
-        }
+        val normalized = environmentId.trim()
+        if (normalized !in environments.value.onlineIds()) return
+        location.update { it.next(normalized, path) }
     }
 
     actual override suspend fun selectEnvironment(environmentId: String) {
         checkOpen()
-        val normalized = environmentId.trim().ifEmpty { BuiltInLocalEnvironmentIdValue }
-        if (environments.value.any { it.environmentId.value == normalized && it.status == EnvironmentStatus.Revoked }) {
-            return
-        }
-        if (location.value.environmentId == normalized) return
-        if (normalized == normalizedInitialEnvironmentId && normalized == BuiltInLocalEnvironmentIdValue) {
-            location.update {
-                check(it.revision < Long.MAX_VALUE) { "Working directory revisions exhausted." }
-                DraftLocation(normalized, initialWorkingDirectory, it.revision + 1)
-            }
-            return
-        }
-        var pendingLocation: DraftLocation? = null
-        location.update {
-            check(it.revision < Long.MAX_VALUE) { "Working directory revisions exhausted." }
-            DraftLocation(normalized, "~", it.revision + 1).also { next -> pendingLocation = next }
-        }
-        val expected = requireNotNull(pendingLocation)
-        val launchBase = if (normalized == BuiltInLocalEnvironmentIdValue) initialWorkingDirectory else ""
+        val normalized = environmentId.trim()
+        if (normalized !in environments.value.onlineIds()) return
+        val current = location.value
+        if (current.environmentId == normalized) return
+        val next = current.next(normalized, "~")
+        if (location.compareAndSet(current, next)) resolveHome(next)
+    }
+
+    private suspend fun resolveHome(expected: DraftLocation) {
+        if (expected.environmentId.isBlank() || expected.path != "~") return
         val validated = try {
             views.services.global.validateDirectory(
-                DirectoryQuery(path = "~", launchBaseDirectory = launchBase, environmentId = normalized),
+                DirectoryQuery(path = "~", launchBaseDirectory = "", environmentId = expected.environmentId),
             )
         } catch (cancelled: CancellationException) {
             throw cancelled
-        } catch (_: Throwable) {
+        } catch (_: Exception) {
             null
         }
         if (validated is DirectoryValidationResult.Directory && validated.path.isNotBlank() && '\u0000' !in validated.path) {
             if (!closed && owner.isActive) {
                 location.update { current ->
-                    if (current != expected) current
-                    else {
-                        check(current.revision < Long.MAX_VALUE) { "Working directory revisions exhausted." }
-                        DraftLocation(normalized, validated.path, current.revision + 1)
-                    }
+                    // A successful home lookup is not a user edit; submission may already hold this revision.
+                    if (current != expected) current else current.copy(path = validated.path)
                 }
             }
         }
@@ -182,6 +202,9 @@ public actual class RpcSessionDraft actual constructor(
                 captured.revision != expectedRevision || captured.text.length == 0
             ) return null
             val capturedLocation = location.value
+            if (capturedLocation.environmentId !in environments.value.onlineIds() || capturedLocation.path.isBlank()) {
+                return null
+            }
             val index = views.services.global.createSession(capturedLocation.path, capturedLocation.environmentId)
             checkOpen()
             val persisted = open(index)
@@ -192,11 +215,12 @@ public actual class RpcSessionDraft actual constructor(
             currentCoroutineContext().ensureActive()
             checkOpen()
             composer.clear(captured.revision)
-            // Compare revisions as well as paths/environments: A -> B -> A is still a later edit.
-            location.compareAndSet(
-                capturedLocation,
-                DraftLocation(normalizedInitialEnvironmentId, initialWorkingDirectory, capturedLocation.revision),
-            )
+            // Compare revisions: A -> B -> A is still a later user edit.
+            val current = location.value
+            if (current.revision == capturedLocation.revision) {
+                val next = current.next(current.environmentId, defaultPath(current.environmentId))
+                if (location.compareAndSet(current, next)) composerScope.launch { resolveHome(next) }
+            }
             return persisted
         } finally {
             submission.unlock()
@@ -209,3 +233,9 @@ public actual class RpcSessionDraft actual constructor(
         composerScope.cancel()
     }
 }
+
+private fun List<EnvironmentDescriptor>.onlineIds(): List<String> =
+    filter { it.status == EnvironmentStatus.Online }.map { it.environmentId.value }
+
+private fun chooseEnvironment(online: List<String>, preferred: String): String =
+    preferred.takeIf { it in online } ?: online.firstOrNull().orEmpty()

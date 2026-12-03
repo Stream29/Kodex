@@ -39,7 +39,7 @@ val sessionViewportTest by testSuite {
                                 draft, 24, 3, NewLineKey.ShiftEnter,
                                 { width -> newSessionStatusBarRows(width, draft.settings.value) },
                                 {},
-                                { width ->
+                                statusBar = { width ->
                                     NewSessionStatusBar(
                                         width, draft.settings.value, draft.runtimeConfiguration, currentDropdowns,
                                         { directoryClicks++ }, { settingsClicks++ },

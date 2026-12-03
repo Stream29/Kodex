@@ -30,7 +30,8 @@ val agentPageBindingTest by testSuite(compartment = { TestCompartment.RealTime }
         frontend(response = { awaitCancellation() }) {
             SystemCoroutineFileSystem.createDirectories(home)
             val spawned = services.global.spawnSession(SessionSpawnRequest(
-                home.toString(), requestUserInputMode = RequestUserInputMode.AskUser,
+                launchDirectory = "", workingDirectory = home.toString(), environmentId = "test-daemon",
+                requestUserInputMode = RequestUserInputMode.AskUser,
             ))
             val root = assertIs<SessionSpawnResult.Created>(spawned, spawned.toString())
             val rootView = application.openSession(root.rootAgentId)

@@ -17,7 +17,6 @@ import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.env.protocol.OsPlatform
-import io.github.stream29.kodex.env.protocol.createBuiltInLocalEnvironmentDescriptor
 import io.github.stream29.kodex.openai.*
 import io.github.stream29.kodex.rpc.client.RestoringRpcClient
 import io.github.stream29.kodex.rpc.contract.AgentRuntimeRpc
@@ -444,16 +443,15 @@ val draftAndSettingsBoundaryTest by testSuite(compartment = { TestCompartment.Re
                 capabilities = EnvironmentCapabilities(),
                 status = EnvironmentStatus.Offline,
             )
-            val envsFlow = MutableStateFlow(
-                listOf(createBuiltInLocalEnvironmentDescriptor(OsPlatform.Linux, "localhost"), remoteMac, remoteOffline),
-            )
+            val envsFlow = MutableStateFlow(listOf(remoteOffline))
+            val groupsNonce = MutableStateFlow(0L)
             val validateQueries = mutableListOf<DirectoryQuery>()
             val createdEnvs = mutableMapOf<AgentId, Pair<String, String>>()
             val customGlobal = object : GlobalRpc by services.global {
                 override suspend fun getEnvironments(): List<EnvironmentDescriptor> = envsFlow.value
                 override fun getEnvironmentsFlow(): Flow<List<EnvironmentDescriptor>> = envsFlow.asStateFlow()
+                override fun getSessionGroupsNonceFlow(): Flow<Long> = groupsNonce.asStateFlow()
                 override suspend fun revokeEnvironment(environmentId: EnvironmentId): Boolean {
-                    if (environmentId.value == "local") return false
                     envsFlow.update { list ->
                         list.map { if (it.environmentId == environmentId) it.copy(status = EnvironmentStatus.Revoked) else it }
                     }
@@ -468,7 +466,7 @@ val draftAndSettingsBoundaryTest by testSuite(compartment = { TestCompartment.Re
                     }
                 }
                 override suspend fun createSession(cwd: String, environmentId: String): AgentId =
-                    services.global.createSession(home.toString(), "local").also { id ->
+                    services.global.createSession(home.toString(), "test-daemon").also { id ->
                         createdEnvs[id] = cwd to environmentId
                     }
                 override suspend fun getSessionEnvironmentId(rootAgentId: AgentId): String =
@@ -484,32 +482,28 @@ val draftAndSettingsBoundaryTest by testSuite(compartment = { TestCompartment.Re
                     this, customServices, customSettings.models, {}, environments = customSettings.environments,
                 )
                 val factory = DefaultNewSessionViewModelFactory(customViews, customViews, customSettings, this)
-                val vm = factory.create(NewSessionViewModelArguments(home.toString()))
+                val vm = factory.create(NewSessionViewModelArguments(backendUrl = "https://kodex.example"))
                 val editor = RpcGlobalEditor(customSettings, customServices.global, this, home.toString())
                 try {
-                    assertEquals(3, vm.environments.value.size)
-
-                    // 1. Selecting online remote resolves "~" via validateDirectory(launchBaseDirectory = "")
-                    vm.selectEnvironment("remote-mac")
-                    assertEquals("remote-mac", vm.environmentId.value)
-                    assertEquals(DirectoryQuery("~", "", "remote-mac"), validateQueries.last())
-                    vm.settings.first { it.cwd == "/Users/alice" }
-
-                    // 2. Selecting offline remote falls back safely to "~"
-                    vm.selectEnvironment("remote-offline")
-                    assertEquals("remote-offline", vm.environmentId.value)
-                    assertEquals(DirectoryQuery("~", "", "remote-offline"), validateQueries.last())
-                    assertEquals("~", vm.settings.value.cwd)
-
-                    // 3. Switching back to local restores initialWorkingDirectory (home)
-                    vm.selectEnvironment("local")
-                    assertEquals("local", vm.environmentId.value)
-                    vm.settings.first { it.cwd == home.toString() }
-
-                    // 4. Switch to remote-mac again, submit, and verify persisted AgentViewModel tracks live EnvironmentDescriptor!
-                    vm.selectEnvironment("remote-mac")
-                    vm.settings.first { it.cwd == "/Users/alice" }
+                    assertEquals("", vm.environmentId.value)
+                    assertTrue("https://kodex.example" in vm.daemonRegistrationCommand)
                     val rev = vm.composer.update("hello remote mac")
+                    assertNull(vm.submit(rev))
+                    assertEquals("hello remote mac", vm.composer.state.value.text)
+                    assertTrue(createdEnvs.isEmpty())
+                    assertTrue(validateQueries.isEmpty())
+
+                    // Connecting the first daemon selects it and queries its own home.
+                    envsFlow.value = listOf(remoteOffline, remoteMac)
+                    vm.environmentId.first { it == "remote-mac" }
+                    vm.settings.first { it.cwd == "/Users/alice" }
+                    assertEquals(DirectoryQuery("~", "", "remote-mac"), validateQueries.last())
+
+                    // Selecting an offline daemon cannot change the current target.
+                    vm.selectEnvironment("remote-offline")
+                    assertEquals("remote-mac", vm.environmentId.value)
+                    assertEquals(listOf(DirectoryQuery("~", "", "remote-mac")), validateQueries)
+
                     val session = assertNotNull(vm.submit(rev))
                     assertEquals("/Users/alice" to "remote-mac", createdEnvs[session.rootAgentId])
                     assertEquals("remote-mac", session.environmentId.value)
@@ -517,9 +511,19 @@ val draftAndSettingsBoundaryTest by testSuite(compartment = { TestCompartment.Re
                     assertEquals("remote-mac", agent.environmentId.value)
                     agent.environment.first { it?.status == EnvironmentStatus.Online }
 
-                    // 5. Revoking via RpcGlobalEditor.environmentSettings transitions live AgentViewModel.environment to Revoked!
                     editor.environmentSettings.revokeEnvironment(EnvironmentId("remote-mac"))
                     agent.environment.first { it?.status == EnvironmentStatus.Revoked }
+                    vm.environmentId.first { it.isEmpty() }
+
+                    // A tool can move the session to the same path on a different daemon.
+                    val cwdBefore = session.settings.value.cwd
+                    createdEnvs[session.rootAgentId] = "/Users/alice" to "remote-offline"
+                    groupsNonce.value++
+                    withTimeout(5.seconds) {
+                        session.environmentId.first { it == "remote-offline" }
+                        agent.environment.first { it?.environmentId == remoteOffline.environmentId }
+                    }
+                    assertEquals(cwdBefore, session.settings.value.cwd)
                 } finally {
                     editor.close()
                     vm.close()

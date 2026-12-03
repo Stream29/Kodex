@@ -3,12 +3,56 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <meta name="referrer" content="no-referrer">
+    <meta name="referrer" content="strict-origin">
     <title>Kodex Web</title>
     <meta http-equiv="Cache-Control" content="no-cache">
-    <style>html, body { margin: 0; width: 100%; height: 100%; overflow: hidden; }</style>
+    <link rel="stylesheet" href="./browser-auth.css">
 </head>
 <body>
-    <script type="module" src="kodex-web.js?v=0.10.0"></script>
+    <noscript>Kodex Web requires JavaScript.</noscript>
+    <main id="kodex-gate" hidden></main>
+    <div id="kodex-app" hidden data-module="./kodex-web.js?v=0.10.0"></div>
+
+    <template id="kodex-gate-template">
+        <section class="auth-card" aria-labelledby="auth-title">
+            <h1 id="auth-title">Sign in to Kodex</h1>
+            <p id="device-note" hidden>Sign in first, then review the device authorization request.</p>
+            <p id="auth-message" role="status"></p>
+            <form id="password-login" method="post" hidden>
+                <label>Username
+                    <input name="username" type="text" autocomplete="username webauthn" autocapitalize="none" spellcheck="false" required>
+                </label>
+                <label>Password
+                    <input name="password" type="password" autocomplete="current-password" required>
+                </label>
+                <button type="submit">Sign in</button>
+                <button id="passkey-login" type="button" hidden>Sign in with a passkey</button>
+            </form>
+            <form id="admin-setup" method="post" hidden>
+                <p>Use the one-time bootstrap code shown in the backend startup log.</p>
+                <label>Bootstrap code
+                    <input name="bootstrap_code" type="password" autocomplete="off" required>
+                </label>
+                <label>Username
+                    <input name="username" type="text" autocomplete="username" autocapitalize="none" spellcheck="false" required>
+                </label>
+                <label>New password
+                    <input name="password" type="password" autocomplete="new-password" minlength="12" maxlength="1024" required>
+                </label>
+                <button type="submit">Set up administrator</button>
+            </form>
+            <details id="token-fallback" hidden>
+                <summary>Use a device token</summary>
+                <form id="token-login" method="post">
+                    <label>Device token
+                        <input name="token" type="password" autocomplete="off" required>
+                    </label>
+                    <button type="submit">Sign in with device token</button>
+                </form>
+            </details>
+            <button id="auth-retry" type="button" hidden>Check session again</button>
+        </section>
+    </template>
+    <script type="module" src="./browser-auth.js"></script>
 </body>
 </html>

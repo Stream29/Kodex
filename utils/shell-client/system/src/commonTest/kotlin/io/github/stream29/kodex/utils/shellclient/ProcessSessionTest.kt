@@ -172,11 +172,11 @@ val processSessionTest by testSuite(
         }
     }
 
-    test("applies command environment variables to pipes and pseudoterminals") {
+    test("applies command environment variables in supported execution modes") {
         val client = testShellClient()
         try {
             environmentProbeProcessCommands.forEach { command ->
-                listOf(false, true).forEach { tty ->
+                shellTestTtyModes.forEach { tty ->
                     val session = client.startTestSession(
                         command = command,
                         tty = tty,
@@ -201,7 +201,19 @@ val processSessionTest by testSuite(
         }
     }
 
-    test("attaches a tty command to a pseudoterminal") {
+    if (!shellPtySupportedForTest) test("rejects a JVM PTY request instead of spawning a pipe") {
+        val client = testShellClient()
+        try {
+            val failure = assertFailsWith<ProcessException> {
+                client.startTestSession(ttyProbeProcessCommand, tty = true)
+            }
+            assertTrue("native daemon" in failure.message.orEmpty())
+        } finally {
+            client.close()
+        }
+    }
+
+    if (shellPtySupportedForTest) test("attaches a tty command to a pseudoterminal") {
         val client = testShellClient()
         val session = client.startTestSession(ttyProbeProcessCommand, tty = true)
         try {
@@ -222,7 +234,7 @@ val processSessionTest by testSuite(
         }
     }
 
-    test("accepts interactive input through a pseudoterminal") {
+    if (shellPtySupportedForTest) test("accepts interactive input through a pseudoterminal") {
         val client = testShellClient()
         val session = client.startTestSession(interactiveProcessCommand, tty = true)
         try {
@@ -245,7 +257,7 @@ val processSessionTest by testSuite(
         }
     }
 
-    test("closing a pseudoterminal session completes its lifecycle") {
+    if (shellPtySupportedForTest) test("closing a pseudoterminal session completes its lifecycle") {
         val client = testShellClient()
         val session = client.startTestSession(delayedProcessCommand, tty = true)
         try {

@@ -9,18 +9,23 @@ public actual fun createSettingsViewModel(
     global: GlobalSettingsViewModel,
     session: SessionSettingsViewModel,
     newSession: NewSessionSettingsViewModel,
-): SettingsViewModel = SettingsViewModelImpl(initialPage, global, session, newSession)
+    access: AccessSettingsViewModel?,
+): SettingsViewModel = SettingsViewModelImpl(initialPage, global, session, newSession, access)
 
 private class SettingsViewModelImpl(
     initialPage: SettingsPage,
     override val global: GlobalSettingsViewModel,
     override val session: SessionSettingsViewModel,
     override val newSession: NewSessionSettingsViewModel,
+    override val access: AccessSettingsViewModel?,
 ) : SettingsViewModel {
     private val page = MutableStateFlow(initialPage)
     override val selectedPage = page.asStateFlow()
     private var closed = false
-    init { if (initialPage == SettingsPage.OpenAi) global.accountUsage.refresh() }
+    init {
+        if (initialPage == SettingsPage.OpenAi) global.accountUsage.refresh()
+        if (initialPage == SettingsPage.Access) access?.showPage()
+    }
     override fun selectPage(page: SettingsPage) {
         if (closed || this.page.value == page) return
         if (this.page.value == SettingsPage.CurrentSession) session.hidePage()
@@ -31,15 +36,19 @@ private class SettingsViewModelImpl(
         }
         if (this.page.value == SettingsPage.ContextSources) global.contextSourceSettings.hidePage()
         if (this.page.value == SettingsPage.OpenAi) global.authenticationSettings.hidePage()
+        if (this.page.value == SettingsPage.Access) access?.hidePage()
         if (page != SettingsPage.OpenAi) global.usageReset.dismiss()
         this.page.value = page
         if (page == SettingsPage.OpenAi) global.accountUsage.refresh()
+        if (page == SettingsPage.Access) access?.showPage()
     }
     override fun close() {
         if (closed) return
         closed = true
-        try { global.close() } finally {
-            try { session.close() } finally { newSession.close() }
+        try { access?.close() } finally {
+            try { global.close() } finally {
+                try { session.close() } finally { newSession.close() }
+            }
         }
     }
 }

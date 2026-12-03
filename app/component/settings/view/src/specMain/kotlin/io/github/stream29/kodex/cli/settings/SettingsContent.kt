@@ -16,8 +16,8 @@ public data class SettingsPageFields(
 )
 
 public data class SettingsNavigationEntry(public val page: SettingsPage, public val label: String)
-public enum class SettingsFieldGroup { Preferences, Title, Defaults, Session, Authentication }
-public enum class SettingsModalFrame { ContextSource, Logout, UsageReset }
+public enum class SettingsFieldGroup { Preferences, Title, Defaults, Session, Authentication, Access }
+public enum class SettingsModalFrame { ContextSource, Logout, UsageReset, Access }
 
 /** Actual host adapter readiness, not mutable Settings or backend authorization. */
 public data class SettingsHostCapabilities(
@@ -32,6 +32,7 @@ public interface SettingsRootRenderer {
     public val fields: SettingsPageFields
     public val hooks: HookDialogRenderer
     public val mcp: McpDialogRenderer
+    public val access: AccessSettingsRenderer
     public val frontendErrorHooksLabel: String
 
     @Composable

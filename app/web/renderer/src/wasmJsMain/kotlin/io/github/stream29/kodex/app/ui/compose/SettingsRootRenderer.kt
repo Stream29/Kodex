@@ -43,7 +43,8 @@ internal fun rememberComposeSettingsRootRenderer(): SettingsRootRenderer {
     val hooks = rememberComposeHookDialogRenderer()
     val mcp = rememberComposeMcpDialogRenderer()
     val directory = rememberComposeDirectoryPickerRenderer()
-    return remember(fields, hooks, mcp, directory) { ComposeSettingsRoot(fields, hooks, mcp, directory) }
+    val access = rememberComposeAccessSettingsRenderer()
+    return remember(fields, hooks, mcp, directory, access) { ComposeSettingsRoot(fields, hooks, mcp, directory, access) }
 }
 
 private class ComposeSettingsRoot(
@@ -51,6 +52,7 @@ private class ComposeSettingsRoot(
     override val hooks: HookDialogRenderer,
     override val mcp: McpDialogRenderer,
     private val directory: DirectoryPickerRenderer,
+    override val access: AccessSettingsRenderer,
 ) : SettingsRootRenderer {
     override val frontendErrorHooksLabel: String = "Frontend errors"
 

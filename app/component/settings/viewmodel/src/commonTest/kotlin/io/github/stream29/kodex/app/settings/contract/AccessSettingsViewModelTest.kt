@@ -1,0 +1,178 @@
+package io.github.stream29.kodex.app.settings.contract
+
+import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.rpc.models.*
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
+import kotlin.test.*
+import kotlin.time.Instant
+
+@OptIn(ExperimentalCoroutinesApi::class)
+val accessSettingsViewModelTest by testSuite {
+    test("metadata never includes the issued secret; dismissal, hiding and closing clear the modal") {
+        runTest {
+            val source = AccessSettingsSource()
+            val vm = createAccessSettingsViewModel(source, backgroundScope, "https://kodex.example")
+            val request = CreateAccessDeviceToken("Mobile", AccessDeviceRole.Frontend, expiresInDays = 14)
+            vm.showPage()
+            vm.showPage()
+            assertEquals(1, source.tokenLists)
+
+            vm.createToken(request)
+            val reveal = assertNotNull(vm.tokenReveal.value)
+            assertEquals(AccessSettingsSource.issuedSecret, reveal.token)
+            assertEquals("kodex config login --backend-url='https://kodex.example' --token='one-time-test-value'", reveal.command)
+            assertEquals(listOf(request), source.created)
+            assertEquals(listOf("Mobile"), vm.state.value.tokens?.map { it.label })
+            assertFalse(vm.state.value.toString().contains(reveal.token))
+            assertFalse(reveal.toString().contains(reveal.token))
+
+            vm.dismissTokenReveal()
+            vm.refresh()
+            assertNull(vm.tokenReveal.value)
+            vm.createToken(request)
+            assertNotNull(vm.tokenReveal.value)
+            vm.hidePage()
+            assertNull(vm.tokenReveal.value)
+            vm.showPage()
+            assertNull(vm.tokenReveal.value)
+            vm.createToken(request)
+            assertNotNull(vm.tokenReveal.value)
+            vm.close()
+            assertNull(vm.tokenReveal.value)
+            vm.showPage()
+            vm.createToken(request)
+            assertEquals(3, source.created.size)
+        }
+    }
+
+    test("a create finishing after modal dismissal cannot disclose its plaintext or be issued twice") {
+        runTest {
+            val gate = CompletableDeferred<Unit>()
+            val source = AccessSettingsSource().apply { beforeCreate = { gate.await() } }
+            val vm = createAccessSettingsViewModel(source, backgroundScope, null)
+            try {
+                vm.showPage()
+                val request = CreateAccessDeviceToken("Workstation", AccessDeviceRole.Agent, "dev-1")
+                vm.createToken(request)
+                vm.createToken(request)
+                assertTrue(vm.state.value.busy)
+                vm.dismissTokenReveal()
+                gate.complete(Unit)
+                runCurrent()
+                assertFalse(vm.state.value.busy)
+                assertEquals(listOf(request), source.created)
+                assertEquals(listOf("dev-1"), vm.state.value.tokens?.map { it.environmentId })
+                assertNull(vm.tokenReveal.value)
+            } finally { vm.close() }
+        }
+    }
+
+    test("daemon snippets quote shell metacharacters and preserve exact option values") {
+        val env = "worker's \$(pwd); \${HOME}"
+        val token = "tok'`id`"
+        val issued = IssuedAccessDeviceToken(
+            AccessDeviceToken("id", "Node", AccessDeviceRole.Agent, env, AccessSettingsSource.now, null, null), token,
+        )
+        assertEquals(
+            "kodex daemon register --backend-url='http://127.0.0.1:8080' --token='tok'\\''`id`'" +
+                " --env-id='worker'\\''s \$(pwd); \${HOME}' --allow-insecure-local",
+            accessTokenCommand("http://127.0.0.1:8080", issued),
+        )
+        assertContains(accessTokenCommand(null, issued), "--backend-url='<backend-url>'")
+    }
+
+    test("exact management actions refresh metadata, and password/registration errors stay redacted") {
+        runTest {
+            val source = AccessSettingsSource()
+            val vm = createAccessSettingsViewModel(source, backgroundScope, null)
+            try {
+                vm.showPage()
+                vm.createToken(CreateAccessDeviceToken("Node", AccessDeviceRole.Agent, "dev-1"))
+                vm.dismissTokenReveal()
+                vm.revokeToken("id-1")
+                assertEquals(listOf("id-1"), source.revoked)
+                assertNotNull(vm.state.value.tokens?.single()?.revokedAt)
+
+                vm.registerPasskey(" Browser ") { label ->
+                    source.passkeys += AccessPasskey("key-1", label, AccessSettingsSource.now, null)
+                }
+                assertEquals("Browser", vm.state.value.passkeys?.single()?.label)
+                vm.deletePasskey("key-1")
+                assertEquals(listOf("key-1"), source.deleted)
+                assertTrue(vm.state.value.passkeys.orEmpty().isEmpty())
+                vm.registerPasskey("Browser") { error("authenticator diagnostic with a sensitive value") }
+                assertEquals("Could not confirm passkey registration. Refresh before retrying.", vm.state.value.error)
+
+                source.changePassword = { _, _ -> AccessPasswordChangeResult.WrongPassword }
+                vm.changePassword("old password", "replacement password")
+                assertEquals("The current password is incorrect.", vm.state.value.error)
+                source.changePassword = { _, replacement -> error(replacement) }
+                vm.changePassword("old password", "replacement password")
+                assertFalse(vm.state.value.error.orEmpty().contains("replacement password"))
+                source.changePassword = { old, replacement ->
+                    assertEquals(" old password ", old)
+                    assertEquals(" replacement password ", replacement)
+                    AccessPasswordChangeResult.Changed
+                }
+                vm.changePassword(" old password ", " replacement password ")
+                assertEquals("Password changed. All browser sessions were signed out.", vm.state.value.notice)
+                vm.logoutAllBrowsers()
+                assertEquals(1, source.logoutCalls)
+                assertEquals("All browser sessions were signed out.", vm.state.value.notice)
+            } finally { vm.close() }
+        }
+    }
+}
+
+private class AccessSettingsSource : AccessSettingsDataSource {
+    var tokenLists = 0
+    var logoutCalls = 0
+    val created = mutableListOf<CreateAccessDeviceToken>()
+    val revoked = mutableListOf<String>()
+    val deleted = mutableListOf<String>()
+    val passkeys = mutableListOf<AccessPasskey>()
+    private val tokens = mutableListOf<AccessDeviceToken>()
+    var beforeCreate: suspend () -> Unit = {}
+    var changePassword: (String, String) -> AccessPasswordChangeResult = { _, _ -> error("Unexpected password change") }
+
+    override suspend fun listDeviceTokens(): List<AccessDeviceToken> {
+        tokenLists++
+        return tokens.toList()
+    }
+
+    override suspend fun createDeviceToken(request: CreateAccessDeviceToken): IssuedAccessDeviceToken {
+        created += request
+        beforeCreate()
+        val metadata = AccessDeviceToken("id-${created.size}", request.label, request.role, request.environmentId, now, null, null)
+        tokens += metadata
+        return IssuedAccessDeviceToken(metadata, issuedSecret)
+    }
+
+    override suspend fun revokeDeviceToken(id: String): Boolean {
+        revoked += id
+        val index = tokens.indexOfFirst { it.id == id }
+        if (index == -1) return false
+        tokens[index] = tokens[index].copy(revokedAt = now)
+        return true
+    }
+
+    override suspend fun listPasskeys(): List<AccessPasskey> = passkeys.toList()
+
+    override suspend fun deletePasskey(id: String): Boolean {
+        deleted += id
+        return passkeys.removeAll { it.id == id }
+    }
+
+    override suspend fun changePassword(request: ChangeAccessPassword): AccessPasswordChangeResult =
+        changePassword(request.currentPassword, request.newPassword)
+
+    override suspend fun logoutAllBrowserSessions() { logoutCalls++ }
+
+    companion object {
+        val now = Instant.parse("2026-12-03T00:00:00Z")
+        const val issuedSecret = "one-time-test-value"
+    }
+}

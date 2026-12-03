@@ -9,13 +9,13 @@ import kotlinx.coroutines.flow.StateFlow
  * Closing the child releases only its local waiters/observations, never the shared Backend.
  */
 public interface EnvironmentSettingsDependencies {
-    /** Live environment inventory led by built-in `"local"`. */
+    /** Live inventory of registered daemon environments. */
     public val environments: StateFlow<List<EnvironmentDescriptor>>
     /** Shared application failure flag; survives Settings closing. */
     public val operationFailure: StateFlow<Boolean>
 
     /**
-     * Revoke registered daemon environment [environmentId]. Built-in `"local"` returns `false`.
+     * Revoke registered daemon environment [environmentId].
      */
     public suspend fun revoke(environmentId: EnvironmentId): Boolean
 
@@ -29,7 +29,7 @@ public interface EnvironmentSettingsDependencies {
 /**
  * Settings management ViewModel for execution environments (`SettingsPage.Environments`).
  *
- * Built-in `"local"` and already-`Revoked` environments cannot be revoked; calling
+ * Unknown and already-`Revoked` environments cannot be revoked; calling
  * [revokeEnvironment] on them is a safe no-op. In-flight revocations are tracked in
  * [revokingEnvironmentIds] so duplicate clicks on the same environment are ignored.
  * Ordinary RPC errors report to the shared `operationFailure` authority; cancellation propagates.

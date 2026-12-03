@@ -60,7 +60,13 @@ import io.github.stream29.kodex.openai.jsoncodec.OpenAiJsonCodec
 import io.github.stream29.kodex.openai.modelcatalog.OpenAiModelCatalogStore
 import io.github.stream29.kodex.openai.modelcatalog.ownedOpenAiModelCatalog
 import io.github.stream29.kodex.tool.readmedia.ReadMediaToolArguments
+import io.github.stream29.kodex.tool.readmedia.ReadMediaToolClient
 import io.github.stream29.kodex.tool.readmedia.ReadMediaTools
+import io.github.stream29.kodex.tool.unifiedexec.ExecCommandArguments
+import io.github.stream29.kodex.tool.unifiedexec.UnifiedExecClient
+import io.github.stream29.kodex.tool.unifiedexec.UnifiedExecOutput
+import io.github.stream29.kodex.tool.unifiedexec.UnifiedExecProcessSession
+import io.github.stream29.kodex.tool.unifiedexec.UnifiedExecToolException
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSystem
 import io.github.stream29.kodex.utils.osenvironment.environmentVariable
 import io.github.stream29.kodex.utils.osenvironment.userHomeDirectory
@@ -181,8 +187,26 @@ internal fun KodexAgentStateContract.integrationResumableAgent(
             modelCatalog = modelCatalog,
             contextSettings = TestAgentContextSettings,
             shellSettings = MutableStateFlow(IntegrationShellSettings),
+            toolSetFactory = { state, _, _, _ ->
+                val media = ReadMediaTools.createTool(ReadMediaToolClient(
+                    workingDirectoryProvider = {
+                        Path(state.storage.getSettingsAt(state.storage.latestIndex()).cwd)
+                    },
+                ))
+                listOf(media) to IntegrationFixtureExecClient
+            },
         ),
+        environmentId = "conversation-test-daemon",
     )
+
+private object IntegrationFixtureExecClient : UnifiedExecClient {
+    override val activeSessions = MutableStateFlow<Map<Int, UnifiedExecProcessSession>>(emptyMap())
+
+    override suspend fun execCommand(arguments: ExecCommandArguments): UnifiedExecOutput =
+        throw UnifiedExecToolException("The integration fixture provides only media reading.")
+
+    override fun close(): Unit = Unit
+}
 
 private data object IntegrationShellSettings : ShellSettings {
     override val shell: Shell = Shell.default

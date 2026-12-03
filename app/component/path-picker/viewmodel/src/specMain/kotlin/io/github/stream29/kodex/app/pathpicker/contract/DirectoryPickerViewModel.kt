@@ -20,9 +20,9 @@ public interface DirectoryPickerViewModel : AutoCloseable {
     /** State that the renderer must treat as an atomic snapshot. */
     public val state: StateFlow<DirectoryPickerState>
 
-    /** Bound execution environment identifier being browsed (defaults to `"local"`). */
+    /** Bound daemon being browsed, or empty for an unbound picker. */
     public val environmentId: String
-        get() = "local"
+        get() = ""
 
     /** Optional human-readable label for [environmentId] displayed in the picker header. */
     public val environmentLabel: String?

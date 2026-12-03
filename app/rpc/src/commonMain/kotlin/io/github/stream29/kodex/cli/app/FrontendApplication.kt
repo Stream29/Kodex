@@ -13,7 +13,9 @@ import io.github.stream29.kodex.app.settings.createSessionSettingsViewModel
 import io.github.stream29.kodex.app.settings.createSettingsViewModel
 import io.github.stream29.kodex.cli.newsession.DefaultNewSessionViewModelFactory
 import io.github.stream29.kodex.cli.rpc.*
-import io.github.stream29.kodex.env.protocol.BuiltInLocalEnvironmentIdValue
+import io.github.stream29.kodex.env.protocol.EnvironmentStatus
+import io.github.stream29.kodex.env.protocol.parseNormalizedBackendEndpoint
+import io.github.stream29.kodex.env.protocol.validateRemoteBackendUrl
 import io.github.stream29.kodex.rpc.client.RestoringRpcClient
 import io.github.stream29.kodex.rpc.local.FrontendRpcConnection
 import io.github.stream29.kodex.rpc.models.FrontendErrorAdmission
@@ -26,6 +28,7 @@ public actual suspend fun <R> withFrontendApplication(
     connection: FrontendRpcConnection,
     workingDirectory: String,
     applicationWidth: Int?,
+    backendUrl: String?,
     render: suspend CoroutineScope.(KodexApplication) -> R,
 ): R = coroutineScope {
     val cwd = workingDirectory
@@ -37,14 +40,22 @@ public actual suspend fun <R> withFrontendApplication(
     var failure: Throwable? = null
     try {
         val services = RpcServices(RestoringRpcClient(connection))
-        val oauthRpc = { RpcServices(RestoringRpcClient(connection.bindOperation())).global }
+        val boundGlobalRpc = { RpcServices(RestoringRpcClient(connection.bindOperation())).global }
+        val accessBackendUrl = backendUrl?.let { url ->
+            try {
+                validateRemoteBackendUrl(url, allowInsecureLoopback = true)
+                parseNormalizedBackendEndpoint(url).httpBaseUrl
+            } catch (_: IllegalArgumentException) {
+                null
+            }
+        }
         val unhandledErrors = MutableSharedFlow<String?>(
             extraBufferCapacity = 64,
             onBufferOverflow = BufferOverflow.DROP_OLDEST,
         )
         val reportUnhandledError: (Throwable) -> Unit = { error ->
             if (error !is CancellationException) {
-                ApplicationLogger.error(error) { "Application operation failed (cwd=$cwd)." }
+                ApplicationLogger.error(error) { "Application operation failed." }
                 unhandledErrors.tryEmit(error.message)
             }
         }
@@ -61,16 +72,27 @@ public actual suspend fun <R> withFrontendApplication(
         }
         val draftFactory = DefaultNewSessionViewModelFactory(sessionViews, sessionViews, settings, frontendScope)
         val directoryPicker = { path: String, environmentId: String ->
-            val normalizedEnv = environmentId.trim().ifEmpty { BuiltInLocalEnvironmentIdValue }
+            val normalizedEnv = environmentId.trim()
             val envDescriptor = settings.environments.value.firstOrNull { it.environmentId.value == normalizedEnv }
-            val envLabel = if (normalizedEnv == BuiltInLocalEnvironmentIdValue) null
-            else envDescriptor?.displayName?.takeIf(String::isNotBlank)
+            val envLabel = envDescriptor?.displayName?.takeIf(String::isNotBlank)
                 ?: envDescriptor?.hostname?.takeIf(String::isNotBlank)
-                ?: normalizedEnv
+                ?: normalizedEnv.takeIf(String::isNotBlank)
             val deps = object : DirectoryPickerDependencies {
-                override val browser = RpcDirectoryPickerBrowser(services.global, cwd, normalizedEnv)
+                override val browser = RpcDirectoryPickerBrowser(services.global, path, normalizedEnv)
             }
             createDirectoryPickerViewModel(path, deps, frontendScope, normalizedEnv, envLabel)
+        }
+        val onlineIds = settings.environments.value.filter { it.status == EnvironmentStatus.Online }
+            .mapTo(mutableSetOf()) { it.environmentId.value }
+        val recentEnvironment = if (onlineIds.isEmpty()) null else try {
+            services.global.listSessionGroups()
+                .filter { it.environmentId in onlineIds }
+                .maxByOrNull { it.latestUpdatedAt?.toEpochMilliseconds() ?: Long.MIN_VALUE }?.environmentId
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            ApplicationLogger.debug(failure) { "Couldn't read recent session environment; using online inventory." }
+            null
         }
         root = createApplicationViewModel(
             sessionViews, draftFactory,
@@ -87,9 +109,9 @@ public actual suspend fun <R> withFrontendApplication(
                     else -> error("Unknown frontend Session view.")
                 }
                 val targetEnvId = arguments.agent?.environmentId?.value?.trim()
-                    ?.takeIf { it.isNotEmpty() && it != BuiltInLocalEnvironmentIdValue }
+                    ?.takeIf(String::isNotEmpty)
                     ?: arguments.target?.environmentId?.value?.trim()
-                        ?.takeIf { it.isNotEmpty() && it != BuiltInLocalEnvironmentIdValue }
+                        ?.takeIf(String::isNotEmpty)
                     ?: run {
                         val nav = root.navigation.value
                         val tab = nav.tabs.firstOrNull { it.agent.value === arguments.agent }
@@ -99,14 +121,14 @@ public actual suspend fun <R> withFrontendApplication(
                         while (ancestor != null && visited.add(ancestor) && found == null) {
                             found = nav.tabs.firstOrNull { it.agentId == ancestor }
                                 ?.environmentId?.value?.trim()
-                                ?.takeIf { it.isNotEmpty() && it != BuiltInLocalEnvironmentIdValue }
+                                ?.takeIf(String::isNotEmpty)
                             ancestor = nav.parentAgentIds[ancestor]
                         }
-                        found ?: BuiltInLocalEnvironmentIdValue
+                        found.orEmpty()
                     }
                 createSettingsViewModel(
                     arguments.initialPage,
-                    RpcGlobalEditor(settings, services.global, frontendScope, cwd, oauthRpc),
+                    RpcGlobalEditor(settings, services.global, frontendScope, cwd, boundGlobalRpc),
                     createSessionSettingsViewModel(
                         SessionSettingsDependencies(
                             source,
@@ -116,19 +138,22 @@ public actual suspend fun <R> withFrontendApplication(
                         frontendScope,
                     ),
                     RpcNewSessionSettings(settings, frontendScope),
+                    createAccessSettingsViewModel(
+                        RpcAccessSettingsDataSource(boundGlobalRpc), frontendScope, accessBackendUrl,
+                    ),
                 )
             },
             OpenAiLoginViewModelFactory {
                 val target = OAuthTarget.OpenAi(settings.settings.value.authSource)
                 createOpenAiLoginViewModel(
                     dependencies = OpenAiLoginDependencies {
-                        startRpcOAuth(oauthRpc(), target, frontendScope)
+                        startRpcOAuth(boundGlobalRpc(), target, frontendScope)
                     },
                     ownerScope = frontendScope,
                 )
             },
             directoryPicker,
-            NewSessionViewModelArguments(cwd),
+            NewSessionViewModelArguments(cwd, recentEnvironment.orEmpty(), backendUrl),
             CoroutineScope(frontendScope.coroutineContext + CoroutineExceptionHandler { _, error ->
                 reportUnhandledError(error)
             }),

@@ -3,8 +3,6 @@ package io.github.stream29.kodex.app.ui.compose
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusable
-import androidx.compose.foundation.verticalScroll
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.material3.*
@@ -270,38 +268,14 @@ private fun GraphicalApplication(
                             ApplicationPageContent(
                                 viewModel, frame.navigation, onOperationFailure,
                                 newSession = { draft, submit ->
-                                    val settings = draft.settings.collectAsState().value
-                                    val selectedEnvId = draft.environmentId.collectAsState().value
-                                    val availableEnvironments = draft.environments.collectAsState().value
-                                    Box(Modifier.fillMaxSize().padding(8.dp), contentAlignment = Alignment.Center) {
-                                        Column(
-                                            Modifier.widthIn(max = 800.dp).fillMaxWidth().verticalScroll(rememberScrollState()),
-                                            verticalArrangement = Arrangement.spacedBy(12.dp),
-                                        ) {
-                                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                                Text("Start a new session", style = MaterialTheme.typography.headlineMedium)
-                                                Text(
-                                                    "Describe a task to work on together.",
-                                                    style = MaterialTheme.typography.bodyLarge,
-                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                                )
-                                            }
-                                            Surface(shape = MaterialTheme.shapes.small, color = MaterialTheme.colorScheme.surfaceContainerLow) {
-                                                Column(Modifier.padding(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                                    io.github.stream29.kodex.app.ui.WithAdaptiveEditor {
-                                                        NewSessionDraft(draft.composer, currentNewLineKey, submit)
-                                                    }
-                                                    ApplicationDraftStatusContent(
-                                                        settings, draft.runtimeConfiguration, rememberComposeAgentStatusRenderer(),
-                                                        { actions.browseWorkingDirectory(draft) }, { actions.openSettings(null) },
-                                                        selectedEnvironmentId = selectedEnvId,
-                                                        environments = availableEnvironments,
-                                                        onSelectEnvironment = { envId -> command { draft.selectEnvironment(envId) } },
-                                                    )
-                                                }
-                                            }
-                                        }
-                                    }
+                                    ComposeNewSessionScreen(
+                                        viewModel = draft,
+                                        newLineKey = currentNewLineKey,
+                                        onSubmit = submit,
+                                        onBrowseWorkingDirectory = { actions.browseWorkingDirectory(draft) },
+                                        onOpenSettings = { actions.openSettings(null) },
+                                        onSelectEnvironment = { envId -> command { draft.selectEnvironment(envId) } },
+                                    )
                                 },
                                 agentTab = { selected ->
                                     ApplicationPersistedSurfaceContent(frame, agent = { agent ->

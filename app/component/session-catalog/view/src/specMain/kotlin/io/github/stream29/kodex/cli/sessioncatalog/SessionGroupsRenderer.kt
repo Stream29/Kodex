@@ -4,7 +4,6 @@ import androidx.compose.runtime.Composable
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionCatalogEntry
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupKey
 import io.github.stream29.kodex.app.sessiondelete.contract.SessionDeleteViewModel
-import io.github.stream29.kodex.env.protocol.BuiltInLocalEnvironmentIdValue
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 
 /** Renderer-owned placement, invalidated when its originating row leaves layout. */
@@ -27,7 +26,7 @@ public sealed interface SessionGroupRow {
         public val showArchived: Boolean,
         public val hasRunning: Boolean,
         public val canToggleArchived: Boolean = true,
-        public val environmentId: String = BuiltInLocalEnvironmentIdValue,
+        public val environmentId: String = "",
         public val environmentLabel: String? = null,
         public val environmentStatus: EnvironmentStatus? = null,
     ) : SessionGroupRow {
@@ -37,7 +36,7 @@ public sealed interface SessionGroupRow {
 
     public data class LoadingEntries(
         public val cwd: String?,
-        public val environmentId: String = BuiltInLocalEnvironmentIdValue,
+        public val environmentId: String = "",
     ) : SessionGroupRow {
         public val key: SessionGroupKey
             get() = SessionGroupKey(environmentId = environmentId, cwd = cwd)
@@ -47,7 +46,7 @@ public sealed interface SessionGroupRow {
         public val cwd: String?,
         public val entry: SessionCatalogEntry,
         public val selected: Boolean,
-        public val environmentId: String = BuiltInLocalEnvironmentIdValue,
+        public val environmentId: String = "",
     ) : SessionGroupRow {
         public val key: SessionGroupKey
             get() = SessionGroupKey(environmentId = environmentId, cwd = cwd)
@@ -57,7 +56,7 @@ public sealed interface SessionGroupRow {
     public data class Limit(
         public val cwd: String?,
         public val hiddenCount: Int?,
-        public val environmentId: String = BuiltInLocalEnvironmentIdValue,
+        public val environmentId: String = "",
     ) : SessionGroupRow {
         public val key: SessionGroupKey
             get() = SessionGroupKey(environmentId = environmentId, cwd = cwd)

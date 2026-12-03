@@ -32,7 +32,6 @@ import io.github.stream29.kodex.app.sessiondelete.contract.SessionDeleteViewMode
 import io.github.stream29.kodex.cli.sessioncatalog.SessionCatalogMenuOrigin
 import io.github.stream29.kodex.cli.sessioncatalog.SessionGroupRow
 import io.github.stream29.kodex.cli.sessioncatalog.SessionGroupsRenderer
-import io.github.stream29.kodex.env.protocol.BuiltInLocalEnvironmentIdValue
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 
 @Composable
@@ -144,29 +143,21 @@ private fun SessionGroupHeader(
 ) {
     val colors = MaterialTheme.colorScheme
     val headerCwd = header.cwd
-    val showEnvironmentContext = header.environmentId != BuiltInLocalEnvironmentIdValue || header.environmentLabel != null
-    val envTag = header.environmentLabel?.takeIf(String::isNotBlank) ?: header.environmentId
+    val envTag = header.environmentLabel?.takeIf(String::isNotBlank) ?: header.environmentId.takeIf(String::isNotBlank)
     val baseTarget = headerCwd ?: header.title
-    val fullPath = if (showEnvironmentContext) {
+    val fullPath = if (envTag != null) {
         "$baseTarget ($envTag)"
     } else {
         baseTarget
     }
     val resolvedStatus = header.environmentStatus
-        ?: if (showEnvironmentContext && header.environmentId == BuiltInLocalEnvironmentIdValue) {
-            EnvironmentStatus.Online
-        } else {
-            null
-        }
     val isWarningStatus = resolvedStatus == EnvironmentStatus.Offline || resolvedStatus == EnvironmentStatus.Revoked
-    val subtitleText = header.subtitle ?: if (showEnvironmentContext) {
+    val subtitleText = header.subtitle ?: envTag?.let {
         when (resolvedStatus) {
             EnvironmentStatus.Offline -> "$envTag (offline)"
             EnvironmentStatus.Revoked -> "$envTag (revoked)"
             else -> envTag
         }
-    } else {
-        null
     }
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
         Box(Modifier.weight(1f)) {

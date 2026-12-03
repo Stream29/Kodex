@@ -1,7 +1,6 @@
 package io.github.stream29.kodex.app.sessioncatalog.contract
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.env.protocol.BuiltInLocalEnvironmentIdValue
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
@@ -12,7 +11,7 @@ import kotlinx.coroutines.flow.StateFlow
  * Ensures identical directory paths on different execution environments never collide in UI state.
  */
 public data class SessionGroupKey(
-    public val environmentId: String = BuiltInLocalEnvironmentIdValue,
+    public val environmentId: String = "",
     public val cwd: String?,
 )
 
@@ -33,13 +32,13 @@ public interface SessionGroupReads {
     public suspend fun listSessionGroups(): List<SessionGroupSummary>
     public fun getSessionGroupNonceFlow(
         cwd: String?,
-        environmentId: String = BuiltInLocalEnvironmentIdValue,
+        environmentId: String = "",
     ): Flow<Long>
     public suspend fun listSessionsInGroup(
         cwd: String?,
         includeArchived: Boolean,
         limit: Int?,
-        environmentId: String = BuiltInLocalEnvironmentIdValue,
+        environmentId: String = "",
     ): SessionGroupPage
 }
 
@@ -47,7 +46,7 @@ public interface SessionGroupReads {
 public data class SessionGroupFocus(
     public val cwd: String?,
     public val agentId: AgentId,
-    public val environmentId: String = BuiltInLocalEnvironmentIdValue,
+    public val environmentId: String = "",
 ) {
     public val key: SessionGroupKey
         get() = SessionGroupKey(environmentId = environmentId, cwd = cwd)

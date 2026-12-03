@@ -6,7 +6,6 @@ import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupReads
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupSummary
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupsState
 import io.github.stream29.kodex.app.sessioncatalog.contract.key
-import io.github.stream29.kodex.env.protocol.BuiltInLocalEnvironmentIdValue
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
@@ -151,6 +150,5 @@ private fun <T> Set<T>.toggled(value: T): Set<T> = if (value in this) this - val
 
 private val GroupOrder = compareBy<SessionGroupSummary> { it.cwd == null }
     .thenByDescending { it.latestUpdatedAt }
-    .thenBy { it.environmentId != BuiltInLocalEnvironmentIdValue }
     .thenBy { it.environmentId }
     .thenBy { it.cwd }

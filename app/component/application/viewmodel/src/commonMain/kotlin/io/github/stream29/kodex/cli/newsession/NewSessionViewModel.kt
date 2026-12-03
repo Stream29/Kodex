@@ -8,6 +8,7 @@ import io.github.stream29.kodex.app.agent.contract.ComposerViewModel
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationViewModel
 import io.github.stream29.kodex.app.session.contract.*
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
+import io.github.stream29.kodex.env.protocol.daemonRegistrationCommand
 import io.github.stream29.kodex.openai.*
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
@@ -39,6 +40,7 @@ private class RpcNewSessionViewModel(
     override val settings: StateFlow<KodexAgentSettings> = draft.settings
     override val environmentId: StateFlow<String> = draft.environmentId
     override val environments: StateFlow<List<EnvironmentDescriptor>> = draft.environments
+    override val daemonRegistrationCommand: String = daemonRegistrationCommand(arguments.backendUrl)
     override val runtimeConfiguration: RuntimeConfigurationViewModel =
         createRuntimeConfiguration(this, local)
     override val composer: ComposerViewModel = draft.composer

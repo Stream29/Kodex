@@ -45,15 +45,10 @@ public actual fun DirectoryPickerContent(
                 }
             }
         }
-        val envId = viewModel.environmentId.trim().ifEmpty { "local" }
+        val envId = viewModel.environmentId.trim()
         val resolvedEnvLabel = environmentLabel?.takeIf(String::isNotBlank)
-        val title = if (envId == "local" && resolvedEnvLabel == null) {
-            "Select directory"
-        } else if (envId == "local") {
-            "Select directory"
-        } else {
-            "Select directory (${resolvedEnvLabel ?: envId})"
-        }
+        val title = (resolvedEnvLabel ?: envId).takeIf(String::isNotBlank)
+            ?.let { "Select directory ($it)" } ?: "Select directory"
         renderer.Dialog(
             DirectoryPickerPresentation(
                 title, state.currentDirectory, (state.loadState as? DirectoryPickerLoadState.Ready)?.directory,

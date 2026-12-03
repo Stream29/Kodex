@@ -16,7 +16,6 @@ import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.env.protocol.OsPlatform
-import io.github.stream29.kodex.env.protocol.createBuiltInLocalEnvironmentDescriptor
 import io.github.stream29.kodex.app.settings.contract.SettingsPage
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.TimeoutCancellationException
@@ -34,6 +33,7 @@ val settingsPageTest by testSuite {
                 "Environments",
                 "Context sources",
                 "OpenAI",
+                "Access / Security",
                 "MCP",
                 "Hooks",
                 "Current session",
@@ -43,20 +43,23 @@ val settingsPageTest by testSuite {
         )
     }
 
-    test("EnvironmentSettingsPage renders built-in local and revokes remote daemon in TUI") {
+    test("EnvironmentSettingsPage retains offline and revoked inventory and can revoke a daemon named local") {
         runMosaicTest {
             state.size.value = Terminal.Size(100, 28)
             val scope = CoroutineScope(currentCoroutineContext())
             val environments = MutableStateFlow(
                 listOf(
-                    createBuiltInLocalEnvironmentDescriptor(OsPlatform.Linux, "localhost"),
+                    EnvironmentDescriptor(
+                        EnvironmentId("local"), "Workshop", OsPlatform.Linux, "workshop-box",
+                        EnvironmentCapabilities(), EnvironmentStatus.Offline,
+                    ),
                     EnvironmentDescriptor(
                         environmentId = EnvironmentId("macbook"),
                         displayName = "MacBook Pro",
                         osPlatform = OsPlatform.Macos,
                         hostname = "mac.local",
                         capabilities = EnvironmentCapabilities(),
-                        status = EnvironmentStatus.Online,
+                        status = EnvironmentStatus.Revoked,
                         lastHeartbeatEpochMillis = 10_000L,
                     ),
                 ),
@@ -88,9 +91,8 @@ val settingsPageTest by testSuite {
                     }
                 }
                 assertTrue("Execution environments" in snapshot, snapshot)
-                assertTrue("local (localhost) · Online" in snapshot, snapshot)
-                assertTrue("Built-in" in snapshot, snapshot)
-                assertTrue("MacBook Pro (macbook) · Online" in snapshot, snapshot)
+                assertTrue("Workshop (local) · Offline" in snapshot, snapshot)
+                assertTrue("MacBook Pro (macbook) · Revoked" in snapshot, snapshot)
                 assertTrue("macOS · mac.local · Heartbeat: 1970-01-01T00:00:10Z" in snapshot, snapshot)
                 assertEquals(1, Regex("""\[Revoke]""").findAll(snapshot).count(), snapshot)
 
@@ -105,10 +107,10 @@ val settingsPageTest by testSuite {
                     snapshot = try { awaitSnapshot() } catch (_: TimeoutCancellationException) {
                         draw().render(AnsiLevel.NONE, supportsKittyUnderlines = false)
                     }
-                    if ("MacBook Pro (macbook) · Revoked" in snapshot) return@repeat
+                    if ("Workshop (local) · Revoked" in snapshot) return@repeat
                 }
-                assertEquals(listOf(EnvironmentId("macbook")), revokedIds)
-                assertTrue("MacBook Pro (macbook) · Revoked" in snapshot, snapshot)
+                assertEquals(listOf(EnvironmentId("local")), revokedIds)
+                assertTrue("Workshop (local) · Revoked" in snapshot, snapshot)
                 assertFalse("[Revoke]" in snapshot, snapshot)
             } finally {
                 viewModel.close()

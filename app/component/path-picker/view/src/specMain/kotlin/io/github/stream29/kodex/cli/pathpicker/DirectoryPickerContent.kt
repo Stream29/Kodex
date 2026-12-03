@@ -22,7 +22,7 @@ public data class DirectoryPickerPresentation(
     public val rows: List<DirectoryPickerRow>,
     public val selectLabel: String,
     public val cancelLabel: String,
-    public val environmentId: String = "local",
+    public val environmentId: String = "",
     public val environmentLabel: String? = null,
 )
 

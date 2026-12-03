@@ -1,7 +1,5 @@
 package io.github.stream29.kodex.app.environmentsettings
 
-import io.github.stream29.kodex.env.protocol.BuiltInLocalEnvironmentId
-import io.github.stream29.kodex.env.protocol.BuiltInLocalEnvironmentIdValue
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
@@ -23,11 +21,7 @@ public actual fun createEnvironmentSettingsViewModel(
 ): EnvironmentSettingsViewModel = DefaultEnvironmentSettingsViewModel(dependencies, ownerScope)
 
 private fun orderEnvironments(list: List<EnvironmentDescriptor>): List<EnvironmentDescriptor> =
-    list.sortedWith(
-        compareBy<EnvironmentDescriptor> {
-            if (it.environmentId == BuiltInLocalEnvironmentId || it.environmentId.value.trim() == BuiltInLocalEnvironmentIdValue) 0 else 1
-        }.thenBy { it.environmentId.value },
-    )
+    list.sortedBy { it.environmentId.value }
 
 private class DefaultEnvironmentSettingsViewModel(
     private val dependencies: EnvironmentSettingsDependencies,
@@ -53,11 +47,6 @@ private class DefaultEnvironmentSettingsViewModel(
 
     override fun revokeEnvironment(environmentId: EnvironmentId) {
         if (!active) return
-        if (environmentId == BuiltInLocalEnvironmentId ||
-            environmentId.value.trim() == BuiltInLocalEnvironmentIdValue
-        ) {
-            return
-        }
         val current = dependencies.environments.value.firstOrNull { it.environmentId == environmentId } ?: return
         if (current.status == EnvironmentStatus.Revoked) return
         var admitted = false

@@ -11,7 +11,6 @@ import io.github.stream29.kodex.app.session.contract.AgentTabViewModel
 import io.github.stream29.kodex.app.session.contract.PersistedSessionLifecycleState
 import io.github.stream29.kodex.app.session.contract.PersistedSessionViewModel
 import io.github.stream29.kodex.app.session.contract.PersistedSessionViewModelRegistry
-import io.github.stream29.kodex.env.protocol.BuiltInLocalEnvironmentIdValue
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.openai.ModelInfo
 import io.github.stream29.kodex.openai.OpenAiModelId
@@ -229,7 +228,7 @@ internal class RpcAgentTab(
     val status: StateFlow<SessionViewStatus> = mutableStatus.asStateFlow()
     private val mutableAgent = MutableStateFlow<AgentViewModel?>(null)
     override val agent: StateFlow<AgentViewModel?> = mutableAgent.asStateFlow()
-    private val mutableEnvironmentId = MutableStateFlow(BuiltInLocalEnvironmentIdValue)
+    private val mutableEnvironmentId = MutableStateFlow("")
     override val environmentId: StateFlow<String> = mutableEnvironmentId.asStateFlow()
     // Last-known read cache: recovery can withdraw the Agent/binding before publishing
     // the replacement. It must not blank the tab name or become a writable second truth.
@@ -288,19 +287,24 @@ internal class RpcAgentTab(
                 }
                 owner.ensureActive()
                 bindingJob.ensureActive()
-                if (isRoot) {
-                    val resolvedEnv = try {
-                        services.global.getSessionEnvironmentId(agentId).trim().ifEmpty { BuiltInLocalEnvironmentIdValue }
-                    } catch (cancelled: CancellationException) {
-                        throw cancelled
-                    } catch (_: Throwable) {
-                        mutableEnvironmentId.value
-                    }
-                    mutableEnvironmentId.value = resolvedEnv
+                val resolvedEnv = try {
+                    services.global.getSessionEnvironmentId(agentId).trim()
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    mutableEnvironmentId.value
                 }
+                mutableEnvironmentId.value = resolvedEnv
                 mutableSettings.value = next.settings.value
                 bindingScope.launch(start = CoroutineStart.UNDISPATCHED) {
                     next.settings.collect { mutableSettings.value = it }
+                }
+                bindingScope.launch {
+                    // Directory settings and the root binding are stored separately. In particular,
+                    // a move to the same path on another daemon need not change the settings value.
+                    services.global.getSessionGroupsNonceFlow().collect {
+                        mutableEnvironmentId.value = services.global.getSessionEnvironmentId(agentId).trim()
+                    }
                 }
                 mutableBinding.value = next
                 val nextAgent = createRpcAgentViewModel(

@@ -35,7 +35,7 @@ val sessionTreeCliViewModelTest by testSuite {
             val session = vm.submitTestSession()
             vm.withMountedCatalog { catalog ->
                 val cwd = session.settings.value.cwd
-                val key = SessionGroupKey(cwd = cwd)
+                val key = SessionGroupKey(environmentId = session.environmentId.value, cwd = cwd)
                 val row = catalog.state.first { it.pages[key]?.entries?.size == 1 }.pages.getValue(key).entries.single()
                 catalog.toggleArchivedDirectories()
                 catalog.requestArchive(SessionGroupTarget(key, row))
@@ -57,7 +57,7 @@ val sessionTreeCliViewModelTest by testSuite {
             assertEquals(PersistedSessionLifecycleState.Closed, session.lifecycle.value)
             vm.withMountedCatalog { catalog ->
                 val cwd = catalog.state.value.groups!!.single().cwd
-                val key = SessionGroupKey(cwd = cwd)
+                val key = SessionGroupKey(environmentId = session.environmentId.value, cwd = cwd)
                 catalog.toggleArchivedDirectories()
                 val row = catalog.state.first { it.pages[key]?.entries?.size == 1 }.pages.getValue(key).entries.single()
                 assertTrue(row.archived)
@@ -84,7 +84,7 @@ val sessionTreeCliViewModelTest by testSuite {
             val popup = vm.openDeleteSessionPopup(AgentId(92))
             vm.withMountedCatalog { catalog ->
                 val cwd = session.settings.value.cwd
-                val key = SessionGroupKey(cwd = cwd)
+                val key = SessionGroupKey(environmentId = session.environmentId.value, cwd = cwd)
                 val row = catalog.state.first { it.pages[key]?.entries?.size == 1 }.pages.getValue(key).entries.single()
                 catalog.requestOpen(SessionGroupTarget(key, row))
                 assertSame(session, vm.navigation.value.selectedSession)

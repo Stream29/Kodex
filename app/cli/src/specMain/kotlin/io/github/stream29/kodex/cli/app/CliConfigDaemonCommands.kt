@@ -1,12 +1,12 @@
 package io.github.stream29.kodex.cli.app
 
+import com.github.ajalt.clikt.core.UsageError
 import com.github.ajalt.clikt.parameters.groups.OptionGroup
 import com.github.ajalt.clikt.parameters.groups.provideDelegate
 import com.github.ajalt.clikt.parameters.options.check
 import com.github.ajalt.clikt.parameters.options.convert
 import com.github.ajalt.clikt.parameters.options.flag
 import com.github.ajalt.clikt.parameters.options.option
-import com.github.ajalt.clikt.parameters.options.required
 import com.github.ajalt.clikt.parameters.types.long
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
@@ -76,24 +76,59 @@ public sealed class ConfigLeafCommand(
 
 public class ConfigLoginCommand : ConfigLeafCommand(
     "login",
-    "Verify and save Cloud Backend URL and Bearer token to ~/.kodex/client.yml (0600).",
+    "Sign in and save Cloud Backend credentials to ~/.kodex/client.yml (0600).",
 ) {
-    public val backendUrl: String by option(
+    public val backendUrl: String? by option(
         "--backend-url",
         metavar = "URL",
-        help = "Cloud backend base URL (https://<host>[:port][/base] or http://...).",
-    ).convert { parseCloudBackendUrl(it) }.required()
+        help = "Cloud Backend base URL. Defaults to KODEX_BACKEND_URL or the saved backend URL.",
+    ).convert { parseCloudBackendUrl(it) }
 
-    public val token: String by option(
+    public val token: String? by option(
         "--token",
         metavar = "TOKEN",
-        help = "Device Bearer token for the cloud backend.",
-    ).convert { validateBackendTokenValue(it) }.required()
+        help = "Existing device Bearer token. Omit to sign in via browser or password.",
+    ).convert { validateBackendTokenValue(it) }
+
+    public val login: CliDeviceLoginOptions by CliDeviceLoginOptions()
 
     public val noVerify: Boolean by option(
         "--no-verify",
         help = "Skip live /rpc/v1 authentication verification before saving.",
     ).flag(default = false)
+
+    override fun validate(): Unit = login.validateWithToken(token)
+}
+
+/** Options for signing in to obtain a new device token. A password is never accepted as an argument. */
+public class CliDeviceLoginOptions : OptionGroup() {
+    public val password: Boolean by option(
+        "--password",
+        help = "Sign in by entering a password with terminal echo disabled.",
+    ).flag()
+
+    public val passwordStdin: Boolean by option(
+        "--password-stdin",
+        help = "Read the password from standard input without prompting (requires --username).",
+    ).flag()
+
+    public val username: String? by option(
+        "--username",
+        metavar = "USERNAME",
+        help = "Administrator username for password sign-in.",
+    ).convert {
+        val username = it.trim()
+        if (username.isEmpty()) fail("Username must not be blank.") else username
+    }
+
+    internal val requestsPassword: Boolean
+        get() = password || passwordStdin || username != null
+
+    internal fun validateWithToken(token: String?) {
+        if (password && passwordStdin) throw UsageError("Use only one of --password and --password-stdin.")
+        if (token != null && requestsPassword) throw UsageError("Password options cannot be combined with --token.")
+        if (passwordStdin && username == null) throw UsageError("--password-stdin requires --username.")
+    }
 }
 
 public class ConfigStatusCommand : ConfigLeafCommand(
@@ -183,8 +218,12 @@ public sealed class DaemonLeafCommand(
 
 public class DaemonRegisterCommand : DaemonLeafCommand(
     "register",
-    "Save Client Agent daemon registration configuration to ~/.kodex/daemon.yml (0600).",
-)
+    "Register this environment with an existing token or by signing in, and save daemon.yml (0600).",
+) {
+    public val login: CliDeviceLoginOptions by CliDeviceLoginOptions()
+
+    override fun validate(): Unit = login.validateWithToken(daemon.token)
+}
 
 public class DaemonRunCommand : DaemonLeafCommand(
     "run",

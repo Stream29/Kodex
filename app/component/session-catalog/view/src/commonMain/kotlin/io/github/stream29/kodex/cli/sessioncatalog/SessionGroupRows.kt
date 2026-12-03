@@ -4,7 +4,6 @@ import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupFocus
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupKey
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupsState
 import io.github.stream29.kodex.app.sessioncatalog.contract.key
-import io.github.stream29.kodex.env.protocol.BuiltInLocalEnvironmentIdValue
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 
@@ -17,8 +16,6 @@ internal fun SessionGroupsState.rows(
         return listOf(if (this.groups.orEmpty().isEmpty()) SessionGroupRow.Empty else SessionGroupRow.OnlyArchived)
     }
     val envById = environments.associateBy { it.environmentId.value }
-    val showEnvironmentForAll = groups.any { it.environmentId != BuiltInLocalEnvironmentIdValue } ||
-        groups.groupBy { it.cwd }.any { (_, matching) -> matching.size > 1 }
     val labels = sessionGroupLabels(groups.map { it.key }, envById)
     return buildList {
         groups.forEach { group ->
@@ -26,11 +23,7 @@ internal fun SessionGroupsState.rows(
             val cwd = group.cwd
             val envId = group.environmentId
             val descriptor = envById[envId]
-            val envLabel = if (showEnvironmentForAll || envId != BuiltInLocalEnvironmentIdValue) {
-                descriptor?.displayName?.takeIf(String::isNotBlank) ?: envId
-            } else {
-                null
-            }
+            val envLabel = environmentLabel(envId, descriptor)
             val (title, subtitle) = labels.getValue(key)
             val expanded = isExpanded(key, focus)
             val showArchived = includesArchived(group)
@@ -79,31 +72,19 @@ internal fun sessionGroupLabels(
     val keysByTitle = keys.groupBy { directoryTitle(it.cwd) }
     return buildMap {
         keysByTitle.forEach { (title, matchingKeys) ->
-            if (matchingKeys.size == 1) {
-                val single = matchingKeys.single()
-                val subtitle = if (single.environmentId != BuiltInLocalEnvironmentIdValue) {
-                    formatEnvironmentBadge(single.environmentId, environments[single.environmentId])
-                } else {
-                    null
-                }
-                put(single, SessionDirectoryLabel(title, subtitle))
-                return@forEach
-            }
             val distinctPaths = matchingKeys.map { it.cwd }.distinct()
             val pathLabels = if (distinctPaths.size > 1) {
                 groupLabels(distinctPaths)
             } else {
                 emptyMap()
             }
-            val keysByPath = matchingKeys.groupBy { it.cwd }
             matchingKeys.forEach { key ->
                 val pathSubtitle = pathLabels[key.cwd]?.subtitle
-                val samePathCount = keysByPath.getValue(key.cwd).size
-                val subtitle = if (samePathCount > 1 || key.environmentId != BuiltInLocalEnvironmentIdValue) {
-                    val envName = formatEnvironmentBadge(key.environmentId, environments[key.environmentId])
-                    if (pathSubtitle != null) "$envName · $pathSubtitle" else envName
-                } else {
-                    pathSubtitle
+                val envName = formatEnvironmentBadge(key.environmentId, environments[key.environmentId])
+                val subtitle = when {
+                    envName == null -> pathSubtitle
+                    pathSubtitle == null -> envName
+                    else -> "$envName · $pathSubtitle"
                 }
                 put(key, SessionDirectoryLabel(title, subtitle))
             }
@@ -111,8 +92,11 @@ internal fun sessionGroupLabels(
     }
 }
 
-private fun formatEnvironmentBadge(environmentId: String, descriptor: EnvironmentDescriptor?): String {
-    val baseName = descriptor?.displayName?.takeIf(String::isNotBlank) ?: environmentId
+private fun environmentLabel(environmentId: String, descriptor: EnvironmentDescriptor?): String? =
+    descriptor?.displayName?.takeIf(String::isNotBlank) ?: environmentId.takeIf(String::isNotBlank)
+
+private fun formatEnvironmentBadge(environmentId: String, descriptor: EnvironmentDescriptor?): String? {
+    val baseName = environmentLabel(environmentId, descriptor) ?: return null
     return when (descriptor?.status) {
         EnvironmentStatus.Offline -> "$baseName (offline)"
         EnvironmentStatus.Revoked -> "$baseName (revoked)"

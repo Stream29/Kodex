@@ -58,6 +58,9 @@ val packWebResources = tasks.register<Exec>("packWebResources") {
 
 kotlin {
     targets.withType<KotlinNativeTarget>().configureEach {
+        compilations.getByName("main").cinterops.create("loginTerminal") {
+            definitionFile.set(project.file("src/nativeInterop/cinterop/login_terminal.def"))
+        }
         val targetName = name
         val resourceObject = layout.buildDirectory.file("embedded-web/$targetName/frontend.o")
         val embedWebResources = tasks.register<Exec>("embed${targetName.replaceFirstChar { it.uppercase() }}WebResources") {
@@ -118,6 +121,7 @@ kotlin {
             implementation(project(":rpc-models"))
             implementation(project(":rpc-websocket"))
             implementation(project(":tool-unified-exec-contract"))
+            implementation(project(":utils-external-url"))
             implementation(project(":utils-kauri"))
             implementation(project(":utils-kotlinx-io-coroutines"))
             implementation(project(":utils-ktor-client-ext"))

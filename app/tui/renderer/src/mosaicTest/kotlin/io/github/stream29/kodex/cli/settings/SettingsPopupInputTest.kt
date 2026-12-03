@@ -65,7 +65,7 @@ val settingsPopupInputTest by testSuite {
                     assertTrue("Left sidebar width" in snapshot, snapshot)
                     assertEquals(0, refreshes.value)
                     for (page in listOf(
-                        SettingsPage.ContextSources, SettingsPage.OpenAi, SettingsPage.Mcp,
+                        SettingsPage.ContextSources, SettingsPage.OpenAi, SettingsPage.Access, SettingsPage.Mcp,
                         SettingsPage.Hooks, SettingsPage.CurrentSession, SettingsPage.NewSession,
                         SettingsPage.General, SettingsPage.OpenAi,
                     )) {

@@ -4,27 +4,28 @@ import com.charleskorn.kaml.SingleLineStringStyle
 import com.charleskorn.kaml.Yaml
 import com.charleskorn.kaml.YamlConfiguration
 import io.github.stream29.kodex.cli.rpc.RpcServices
+import io.github.stream29.kodex.clientagent.ClientAgentConfigStore
 import io.github.stream29.kodex.clientagent.ClientAgentDaemonOptions
+import io.github.stream29.kodex.clientagent.CloudDeviceLoginRole
+import io.github.stream29.kodex.clientagent.CloudDeviceLoginTarget
+import io.github.stream29.kodex.clientagent.clientAgentWebSocketUrl
+import io.github.stream29.kodex.clientagent.defaultClientAgentConfigFile
 import io.github.stream29.kodex.clientagent.executeClientAgentRegister
 import io.github.stream29.kodex.clientagent.executeClientAgentRun
+import io.github.stream29.kodex.env.protocol.BackendInstanceId
+import io.github.stream29.kodex.env.protocol.EnvironmentId
+import io.github.stream29.kodex.env.protocol.parseNormalizedBackendEndpoint
+import io.github.stream29.kodex.env.protocol.validateRemoteBackendUrl
 import io.github.stream29.kodex.rpc.client.RestoringRpcClient
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.CoroutineFileSystem
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSystem
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.writePrivateStringAtomically
 import io.github.stream29.kodex.utils.osenvironment.environmentVariable
-import kotlinx.coroutines.NonCancellable
-import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeout
 import kotlinx.io.files.Path
 import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
-import kotlin.time.Duration.Companion.seconds
-import kotlin.uuid.ExperimentalUuidApi
-import kotlin.uuid.Uuid
 
 internal data class PartialClientConfig(
     val backendUrl: String? = null,
@@ -139,12 +140,18 @@ internal suspend fun executeCliConfigCommand(
         }
     },
     writeStdout: (String) -> Unit = ::println,
+    login: CliCloudLogin = CliCloudLogin(),
 ): Int {
     val configPath = resolveClientConfigPath(command.configPath, env, defaultHome)
     when (command) {
         is ConfigLoginCommand -> {
-            val normalizedUrl = parseCloudBackendUrl(command.backendUrl)
-            val validatedToken = validateBackendTokenValue(command.token)
+            val normalizedUrl = resolveClientLoginBackendUrl(command.backendUrl, configPath, env, fileSystem)
+                ?: login.promptForBackendUrl(command.login)
+            val validatedToken = command.token ?: login.login(
+                normalizedUrl,
+                CloudDeviceLoginTarget(CloudDeviceLoginRole.Frontend, "Kodex CLI"),
+                command.login,
+            )
             if (!command.noVerify) {
                 verifyConnection(normalizedUrl, validatedToken)
             }
@@ -227,6 +234,7 @@ internal suspend fun executeCliDaemonCommand(
     command: DaemonLeafCommand,
     output: (message: String, error: Boolean) -> Unit = ::printCliMessage,
     env: ((String) -> String?)? = null,
+    login: CliCloudLogin = CliCloudLogin(terminal = CliLoginTerminal(write = { output(it, true) })),
 ): Int {
     val options = ClientAgentDaemonOptions(
         backendUrl = command.daemon.backendUrl,
@@ -240,7 +248,58 @@ internal suspend fun executeCliDaemonCommand(
         reconnectDelayMillis = command.daemon.reconnectDelayMillis,
     )
     return when (command) {
-        is DaemonRegisterCommand -> executeClientAgentRegister(options, output = output, env = env)
+        is DaemonRegisterCommand -> {
+            val effectiveEnv = env ?: ::environmentVariable
+            val envHasToken = !effectiveEnv("KODEX_AGENT_TOKEN").isNullOrBlank()
+            val registration = if (options.token != null || (envHasToken && !command.login.requestsPassword)) {
+                options
+            } else {
+                authorizeDaemonRegistration(options, command.login, effectiveEnv, login)
+            }
+            executeClientAgentRegister(registration, output = output, env = env)
+        }
         is DaemonRunCommand -> executeClientAgentRun(options, output = output, env = env)
     }
+}
+
+private suspend fun authorizeDaemonRegistration(
+    options: ClientAgentDaemonOptions,
+    loginOptions: CliDeviceLoginOptions,
+    env: (String) -> String?,
+    login: CliCloudLogin,
+): ClientAgentDaemonOptions {
+    val id = EnvironmentId(
+        options.envId ?: env("KODEX_AGENT_ENV_ID")?.trim()?.takeIf(String::isNotEmpty)
+        ?: throw IllegalArgumentException("Missing --env-id (or KODEX_AGENT_ENV_ID)."),
+    )
+    // The issuance API trims IDs. Reject a noncanonical argument rather than saving a different identity.
+    require(id.value == id.value.trim() && id.value.none(Char::isISOControl)) {
+        "Environment ID must not contain surrounding whitespace or control characters."
+    }
+    val backendUrl = options.backendUrl
+        ?: env("KODEX_AGENT_BACKEND_URL")?.trim()?.takeIf(String::isNotEmpty)
+        ?: throw IllegalArgumentException("Missing --backend-url (or KODEX_AGENT_BACKEND_URL).")
+    val path = options.configPath?.let(::Path) ?: defaultClientAgentConfigFile(env)
+    val existing = if (SystemCoroutineFileSystem.exists(path)) ClientAgentConfigStore.load(path) else null
+    val sameTarget = existing?.takeIf {
+        it.environmentId == id &&
+            clientAgentWebSocketUrl(it.backendUrl, it.allowInsecureLoopback) ==
+            clientAgentWebSocketUrl(backendUrl, options.allowInsecureLocal || it.allowInsecureLoopback)
+    }
+    val allowInsecure = options.allowInsecureLocal || (sameTarget?.allowInsecureLoopback == true)
+    validateRemoteBackendUrl(backendUrl, allowInsecure)
+    val displayName = options.displayName ?: sameTarget?.displayName
+        ?: env("KODEX_AGENT_NAME")?.trim()?.takeIf(String::isNotEmpty) ?: id.value
+    require(displayName.isNotBlank()) { "Environment display name must not be blank." }
+    options.hostname?.let { require(it.isNotBlank()) { "Hostname must not be blank." } }
+    options.expectedBackendInstanceId?.let(::BackendInstanceId)
+    val label = displayName.trim().takeIf { it.length <= 128 && it.none(Char::isISOControl) } ?: id.value
+    val authUrl = parseNormalizedBackendEndpoint(backendUrl, stripAgentConnectSuffix = true).httpBaseUrl
+    val token = login.login(
+        authUrl,
+        CloudDeviceLoginTarget(CloudDeviceLoginRole.Agent, label, id.value),
+        loginOptions,
+        allowInsecureLoopback = allowInsecure,
+    )
+    return options.copy(backendUrl = backendUrl, envId = id.value, displayName = displayName, token = token)
 }

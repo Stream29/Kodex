@@ -8,8 +8,6 @@ import io.github.stream29.kodex.app.ui.SettingsRenderer
 import io.github.stream29.kodex.app.ui.UiActionRole
 import io.github.stream29.kodex.app.ui.UiText
 import io.github.stream29.kodex.app.ui.UiTextRole
-import io.github.stream29.kodex.env.protocol.BuiltInLocalEnvironmentId
-import io.github.stream29.kodex.env.protocol.BuiltInLocalEnvironmentIdValue
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
@@ -46,12 +44,10 @@ public actual fun EnvironmentSettingsContent(
         } else {
             environments.forEach { env ->
                 key(env.environmentId.value) {
-                    val isBuiltInLocal = env.environmentId == BuiltInLocalEnvironmentId ||
-                        env.environmentId.value.trim() == BuiltInLocalEnvironmentIdValue
                     val isRevoked = env.status == EnvironmentStatus.Revoked
                     val isRevoking = env.environmentId in revokingEnvironmentIds
                     val displayName = env.displayName.ifBlank { env.environmentId.value }
-                    val label = if (isBuiltInLocal || displayName == env.environmentId.value) {
+                    val label = if (displayName == env.environmentId.value) {
                         "$displayName · ${env.status.settingsLabel()}"
                     } else {
                         "$displayName (${env.environmentId.value}) · ${env.status.settingsLabel()}"
@@ -68,16 +64,16 @@ public actual fun EnvironmentSettingsContent(
                         supportingText = details,
                         enabled = !isRevoked,
                     ) {
-                        when {
-                            !isBuiltInLocal && !isRevoked -> renderer.Action(
+                        if (isRevoked) {
+                            UiText("Revoked", UiTextRole.Supporting)
+                        } else {
+                            renderer.Action(
                                 label = if (isRevoking) "Revoking…" else "Revoke",
                                 onClick = { onRevoke(env.environmentId) },
                                 enabled = !isRevoking,
                                 autoFocus = false,
                                 role = UiActionRole.Destructive,
                             )
-                            isBuiltInLocal -> UiText("Built-in", UiTextRole.Supporting)
-                            else -> UiText("Revoked", UiTextRole.Supporting)
                         }
                     }
                 }

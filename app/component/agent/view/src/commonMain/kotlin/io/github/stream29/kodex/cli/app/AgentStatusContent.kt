@@ -7,9 +7,7 @@ import io.github.stream29.kodex.cli.agent.AgentRuntimeControl
 import io.github.stream29.kodex.cli.agent.canCompact
 import io.github.stream29.kodex.cli.agent.label
 import io.github.stream29.kodex.cli.agent.runtimeControl
-import io.github.stream29.kodex.env.protocol.BuiltInLocalEnvironmentIdValue
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
-import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.rpc.models.AgentStateValue
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
@@ -28,16 +26,8 @@ public actual fun AgentRuntimeStatusContent(
     environmentId: String,
     environment: EnvironmentDescriptor?,
 ) {
-    val resolvedEnvironmentId = environmentId.trim().ifEmpty { BuiltInLocalEnvironmentIdValue }
-    val environmentStatus = AgentEnvironmentStatus(
-        environmentId = resolvedEnvironmentId,
-        displayName = environment?.displayName?.takeIf(String::isNotBlank) ?: resolvedEnvironmentId,
-        status = environment?.status ?: if (resolvedEnvironmentId == BuiltInLocalEnvironmentIdValue) {
-            EnvironmentStatus.Online
-        } else {
-            null
-        },
-    )
+    val resolvedEnvironmentId = environmentId.trim()
+    val descriptor = environment?.takeIf { it.environmentId.value == resolvedEnvironmentId }
     renderer.Frame(
         regular = {
             tokenCount?.let { renderer.Text("${it}t") }
@@ -53,7 +43,13 @@ public actual fun AgentRuntimeStatusContent(
                 renderer.Action("Compact", state.canCompact(running), viewModel::forceCompact)
             }
             renderer.Configuration(viewModel.runtimeConfiguration)
-            renderer.Environment(environmentStatus)
+            if (resolvedEnvironmentId.isNotEmpty()) {
+                renderer.Environment(AgentEnvironmentStatus(
+                    environmentId = resolvedEnvironmentId,
+                    displayName = descriptor?.displayName?.takeIf(String::isNotBlank) ?: resolvedEnvironmentId,
+                    status = descriptor?.status,
+                ))
+            }
             renderer.Directory(settings.cwd, onBrowseWorkingDirectory)
         },
         settings = { renderer.Settings(onOpenSettings) },

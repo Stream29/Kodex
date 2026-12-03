@@ -34,7 +34,6 @@ import io.github.stream29.kodex.app.settings.contract.SettingsPage
 import io.github.stream29.kodex.app.settings.contract.SettingsViewModelArguments
 import io.github.stream29.kodex.app.settings.contract.SettingsViewModelFactory
 import io.github.stream29.kodex.app.settings.contract.OpenAiLoginViewModelFactory
-import io.github.stream29.kodex.env.protocol.BuiltInLocalEnvironmentIdValue
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -312,8 +311,11 @@ internal class ApplicationViewModelImpl(
         mutableNavigation.value = mutableNavigation.value.copy(selection = ApplicationTabSelection.NewSession)
     }
 
-    override suspend fun selectNewSessionInDirectory(cwd: String): Unit =
-        selectNewSessionInDirectory(cwd, BuiltInLocalEnvironmentIdValue)
+    override suspend fun selectNewSessionInDirectory(cwd: String): Unit = commandMutex.withLock {
+        ensureOpen()
+        newSession.updateWorkingDirectory(cwd)
+        mutableNavigation.value = mutableNavigation.value.copy(selection = ApplicationTabSelection.NewSession)
+    }
 
     override suspend fun selectNewSessionInDirectory(cwd: String, environmentId: String): Unit = commandMutex.withLock {
         ensureOpen()
@@ -503,7 +505,7 @@ internal class ApplicationViewModelImpl(
             sessionOwner != null -> resolveEnvironmentId(sessionOwner, target as? AgentViewModel)
             target is AgentViewModel -> target.environmentId.value
             target is AgentTabViewModel -> target.environmentId.value
-            else -> BuiltInLocalEnvironmentIdValue
+            else -> ""
         }
         val created = ApplicationPopupState.WorkingDirectory(
             createWorkingDirectoryViewModel(
@@ -516,18 +518,18 @@ internal class ApplicationViewModelImpl(
     }
 
     private fun resolveEnvironmentId(tab: AgentTabViewModel, agent: AgentViewModel?): String {
-        val agentEnv = agent?.environmentId?.value?.trim()?.takeIf { it.isNotEmpty() && it != BuiltInLocalEnvironmentIdValue }
+        val agentEnv = agent?.environmentId?.value?.trim()?.takeIf(String::isNotEmpty)
         if (agentEnv != null) return agentEnv
-        val tabEnv = tab.environmentId.value.trim().ifEmpty { BuiltInLocalEnvironmentIdValue }
-        if (tabEnv != BuiltInLocalEnvironmentIdValue) return tabEnv
+        val tabEnv = tab.environmentId.value.trim()
+        if (tabEnv.isNotEmpty()) return tabEnv
         val parents = mutableNavigation.value.parentAgentIds
         var ancestor = parents[tab.agentId]
         val visited = mutableSetOf<AgentId>()
         while (ancestor != null && visited.add(ancestor)) {
             val ancestorTab = mutableNavigation.value.tabs.firstOrNull { it.agentId == ancestor }
             if (ancestorTab != null) {
-                val ancestorEnv = ancestorTab.environmentId.value.trim().ifEmpty { BuiltInLocalEnvironmentIdValue }
-                if (ancestorEnv != BuiltInLocalEnvironmentIdValue) return ancestorEnv
+                val ancestorEnv = ancestorTab.environmentId.value.trim()
+                if (ancestorEnv.isNotEmpty()) return ancestorEnv
             }
             ancestor = parents[ancestor]
         }

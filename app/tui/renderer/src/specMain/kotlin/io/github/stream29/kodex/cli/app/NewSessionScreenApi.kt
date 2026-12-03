@@ -8,6 +8,7 @@ import io.github.stream29.kodex.cli.settings.NewLineKey
  * Renders the Application-owned singleton [viewModel].
  *
  * [statusBarRows] and [statusBar] are visual layout inputs for the host's shared runtime controls.
+ * [onOpenSettings] keeps settings reachable when daemon onboarding replaces those controls.
  * [onSubmit] carries the input-confirmed revision to the Application owner. Unmounting this
  * screen does not close the Composer or cancel work already accepted by that owner.
  */
@@ -19,5 +20,6 @@ public expect fun NewSessionScreen(
     newLineKey: NewLineKey,
     statusBarRows: (Int) -> Int,
     onSubmit: (expectedRevision: Long) -> Unit,
+    onOpenSettings: (() -> Unit)? = null,
     statusBar: @Composable (Int) -> Unit,
 ): Unit

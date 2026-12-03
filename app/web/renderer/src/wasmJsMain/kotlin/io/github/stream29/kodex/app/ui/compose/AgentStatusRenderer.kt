@@ -31,7 +31,6 @@ import io.github.stream29.kodex.cli.app.AgentStatusRenderer
 import io.github.stream29.kodex.cli.runtimeconfiguration.RuntimeConfigurationMenu
 import io.github.stream29.kodex.cli.runtimeconfiguration.RuntimeConfigurationMenuContent
 import io.github.stream29.kodex.cli.runtimeconfiguration.RuntimeMenuEntry
-import io.github.stream29.kodex.env.protocol.BuiltInLocalEnvironmentIdValue
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.env.protocol.OsPlatform
@@ -164,19 +163,17 @@ private class ComposeAgentStatusRenderer : AgentStatusRenderer {
         environments: List<EnvironmentDescriptor>,
         onSelectEnvironment: (String) -> Unit,
     ) {
-        val resolvedId = selectedEnvironmentId.trim().ifEmpty { BuiltInLocalEnvironmentIdValue }
+        val resolvedId = selectedEnvironmentId.trim()
         val selectedDescriptor = environments.firstOrNull { it.environmentId.value == resolvedId }
-        val displayName = selectedDescriptor?.displayName?.takeIf(String::isNotBlank) ?: resolvedId
-        val status = selectedDescriptor?.status ?: if (resolvedId == BuiltInLocalEnvironmentIdValue) {
-            EnvironmentStatus.Online
-        } else {
-            null
-        }
+        val displayName = selectedDescriptor?.displayName?.takeIf(String::isNotBlank)
+            ?: resolvedId.ifEmpty { "No daemon selected" }
+        val status = selectedDescriptor?.status
         val statusText = status.statusLabel()
-        val enabled = environments.isNotEmpty()
+        val onlineEnvironments = environments.filter { it.status == EnvironmentStatus.Online }
+        val enabled = onlineEnvironments.isNotEmpty()
         var expanded by remember { mutableStateOf(false) }
         var mounted by remember { mutableStateOf(true) }
-        val currentEnvironments by rememberUpdatedState(environments)
+        val currentOnline by rememberUpdatedState(onlineEnvironments)
         val currentSelect by rememberUpdatedState(onSelectEnvironment)
         val triggerFocus = remember { FocusRequester() }
         val scope = rememberCoroutineScope()
@@ -186,7 +183,7 @@ private class ComposeAgentStatusRenderer : AgentStatusRenderer {
             scope.launch {
                 withFrameNanos { }
                 withFrameNanos { }
-                if (mounted && currentEnvironments.isNotEmpty() && !expanded) {
+                if (mounted && currentOnline.isNotEmpty() && !expanded) {
                     try { triggerFocus.requestFocus() } catch (_: IllegalStateException) { }
                 }
             }
@@ -197,14 +194,14 @@ private class ComposeAgentStatusRenderer : AgentStatusRenderer {
                 onClick = { expanded = true },
                 enabled = enabled,
                 modifier = Modifier.focusRequester(triggerFocus).semantics {
-                    contentDescription = "Environment: $displayName ($statusText)"
-                    stateDescription = statusText
+                    contentDescription = if (resolvedId.isEmpty()) displayName else "Environment: $displayName ($statusText)"
+                    if (resolvedId.isNotEmpty()) stateDescription = statusText
                 },
             ) {
                 EnvironmentStatusDot(environmentStatusDotColor(status, colors))
                 Spacer(Modifier.width(6.dp))
                 MaterialText(
-                    text = "$displayName · $statusText",
+                    text = if (resolvedId.isEmpty()) displayName else "$displayName · $statusText",
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
@@ -216,9 +213,9 @@ private class ComposeAgentStatusRenderer : AgentStatusRenderer {
                     restoreTrigger()
                 },
             ) {
-                val initialFocusKey = (environments.firstOrNull { it.environmentId.value == resolvedId }
-                    ?: environments.firstOrNull())?.environmentId?.value
-                environments.forEach { env ->
+                val initialFocusKey = (onlineEnvironments.firstOrNull { it.environmentId.value == resolvedId }
+                    ?: onlineEnvironments.firstOrNull())?.environmentId?.value
+                onlineEnvironments.forEach { env ->
                     val envId = env.environmentId.value
                     key(envId) {
                         val isSelected = envId == resolvedId
@@ -229,17 +226,16 @@ private class ComposeAgentStatusRenderer : AgentStatusRenderer {
                             if (env.hostname.isNotBlank()) add(env.hostname)
                             add(optionStatus)
                         }.joinToString(" · ")
-                        val isSelectable = env.status != EnvironmentStatus.Revoked
                         EnvironmentDropdownItem(
                             environmentId = envId,
                             displayName = optionName,
                             details = details,
                             status = env.status,
                             selected = isSelected,
-                            autoFocus = envId == initialFocusKey && isSelectable,
-                            enabled = enabled && expanded && isSelectable,
+                            autoFocus = envId == initialFocusKey,
+                            enabled = expanded,
                             onClick = {
-                                if (mounted && expanded && isSelectable && currentEnvironments.any { it.environmentId.value == envId }) {
+                                if (mounted && expanded && currentOnline.any { it.environmentId.value == envId }) {
                                     expanded = false
                                     currentSelect(envId)
                                     restoreTrigger()

@@ -37,19 +37,25 @@ import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputQuestion
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 import io.github.stream29.kodex.tool.unifiedexec.ExecCommandArguments
+import io.github.stream29.kodex.tool.unifiedexec.UnifiedExecClient
 import io.github.stream29.kodex.tool.unifiedexec.UnifiedExecMinimumYieldTimeMillis
+import io.github.stream29.kodex.tool.unifiedexec.UnifiedExecOutput
+import io.github.stream29.kodex.tool.unifiedexec.UnifiedExecProcessSession
 import io.github.stream29.kodex.utils.coroutines.cancelAndJoin
+import io.github.stream29.kodex.utils.shellclient.StdoutSlice
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withTimeout
+import kotlinx.io.files.Path
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
@@ -263,7 +269,7 @@ val agentEventBusTest by testSuite(
     }
 }
 
-val agentEventBusRealTerminalTest by testSuite(
+val agentEventBusDaemonTerminalTest by testSuite(
     compartment = { TestCompartment.RealTime },
     testConfig = TestConfig.testScope(isEnabled = false, timeout = 30.seconds),
 ) {
@@ -297,13 +303,13 @@ val agentEventBusRealTerminalTest by testSuite(
                         }
                     }
                 }
-                val repository = scope.InMemoryKodexSessionRepository(testKodexAgentDependencies(client))
+                val repository = scope.InMemoryKodexSessionRepository(testKodexAgentDependencies(client, execClient = FakeDaemonTerminalClient()))
                 AgentEventBus(repository)
                 val session = repository.open(repository.create())
                 val runtime = session.runtime
                 runtime.modify { it.initialize(KodexAgentSettings(OpenAiModelId("test-model"))) }
                 terminalId = assertNotNull(runtime.unifiedExecToolClient.execCommand(ExecCommandArguments(
-                    command = "IFS= read -r line", name = "Wait for fixture input", yieldTimeMillis = UnifiedExecMinimumYieldTimeMillis,
+                    command = "fixture wait for input", name = "Wait for fixture input", yieldTimeMillis = UnifiedExecMinimumYieldTimeMillis,
                 )).sessionId)
                 if (alreadyExited) {
                     val process = runtime.unifiedExecToolClient.activeSessions.value.getValue(terminalId)
@@ -368,7 +374,7 @@ val agentEventBusRealTerminalTest by testSuite(
                 }
             }
 
-            val repository = scope.InMemoryKodexSessionRepository(testKodexAgentDependencies(client))
+            val repository = scope.InMemoryKodexSessionRepository(testKodexAgentDependencies(client, execClient = FakeDaemonTerminalClient()))
             val bus = AgentEventBus(repository)
             val agentId = repository.create()
             val session = repository.open(agentId)
@@ -378,7 +384,7 @@ val agentEventBusRealTerminalTest by testSuite(
 
             val execOut = session.runtime.unifiedExecToolClient.execCommand(
                 ExecCommandArguments(
-                    command = "IFS= read -r line; printf 'done:%s\\n' \"\$line\"",
+                    command = "fixture interactive worker",
                     name = "interactive-worker",
                     yieldTimeMillis = UnifiedExecMinimumYieldTimeMillis,
                 ),
@@ -414,5 +420,35 @@ val agentEventBusRealTerminalTest by testSuite(
         } finally {
             scope.cancelAndJoin()
         }
+    }
+}
+
+private class FakeDaemonTerminalClient : UnifiedExecClient {
+    override val activeSessions = MutableStateFlow<Map<Int, UnifiedExecProcessSession>>(emptyMap())
+
+    override suspend fun execCommand(arguments: ExecCommandArguments): UnifiedExecOutput {
+        val session = object : UnifiedExecProcessSession {
+            override val sessionId = 41
+            override val registrationNonce = "daemon-terminal-41"
+            override val cwd = Path("/daemon/work")
+            override val arguments = arguments
+            override val exitCode = MutableStateFlow<Int?>(null)
+
+            override suspend fun readOutput(offset: ULong, limit: UInt): StdoutSlice =
+                StdoutSlice(byteArrayOf(), byteArrayOf(), 0uL, 0uL, 0uL, 0uL)
+
+            override suspend fun writeStdin(chars: String, closeInput: Boolean) {
+                if (closeInput) close()
+            }
+
+            override fun close() { exitCode.value = 0 }
+        }
+        activeSessions.value = mapOf(session.sessionId to session)
+        return UnifiedExecOutput("fake-chunk", 0.0, sessionId = session.sessionId, originalTokenCount = 0, output = "")
+    }
+
+    override fun close() {
+        activeSessions.value.values.forEach { it.close() }
+        activeSessions.value = emptyMap()
     }
 }

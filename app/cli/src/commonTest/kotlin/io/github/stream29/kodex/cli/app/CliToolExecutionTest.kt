@@ -11,9 +11,15 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
+import io.github.stream29.kodex.app.faketest.FakeDaemonId
 import io.github.stream29.kodex.app.faketest.fakeDefaultBackendSettings
 import io.github.stream29.kodex.app.faketest.withFakeBackendServices
 import io.github.stream29.kodex.cli.rpc.RpcServices
+import io.github.stream29.kodex.env.protocol.EnvironmentCapabilities
+import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
+import io.github.stream29.kodex.env.protocol.EnvironmentId
+import io.github.stream29.kodex.env.protocol.EnvironmentStatus
+import io.github.stream29.kodex.env.protocol.OsPlatform
 import io.github.stream29.kodex.mcp.contract.McpAuthenticationState
 import io.github.stream29.kodex.mcp.contract.McpCatalogTool
 import io.github.stream29.kodex.mcp.contract.McpClientFailureReason
@@ -33,7 +39,9 @@ import io.github.stream29.kodex.rpc.models.AgentSqlError
 import io.github.stream29.kodex.rpc.models.AgentSqlQueryResult
 import io.github.stream29.kodex.rpc.models.AgentSqlResultJson
 import io.github.stream29.kodex.rpc.models.SessionSpawnRequest
+import io.github.stream29.kodex.rpc.models.SessionSpawnRejection
 import io.github.stream29.kodex.rpc.models.SessionSpawnResult
+import io.github.stream29.kodex.rpc.models.SessionSpawnSource
 import io.github.stream29.kodex.rpc.models.SubagentSpawnRequest
 import io.github.stream29.kodex.rpc.models.SubagentSpawnResult
 import io.github.stream29.kodex.rpc.models.SubagentSpawnStage
@@ -77,6 +85,96 @@ import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.int
 
 val cliToolExecutionTest by testSuite(compartment = { TestCompartment.RealTime }) {
+    test("session spawn selects exactly one online daemon without rebasing the directory") {
+        val home = Path(SystemTemporaryDirectory, "kodex-cli-environment-${Random.nextLong().toULong()}")
+        withFakeBackendServices(home = home) { backend ->
+            fun daemon(id: String, status: EnvironmentStatus) = EnvironmentDescriptor(
+                environmentId = EnvironmentId(id), displayName = id, osPlatform = OsPlatform.Linux,
+                hostname = id, capabilities = EnvironmentCapabilities(), status = status,
+            )
+            val alice = daemon("alice", EnvironmentStatus.Online)
+            val bob = daemon("bob", EnvironmentStatus.Online)
+            var inventory = listOf(alice.copy(status = EnvironmentStatus.Offline), bob.copy(status = EnvironmentStatus.Revoked))
+            var inventoryReads = 0
+            val requests = mutableListOf<SessionSpawnRequest>()
+            var reply: SessionSpawnResult = SessionSpawnResult.Created(AgentId(42), "fixture-invocation")
+            val global = object : GlobalRpc by backend.global {
+                override suspend fun getEnvironments(): List<EnvironmentDescriptor> {
+                    inventoryReads++
+                    return inventory
+                }
+
+                override suspend fun spawnSession(request: SessionSpawnRequest): SessionSpawnResult {
+                    requests += request
+                    return reply
+                }
+            }
+            withInMemoryRpc(registerServices = { registerService(GlobalRpc::class) { global } }) { raw ->
+                val services = RpcServices(RestoringRpcClient(raw))
+                suspend fun spawn(
+                    vararg args: String,
+                    expectedExit: Int = 0,
+                    env: Map<String, String> = emptyMap(),
+                ): CliOperationEnvelope {
+                    val lines = mutableListOf<String>()
+                    val exit = dispatchCliWithToolRpc(
+                        arguments = listOf("session", "spawn") + args,
+                        output = { value, error -> assertFalse(error); lines += value },
+                        env = env::get,
+                        resolveBackend = { CloudBackendConfig("https://cloud.example.com/kodex", "fixture-backend-token") },
+                        openServices = { _, use -> use(services) },
+                    ) { leaf, invoke -> invoke(assertIs<SessionSpawnCommand>(leaf)) }
+                    assertEquals(expectedExit, exit, lines.toString())
+                    assertFalse("fixture-backend-token" in lines.single())
+                    return CliToolJson.decodeFromString(CliOperationEnvelope.serializer(), lines.single())
+                }
+
+                val none = checkNotNull(spawn(expectedExit = 1).error)
+                assertEquals("environment_required", none.code)
+                assertEquals(CliOperationOutcome.Rejected, none.outcome)
+                assertContains(none.message, """kodex daemon register --backend-url "https://cloud.example.com/kodex" --env-id """)
+
+                inventory = listOf(bob, alice)
+                val multiple = checkNotNull(spawn(expectedExit = 1).error)
+                assertEquals("environment_required", multiple.code)
+                assertContains(multiple.message, "--env-id <id>: alice, bob")
+                assertTrue(requests.isEmpty())
+
+                inventory = listOf(bob.copy(status = EnvironmentStatus.Offline), alice)
+                assertTrue(spawn("--cwd", "relative/project").ok)
+                assertEquals("alice", requests.last().environmentId)
+                assertEquals("relative/project", requests.last().workingDirectory)
+                assertEquals("", requests.last().launchDirectory)
+                assertEquals(3, inventoryReads)
+
+                assertTrue(spawn("--env-id", "bob").ok)
+                assertEquals("bob", requests.last().environmentId)
+                assertEquals(null, requests.last().workingDirectory)
+                val caller = mapOf(KodexAgentIdEnvironmentVariable to "21", KodexInvocationIdEnvironmentVariable to "calling-owner")
+                assertTrue(spawn(env = caller).ok)
+                assertEquals(SessionSpawnSource(AgentId(21), "calling-owner"), requests.last().source)
+                assertEquals(null, requests.last().environmentId)
+                assertEquals(null, requests.last().workingDirectory)
+                assertEquals(3, inventoryReads, "Explicit and inherited targets must not probe the operator-only inventory.")
+
+                for ((reason, code) in listOf(
+                    SessionSpawnRejection.EnvironmentRequired to "environment_required",
+                    SessionSpawnRejection.UnknownEnvironment to "unknown_environment",
+                    SessionSpawnRejection.EnvironmentOffline to "environment_offline",
+                    SessionSpawnRejection.EnvironmentRevoked to "environment_revoked",
+                    SessionSpawnRejection.InvalidSource to "invalid_source",
+                )) {
+                    reply = SessionSpawnResult.Rejected(reason)
+                    val rejected = checkNotNull(spawn("--env-id", "bob", expectedExit = 1, env = caller).error)
+                    assertEquals(code, rejected.code)
+                    assertEquals("create", rejected.phase)
+                    assertEquals(CliOperationOutcome.Rejected, rejected.outcome)
+                }
+                assertEquals(3, inventoryReads)
+            }
+        }
+    }
+
     test("agent spawn transports the caller, persists a child, and distinguishes a known partial result") {
         val root = Path(SystemTemporaryDirectory, "kodex-cli-subagent-${Random.nextLong().toULong()}")
         val fs = SystemCoroutineFileSystem
@@ -86,7 +184,9 @@ val cliToolExecutionTest by testSuite(compartment = { TestCompartment.RealTime }
                 home = root,
                 response = { awaitCancellation() },
             ) { backend ->
-                val response = backend.global.spawnSession(SessionSpawnRequest(root.toString()))
+                val response = backend.global.spawnSession(
+                    SessionSpawnRequest("", workingDirectory = root.toString(), environmentId = FakeDaemonId),
+                )
                 val created = assertIs<SessionSpawnResult.Created>(response, response.toString())
                 val runtime = object : AgentRuntimeRpc by backend.runtime {
                     override suspend fun spawnSubagent(request: SubagentSpawnRequest): SubagentSpawnResult {
@@ -148,7 +248,9 @@ val cliToolExecutionTest by testSuite(compartment = { TestCompartment.RealTime }
                 home = root,
             ) { backend ->
                 suspend fun newSession() = assertIs<SessionSpawnResult.Created>(
-                    backend.global.spawnSession(SessionSpawnRequest(root.toString())),
+                    backend.global.spawnSession(
+                        SessionSpawnRequest("", workingDirectory = root.toString(), environmentId = FakeDaemonId),
+                    ),
                 )
                 val caller = newSession()
                 val other = newSession()
@@ -235,7 +337,8 @@ val cliToolExecutionTest by testSuite(compartment = { TestCompartment.RealTime }
                     assertFalse(lines.single().contains(stdin.takeIf(String::isNotEmpty) ?: "Fixture reply lost"))
                     return CliToolJson.decodeFromString(CliOperationEnvelope.serializer(), lines.single())
                 }
-                val created = cli(listOf("session", "spawn", "--cwd", root.toString()), "", 0)
+                val spawnArgs = listOf("session", "spawn", "--env-id", FakeDaemonId, "--cwd", root.toString())
+                val created = cli(spawnArgs, "", 0)
                 val id = AgentId(checkNotNull(created.result).jsonObject.getValue("root_agent_id").jsonPrimitive.int)
                 assertEquals("false", created.result.jsonObject.getValue("submitted").jsonPrimitive.content)
                 assertEquals(0, backend.runtime.getLatestIndex(id))
@@ -252,7 +355,7 @@ val cliToolExecutionTest by testSuite(compartment = { TestCompartment.RealTime }
                 }
                 assertTrue(cli(listOf("agent", "stop", "--agent", "$id"), "", 0).ok)
                 loseSubmitReply = true
-                val unknown = cli(listOf("session", "spawn", "--cwd", root.toString(), "--stdin"), "private text", 1)
+                val unknown = cli(spawnArgs + "--stdin", "private text", 1)
                 val error = checkNotNull(unknown.error)
                 assertEquals(CliOperationOutcome.Unknown, error.outcome)
                 assertEquals("submit", error.phase)
@@ -692,7 +795,7 @@ val cliToolExecutionTest by testSuite(compartment = { TestCompartment.RealTime }
                 withInMemoryRpc(backend::register) { raw ->
                     val services = RpcServices(RestoringRpcClient(raw))
                     services.global.getModelsFlow().first { it.isNotEmpty() }
-                    val rootId = services.global.createSession(root.toString())
+                    val rootId = services.global.createSession(root.toString(), FakeDaemonId)
                     val envMap = mapOf(
                         KodexAgentIdEnvironmentVariable to rootId.toString(),
                         KodexHomeEnvironmentVariable to root.toString(),
@@ -723,7 +826,7 @@ val cliToolExecutionTest by testSuite(compartment = { TestCompartment.RealTime }
                             assertTrue(it.ok)
                         }
 
-                    val archived = services.global.createSession(root.toString())
+                    val archived = services.global.createSession(root.toString(), FakeDaemonId)
                     services.global.archiveSession(archived)
                     val expectedCatalog = services.global.getSessionCatalog(includeArchived = true)
                     val catalogResult = checkNotNull(query(listOf("session", "list")).result)

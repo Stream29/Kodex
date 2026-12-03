@@ -32,7 +32,7 @@ val subagentNavigationTest by testSuite(compartment = { TestCompartment.RealTime
     test("an open child gains a completion return only when the parent indexes its notice") {
         frontend(response = { awaitCancellation() }) {
             SystemCoroutineFileSystem.createDirectories(home)
-            val root = assertIs<SessionSpawnResult.Created>(services.global.spawnSession(SessionSpawnRequest(home.toString())))
+            val root = assertIs<SessionSpawnResult.Created>(services.global.spawnSession(fixtureSpawnRequest(home)))
             val view = application.openSession(root.rootAgentId)
             val parent = assertNotNull(view.rootAgent.value)
             val childId = spawn(root, "named child")
@@ -65,7 +65,7 @@ val subagentNavigationTest by testSuite(compartment = { TestCompartment.RealTime
         lateinit var raw: RpcClient
         frontend(response = { awaitCancellation() }, decorate = { raw = it; it }) {
             SystemCoroutineFileSystem.createDirectories(home)
-            val root = assertIs<SessionSpawnResult.Created>(services.global.spawnSession(SessionSpawnRequest(home.toString())))
+            val root = assertIs<SessionSpawnResult.Created>(services.global.spawnSession(fixtureSpawnRequest(home)))
             val view = application.openSession(root.rootAgentId)
             val original = assertNotNull(view.rootAgent.value)
             original.composer.update("unsent at root")
@@ -152,7 +152,7 @@ val subagentNavigationTest by testSuite(compartment = { TestCompartment.RealTime
                 }
             }) {
                 SystemCoroutineFileSystem.createDirectories(home)
-                val root = assertIs<SessionSpawnResult.Created>(services.global.spawnSession(SessionSpawnRequest(home.toString())))
+                val root = assertIs<SessionSpawnResult.Created>(services.global.spawnSession(fixtureSpawnRequest(home)))
                 val view = application.openSession(root.rootAgentId)
                 val original = assertNotNull(view.rootAgent.value)
                 val child = spawn(root, "fixture child")
@@ -210,7 +210,7 @@ val subagentNavigationTest by testSuite(compartment = { TestCompartment.RealTime
             }
         }) {
             SystemCoroutineFileSystem.createDirectories(home)
-            val root = assertIs<SessionSpawnResult.Created>(services.global.spawnSession(SessionSpawnRequest(home.toString())))
+            val root = assertIs<SessionSpawnResult.Created>(services.global.spawnSession(fixtureSpawnRequest(home)))
             val child = spawn(root, "direct child open")
             catalogCalls = 0
             val rootTab = application.openAgent(root.rootAgentId)
@@ -225,7 +225,7 @@ val subagentNavigationTest by testSuite(compartment = { TestCompartment.RealTime
         val available = MutableStateFlow(true)
         frontend(response = { awaitCancellation() }, connectionAvailable = { available.value }) {
             SystemCoroutineFileSystem.createDirectories(home)
-            val root = assertIs<SessionSpawnResult.Created>(services.global.spawnSession(SessionSpawnRequest(home.toString())))
+            val root = assertIs<SessionSpawnResult.Created>(services.global.spawnSession(fixtureSpawnRequest(home)))
             val view = assertIs<RpcSessionView>(application.openSession(root.rootAgentId))
             val original = assertNotNull(view.rootAgent.value)
             val child = spawn(root, "recoverable child fixture")
@@ -283,7 +283,7 @@ val subagentNavigationTest by testSuite(compartment = { TestCompartment.RealTime
             }
         }) {
             SystemCoroutineFileSystem.createDirectories(home)
-            val root = assertIs<SessionSpawnResult.Created>(services.global.spawnSession(SessionSpawnRequest(home.toString())))
+            val root = assertIs<SessionSpawnResult.Created>(services.global.spawnSession(fixtureSpawnRequest(home)))
             val parent = application.openSession(root.rootAgentId)
             enter(parent, spawn(root, "child with a late return anchor"))
             val child = assertNotNull(application.navigation.value.selectedTab)

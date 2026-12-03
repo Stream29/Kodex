@@ -8,11 +8,12 @@ import kotlinx.io.Source
  *
  * All external Cloud Backend networking, TLS, and Bearer credentials stay exclusively inside the
  * native main process. Before launching the window/browser, the host preflights the upstream
- * `/api/v1/auth/session` endpoint to verify authentication, business protocol compatibility, and
- * a valid authoritative `working_directory`. The loopback listener serves embedded Wasm assets,
+ * `/api/v1/auth/session` endpoint to verify authentication and business protocol compatibility.
+ * The loopback listener serves embedded Wasm assets,
  * exchanges a single-use launch ticket for an `HttpOnly; SameSite=Strict` session cookie, enforces
  * strict `Host`/`Origin` and CSP (`connect-src 'self' ws://127.0.0.1:<port>`), proxies
- * `GET /api/v1/auth/session` with `hostManagedAuth = true`, and relays `/rpc/v1` WebSocket frames
+ * `GET /api/v1/auth/session` with `hostManagedAuth = true` and the public backend URL for onboarding,
+ * and relays `/rpc/v1` WebSocket frames
  * 1:1 to the canonical upstream Cloud Backend without deserializing kRPC.
  */
 public expect suspend fun <R> withCloudDesktopFrontendHost(

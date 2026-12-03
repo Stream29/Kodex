@@ -13,7 +13,7 @@ public interface AgentTabViewModel : AutoCloseable {
     public val name: StateFlow<String>
     public val agent: StateFlow<AgentViewModel?>
     public val lifecycle: StateFlow<PersistedSessionLifecycleState>
-    /** Bound execution environment identifier for this tab's root Session (defaults to `"local"`). */
+    /** Daemon binding of this tab's root Session, or empty until loaded. */
     public val environmentId: StateFlow<String>
         get() = defaultAgentEnvironmentIdState()
 

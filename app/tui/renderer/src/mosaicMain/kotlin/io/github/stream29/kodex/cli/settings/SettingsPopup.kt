@@ -49,8 +49,9 @@ internal fun BoxScope.SettingsPopup(
         TitleChoiceField.Reasoning.name,
     )
     val authentication = rememberTuiDropdownState()
-    val renderer = remember(this, session, defaults, preferences, title, authentication) {
-        MosaicSettingsRoot(this, session, defaults, preferences, title, authentication)
+    val tokenRole = rememberTuiDropdownState()
+    val renderer = remember(this, session, defaults, preferences, title, authentication, tokenRole) {
+        MosaicSettingsRoot(this, session, defaults, preferences, title, authentication, tokenRole)
     }
     SettingsContent(viewModel, renderer, onDismissRequest, onOpenLogin)
 }
@@ -94,6 +95,7 @@ private class MosaicSettingsRoot(
     private val preferences: SettingsDropdownGroup,
     private val title: SettingsDropdownGroup,
     private val authentication: TuiDropdownState,
+    private val tokenRole: TuiDropdownState,
 ) : SettingsRootRenderer {
     private val authFields = MosaicSettingsRenderer(
         mapOf("AuthenticationSource" to authentication), inlineTriggerKeys = setOf("AuthenticationSource"),
@@ -103,6 +105,8 @@ private class MosaicSettingsRoot(
     )
     override val hooks: HookDialogRenderer = MosaicHookDialogs(box)
     override val mcp: McpDialogRenderer = MosaicMcpDialogs(box)
+    private val accessFields = MosaicSettingsRenderer(mapOf("DeviceTokenRole" to tokenRole))
+    override val access: AccessSettingsRenderer = MosaicAccessSettingsRenderer(accessFields)
     override val frontendErrorHooksLabel: String = "TUI local errors"
 
     @Composable
@@ -113,6 +117,7 @@ private class MosaicSettingsRoot(
             preferences.dismissAll()
             title.dismissAll()
             authentication.dismiss()
+            tokenRole.dismiss()
         }
     }
 
@@ -164,6 +169,7 @@ private class MosaicSettingsRoot(
             SettingsFieldGroup.Defaults -> defaults.renderer
             SettingsFieldGroup.Session -> session.renderer
             SettingsFieldGroup.Authentication -> authFields
+            SettingsFieldGroup.Access -> accessFields
         }
         with(renderer) { Menus() }
     }
@@ -177,6 +183,7 @@ private class MosaicSettingsRoot(
             SettingsModalFrame.ContextSource -> SettingsModalDialogFrame(title, 96, onDismiss, content)
             SettingsModalFrame.Logout -> AuthenticationLogoutFrame(title, onDismiss, content)
             SettingsModalFrame.UsageReset -> SettingsModalDialogFrame(title, 72, onDismiss, content)
+            SettingsModalFrame.Access -> SettingsModalDialogFrame(title, 72, onDismiss, content, scrollContent = true)
         }
     }
 
@@ -331,12 +338,17 @@ internal fun BoxScope.McpImportDialog(
 @Composable
 internal fun BoxScope.SettingsModalDialogFrame(
     title: String, maximumWidth: Int, onDismiss: () -> Unit, content: @Composable () -> Unit,
+    scrollContent: Boolean = false,
 ) {
-    val width = (LocalTerminalState.current.size.columns - 4).coerceIn(1, maximumWidth)
+    val size = LocalTerminalState.current.size
+    val width = (size.columns - 4).coerceIn(1, maximumWidth)
     TuiDialog(onDismissRequest = onDismiss, modifier = Modifier.width(width).background(SettingsDialogBackground)) {
         Column(Modifier.fillMaxWidth().background(SettingsDialogBackground)) {
             SettingsDialogHeader(title)
-            content()
+            if (scrollContent) {
+                Column(Modifier.fillMaxWidth().heightIn(max = (size.rows - 5).coerceAtLeast(1))
+                    .verticalScroll(remember { ScrollState() }), content = { content() })
+            } else content()
         }
     }
 }
@@ -382,4 +394,4 @@ internal fun SettingsPageViewport(width: Int, scrollState: ScrollState, content:
 }
 
 private const val SettingsMaximumWidth: Int = 84
-private const val SettingsNavigationWidth: Int = 18
+private const val SettingsNavigationWidth: Int = 19

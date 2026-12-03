@@ -5,6 +5,11 @@ internal data class TestShellCommand(
     val shell: Shell,
 )
 
+internal expect val shellPtySupportedForTest: Boolean
+
+internal val shellTestTtyModes: List<Boolean>
+    get() = if (shellPtySupportedForTest) listOf(false, true) else listOf(false)
+
 internal expect val oneShotProcessCommand: TestShellCommand
 
 internal expect val interactiveProcessCommand: TestShellCommand

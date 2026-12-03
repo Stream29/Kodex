@@ -1,0 +1,145 @@
+package = io.github.stream29.kodex.cli.app.logininterop
+---
+#include <stdlib.h>
+
+#ifdef _WIN32
+#include <windows.h>
+
+static HANDLE kodex_password_input;
+static DWORD kodex_password_original_mode;
+static volatile LONG kodex_password_active;
+
+static inline int kodex_login_is_terminal(void) {
+    DWORD mode;
+    return GetConsoleMode(GetStdHandle(STD_INPUT_HANDLE), &mode) != 0;
+}
+
+static int kodex_password_restore_mode(void) {
+    if (!kodex_password_active) return 1;
+    FlushConsoleInputBuffer(kodex_password_input);
+    if (!SetConsoleMode(kodex_password_input, kodex_password_original_mode)) return 0;
+    InterlockedExchange(&kodex_password_active, 0);
+    return 1;
+}
+
+static void kodex_password_at_exit(void) { kodex_password_restore_mode(); }
+
+static BOOL WINAPI kodex_password_control_handler(DWORD event) {
+    switch (event) {
+        case CTRL_C_EVENT:
+        case CTRL_BREAK_EVENT:
+        case CTRL_CLOSE_EVENT:
+        case CTRL_LOGOFF_EVENT:
+        case CTRL_SHUTDOWN_EVENT:
+            kodex_password_restore_mode();
+            break;
+    }
+    // Let the console run its ordinary handlers, including process termination.
+    return FALSE;
+}
+
+static inline int kodex_password_end(void) {
+    if (!kodex_password_restore_mode()) return 0;
+    SetConsoleCtrlHandler(kodex_password_control_handler, FALSE);
+    return 1;
+}
+
+static inline int kodex_password_begin(void) {
+    static int exit_registered;
+    if (kodex_password_active) return 0;
+    kodex_password_input = GetStdHandle(STD_INPUT_HANDLE);
+    if (!GetConsoleMode(kodex_password_input, &kodex_password_original_mode)) return 0;
+    if (!exit_registered) {
+        if (atexit(kodex_password_at_exit) != 0) return 0;
+        exit_registered = 1;
+    }
+    if (!SetConsoleCtrlHandler(kodex_password_control_handler, TRUE)) return 0;
+    InterlockedExchange(&kodex_password_active, 1);
+    DWORD current;
+    if (SetConsoleMode(kodex_password_input, kodex_password_original_mode & ~ENABLE_ECHO_INPUT) &&
+        GetConsoleMode(kodex_password_input, &current) && !(current & ENABLE_ECHO_INPUT)) return 1;
+    kodex_password_end();
+    return 0;
+}
+
+#else
+#include <errno.h>
+#include <signal.h>
+#include <stdio.h>
+#include <termios.h>
+#include <unistd.h>
+
+static int kodex_password_fd;
+static struct termios kodex_password_original_mode;
+static volatile sig_atomic_t kodex_password_active;
+static const int kodex_password_signals[] = { SIGINT, SIGTERM, SIGHUP, SIGQUIT, SIGTSTP };
+#define KODEX_PASSWORD_SIGNAL_COUNT (sizeof(kodex_password_signals) / sizeof(kodex_password_signals[0]))
+static struct sigaction kodex_password_previous[KODEX_PASSWORD_SIGNAL_COUNT];
+static size_t kodex_password_handlers;
+
+static inline int kodex_login_is_terminal(void) {
+    return isatty(fileno(stdin));
+}
+
+static int kodex_password_set_mode(const struct termios *mode) {
+    int result;
+    do {
+        result = tcsetattr(kodex_password_fd, TCSAFLUSH, mode);
+    } while (result == -1 && errno == EINTR);
+    return result == 0;
+}
+
+static int kodex_password_restore_mode(void) {
+    if (!kodex_password_active) return 1;
+    if (!kodex_password_set_mode(&kodex_password_original_mode)) return 0;
+    kodex_password_active = 0;
+    return 1;
+}
+
+static void kodex_password_at_exit(void) { kodex_password_restore_mode(); }
+
+static void kodex_password_interrupted(int sig) {
+    kodex_password_restore_mode();
+    // Don't resume a password read with echo restored (including Ctrl+Z).
+    _exit(128 + sig);
+}
+
+static inline int kodex_password_end(void) {
+    if (!kodex_password_restore_mode()) return 0;
+    while (kodex_password_handlers > 0) {
+        size_t i = --kodex_password_handlers;
+        sigaction(kodex_password_signals[i], &kodex_password_previous[i], NULL);
+    }
+    return 1;
+}
+
+static inline int kodex_password_begin(void) {
+    static int exit_registered;
+    if (kodex_password_active) return 0;
+    kodex_password_fd = fileno(stdin);
+    if (tcgetattr(kodex_password_fd, &kodex_password_original_mode) != 0 ||
+        tcgetpgrp(kodex_password_fd) != getpgrp()) return 0;
+    if (!exit_registered) {
+        if (atexit(kodex_password_at_exit) != 0) return 0;
+        exit_registered = 1;
+    }
+    struct sigaction action = { 0 };
+    action.sa_handler = kodex_password_interrupted;
+    sigfillset(&action.sa_mask);
+    for (size_t i = 0; i < KODEX_PASSWORD_SIGNAL_COUNT; i++) {
+        if (sigaction(kodex_password_signals[i], &action, &kodex_password_previous[i]) != 0) {
+            kodex_password_end();
+            return 0;
+        }
+        kodex_password_handlers++;
+    }
+    struct termios hidden = kodex_password_original_mode;
+    hidden.c_lflag &= ~(ECHO | ECHONL);
+    kodex_password_active = 1;
+    struct termios current;
+    if (kodex_password_set_mode(&hidden) && tcgetattr(kodex_password_fd, &current) == 0 &&
+        !(current.c_lflag & (ECHO | ECHONL))) return 1;
+    kodex_password_end();
+    return 0;
+}
+#endif

@@ -464,7 +464,7 @@ private suspend fun composerHost(
                 val views = RpcSessionViews(this, services, models,
                     reportUnhandledError = { error -> failures.update { it + error } })
                 try {
-                    val index = seededIndex ?: services.global.createSession(root.toString())
+                    val index = seededIndex ?: services.global.createSession(root.toString(), "test-daemon")
                     val view = views.open(index)
                     ComposerHostFixture(services, view, view, failures).block()
                 } finally { withContext(NonCancellable) { views.shutdown() } }

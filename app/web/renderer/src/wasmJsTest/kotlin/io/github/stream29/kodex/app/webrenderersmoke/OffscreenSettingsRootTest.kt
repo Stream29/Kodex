@@ -44,7 +44,6 @@ import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.env.protocol.OsPlatform
-import io.github.stream29.kodex.env.protocol.createBuiltInLocalEnvironmentDescriptor
 import io.github.stream29.kodex.openai.accountusage.CodexRateLimitResetOutcome
 import io.github.stream29.kodex.rpc.models.NotificationHookType
 import io.github.stream29.kodex.rpc.models.NotificationHook
@@ -727,7 +726,7 @@ val offscreenSettingsRootTest by testSuite {
         } finally { scene.close() }
     } }
 
-    test("SettingsPage.Environments lists built-in local and remote daemon and triggers revokeEnvironment") { settingsRootScene { fixture ->
+    test("SettingsPage.Environments lists offline and revoked daemons and allows revoking a daemon named local") { settingsRootScene { fixture ->
         val scene = OffscreenScene.create(width = 960, height = 640) {
             SettingsContent(fixture.root, rememberComposeSettingsRootRenderer(), { fixture.dismissals++ }, {})
         }
@@ -736,17 +735,16 @@ val offscreenSettingsRootTest by testSuite {
             scene.selectSettingsPage(SettingsPage.Environments)
             scene.settle {
                 scene.hasText("Execution environments") &&
-                    scene.hasText("local (localhost) · Online") &&
-                    scene.hasText("Built-in") &&
-                    scene.hasText("Remote Mac (remote-mac) · Online") &&
+                    scene.hasText("Workshop (local) · Offline") &&
+                    scene.hasText("Remote Mac (remote-mac) · Revoked") &&
                     scene.hasText("macOS · mac.local · Heartbeat: 1970-01-01T00:00:05Z") &&
                     scene.hasText("Revoke")
             }
-            assertEquals(1, scene.textCount("Revoke"), "Built-in local environment must not expose a Revoke button")
+            assertEquals(1, scene.textCount("Revoke"))
             scene.click("Revoke")
             scene.settle {
-                fixture.global.revokedEnvironmentIds == listOf(EnvironmentId("remote-mac")) &&
-                    scene.hasText("Remote Mac (remote-mac) · Revoked") &&
+                fixture.global.revokedEnvironmentIds == listOf(EnvironmentId("local")) &&
+                    scene.hasText("Workshop (local) · Revoked") &&
                     !scene.hasText("Revoke")
             }
         } finally { scene.close() }
@@ -798,14 +796,17 @@ internal class RootGlobalFixture(owner: CoroutineScope) : GlobalSettingsViewMode
     val mcpPorts = McpPorts()
     val environmentsState = MutableStateFlow(
         listOf(
-            createBuiltInLocalEnvironmentDescriptor(OsPlatform.Linux, "localhost"),
+            EnvironmentDescriptor(
+                EnvironmentId("local"), "Workshop", OsPlatform.Linux, "workshop-box",
+                EnvironmentCapabilities(), EnvironmentStatus.Offline,
+            ),
             EnvironmentDescriptor(
                 environmentId = EnvironmentId("remote-mac"),
                 displayName = "Remote Mac",
                 osPlatform = OsPlatform.Macos,
                 hostname = "mac.local",
                 capabilities = EnvironmentCapabilities(),
-                status = EnvironmentStatus.Online,
+                status = EnvironmentStatus.Revoked,
                 lastHeartbeatEpochMillis = 5_000L,
             ),
         ),

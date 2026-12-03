@@ -44,15 +44,18 @@ import io.ktor.websocket.readReason
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.getAndUpdate
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.sync.Mutex
@@ -73,7 +76,7 @@ import kotlin.time.Duration.Companion.seconds
 internal const val DesktopSessionCookieName: String = "kodex_desktop_session"
 private const val RelayMaxFrameBytes: Long = 16L * 1024L * 1024L
 private const val MaxSessionBodyBytes: Int = 65_536
-private val SecretHexPattern = Regex("[0-9a-f]{64}")
+internal val SecretHexPattern = Regex("[0-9a-f]{64}")
 private val AssetSegmentPattern = Regex("[A-Za-z0-9_@.-]+")
 
 private data class RelayTerminalRejection(
@@ -85,6 +88,18 @@ private data class ActiveRelaySession(
     val localSocket: DefaultWebSocketServerSession,
     val upstreamSocket: MutableStateFlow<DefaultWebSocketSession?> = MutableStateFlow(null),
 )
+
+private class RelayBackend(backendUrl: String, token: String, backendLabel: String?) {
+    val endpoint = parseNormalizedBackendEndpoint(backendUrl)
+    val token: String = token.trim().also {
+        require(it.isNotEmpty() && it.none { ch -> ch <= ' ' }) {
+            "Desktop frontend host requires a valid backend token."
+        }
+    }
+    val label: String? = backendLabel?.trim()?.takeIf { it.isNotEmpty() && '\u0000' !in it }
+    val sessionUrl = "${endpoint.httpBaseUrl}/api/v1/auth/session"
+    val wsUrl = endpoint.wsUrl("/rpc/v1?protocol=$BackendBusinessProtocol")
+}
 
 internal fun frontendAssetPath(path: String): Boolean =
     path.isNotEmpty() &&
@@ -145,27 +160,54 @@ private fun parseUpstreamSessionObject(body: String): JsonObject {
 
 private fun validatePreflightSession(root: JsonObject) {
     val authenticated = (root["authenticated"] as? JsonPrimitive)?.takeUnless { it.isString }?.booleanOrNull
+    if (authenticated == false) throw DesktopFrontendAuthenticationRequiredException(
+        "Cloud backend rejected host authentication.",
+    )
     check(authenticated == true) { "Cloud backend rejected host authentication." }
     val protocol = (root["business_protocol"] as? JsonPrimitive)?.takeIf { it.isString }?.content?.trim()
     check(protocol == BackendBusinessProtocol) {
         "Cloud backend business protocol (${protocol ?: "missing"}) is incompatible with this client ($BackendBusinessProtocol)."
     }
-    val cwd = (root["working_directory"] as? JsonPrimitive)?.takeIf { it.isString }?.content
-    check(!cwd.isNullOrBlank() && '\u0000' !in cwd) {
-        "Cloud backend returned an invalid authoritative working_directory."
-    }
 }
 
-private fun mergeHostManagedSessionJson(root: JsonObject, fallbackLabel: String?): String = buildJsonObject {
-    for ((key, value) in root) {
-        if (key == "hostManagedAuth") continue
-        put(key, value)
+private suspend fun preflightRelayBackend(http: HttpClient, backend: RelayBackend) {
+    val response = withContext(Dispatchers.Default) {
+        try {
+            http.clientRequest(backend.sessionUrl) {
+                method = HttpMethod.Get
+                clientHeader(HttpHeaders.Authorization, "Bearer ${backend.token}")
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Throwable) {
+            throw IllegalStateException("Could not reach cloud backend at ${backend.endpoint.httpBaseUrl}.", failure)
+        }
+    }
+    classifyHttpUpgradeStatus(response.status.value)?.let { rejection ->
+        val message = sanitizeUpstreamRejection(rejection).message
+        if (rejection == HttpUpgradeRejection.Unauthorized) throw DesktopFrontendAuthenticationRequiredException(message)
+        throw IllegalStateException(message)
+    }
+    check(response.status.value in 200..299) {
+        "Cloud backend preflight failed (HTTP ${response.status.value})."
+    }
+    validatePreflightSession(parseUpstreamSessionObject(response.bodyAsText()))
+}
+
+private fun mergeHostManagedSessionJson(
+    root: JsonObject,
+    fallbackLabel: String?,
+    publicBackendUrl: String,
+): String = buildJsonObject {
+    for (key in listOf("authenticated", "business_protocol", "backend_instance_id", "token_label")) {
+        root[key]?.let { put(key, it) }
     }
     val existingLabel = (root["token_label"] as? JsonPrimitive)?.takeIf { it.isString }?.content
     if (existingLabel.isNullOrBlank() && fallbackLabel != null) {
         put("token_label", fallbackLabel)
     }
     put("hostManagedAuth", true)
+    put("backend_url", publicBackendUrl)
 }.toString()
 
 private suspend fun closeSocketBounded(socket: DefaultWebSocketSession, reason: CloseReason) {
@@ -196,13 +238,23 @@ public actual suspend fun <R> withCloudDesktopFrontendHost(
     openResource: (String) -> Source?,
     newSecret: () -> String,
     block: suspend CoroutineScope.(privateLaunchUrl: String) -> R,
+): R = withDesktopRelay(RelayBackend(backendUrl, token, backendLabel), null, openResource, newSecret, block)
+
+public actual suspend fun <R> withCloudDesktopConnectHost(
+    defaultBackendUrl: String?,
+    login: DesktopConnectLogin,
+    openResource: (String) -> Source?,
+    newSecret: () -> String,
+    block: suspend CoroutineScope.(privateLaunchUrl: String) -> R,
+): R = withDesktopRelay(null, DesktopConnectOptions(defaultBackendUrl, login), openResource, newSecret, block)
+
+private suspend fun <R> withDesktopRelay(
+    configuredBackend: RelayBackend?,
+    connectOptions: DesktopConnectOptions?,
+    openResource: (String) -> Source?,
+    newSecret: () -> String,
+    block: suspend CoroutineScope.(privateLaunchUrl: String) -> R,
 ): R = coroutineScope {
-    val endpoint = parseNormalizedBackendEndpoint(backendUrl)
-    val validatedToken = token.trim()
-    require(validatedToken.isNotEmpty() && validatedToken.none { it <= ' ' || it == '\u0000' }) {
-        "Desktop frontend host requires a valid backend token."
-    }
-    val safeLabel = backendLabel.trim().takeIf { it.isNotEmpty() && '\u0000' !in it }
     val ticket = newSecret()
     val sessionSecret = newSecret()
     require(SecretHexPattern.matches(ticket) && SecretHexPattern.matches(sessionSecret)) {
@@ -211,8 +263,16 @@ public actual suspend fun <R> withCloudDesktopFrontendHost(
     require(ticket != sessionSecret) { "Desktop host launch ticket and session secret must differ." }
     check(openResource("index.html")?.use { true } == true) { "Embedded website unavailable." }
 
-    val upstreamSessionUrl = "${endpoint.httpBaseUrl}/api/v1/auth/session"
-    val upstreamWsUrl = endpoint.wsUrl("/rpc/v1?protocol=$BackendBusinessProtocol")
+    val relayLaunchRoute = if (connectOptions == null) "/launch" else DesktopConnectRelayPath
+    val relayLaunchPath = "$relayLaunchRoute?ticket=$ticket"
+    val relayBackend = MutableStateFlow(configuredBackend)
+    val connectSecrets = connectOptions?.let {
+        List(3) { newSecret() }.also { secrets ->
+            require(secrets.all(SecretHexPattern::matches) && (secrets + ticket + sessionSecret).toSet().size == 5) {
+                "Desktop connect secrets must be distinct 64-character lowercase hex strings."
+            }
+        }
+    }
 
     // Isolate short HTTP session probes from long-lived WebSocket sessions (safe for Linux KodexCurl).
     val probeHttp = HttpClient {
@@ -231,6 +291,27 @@ public actual suspend fun <R> withCloudDesktopFrontendHost(
             connectTimeoutMillis = 10_000
             requestTimeoutMillis = 30_000
         }
+    }
+
+    val connectJob = connectOptions?.let { Job(coroutineContext.job) }
+    val connect = if (connectOptions != null) {
+        val (connectTicket, cookieSecret, csrfSecret) = requireNotNull(connectSecrets)
+        DesktopConnect(
+            options = connectOptions,
+            scope = CoroutineScope(coroutineContext + requireNotNull(connectJob) + Dispatchers.Default),
+            ticket = connectTicket,
+            cookieSecret = cookieSecret,
+            csrfSecret = csrfSecret,
+            relayLaunchPath = relayLaunchPath,
+            activateRelay = { endpoint, token ->
+                val backend = RelayBackend(endpoint, token, parseNormalizedBackendEndpoint(endpoint).authority)
+                preflightRelayBackend(probeHttp, backend)
+                connectOptions.login.save(backend.endpoint.httpBaseUrl, backend.token)
+                relayBackend.value = backend
+            },
+        )
+    } else {
+        null
     }
 
     val ticketMutex = Mutex()
@@ -279,7 +360,7 @@ public actual suspend fun <R> withCloudDesktopFrontendHost(
                 finish()
                 return@intercept
             }
-            if (!call.hasValidDesktopSession(sessionSecret)) {
+            if (relayBackend.value == null || !call.hasValidDesktopSession(sessionSecret)) {
                 call.respondDesktopJson(
                     HttpStatusCode.Unauthorized,
                     desktopErrorJson("Desktop host session required."),
@@ -306,7 +387,9 @@ public actual suspend fun <R> withCloudDesktopFrontendHost(
         }
 
         routing {
-            get("/launch") {
+            connect?.installRoutes(this) { effectivePort() }
+
+            get(relayLaunchRoute) {
                 val port = call.effectivePort()
                 call.desktopSecurityHeaders(port)
                 if (!call.acceptsLoopbackRequest(port, originRequired = false)) {
@@ -316,9 +399,12 @@ public actual suspend fun <R> withCloudDesktopFrontendHost(
                     )
                     return@get
                 }
-                val candidate = call.request.queryParameters["ticket"]
+                val candidate = call.request.queryParameters.getAll("ticket")?.singleOrNull()
                 val admitted = ticketMutex.withLock {
-                    if (!ticketConsumed && candidate != null && constantTimeEquals(candidate, ticket)) {
+                    if (!ticketConsumed && relayBackend.value != null &&
+                        candidate != null && constantTimeEquals(candidate, ticket) &&
+                        (connect == null || connect.consumeHandoff(call, port))
+                    ) {
                         ticketConsumed = true
                         true
                     } else {
@@ -332,6 +418,7 @@ public actual suspend fun <R> withCloudDesktopFrontendHost(
                     )
                     return@get
                 }
+                connect?.expireCookie(call, port)
                 call.response.cookies.append(
                     Cookie(
                         name = DesktopSessionCookieName,
@@ -354,7 +441,8 @@ public actual suspend fun <R> withCloudDesktopFrontendHost(
                     )
                     return@get
                 }
-                if (!call.hasValidDesktopSession(sessionSecret)) {
+                val backend = relayBackend.value
+                if (backend == null || !call.hasValidDesktopSession(sessionSecret)) {
                     call.respondDesktopJson(
                         HttpStatusCode.Unauthorized,
                         desktopErrorJson("Desktop host session required."),
@@ -367,9 +455,9 @@ public actual suspend fun <R> withCloudDesktopFrontendHost(
                 }
                 val upstreamResponse = try {
                     withContext(Dispatchers.Default) {
-                        probeHttp.clientRequest(upstreamSessionUrl) {
+                        probeHttp.clientRequest(backend.sessionUrl) {
                             method = HttpMethod.Get
-                            clientHeader(HttpHeaders.Authorization, "Bearer $validatedToken")
+                            clientHeader(HttpHeaders.Authorization, "Bearer ${backend.token}")
                         }
                     }
                 } catch (cancelled: CancellationException) {
@@ -422,7 +510,10 @@ public actual suspend fun <R> withCloudDesktopFrontendHost(
                     )
                     return@get
                 }
-                call.respondDesktopJson(HttpStatusCode.OK, mergeHostManagedSessionJson(root, safeLabel))
+                call.respondDesktopJson(
+                    HttpStatusCode.OK,
+                    mergeHostManagedSessionJson(root, backend.label, backend.endpoint.httpBaseUrl),
+                )
             }
 
             post("/api/v1/auth/login") {
@@ -442,6 +533,7 @@ public actual suspend fun <R> withCloudDesktopFrontendHost(
             }
 
             webSocket("/rpc/v1") {
+                val backend = checkNotNull(relayBackend.value)
                 val active = ActiveRelaySession(localSocket = this)
                 val admitted = sessionsMutex.withLock {
                     if (stopping) false else activeSessions.add(active)
@@ -454,8 +546,8 @@ public actual suspend fun <R> withCloudDesktopFrontendHost(
                     val upstream = try {
                         withContext(Dispatchers.Default) {
                             withTimeout(10.seconds) {
-                                wsHttp.webSocketSession(upstreamWsUrl) {
-                                    clientHeader(HttpHeaders.Authorization, "Bearer $validatedToken")
+                                wsHttp.webSocketSession(backend.wsUrl) {
+                                    clientHeader(HttpHeaders.Authorization, "Bearer ${backend.token}")
                                     clientHeader("X-Kodex-Protocol", BackendBusinessProtocol)
                                 }
                             }
@@ -525,13 +617,18 @@ public actual suspend fun <R> withCloudDesktopFrontendHost(
             }
 
             get("/") {
+                if (relayBackend.value == null) {
+                    call.desktopSecurityHeaders(call.effectivePort())
+                    call.respondText("Connect and sign in first.", status = HttpStatusCode.Forbidden)
+                    return@get
+                }
                 call.serveEmbeddedAsset(call.effectivePort(), "index.html", openResource)
             }
 
             get("/{path...}") {
                 val port = call.effectivePort()
                 val rawPath = call.request.path()
-                if (".." in rawPath || '\\' in rawPath || '\u0000' in rawPath) {
+                if (relayBackend.value == null || ".." in rawPath || '\\' in rawPath || '\u0000' in rawPath) {
                     call.desktopSecurityHeaders(port)
                     call.respondText("Not found.", status = HttpStatusCode.NotFound)
                     return@get
@@ -544,32 +641,12 @@ public actual suspend fun <R> withCloudDesktopFrontendHost(
 
     var primary: Throwable? = null
     try {
-        // Startup preflight: verify operator auth, protocol version, and authoritative working_directory
-        // BEFORE starting the loopback listener or opening Kauri WebView / browser.
-        val preflightResponse = withContext(Dispatchers.Default) {
-            try {
-                probeHttp.clientRequest(upstreamSessionUrl) {
-                    method = HttpMethod.Get
-                    clientHeader(HttpHeaders.Authorization, "Bearer $validatedToken")
-                }
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (failure: Throwable) {
-                throw IllegalStateException("Could not reach cloud backend at ${endpoint.httpBaseUrl}.", failure)
-            }
-        }
-        classifyHttpUpgradeStatus(preflightResponse.status.value)?.let { rejection ->
-            throw IllegalStateException(sanitizeUpstreamRejection(rejection).message)
-        }
-        check(preflightResponse.status.value in 200..299) {
-            "Cloud backend preflight failed (HTTP ${preflightResponse.status.value})."
-        }
-        validatePreflightSession(parseUpstreamSessionObject(preflightResponse.bodyAsText()))
-
+        // With configured credentials, preflight before listening or opening the window.
+        if (configuredBackend != null) preflightRelayBackend(probeHttp, configuredBackend)
         engine.startSuspend()
         val port = engine.engine.resolvedConnectors().single().port
         resolvedPort = port
-        block("http://127.0.0.1:$port/launch?ticket=$ticket")
+        block("http://127.0.0.1:$port${connect?.launchPath ?: relayLaunchPath}")
     } catch (failure: Throwable) {
         primary = failure
         throw failure
@@ -582,6 +659,7 @@ public actual suspend fun <R> withCloudDesktopFrontendHost(
                     if (primary == null) primary = failure else if (primary !== failure) primary.addSuppressed(failure)
                 }
             }
+            cleanup { connectJob?.cancelAndJoin() }
             sessionsMutex.withLock { stopping = true }
             cleanup { closeActiveSessions(CloseReason(CloseReason.Codes.GOING_AWAY, "Desktop host stopping.")) }
             cleanup { engine.stopSuspend() }
@@ -617,7 +695,7 @@ private suspend fun ApplicationCall.serveEmbeddedAsset(
     resource.use { respondSource(it, frontendAssetType(path)) }
 }
 
-private fun ApplicationCall.acceptsLoopbackRequest(port: Int, originRequired: Boolean): Boolean {
+internal fun ApplicationCall.acceptsLoopbackRequest(port: Int, originRequired: Boolean): Boolean {
     val expectedHost = "127.0.0.1:$port"
     if (request.headers.getAll(HttpHeaders.Host)?.singleOrNull() != expectedHost) return false
     val origins = request.headers.getAll(HttpHeaders.Origin)

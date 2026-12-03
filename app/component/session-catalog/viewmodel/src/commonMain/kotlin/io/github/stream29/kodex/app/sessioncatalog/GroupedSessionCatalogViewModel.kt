@@ -4,8 +4,6 @@ import io.github.stream29.kodex.app.sessioncatalog.SessionGroupFeed
 import io.github.stream29.kodex.app.sessiondelete.contract.SessionDeleteDependencies
 import io.github.stream29.kodex.app.sessiondelete.createSessionDeleteViewModel
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
-import io.github.stream29.kodex.env.protocol.OsPlatform
-import io.github.stream29.kodex.env.protocol.createBuiltInLocalEnvironmentDescriptor
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancel
@@ -20,7 +18,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
 private val DefaultSessionCatalogEnvironmentsFlow: StateFlow<List<EnvironmentDescriptor>> =
-    MutableStateFlow(listOf(createBuiltInLocalEnvironmentDescriptor(OsPlatform.Linux))).asStateFlow()
+    MutableStateFlow(emptyList<EnvironmentDescriptor>()).asStateFlow()
 
 public actual fun defaultSessionCatalogEnvironmentsState(): StateFlow<List<EnvironmentDescriptor>> =
     DefaultSessionCatalogEnvironmentsFlow

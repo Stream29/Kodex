@@ -1,5 +1,7 @@
 package io.github.stream29.kodex.utils.shellclient
 
+internal actual val shellPtySupportedForTest: Boolean = true
+
 private val testShell: Shell
     get() = requireNotNull(Shell.resolve(ShellType.PowerShell))
 

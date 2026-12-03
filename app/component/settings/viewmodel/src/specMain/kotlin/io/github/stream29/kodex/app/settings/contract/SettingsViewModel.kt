@@ -8,7 +8,8 @@ import kotlinx.coroutines.flow.StateFlow
  * Stable Settings navigation destinations; render every entry in this order.
  *
  * General renders application preferences; ContextSources renders built-in/custom sources;
- * OpenAi renders authentication and account usage together; Mcp and Hooks render their lists;
+ * OpenAi renders authentication and account usage together; Access renders backend credentials;
+ * Mcp and Hooks render their lists;
  * CurrentSession renders the captured Session's settings or its unavailable state;
  * NewSession renders defaults plus the independent automatic-title configuration.
  * Each page renders its child's loading/empty/unavailable/error branches, not a root copy.
@@ -18,6 +19,7 @@ public enum class SettingsPage {
     Environments,
     ContextSources,
     OpenAi,
+    Access,
     Mcp,
     Hooks,
     CurrentSession,
@@ -27,7 +29,7 @@ public enum class SettingsPage {
 /**
  * Root owner for one Settings popup.
  *
- * All three child handles are stable for this ViewModel's lifetime. The Session child remains
+ * Child handles are stable for this ViewModel's lifetime. The Session child remains
  * bound to the target captured when the popup opened, never to a later selected tab.
  * The implementation receives already constructed [global], [session] and [newSession] children;
  * it owns their disposal, not their borrowed stores, backend or application-scope writers.
@@ -54,13 +56,15 @@ public interface SettingsViewModel : AutoCloseable {
     public val session: SessionSettingsViewModel
     /** Stable shared new-session defaults editor, independent of local composer/cwd drafts. */
     public val newSession: NewSessionSettingsViewModel
+    /** Backend access editor when available in the host; never falls back to a different backend. */
+    public val access: AccessSettingsViewModel? get() = null
 
     /**
      * Switches navigation once; same-page and closed-owner requests are no-ops.
      *
      * Before publishing the new page, call only the leaving page's original hide operation:
      * CurrentSession→session, Mcp→MCP, Hooks→Hook, ContextSources→context sources,
-     * OpenAi→authentication.
+     * OpenAi→authentication, Access→access. Entering Access activates its metadata reads.
      * In particular NewSession does not close or re-create the defaults child. Hide clears that
      * child's unaccepted interactions, not its observations or already admitted application writes;
      * changing page does not cancel MCP OAuth. Leaving OpenAI clears unconfirmed logout.
@@ -80,8 +84,8 @@ public interface SettingsViewModel : AutoCloseable {
     public fun selectPage(page: SettingsPage): Unit
 
     /**
-     * Mark closed before disposing children, then call global, Session, defaults in that order.
-     * Nested finally blocks attempt Session/defaults disposal even if an earlier child throws.
+     * Mark closed before disposing children, then call Access, global, Session, defaults in that order.
+     * Nested finally blocks attempt remaining disposal even if an earlier child throws.
      * A later disposal exception replaces an earlier one, following ordinary finally semantics;
      * no rollback or exception aggregation is added. Subsequent close/select calls do nothing.
      * Session close cancels local CAS waits/releases its exact source. Global/defaults close

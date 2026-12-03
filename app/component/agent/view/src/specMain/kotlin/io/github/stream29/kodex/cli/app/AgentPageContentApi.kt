@@ -6,7 +6,6 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.app.agent.contract.*
 import io.github.stream29.kodex.app.history.contract.AgentHistoryViewModel
 import io.github.stream29.kodex.cli.settings.NewLineKey
-import io.github.stream29.kodex.env.protocol.BuiltInLocalEnvironmentIdValue
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.rpc.models.AgentStateValue
 
@@ -20,7 +19,7 @@ public data class AgentPageMeasureInputs(
     public val tokenCount: Long?,
     /** Number of pending panels mounted by this shared frame, used only for height allocation. */
     public val pendingToolPanelCount: Int = 0,
-    public val environmentId: String = BuiltInLocalEnvironmentIdValue,
+    public val environmentId: String = "",
     public val environment: EnvironmentDescriptor? = null,
 ) {
     init {

@@ -21,13 +21,21 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
 import io.github.stream29.kodex.agentstorage.contract.getCommitExact
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAtOrNull
-import io.github.stream29.kodex.env.protocol.BuiltInLocalEnvironmentIdValue
+import io.github.stream29.kodex.agentsession.test.TestDaemonId
+import io.github.stream29.kodex.env.protocol.ConnectionGeneration
+import io.github.stream29.kodex.env.protocol.EnvironmentCapabilities
+import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
+import io.github.stream29.kodex.env.protocol.EnvironmentId
+import io.github.stream29.kodex.env.protocol.EnvironmentStatus
+import io.github.stream29.kodex.env.protocol.OsPlatform
 import io.github.stream29.kodex.openai.client.OpenAiClient
 import io.github.stream29.kodex.openai.client.OpenAiLoginClient
 import io.github.stream29.kodex.openai.client.contract.OpenAiAuthStore
 import io.github.stream29.kodex.openai.client.contract.OpenAiClient as ModelClient
 import io.github.stream29.kodex.openai.client.contract.OpenAiLoginClient as LoginClient
 import io.github.stream29.kodex.rpc.models.BackendSettings
+import io.github.stream29.kodex.rpc.models.BackendChildDirectory
+import io.github.stream29.kodex.rpc.models.DirectoryListResult
 import io.github.stream29.kodex.rpc.models.DirectoryQuery
 import io.github.stream29.kodex.rpc.models.DirectoryQueryFailure
 import io.github.stream29.kodex.rpc.models.DirectoryValidationResult
@@ -41,6 +49,7 @@ import io.github.stream29.kodex.rpc.server.OAuthLoopbackListener
 import io.github.stream29.kodex.rpc.server.defaultBackendSettings
 import io.github.stream29.kodex.rpc.server.withBackendServicesWithPersistence
 import io.github.stream29.kodex.utils.coroutines.cancelAndJoin
+import io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSystem
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -97,6 +106,7 @@ public suspend fun <R> withInMemoryBackendServices(
     clock: Clock = Clock.System,
     openOAuthListener: suspend (CoroutineScope, OAuthTarget, List<String>) -> OAuthLoopbackListener =
         { _, _, candidates -> openTestLoopbackOAuthListener(candidates) },
+    additionalDaemons: List<String> = emptyList(),
     seed: suspend CoroutineScope.(KodexSessionRepository) -> Unit = {},
     block: suspend CoroutineScope.(BackendServices) -> R,
 ): R = withBackendServicesWithPersistence(
@@ -114,6 +124,7 @@ public suspend fun <R> withInMemoryBackendServices(
             owner = owner,
             dependencies = dependencies,
             checkAdmission = admission,
+            additionalDaemons = additionalDaemons,
         ).also { persistence ->
             owner.seed(persistence.sessionRepository)
         }
@@ -198,7 +209,14 @@ private class TestInMemoryBackendPersistence(
     owner: CoroutineScope,
     private val dependencies: KodexAgentDependencies,
     private val checkAdmission: () -> Unit,
+    additionalDaemons: List<String> = emptyList(),
 ) : BackendPersistence {
+    private val daemons = (listOf(TestDaemonId) + additionalDaemons).map { id ->
+        EnvironmentDescriptor(
+            EnvironmentId(id), "Fixture daemon $id", OsPlatform.Linux, id,
+            EnvironmentCapabilities(), EnvironmentStatus.Online, ConnectionGeneration(1),
+        )
+    }
     private val persistenceScope = CoroutineScope(owner.coroutineContext.minusKey(Job) + SupervisorJob())
     private val drainMutex = Mutex()
     private var drainResult: Result<Unit>? = null
@@ -256,7 +274,7 @@ private class TestInMemoryBackendPersistence(
     override val sessionGroupsNonce: Flow<Long> = groupsNonceFlow.asStateFlow()
 
     override fun sessionGroupNonce(cwd: String?, environmentId: String): Flow<Long> = flow {
-        val normalizedEnv = environmentId.trim().ifEmpty { BuiltInLocalEnvironmentIdValue }
+        val normalizedEnv = environmentId.trim()
         val key = InMemorySessionGroupKey(normalizedEnv, cwd)
         var last: Long? = null
         perGroupNonces.collect { map ->
@@ -276,7 +294,7 @@ private class TestInMemoryBackendPersistence(
             val storage = sessions.storageOrNull(entry.rootAgentId)
             val latest = storage?.latestIndex() ?: -1
             val cwd = if (latest >= 0) storage?.getSettingsAtOrNull(latest)?.cwd else null
-            val envId = entry.environmentId?.trim()?.takeIf(String::isNotEmpty) ?: BuiltInLocalEnvironmentIdValue
+            val envId = checkNotNull(entry.environmentId)
             grouped.getOrPut(InMemorySessionGroupKey(envId, cwd)) { mutableListOf() }.add(entry)
         }
         return grouped.entries.map { (groupKey, groupEntries) ->
@@ -302,9 +320,9 @@ private class TestInMemoryBackendPersistence(
         environmentId: String,
     ): BackendSessionGroupPage {
         ensureAdmission()
-        val normalizedEnv = environmentId.trim().ifEmpty { BuiltInLocalEnvironmentIdValue }
+        val normalizedEnv = environmentId.trim()
         val entries = sessions.listEntries(includeArchived = includeArchived).filter { entry ->
-            val entryEnv = entry.environmentId?.trim()?.takeIf(String::isNotEmpty) ?: BuiltInLocalEnvironmentIdValue
+            val entryEnv = entry.environmentId
             if (entryEnv != normalizedEnv) return@filter false
             val storage = sessions.storageOrNull(entry.rootAgentId)
             val latest = storage?.latestIndex() ?: -1
@@ -427,19 +445,37 @@ private class TestInMemoryBackendPersistence(
         sessions.closeAllSessions()
     }
 
+    override suspend fun getEnvironments(): List<EnvironmentDescriptor> = daemons
+
     override suspend fun validateEnvironmentDirectory(
         environmentId: String,
         query: DirectoryQuery,
-    ): DirectoryValidationResult? {
+    ): DirectoryValidationResult {
         ensureAdmission()
-        val norm = environmentId.trim().ifEmpty { BuiltInLocalEnvironmentIdValue }
-        if (norm == BuiltInLocalEnvironmentIdValue) return null
-        if (norm.endsWith("-offline")) {
-            return DirectoryValidationResult.Failure(DirectoryQueryFailure.FileSystem)
+        val norm = environmentId.trim()
+        if (daemons.none { it.environmentId.value == norm }) {
+            return DirectoryValidationResult.Failure(DirectoryQueryFailure.UnknownEnvironment)
         }
         val raw = query.path.trim()
         if (raw.isEmpty() || '\u0000' in raw) {
             return DirectoryValidationResult.Failure(DirectoryQueryFailure.InvalidPath)
+        }
+        // The fixture daemon uses a test-owned filesystem for the native test workspace.
+        if (norm == TestDaemonId && !raw.startsWith("~")) {
+            val candidate = Path(raw).let { path ->
+                if (path.isAbsolute || query.launchBaseDirectory.isBlank()) path
+                else Path(Path(query.launchBaseDirectory), raw)
+            }
+            val resolved = try {
+                SystemCoroutineFileSystem.resolve(candidate)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                return DirectoryValidationResult.Failure(DirectoryQueryFailure.NotDirectory)
+            }
+            return if (SystemCoroutineFileSystem.metadataOrNull(resolved)?.isDirectory == true) {
+                DirectoryValidationResult.Directory(resolved.toString())
+            } else DirectoryValidationResult.Failure(DirectoryQueryFailure.NotDirectory, resolved.parent?.toString())
         }
         val resolved = when {
             raw == "~" -> "/home/$norm"
@@ -449,6 +485,18 @@ private class TestInMemoryBackendPersistence(
         }
         return DirectoryValidationResult.Directory(resolved)
     }
+
+    override suspend fun listEnvironmentDirectories(environmentId: String, query: DirectoryQuery): DirectoryListResult =
+        when (val result = validateEnvironmentDirectory(environmentId, query)) {
+            is DirectoryValidationResult.Failure -> DirectoryListResult.Failure(result.reason, result.parentDirectory)
+            is DirectoryValidationResult.Directory -> {
+                val directory = Path(result.path)
+                val children = SystemCoroutineFileSystem.list(directory)
+                    .filter { SystemCoroutineFileSystem.metadataOrNull(it)?.isDirectory == true }
+                    .map { BackendChildDirectory(it.toString(), it.name) }
+                DirectoryListResult.Directories(result.path, directory.parent?.toString(), children)
+            }
+        }
 
     override suspend fun closeAndDrain(): Unit = withContext(NonCancellable) {
         drainMutex.withLock {

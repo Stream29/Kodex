@@ -35,7 +35,6 @@ import io.github.stream29.kodex.app.settings.contract.SettingsAuthenticationStat
 import io.github.stream29.kodex.app.usagereset.contract.UsageResetViewModel
 import io.github.stream29.kodex.cli.newsession.NewSessionDraftPort
 import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
-import io.github.stream29.kodex.env.protocol.BuiltInLocalEnvironmentIdValue
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.mcp.contract.McpManagedServerState
 import io.github.stream29.kodex.openai.ContentItem
@@ -243,7 +242,7 @@ public expect class RpcSessionDraft(
     views: RpcSessionViews,
     global: RpcGlobalSettings,
     ownerScope: CoroutineScope,
-    initialEnvironmentId: String = BuiltInLocalEnvironmentIdValue,
+    initialEnvironmentId: String = "",
 ) : NewSessionDraftPort {
     override val settings: StateFlow<KodexAgentSettings>
     override val composer: ComposerViewModel

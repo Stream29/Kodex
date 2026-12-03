@@ -1,6 +1,7 @@
 package io.github.stream29.kodex.cli.app
 
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.rememberUpdatedState
 import com.jakewharton.mosaic.ui.BoxScope
 import com.jakewharton.mosaic.ui.Text
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfiguration
@@ -17,7 +18,6 @@ import io.github.stream29.kodex.cli.components.statusBarWidth
 import io.github.stream29.kodex.cli.components.workingDirectoryStatusLabel
 import io.github.stream29.kodex.cli.settings.PopupMenuBackground
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
-import io.github.stream29.kodex.env.protocol.BuiltInLocalEnvironmentIdValue
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.env.protocol.OsPlatform
@@ -72,20 +72,23 @@ public actual fun BoxScope.NewSessionEnvironmentMenu(
     dropdowns: RuntimeConfigurationDropdowns,
     onSelectEnvironment: (String) -> Unit,
 ) {
-    if (environments.isEmpty()) return
-    val resolvedId = selectedEnvironmentId.trim().ifEmpty { BuiltInLocalEnvironmentIdValue }
+    val online = environments.filter { it.status == EnvironmentStatus.Online }
+    val currentOnline = rememberUpdatedState(online)
+    val currentSelect = rememberUpdatedState(onSelectEnvironment)
+    if (online.isEmpty()) return
+    val resolvedId = selectedEnvironmentId.trim()
     TuiDropdownMenu(
         dropdownState = dropdowns.environment,
         backgroundColor = PopupMenuBackground,
     ) {
-        environments.forEach { env ->
+        online.forEach { env ->
             val envId = env.environmentId.value
-            val isSelectable = env.status != EnvironmentStatus.Revoked
             TuiPopupMenuItem(
                 key = envId,
                 selected = envId == resolvedId,
-                enabled = isSelectable,
-                onClick = { if (isSelectable) onSelectEnvironment(envId) },
+                onClick = {
+                    if (currentOnline.value.any { it.environmentId.value == envId }) currentSelect.value(envId)
+                },
             ) {
                 Text(environmentMenuOptionLabel(env))
             }
@@ -98,12 +101,14 @@ internal fun newSessionEnvironmentStatusLabel(
     environments: List<EnvironmentDescriptor>,
     columns: Int,
 ): String {
-    val resolvedId = selectedEnvironmentId.trim().ifEmpty { BuiltInLocalEnvironmentIdValue }
+    val resolvedId = selectedEnvironmentId.trim()
+    if (resolvedId.isEmpty()) return "No daemon"
     val descriptor = environments.firstOrNull { it.environmentId.value == resolvedId }
     val statusSuffix = when (descriptor?.status) {
         EnvironmentStatus.Offline -> " (offline)"
         EnvironmentStatus.Revoked -> " (revoked)"
-        EnvironmentStatus.Online, null -> ""
+        EnvironmentStatus.Online -> ""
+        null -> " (unknown)"
     }
     if (columns < EnvironmentExpandedLabelMinimumColumns) {
         return "env:${resolvedId.ellipsizeToTerminalWidth(12)}$statusSuffix"

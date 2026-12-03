@@ -47,7 +47,6 @@ import io.github.stream29.kodex.cli.components.tuiInteractionTextStyle
 import io.github.stream29.kodex.cli.components.tuiPopupAnchor
 import io.github.stream29.kodex.cli.components.wrapToTerminalWidth
 import io.github.stream29.kodex.cli.sessiondelete.SessionDeletePopup
-import io.github.stream29.kodex.env.protocol.BuiltInLocalEnvironmentIdValue
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.utils.terminaltext.terminalCellWidth
 import kotlinx.coroutines.delay
@@ -186,14 +185,13 @@ private class MosaicSessionGroupsRendererImpl(
         val pathAnchor = rememberTuiPopupAnchor()
         val showArchived = rememberUpdatedState(row.showArchived)
         val canToggleArchived = rememberUpdatedState(row.canToggleArchived)
-        val showEnvironmentTag = row.environmentId != BuiltInLocalEnvironmentIdValue || row.environmentLabel != null
-        val envName = row.environmentLabel?.takeIf(String::isNotBlank) ?: row.environmentId
+        val envName = row.environmentLabel?.takeIf(String::isNotBlank) ?: row.environmentId.takeIf(String::isNotBlank)
         val statusSuffix = when (row.environmentStatus) {
             EnvironmentStatus.Offline -> " offline"
             EnvironmentStatus.Revoked -> " revoked"
             EnvironmentStatus.Online, null -> ""
         }
-        val envTag = if (showEnvironmentTag) "[${envName.visiblePathText()}$statusSuffix]" else null
+        val envTag = envName?.let { "[${it.visiblePathText()}$statusSuffix]" }
         fun isVisible(): Boolean = listState.contains(row)
         fun clearHover() {
             if (pathHover?.anchor === pathAnchor) pathHover = null

@@ -56,6 +56,7 @@ internal data class CloudBackendConfig(
 internal const val CloudRpcEndpointPath: String = "/rpc/v1"
 
 internal class MissingCloudBackendConfigurationException(message: String) : IllegalStateException(message)
+internal class CloudBackendAuthenticationRequiredException(message: String) : IllegalStateException(message)
 
 internal suspend fun resolveCloudBackendConfig(
     target: CliBackendTarget?,
@@ -83,7 +84,7 @@ internal suspend fun resolveCloudBackendConfig(
         ?: envUrl
         ?: savedConfig?.backendUrl
         ?: throw MissingCloudBackendConfigurationException(
-            "Missing cloud backend URL: run 'kodex config login --backend-url <url> --token <token>', " +
+            "Missing cloud backend URL: run 'kodex config login --backend-url <url>', " +
                 "pass --backend-url <url>, or set $KodexBackendUrlEnvironmentVariable.",
         )
     val url = parseCloudBackendUrl(rawUrl)
@@ -110,7 +111,7 @@ internal suspend fun resolveCloudBackendConfig(
         ?: matchedEnvToken
         ?: matchedSavedToken
         ?: throw MissingCloudBackendConfigurationException(
-            "Missing cloud backend token for $url: run 'kodex config login --backend-url <url> --token <token>', " +
+            "Missing cloud backend token for $url: run 'kodex config login --backend-url <url>', " +
                 "pass --token <token>, or set $KodexBackendTokenEnvironmentVariable.",
         )
     val token = validateBackendTokenValue(rawToken)
@@ -159,13 +160,12 @@ internal fun createCloudRpcHttpClient(): HttpClient = HttpClient {
 }
 
 /**
- * Preflights `GET <backendUrl>/api/v1/auth/session` with host Bearer credentials and returns the
- * backend-authoritative `"local"` default working directory.
+ * Verifies authentication and the business protocol via `GET <backendUrl>/api/v1/auth/session`.
  */
-internal suspend fun preflightCloudBackendWorkingDirectory(
+internal suspend fun preflightCloudBackendSession(
     backendUrl: String,
     token: String,
-): String {
+) {
     val endpoint = parseNormalizedBackendEndpoint(normalizeCloudBackendUrl(backendUrl))
     val validatedToken = validateBackendTokenValue(token)
     val http = HttpClient {
@@ -187,26 +187,29 @@ internal suspend fun preflightCloudBackendWorkingDirectory(
                 throw IllegalStateException("Could not reach cloud backend at ${endpoint.httpBaseUrl}.", failure)
             }
         }
-        terminalRejectionMessageForStatus(response.status.value)?.let { throw CloudTerminalRejection(it) }
-        check(response.status.value in 200..299) {
-            "Cloud backend session preflight failed (HTTP ${response.status.value})."
-        }
-        val body = response.bodyAsText()
-        val root = (runCatching { Json.parseToJsonElement(body) }.getOrNull() as? JsonObject)
-            ?: error("Cloud backend returned an invalid session payload.")
-        val authenticated = (root["authenticated"] as? JsonPrimitive)?.takeUnless { it.isString }?.booleanOrNull == true
-        check(authenticated) { "Cloud backend rejected authentication. Check your device token." }
-        val protocol = (root["business_protocol"] as? JsonPrimitive)?.takeIf { it.isString }?.content?.trim()
-        check(protocol == BackendBusinessProtocol) {
-            "Cloud backend business protocol (${protocol ?: "missing"}) is incompatible with this client ($BackendBusinessProtocol)."
-        }
-        val cwd = (root["working_directory"] as? JsonPrimitive)?.takeIf { it.isString }?.content
-        check(!cwd.isNullOrBlank() && '\u0000' !in cwd) {
-            "Cloud backend returned an invalid authoritative working_directory."
-        }
-        return cwd
+        checkCloudBackendSessionResponse(response.status.value) { response.bodyAsText() }
     } finally {
         withContext(NonCancellable) { http.close() }
+    }
+}
+
+internal suspend fun checkCloudBackendSessionResponse(statusCode: Int, readBody: suspend () -> String) {
+    if (statusCode == 401) {
+        throw CloudBackendAuthenticationRequiredException("Cloud backend rejected authentication (HTTP 401). Check your device token.")
+    }
+    terminalRejectionMessageForStatus(statusCode)?.let { throw CloudTerminalRejection(it) }
+    check(statusCode in 200..299) { "Cloud backend session preflight failed (HTTP $statusCode)." }
+    val body = readBody()
+    val root = (runCatching { Json.parseToJsonElement(body) }.getOrNull() as? JsonObject)
+        ?: error("Cloud backend returned an invalid session payload.")
+    val authenticated = (root["authenticated"] as? JsonPrimitive)?.takeUnless { it.isString }?.booleanOrNull
+        ?: error("Cloud backend returned an invalid session payload.")
+    if (!authenticated) {
+        throw CloudBackendAuthenticationRequiredException("Cloud backend rejected authentication. Check your device token.")
+    }
+    val protocol = (root["business_protocol"] as? JsonPrimitive)?.takeIf { it.isString }?.content?.trim()
+    check(protocol == BackendBusinessProtocol) {
+        "Cloud backend business protocol is missing or incompatible with this client ($BackendBusinessProtocol)."
     }
 }
 

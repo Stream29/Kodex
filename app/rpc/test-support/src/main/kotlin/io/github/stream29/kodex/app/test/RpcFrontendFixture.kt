@@ -40,7 +40,7 @@ public class RpcFrontendFixture internal constructor(
     internal lateinit var completion: Deferred<Unit>
 
     public suspend fun create(name: String = "Test Session"): PersistedSessionViewModel {
-        val session = sessions.open(services.global.createSession(root.toString()))
+        val session = sessions.open(services.global.createSession(root.toString(), io.github.stream29.kodex.agentsession.test.TestDaemonId))
         session.rename(name)
         session.settings.first { it.name == name }
         return session
@@ -69,6 +69,7 @@ public suspend fun startRpcFrontendFixture(
     response: suspend FlowCollector<ResponsesStreamEvent>.() -> Unit = { testAnswer() },
     seed: suspend CoroutineScope.(KodexSessionRepository, Path) -> Unit = { _, _ -> },
     frontendDispatcher: CoroutineDispatcher? = null,
+    additionalDaemons: List<String> = emptyList(),
 ): RpcFrontendFixture {
     val ready = CompletableDeferred<RpcFrontendFixture>()
     val finish = CompletableDeferred<Unit>()
@@ -95,6 +96,7 @@ public suspend fun startRpcFrontendFixture(
                 },
                 createClient = { client },
                 createLoginClient = { TestLoginClient },
+                additionalDaemons = additionalDaemons,
                 seed = { repository -> seed(repository, resolvedRoot) },
             ) { backend ->
                 withInMemoryRpc(backend::register) { raw ->
@@ -146,9 +148,10 @@ public suspend fun startRpcFrontendFixture(
 
 public suspend fun withRpcFrontend(
     response: suspend FlowCollector<ResponsesStreamEvent>.() -> Unit = { testAnswer() },
+    additionalDaemons: List<String> = emptyList(),
     block: suspend RpcFrontendFixture.() -> Unit,
 ): Unit = withContext(Dispatchers.Default) { withTimeout(45.seconds) {
-    val fixture = startRpcFrontendFixture(this, response)
+    val fixture = startRpcFrontendFixture(this, response, additionalDaemons = additionalDaemons)
     try { fixture.block() } finally { fixture.closeAndJoin() }
 } }
 

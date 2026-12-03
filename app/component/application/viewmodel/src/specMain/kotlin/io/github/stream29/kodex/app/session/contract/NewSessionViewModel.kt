@@ -5,8 +5,8 @@ import io.github.stream29.kodex.app.agent.contract.ComposerViewModel
 import io.github.stream29.kodex.app.agent.contract.defaultAgentEnvironmentIdState
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationViewModel
 import io.github.stream29.kodex.app.sessioncatalog.contract.defaultSessionCatalogEnvironmentsState
-import io.github.stream29.kodex.env.protocol.BuiltInLocalEnvironmentIdValue
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
+import io.github.stream29.kodex.env.protocol.daemonRegistrationCommand
 import kotlinx.coroutines.flow.StateFlow
 
 /**
@@ -22,12 +22,14 @@ public interface NewSessionViewModel : AgentSettingsViewModel, AutoCloseable {
     public val composer: ComposerViewModel
     /** Stable configuration child, owned by this singleton rather than its renderer. */
     public val runtimeConfiguration: RuntimeConfigurationViewModel
-    /** Currently selected execution environment identifier for this draft (defaults to `"local"`). */
+    /** Currently selected daemon identifier, or empty when none is available. */
     public val environmentId: StateFlow<String>
         get() = defaultAgentEnvironmentIdState()
     /** Live inventory of execution environments from the connected Backend. */
     public val environments: StateFlow<List<EnvironmentDescriptor>>
         get() = defaultSessionCatalogEnvironmentsState()
+    public val daemonRegistrationCommand: String
+        get() = daemonRegistrationCommand(null)
 
     /**
      * Switches the draft's selected execution environment to [environmentId] and resolves that
@@ -48,8 +50,8 @@ public interface NewSessionViewModel : AgentSettingsViewModel, AutoCloseable {
      * and admits its resume. Empty (length zero), stale and in-flight duplicate calls return null
      * without queueing another creation. Nonzero whitespace is valid input.
      *
-     * Success clears only the consumed revision and resets only an unedited working directory
-     * and environment selection. This child remains usable for another creation. Later edits are
+     * Success clears only the consumed revision and resets an unedited directory to the selected
+     * daemon's default. This child remains usable for another creation. Later edits are
      * never consumed by an old callback. Failure propagates, without replay, compensation,
      * deletion or forced navigation.
      *
@@ -66,10 +68,11 @@ public interface NewSessionViewModel : AgentSettingsViewModel, AutoCloseable {
     public suspend fun submit(expectedRevision: Long): PersistedSessionViewModel?
 }
 
-/** The CLI startup directory and environment, restored after each successfully consumed draft. */
+/** Optional initial path and preferred daemon, plus the public endpoint used for onboarding. */
 public data class NewSessionViewModelArguments(
-    public val initialWorkingDirectory: String,
-    public val initialEnvironmentId: String = BuiltInLocalEnvironmentIdValue,
+    public val initialWorkingDirectory: String = "",
+    public val initialEnvironmentId: String = "",
+    public val backendUrl: String? = null,
 )
 
 /** Creates stable Composer/configuration children without allocating backend storage. */

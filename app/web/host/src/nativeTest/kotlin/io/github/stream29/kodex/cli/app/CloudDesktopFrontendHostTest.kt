@@ -9,10 +9,13 @@ import io.ktor.client.plugins.websocket.webSocketSession
 import io.ktor.client.request.get
 import io.ktor.client.request.header
 import io.ktor.client.request.post
+import io.ktor.client.request.setBody
+import io.ktor.client.statement.HttpResponse
 import io.ktor.client.statement.bodyAsText
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
+import io.ktor.http.contentType
 import io.ktor.server.application.ApplicationCallPipeline
 import io.ktor.server.application.call
 import io.ktor.server.application.install
@@ -33,6 +36,7 @@ import io.ktor.websocket.readText
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
@@ -77,7 +81,6 @@ private data class UpstreamBehavior(
     val sessionStatus: MutableStateFlow<HttpStatusCode> = MutableStateFlow(HttpStatusCode.OK),
     val sessionProtocol: MutableStateFlow<String> = MutableStateFlow(BackendBusinessProtocol),
     val sessionAuthenticated: MutableStateFlow<Boolean> = MutableStateFlow(true),
-    val sessionWorkingDirectory: MutableStateFlow<String> = MutableStateFlow("/srv/kodex/workspace"),
     val wsRejectStatus: MutableStateFlow<HttpStatusCode?> = MutableStateFlow(null),
     val lastSessionAuthHeader: MutableStateFlow<String?> = MutableStateFlow(null),
     val lastSessionCookieHeader: MutableStateFlow<String?> = MutableStateFlow(null),
@@ -90,6 +93,7 @@ private data class UpstreamBehavior(
 
 private suspend fun <R> withFakeUpstreamCloudBackend(
     behavior: UpstreamBehavior = UpstreamBehavior(),
+    basePath: String = "",
     block: suspend (baseUrl: String) -> R,
 ): R {
     val server = embeddedServer(ServerCIO, host = "127.0.0.1", port = 0) {
@@ -97,7 +101,7 @@ private suspend fun <R> withFakeUpstreamCloudBackend(
             maxFrameSize = 16L * 1024L * 1024L
         }
         intercept(ApplicationCallPipeline.Plugins) {
-            if (call.request.path() == "/rpc/v1") {
+            if (call.request.path() == "$basePath/rpc/v1") {
                 val reject = behavior.wsRejectStatus.value
                 if (reject != null) {
                     call.respondText(
@@ -111,7 +115,7 @@ private suspend fun <R> withFakeUpstreamCloudBackend(
             }
         }
         routing {
-            get("/api/v1/auth/session") {
+            get("$basePath/api/v1/auth/session") {
                 behavior.lastSessionAuthHeader.value = call.request.headers[HttpHeaders.Authorization]
                 behavior.lastSessionCookieHeader.value = call.request.headers[HttpHeaders.Cookie]
                 behavior.lastSessionOriginHeader.value = call.request.headers[HttpHeaders.Origin]
@@ -129,14 +133,14 @@ private suspend fun <R> withFakeUpstreamCloudBackend(
                     buildJsonObject {
                         put("authenticated", behavior.sessionAuthenticated.value)
                         put("business_protocol", behavior.sessionProtocol.value)
-                        put("working_directory", behavior.sessionWorkingDirectory.value)
                         put("backend_instance_id", "backend-inst-real-42")
+                        put("backend_url", "https://ignore-upstream-value.example.com")
                     }.toString(),
                     ContentType.Application.Json,
                     HttpStatusCode.OK,
                 )
             }
-            webSocket("/rpc/v1") {
+            webSocket("$basePath/rpc/v1") {
                 behavior.lastWsAuthHeader.value = call.request.headers[HttpHeaders.Authorization]
                 behavior.lastWsProtocolHeader.value = call.request.headers["X-Kodex-Protocol"]
                 behavior.lastWsCookieHeader.value = call.request.headers[HttpHeaders.Cookie]
@@ -167,7 +171,7 @@ private suspend fun <R> withFakeUpstreamCloudBackend(
     server.startSuspend()
     val port = server.engine.resolvedConnectors().single().port
     return try {
-        block("http://127.0.0.1:$port")
+        block("http://127.0.0.1:$port$basePath")
     } finally {
         withContext(NonCancellable) { server.stopSuspend() }
     }
@@ -177,7 +181,7 @@ val cloudDesktopFrontendHostTest by testSuite {
     test("loopback security, session proxy, raw WS relay, concurrent probes, and close propagation") {
         withContext(Dispatchers.Default) {
         val behavior = UpstreamBehavior()
-        withFakeUpstreamCloudBackend(behavior) { upstreamUrl ->
+        withFakeUpstreamCloudBackend(behavior, basePath = "/kodex") { upstreamUrl ->
             var secretCount = 0
             withCloudDesktopFrontendHost(
                 backendUrl = upstreamUrl,
@@ -216,17 +220,21 @@ val cloudDesktopFrontendHostTest by testSuite {
                     assertEquals(HttpStatusCode.Forbidden, logout.status)
 
                     // Authenticated /api/v1/auth/session proxies upstream, merges hostManagedAuth=true,
-                    // preserves real backend_instance_id & working_directory, and never forwards browser cookie/origin or reflects Set-Cookie.
+                    // preserves backend identity, supplies the actual public backend base, and does not forward credentials.
                     val session = http.get("$origin/api/v1/auth/session") {
                         header(HttpHeaders.Cookie, cookie)
                         header(HttpHeaders.Origin, origin)
                     }
                     assertEquals(HttpStatusCode.OK, session.status)
                     assertNull(session.headers[HttpHeaders.SetCookie], "Must not reflect upstream Set-Cookie")
-                    val sessionJson = parseJsonObject(session.bodyAsText())
+                    val sessionBody = session.bodyAsText()
+                    val sessionJson = parseJsonObject(sessionBody)
+                    assertFalse(sessionBody.contains("host-bearer-secret-token"))
+                    assertFalse(sessionBody.contains(cookie.substringAfter('=')))
                     assertEquals(true, sessionJson["authenticated"]?.jsonPrimitive?.booleanOrNull)
                     assertEquals(BackendBusinessProtocol, sessionJson["business_protocol"]?.jsonPrimitive?.contentOrNull)
-                    assertEquals("/srv/kodex/workspace", sessionJson["working_directory"]?.jsonPrimitive?.contentOrNull)
+                    assertNull(sessionJson["working_directory"])
+                    assertEquals(upstreamUrl, sessionJson["backend_url"]?.jsonPrimitive?.contentOrNull)
                     assertEquals("backend-inst-real-42", sessionJson["backend_instance_id"]?.jsonPrimitive?.contentOrNull)
                     assertEquals("cloud.example.com", sessionJson["token_label"]?.jsonPrimitive?.contentOrNull)
                     assertEquals(true, sessionJson["hostManagedAuth"]?.jsonPrimitive?.booleanOrNull)
@@ -350,7 +358,7 @@ val cloudDesktopFrontendHostTest by testSuite {
         }
     }
 
-    test("startup preflight rejects unauthenticated, wrong protocol, and blank working_directory before launching") {
+    test("startup preflight rejects unauthenticated and wrong protocol before launching") {
         withContext(Dispatchers.Default) {
         val behavior = UpstreamBehavior(
             sessionProtocol = MutableStateFlow("0.0.1"),
@@ -362,7 +370,7 @@ val cloudDesktopFrontendHostTest by testSuite {
                 seq++
                 return seq.toString(16).padStart(64, '0')
             }
-            assertFailsWith<IllegalStateException> {
+            val incompatible = assertFailsWith<IllegalStateException> {
                 withCloudDesktopFrontendHost(
                     backendUrl = upstreamUrl,
                     token = "host-token",
@@ -373,11 +381,12 @@ val cloudDesktopFrontendHostTest by testSuite {
                     launched = true
                 }
             }
+            assertFalse(incompatible is DesktopFrontendAuthenticationRequiredException)
             assertFalse(launched)
 
             behavior.sessionProtocol.value = BackendBusinessProtocol
-            behavior.sessionWorkingDirectory.value = "   "
-            assertFailsWith<IllegalStateException> {
+            behavior.sessionAuthenticated.value = false
+            assertFailsWith<DesktopFrontendAuthenticationRequiredException> {
                 withCloudDesktopFrontendHost(
                     backendUrl = upstreamUrl,
                     token = "host-token",
@@ -390,9 +399,9 @@ val cloudDesktopFrontendHostTest by testSuite {
             }
             assertFalse(launched)
 
-            behavior.sessionWorkingDirectory.value = "/valid"
+            behavior.sessionAuthenticated.value = true
             behavior.sessionStatus.value = HttpStatusCode.Unauthorized
-            assertFailsWith<IllegalStateException> {
+            assertFailsWith<DesktopFrontendAuthenticationRequiredException> {
                 withCloudDesktopFrontendHost(
                     backendUrl = upstreamUrl,
                     token = "host-token",
@@ -405,6 +414,302 @@ val cloudDesktopFrontendHostTest by testSuite {
             }
             assertFalse(launched)
         }
+        }
+    }
+}
+
+private const val PasswordFixture = "fake password&<secret>"
+private const val TokenFixture = "fake-native-bearer"
+private const val PublicCodeFixture = "2345-6789"
+private const val PollCodeFixture = "private-device-poll-value"
+
+private class ConnectBrowser(private val launchUrl: String, val http: HttpClient) {
+    val origin = launchUrl.substringBefore(DesktopConnectPath)
+    private lateinit var sessionCookie: String
+    private lateinit var csrf: String
+
+    suspend fun launch() {
+        assertEquals(HttpStatusCode.Forbidden, http.get("$origin$DesktopConnectPath").status)
+        assertEquals(HttpStatusCode.Forbidden, http.get(launchUrl) {
+            header(HttpHeaders.Host, "localhost:${origin.substringAfterLast(':')}")
+        }.status)
+        assertEquals(HttpStatusCode.Forbidden, http.get(launchUrl) {
+            header(HttpHeaders.Origin, "https://elsewhere.example")
+        }.status)
+        assertEquals(HttpStatusCode.Forbidden, http.get(launchUrl) {
+            header(HttpHeaders.Origin, "$origin, $origin")
+        }.status)
+        assertEquals(HttpStatusCode.Forbidden, http.get(launchUrl) {
+            header("Sec-Fetch-Site", "same-site")
+        }.status)
+
+        val sent = http.get(launchUrl)
+        assertEquals(HttpStatusCode.Found, sent.status)
+        assertEquals(DesktopConnectPath, sent.headers[HttpHeaders.Location])
+        sessionCookie = extractSessionCookie(sent.headers[HttpHeaders.SetCookie])
+        assertTrue("Path=$DesktopConnectPath" in sent.headers[HttpHeaders.SetCookie].orEmpty())
+        assertEquals(HttpStatusCode.Forbidden, http.get(launchUrl).status)
+
+        val page = http.get("$origin$DesktopConnectPath") { header(HttpHeaders.Cookie, sessionCookie) }
+        assertEquals(HttpStatusCode.OK, page.status)
+        assertEquals("no-store", page.headers[HttpHeaders.CacheControl])
+        assertEquals("no-referrer", page.headers["Referrer-Policy"])
+        assertTrue("frame-ancestors 'none'" in page.headers["Content-Security-Policy"].orEmpty())
+        assertTrue("form-action 'none'" in page.headers["Content-Security-Policy"].orEmpty())
+        val html = page.bodyAsText()
+        csrf = assertNotNull(Regex("""name="kodex-connect-csrf" content="([0-9a-f]{64})"""").find(html)).groupValues[1]
+        assertTrue("Connect &amp; Sign In" in html)
+        assertTrue("type=\"password\"" in html)
+        assertFalse(sessionCookie.substringAfter('=') in html)
+        val script = http.get("$origin$DesktopConnectPath/script.js") { header(HttpHeaders.Cookie, sessionCookie) }
+        assertEquals(HttpStatusCode.OK, script.status)
+        assertTrue("location.replace" in script.bodyAsText())
+    }
+
+    suspend fun post(
+        path: String,
+        body: String? = null,
+        requestOrigin: String? = origin,
+        withCookie: Boolean = true,
+        csrfToken: String? = csrf,
+        host: String? = null,
+    ): HttpResponse = http.post("$origin$DesktopConnectPath/$path") {
+        requestOrigin?.let { header(HttpHeaders.Origin, it) }
+        host?.let { header(HttpHeaders.Host, it) }
+        if (withCookie) header(HttpHeaders.Cookie, sessionCookie)
+        csrfToken?.let { header("X-Kodex-Connect-CSRF", it) }
+        contentType(ContentType.Application.Json)
+        if (body != null) setBody(body)
+    }
+
+    suspend fun awaitStatus(phase: String): JsonObject = withTimeout(5.seconds) {
+        var status = status()
+        while (status["phase"]?.jsonPrimitive?.contentOrNull != phase) {
+            delay(20)
+            status = status()
+        }
+        status
+    }
+
+    suspend fun status(): JsonObject {
+        val response = post("status")
+        assertEquals(HttpStatusCode.OK, response.status)
+        val raw = response.bodyAsText()
+        assertFalse(PasswordFixture in raw || TokenFixture in raw || PollCodeFixture in raw)
+        return parseJsonObject(raw)
+    }
+
+    suspend fun followHandoff(path: String): HttpResponse {
+        assertTrue(path.startsWith("$DesktopConnectRelayPath?ticket="))
+        assertEquals(HttpStatusCode.Forbidden, http.get("$origin$path").status)
+        return http.get("$origin$path") {
+            header(HttpHeaders.Cookie, sessionCookie)
+            header("Sec-Fetch-Site", "same-origin")
+        }
+    }
+}
+
+private fun connectInput(url: String, method: String): String = buildJsonObject {
+    put("backendUrl", url)
+    put("method", method)
+    if (method == "password") {
+        put("username", "operator")
+        put("password", PasswordFixture)
+    }
+}.toString()
+
+private fun sequentialConnectSecrets(): () -> String {
+    var sequence = 0
+    return { (++sequence).toString(16).padStart(64, '0') }
+}
+
+val cloudDesktopConnectHostTest by testSuite {
+    test("password requires exact local authority, preflights before saving, then hands off on the same origin") {
+        withContext(Dispatchers.Default) {
+            val upstream = UpstreamBehavior(sessionProtocol = MutableStateFlow("incompatible"))
+            withFakeUpstreamCloudBackend(upstream, "/kodex") { backendUrl ->
+                val passwordCalls = MutableStateFlow(0)
+                val saving = CompletableDeferred<Unit>()
+                val finishSave = CompletableDeferred<Unit>()
+                withCloudDesktopConnectHost(
+                    defaultBackendUrl = null,
+                    login = DesktopConnectLogin(
+                        withPassword = { url, user, password ->
+                            assertEquals(backendUrl, url)
+                            assertEquals("operator", user)
+                            assertEquals(PasswordFixture, password)
+                            passwordCalls.value++
+                            TokenFixture
+                        },
+                        requestApproval = { error("Unexpected browser approval") },
+                        save = { url, token ->
+                            assertEquals(backendUrl, url)
+                            assertEquals(TokenFixture, token)
+                            assertEquals("Bearer $TokenFixture", upstream.lastSessionAuthHeader.value)
+                            assertNull(upstream.lastSessionOriginHeader.value)
+                            assertNull(upstream.lastSessionCookieHeader.value)
+                            saving.complete(Unit)
+                            finishSave.await()
+                        },
+                    ),
+                    openResource = ::openFixtureResource,
+                    newSecret = sequentialConnectSecrets(),
+                ) { launchUrl ->
+                    HttpClient(ClientCIO) { followRedirects = false }.use { http ->
+                        val browser = ConnectBrowser(launchUrl, http)
+                        browser.launch()
+                        assertEquals(HttpStatusCode.Forbidden, http.get(browser.origin).status)
+                        assertEquals(HttpStatusCode.Unauthorized, http.get("${browser.origin}/api/v1/auth/session").status)
+                        val input = connectInput(backendUrl, "password")
+                        assertEquals(HttpStatusCode.Forbidden, browser.post("start", input, requestOrigin = null).status)
+                        assertEquals(HttpStatusCode.Forbidden, browser.post("start", input, requestOrigin = "null").status)
+                        assertEquals(HttpStatusCode.Forbidden, browser.post("start", input, requestOrigin = "${browser.origin}/").status)
+                        assertEquals(HttpStatusCode.Forbidden, browser.post("start", input, requestOrigin = "http://127.0.0.1:1").status)
+                        assertEquals(HttpStatusCode.Forbidden, browser.post("start", input, host = "127.0.0.1:1").status)
+                        assertEquals(HttpStatusCode.Forbidden, browser.post("start", input, withCookie = false).status)
+                        assertEquals(HttpStatusCode.Forbidden, browser.post("start", input, csrfToken = "invalid").status)
+                        assertEquals(HttpStatusCode.Forbidden, browser.post("status", requestOrigin = "https://cross.example").status)
+                        assertEquals(HttpStatusCode.BadRequest, browser.post("start", connectInput("http://unsafe.example", "password")).status)
+                        assertEquals(0, passwordCalls.value)
+
+                        val attempt = browser.post("start", input)
+                        assertEquals(HttpStatusCode.Accepted, attempt.status)
+                        assertFalse(PasswordFixture in attempt.bodyAsText())
+                        browser.awaitStatus("failed")
+                        assertFalse(saving.isCompleted, "Do not save credentials after a protocol rejection.")
+                        upstream.sessionProtocol.value = BackendBusinessProtocol
+
+                        assertEquals(HttpStatusCode.Accepted, browser.post("start", input).status)
+                        withTimeout(5.seconds) { saving.await() }
+                        assertEquals(setOf("phase"), browser.awaitStatus("working").keys)
+                        assertEquals(HttpStatusCode.Conflict, browser.post("start", input).status)
+                        assertEquals(HttpStatusCode.Forbidden, http.get(browser.origin).status)
+                        finishSave.complete(Unit)
+                        val ready = browser.awaitStatus("ready")
+                        assertEquals(setOf("phase", "launchPath"), ready.keys)
+                        val handoff = assertNotNull(ready["launchPath"]?.jsonPrimitive?.contentOrNull)
+                        val relay = browser.followHandoff(handoff)
+                        assertEquals(HttpStatusCode.Found, relay.status)
+                        assertEquals("/", relay.headers[HttpHeaders.Location])
+                        val cookies = relay.headers.getAll(HttpHeaders.SetCookie).orEmpty()
+                        assertTrue(cookies.any { "Max-Age=0" in it && "Path=$DesktopConnectPath" in it })
+                        val relayCookie = extractSessionCookie(cookies.single { it.startsWith("$DesktopSessionCookieName=") })
+                        assertEquals(HttpStatusCode.Forbidden, browser.post("status").status)
+                        assertEquals(HttpStatusCode.Forbidden, http.get(browser.origin + handoff).status)
+                        assertTrue("Kodex Desktop" in http.get(browser.origin).bodyAsText())
+
+                        val session = http.get("${browser.origin}/api/v1/auth/session") { header(HttpHeaders.Cookie, relayCookie) }
+                        assertEquals(HttpStatusCode.OK, session.status)
+                        val raw = session.bodyAsText()
+                        assertFalse(TokenFixture in raw || PasswordFixture in raw)
+                        assertEquals(true, parseJsonObject(raw)["hostManagedAuth"]?.jsonPrimitive?.booleanOrNull)
+                        assertEquals(2, passwordCalls.value)
+                    }
+                }
+            }
+        }
+    }
+
+    test("approval refuses unexpected destinations and does not serialize the native polling capability") {
+        withContext(Dispatchers.Default) {
+            val validAttempt = MutableStateFlow(false)
+            val opened = CompletableDeferred<String>()
+            val polling = CompletableDeferred<Unit>()
+            val closedPolling = CompletableDeferred<Unit>()
+            val backendUrl = "https://kodex.example.com/kodex"
+            val approvalUrl = "$backendUrl/auth/device?user_code=$PublicCodeFixture"
+            withCloudDesktopConnectHost(
+                defaultBackendUrl = backendUrl,
+                login = DesktopConnectLogin(
+                    withPassword = { _, _, _ -> error("Unexpected password login") },
+                    requestApproval = { url ->
+                        assertEquals(backendUrl, url)
+                        if (!validAttempt.value) {
+                            DesktopBrowserApproval(PublicCodeFixture, "https://elsewhere.example/$PollCodeFixture") {
+                                error("An invalid approval URL should never be polled.")
+                            }
+                        } else {
+                            DesktopBrowserApproval(PublicCodeFixture, approvalUrl) {
+                                polling.complete(Unit)
+                                try {
+                                    CompletableDeferred<String>().await()
+                                } finally {
+                                    closedPolling.complete(Unit)
+                                }
+                            }
+                        }
+                    },
+                    save = { _, _ -> error("Do not save a pending approval.") },
+                    openApprovalBrowser = { opened.complete(it) },
+                ),
+                openResource = ::openFixtureResource,
+                newSecret = sequentialConnectSecrets(),
+            ) { launchUrl ->
+                HttpClient(ClientCIO) { followRedirects = false }.use { http ->
+                    val browser = ConnectBrowser(launchUrl, http)
+                    browser.launch()
+                    val input = connectInput(backendUrl, "approval")
+                    assertEquals(HttpStatusCode.Accepted, browser.post("start", input).status)
+                    val rejected = browser.awaitStatus("failed")
+                    assertFalse("elsewhere.example" in rejected.toString())
+                    assertFalse(opened.isCompleted)
+                    validAttempt.value = true
+                    assertEquals(HttpStatusCode.Accepted, browser.post("start", input).status)
+                    val approval = browser.awaitStatus("approval")
+                    assertEquals(setOf("phase", "userCode", "verificationUri"), approval.keys)
+                    assertEquals(PublicCodeFixture, approval["userCode"]?.jsonPrimitive?.contentOrNull)
+                    assertEquals(approvalUrl, approval["verificationUri"]?.jsonPrimitive?.contentOrNull)
+                    assertEquals(approvalUrl, withTimeout(5.seconds) { opened.await() })
+                    withTimeout(5.seconds) { polling.await() }
+                }
+            }
+            assertTrue(closedPolling.isCompleted, "Close the native polling operation with its window/host.")
+        }
+    }
+
+    test("browser approval completes after native polling even when the external browser cannot open") {
+        withContext(Dispatchers.Default) {
+            val upstream = UpstreamBehavior()
+            withFakeUpstreamCloudBackend(upstream) { backendUrl ->
+                val approved = CompletableDeferred<String>()
+                val polled = CompletableDeferred<String>()
+                val saved = CompletableDeferred<Unit>()
+                withCloudDesktopConnectHost(
+                    defaultBackendUrl = backendUrl,
+                    login = DesktopConnectLogin(
+                        withPassword = { _, _, _ -> error("Unexpected password login") },
+                        requestApproval = { url ->
+                            assertEquals(backendUrl, url)
+                            DesktopBrowserApproval(PublicCodeFixture, "$url/auth/device?user_code=$PublicCodeFixture") {
+                                polled.complete(PollCodeFixture)
+                                approved.await()
+                            }
+                        },
+                        save = { url, token ->
+                            assertEquals(backendUrl, url)
+                            assertEquals(TokenFixture, token)
+                            assertEquals("Bearer $TokenFixture", upstream.lastSessionAuthHeader.value)
+                            saved.complete(Unit)
+                        },
+                        openApprovalBrowser = { error("System launcher unavailable.") },
+                    ),
+                    openResource = ::openFixtureResource,
+                    newSecret = sequentialConnectSecrets(),
+                ) { launchUrl ->
+                    HttpClient(ClientCIO) { followRedirects = false }.use { http ->
+                        val browser = ConnectBrowser(launchUrl, http)
+                        browser.launch()
+                        assertEquals(HttpStatusCode.Accepted, browser.post("start", connectInput(backendUrl, "approval")).status)
+                        assertEquals(PollCodeFixture, withTimeout(5.seconds) { polled.await() })
+                        assertEquals(PublicCodeFixture, browser.awaitStatus("approval")["userCode"]?.jsonPrimitive?.contentOrNull)
+                        assertFalse(saved.isCompleted)
+                        approved.complete(TokenFixture)
+                        val handoff = assertNotNull(browser.awaitStatus("ready")["launchPath"]?.jsonPrimitive?.contentOrNull)
+                        assertTrue(saved.isCompleted)
+                        assertEquals(HttpStatusCode.Found, browser.followHandoff(handoff).status)
+                    }
+                }
+            }
         }
     }
 }

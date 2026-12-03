@@ -13,6 +13,6 @@ public expect fun createDirectoryPickerViewModel(
     initialDirectory: String,
     dependencies: DirectoryPickerDependencies,
     ownerScope: CoroutineScope,
-    environmentId: String = "local",
+    environmentId: String = "",
     environmentLabel: String? = null,
 ): DirectoryPickerViewModel

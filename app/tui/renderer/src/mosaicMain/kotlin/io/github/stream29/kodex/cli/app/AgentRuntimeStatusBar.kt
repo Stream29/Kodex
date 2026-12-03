@@ -26,7 +26,6 @@ import io.github.stream29.kodex.cli.components.statusBarLayoutPlan
 import io.github.stream29.kodex.cli.components.statusBarWidth
 import io.github.stream29.kodex.cli.components.workingDirectoryStatusLabel
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
-import io.github.stream29.kodex.env.protocol.BuiltInLocalEnvironmentIdValue
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.utils.terminaltext.terminalCellWidth
@@ -85,7 +84,7 @@ internal class MosaicAgentStatusRenderer(
             label = newSessionEnvironmentStatusLabel(selectedEnvironmentId, environments, columns),
             modifier = Modifier.background(SessionButtonBackground),
             color = SessionButtonForeground,
-            enabled = environments.isNotEmpty(),
+            enabled = environments.any { it.status == EnvironmentStatus.Online },
         )
     }
 
@@ -105,7 +104,8 @@ internal fun agentEnvironmentBadgeText(
     val statusSuffix = when (environment.status) {
         EnvironmentStatus.Offline -> " (offline)"
         EnvironmentStatus.Revoked -> " (revoked)"
-        EnvironmentStatus.Online, null -> ""
+        EnvironmentStatus.Online -> ""
+        null -> " (unknown)"
     }
     val name = if (columns < 72) {
         environment.environmentId.ellipsizeToTerminalWidth(12)
@@ -121,18 +121,15 @@ internal fun agentRuntimeStatusBarRows(
     running: Boolean,
     settings: KodexAgentSettings,
     tokenCount: Long?,
-    environmentId: String = BuiltInLocalEnvironmentIdValue,
+    environmentId: String = "",
     environment: EnvironmentDescriptor? = null,
 ): Int {
-    val resolvedEnvironmentId = environmentId.trim().ifEmpty { BuiltInLocalEnvironmentIdValue }
+    val resolvedEnvironmentId = environmentId.trim()
+    val descriptor = environment?.takeIf { it.environmentId.value == resolvedEnvironmentId }
     val environmentStatus = AgentEnvironmentStatus(
         environmentId = resolvedEnvironmentId,
-        displayName = environment?.displayName?.takeIf(String::isNotBlank) ?: resolvedEnvironmentId,
-        status = environment?.status ?: if (resolvedEnvironmentId == BuiltInLocalEnvironmentIdValue) {
-            EnvironmentStatus.Online
-        } else {
-            null
-        },
+        displayName = descriptor?.displayName?.takeIf(String::isNotBlank) ?: resolvedEnvironmentId,
+        status = descriptor?.status,
     )
     val badgeWidth = " ${agentEnvironmentBadgeText(environmentStatus, columns)} ".terminalCellWidth()
     val configuration = RuntimeConfiguration(
@@ -146,7 +143,7 @@ internal fun agentRuntimeStatusBarRows(
         add(buttonWidth(state.runtimeControl(running).label()))
         if (compactVisible(running)) add(buttonWidth("Compact"))
         addAll(runtimeConfigurationButtonWidths(configuration))
-        add(badgeWidth)
+        if (resolvedEnvironmentId.isNotEmpty()) add(badgeWidth)
         add(buttonWidth(workingDirectoryStatusLabel(settings.cwd, columns)))
     }
     return statusBarLayoutPlan(

@@ -31,6 +31,11 @@ import io.github.stream29.kodex.app.ui.compose.ComposeApplicationScreen
 import io.github.stream29.kodex.app.ui.compose.StatusItemPosition
 import io.github.stream29.kodex.app.ui.compose.statusItemPositions
 import io.github.stream29.kodex.cli.settings.*
+import io.github.stream29.kodex.env.protocol.EnvironmentCapabilities
+import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
+import io.github.stream29.kodex.env.protocol.EnvironmentId
+import io.github.stream29.kodex.env.protocol.EnvironmentStatus
+import io.github.stream29.kodex.env.protocol.OsPlatform
 import kotlinx.browser.document
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -164,11 +169,19 @@ val offscreenSessionLayoutTest by testSuite {
         }
     } }
 
-    test("NewSessionDraft grows from one to six lines and shrinks in the actual browser page") { runtimeScene { _, runtime, owner ->
+    test("browser draft grows and shrinks, and hides the editor while no daemon is online or selected") { runtimeScene { _, runtime, owner ->
         val agent = pageAgent("soft-wrap-draft", runtime, owner)
+        val daemon = EnvironmentDescriptor(
+            EnvironmentId("layout-daemon"), "Layout daemon", OsPlatform.Linux, "layout-box",
+            EnvironmentCapabilities(), EnvironmentStatus.Online,
+        )
+        val inventory = MutableStateFlow(listOf(daemon))
+        val selection = MutableStateFlow(daemon.environmentId.value)
         val draft = object : NewSessionViewModel, AgentSettingsViewModel by agent {
             override val composer = agent.composer
             override val runtimeConfiguration = runtime
+            override val environments = inventory
+            override val environmentId = selection
             override suspend fun submit(expectedRevision: Long): PersistedSessionViewModel? = error("Unexpected submission")
             override fun close() = Unit
         }
@@ -219,6 +232,14 @@ val offscreenSessionLayoutTest by testSuite {
             draft.composer.update("", 0)
             await { input.value.isEmpty() && input.getBoundingClientRect().height == 24.0 }
             assertEquals("hidden", input.style.getPropertyValue("overflow-y"))
+            draft.composer.update("retained draft", 14)
+            inventory.value = listOf(daemon.copy(status = EnvironmentStatus.Revoked))
+            await { sessionLayoutInput(host) == null }
+            assertEquals("retained draft", draft.composer.state.value.text)
+            inventory.value = listOf(daemon.copy(status = EnvironmentStatus.Online))
+            await { sessionLayoutInput(host)?.value == "retained draft" }
+            selection.value = ""
+            await { sessionLayoutInput(host) == null }
             assertTrue(failures.isEmpty())
         } finally {
             mounted = false

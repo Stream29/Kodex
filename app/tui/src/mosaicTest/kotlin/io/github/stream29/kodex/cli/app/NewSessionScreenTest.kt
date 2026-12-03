@@ -25,9 +25,15 @@ import com.jakewharton.mosaic.ui.unit.IntOffset
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.app.agent.contract.ComposerLifecycle
 import io.github.stream29.kodex.app.agent.contract.ComposerViewModel
+import io.github.stream29.kodex.app.session.contract.NewSessionViewModel
 import io.github.stream29.kodex.app.ui.WithMosaicComponentRenderers
 import io.github.stream29.kodex.cli.components.TuiButton
 import io.github.stream29.kodex.cli.settings.NewLineKey
+import io.github.stream29.kodex.env.protocol.EnvironmentCapabilities
+import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
+import io.github.stream29.kodex.env.protocol.EnvironmentId
+import io.github.stream29.kodex.env.protocol.EnvironmentStatus
+import io.github.stream29.kodex.env.protocol.OsPlatform
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withTimeoutOrNull
@@ -41,6 +47,48 @@ import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
 val newSessionScreenTest by testSuite {
+    test("daemon onboarding replaces the editor and restores the unchanged draft once a daemon is selected") {
+        val fixture = SessionViewModelTestFixture.create(this)
+        try {
+            val daemon = EnvironmentDescriptor(
+                EnvironmentId("workshop"), "Workshop", OsPlatform.Linux, "workshop",
+                EnvironmentCapabilities(), EnvironmentStatus.Offline,
+            )
+            val draft = object : NewSessionViewModel by fixture.newSession() {
+                override val environmentId = MutableStateFlow("")
+                override val environments = MutableStateFlow(listOf(daemon))
+                override val daemonRegistrationCommand = "kodex daemon register --backend-url https://example.test --env-id workshop"
+            }
+            draft.composer.update("retained prompt", 15)
+            var submissions = 0
+            runNewSessionMosaicTest {
+                val noDaemon = setContentAndSnapshot {
+                    WithMosaicComponentRenderers {
+                        NewSessionScreen(
+                            draft, 80, 15, NewLineKey.ShiftEnter, statusBarRows = { 1 },
+                            onSubmit = { submissions++ }, onOpenSettings = {}, statusBar = { Text("STATUS") },
+                        )
+                    }
+                }
+                assertContains(noDaemon, "No execution daemons are online")
+                assertContains(noDaemon, draft.daemonRegistrationCommand)
+                assertContains(noDaemon, "kodex daemon run")
+                assertContains(noDaemon, "[Copy registration command]")
+                assertContains(noDaemon, "[Settings]")
+                assertFalse("retained prompt" in noDaemon)
+                sendKeyEvent(KeyboardEvent(codepoint = 13))
+                assertEquals(0, submissions)
+                draft.environments.value = listOf(daemon.copy(status = EnvironmentStatus.Online))
+                val noSelection = awaitNewSessionSnapshot("online, selection pending") { "Select an online daemon" in it }
+                assertFalse("retained prompt" in noSelection)
+                draft.environmentId.value = daemon.environmentId.value
+                awaitNewSessionSnapshot("editor resumes with retained draft") { "retained prompt" in it }
+                assertEquals("retained prompt", draft.composer.state.value.text)
+                assertEquals(0, submissions)
+            }
+        } finally { fixture.close() }
+    }
+
     test("new session title is bold and the editor has a full border") {
         val fixture = SessionViewModelTestFixture.create(this)
         try {
@@ -49,7 +97,7 @@ val newSessionScreenTest by testSuite {
             }) {
                 val snapshot = setContentAndSnapshot {
                     WithMosaicComponentRenderers {
-                        NewSessionScreen(fixture.newSession(), 40, 10, NewLineKey.ShiftEnter, { 1 }, {}, { Text("STATUS") })
+                        NewSessionScreen(fixture.newSession(), 40, 10, NewLineKey.ShiftEnter, { 1 }, {}) { Text("STATUS") }
                     }
                 }
                 assertTrue(Regex("\\u001B\\[[0-9;]*1(?:;[0-9]+)*mStart a new session").containsMatchIn(snapshot), snapshot)
@@ -71,7 +119,7 @@ val newSessionScreenTest by testSuite {
             runNewSessionMosaicTest {
                 setContentAndSnapshot {
                     WithMosaicComponentRenderers {
-                        NewSessionScreen(fixture.newSession(), 20, rows, NewLineKey.ShiftEnter, { 1 }, {}, { Text("STATUS") })
+                        NewSessionScreen(fixture.newSession(), 20, rows, NewLineKey.ShiftEnter, { 1 }, {}) { Text("STATUS") }
                     }
                 }
                 assertContains(awaitNewSessionSnapshot("border visible") { "┌" in it && "└" in it }, "┌")
@@ -103,7 +151,7 @@ val newSessionScreenTest by testSuite {
                         NewSessionScreen(
                             fixture.newSession(), 20, 2, NewLineKey.ShiftEnter,
                             { 3 }, {},
-                            {
+                            statusBar = {
                                 Column {
                                     TuiButton("First", modifier = Modifier
                                         .onPlaced { firstPosition = it.position }
@@ -177,7 +225,7 @@ val newSessionScreenTest by testSuite {
                     WithMosaicComponentRenderers {
                         NewSessionScreen(
                             fixture.newSession(), 20, 2, NewLineKey.ShiftEnter, { 3 }, {},
-                            {
+                            statusBar = {
                                 Column {
                                     TuiButton("First") {}
                                     Text("middle")
@@ -219,7 +267,7 @@ val newSessionScreenTest by testSuite {
                         NewSessionScreen(
                             fixture.newSession(), 100, 15, NewLineKey.ShiftEnter,
                             { width -> budgetWidth = width; 1 }, {},
-                            { width -> renderedWidth = width; Text("STATUS") },
+                            statusBar = { width -> renderedWidth = width; Text("STATUS") },
                         )
                     }
                 }
@@ -466,7 +514,7 @@ val newSessionScreenTest by testSuite {
                 setContentAndSnapshot {
                     WithMosaicComponentRenderers {
                         if (visible) NewSessionScreen(
-                            draft, 40, 8, NewLineKey.ShiftEnter, { 0 }, {}, {},
+                            draft, 40, 8, NewLineKey.ShiftEnter, { 0 }, {}, statusBar = {},
                         ) else Text("persisted Session")
                     }
                 }

@@ -47,6 +47,7 @@ import io.github.stream29.kodex.cli.settings.NewLineKey
 import io.github.stream29.kodex.cli.settings.SidebarContent
 import io.github.stream29.kodex.cli.settings.ToolWindowId
 import io.github.stream29.kodex.cli.settings.ToolWindowSide
+import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
@@ -354,6 +355,7 @@ public actual fun SessionTreeCliScreen(
                                             )
                                         },
                                         onSubmit = submit,
+                                        onOpenSettings = { rootActions.openSettings(null) },
                                         statusBar = { width ->
                                             NewSessionStatusBar(
                                                 columns = width,
@@ -361,16 +363,16 @@ public actual fun SessionTreeCliScreen(
                                                 runtimeConfiguration = draft.runtimeConfiguration,
                                                 dropdowns = runtimeDropdowns,
                                                 onBrowseWorkingDirectory = {
-                                                    rootActions.browseWorkingDirectory(draft)
+                                                    val id = draft.environmentId.value
+                                                    if (draft.environments.value.any {
+                                                        it.status == EnvironmentStatus.Online && it.environmentId.value == id
+                                                    }) rootActions.browseWorkingDirectory(draft)
                                                 },
                                                 onOpenSettings = {
                                                     rootActions.openSettings(null)
                                                 },
                                                 selectedEnvironmentId = selectedEnvId,
                                                 environments = availableEnvironments,
-                                                onSelectEnvironment = { envId ->
-                                                    runWindowCommand { draft.selectEnvironment(envId) }
-                                                },
                                             )
                                         },
                                     )
@@ -538,7 +540,9 @@ public actual fun SessionTreeCliScreen(
                     environments = availableEnvironments,
                     dropdowns = runtimeDropdowns,
                     onSelectEnvironment = { envId ->
-                        runWindowCommand { draft.selectEnvironment(envId) }
+                        if (draft.environments.value.any {
+                            it.status == EnvironmentStatus.Online && it.environmentId.value == envId
+                        }) runWindowCommand { draft.selectEnvironment(envId) }
                     },
                 )
             }

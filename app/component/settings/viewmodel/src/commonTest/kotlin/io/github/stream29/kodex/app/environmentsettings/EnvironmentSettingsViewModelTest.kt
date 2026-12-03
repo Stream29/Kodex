@@ -3,13 +3,11 @@
 package io.github.stream29.kodex.app.environmentsettings
 
 import de.infix.testBalloon.framework.core.testSuite
-import io.github.stream29.kodex.env.protocol.BuiltInLocalEnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentCapabilities
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.env.protocol.OsPlatform
-import io.github.stream29.kodex.env.protocol.createBuiltInLocalEnvironmentDescriptor
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -23,7 +21,7 @@ import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 val environmentSettingsViewModelTest by testSuite {
-    test("lists local first followed by remote environments in deterministic order") {
+    test("lists registered daemons in deterministic ID order") {
         runTest {
             val remoteOnline = EnvironmentDescriptor(
                 environmentId = EnvironmentId("env-mac"),
@@ -41,13 +39,12 @@ val environmentSettingsViewModelTest by testSuite {
                 capabilities = EnvironmentCapabilities(),
                 status = EnvironmentStatus.Revoked,
             )
-            val local = createBuiltInLocalEnvironmentDescriptor(OsPlatform.Linux, "workstation")
-            val ports = FakeEnvironmentPorts(listOf(remoteRevoked, remoteOnline, local))
+            val ports = FakeEnvironmentPorts(listOf(remoteRevoked, remoteOnline))
             val vm = createEnvironmentSettingsViewModel(ports, backgroundScope)
 
             val entries = vm.environments.value
             assertEquals(
-                listOf(BuiltInLocalEnvironmentId, EnvironmentId("env-mac"), EnvironmentId("env-old")),
+                listOf(EnvironmentId("env-mac"), EnvironmentId("env-old")),
                 entries.map { it.environmentId },
             )
             assertTrue(vm.revokingEnvironmentIds.value.isEmpty())
@@ -55,9 +52,8 @@ val environmentSettingsViewModelTest by testSuite {
         }
     }
 
-    test("revoking remote environment tracks revokingEnvironmentIds invokes revoke RPC and protects local and revoked entries") {
+    test("revoking a daemon tracks in-flight requests and ignores unknown and revoked entries") {
         runTest {
-            val local = createBuiltInLocalEnvironmentDescriptor(OsPlatform.Linux, "localhost")
             val remote = EnvironmentDescriptor(
                 environmentId = EnvironmentId("env-remote"),
                 displayName = "Remote Worker",
@@ -75,7 +71,7 @@ val environmentSettingsViewModelTest by testSuite {
                 status = EnvironmentStatus.Revoked,
             )
             val gate = CompletableDeferred<Boolean>()
-            val ports = FakeEnvironmentPorts(listOf(local, remote, alreadyRevoked)).apply {
+            val ports = FakeEnvironmentPorts(listOf(remote, alreadyRevoked)).apply {
                 revokeBody = { id ->
                     val outcome = gate.await()
                     if (outcome) {
@@ -88,8 +84,6 @@ val environmentSettingsViewModelTest by testSuite {
             }
             val vm = createEnvironmentSettingsViewModel(ports, backgroundScope)
 
-            // Protected built-in 'local' and already-revoked entries are immediate no-ops.
-            vm.revokeEnvironment(BuiltInLocalEnvironmentId)
             vm.revokeEnvironment(EnvironmentId("env-revoked"))
             vm.revokeEnvironment(EnvironmentId("unknown"))
             runCurrent()

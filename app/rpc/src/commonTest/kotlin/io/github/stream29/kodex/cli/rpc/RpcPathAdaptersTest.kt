@@ -59,7 +59,7 @@ val rpcPathAdaptersTest by testSuite {
                     else -> error("Unexpected call")
                 }
             }
-            val browser = RpcDirectoryPickerBrowser(rpc, "C:\\captured-launch-not-browser-cwd")
+            val browser = RpcDirectoryPickerBrowser(rpc, "C:\\captured-daemon-cwd", "fixture-win")
             val validated = assertIs<DirectoryPickerValidationResult.Success>(browser.validate(spelling))
             assertEquals(spelling, validated.directory)
             val listing = assertIs<DirectoryPickerLoadResult.Success>(browser.load(spelling)).listing
@@ -67,11 +67,11 @@ val rpcPathAdaptersTest by testSuite {
             assertEquals(parent, listing.parentDirectory)
             assertEquals(listOf(child), listing.children)
             assertEquals("backend DISPLAY 名称", listing.childNames.getValue(listing.children.single()))
-            assertEquals(List(2) { DirectoryQuery(spelling, "C:\\captured-launch-not-browser-cwd", "local") }, requests)
+            assertEquals(List(2) { DirectoryQuery(spelling, "C:\\captured-daemon-cwd", "fixture-win") }, requests)
         }
     }
 
-    test("remote environment browser passes environmentId with empty launchBaseDirectory and round-trips cross-OS paths") {
+    test("the directory browser passes the daemon base and round-trips cross-OS paths") {
         val requests = mutableListOf<DirectoryQuery>()
         val crossOsFixtures = listOf(
             "C:/",
@@ -98,11 +98,11 @@ val rpcPathAdaptersTest by testSuite {
         runTest {
             val browser = RpcDirectoryPickerBrowser(
                 rpc = rpc,
-                launchBaseDirectory = "/local/cli/cwd-must-not-leak-to-remote",
+                launchBaseDirectory = "C:\\Users\\Alice",
                 environmentId = "remote-win",
             )
             val loaded = assertIs<DirectoryPickerLoadResult.Success>(browser.load("~")).listing
-            assertEquals(DirectoryQuery("~", "", "remote-win"), requests.single())
+            assertEquals(DirectoryQuery("~", "C:\\Users\\Alice", "remote-win"), requests.single())
             assertEquals(crossOsFixtures.size, loaded.children.size)
 
             // Every cross-OS child spelling round-trips verbatim without host Path normalization!
@@ -110,7 +110,7 @@ val rpcPathAdaptersTest by testSuite {
                 val expectedRemoteSpelling = crossOsFixtures[index]
                 requests.clear()
                 val validated = assertIs<DirectoryPickerValidationResult.Success>(browser.validate(childCarrier))
-                assertEquals(DirectoryQuery(expectedRemoteSpelling, "", "remote-win"), requests.single())
+                assertEquals(DirectoryQuery(expectedRemoteSpelling, "C:\\Users\\Alice", "remote-win"), requests.single())
                 assertEquals(expectedRemoteSpelling, validated.directory)
             }
         }

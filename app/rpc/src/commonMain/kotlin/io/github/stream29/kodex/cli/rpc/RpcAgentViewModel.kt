@@ -21,7 +21,6 @@ import io.github.stream29.kodex.cli.agent.createHistoryIndexViewModel
 import io.github.stream29.kodex.cli.agent.createRequestUserInputViewModel
 import io.github.stream29.kodex.cli.history.AgentHistorySource
 import io.github.stream29.kodex.cli.history.createAgentHistoryViewModel
-import io.github.stream29.kodex.env.protocol.BuiltInLocalEnvironmentIdValue
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.ModelInfo
@@ -72,13 +71,13 @@ internal class RpcAgentViewModel(
     private val owner = Job(scope.coroutineContext[Job])
     private val local = CoroutineScope(scope.coroutineContext + owner)
     override val environment: StateFlow<EnvironmentDescriptor?> = combine(environmentId, environments) { id, list ->
-        val normalized = id.trim().ifEmpty { BuiltInLocalEnvironmentIdValue }
+        val normalized = id.trim()
         list.firstOrNull { it.environmentId.value == normalized }
     }.stateIn(
         local,
         SharingStarted.Eagerly,
         environments.value.firstOrNull {
-            it.environmentId.value == environmentId.value.trim().ifEmpty { BuiltInLocalEnvironmentIdValue }
+            it.environmentId.value == environmentId.value.trim()
         },
     )
     override val settings = binding.settings
