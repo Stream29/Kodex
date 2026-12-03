@@ -13,6 +13,7 @@ import io.github.stream29.kodex.mcp.contract.ReservedMcpServerNames
 public actual fun validateMcpConfigurationUpdate(
     current: Map<String, McpServerConfiguration>,
     update: Map<String, McpServerConfiguration>,
+    validateStdioEnvironment: (String) -> Unit,
 ) {
     validateNames(update.keys, "server")
     val addedNames = update.keys - current.keys
@@ -28,6 +29,10 @@ public actual fun validateMcpConfigurationUpdate(
             is McpServerConfiguration.Stdio -> {
                 require(configuration.command.isNotBlank()) { "An MCP stdio command must not be blank." }
                 validateNames(configuration.environment.keys, "environment")
+                val previous = current[name] as? McpServerConfiguration.Stdio
+                if (previous?.environmentId != configuration.environmentId) {
+                    validateStdioEnvironment(configuration.environmentId)
+                }
             }
             is McpServerConfiguration.StreamableHttp -> {
                 require(configuration.url.isNotBlank()) { "An MCP Streamable HTTP URL must not be blank." }

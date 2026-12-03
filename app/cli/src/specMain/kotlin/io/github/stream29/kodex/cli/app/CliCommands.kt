@@ -215,6 +215,7 @@ public class KodexCommand(
     SearchCommand(),
     ImageCommand(),
     McpCommand(),
+    SettingsCommand(),
     ToolCommand(),
     *mcpDomains.filter { it.commandName !in ReservedMcpServerNames }.toTypedArray(),
 ) {

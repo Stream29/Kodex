@@ -37,7 +37,7 @@ val mcpOwnerPublicationGateTest by testSuite(compartment = { TestCompartment.Rea
             val owner = McpClientOwner(
                 scope,
                 "server",
-                McpServerConfiguration.Stdio("offline"),
+                McpServerConfiguration.Stdio("offline", "dev"),
                 openTransport = { OfflineSdkTransport(nextTools) },
                 publishCatalog = { currentOwner, catalog ->
                     if (staleCatalog == null) staleCatalog = catalog
@@ -78,7 +78,7 @@ val mcpOwnerPublicationGateTest by testSuite(compartment = { TestCompartment.Rea
             val owner = McpClientOwner(
                 scope,
                 "server",
-                McpServerConfiguration.Stdio("offline"),
+                McpServerConfiguration.Stdio("offline", "dev"),
                 openTransport = { transport },
                 publishCatalog = { currentOwner, catalog -> published = currentOwner.client(catalog); true },
             )

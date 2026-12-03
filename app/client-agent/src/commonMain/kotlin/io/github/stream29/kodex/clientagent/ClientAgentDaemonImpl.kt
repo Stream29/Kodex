@@ -33,11 +33,13 @@ import io.ktor.websocket.readText
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.DelicateCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.channels.ClosedSendChannelException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
@@ -49,6 +51,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.coroutines.CoroutineContext
 import kotlin.time.Clock
 import kotlin.time.TimeSource
@@ -240,11 +243,10 @@ public actual class ClientAgentDaemon internal constructor(
         }
 
         var activeGeneration: ConnectionGeneration? = null
-        val callsScope = daemonScope.supervisorChildScope()
-        var heartbeatJob: Job? = null
-        var watchdogJob: Job? = null
-        var terminalPushJob: Job? = null
+        val callsScope = CoroutineScope(currentCoroutineContext()).supervisorChildScope()
         var connectionCalls: ConnectionCallRegistry? = null
+        val defaultExecutor = executor as? DefaultClientAgentExecutor
+        var mcpHost: ClientAgentStdioMcpHost? = null
 
         try {
             val hello = EnvironmentControlFrame.AgentHello(
@@ -254,7 +256,7 @@ public actual class ClientAgentDaemon internal constructor(
                 displayName = config.displayName,
                 osPlatform = config.osPlatform,
                 hostname = config.hostname,
-                capabilities = config.capabilities,
+                capabilities = config.capabilities.copy(mcpStdio = defaultExecutor != null),
             )
             sendFrame(hello)
 
@@ -275,6 +277,21 @@ public actual class ClientAgentDaemon internal constructor(
             }
 
             activeGeneration = welcome.connectionGeneration
+            mcpHost = defaultExecutor?.openStdioMcpHost(
+                sessionScope = callsScope,
+                environmentId = config.environmentId,
+                generation = welcome.connectionGeneration,
+            ) { push ->
+                try {
+                    sendFrame(push)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: ClosedSendChannelException) {
+                    // The WebSocket receive loop owns teardown.
+                } catch (_: Exception) {
+                    socket.cancel(CancellationException("Could not send stdio MCP state"))
+                }
+            }
             // Fresh per-Welcome connection-scoped activeJobs + bounded recentCompletedIds (KX-R1-H7).
             val registry = ConnectionCallRegistry(
                 maxConcurrentCalls = config.capabilities.maxConcurrentCalls,
@@ -291,7 +308,7 @@ public actual class ClientAgentDaemon internal constructor(
             val heartbeatInterval = welcome.heartbeatIntervalMillis.coerceAtLeast(25L)
             val deadTimeout = welcome.deadTimeoutMillis.coerceAtLeast(50L)
 
-            heartbeatJob = callsScope.launch {
+            callsScope.launch {
                 while (true) {
                     delay(heartbeatInterval)
                     sendFrame(
@@ -303,7 +320,7 @@ public actual class ClientAgentDaemon internal constructor(
                 }
             }
 
-            watchdogJob = callsScope.launch {
+            callsScope.launch {
                 val pollInterval = (deadTimeout / 4L).coerceIn(20L, 1_000L)
                 while (true) {
                     delay(pollInterval)
@@ -317,7 +334,7 @@ public actual class ClientAgentDaemon internal constructor(
                 }
             }
 
-            terminalPushJob = callsScope.launch {
+            callsScope.launch {
                 executor.terminalExitPushes.collect { push ->
                     runCatching {
                         sendFrame(push.copy(generation = welcome.connectionGeneration))
@@ -331,8 +348,9 @@ public actual class ClientAgentDaemon internal constructor(
                 val text = rawFrame.readText()
                 val decoded = try {
                     EnvironmentControlJson.decodeFromString(EnvironmentControlFrame.serializer(), text)
-                } catch (error: Exception) {
-                    DaemonLogger.warn(error) { "Ignoring malformed control frame on ${config.environmentId}" }
+                } catch (_: Exception) {
+                    // Serialization errors can quote portions of a config frame containing credentials.
+                    DaemonLogger.warn { "Ignoring malformed control frame on ${config.environmentId}" }
                     continue
                 }
 
@@ -344,6 +362,7 @@ public actual class ClientAgentDaemon internal constructor(
                             activeGeneration = welcome.connectionGeneration,
                             callsScope = callsScope,
                             registry = registry,
+                            mcpHost = mcpHost,
                             sendFrame = ::sendFrame,
                         )
                     }
@@ -357,36 +376,44 @@ public actual class ClientAgentDaemon internal constructor(
                     is EnvironmentControlFrame.HandshakeRejected -> {
                         throw HandshakeTerminalRejection(decoded.code, decoded.message)
                     }
+                    is EnvironmentControlFrame.McpStdioConfigSync -> mcpHost?.apply(decoded)
+                    is EnvironmentControlFrame.AgentDraining -> {
+                        if (decoded.generation == welcome.connectionGeneration) break
+                    }
                     is EnvironmentControlFrame.AgentHello,
                     is EnvironmentControlFrame.BackendWelcome,
-                    is EnvironmentControlFrame.AgentDraining,
                     is EnvironmentControlFrame.CallResult,
                     is EnvironmentControlFrame.TerminalExitedPush,
+                    is EnvironmentControlFrame.McpStdioStatePush,
                     -> Unit
                 }
             }
         } finally {
             withContext(NonCancellable) {
+                callsScope.cancel()
                 val draining = drainReason
-                if (draining != null && activeGeneration != null) {
-                    runCatching {
-                        sendFrame(
-                            EnvironmentControlFrame.AgentDraining(
-                                generation = activeGeneration,
-                                reason = draining,
-                            ),
-                        )
+                withTimeoutOrNull(SocketShutdownTimeoutMillis) {
+                    if (draining != null && activeGeneration != null) {
+                        runCatching {
+                            sendFrame(
+                                EnvironmentControlFrame.AgentDraining(
+                                    generation = activeGeneration,
+                                    reason = draining,
+                                ),
+                            )
+                            // Shutdown may also close the HttpClient immediately after this session ends.
+                            socket.flush()
+                        }
+                        runCatching {
+                            socket.close(CloseReason(CloseReason.Codes.NORMAL, draining))
+                        }
+                    } else {
+                        runCatching { socket.close() }
                     }
-                    runCatching {
-                        socket.close(CloseReason(CloseReason.Codes.NORMAL, draining))
-                    }
-                } else {
-                    runCatching { socket.close() }
-                }
-                heartbeatJob?.cancelAndJoin()
-                watchdogJob?.cancelAndJoin()
-                terminalPushJob?.cancelAndJoin()
+                    Unit
+                } ?: socket.cancel()
                 callsScope.cancelAndJoin()
+                mcpHost?.releaseConfiguration()
                 connectionCalls?.clear()
                 runCatching { executor.cleanupDisconnected() }
             }
@@ -399,10 +426,14 @@ public actual class ClientAgentDaemon internal constructor(
         withTimeout(HandshakeTimeoutMillis) {
             for (frame in socket.incoming) {
                 if (frame !is Frame.Text) continue
-                val parsed = EnvironmentControlJson.decodeFromString(
-                    EnvironmentControlFrame.serializer(),
-                    frame.readText(),
-                )
+                val parsed = try {
+                    EnvironmentControlJson.decodeFromString(
+                        EnvironmentControlFrame.serializer(),
+                        frame.readText(),
+                    )
+                } catch (_: Exception) {
+                    throw IllegalStateException("Invalid control frame before BackendWelcome")
+                }
                 return@withTimeout when (parsed) {
                     is EnvironmentControlFrame.BackendWelcome -> parsed
                     is EnvironmentControlFrame.HandshakeRejected -> {
@@ -420,11 +451,13 @@ public actual class ClientAgentDaemon internal constructor(
         throw IllegalStateException("Timed out waiting for BackendWelcome", timeout)
     }
 
+    @OptIn(DelicateCoroutinesApi::class)
     private suspend fun handleDispatchCall(
         frame: EnvironmentControlFrame.DispatchCall,
         activeGeneration: ConnectionGeneration,
         callsScope: CoroutineScope,
         registry: ConnectionCallRegistry,
+        mcpHost: ClientAgentStdioMcpHost?,
         sendFrame: suspend (EnvironmentControlFrame) -> Unit,
     ) {
         if (frame.generation != activeGeneration) {
@@ -464,8 +497,10 @@ public actual class ClientAgentDaemon internal constructor(
             CallAdmission.Admitted -> Unit
         }
 
-        val job = callsScope.launch {
+        // Run the cancellation/registry path even if CancelCall arrives before the job is scheduled.
+        val job = callsScope.launch(start = CoroutineStart.ATOMIC) {
             try {
+                ensureActive()
                 val effectiveInjectedEnv = if (
                     frame.operation is EnvironmentOperation.ExecCommand ||
                     frame.operation is EnvironmentOperation.InvokeEnvironmentHook
@@ -480,7 +515,13 @@ public actual class ClientAgentDaemon internal constructor(
                 } else {
                     frame.injectedEnv
                 }
-                val result = executor.execute(
+                val result = (executor as? DefaultClientAgentExecutor)?.execute(
+                    callId = frame.callId,
+                    agentId = frame.agentId,
+                    operation = frame.operation,
+                    injectedEnv = effectiveInjectedEnv,
+                    mcpHost = mcpHost,
+                ) ?: executor.execute(
                     callId = frame.callId,
                     agentId = frame.agentId,
                     operation = frame.operation,
@@ -492,6 +533,9 @@ public actual class ClientAgentDaemon internal constructor(
                     EnvironmentCallOutcome.Succeeded(result)
                 }
                 try {
+                    // Known corner case: McpCallToolOutput with several huge images may exceed the
+                    // 16 MiB WebSocket frame limit and disconnect control. Results currently use
+                    // this one channel/frame; revisit splitting when a real workload needs it.
                     sendFrame(
                         EnvironmentControlFrame.CallResult(
                             callId = frame.callId,
@@ -686,4 +730,5 @@ internal fun httpBaseUrlFromAgentBackendUrl(backendUrl: String): String? =
 private val DaemonLogger = KotlinLogging.logger {}
 private const val ConnectTimeoutMillis: Long = 10_000L
 private const val HandshakeTimeoutMillis: Long = 15_000L
+private const val SocketShutdownTimeoutMillis: Long = 1_000L
 private const val MaxRecentCompletedCallIds: Int = 4096

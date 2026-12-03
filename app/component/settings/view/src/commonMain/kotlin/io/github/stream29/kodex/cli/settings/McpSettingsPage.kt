@@ -5,15 +5,17 @@ import io.github.stream29.kodex.app.mcpsettings.*
 import io.github.stream29.kodex.app.settings.contract.McpServerSettingsState
 import io.github.stream29.kodex.app.settings.contract.McpServerSettingsStatus
 import io.github.stream29.kodex.app.ui.*
+import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.mcp.contract.*
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.flow.StateFlow
 
 @Composable
 public actual fun McpSettingsPage(viewModel: McpSettingsViewModel, renderer: SettingsRenderer) {
     val state = viewModel.state.collectAsState().value
     if (state.closed) return
     key(viewModel) {
-        McpSettingsContent(state.servers, renderer, viewModel::add, { viewModel.details(it.serverName) }, viewModel::importCodex)
+        McpSettingsContent(state.servers, renderer, viewModel::add) { viewModel.details(it.serverName) }
     }
 }
 
@@ -23,17 +25,22 @@ public actual fun McpSettingsContent(
     renderer: SettingsRenderer,
     onAdd: () -> Unit,
     onOpenDetails: (McpServerSettingsState) -> Unit,
-    onImport: () -> Unit,
 ) {
     UiColumn {
         renderer.SectionHeader("MCP servers") {
             renderer.Action("Add", onClick = onAdd, enabled = true, autoFocus = false, role = UiActionRole.Secondary)
-            renderer.Action("Import from Codex", onClick = onImport, enabled = true, autoFocus = false, role = UiActionRole.Normal)
         }
         if (servers.isEmpty()) UiText("None configured", UiTextRole.Supporting)
         servers.forEach { server ->
             key(server.serverName) {
-                renderer.Entry("${server.serverName} · ${server.status.settingsLabel()}", enabled = true) {
+                val summary = buildString {
+                    append("${server.serverName} · ${server.status.settingsLabel()}")
+                    server.description.lineSequence().firstOrNull { it.isNotBlank() }?.let {
+                        append(" · ")
+                        append(it.trim())
+                    }
+                }
+                renderer.Entry(summary, enabled = true) {
                     onOpenDetails(server)
                 }
             }
@@ -42,7 +49,11 @@ public actual fun McpSettingsContent(
 }
 
 @Composable
-public actual fun McpSettingsDialogHost(viewModel: McpSettingsViewModel, renderer: McpDialogRenderer) {
+public actual fun McpSettingsDialogHost(
+    viewModel: McpSettingsViewModel,
+    renderer: McpDialogRenderer,
+    environments: StateFlow<List<EnvironmentDescriptor>>,
+) {
     val state = viewModel.state.collectAsState().value
     if (state.closed) return
     when (val dialog = state.dialog) {
@@ -57,24 +68,16 @@ public actual fun McpSettingsDialogHost(viewModel: McpSettingsViewModel, rendere
             )
         }
         is McpSettingsDialog.Editing -> key(viewModel, dialog.token) {
-            renderer.Editor(dialog, { viewModel.updateDraft(dialog.token, it) }, { viewModel.dismiss(dialog.token) }, { viewModel.save(dialog.token) })
+            val inventory = if (dialog.draft.transport == McpTransportKind.Stdio) {
+                environments.collectAsState().value
+            } else emptyList()
+            renderer.Editor(
+                dialog, inventory, { viewModel.updateDraft(dialog.token, it) }, { viewModel.dismiss(dialog.token) },
+                { viewModel.save(dialog.token, environments.value) },
+            )
         }
         is McpSettingsDialog.Deleting -> key(viewModel, dialog.token) {
             renderer.Deleting(dialog.server, dialog.error, { viewModel.dismiss(dialog.token) }, { viewModel.confirmDelete(dialog.token) })
-        }
-        is McpSettingsDialog.ImportLoading -> key(viewModel, dialog.token) {
-            renderer.Import(null, emptyMap(), {}, {}, {}, {}, {}, { viewModel.dismiss(dialog.token) }, null, false, {})
-        }
-        is McpSettingsDialog.ImportFailed -> key(viewModel, dialog.token) {
-            renderer.Import(null, emptyMap(), {}, {}, {}, {}, {}, { viewModel.dismiss(dialog.token) }, null, true, { viewModel.retryImport(dialog.token) })
-        }
-        is McpSettingsDialog.ImportPreview -> key(viewModel, dialog.token) {
-            renderer.Import(
-                dialog.preview, dialog.decisions,
-                { viewModel.toggleImport(dialog.token, it) }, { viewModel.selectAllImports(dialog.token) },
-                { viewModel.clearImports(dialog.token) }, { viewModel.filterImport(dialog.token, it) },
-                { viewModel.applyImport(dialog.token) }, { viewModel.dismiss(dialog.token) }, dialog.error, false, {},
-            )
         }
     }
 }
@@ -104,9 +107,10 @@ public actual fun McpSettingsEffects(viewModel: McpSettingsViewModel, openUrl: s
 internal fun McpServerSettingsStatus.settingsLabel(): String = when (this) {
     McpServerSettingsStatus.Disabled -> "Disabled"
     is McpServerSettingsStatus.AuthenticationBlocked -> "Authentication: ${state.settingsLabel()}"
+    McpServerSettingsStatus.Initializing -> "Initializing / syncing"
     McpServerSettingsStatus.Connecting -> "Connecting"
     is McpServerSettingsStatus.Healthy -> "Healthy ($toolCount ${if (toolCount == 1) "tool" else "tools"})"
-    is McpServerSettingsStatus.Failed -> "Failed: ${reason.settingsLabel()}"
+    is McpServerSettingsStatus.Failed -> reason.settingsLabel()
     McpServerSettingsStatus.Closed -> "Closed"
 }
 
@@ -126,8 +130,10 @@ internal fun McpTransportKind.settingsLabel(): String = when (this) {
 }
 
 private fun McpClientFailureReason.settingsLabel(): String = when (this) {
-    McpClientFailureReason.Transport -> "Transport"
-    McpClientFailureReason.Initialization -> "Initialization"
-    McpClientFailureReason.ConnectionLost -> "Connection lost"
-    McpClientFailureReason.ToolCatalog -> "Tool catalog"
+    McpClientFailureReason.Transport -> "Failed: Transport"
+    McpClientFailureReason.Initialization -> "Failed: Initialization"
+    McpClientFailureReason.ConnectionLost -> "Failed: Connection lost"
+    McpClientFailureReason.ToolCatalog -> "Failed: Tool catalog"
+    McpClientFailureReason.EnvironmentOffline -> "Environment offline"
+    McpClientFailureReason.EnvironmentUnsupported -> "Environment unsupported"
 }

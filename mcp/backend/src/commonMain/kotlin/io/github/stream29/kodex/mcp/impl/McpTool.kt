@@ -91,6 +91,7 @@ private fun McpClientState.toUnavailableMessage(serverName: String): String =
             "MCP server $serverName requires authorization and is not available."
 
         McpClientState.Connecting -> "MCP server $serverName is connecting and is not available."
+        McpClientState.Initializing -> "MCP server $serverName is initializing and is not available."
         McpClientState.Closed -> "MCP server $serverName is closed and is not available."
         is McpClientState.Failed ->
             "MCP server $serverName is not available: ${reason.agentMessage()}."
@@ -104,4 +105,6 @@ private fun McpClientFailureReason.agentMessage(): String =
         McpClientFailureReason.Initialization -> "initialization failed"
         McpClientFailureReason.ConnectionLost -> "the connection was lost"
         McpClientFailureReason.ToolCatalog -> "its tool catalog could not be loaded"
+        McpClientFailureReason.EnvironmentOffline -> "its environment is offline"
+        McpClientFailureReason.EnvironmentUnsupported -> "its environment does not support stdio MCP"
     }

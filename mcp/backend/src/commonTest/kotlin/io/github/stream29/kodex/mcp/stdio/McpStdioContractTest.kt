@@ -4,6 +4,7 @@ import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.mcp.contract.McpSecret
 import io.github.stream29.kodex.mcp.contract.McpServerConfiguration
+import io.github.stream29.kodex.mcp.contract.PlatformPath
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.CoroutineRawSink
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.CoroutineRawSource
 import io.github.stream29.kodex.utils.processclient.ProcessClient
@@ -40,8 +41,9 @@ val mcpStdioContractTest by testSuite(compartment = { TestCompartment.RealTime }
         val transport = client.openMcpStdioTransport(
             McpServerConfiguration.Stdio(
                 command = "sentinel-executable",
+                environmentId = "dev",
                 args = listOf("literal", "$(not-a-shell)"),
-                workingDirectory = Path("/sentinel/cwd"),
+                workingDirectory = PlatformPath("/sentinel/cwd"),
                 environment = mapOf("SENTINEL" to McpSecret("value")),
             ),
         )
@@ -77,7 +79,7 @@ val mcpStdioContractTest by testSuite(compartment = { TestCompartment.RealTime }
             override fun close(): Unit = Unit
         }
         val observed = assertFailsWith<ProcessException> {
-            client.openMcpStdioTransport(McpServerConfiguration.Stdio(command = "sentinel"))
+            client.openMcpStdioTransport(McpServerConfiguration.Stdio("sentinel", "dev"))
         }
         assertSame(failure, observed)
     }
@@ -95,7 +97,7 @@ val mcpStdioContractTest by testSuite(compartment = { TestCompartment.RealTime }
             override fun close(): Unit = error("Construction failure must not close the client.")
         }
         val observed = assertFailsWith<IllegalStateException> {
-            client.openMcpStdioTransport(McpServerConfiguration.Stdio(command = "sentinel"))
+            client.openMcpStdioTransport(McpServerConfiguration.Stdio("sentinel", "dev"))
         }
         assertSame(failure, observed)
         assertEquals(1, session.closeCount)
@@ -149,7 +151,7 @@ private suspend fun assertConstructorRollback(cancelCaller: Boolean, cleanupKind
     try {
         val operation = CoroutineScope(coroutineContext + caller).launch(start = CoroutineStart.UNDISPATCHED) {
             try {
-                client.openMcpStdioTransport(McpServerConfiguration.Stdio(command = "sentinel"))
+                client.openMcpStdioTransport(McpServerConfiguration.Stdio("sentinel", "dev"))
                 observed.complete(AssertionError("Rejected constructor returned a transport"))
             } catch (failure: Throwable) {
                 observed.complete(failure)

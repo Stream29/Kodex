@@ -25,7 +25,6 @@ import io.github.stream29.kodex.app.settings.contract.SettingsAuthenticationStat
 import io.github.stream29.kodex.cli.settings.KodexAuthSource
 import io.github.stream29.kodex.agentcontext.contract.ContextPathEvaluation
 import io.github.stream29.kodex.mcp.contract.McpCatalogTool
-import io.github.stream29.kodex.mcp.contract.McpCodexImportCandidate
 import io.github.stream29.kodex.mcp.contract.McpManagedServerState
 import io.github.stream29.kodex.openai.CallToolResult
 import io.github.stream29.kodex.openai.ModelInfo
@@ -265,22 +264,6 @@ public interface GlobalRpc {
      * Does not revoke tokens remotely. Runtime reconciliation closes the authenticated connection.
      */
     public suspend fun logoutMcpServer(serverName: String): Unit
-
-    /**
-     * Explicitly reads MCP declarations from the backend's Codex config directory.
-     *
-     * Returns the existing supported configurations and unsupported-item explanations in server
-     * name order. Missing configuration or MCP section yields an empty list; read/parse failures
-     * are not successful empty results. Does not read Codex OAuth tokens or arbitrary frontend files.
-     * Supported values retain configured headers/environment needed for import and must not be
-     * logged; OAuth declarations are uninitialized, without imported login credentials.
-     *
-     * Does not create a backend preview, classify conflicts with Kodex settings or write settings.
-     * The frontend owns filtering, preview and merge decisions, then uses [compareAndSetSettings]
-     * against its flow-backed settings snapshot. No separate MCP settings update API is needed.
-     * This is a fresh explicit external-source read, not a subscription or continuous Codex sync.
-     */
-    public suspend fun getCodexMcpSettings(): List<McpCodexImportCandidate>
 
     /**
      * Reads a fresh lightweight persisted Session catalog on each explicit request.

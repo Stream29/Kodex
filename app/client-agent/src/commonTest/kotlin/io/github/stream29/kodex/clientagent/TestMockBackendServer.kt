@@ -59,6 +59,7 @@ internal class MockBackendWsServer(
     private val heartbeats = mutableMapOf<EnvironmentId, Channel<EnvironmentControlFrame.Heartbeat>>()
     private val drainings = mutableMapOf<EnvironmentId, Channel<EnvironmentControlFrame.AgentDraining>>()
     private val terminalPushes = mutableMapOf<EnvironmentId, Channel<EnvironmentControlFrame.TerminalExitedPush>>()
+    private val mcpPushes = mutableMapOf<EnvironmentId, Channel<EnvironmentControlFrame.McpStdioStatePush>>()
     private val callResults = mutableMapOf<ExecutionCallId, CompletableDeferred<EnvironmentControlFrame.CallResult>>()
 
     private val server: EmbeddedServer<*, *> = embeddedServer(CIO, host = "127.0.0.1", port = 0) {
@@ -136,6 +137,9 @@ internal class MockBackendWsServer(
                             }
                             is EnvironmentControlFrame.TerminalExitedPush -> {
                                 terminalPushChannel(hello.environmentId).trySend(decoded)
+                            }
+                            is EnvironmentControlFrame.McpStdioStatePush -> {
+                                mcpPushChannel(hello.environmentId).trySend(decoded)
                             }
                             else -> Unit
                         }
@@ -295,6 +299,16 @@ internal class MockBackendWsServer(
         terminalPushChannel(environmentId).receive()
     }
 
+    suspend fun awaitMcpState(
+        environmentId: EnvironmentId,
+        predicate: (EnvironmentControlFrame.McpStdioStatePush) -> Boolean,
+    ): EnvironmentControlFrame.McpStdioStatePush = withTimeout(10_000L) {
+        val channel = mcpPushChannel(environmentId)
+        var push = channel.receive()
+        while (!predicate(push)) push = channel.receive()
+        push
+    }
+
     suspend fun forceDropConnection(environmentId: EnvironmentId) {
         val snapshot = stateMutex.withLock { activeConnections[environmentId] } ?: return
         snapshot.session.close(CloseReason(CloseReason.Codes.INTERNAL_ERROR, "forced drop"))
@@ -315,6 +329,9 @@ internal class MockBackendWsServer(
 
     private suspend fun terminalPushChannel(envId: EnvironmentId): Channel<EnvironmentControlFrame.TerminalExitedPush> =
         stateMutex.withLock { terminalPushes.getOrPut(envId) { Channel(Channel.UNLIMITED) } }
+
+    private suspend fun mcpPushChannel(envId: EnvironmentId): Channel<EnvironmentControlFrame.McpStdioStatePush> =
+        stateMutex.withLock { mcpPushes.getOrPut(envId) { Channel(Channel.UNLIMITED) } }
 }
 
 internal suspend fun createTempTestDirectory(prefix: String): Path {

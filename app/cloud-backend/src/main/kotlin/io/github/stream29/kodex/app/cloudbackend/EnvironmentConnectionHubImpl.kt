@@ -53,6 +53,7 @@ public class EnvironmentConnectionHub(
     private val admissionLocks: ConcurrentHashMap<EnvironmentId, Mutex> = ConcurrentHashMap()
     private val lastAssignedGenerations: MutableMap<EnvironmentId, ConnectionGeneration> = mutableMapOf()
     internal val liveSessions: MutableMap<EnvironmentId, LiveAgentSession> = mutableMapOf()
+    internal val stdioMcp = EnvironmentStdioMcpControl(stateLock, liveSessions)
     internal val terminalCallStates: LinkedHashMap<ExecutionCallId, RemoteCallState> = LinkedHashMap()
     private val lastHeartbeatPersistMs: ConcurrentHashMap<EnvironmentId, Long> = ConcurrentHashMap()
     internal val backgroundShellCliTokens: ConcurrentHashMap<BackgroundShellKey, String> = ConcurrentHashMap()
@@ -330,6 +331,7 @@ public class EnvironmentConnectionHub(
         synchronized(stateLock) {
             if (liveSessions[live.environmentId] === live) {
                 liveSessions.remove(live.environmentId)
+                stdioMcp.disconnectedLocked()
             }
             shouldClose = !live.closed
             live.closed = true

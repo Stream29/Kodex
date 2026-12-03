@@ -187,6 +187,7 @@ val cliCommandsTest by testSuite {
             listOf("agent", "sql"),
             listOf("search"), listOf("image"),
             listOf("mcp"), listOf("mcp", "status"),
+            listOf("settings"), listOf("settings", "get"), listOf("settings", "set"),
             listOf("tool"), listOf("tool", "list"),
         )
         val cases = paths.flatMap { path -> listOf(path + "-h", path + "--help") } + listOf(
@@ -199,6 +200,7 @@ val cliCommandsTest by testSuite {
             listOf("session"),
             listOf("agent"),
             listOf("mcp"),
+            listOf("settings"),
             listOf("tool"),
         )
         for (arguments in cases) {
@@ -236,6 +238,34 @@ val cliCommandsTest by testSuite {
             assertEquals(AgentId(42), assertIs<AgentForkCommand>(it).agentId)
             0
         })
+    }
+
+    test("Session spawn and archive help explain how to close out temporary Sessions") {
+        suspend fun help(command: String): String {
+            val messages = mutableListOf<String>()
+            assertEquals(0, dispatchCli(
+                arguments = listOf("session", command, "--help"),
+                output = { message, error ->
+                    assertFalse(error)
+                    messages += message
+                },
+                withMcpDomains = { _, _ -> fail("Help must not query MCP domains") },
+                execute = { fail("Help must not enter runtime") },
+            ))
+            return messages.single().replace(Regex("\\s+"), " ")
+        }
+
+        val spawnHelp = help("spawn")
+        assertContains(spawnHelp, "For a temporary task, keep the returned `root_agent_id`.")
+        assertContains(spawnHelp, "After accepting the result, archive the Session with")
+        assertContains(spawnHelp, "kodex session archive --agent <root_agent_id>")
+
+        val archiveHelp = help("archive")
+        assertContains(archiveHelp, "Archive the Session while preserving its history.")
+        assertContains(archiveHelp, "Any running turn continues.")
+        assertContains(archiveHelp, "--agent")
+        assertContains(archiveHelp, "Required target root Agent ID.")
+        assertFalse(archiveHelp.contains("--session"))
     }
 
     test("legacy --session option on session commands is rejected statically without touching backend") {

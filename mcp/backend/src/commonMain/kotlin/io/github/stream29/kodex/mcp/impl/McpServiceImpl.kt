@@ -7,9 +7,11 @@ import io.github.stream29.kodex.mcp.contract.McpClient
 import io.github.stream29.kodex.mcp.contract.McpConfigurationStore
 import io.github.stream29.kodex.mcp.contract.McpOAuthConfiguration
 import io.github.stream29.kodex.mcp.contract.McpOAuthTokenRefresher
+import io.github.stream29.kodex.mcp.contract.McpSecret
 import io.github.stream29.kodex.mcp.contract.McpServerConfiguration
 import io.github.stream29.kodex.mcp.contract.McpService
 import io.github.stream29.kodex.mcp.contract.McpSettings
+import io.github.stream29.kodex.mcp.contract.PlatformPath
 import io.github.stream29.kodex.mcp.stdio.openMcpStdioTransport
 import io.github.stream29.kodex.mcp.streamablehttp.McpStreamableHttpClient
 import io.github.stream29.kodex.mcp.streamablehttp.openMcpStreamableHttpTransport
@@ -356,7 +358,11 @@ private sealed interface McpConnectionIdentity {
     ) : McpConnectionIdentity
 
     data class Stdio(
-        val configuration: McpServerConfiguration.Stdio,
+        val environmentId: String,
+        val command: String,
+        val args: List<String>,
+        val environment: Map<String, McpSecret>,
+        val workingDirectory: PlatformPath,
     ) : McpConnectionIdentity
 
     data class OAuth(
@@ -373,7 +379,9 @@ private sealed interface McpConnectionIdentity {
 
 private fun McpServerConfiguration.connectionIdentity(): McpConnectionIdentity =
     when (this) {
-        is McpServerConfiguration.Stdio -> McpConnectionIdentity.Stdio(this)
+        is McpServerConfiguration.Stdio -> McpConnectionIdentity.Stdio(
+            environmentId, command, args, environment, workingDirectory,
+        )
         is McpServerConfiguration.StreamableHttp -> McpConnectionIdentity.StreamableHttp(
             url = url,
             headers = headers,

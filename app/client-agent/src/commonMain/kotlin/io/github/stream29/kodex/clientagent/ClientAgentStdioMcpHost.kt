@@ -1,0 +1,181 @@
+package io.github.stream29.kodex.clientagent
+
+import io.github.stream29.kodex.env.protocol.ConnectionGeneration
+import io.github.stream29.kodex.env.protocol.EnvironmentControlFrame
+import io.github.stream29.kodex.env.protocol.EnvironmentId
+import io.github.stream29.kodex.env.protocol.RemoteStdioMcpState
+import io.github.stream29.kodex.env.protocol.StdioMcpSpec
+import io.github.stream29.kodex.mcp.contract.McpCatalogTool
+import io.github.stream29.kodex.mcp.contract.McpClient
+import io.github.stream29.kodex.mcp.contract.McpClientFailureReason
+import io.github.stream29.kodex.mcp.contract.McpClientState
+import io.github.stream29.kodex.mcp.contract.McpServerConfiguration
+import io.github.stream29.kodex.mcp.contract.McpService
+import io.github.stream29.kodex.mcp.contract.McpSettings
+import io.github.stream29.kodex.mcp.impl.McpServiceImpl
+import io.github.stream29.kodex.utils.coroutines.supervisorChildScope
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.async
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.updateAndGet
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+/** Lives only within one welcomed WebSocket session. No configuration store or OAuth is supplied. */
+internal class ClientAgentStdioMcpHost(
+    private val sessionScope: CoroutineScope,
+    private val environmentId: EnvironmentId,
+    private val generation: ConnectionGeneration,
+    private val pathResolver: ClientAgentPathResolver,
+    sendState: suspend (EnvironmentControlFrame.McpStdioStatePush) -> Unit,
+) {
+    private val applied = MutableStateFlow<AppliedConfig?>(null)
+    private val changes = Channel<Unit>(Channel.CONFLATED)
+    private val catalogSequence = MutableStateFlow(0L)
+
+    init {
+        sessionScope.launch {
+            var lastPush: EnvironmentControlFrame.McpStdioStatePush? = null
+            for (ignored in changes) {
+                val config = applied.value ?: continue
+                val push = EnvironmentControlFrame.McpStdioStatePush(
+                    generation = generation,
+                    revision = config.revision,
+                    servers = config.servers.mapValues { (_, server) -> server.state.value },
+                )
+                if (push != lastPush && applied.value === config) {
+                    sendState(push)
+                    lastPush = push
+                }
+            }
+        }
+    }
+
+    /** Called by the session's single frame reader, never by jobs handling concurrent dispatches. */
+    fun apply(frame: EnvironmentControlFrame.McpStdioConfigSync) {
+        val previous = applied.value
+        if (frame.generation != generation || (previous != null && frame.revision < previous.revision)) return
+
+        val previousServers = previous?.servers.orEmpty()
+        for ((name, server) in previousServers) {
+            if (frame.servers[name] != server.spec) server.scope.cancel()
+        }
+        val servers = frame.servers.mapValues { (name, spec) ->
+            previousServers[name]?.takeIf { it.spec == spec } ?: HostedServer(name, spec)
+        }
+        applied.value = AppliedConfig(frame.revision, servers)
+        changes.trySend(Unit)
+    }
+
+    /** Called after the session's child jobs (including all service/process owners) have stopped. */
+    fun releaseConfiguration() {
+        applied.value = null
+        changes.close()
+    }
+
+    suspend fun <T> withClient(name: String, block: suspend (McpClient) -> T): T {
+        val server = applied.value?.servers?.get(name)
+            ?: throw IllegalArgumentException("Stdio MCP server '$name' is not configured in this session.")
+
+        // The request belongs to both lifetimes: CancelCall cancels/joins it below, and replacing
+        // or disconnecting the server cancels it through the server scope before transport cleanup.
+        val request = server.scope.async {
+            val client = server.service.value?.clients?.value?.get(name)
+                ?: error("Stdio MCP server '$name' is not available (${server.state.value.state}).")
+            block(client)
+        }
+        try {
+            return request.await()
+        } catch (cancelled: CancellationException) {
+            request.cancel(cancelled)
+            currentCoroutineContext().ensureActive()
+            error("Stdio MCP request for '$name' was interrupted; the outcome may be unknown.")
+        } finally {
+            withContext(NonCancellable) { request.cancelAndJoin() }
+        }
+    }
+
+    private data class AppliedConfig(val revision: Long, val servers: Map<String, HostedServer>)
+
+    private inner class HostedServer(name: String, val spec: StdioMcpSpec) {
+        // Independent, immutable-identity service slots prevent slow initialization from
+        // blocking other servers and prevent older clients from being reported under a replacement.
+        val scope = sessionScope.supervisorChildScope()
+        val state = MutableStateFlow(RemoteStdioMcpState(McpClientState.Connecting, 0, emptyList()))
+        val service = MutableStateFlow<McpService?>(null)
+
+        init {
+            scope.launch {
+                val configuration = try {
+                    require(name.isNotBlank())
+                    McpServerConfiguration.Stdio(
+                        command = spec.command,
+                        environmentId = environmentId.value,
+                        args = spec.args,
+                        environment = spec.environment,
+                        workingDirectory = pathResolver.resolveMcpWorkingDirectory(spec.workingDirectory),
+                    )
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    publish(state.value.copy(state = McpClientState.Failed(McpClientFailureReason.Transport)))
+                    return@launch
+                }
+                val settings = MutableStateFlow<McpSettings>(SessionMcpSettings(mapOf(name to configuration)))
+                try {
+                    val mcp = scope.McpServiceImpl(settings)
+                    service.value = mcp
+                    var catalogClient: McpClient? = null
+                    mcp.clients.collectLatest { clients ->
+                        val client = clients[name] ?: return@collectLatest
+                        client.state.collect { health ->
+                            // State is shared by successive catalog generations. Do not publish an
+                            // old catalog as healthy once the service has installed a new client.
+                            if (mcp.clients.value[name] !== client) return@collect
+                            val previous = state.value
+                            if (health == McpClientState.Healthy && catalogClient !== client) {
+                                catalogClient = client
+                                publish(RemoteStdioMcpState(
+                                    state = health,
+                                    catalogGeneration = catalogSequence.updateAndGet { it + 1 },
+                                    tools = client.listTools().map { tool ->
+                                        McpCatalogTool(
+                                            serverName = tool.serverName,
+                                            serverInstructions = tool.serverInstructions,
+                                            toolName = tool.toolName,
+                                            description = tool.description,
+                                            inputSchema = tool.inputSchema,
+                                            outputSchema = tool.outputSchema,
+                                        )
+                                    },
+                                ))
+                            } else {
+                                publish(previous.copy(state = health))
+                            }
+                        }
+                    }
+                } finally {
+                    service.value = null
+                    settings.value = SessionMcpSettings(emptyMap())
+                }
+            }
+        }
+
+        private fun publish(status: RemoteStdioMcpState) {
+            state.value = status
+            changes.trySend(Unit)
+        }
+    }
+}
+
+private data class SessionMcpSettings(
+    override val mcpServers: Map<String, McpServerConfiguration>,
+) : McpSettings

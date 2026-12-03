@@ -2,9 +2,8 @@ package io.github.stream29.kodex.app.mcpsettings
 
 import io.github.stream29.kodex.app.settings.contract.McpServerSettingsState
 import io.github.stream29.kodex.app.settings.contract.SettingsWriteAdmission
+import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.mcp.contract.DefaultMcpOAuthRedirectUri
-import io.github.stream29.kodex.mcp.contract.McpImportDecision
-import io.github.stream29.kodex.mcp.contract.McpImportPreview
 import io.github.stream29.kodex.mcp.contract.McpServerDraft
 import io.github.stream29.kodex.mcp.contract.McpTransportKind
 import kotlinx.coroutines.CoroutineScope
@@ -34,22 +33,6 @@ public interface McpServerHandle {
     /** @throws Exception Unexpected admission failure. */
     public fun setEnabled(enabled: Boolean): SettingsWriteAdmission
     /** Idempotent/nonthrowing; already admitted writes retain their own captured values. */
-    public fun release(): Unit
-}
-
-/**
- * One exact Codex read/baseline capability, with sanitized presentation only. Preview ID is stable
- * across filters. apply must COPY selected candidates/baseline into the application queue BEFORE
- * returning Accepted, so release, hide, replacement or owner cancellation cannot expire them.
- * Value-only Replace does not force invalidation/reconnect when CAS values are equal.
- */
-public interface McpImportHandle {
-    public val preview: McpImportPreview
-    /** Pure, nonthrowing sanitized projection for this exact preview ID; performs no new read. */
-    public fun filter(filter: String): McpImportPreview
-    /** @throws Exception Unexpected admission failure. */
-    public fun apply(decisions: Map<String, McpImportDecision>): SettingsWriteAdmission
-    /** Idempotent/nonthrowing cleanup of UNACCEPTED preview resources only. */
     public fun release(): Unit
 }
 
@@ -88,13 +71,6 @@ public interface McpSettingsDependencies {
     public fun captureEditor(serverName: String?): McpEditHandle?
     /** @throws Exception Unexpected capture failure; missing target returns null. */
     public fun captureServer(serverName: String): McpServerHandle?
-    /**
-     * Explicit user read only. Cancellation before returning MUST release private preview state;
-     * the component releases a returned late handle instead of reopening a replaced dialog.
-     * @throws kotlinx.coroutines.CancellationException Read was cancelled.
-     * @throws Exception Read/parse failed; component displays a generic retry message.
-     */
-    public suspend fun readImport(): McpImportHandle
     /**
      * Start existing protocol for exact name. Null means absent/non-OAuth target. Cancellation
      * before return MUST clean listener/known attempt. No browser is opened inside the adapter.
@@ -143,15 +119,16 @@ public data class McpEditorDraft(
     public val oauthTokenEndpoint: String = "",
     public val oauthResource: String = "",
     public val oauthScopes: String = "",
+    public val stdioEnvironmentId: String? = null,
+    public val description: String = "",
 )
 
 /**
  * Renderer: Hidden draws nothing; Details shows latest exact-name sanitized row and runtime
  * actions (login/cancel/logout by authentication, reconnect only Failed); Editing shows VM text,
- * transport dropdown, OAuth checkbox and error; Deleting uses captured row and cancel-first focus;
- * ImportLoading shows loading; ImportFailed shows generic error/Retry; ImportPreview shows filter,
- * selectable supported rows, VM decisions, Select all/Clear and selected count. Unsupported is
- * never selectable. New defaults Import, Conflict defaults Replace. None implies persisted success.
+ * transport dropdown, stdio environment selector, OAuth checkbox and error; Deleting uses
+ * captured row and cancel-first focus.
+ * None implies persisted success.
  */
 public sealed interface McpSettingsDialog {
     public data object Hidden : McpSettingsDialog
@@ -170,18 +147,9 @@ public sealed interface McpSettingsDialog {
         public val server: McpServerSettingsState,
         public val error: String? = null,
     ) : McpSettingsDialog
-    public data class ImportLoading(public val token: McpDialogToken) : McpSettingsDialog
-    public data class ImportFailed(public val token: McpDialogToken) : McpSettingsDialog
-    public data class ImportPreview(
-        public val token: McpDialogToken,
-        public val preview: McpImportPreview,
-        /** All preview decisions, including hidden filtered rows, remain VM-owned. */
-        public val decisions: Map<String, McpImportDecision>,
-        public val error: String? = null,
-    ) : McpSettingsDialog
 }
 
-/** Ordered runtime rows / None configured, Add and explicit Import. Failure is generic/dismissible.
+/** Ordered runtime rows / None configured and Add. Failure is generic/dismissible.
  * Closed freezes rows, hides dialog and disables commands; hosts stop rendering it.
  */
 public data class McpSettingsState(
@@ -217,7 +185,7 @@ public sealed interface McpSettingsEffect {
  * Complete MCP interaction owner. Commands run on owner dispatcher and reject post-close/late
  * tokens. Unknown port failures report once via application state, never raw remote text.
  * Synchronous cancellation propagates; asynchronous cancellation terminates work without failure.
- * Hide clears drafts/import only, NOT OAuth. Close/owner termination stops child observations and
+ * Hide clears dialogs and drafts, NOT OAuth. Close/owner termination stops child observations and
  * short-lived login/read/command waits; login disposal uses release, not explicit cancel.
  * Disposal/cancellation of a local wait does not revoke admitted application writes or accepted
  * backend exchange/persistence, and never closes shared clients. Explicit cancel remains separate.
@@ -230,7 +198,7 @@ public interface McpSettingsViewModel : AutoCloseable {
     public val effects: Flow<McpSettingsEffect>
     /** Current exact owner's transient manual URLs, never settings or persistent data. */
     public fun manualAuthorizations(): List<McpManualAuthorization>
-    /** Capture Add immediately, releasing only a previous unaccepted editor/import.
+    /** Capture Add immediately, releasing any previous unaccepted editor.
      * @throws kotlinx.coroutines.CancellationException Dependency capture was cancelled.
      */
     public fun add(): Unit
@@ -253,11 +221,13 @@ public interface McpSettingsViewModel : AutoCloseable {
      * @throws Exception when [update] fails; the draft and validation remain unchanged.
      */
     public fun updateDraft(token: McpDialogToken, update: (McpEditorDraft) -> McpEditorDraft): Unit
-    /** Validate baseline parser/name trimming; invalid/rejected admission retains draft.
-     * Accepted hides once, without claiming persistence.
+    /** Validate the draft and require a stdio target in the latest [environments] inventory.
+     * Offline targets are valid; revoked or missing targets cannot be saved. Invalid or
+     * rejected admission retains the draft. Accepted hides once, without claiming persistence.
+     * The Settings host supplies its current environment observation; HTTP does not use it.
      * @throws kotlinx.coroutines.CancellationException Dependency admission was cancelled.
      */
-    public fun save(token: McpDialogToken): Unit
+    public fun save(token: McpDialogToken, environments: List<EnvironmentDescriptor> = emptyList()): Unit
     /** Delete captured configuration once.
      * @throws kotlinx.coroutines.CancellationException Dependency admission was cancelled.
      */
@@ -273,23 +243,7 @@ public interface McpSettingsViewModel : AutoCloseable {
     public fun login(token: McpDialogToken): Unit
     /** Cancel this component's current interaction for the exact Details target only. */
     public fun cancelLogin(token: McpDialogToken): Unit
-    /** Explicit read replaces/releases an unaccepted previous preview; late completion ignored. */
-    public fun importCodex(): Unit
-    /** Retry only a matching failed read, making a new token/preview. No automatic retry. */
-    public fun retryImport(token: McpDialogToken): Unit
-    /** Filter captured preview without a new RPC; retain decisions for hidden rows. */
-    public fun filterImport(token: McpDialogToken, filter: String): Unit
-    /** Toggle supported row Skip vs Import/New or Replace/Conflict; unsupported is ignored. */
-    public fun toggleImport(token: McpDialogToken, serverName: String): Unit
-    /** Select all supported captured rows, including filtered-out rows, or clear all decisions. */
-    public fun selectAllImports(token: McpDialogToken): Unit
-    /** Clear all decisions including filtered-out rows; applying an empty selection is a no-op. */
-    public fun clearImports(token: McpDialogToken): Unit
-    /** Admit current preview's decisions once; no selection is a no-op.
-     * @throws kotlinx.coroutines.CancellationException Dependency admission was cancelled.
-     */
-    public fun applyImport(token: McpDialogToken): Unit
-    /** Discard only a matching active dialog; release/cancel unaccepted editor/read/preview only. */
+    /** Discard only a matching active dialog and release unaccepted edits. */
     public fun dismiss(token: McpDialogToken): Unit
     /** Page leave cleanup; ongoing component-owned OAuth and admitted writes are unchanged. */
     public fun hidePage(): Unit

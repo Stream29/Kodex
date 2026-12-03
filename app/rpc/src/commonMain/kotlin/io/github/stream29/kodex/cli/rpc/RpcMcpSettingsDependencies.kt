@@ -63,7 +63,6 @@ internal class RpcMcpSettingsDependencies(
         }
     }
 
-    override suspend fun readImport(): McpImportHandle = mcp.readImport(accept)
     override suspend fun startLogin(serverName: String, interactionScope: CoroutineScope): McpSettingsLogin? {
         val configuration = global.settings.value.mcpServers[serverName] as? McpServerConfiguration.StreamableHttp
             ?: return null
@@ -93,8 +92,11 @@ private fun McpServerConfiguration.editorDraft(name: String): McpServerDraft = w
             McpOAuthDraft(it.client.clientId, it.client.clientSecret?.let { McpSecretDraft.Keep },
                 it.client.redirectUri, it.client.authorizationEndpoint, it.client.tokenEndpoint, it.resource, it.scopes)
         }),
+        description,
     )
     is McpServerConfiguration.Stdio -> McpServerDraft.Stdio(
-        name, enabled, McpStdioDraft(command, args, environment.mapValues { McpSecretDraft.Keep }, workingDirectory),
+        name, enabled,
+        McpStdioDraft(command, environmentId, args, environment.mapValues { McpSecretDraft.Keep }, workingDirectory),
+        description,
     )
 }

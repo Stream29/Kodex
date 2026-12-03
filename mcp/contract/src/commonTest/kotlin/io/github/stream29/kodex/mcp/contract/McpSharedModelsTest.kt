@@ -2,29 +2,37 @@ package io.github.stream29.kodex.mcp.contract
 
 import de.infix.testBalloon.framework.core.testSuite
 import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.jsonPrimitive
 import kotlin.test.assertEquals
-import kotlin.test.assertFalse
+import kotlin.test.assertFailsWith
 
 val mcpSharedModelsTest by testSuite {
-    test("shared import candidates retain their type identity and derived transport") {
-        val candidate: McpCodexImportCandidate = McpCodexImportCandidate.Supported(
-            serverName = "example",
-            configuration = McpServerConfiguration.StreamableHttp("https://example.test/mcp"),
-        )
+    val http = McpManagedServerState(
+        serverName = "example",
+        transport = McpTransportKind.StreamableHttp,
+        enabled = true,
+        authentication = McpAuthenticationState.NotConfigured,
+        connection = McpClientState.Failed(McpClientFailureReason.ConnectionLost),
+        toolCount = 1,
+        headerNames = listOf("Authorization"),
+    )
+    val stdio = http.copy(
+        transport = McpTransportKind.Stdio,
+        connection = McpClientState.Initializing,
+        headerNames = emptyList(),
+        stdioWorkingDirectory = PlatformPath("""D:\Workspace"""),
+        description = "Example description",
+        stdioEnvironmentId = "dev",
+    )
 
-        val encoded = Json.encodeToJsonElement(McpCodexImportCandidate.serializer(), candidate)
-
-        assertEquals(
-            "io.github.stream29.kodex.mcp.contract.McpCodexImportCandidate.Supported",
-            encoded.jsonObject.getValue("type").jsonPrimitive.content,
+    test("stdio managed state carries its destination, opaque path, and environment lifecycle") {
+        val states = listOf(
+            stdio,
+            stdio.copy(connection = McpClientState.Failed(McpClientFailureReason.EnvironmentOffline)),
+            stdio.copy(connection = McpClientState.Failed(McpClientFailureReason.EnvironmentUnsupported)),
         )
-        assertFalse("transport" in encoded.jsonObject)
-        assertEquals(
-            candidate,
-            Json.decodeFromJsonElement(McpCodexImportCandidate.serializer(), encoded),
-        )
+        states.forEach { assertEquals(it, Json.decodeFromString<McpManagedServerState>(Json.encodeToString(it))) }
+        assertFailsWith<IllegalArgumentException> { stdio.copy(stdioEnvironmentId = null) }
+        assertFailsWith<IllegalArgumentException> { http.copy(stdioEnvironmentId = "dev") }
     }
 
     test("shared managed state round trips authentication and connection states") {
@@ -38,20 +46,8 @@ val mcpSharedModelsTest by testSuite {
             McpAuthenticationState.Failed("example failure"),
         )
         for (authentication in authentications) {
-            val state = McpManagedServerState(
-                serverName = "example",
-                transport = McpTransportKind.StreamableHttp,
-                enabled = true,
-                authentication = authentication,
-                connection = McpClientState.Failed(McpClientFailureReason.ConnectionLost),
-                toolCount = 1,
-                headerNames = listOf("Authorization"),
-            )
-
-            assertEquals(
-                state,
-                Json.decodeFromString<McpManagedServerState>(Json.encodeToString(state)),
-            )
+            val state = http.copy(authentication = authentication)
+            assertEquals(state, Json.decodeFromString<McpManagedServerState>(Json.encodeToString(state)))
         }
     }
 }

@@ -28,7 +28,7 @@ val settingsCompatibilityEvidenceTest by testSuite(compartment = { TestCompartme
             writeFixture(Path(codex, "hooks.json"), "this is invalid JSON")
             val defaults = backendDefaults().copy(
                 newSession = KodexNewSessionSettings(model = OpenAiModelId("compiled-model")),
-                mcpServers = mapOf("compiled" to McpServerConfiguration.Stdio(command = "unused")),
+                mcpServers = mapOf("compiled" to McpServerConfiguration.Stdio(command = "unused", environmentId = "dev")),
             )
             val unified = UnifiedSettingsStore.open(directory, defaults)
             assertEquals(defaults, unified.backendSettings.value)

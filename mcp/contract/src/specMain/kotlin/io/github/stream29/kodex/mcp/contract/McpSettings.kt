@@ -1,10 +1,13 @@
 package io.github.stream29.kodex.mcp.contract
 
-import io.github.stream29.kodex.utils.kotlinxioserialization.PathAsStringSerializer
-import kotlinx.io.files.Path
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlin.jvm.JvmInline
+
+/** An opaque path interpreted only on the platform that owns it. */
+@JvmInline
+@Serializable
+public value class PlatformPath(public val value: String)
 
 /** Settings required to maintain the application-wide MCP server set. */
 public interface McpSettings {
@@ -123,6 +126,9 @@ public enum class McpOAuthTokenEndpointAuthMethod {
 public sealed interface McpServerConfiguration {
     public val enabled: Boolean
 
+    /** User-facing server summary, not a credential field. */
+    public val description: String
+
     /** A server reached through MCP Streamable HTTP. */
     @Serializable
     @SerialName("streamable_http")
@@ -131,27 +137,31 @@ public sealed interface McpServerConfiguration {
         public val headers: Map<String, McpSecret> = emptyMap(),
         public val oauth: McpOAuthConfiguration? = null,
         override val enabled: Boolean = true,
+        override val description: String = "",
     ) : McpServerConfiguration {
         init {
             require(url.isNotBlank()) { "An MCP Streamable HTTP URL must not be blank." }
         }
     }
 
-    /** A local MCP server launched as a direct child process. */
+    /** An MCP server launched as a child process in its configured environment. */
     @Serializable
     @SerialName("stdio")
     public data class Stdio(
         public val command: String,
+        @SerialName("environment_id")
+        public val environmentId: String,
         public val args: List<String> = emptyList(),
         public val environment: Map<String, McpSecret> = emptyMap(),
-        /** `Path(".")` means that the child inherits the Kodex process working directory. */
-        @Serializable(with = PathAsStringSerializer::class)
+        /** `PlatformPath(".")` uses the launching process's working directory. */
         @SerialName("working_directory")
-        public val workingDirectory: Path = Path("."),
+        public val workingDirectory: PlatformPath = PlatformPath("."),
         override val enabled: Boolean = true,
+        override val description: String = "",
     ) : McpServerConfiguration {
         init {
             require(command.isNotBlank()) { "An MCP stdio command must not be blank." }
+            require(environmentId.isNotBlank()) { "An MCP stdio environment id must not be blank." }
         }
     }
 }

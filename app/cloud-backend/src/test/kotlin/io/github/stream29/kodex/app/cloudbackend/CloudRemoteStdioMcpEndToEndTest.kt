@@ -1,0 +1,421 @@
+package io.github.stream29.kodex.app.cloudbackend
+
+import com.sun.net.httpserver.HttpServer
+import de.infix.testBalloon.framework.core.TestCompartment
+import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.clientagent.ClientAgentConfig
+import io.github.stream29.kodex.clientagent.ClientAgentDaemon
+import io.github.stream29.kodex.clientagent.ClientAgentSessionState
+import io.github.stream29.kodex.env.protocol.AgentConnectWebSocketPath
+import io.github.stream29.kodex.env.protocol.ConnectionGeneration
+import io.github.stream29.kodex.env.protocol.EnvironmentCapabilities
+import io.github.stream29.kodex.env.protocol.EnvironmentControlFrame
+import io.github.stream29.kodex.env.protocol.EnvironmentControlJson
+import io.github.stream29.kodex.env.protocol.EnvironmentId
+import io.github.stream29.kodex.env.protocol.EnvironmentOperation
+import io.github.stream29.kodex.env.protocol.EnvironmentOperationResult
+import io.github.stream29.kodex.env.protocol.OsPlatform
+import io.github.stream29.kodex.env.protocol.RemoteCallState
+import io.github.stream29.kodex.env.protocol.TokenRole
+import io.github.stream29.kodex.mcp.contract.McpClientState
+import io.github.stream29.kodex.mcp.contract.McpServerConfiguration
+import io.github.stream29.kodex.mcp.contract.PlatformPath
+import io.github.stream29.kodex.openai.CallToolResult
+import io.github.stream29.kodex.rpc.contract.GlobalRpc
+import io.ktor.client.HttpClient
+import io.ktor.client.plugins.websocket.webSocketSession
+import io.ktor.client.request.header
+import io.ktor.http.HttpHeaders
+import io.ktor.server.application.install
+import io.ktor.server.engine.embeddedServer
+import io.ktor.server.netty.Netty
+import io.ktor.server.routing.routing
+import io.ktor.server.websocket.WebSockets
+import io.ktor.server.websocket.webSocket
+import io.ktor.websocket.Frame
+import io.ktor.websocket.readText
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.async
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
+import java.io.File
+import java.net.InetSocketAddress
+import java.nio.file.Files
+import java.util.Base64
+import kotlin.test.assertContentEquals
+import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertIs
+import kotlin.test.assertNotEquals
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
+import kotlin.time.Duration.Companion.seconds
+
+private const val StdioServer = "remote-stdio"
+private const val HttpServerName = "local-http"
+private val EnvironmentA = EnvironmentId("mcp-env-a")
+private val EnvironmentB = EnvironmentId("mcp-env-b")
+private val Caller = AgentId(101)
+private val Pixel = Base64.getDecoder().decode(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jh1sAAAAASUVORK5CYII=",
+)
+
+val cloudRemoteStdioMcpEndToEndTest by testSuite(compartment = { TestCompartment.RealTime }) {
+    test("AgentCli on A routes stdio to B and HTTP to cloud across cancellation, disconnect and reconnect") {
+        val pg = loadStage404PgEnvOrNull() ?: return@test
+        withMcpFixture(pg) { fixture ->
+            val cli = fixture.cli
+            cli.awaitMcpState(StdioServer, StdioEnvironmentOffline)
+            cli.awaitMcpState(HttpServerName, McpClientState.Healthy)
+            val httpCatalog = cli.listMcpTools().single { it.serverName == HttpServerName }
+            val firstGeneration = fixture.withEnvironmentB { wire, generation ->
+                val catalog = cli.listMcpTools().filter { it.serverName == StdioServer }
+                assertEquals(setOf("probe", "wait"), catalog.map { it.toolName }.toSet())
+                val probe = cli.callMcpTool(StdioServer, "probe", arguments("rpc"))
+                assertEquals("environment-b:rpc", probe.content.first().jsonObject.getValue("text").jsonPrimitive.content)
+                assertEquals("image", probe.content.last().jsonObject.getValue("type").jsonPrimitive.content)
+                assertHttpProbe(cli, "healthy")
+
+                coroutineScope {
+                    val call = async { cli.callMcpTool(StdioServer, "wait", arguments("cancel")) }
+                    val dispatch = withTimeout(10.seconds) { wire.calls.receive() }
+                    val requestId = fixture.awaitStdioStart("cancel")
+                    call.cancelAndJoin()
+                    val cancel = withTimeout(10.seconds) { wire.cancels.receive() }
+                    assertEquals(dispatch.callId, cancel.callId)
+                    assertEquals(generation, cancel.generation)
+                    val marker = fixture.bHome.resolve("cancelled.json")
+                    val cancelled = awaitMarker { marker.takeIf(File::isFile)?.readText()?.takeIf(String::isNotBlank) }
+                    assertEquals(requestId, Json.parseToJsonElement(cancelled).jsonObject.getValue("id"))
+                    val terminal = awaitMarker {
+                        fixture.handle.environmentHub.callState(dispatch.callId)?.takeIf { it.isTerminal }
+                    }
+                    assertIs<RemoteCallState.CancelledByBackend>(terminal)
+                }
+
+                coroutineScope {
+                    val call = async { cli.callMcpTool(StdioServer, "wait", arguments("disconnect")) }
+                    val dispatch = withTimeout(10.seconds) { wire.calls.receive() }
+                    fixture.awaitStdioStart("disconnect")
+                    wire.drop.complete(Unit) // Close the control socket without an AgentDraining frame.
+                    val result = withTimeout(10.seconds) { call.await() }
+                    assertEquals(true, result.isError)
+                    assertTrue(result.content.toString().contains("FAILED_DISCONNECTED_UNKNOWN_OUTCOME"))
+                    val state = assertIs<RemoteCallState.FailedDisconnectedUnknownOutcome>(
+                        fixture.handle.environmentHub.callState(dispatch.callId),
+                    )
+                    assertTrue(state.sideEffectsPossible)
+                }
+                cli.awaitMcpState(StdioServer, StdioEnvironmentOffline)
+                assertEquals(catalog, cli.listMcpTools().filter { it.serverName == StdioServer })
+                assertHttpProbe(cli, "stdio-offline")
+                generation
+            }
+            fixture.withEnvironmentB { _, generation ->
+                assertNotEquals(firstGeneration, generation)
+                assertEquals(
+                    "environment-b:reconnected",
+                    cli.callMcpTool(StdioServer, "probe", arguments("reconnected"))
+                        .content.first().jsonObject.getValue("text").jsonPrimitive.content,
+                )
+                assertEquals(listOf("cancel", "disconnect"), fixture.stdioStarts().map { it.getValue("label").jsonPrimitive.content })
+                assertEquals(httpCatalog, cli.listMcpTools().single { it.serverName == HttpServerName })
+            }
+        }
+    }
+
+    test("native AgentCli invoked by A materializes B's image under the caller's Home") {
+        val pg = loadStage404PgEnvOrNull() ?: return@test
+        // :app-cli is a Native executable, not on the backend's JVM test classpath.
+        val cliBinary = System.getenv("KODEX_TEST_CLOUD_CLI")?.takeIf(String::isNotBlank) ?: return@test
+        val executable = File(cliBinary).canonicalFile
+        check(executable.canExecute()) { "KODEX_TEST_CLOUD_CLI must point to a built native kodex executable" }
+        withMcpFixture(pg) { fixture ->
+            fixture.withEnvironmentB { _, _ ->
+                val output = assertIs<RemoteExecutionResult.Success<EnvironmentOperationResult.ShellOutput>>(
+                    fixture.gateway.execCommand(
+                        EnvironmentOperation.ExecCommand(
+                            command = "KODEX_HOME=\"\$PWD\" exec ${shellQuote(executable.path)} $StdioServer probe " +
+                                "--json ${shellQuote(arguments("native-cli").toString())}",
+                            workingDirectory = fixture.aHome.absolutePath,
+                            tty = false,
+                            yieldTimeMillis = 10_000L,
+                        ),
+                    ),
+                ).value
+                assertFalse(output.running, "Native CLI did not exit")
+                assertEquals(0, output.exitCode, output.output)
+                val result = Json.decodeFromString<CallToolResult>(output.output.trim())
+                assertEquals("environment-b:native-cli", result.content.first().jsonObject.getValue("text").jsonPrimitive.content)
+                val image = result.content.last().jsonObject
+                assertEquals("image_file", image.getValue("type").jsonPrimitive.content)
+                assertEquals("image/png", image.getValue("mimeType").jsonPrimitive.content)
+                assertFalse(image.containsKey("data"))
+                val saved = File(image.getValue("path").jsonPrimitive.content).canonicalFile
+                assertEquals(fixture.aHome.resolve("media/mcp/$StdioServer").canonicalFile, saved.parentFile)
+                assertContentEquals(Pixel, saved.readBytes())
+                assertFalse(fixture.bHome.resolve("media").exists())
+            }
+        }
+    }
+}
+
+private fun arguments(label: String) = buildJsonObject { put("label", label) }
+
+private fun shellQuote(value: String) = "'" + value.replace("'", "'\\''") + "'"
+
+private suspend fun GlobalRpc.awaitMcpState(server: String, state: McpClientState) =
+    withTimeout(10.seconds) {
+        getMcpServersFlow().first { snapshot -> snapshot.any { it.serverName == server && it.connection == state } }
+    }.single { it.serverName == server }
+
+private suspend fun assertHttpProbe(cli: GlobalRpc, label: String) {
+    val result = cli.callMcpTool(HttpServerName, "probe", arguments(label))
+    assertNotEquals(true, result.isError)
+    assertEquals("cloud-http:$label", result.content.single().jsonObject.getValue("text").jsonPrimitive.content)
+}
+
+private suspend fun <T : Any> awaitMarker(read: () -> T?): T = withTimeout(10.seconds) {
+    var value = read()
+    while (value == null) {
+        delay(20)
+        value = read()
+    }
+    value
+}
+
+private class McpFixture(
+    val handle: CloudBackendHandle,
+    val gateway: RemoteEnvironmentExecutionGateway,
+    val cli: GlobalRpc,
+    val aHome: File,
+    val bHome: File,
+    private val bToken: String,
+    private val httpClient: HttpClient,
+    private val baseWs: String,
+) {
+    fun stdioStarts(): List<JsonObject> = bHome.resolve("started.jsonl").takeIf(File::isFile)?.readLines().orEmpty()
+        .mapNotNull { runCatching { Json.parseToJsonElement(it).jsonObject }.getOrNull() }
+
+    suspend fun awaitStdioStart(label: String) =
+        awaitMarker { stdioStarts().singleOrNull { it.getValue("label").jsonPrimitive.content == label } }
+            .getValue("id")
+
+    suspend fun <T> withEnvironmentB(
+        block: suspend (StdioControlWire, ConnectionGeneration) -> T,
+    ): T = coroutineScope {
+        val wire = StdioControlWire()
+        val relay = wire.start(httpClient, baseWs, bToken)
+        try {
+            val backendUrl = "http://127.0.0.1:${relay.engine.resolvedConnectors().single().port}"
+            val daemon = ClientAgentDaemon(
+                ClientAgentConfig(
+                    backendUrl, bToken, EnvironmentB, "Environment B",
+                    allowInsecureLoopback = true,
+                ),
+                httpClient = httpClient,
+            )
+            try {
+                daemon.start()
+                val state = assertIs<ClientAgentSessionState.Connected>(
+                    daemon.state.first { it is ClientAgentSessionState.Connected },
+                )
+                val sync = withTimeout(10.seconds) { wire.sync.await() }
+                val firstPush = withTimeout(10.seconds) { wire.firstPush.await() }
+                assertEquals(state.generation, sync.generation)
+                assertEquals(setOf(StdioServer), sync.servers.keys)
+                assertEquals(state.generation, firstPush.generation)
+                assertEquals(sync.revision, firstPush.revision)
+                assertEquals(setOf(StdioServer), firstPush.servers.keys)
+                val projection = cli.awaitMcpState(StdioServer, McpClientState.Initializing)
+                assertEquals("Fixture on B", projection.description)
+                assertEquals(EnvironmentB.value, projection.stdioEnvironmentId)
+                assertNull(projection.stdioWorkingDirectory, "AgentCli must not see B's process details")
+                wire.publish.complete(Unit)
+                cli.awaitMcpState(StdioServer, McpClientState.Healthy)
+                block(wire, state.generation)
+            } finally {
+                withContext(NonCancellable) { daemon.shutdown("MCP E2E cleanup") }
+            }
+        } finally {
+            relay.stop(0, 1_000)
+        }
+    }
+}
+
+private suspend fun withMcpFixture(
+    pg: Stage404PgEnv,
+    block: suspend CoroutineScope.(McpFixture) -> Unit,
+) = withTimeout(75.seconds) {
+    val root = Files.createTempDirectory("kodex-remote-stdio-e2e-").toFile()
+    val httpMcp = startHttpMcp()
+    try {
+        val aHome = root.resolve("environment-a").apply { mkdir() }
+        val bHome = root.resolve("environment-b").apply { mkdir() }
+        bHome.resolve("host.txt").writeText("environment-b")
+        bHome.resolve("pixel.png").writeBytes(Pixel)
+        val script = bHome.resolve("remote-stdio-mcp.py")
+        checkNotNull(McpFixture::class.java.getResourceAsStream("/remote-stdio-mcp.py")).use { input ->
+            script.outputStream().use { input.copyTo(it) }
+        }
+        withStage404LiveServer(pg) { _, tokens, services, handle, httpClient, baseHttp, baseWs ->
+            val aToken = tokens.createToken("MCP caller node", TokenRole.EnvironmentAgent, EnvironmentA)
+            val bToken = tokens.createToken("MCP stdio node", TokenRole.EnvironmentAgent, EnvironmentB)
+            tokens.upsertEnvironment(EnvironmentB, "Environment B", OsPlatform.Linux, "env-b", EnvironmentCapabilities(mcpStdio = true))
+            val global = services.global
+            val settings = global.getSettings()
+            assertTrue(global.compareAndSetSettings(settings, settings.copy(mcpServers = mapOf(
+                StdioServer to McpServerConfiguration.Stdio(
+                    command = "python3",
+                    environmentId = EnvironmentB.value,
+                    args = listOf(script.absolutePath),
+                    workingDirectory = PlatformPath(bHome.absolutePath),
+                    description = "Fixture on B",
+                ),
+                HttpServerName to McpServerConfiguration.StreamableHttp(
+                    url = "http://127.0.0.1:${httpMcp.address.port}/mcp",
+                ),
+            ))))
+            val daemon = ClientAgentDaemon(
+                ClientAgentConfig(baseHttp, aToken.plaintextToken, EnvironmentA, "Environment A", allowInsecureLoopback = true),
+                httpClient = httpClient,
+            )
+            try {
+                daemon.start()
+                val connected = assertIs<ClientAgentSessionState.Connected>(
+                    daemon.state.first { it is ClientAgentSessionState.Connected },
+                )
+                val registry = checkNotNull(handle.agentCliRegistry)
+                val key = AgentCliHostKey(Caller, "mcp-e2e", EnvironmentA, connected.generation)
+                val bearer = registry.issue(key)
+                val rpc = openBearerRpcSession(httpClient, baseWs, bearer.plaintextToken)
+                try {
+                    val gateway = RemoteEnvironmentExecutionGateway(
+                        hub = handle.environmentHub, environmentId = EnvironmentA, agentId = Caller,
+                    )
+                    block(McpFixture(handle, gateway, rpc.global, aHome, bHome, bToken.plaintextToken, httpClient, baseWs))
+                } finally {
+                    rpc.closeCleanly()
+                }
+            } finally {
+                // Disconnecting A also revokes the bearer scoped to this generation.
+                withContext(NonCancellable) { daemon.shutdown("MCP E2E cleanup") }
+            }
+        }
+    } finally {
+        httpMcp.stop(0)
+        root.deleteRecursively()
+    }
+}
+
+/** Only delays B's first push, so Initializing is observable without racing the real daemon. */
+private class StdioControlWire {
+    val sync = CompletableDeferred<EnvironmentControlFrame.McpStdioConfigSync>()
+    val firstPush = CompletableDeferred<EnvironmentControlFrame.McpStdioStatePush>()
+    val publish = CompletableDeferred<Unit>()
+    val drop = CompletableDeferred<Unit>()
+    val calls = Channel<EnvironmentControlFrame.DispatchCall>(Channel.UNLIMITED)
+    val cancels = Channel<EnvironmentControlFrame.CancelCall>(Channel.UNLIMITED)
+
+    fun start(httpClient: HttpClient, baseWs: String, token: String) =
+        embeddedServer(Netty, host = "127.0.0.1", port = 0) {
+            install(WebSockets)
+            routing {
+                webSocket(AgentConnectWebSocketPath) {
+                    if (drop.isCompleted) return@webSocket
+                    val peer = this
+                    val upstream = httpClient.webSocketSession("$baseWs$AgentConnectWebSocketPath") {
+                        header(HttpHeaders.Authorization, "Bearer $token")
+                    }
+                    try {
+                        coroutineScope {
+                            val toCloud = launch {
+                                for (frame in peer.incoming) {
+                                    val push = frame.controlFrame() as? EnvironmentControlFrame.McpStdioStatePush
+                                    if (push != null && firstPush.complete(push)) publish.await()
+                                    upstream.send(frame)
+                                }
+                            }
+                            val cut = launch { drop.await(); upstream.cancel() }
+                            try {
+                                for (frame in upstream.incoming) {
+                                    when (val control = frame.controlFrame()) {
+                                        is EnvironmentControlFrame.McpStdioConfigSync -> sync.complete(control)
+                                        is EnvironmentControlFrame.DispatchCall -> {
+                                            if ((control.operation as? EnvironmentOperation.McpCallTool)?.toolName == "wait") {
+                                                calls.send(control)
+                                            }
+                                        }
+                                        is EnvironmentControlFrame.CancelCall -> cancels.send(control)
+                                        else -> Unit
+                                    }
+                                    peer.send(frame)
+                                }
+                            } finally {
+                                toCloud.cancel()
+                                cut.cancel()
+                            }
+                        }
+                    } finally {
+                        upstream.cancel()
+                    }
+                }
+            }
+        }.start(wait = false)
+
+    private fun Frame.controlFrame(): EnvironmentControlFrame? = (this as? Frame.Text)?.let {
+        EnvironmentControlJson.decodeFromString(EnvironmentControlFrame.serializer(), it.readText())
+    }
+}
+
+/** Stateless Streamable HTTP MCP peer, deliberately sharing the tool name with stdio. */
+private fun startHttpMcp(): HttpServer = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0).apply {
+    createContext("/mcp") { exchange ->
+        exchange.use {
+            if (it.requestMethod != "POST") {
+                it.sendResponseHeaders(405, -1)
+                return@createContext
+            }
+            val request = Json.parseToJsonElement(it.requestBody.bufferedReader().readText()).jsonObject
+            val id = request["id"]
+            if (id == null) {
+                it.sendResponseHeaders(202, -1)
+                return@createContext
+            }
+            val result = when (request.getValue("method").jsonPrimitive.content) {
+                "initialize" -> {
+                    val version = request.getValue("params").jsonObject.getValue("protocolVersion")
+                    """{"protocolVersion":$version,"capabilities":{"tools":{}},"serverInfo":{"name":"http-fixture","version":"1"}}"""
+                }
+                "tools/list" -> """{"tools":[{"name":"probe","inputSchema":{"type":"object"}}]}"""
+                "tools/call" -> {
+                    val label = request.getValue("params").jsonObject.getValue("arguments").jsonObject.getValue("label")
+                    val text = buildJsonObject { put("type", "text"); put("text", "cloud-http:${label.jsonPrimitive.content}") }
+                    """{"content":[$text]}"""
+                }
+                else -> error("Unexpected HTTP MCP request: $request")
+            }
+            val bytes = """{"jsonrpc":"2.0","id":$id,"result":$result}""".encodeToByteArray()
+            it.responseHeaders.set("Content-Type", "application/json")
+            it.sendResponseHeaders(200, bytes.size.toLong())
+            it.responseBody.write(bytes)
+        }
+    }
+    start()
+}

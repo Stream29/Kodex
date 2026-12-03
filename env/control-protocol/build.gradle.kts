@@ -12,6 +12,7 @@ kotlin {
         named("specMain").dependencies {
             api(project(":agent-context-settings"))
             api(project(":agent-storage-clean-models"))
+            api(project(":mcp-contract"))
             api(libs.kotlinx.coroutines.core)
             api(libs.kotlinx.serialization.core)
             api(libs.kotlinx.serialization.json)

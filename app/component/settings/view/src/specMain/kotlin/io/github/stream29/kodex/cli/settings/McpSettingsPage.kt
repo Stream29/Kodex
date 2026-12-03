@@ -4,19 +4,18 @@ import androidx.compose.runtime.Composable
 import io.github.stream29.kodex.app.mcpsettings.*
 import io.github.stream29.kodex.app.settings.contract.McpServerSettingsState
 import io.github.stream29.kodex.app.ui.SettingsRenderer
-import io.github.stream29.kodex.mcp.contract.*
+import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
+import kotlinx.coroutines.flow.StateFlow
 
 public typealias McpDialogFrameSlot = @Composable (title: String, onDismiss: () -> Unit, content: @Composable () -> Unit) -> Unit
-public typealias McpImportFrameSlot = @Composable (
-    title: String, onDismiss: () -> Unit, body: @Composable () -> Unit, footer: @Composable () -> Unit,
-) -> Unit
-public enum class McpChoiceField { Transport }
+public enum class McpChoiceField { Transport, TargetEnvironment }
 
-/** Mounts shared forms only; modal geometry, transport-menu anchors and scrolling stay in the renderer. */
+/** Mounts shared forms only; modal geometry, menu anchors and scrolling stay in the renderer. */
 public interface McpDialogRenderer {
     @Composable
     public fun Editor(
         editor: McpSettingsDialog.Editing,
+        environments: List<EnvironmentDescriptor>,
         onDraftChange: ((McpEditorDraft) -> McpEditorDraft) -> Unit,
         onDismiss: () -> Unit,
         onSave: () -> Unit,
@@ -43,21 +42,6 @@ public interface McpDialogRenderer {
         onDismiss: () -> Unit,
         onConfirm: () -> Unit,
     ): Unit
-
-    @Composable
-    public fun Import(
-        preview: McpImportPreview?,
-        decisions: Map<String, McpImportDecision>,
-        onToggle: (String) -> Unit,
-        onSelectAll: () -> Unit,
-        onClear: () -> Unit,
-        onFilter: (String) -> Unit,
-        onApply: () -> Unit,
-        onDismiss: () -> Unit,
-        error: String?,
-        failed: Boolean,
-        onRetry: () -> Unit,
-    ): Unit
 }
 
 @Composable
@@ -70,6 +54,7 @@ public expect fun McpSettingsPage(
 public expect fun McpSettingsDialogHost(
     viewModel: McpSettingsViewModel,
     renderer: McpDialogRenderer,
+    environments: StateFlow<List<EnvironmentDescriptor>>,
 ): Unit
 
 @Composable
@@ -78,7 +63,6 @@ public expect fun McpSettingsContent(
     renderer: SettingsRenderer,
     onAdd: () -> Unit,
     onOpenDetails: (McpServerSettingsState) -> Unit,
-    onImport: () -> Unit,
 ): Unit
 
 /**
@@ -96,6 +80,7 @@ public expect fun McpSettingsEffects(
 public expect fun McpEditorContent(
     editor: McpSettingsDialog.Editing,
     renderer: SettingsRenderer,
+    environments: List<EnvironmentDescriptor>,
     onDraftChange: ((McpEditorDraft) -> McpEditorDraft) -> Unit,
     onDismiss: () -> Unit,
     onSave: () -> Unit,
@@ -125,21 +110,4 @@ public expect fun McpDeleteContent(
     onDismiss: () -> Unit,
     onConfirm: () -> Unit,
     frame: McpDialogFrameSlot,
-): Unit
-
-@Composable
-public expect fun McpImportContent(
-    preview: McpImportPreview?,
-    decisions: Map<String, McpImportDecision>,
-    renderer: SettingsRenderer,
-    onToggle: (String) -> Unit,
-    onSelectAll: () -> Unit,
-    onClear: () -> Unit,
-    onFilter: (String) -> Unit,
-    onApply: () -> Unit,
-    onDismiss: () -> Unit,
-    error: String? = null,
-    failed: Boolean = false,
-    onRetry: () -> Unit = {},
-    frame: McpImportFrameSlot,
 ): Unit

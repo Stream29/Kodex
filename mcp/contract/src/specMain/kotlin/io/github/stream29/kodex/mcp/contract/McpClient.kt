@@ -46,6 +46,10 @@ public sealed interface McpClientState {
     @Serializable
     public data object AuthenticationBlocked : McpClientState
 
+    /** The target environment has not yet reported state for the current configuration. */
+    @Serializable
+    public data object Initializing : McpClientState
+
     /** The first connection or a replacement connection is being established. */
     @Serializable
     public data object Connecting : McpClientState
@@ -79,4 +83,8 @@ public enum class McpClientFailureReason {
 
     /** A loaded/refreshed catalog failed. */
     ToolCatalog,
+    /** The target environment has no live control connection. */
+    EnvironmentOffline,
+    /** The target environment does not support stdio MCP. */
+    EnvironmentUnsupported,
 }

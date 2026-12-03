@@ -39,6 +39,20 @@ import io.modelcontextprotocol.kotlin.sdk.types.CallToolResult as SdkCallToolRes
 import io.modelcontextprotocol.kotlin.sdk.types.Tool as SdkTool
 
 val mcpRouteAdmissionTest by testSuite(compartment = { TestCompartment.RealTime }) {
+    test("environment admission runs for new stdio bindings and rebindings only") {
+        val old = McpServerConfiguration.Stdio("offline", "dev")
+        val changed = mutableListOf<String>()
+        validateMcpConfigurationUpdate(
+            mapOf("metadata" to old, "rebound" to old, "deleted" to old),
+            mapOf(
+                "metadata" to old.copy(description = "new", enabled = false, command = "other"),
+                "rebound" to old.copy(environmentId = "new-dev"),
+                "added" to old,
+            ),
+        ) { changed += it }
+        assertEquals(listOf("new-dev", "dev"), changed)
+    }
+
     test("an MCP transport execution failure becomes an error CallToolResult") {
         withOfflineOwners(listOf("server" to listOf("echo"))) { owners, catalogs, transports ->
             owners.single().reconnect()
@@ -75,14 +89,14 @@ val mcpRouteAdmissionTest by testSuite(compartment = { TestCompartment.RealTime 
             val configurations = owners.associate { it.serverName to it.configuration }
             validateMcpConfigurationUpdate(emptyMap(), configurations)
 
-            val reservedUpdate = configurations + ("terminal" to McpServerConfiguration.Stdio("offline"))
+            val reservedUpdate = configurations + ("terminal" to McpServerConfiguration.Stdio("offline", "dev"))
             assertFailsWith<IllegalArgumentException> {
                 validateMcpConfigurationUpdate(configurations, reservedUpdate)
             }
             // Existing persisted reserved server remains editable (e.g. disable) and deletable.
             validateMcpConfigurationUpdate(
                 reservedUpdate,
-                reservedUpdate + ("terminal" to McpServerConfiguration.Stdio("offline", enabled = false)),
+                reservedUpdate + ("terminal" to McpServerConfiguration.Stdio("offline", "dev", enabled = false)),
             )
             validateMcpConfigurationUpdate(reservedUpdate, configurations)
         }
@@ -92,7 +106,7 @@ val mcpRouteAdmissionTest by testSuite(compartment = { TestCompartment.RealTime 
         val beforeChildren = currentCoroutineContext().job.children.toList()
         assertFailsWith<IllegalArgumentException> {
             CoroutineScope(currentCoroutineContext()).McpServiceImpl(
-                MutableStateFlow(offlineSettings(mapOf(" " to McpServerConfiguration.Stdio("offline")))),
+                MutableStateFlow(offlineSettings(mapOf(" " to McpServerConfiguration.Stdio("offline", "dev")))),
             )
         }
         assertEquals(beforeChildren, currentCoroutineContext().job.children.toList())
@@ -150,7 +164,7 @@ internal suspend fun withOfflineOwners(
     val transports = mutableMapOf<String, MutableList<OfflineSdkTransport>>()
     val owners = servers.map { (name, tools) ->
         McpClientOwner(
-            scope, name, McpServerConfiguration.Stdio("offline-not-a-process"),
+            scope, name, McpServerConfiguration.Stdio("offline-not-a-process", "dev"),
             openTransport = {
                 OfflineSdkTransport(transports[name]?.lastOrNull()?.toolNames ?: tools)
                     .also { transports.getOrPut(name) { mutableListOf() } += it }

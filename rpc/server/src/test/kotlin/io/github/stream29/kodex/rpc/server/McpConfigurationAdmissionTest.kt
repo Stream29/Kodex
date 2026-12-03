@@ -17,7 +17,7 @@ val mcpConfigurationAdmissionTest by testSuite(compartment = { TestCompartment.R
     test("complete RPC settings reject newly added reserved CLI server names while allowing a-b and a_b") {
         withServices { services, _ ->
             val initial = services.global.getSettings()
-            val configuration = McpServerConfiguration.Stdio("never-run", enabled = false)
+            val configuration = McpServerConfiguration.Stdio("never-run", "dev", enabled = false)
             val failure = assertFailsWith<IllegalArgumentException> {
                 services.global.compareAndSetSettings(
                     initial,
@@ -42,7 +42,7 @@ val mcpConfigurationAdmissionTest by testSuite(compartment = { TestCompartment.R
         val home = Path(SystemTemporaryDirectory, "kodex-mcp-reserved-admission-${Random.nextLong()}")
         try {
             val store = io.github.stream29.kodex.cli.settings.UnifiedSettingsStore.open(home, defaultBackendSettings()).backendStore
-            val configuration = McpServerConfiguration.Stdio("never-run", enabled = false)
+            val configuration = McpServerConfiguration.Stdio("never-run", "dev", enabled = false)
             store.update { it.copy(mcpServers = mapOf("terminal" to configuration)) }
             withInMemoryBackendServices(
                 home,
@@ -63,7 +63,7 @@ val mcpConfigurationAdmissionTest by testSuite(compartment = { TestCompartment.R
             }
 
             val settingsPath = Path(home, "settings.yml")
-            val invalidYaml = "backend:\n  mcp_servers:\n    \" \":\n      type: stdio\n      command: never-run\n      enabled: false\n"
+            val invalidYaml = "backend:\n  mcp_servers:\n    \" \":\n      type: stdio\n      command: never-run\n      environment_id: dev\n      enabled: false\n"
             SystemCoroutineFileSystem.writeString(settingsPath, invalidYaml)
             val before = SystemCoroutineFileSystem.readBytes(settingsPath)
             assertFailsWith<IllegalArgumentException> {

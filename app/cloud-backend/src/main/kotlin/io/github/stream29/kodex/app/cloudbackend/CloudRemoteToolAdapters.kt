@@ -36,6 +36,7 @@ import io.github.stream29.kodex.env.protocol.OsPlatform
 import io.github.stream29.kodex.env.protocol.RemoteCallState
 import io.github.stream29.kodex.openai.ToolSpec
 import io.github.stream29.kodex.rpc.models.BackendChildDirectory
+import io.github.stream29.kodex.rpc.models.BackendSettings
 import io.github.stream29.kodex.rpc.models.DirectoryListResult
 import io.github.stream29.kodex.rpc.models.DirectoryQuery
 import io.github.stream29.kodex.rpc.models.DirectoryQueryFailure
@@ -114,13 +115,35 @@ public class CloudEnvironmentRuntimeBridge(
     initialHub: EnvironmentConnectionHub? = null,
 ) {
     private val hubState: MutableStateFlow<EnvironmentConnectionHub?> = MutableStateFlow(initialHub)
+    internal val hubs: StateFlow<EnvironmentConnectionHub?> get() = hubState
+    private val stdioSettingsLock = Any()
+    private var stdioSettings: StateFlow<BackendSettings>? = null
 
-    public fun attachHub(hub: EnvironmentConnectionHub) {
+    public fun attachHub(hub: EnvironmentConnectionHub): Unit = synchronized(stdioSettingsLock) {
+        hubState.value?.takeIf { it !== hub }?.stdioMcp?.bindTargets(null)
+        hub.stdioMcp.bindTargets(stdioSettings?.let { settings -> { settings.value.enabledStdioTargets() } })
         hubState.value = hub
     }
 
-    public fun detachHub(hub: EnvironmentConnectionHub) {
-        hubState.compareAndSet(hub, null)
+    public fun detachHub(hub: EnvironmentConnectionHub): Unit = synchronized(stdioSettingsLock) {
+        if (hubState.compareAndSet(hub, null)) hub.stdioMcp.bindTargets(null)
+    }
+
+    internal fun bindStdioSettings(settings: StateFlow<BackendSettings>) = synchronized(stdioSettingsLock) {
+        check(stdioSettings == null) { "An MCP service is already bound to this environment bridge." }
+        stdioSettings = settings
+        hubState.value?.stdioMcp?.bindTargets { settings.value.enabledStdioTargets() }
+    }
+
+    internal fun refreshStdioSettings(settings: StateFlow<BackendSettings>) = synchronized(stdioSettingsLock) {
+        if (stdioSettings === settings) hubState.value?.stdioMcp?.refreshTargets()
+    }
+
+    internal fun unbindStdioSettings(settings: StateFlow<BackendSettings>) = synchronized(stdioSettingsLock) {
+        if (stdioSettings === settings) {
+            stdioSettings = null
+            hubState.value?.stdioMcp?.bindTargets(null)
+        }
     }
 
     internal fun currentHub(): EnvironmentConnectionHub? = hubState.value

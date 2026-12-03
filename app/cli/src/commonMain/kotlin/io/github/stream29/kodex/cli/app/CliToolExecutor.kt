@@ -16,9 +16,9 @@ import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.env.protocol.daemonRegistrationCommand
 import io.github.stream29.kodex.mcp.contract.McpAuthenticationState
 import io.github.stream29.kodex.mcp.contract.McpCatalogTool
+import io.github.stream29.kodex.mcp.contract.McpClientFailureReason
 import io.github.stream29.kodex.mcp.contract.McpClientState
 import io.github.stream29.kodex.mcp.contract.McpManagedServerState
-import io.github.stream29.kodex.mcp.contract.McpServerConfiguration
 import io.github.stream29.kodex.mcp.contract.ReservedMcpServerNames
 import io.github.stream29.kodex.openai.CallToolResult
 import io.github.stream29.kodex.openai.ContentItem
@@ -72,7 +72,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.io.files.Path
 import kotlinx.serialization.KSerializer
@@ -166,6 +166,7 @@ internal suspend fun dispatchCliWithToolRpc(
     suspend fun executeWithBackend(command: KodexToolLeafCommand, services: RpcServices, backendUrl: String): Int =
         executeTool?.invoke(command, services) ?: executeCliToolCommand(
             command, services, env = env, writeStdout = { output(it, false) }, backendUrl = backendUrl,
+            writeStderr = { output(it, true) },
         )
 
     var preopened: Triple<CliBackendTarget?, RpcServices, String>? = null
@@ -249,33 +250,25 @@ private suspend fun resolveDynamicMcpDomains(
     serverName: String,
     mcpConnectTimeout: Duration,
 ): DynamicMcpResolution {
-    val initialDomains = loadDynamicMcpDomains(services)
-    if (initialDomains.any { it.serverName == serverName }) {
-        return DynamicMcpResolution.Available(initialDomains)
-    }
-
     var servers = services.global.getMcpServers()
     var state = servers.firstOrNull { it.serverName == serverName }
-    val shouldWait = state != null && state.enabled &&
-        (state.connection == null || state.connection == McpClientState.Connecting)
-    if (shouldWait) {
-        val sawInManager = true
-        val awaited = withTimeoutOrNull(mcpConnectTimeout) {
-            services.global.getMcpServersFlow().first { list ->
-                val candidate = list.firstOrNull { it.serverName == serverName }
-                if (candidate == null) {
-                    sawInManager
-                } else {
-                    !candidate.enabled ||
-                        (candidate.connection != null && candidate.connection != McpClientState.Connecting)
-                }
+    if (state.isStarting()) {
+        withTimeoutOrNull(mcpConnectTimeout) {
+            services.global.getMcpServersFlow().firstOrNull { snapshot ->
+                servers = snapshot
+                state = snapshot.firstOrNull { it.serverName == serverName }
+                !state.isStarting()
             }
         }
-        servers = awaited ?: services.global.getMcpServers()
-        state = servers.firstOrNull { it.serverName == serverName }
-        val refreshedDomains = loadDynamicMcpDomains(services)
-        if (refreshedDomains.any { it.serverName == serverName }) {
-            return DynamicMcpResolution.Available(refreshedDomains)
+    }
+
+    // A previous catalog can stay published during reconnect or failure; only mount a healthy server.
+    if (state?.let { it.enabled && it.connection == McpClientState.Healthy } == true) {
+        val tools = services.global.listMcpTools().filter { it.serverName == serverName }
+        if (tools.isNotEmpty()) {
+            return DynamicMcpResolution.Available(
+                listOf(McpServerDomainCommand(serverName, tools.first().serverInstructions, tools)),
+            )
         }
     }
 
@@ -283,6 +276,13 @@ private suspend fun resolveDynamicMcpDomains(
         formatUnavailableMcpServerDiagnostic(serverName, state, servers, mcpConnectTimeout),
     )
 }
+
+private fun McpManagedServerState?.isStarting(): Boolean =
+    this != null && enabled &&
+        (connection == null || connection == McpClientState.Initializing || connection == McpClientState.Connecting)
+
+private fun McpManagedServerState.stdioTargetForCli(): String =
+    stdioEnvironmentId?.let { "stdio environment '$it'" } ?: "the target environment"
 
 private fun formatUnavailableMcpServerDiagnostic(
     serverName: String,
@@ -307,12 +307,26 @@ private fun formatUnavailableMcpServerDiagnostic(
         McpClientState.AuthenticationBlocked ->
             "MCP server '$serverName' requires authentication (${state.authentication.describeForCli()}). " +
                 "Run 'kodex mcp status $serverName' to inspect it."
-        null, McpClientState.Connecting ->
-            "MCP server '$serverName' is still connecting and did not become ready within $mcpConnectTimeout. " +
+        null, McpClientState.Connecting, McpClientState.Initializing -> {
+            val status = if (connection == McpClientState.Initializing) {
+                "still initializing on ${state.stdioTargetForCli()}"
+            } else {
+                "still connecting"
+            }
+            "MCP server '$serverName' is $status and did not become ready within $mcpConnectTimeout. " +
                 "Run 'kodex mcp status $serverName' to inspect it."
-        is McpClientState.Failed ->
-            "MCP server '$serverName' failed to connect (${connection.reason}). " +
-                "Run 'kodex mcp status $serverName' or 'kodex mcp reconnect $serverName'."
+        }
+        is McpClientState.Failed -> when (connection.reason) {
+            McpClientFailureReason.EnvironmentOffline ->
+                "MCP server '$serverName' is unavailable: ${state.stdioTargetForCli()} is offline. " +
+                    "Start its daemon with 'kodex daemon run' or select an online environment in backend settings."
+            McpClientFailureReason.EnvironmentUnsupported ->
+                "MCP server '$serverName' is unavailable: ${state.stdioTargetForCli()} does not support stdio MCP. " +
+                    "Upgrade its daemon or select an environment that supports stdio MCP in backend settings."
+            else ->
+                "MCP server '$serverName' failed to connect (${connection.reason}). " +
+                    "Run 'kodex mcp status $serverName' or 'kodex mcp reconnect $serverName'."
+        }
         McpClientState.Closed ->
             "MCP server '$serverName' is closed and unavailable. " +
                 "Run 'kodex mcp status $serverName' or 'kodex mcp reconnect $serverName'."
@@ -344,17 +358,26 @@ internal fun resolveTargetAgentId(
     return AgentId(parsed)
 }
 
-internal suspend fun loadDynamicMcpDomains(services: RpcServices): List<McpServerDomainCommand> {
-    val toolsByServer = services.global.listMcpTools().groupBy { it.serverName }
-    return toolsByServer.entries
-        .sortedBy { it.key }
-        .map { (serverName, tools) ->
-            McpServerDomainCommand(
-                serverName = serverName,
-                serverInstructions = tools.first().serverInstructions,
-                tools = tools,
-            )
+private fun McpManagedServerState.toolListSummary(): String = description.ifBlank {
+    val status = if (!enabled) {
+        "disabled"
+    } else {
+        when (val state = connection) {
+            null -> "not yet connected"
+            McpClientState.Initializing -> "initializing"
+            McpClientState.Connecting -> "connecting"
+            McpClientState.AuthenticationBlocked -> "authentication required"
+            McpClientState.Healthy -> "connected"
+            McpClientState.Closed -> "closed"
+            is McpClientState.Failed -> when (state.reason) {
+                McpClientFailureReason.EnvironmentOffline -> "environment offline"
+                McpClientFailureReason.EnvironmentUnsupported -> "environment does not support stdio MCP"
+                else -> "connection failed: ${state.reason}"
+            }
         }
+    }
+    val target = stdioEnvironmentId?.let { "; ${stdioTargetForCli()}" }.orEmpty()
+    "MCP server ($status$target)."
 }
 
 internal suspend fun executeCliToolCommand(
@@ -363,12 +386,13 @@ internal suspend fun executeCliToolCommand(
     env: (String) -> String? = ::environmentVariable,
     readStdin: () -> String = when (command) {
         is AgentSqlCommand -> { { readCliStdinTextStrict(AgentSqlInputBytes) } }
-        is SessionAgentOperation -> { { readCliStdinTextStrict() } }
+        is SessionAgentOperation, is SettingsSetCommand -> { { readCliStdinTextStrict() } }
         else -> ::readCliStdinText
     },
     writeStdout: (String) -> Unit = ::println,
     now: () -> Instant = Clock.System::now,
     backendUrl: String? = null,
+    writeStderr: (String) -> Unit = { printCliMessage(it, true) },
 ): Int {
     when (command) {
         is TerminalListCommand -> {
@@ -560,9 +584,15 @@ internal suspend fun executeCliToolCommand(
             )
             writeStdout(CliToolJson.encodeToString(CallToolResult.serializer(), materialized))
         }
+        is SettingsGetCommand -> return getCliSettings(services.global, writeStdout, writeStderr)
+        is SettingsSetCommand -> return setCliSettings(command, services.global, readStdin, writeStderr)
         is ToolListCommand -> {
-            val mcpDomains = loadDynamicMcpDomains(services)
-            collectToolListLines(KodexCommand(mcpDomains)).forEach(writeStdout)
+            val servers = services.global.getMcpServers()
+            collectToolListLines(KodexCommand()).forEach(writeStdout)
+            servers.asSequence()
+                .filterNot { it.serverName in ReservedMcpServerNames }
+                .sortedBy { it.serverName }
+                .forEach { writeStdout(formatToolListLine("kodex ${it.serverName}", it.toolListSummary())) }
         }
     }
     return 0

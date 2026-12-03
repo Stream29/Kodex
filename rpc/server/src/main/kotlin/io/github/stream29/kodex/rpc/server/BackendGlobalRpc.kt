@@ -17,7 +17,6 @@ import io.github.stream29.kodex.cli.settings.KodexAuthSource
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.mcp.contract.McpCatalogTool
-import io.github.stream29.kodex.mcp.contract.McpCodexImportCandidate
 import io.github.stream29.kodex.mcp.contract.McpManagedServerState
 import io.github.stream29.kodex.openai.CallToolResult
 import io.github.stream29.kodex.openai.ModelInfo
@@ -83,13 +82,18 @@ internal class BackendGlobalRpc(
         return read()
     }
 
-    private suspend fun <T> inBackend(block: suspend () -> T): T {
+    private suspend fun <T> inBackend(cancelWithCaller: Boolean = false, block: suspend () -> T): T {
         currentCoroutineContext().ensureActive()
         ensureAdmission()
-        return operations.async {
+        val operation = operations.async {
             ensureAdmission()
             block()
-        }.await()
+        }
+        try {
+            return operation.await()
+        } finally {
+            if (cancelWithCaller) operation.cancel()
+        }
     }
 
     override suspend fun validateDirectory(query: DirectoryQuery): DirectoryValidationResult {
@@ -158,9 +162,6 @@ internal class BackendGlobalRpc(
 
     override suspend fun logoutMcpServer(serverName: String): Unit =
         inBackend { effects.logoutMcp(serverName) }
-
-    override suspend fun getCodexMcpSettings(): List<McpCodexImportCandidate> =
-        inBackend { settings.getCodexMcpSettings() }
 
     override suspend fun getEnvironments(): List<EnvironmentDescriptor> {
         ensureAdmission()
@@ -292,7 +293,8 @@ internal class BackendGlobalRpc(
         serverName: String,
         toolName: String,
         arguments: JsonObject,
-    ): CallToolResult = inBackend {
+    ): CallToolResult = inBackend(cancelWithCaller = true) {
+        // Unlike accepted settings writes, a tool invocation honors cancellation of its RPC.
         val client = settings.mcpService.clients.value[serverName]
             ?: throw IllegalArgumentException("MCP server '$serverName' is not enabled or does not exist.")
         val tool = client.listTools().firstOrNull { it.toolName == toolName }
@@ -326,7 +328,8 @@ internal fun KodexSessionEntry.toCatalogEntry(): SessionCatalogEntry = SessionCa
     environmentId = environmentId,
 )
 
-private fun CallToolResult.validateImagePayloadBudget() {
+/** Enforces the encoded per-image payload budget before exposing MCP tool results. */
+public fun CallToolResult.validateImagePayloadBudget() {
     for (block in content) {
         val obj = block as? JsonObject ?: continue
         val type = (obj["type"] as? JsonPrimitive)?.contentOrNull

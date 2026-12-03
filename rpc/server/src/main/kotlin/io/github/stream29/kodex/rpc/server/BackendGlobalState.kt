@@ -5,7 +5,6 @@ import io.github.stream29.kodex.cli.settings.BackendSettingsStore
 import io.github.stream29.kodex.cli.settings.UnifiedSettingsStore
 import io.github.stream29.kodex.mcp.contract.McpAuthenticationState
 import io.github.stream29.kodex.mcp.contract.McpClientState
-import io.github.stream29.kodex.mcp.contract.McpCodexImportCandidate
 import io.github.stream29.kodex.mcp.contract.McpConfigurationStore
 import io.github.stream29.kodex.mcp.contract.McpManagedServerState
 import io.github.stream29.kodex.mcp.contract.McpOAuthTokenRefresher
@@ -52,6 +51,7 @@ internal suspend fun <R> withBackendGlobalState(
     authStore: OpenAiAuthStore,
     tokenRefresher: McpOAuthTokenRefresher,
     loginPreparer: McpOAuthLoginPreparer,
+    mcpRuntime: BackendMcpRuntime? = null,
     block: suspend CoroutineScope.(BackendGlobalState) -> R,
 ): R = withBackendGlobalState(
     unified = unified,
@@ -62,8 +62,13 @@ internal suspend fun <R> withBackendGlobalState(
     authStore = authStore,
     loginPreparer = loginPreparer,
     serviceFactory = { settings, configurations ->
-        McpServiceImpl(settings, configurations, tokenRefresher)
+        if (mcpRuntime != null) {
+            mcpRuntime.createService(this, unified.backendStore.settings, configurations, tokenRefresher)
+        } else {
+            McpServiceImpl(settings, configurations, tokenRefresher)
+        }
     },
+    isStdioEnvironmentAvailable = mcpRuntime?.isStdioEnvironmentAvailable,
     block = block,
 )
 
@@ -76,6 +81,7 @@ internal suspend fun <R> withBackendGlobalState(
     authStore: OpenAiAuthStore,
     loginPreparer: McpOAuthLoginPreparer,
     serviceFactory: CoroutineScope.(StateFlow<McpSettings>, McpConfigurationStore) -> McpService,
+    isStdioEnvironmentAvailable: (suspend (String) -> Boolean)? = null,
     block: suspend CoroutineScope.(BackendGlobalState) -> R,
 ): R = coroutineScope {
     val store = unified.backendStore
@@ -97,7 +103,9 @@ internal suspend fun <R> withBackendGlobalState(
             loginPreparer = loginPreparer,
         )
         models = owner.ownedOpenAiModelCatalog(client, authStore)
-        val global = BackendGlobalState(unified, configurations, context, service, manager, models, codexHome)
+        val global = BackendGlobalState(
+            unified, configurations, context, service, manager, models, isStdioEnvironmentAvailable,
+        )
         coroutineScope {
             block(global)
         }
@@ -125,7 +133,7 @@ public class BackendGlobalState internal constructor(
     internal val mcpService: McpService,
     internal val mcpManager: McpManagerImpl,
     internal val modelCatalog: OpenAiModelCatalogStore,
-    private val codexHome: Path,
+    private val isStdioEnvironmentAvailable: (suspend (String) -> Boolean)?,
 ) {
     internal val store: BackendSettingsStore get() = unified.backendStore
     internal val settings: StateFlow<BackendSettings> get() = store.settings
@@ -164,8 +172,12 @@ public class BackendGlobalState internal constructor(
 
     internal suspend fun compareAndSetSettings(expect: BackendSettings, update: BackendSettings): Boolean =
         mcpManager.commitConfigurationChange(expect.mcpServers, update.mcpServers) {
+            if (settings.value != expect) return@commitConfigurationChange false
+            val unavailable = unavailableStdioEnvironments(expect, update)
             store.compareAndSet(expect, update) { current, proposed ->
-                validateMcpConfigurationUpdate(current.mcpServers, proposed.mcpServers)
+                validateMcpConfigurationUpdate(current.mcpServers, proposed.mcpServers) { id ->
+                    requireStdioEnvironmentAvailable(id, unavailable)
+                }
             }
         }
 
@@ -184,15 +196,37 @@ public class BackendGlobalState internal constructor(
         val expected = unified.current
         val candidate = unified.readCandidate()
         val accepted = mcpManager.commitConfigurationChange(expected.backend.mcpServers, candidate.backend.mcpServers) {
+            if (unified.current != expected) return@commitConfigurationChange false
+            val unavailable = unavailableStdioEnvironments(expected.backend, candidate.backend)
             unified.acceptReload(expected, candidate) { before, after ->
-                validateMcpConfigurationUpdate(before.mcpServers, after.mcpServers)
+                validateMcpConfigurationUpdate(before.mcpServers, after.mcpServers) { id ->
+                    requireStdioEnvironmentAvailable(id, unavailable)
+                }
             }
         }
         check(accepted) { "Settings changed during reload; retry the explicit reload." }
     }
 
-    internal suspend fun getCodexMcpSettings(): List<McpCodexImportCandidate> =
-        readBackendCodexMcpSettings(codexHome)
+    /**
+     * Resolve durable inventory without holding the settings file mutex across database IO.
+     * The store still validates against its actual expected value before persisting.
+     */
+    private suspend fun unavailableStdioEnvironments(before: BackendSettings, after: BackendSettings): Set<String> {
+        val isAvailable = isStdioEnvironmentAvailable ?: return emptySet()
+        if (before.mcpServers == after.mcpServers) return emptySet()
+        val changedIds = after.mcpServers.mapNotNull { (name, configuration) ->
+            val stdio = configuration as? McpServerConfiguration.Stdio ?: return@mapNotNull null
+            val previous = before.mcpServers[name] as? McpServerConfiguration.Stdio
+            stdio.environmentId.takeIf { it != previous?.environmentId }
+        }.toSet()
+        return changedIds.filterNot { isAvailable(it) }.toSet()
+    }
+
+    private fun requireStdioEnvironmentAvailable(environmentId: String, unavailable: Set<String>) {
+        require(environmentId !in unavailable) {
+            "MCP stdio environment '$environmentId' does not exist or is revoked."
+        }
+    }
 }
 
 /** Token refresh and manager edits share the very same file update lock as CAS. */
@@ -252,6 +286,7 @@ private fun mergeConfiguredMcpServers(
                         toolCount = if (config.enabled) existing?.toolCount ?: 0 else 0,
                         headerNames = config.headers.keys.distinct().sorted(),
                         streamableHttpUrl = config.url,
+                        description = config.description,
                     )
                     is McpServerConfiguration.Stdio -> McpManagedServerState(
                         serverName = name,
@@ -264,6 +299,8 @@ private fun mergeConfiguredMcpServers(
                         stdioCommand = config.command,
                         stdioArguments = config.args,
                         stdioWorkingDirectory = config.workingDirectory,
+                        description = config.description,
+                        stdioEnvironmentId = config.environmentId,
                     )
                 }
             }

@@ -359,7 +359,7 @@ val backendServicesTest by testSuite(compartment = { TestCompartment.RealTime })
         }
     }
 
-    test("full-service MCP observes value updates without Replace and reads explicit import source") {
+    test("full-service MCP observes value updates") {
         withServices { services, _ ->
             withInMemoryRpc(services::register) { raw ->
                 val global = RestoringRpcClient(raw).withService<GlobalRpc>()
@@ -371,7 +371,6 @@ val backendServicesTest by testSuite(compartment = { TestCompartment.RealTime })
                 val snapshot = global.getMcpServersFlow().first { it.isNotEmpty() }
                 assertEquals(1, snapshot.size)
                 assertTrue(global.compareAndSetSettings(update, update))
-                assertEquals(emptyList(), global.getCodexMcpSettings())
                 assertFailsWith<Throwable> { global.reconnectMcpServer("missing") }
                 assertFailsWith<Throwable> { global.logoutMcpServer("missing") }
             }

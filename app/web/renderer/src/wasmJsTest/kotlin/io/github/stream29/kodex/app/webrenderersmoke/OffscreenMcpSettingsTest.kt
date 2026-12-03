@@ -24,11 +24,13 @@ import io.github.stream29.kodex.app.mcpsettings.*
 import io.github.stream29.kodex.app.settings.contract.McpServerSettingsState
 import io.github.stream29.kodex.app.settings.contract.McpServerSettingsStatus
 import io.github.stream29.kodex.app.settings.contract.SettingsWriteAdmission
+import io.github.stream29.kodex.app.settings.contract.asMcpServerSettingsState
 import io.github.stream29.kodex.app.ui.compose.rememberComposeMcpDialogRenderer
 import io.github.stream29.kodex.app.ui.compose.rememberComposeSettingsRenderer
 import io.github.stream29.kodex.app.ui.UiText
 import io.github.stream29.kodex.app.ui.UiTextRole
 import io.github.stream29.kodex.cli.settings.*
+import io.github.stream29.kodex.env.protocol.*
 import io.github.stream29.kodex.mcp.contract.*
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -75,18 +77,18 @@ val offscreenMcpSettingsTest by testSuite {
         } finally { scene.close() }
     } }
 
-    test("MCP editor frame is strictly shorter than the original at identical content and font") { mcpScene { _, child ->
+    test("MCP editor frame is strictly shorter than the original at identical content and font") { mcpScene { ports, child ->
         child.add()
         val editor = assertIs<McpSettingsDialog.Editing>(child.state.value.dialog)
         val compact = OffscreenScene.create(width = 1024, height = 900) {
-            McpSettingsDialogHost(child, rememberComposeMcpDialogRenderer())
+            McpSettingsDialogHost(child, rememberComposeMcpDialogRenderer(), ports.environments)
         }
         val compactHeight = try {
             compact.awaitMcp { compact.hasText("Server name") }
             compact.mcpPaneHeight("Add MCP server")
         } finally { compact.close() }
         val baseline = OffscreenScene.create(width = 1024, height = 900) {
-            McpEditorContent(editor, rememberComposeSettingsRenderer(), {}, {}, {}) { title, dismiss, body ->
+            McpEditorContent(editor, rememberComposeSettingsRenderer(), emptyList(), {}, {}, {}) { title, dismiss, body ->
                 Dialog(dismiss) {
                     Surface(
                         Modifier.semantics { paneTitle = "Original MCP frame" },
@@ -111,7 +113,7 @@ val offscreenMcpSettingsTest by testSuite {
 
     for ((width, height) in listOf(1024 to 768, 360 to 640, 320 to 240)) {
         for (fontScale in listOf(1f, 1.5f)) {
-            test("MCP long forms rejection and import footer remain reachable ${width}x$height font=$fontScale") { mcpScene { ports, child ->
+            test("MCP long forms and rejection remain reachable ${width}x$height font=$fontScale") { mcpScene { ports, child ->
                 child.add()
                 val token = assertIs<McpSettingsDialog.Editing>(child.state.value.dialog).token
                 child.updateDraft(token) { it.copy(oauthEnabled = true) }
@@ -119,7 +121,7 @@ val offscreenMcpSettingsTest by testSuite {
                 ports.admission = SettingsWriteAdmission.Rejected(rejection)
                 val scene = OffscreenScene.create(width = width, height = height) {
                     CompositionLocalProvider(LocalDensity provides Density(1f, fontScale)) {
-                        McpSettingsDialogHost(child, rememberComposeMcpDialogRenderer())
+                        McpSettingsDialogHost(child, rememberComposeMcpDialogRenderer(), ports.environments)
                     }
                 }
                 try {
@@ -141,28 +143,6 @@ val offscreenMcpSettingsTest by testSuite {
                     scene.key(Key.Enter)
                     scene.awaitMcp("keyboard Cancel dismisses MCP editor") { child.state.value.dialog == McpSettingsDialog.Hidden }
                     assertEquals(1, ports.editReleases)
-                    child.importCodex()
-                    scene.awaitMcp { scene.hasText("Import selected (2)") }
-                    val body = scene.nodes().single {
-                        it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains("MCP dialog content") == true
-                    }
-                    val footer = scene.nodes().single {
-                        it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains("MCP dialog footer") == true
-                    }
-                    assertTrue(body.boundsInWindow.height > 0 && footer.boundsInWindow.height > 0)
-                    scene.focusMcpAction("Import selected (2)")
-                    scene.key(Key.Enter)
-                    scene.awaitMcp("MCP import rejected Apply") { scene.hasText(rejection) }
-                    assertTrue(ports.applied.isEmpty())
-                    val decisions = assertIs<McpSettingsDialog.ImportPreview>(child.state.value.dialog).decisions
-                    assertEquals(3, decisions.size)
-                    assertEquals(2, decisions.values.count { it != McpImportDecision.Skip })
-                    scene.focusMcpAction("Cancel")
-                    assertTrue(scene.text("Cancel").boundsInWindow.height > 0 &&
-                        scene.text("Cancel").boundsInWindow.bottom <= height)
-                    scene.key(Key.Enter)
-                    scene.awaitMcp("keyboard Cancel dismisses MCP import") { child.state.value.dialog == McpSettingsDialog.Hidden }
-                    assertEquals(1, ports.importReleases)
                     scene.frame()
                 } finally { scene.close() }
             } }
@@ -221,11 +201,12 @@ val offscreenMcpSettingsTest by testSuite {
     test("MCP editor transport changes preserve inactive fields and same-frame edits retain Keep markers") { mcpScene { ports, child ->
         child.details("server")
         child.edit((child.state.value.dialog as McpSettingsDialog.Details).token)
-        val scene = OffscreenScene.create { McpSettingsDialogHost(child, rememberComposeMcpDialogRenderer()) }
+        val scene = OffscreenScene.create { McpSettingsDialogHost(child, rememberComposeMcpDialogRenderer(), ports.environments) }
         try {
             scene.awaitMcp { scene.hasDescription("Transport: HTTP") }
             scene.editMcpField("Server name", " renamed-server ")
             scene.editMcpField("URL", "https://new.invalid/mcp")
+            scene.editMcpField("Description", "Search docs")
             scene.clickDescription("Transport: HTTP")
             scene.awaitMcp { scene.hasDescription("Transport: stdio") }
             scene.clickDescription("Transport: stdio")
@@ -237,6 +218,7 @@ val offscreenMcpSettingsTest by testSuite {
             assertEquals(" renamed-server ", draft.name)
             assertEquals("https://new.invalid/mcp", draft.httpUrl)
             assertEquals("mcp-offline", draft.command)
+            assertEquals("Search docs", draft.description)
             scene.scrollMcpDialog(-10_000f)
             scene.clickDescription("Transport: stdio")
             scene.awaitMcp { scene.hasDescription("Transport: HTTP") }
@@ -248,58 +230,73 @@ val offscreenMcpSettingsTest by testSuite {
             val saved = assertIs<McpServerDraft.StreamableHttp>(ports.saved.single())
             assertEquals("renamed-server", saved.serverName)
             assertEquals("https://new.invalid/mcp", saved.configuration.url)
+            assertEquals("Search docs", saved.description)
             assertEquals<Map<String, McpSecretDraft>>(mapOf("Authorization" to McpSecretDraft.Keep), saved.configuration.headers)
             assertEquals("server", ports.servers.value.single().serverName)
             assertEquals(1, ports.editReleases)
         } finally { scene.close() }
         assertFalse(child.state.value.closed)
     } }
-    test("MCP import renders loading failure retry and keeps filtered-out decisions owned by VM") { mcpScene { ports, child ->
-        ports.readGate = CompletableDeferred()
-        ports.readFailure = IllegalStateException("private file detail")
-        val scene = OffscreenScene.create {
+    test("stdio editor follows the live inventory and saves an offline target with its raw platform path") { mcpScene { ports, child ->
+        val offline = EnvironmentDescriptor(
+            EnvironmentId("windows-dev"), "Windows workstation", OsPlatform.Windows, "dev",
+            EnvironmentCapabilities(), EnvironmentStatus.Offline,
+        )
+        val revoked = offline.copy(environmentId = EnvironmentId("revoked"), displayName = "Revoked target", status = EnvironmentStatus.Revoked)
+        val online = offline.copy(environmentId = EnvironmentId("online"), displayName = "Online target", status = EnvironmentStatus.Online)
+        ports.environments.value = listOf(revoked, online)
+        child.add()
+        val token = assertIs<McpSettingsDialog.Editing>(child.state.value.dialog).token
+        child.updateDraft(token) { it.copy(name = "docs", transport = McpTransportKind.Stdio, command = "doc-server") }
+        val scene = OffscreenScene.create(width = 1024, height = 768) {
+            McpSettingsDialogHost(child, rememberComposeMcpDialogRenderer(), ports.environments)
+        }
+        val targetPrompt = "Target environment: Select an environment"
+        val offlineLabel = "Target environment: Windows workstation (windows-dev) · Offline"
+        val path = """D:\docs\..\workspace"""
+        try {
+            scene.awaitMcp { scene.hasDescription(targetPrompt) }
+            scene.clickDescription(targetPrompt)
+            scene.awaitMcp { scene.hasDescription("Target environment: Online target (online)") }
+            assertFalse(scene.hasDescription("Target environment: Revoked target (revoked)"))
+            ports.environments.value = listOf(offline, revoked, online)
+            scene.awaitMcp { scene.hasDescription(offlineLabel) }
+            scene.clickDescription(offlineLabel)
+            scene.awaitMcp { assertIs<McpSettingsDialog.Editing>(child.state.value.dialog).draft.stdioEnvironmentId == "windows-dev" }
+            scene.editMcpField("Description", "Local docs")
+            scene.editMcpField("Working directory", path)
+            scene.showMcpText("Save")
+            scene.click("Save")
+            scene.awaitMcp { child.state.value.dialog == McpSettingsDialog.Hidden }
+            val saved = assertIs<McpServerDraft.Stdio>(ports.saved.single())
+            assertEquals("windows-dev", saved.configuration.environmentId)
+            assertEquals(PlatformPath(path), saved.configuration.workingDirectory)
+            assertEquals("Local docs", saved.description)
+        } finally { scene.close() }
+    } }
+    test("MCP summary and detail display description and distinct environment runtime states") { mcpScene { ports, child ->
+        val initializing = McpManagedServerState(
+            "docs", McpTransportKind.Stdio, true, McpAuthenticationState.NotConfigured,
+            McpClientState.Initializing, 0, description = "Search docs", stdioEnvironmentId = "windows-dev",
+        )
+        ports.servers.value = listOf(initializing.asMcpServerSettingsState())
+        val scene = OffscreenScene.create(width = 1024, height = 768) {
             McpSettingsPage(child, rememberComposeSettingsRenderer())
-            McpSettingsDialogHost(child, rememberComposeMcpDialogRenderer())
+            McpSettingsDialogHost(child, rememberComposeMcpDialogRenderer(), ports.environments)
         }
         try {
-            scene.awaitMcp { scene.hasText("Import from Codex") }
-            scene.click("Import from Codex")
-            scene.awaitMcp { scene.hasText("Loading Codex MCP servers…") }
-            ports.readGate?.complete(Unit)
-            scene.awaitMcp { scene.hasText("The Codex MCP settings could not be loaded.") }
-            assertFalse(scene.hasText("private file detail"))
-            ports.readGate = null
-            ports.readFailure = null
-            scene.click("Retry")
-            scene.awaitMcp { scene.hasText("Import selected (2)") }
-            scene.showMcpText("– unsupported Unsupported")
-            scene.click("– unsupported Unsupported")
-            assertTrue(ports.applied.isEmpty())
-            scene.showMcpText("Clear")
-            scene.click("Clear")
-            scene.awaitMcp { scene.hasText("Import selected (0)") }
-            scene.click("Import selected (0)")
-            assertTrue(ports.applied.isEmpty())
-            scene.scrollMcpDialog(-10_000f)
-            scene.editMcpField("Filter", "nothing-matches")
-            scene.awaitMcp { scene.hasText("No Codex MCP servers found.") }
-            scene.click("Select all")
-            scene.awaitMcp { scene.hasText("Import selected (2)") }
-            val decisions = (child.state.value.dialog as McpSettingsDialog.ImportPreview).decisions
-            assertEquals(3, decisions.size)
-            assertEquals(McpImportDecision.Skip, decisions["unsupported"])
-            ports.admission = SettingsWriteAdmission.Rejected("Import target changed.")
-            scene.click("Import selected (2)")
-            scene.awaitMcp { scene.hasText("Import target changed.") }
-            assertTrue(ports.applied.isEmpty())
-            ports.admission = SettingsWriteAdmission.Accepted
-            scene.click("Import selected (2)")
-            scene.awaitMcp { child.state.value.dialog == McpSettingsDialog.Hidden }
-            assertEquals(listOf(mapOf(
-                "new" to McpImportDecision.Import, "conflict" to McpImportDecision.Replace, "unsupported" to McpImportDecision.Skip,
-            )), ports.applied)
-            assertEquals(1, ports.importReleases)
-            assertEquals(2, ports.reads)
+            scene.awaitMcp { scene.hasText("docs · Initializing / syncing · Search docs") }
+            scene.click("docs · Initializing / syncing · Search docs")
+            scene.awaitMcp { scene.hasText("Description: Search docs") && scene.hasText("Status: Initializing / syncing") }
+            assertTrue(scene.hasText("Target environment: windows-dev"))
+            for ((reason, label) in listOf(
+                McpClientFailureReason.EnvironmentOffline to "Environment offline",
+                McpClientFailureReason.EnvironmentUnsupported to "Environment unsupported",
+            )) {
+                ports.servers.value = listOf(initializing.copy(connection = McpClientState.Failed(reason)).asMcpServerSettingsState())
+                scene.awaitMcp { scene.hasText("Status: $label") }
+                assertFalse(scene.hasText("Status: Failed: Transport"))
+            }
         } finally { scene.close() }
     } }
     test("MCP effect consumer survives page hiding and a late opening failure cannot cancel a newer login") { mcpScene { ports, child ->
@@ -341,7 +338,7 @@ val offscreenMcpSettingsTest by testSuite {
         val scene = OffscreenScene.create {
             McpSettingsEffects(child) { false }
             McpSettingsPage(child, rememberComposeSettingsRenderer())
-            McpSettingsDialogHost(child, rememberComposeMcpDialogRenderer())
+            McpSettingsDialogHost(child, rememberComposeMcpDialogRenderer(), ports.environments)
         }
         try {
             scene.awaitMcp { scene.hasText("MCP servers") }
@@ -427,17 +424,13 @@ private fun mcpServer(): McpServerSettingsState = McpServerSettingsState(
 )
 
 internal class McpPorts : McpSettingsDependencies {
+    val environments = MutableStateFlow<List<EnvironmentDescriptor>>(emptyList())
     override val servers = MutableStateFlow(listOf(mcpServer()))
     override val operationFailure = MutableStateFlow(false)
     var admission: SettingsWriteAdmission = SettingsWriteAdmission.Accepted
     val saved = mutableListOf<McpServerDraft>()
-    val applied = mutableListOf<Map<String, McpImportDecision>>()
     val logins = mutableListOf<Login>()
     var editReleases = 0
-    var importReleases = 0
-    var readGate: CompletableDeferred<Unit>? = null
-    var readFailure: Throwable? = null
-    var reads = 0
     override fun captureEditor(serverName: String?): McpEditHandle = object : McpEditHandle {
         override val originalName = serverName
         override val initialDraft = if (serverName == null) null else McpServerDraft.StreamableHttp(
@@ -451,26 +444,6 @@ internal class McpPorts : McpSettingsDependencies {
         override fun release() { if (!released) { released = true; editReleases++ } }
     }
     override fun captureServer(serverName: String): McpServerHandle? = null
-    override suspend fun readImport(): McpImportHandle {
-        reads++
-        readGate?.await()
-        readFailure?.let { throw it }
-        val snapshot = McpImportPreview(reads.toLong(), "", listOf(
-            McpImportItem("new", McpTransportKind.StreamableHttp, McpImportItemKind.New, true, true),
-            McpImportItem("conflict", McpTransportKind.Stdio, McpImportItemKind.Conflict, true, true),
-            McpImportItem("unsupported", null, McpImportItemKind.Unsupported, null, false),
-        ))
-        return object : McpImportHandle {
-            override val preview = snapshot
-            override fun filter(filter: String): McpImportPreview = snapshot.copy(filter = filter, items = snapshot.items.filter { it.serverName.contains(filter, true) })
-            override fun apply(decisions: Map<String, McpImportDecision>): SettingsWriteAdmission {
-                if (admission == SettingsWriteAdmission.Accepted) applied += decisions.toMap()
-                return admission
-            }
-            private var released = false
-            override fun release() { if (!released) { released = true; importReleases++ } }
-        }
-    }
     override suspend fun startLogin(serverName: String, interactionScope: CoroutineScope): McpSettingsLogin =
         Login(serverName).also(logins::add)
     override suspend fun reconnect(serverName: String) = Unit

@@ -2,9 +2,15 @@ package io.github.stream29.kodex.env.protocol
 
 import io.github.stream29.kodex.agentcontext.contract.AgentContextSourceSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.mcp.contract.McpCatalogTool
+import io.github.stream29.kodex.mcp.contract.McpClientState
+import io.github.stream29.kodex.mcp.contract.McpSecret
+import io.github.stream29.kodex.mcp.contract.PlatformPath
+import io.github.stream29.kodex.openai.CallToolResult
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
 
 /**
  * Canonical JSON codec for Backend <-> Environment Agent control frames.
@@ -27,6 +33,29 @@ public enum class HandshakeErrorCode {
     ENVIRONMENT_REVOKED,
     ENVIRONMENT_MISMATCH,
     INVALID_HELLO,
+}
+
+/** Launch configuration for an enabled stdio server on the receiving environment. */
+@Serializable
+public data class StdioMcpSpec(
+    public val command: String,
+    public val args: List<String> = emptyList(),
+    public val environment: Map<String, McpSecret> = emptyMap(),
+    public val workingDirectory: PlatformPath = PlatformPath("."),
+)
+
+/** The reported connection state and catalog for one hosted stdio server. */
+@Serializable
+public data class RemoteStdioMcpState(
+    public val state: McpClientState,
+    public val catalogGeneration: Long,
+    public val tools: List<McpCatalogTool>,
+) {
+    init {
+        require(state != McpClientState.AuthenticationBlocked) {
+            "A remote stdio MCP server cannot be blocked on OAuth."
+        }
+    }
 }
 
 /**
@@ -145,6 +174,24 @@ public sealed interface EnvironmentControlFrame {
         public val tailOutput: String,
         public val exitCode: Int,
     ) : EnvironmentControlFrame
+
+    /** Complete desired stdio server set for this connection generation. */
+    @Serializable
+    @SerialName("mcp_stdio_config_sync")
+    public data class McpStdioConfigSync(
+        public val generation: ConnectionGeneration,
+        public val revision: Long,
+        public val servers: Map<String, StdioMcpSpec>,
+    ) : EnvironmentControlFrame
+
+    /** Hosted stdio server snapshot for the reconciled configuration revision. */
+    @Serializable
+    @SerialName("mcp_stdio_state_push")
+    public data class McpStdioStatePush(
+        public val generation: ConnectionGeneration,
+        public val revision: Long,
+        public val servers: Map<String, RemoteStdioMcpState>,
+    ) : EnvironmentControlFrame
 }
 
 /**
@@ -236,6 +283,20 @@ public sealed interface EnvironmentOperation {
         public val workingDirectory: String,
         public val payloadJson: String,
     ) : EnvironmentOperation
+
+    @Serializable
+    @SerialName("mcp_call_tool")
+    public data class McpCallTool(
+        public val serverName: String,
+        public val toolName: String,
+        public val arguments: JsonObject,
+    ) : EnvironmentOperation
+
+    @Serializable
+    @SerialName("mcp_reconnect")
+    public data class McpReconnect(
+        public val serverName: String,
+    ) : EnvironmentOperation
 }
 
 /**
@@ -310,6 +371,16 @@ public sealed interface EnvironmentOperationResult {
     public data class HookInvoked(
         public val exitCode: Int,
     ) : EnvironmentOperationResult
+
+    @Serializable
+    @SerialName("mcp_call_tool_output")
+    public data class McpCallToolOutput(
+        public val result: CallToolResult,
+    ) : EnvironmentOperationResult
+
+    @Serializable
+    @SerialName("mcp_reconnect_output")
+    public data object McpReconnectOutput : EnvironmentOperationResult
 }
 
 /**

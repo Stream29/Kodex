@@ -5,10 +5,12 @@ package io.github.stream29.kodex.clientagent
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.env.protocol.ConnectionGeneration
 import io.github.stream29.kodex.env.protocol.EnvironmentControlFrame
+import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentOperation
 import io.github.stream29.kodex.env.protocol.EnvironmentOperationResult
 import io.github.stream29.kodex.env.protocol.ExecutionCallId
 import io.github.stream29.kodex.env.protocol.OsPlatform
+import io.github.stream29.kodex.mcp.contract.McpClientState
 import io.github.stream29.kodex.tool.applypatch.ApplyPatchToolClient
 import io.github.stream29.kodex.tool.unifiedexec.UnifiedExecCompletedSessionRetentionMillis
 import io.github.stream29.kodex.tool.unifiedexec.UnifiedExecDefaultMaxOutputTokens
@@ -90,11 +92,27 @@ public actual class DefaultClientAgentExecutor internal constructor(
     public actual override val terminalExitPushes: Flow<EnvironmentControlFrame.TerminalExitedPush> =
         mutableTerminalExitPushes.asSharedFlow()
 
+    internal fun openStdioMcpHost(
+        sessionScope: CoroutineScope,
+        environmentId: EnvironmentId,
+        generation: ConnectionGeneration,
+        sendState: suspend (EnvironmentControlFrame.McpStdioStatePush) -> Unit,
+    ): ClientAgentStdioMcpHost =
+        ClientAgentStdioMcpHost(sessionScope, environmentId, generation, pathResolver, sendState)
+
     public actual override suspend fun execute(
         callId: ExecutionCallId,
         agentId: AgentId?,
         operation: EnvironmentOperation,
         injectedEnv: Map<String, String>,
+    ): EnvironmentOperationResult = execute(callId, agentId, operation, injectedEnv, mcpHost = null)
+
+    internal suspend fun execute(
+        callId: ExecutionCallId,
+        agentId: AgentId?,
+        operation: EnvironmentOperation,
+        injectedEnv: Map<String, String>,
+        mcpHost: ClientAgentStdioMcpHost?,
     ): EnvironmentOperationResult = when (operation) {
         is EnvironmentOperation.ExecCommand -> executeShellCommand(callId, agentId, operation, injectedEnv)
         is EnvironmentOperation.WriteStdin -> executeWriteStdin(operation)
@@ -109,6 +127,27 @@ public actual class DefaultClientAgentExecutor internal constructor(
             sources = operation.sources,
         )
         is EnvironmentOperation.InvokeEnvironmentHook -> executeEnvironmentHook(callId, operation, injectedEnv)
+        is EnvironmentOperation.McpCallTool -> {
+            checkNotNull(mcpHost) { "Stdio MCP requires an active control session." }
+            mcpHost.withClient(operation.serverName) { client ->
+                val state = client.state.value
+                check(state == McpClientState.Healthy) {
+                    "Stdio MCP server '${operation.serverName}' is not healthy ($state)."
+                }
+                val tool = client.listTools().firstOrNull { it.toolName == operation.toolName }
+                    ?: throw IllegalArgumentException(
+                        "Stdio MCP server '${operation.serverName}' has no tool '${operation.toolName}'.",
+                    )
+                // Keep the call suspending: CancelCall cancels this request and the MCP SDK sends
+                // notifications/cancelled to the stdio server.
+                EnvironmentOperationResult.McpCallToolOutput(tool.call(operation.arguments))
+            }
+        }
+        is EnvironmentOperation.McpReconnect -> {
+            checkNotNull(mcpHost) { "Stdio MCP requires an active control session." }
+            mcpHost.withClient(operation.serverName) { it.reconnect() }
+            EnvironmentOperationResult.McpReconnectOutput
+        }
     }
 
     public actual override fun onCallResultSent(callId: ExecutionCallId) {

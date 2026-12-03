@@ -30,6 +30,7 @@ val mcpSettingsDialogsTest by testSuite {
                 TuiPopupHost(modifier = Modifier.width(100).height(30)) {
                     McpServerEditorDialog(
                         editor = editor,
+                        environments = emptyList(),
                         onDraftChange = { update -> editor = editor.copy(draft = update(editor.draft)) },
                         onDismiss = {},
                         onSave = {},

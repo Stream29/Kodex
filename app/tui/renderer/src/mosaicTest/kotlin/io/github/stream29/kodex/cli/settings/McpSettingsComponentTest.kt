@@ -21,9 +21,11 @@ import io.github.stream29.kodex.app.settings.contract.McpServerSettingsStatus
 import io.github.stream29.kodex.app.settings.contract.SettingsWriteAdmission
 import io.github.stream29.kodex.app.ui.WithMosaicComponentRenderers
 import io.github.stream29.kodex.cli.components.TuiPopupHost
+import io.github.stream29.kodex.env.protocol.*
 import io.github.stream29.kodex.mcp.contract.*
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlin.test.*
 
 val mcpSettingsComponentTest by testSuite {
@@ -84,23 +86,25 @@ val mcpSettingsComponentTest by testSuite {
                                 SettingsOperationFailureBanner(state.operationFailure, vm::dismissFailure)
                                 McpSettingsPage(vm, renderer)
                             }
-                            McpSettingsDialogHost(vm, MosaicMcpDialogs(this))
+                            McpSettingsDialogHost(vm, MosaicMcpDialogs(this), deps.environments)
                         }
                     }
                 }
-                assertTrue("MCP servers [Add] [Import from Codex]" in snapshot, snapshot)
+                assertTrue("MCP servers [Add]" in snapshot, snapshot)
                 assertTrue("None configured" in snapshot, snapshot)
                 assertTrue("Could not confirm a Settings operation" in snapshot, snapshot)
-                assertEquals(0, deps.reads)
             }
         }
     }
     for ((status, label) in listOf(
         McpServerSettingsStatus.Disabled to "Disabled",
         McpServerSettingsStatus.AuthenticationBlocked(McpAuthenticationState.LoginRequired) to "Authentication: Login required",
+        McpServerSettingsStatus.Initializing to "Initializing / syncing",
         McpServerSettingsStatus.Connecting to "Connecting",
         McpServerSettingsStatus.Healthy(1) to "Healthy (1 tool)",
         McpServerSettingsStatus.Failed(McpClientFailureReason.Transport) to "Failed: Transport",
+        McpServerSettingsStatus.Failed(McpClientFailureReason.EnvironmentOffline) to "Environment offline",
+        McpServerSettingsStatus.Failed(McpClientFailureReason.EnvironmentUnsupported) to "Environment unsupported",
         McpServerSettingsStatus.Closed to "Closed",
     )) {
         test("full renderer runtime row $label is a read only projection") {
@@ -158,6 +162,14 @@ val mcpSettingsComponentTest by testSuite {
     }
     test("full editor consumes VM validation and transport selection updates its business draft") {
         val deps = McpRenderPorts()
+        val offline = EnvironmentDescriptor(
+            EnvironmentId("offline-dev"), "offline-dev", OsPlatform.Windows, "dev",
+            EnvironmentCapabilities(), EnvironmentStatus.Offline,
+        )
+        deps.environments.value = listOf(
+            offline,
+            offline.copy(environmentId = EnvironmentId("revoked-dev"), displayName = "revoked-dev", status = EnvironmentStatus.Revoked),
+        )
         withMcpVm(deps) { vm ->
             vm.add()
             val token = vm.editorToken()
@@ -165,7 +177,7 @@ val mcpSettingsComponentTest by testSuite {
             runMosaicTest {
                 val initial = setContentAndSnapshot {
                     WithMosaicComponentRenderers {
-                        TuiPopupHost(Modifier.width(100).height(36)) { RenderMcpSettings(vm) }
+                        TuiPopupHost(Modifier.width(100).height(36)) { RenderMcpSettings(vm, deps.environments) }
                     }
                 }
                 assertTrue("Server name is required." in initial, initial)
@@ -181,10 +193,19 @@ val mcpSettingsComponentTest by testSuite {
                 val stdio = awaitMcpSnapshot("Transport [stdio]")
                 assertTrue("Arguments (space separated)" in stdio, stdio)
                 assertTrue("Working directory" in stdio, stdio)
+                assertTrue("Description" in stdio, stdio)
+                assertTrue("Target environment [Select an environment]" in stdio, stdio)
                 assertEquals(
                     McpTransportKind.Stdio,
                     (vm.state.value.dialog as McpSettingsDialog.Editing).draft.transport,
                 )
+                repeat(3) { sendKeyEvent(KeyboardEvent(codepoint = 9)) }
+                sendKeyEvent(KeyboardEvent(codepoint = 13))
+                val menu = awaitMcpSnapshot("[offline-dev · Offline]")
+                assertFalse("revoked-dev" in menu, menu)
+                sendKeyEvent(KeyboardEvent(codepoint = 13))
+                awaitMcpSnapshot("Target environment [offline-dev · Offline]")
+                assertEquals("offline-dev", (vm.state.value.dialog as McpSettingsDialog.Editing).draft.stdioEnvironmentId)
                 sendKeyEvent(KeyboardEvent(codepoint = 27))
                 awaitMcpSnapshot("MCP servers [Add]")
                 assertTrue(deps.saved.isEmpty())
@@ -238,67 +259,6 @@ val mcpSettingsComponentTest by testSuite {
             }
         }
     }
-    test("full import loading failed retry and decisions are component owned") {
-        val deps = McpRenderPorts()
-        val gate = CompletableDeferred<Unit>()
-        deps.readGate = gate
-        deps.readFailure = IllegalStateException("private file details")
-        withMcpVm(deps) { vm ->
-            vm.importCodex()
-            runMosaicTest {
-                val loading = setContentAndSnapshot {
-                    WithMosaicComponentRenderers {
-                        TuiPopupHost(Modifier.width(100).height(36)) { RenderMcpSettings(vm) }
-                    }
-                }
-                assertTrue("Loading Codex MCP servers" in loading, loading)
-                gate.complete(Unit)
-                val failed = awaitMcpSnapshot("The Codex MCP settings could not be loaded.")
-                assertTrue("[Retry]" in failed, failed)
-                assertFalse("private file details" in failed, failed)
-                deps.readFailure = null
-                vm.retryImport((vm.state.value.dialog as McpSettingsDialog.ImportFailed).token)
-                val preview = awaitMcpSnapshot("[Import selected (2)]")
-                assertTrue("[✓ new New]" in preview, preview)
-                assertTrue("[✓ conflict Replace existing]" in preview, preview)
-                assertTrue("[– unsupported Unsupported]" in preview, preview)
-                val token = (vm.state.value.dialog as McpSettingsDialog.ImportPreview).token
-                vm.toggleImport(token, "new")
-                awaitMcpSnapshot("[Import selected (1)]")
-                assertEquals(
-                    McpImportDecision.Skip,
-                    (vm.state.value.dialog as McpSettingsDialog.ImportPreview).decisions["new"],
-                )
-                vm.applyImport(token)
-                awaitMcpSnapshot("MCP servers [Add]")
-                assertEquals(McpImportDecision.Replace, deps.applied.single()["conflict"])
-                assertEquals(McpImportDecision.Skip, deps.applied.single()["new"])
-            }
-        }
-    }
-    test("full import empty preview and admission rejection render without local authority") {
-        val deps = McpRenderPorts()
-        deps.items = emptyList()
-        withMcpVm(deps) { vm ->
-            vm.importCodex()
-            runMosaicTest {
-                val snapshot = setContentAndSnapshot {
-                    WithMosaicComponentRenderers {
-                        TuiPopupHost(Modifier.width(100).height(36)) { RenderMcpSettings(vm) }
-                    }
-                }
-                assertTrue("No Codex MCP servers found." in snapshot, snapshot)
-                assertTrue("[Import selected (0)]" in snapshot, snapshot)
-                deps.items = supportedItems()
-                deps.admission = SettingsWriteAdmission.Rejected("The import target changed.")
-                vm.importCodex()
-                awaitMcpSnapshot("[Import selected (2)]")
-                vm.applyImport((vm.state.value.dialog as McpSettingsDialog.ImportPreview).token)
-                awaitMcpSnapshot("The import target changed.")
-                assertTrue(deps.applied.isEmpty())
-            }
-        }
-    }
     test("late browser opening failure uses exact effect callback even after new login") {
         val deps = McpRenderPorts()
         val opening = CompletableDeferred<Unit>()
@@ -340,10 +300,13 @@ val mcpSettingsComponentTest by testSuite {
 }
 
 @Composable
-private fun BoxScope.RenderMcpSettings(vm: McpSettingsViewModel) {
+private fun BoxScope.RenderMcpSettings(
+    vm: McpSettingsViewModel,
+    environments: StateFlow<List<EnvironmentDescriptor>> = remember { MutableStateFlow(emptyList()) },
+) {
     val renderer = remember { MosaicSettingsRenderer() }
     Column { McpSettingsPage(vm, renderer) }
-    McpSettingsDialogHost(vm, MosaicMcpDialogs(this))
+    McpSettingsDialogHost(vm, MosaicMcpDialogs(this), environments)
 }
 
 private fun McpSettingsViewModel.editorToken(): McpDialogToken =
@@ -367,13 +330,8 @@ private suspend fun TestMosaic<String>.awaitMcpSnapshot(expected: String): Strin
     return latest
 }
 
-private fun supportedItems(): List<McpImportItem> = listOf(
-    McpImportItem("new", McpTransportKind.StreamableHttp, McpImportItemKind.New, true, true),
-    McpImportItem("conflict", McpTransportKind.Stdio, McpImportItemKind.Conflict, true, true),
-    McpImportItem("unsupported", null, McpImportItemKind.Unsupported, null, false),
-)
-
 private class McpRenderPorts : McpSettingsDependencies {
+    val environments = MutableStateFlow<List<EnvironmentDescriptor>>(emptyList())
     override val servers = MutableStateFlow(
         listOf(
             McpServerSettingsState(
@@ -389,13 +347,8 @@ private class McpRenderPorts : McpSettingsDependencies {
         configuration = McpStreamableHttpDraft("https://server/mcp"),
     )
     var admission: SettingsWriteAdmission = SettingsWriteAdmission.Accepted
-    var items = supportedItems()
-    var readGate: CompletableDeferred<Unit>? = null
-    var readFailure: Throwable? = null
-    var reads = 0
     var deletions = 0
     val saved = mutableListOf<McpServerDraft>()
-    val applied = mutableListOf<Map<String, McpImportDecision>>()
     val logins = mutableListOf<Login>()
     override fun captureEditor(serverName: String?): McpEditHandle = object : McpEditHandle {
         override val originalName = serverName
@@ -411,23 +364,6 @@ private class McpRenderPorts : McpSettingsDependencies {
         override fun delete(): SettingsWriteAdmission { deletions++; return admission }
         override fun setEnabled(enabled: Boolean): SettingsWriteAdmission = admission
         override fun release() = Unit
-    }
-    override suspend fun readImport(): McpImportHandle {
-        reads++
-        readGate?.await()
-        readFailure?.let { throw it }
-        val snapshot = McpImportPreview(reads.toLong(), "", items)
-        return object : McpImportHandle {
-            override val preview = snapshot
-            override fun filter(filter: String): McpImportPreview = snapshot.copy(
-                filter = filter, items = snapshot.items.filter { it.serverName.contains(filter, true) },
-            )
-            override fun apply(decisions: Map<String, McpImportDecision>): SettingsWriteAdmission {
-                if (admission == SettingsWriteAdmission.Accepted) applied += decisions.toMap()
-                return admission
-            }
-            override fun release() = Unit
-        }
     }
     override suspend fun startLogin(serverName: String, interactionScope: CoroutineScope): McpSettingsLogin =
         Login(serverName).also(logins::add)

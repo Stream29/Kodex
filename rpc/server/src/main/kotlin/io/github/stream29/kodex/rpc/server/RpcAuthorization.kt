@@ -24,7 +24,6 @@ import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.mcp.contract.McpAuthenticationState
 import io.github.stream29.kodex.mcp.contract.McpCatalogTool
 import io.github.stream29.kodex.mcp.contract.McpClientState
-import io.github.stream29.kodex.mcp.contract.McpCodexImportCandidate
 import io.github.stream29.kodex.mcp.contract.McpManagedServerState
 import io.github.stream29.kodex.openai.CallToolResult
 import io.github.stream29.kodex.openai.ContentItem
@@ -148,7 +147,6 @@ public val GlobalRpcAuthorizationMatrix: Map<String, RpcMethodPolicy> = mapOf(
     "setMcpServerEnabled" to RpcMethodPolicy.OperatorOnly,
     "reconnectMcpServer" to RpcMethodPolicy.OperatorOnly,
     "logoutMcpServer" to RpcMethodPolicy.OperatorOnly,
-    "getCodexMcpSettings" to RpcMethodPolicy.OperatorOnly,
     "getSessionCatalog" to RpcMethodPolicy.OperatorOnly,
     "getEnvironments" to RpcMethodPolicy.OperatorOnly,
     "getEnvironmentsFlow" to RpcMethodPolicy.OperatorOnly,
@@ -400,11 +398,6 @@ internal class AuthorizedGlobalRpc(
     override suspend fun logoutMcpServer(serverName: String) {
         requireOperator("logoutMcpServer")
         delegate.logoutMcpServer(serverName)
-    }
-
-    override suspend fun getCodexMcpSettings(): List<McpCodexImportCandidate> {
-        requireOperator("getCodexMcpSettings")
-        return delegate.getCodexMcpSettings()
     }
 
     override suspend fun getSessionCatalog(includeArchived: Boolean): List<SessionCatalogEntry> {

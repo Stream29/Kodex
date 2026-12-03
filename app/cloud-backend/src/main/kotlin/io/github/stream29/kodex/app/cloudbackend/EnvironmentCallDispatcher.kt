@@ -13,6 +13,8 @@ import io.github.stream29.kodex.env.protocol.RemoteCallState
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.UUID
@@ -60,23 +62,31 @@ internal suspend fun EnvironmentConnectionHub.executeDispatchCall(
     callId: ExecutionCallId?,
     invocationId: String?,
     exactSession: LiveAgentSession?,
+    stdioAdmission: StdioMcpDispatchAdmission? = null,
 ): DispatchedCallOutcome {
+    currentCoroutineContext().ensureActive()
     val effectiveCallId = callId ?: ExecutionCallId("call_${UUID.randomUUID()}")
+    val isStdio = operation is EnvironmentOperation.McpCallTool || operation is EnvironmentOperation.McpReconnect
     val registration = synchronized(stateLock) {
         val live = if (exactSession != null) {
             if (!exactSession.closed && liveSessions[environmentId] === exactSession) exactSession else null
         } else {
             liveSessions[environmentId]?.takeIf { !it.closed }
         }
+        fun notDispatched(reason: NotDispatchedReason, message: String): DispatchedCallRegistration {
+            val failed = RemoteCallState.FailedNotDispatched(reason, message)
+            recordTerminalCallStateLocked(effectiveCallId, failed)
+            return DispatchedCallRegistration(immediateState = failed, liveSession = null, handle = null)
+        }
         when {
-            live == null -> {
-                val failed = RemoteCallState.FailedNotDispatched(
-                    reason = NotDispatchedReason.EnvironmentOffline,
-                    message = "Environment '${environmentId.value}' has no active connection.",
-                )
-                recordTerminalCallStateLocked(effectiveCallId, failed)
-                DispatchedCallRegistration(immediateState = failed, liveSession = null, handle = null)
-            }
+            live == null -> notDispatched(
+                NotDispatchedReason.EnvironmentOffline,
+                "Environment '${environmentId.value}' has no active connection.",
+            )
+            isStdio && (stdioAdmission == null || !stdioMcp.admitsLocked(live, stdioAdmission)) -> notDispatched(
+                NotDispatchedReason.EnvironmentOffline,
+                "The remote MCP server is unavailable or its configuration or catalog has changed.",
+            )
             effectiveCallId in live.pendingCalls -> {
                 val failed = RemoteCallState.FailedNotDispatched(
                     reason = NotDispatchedReason.DuplicateCallId,
@@ -84,15 +94,31 @@ internal suspend fun EnvironmentConnectionHub.executeDispatchCall(
                 )
                 DispatchedCallRegistration(immediateState = failed, liveSession = null, handle = null)
             }
-            live.pendingCalls.size >= live.maxConcurrentCalls -> {
-                val failed = RemoteCallState.FailedNotDispatched(
-                    reason = NotDispatchedReason.ConcurrencyLimitReached,
-                    message = "Environment '${environmentId.value}' reached its concurrency limit (${live.maxConcurrentCalls}).",
-                )
-                recordTerminalCallStateLocked(effectiveCallId, failed)
-                DispatchedCallRegistration(immediateState = failed, liveSession = null, handle = null)
-            }
+            live.pendingCalls.size >= live.maxConcurrentCalls -> notDispatched(
+                NotDispatchedReason.ConcurrencyLimitReached,
+                "Environment '${environmentId.value}' reached its concurrency limit (${live.maxConcurrentCalls}).",
+            )
             else -> {
+                if (isStdio) {
+                    // Order admission and enqueue against config sync on the same socket.
+                    // Never suspend here: a full mailbox must not allow a call to sneak
+                    // onto the wire after a revision for a different configuration.
+                    val sent = live.outgoing.trySend(
+                        EnvironmentControlFrame.DispatchCall(
+                            callId = effectiveCallId,
+                            generation = live.generation,
+                            agentId = agentId,
+                            operation = operation,
+                        ),
+                    )
+                    if (sent.isFailure) {
+                        return@synchronized notDispatched(
+                            if (sent.isClosed) NotDispatchedReason.EnvironmentOffline
+                            else NotDispatchedReason.ConcurrencyLimitReached,
+                            "The remote MCP dispatch queue is unavailable.",
+                        )
+                    }
+                }
                 val handle = PendingCallHandle(
                     ownerSession = live,
                     callId = effectiveCallId,
@@ -112,7 +138,7 @@ internal suspend fun EnvironmentConnectionHub.executeDispatchCall(
     val handle = registration.handle ?: return DispatchedCallOutcome(registration.immediateState, null)
 
     var issuedCliTokenId: String? = null
-    var frameSendAttempted = false
+    var frameSendAttempted = isStdio
     var retainCliTokenForBackgroundShell = false
 
     try {
@@ -139,25 +165,27 @@ internal suspend fun EnvironmentConnectionHub.executeDispatchCall(
             emptyMap()
         }
 
-        val dispatchFrame = EnvironmentControlFrame.DispatchCall(
-            callId = effectiveCallId,
-            generation = handle.generation,
-            agentId = agentId,
-            operation = operation,
-            injectedEnv = injectedEnv,
-        )
+        if (!isStdio) {
+            val dispatchFrame = EnvironmentControlFrame.DispatchCall(
+                callId = effectiveCallId,
+                generation = handle.generation,
+                agentId = agentId,
+                operation = operation,
+                injectedEnv = injectedEnv,
+            )
 
-        frameSendAttempted = true
-        val sent = try {
-            live.outgoing.send(dispatchFrame)
-            true
-        } catch (cancel: CancellationException) {
-            throw cancel
-        } catch (_: Throwable) {
-            false
-        }
-        if (!sent) {
-            detachSession(live, DisconnectReason.SocketClosed)
+            frameSendAttempted = true
+            val sent = try {
+                live.outgoing.send(dispatchFrame)
+                true
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (_: Throwable) {
+                false
+            }
+            if (!sent) {
+                detachSession(live, DisconnectReason.SocketClosed)
+            }
         }
         val terminal = handle.deferred.await()
         val shellResult = (terminal as? RemoteCallState.Succeeded)?.result as? EnvironmentOperationResult.ShellOutput

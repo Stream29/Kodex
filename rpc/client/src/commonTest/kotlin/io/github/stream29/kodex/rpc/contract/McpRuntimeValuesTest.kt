@@ -7,7 +7,7 @@ import io.github.stream29.kodex.mcp.contract.McpClientState
 import io.github.stream29.kodex.mcp.contract.McpManagedServerState
 import io.github.stream29.kodex.mcp.contract.McpOAuthSummary
 import io.github.stream29.kodex.mcp.contract.McpTransportKind
-import kotlinx.io.files.Path
+import io.github.stream29.kodex.mcp.contract.PlatformPath
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -49,7 +49,8 @@ val mcpRuntimeValuesTest by testSuite {
         environmentNames = listOf("TEST_TOKEN"),
         stdioCommand = "test-command",
         stdioArguments = listOf("--test"),
-        stdioWorkingDirectory = Path("/test/work space"),
+        stdioWorkingDirectory = PlatformPath("/test/work space"),
+        stdioEnvironmentId = "test-environment",
     )
 
     test("all MCP authentication states round trip") {
@@ -69,6 +70,7 @@ val mcpRuntimeValuesTest by testSuite {
     test("all MCP connection states and failure reasons round trip") {
         val states = listOf(
             McpClientState.AuthenticationBlocked,
+            McpClientState.Initializing,
             McpClientState.Connecting,
             McpClientState.Healthy,
             McpClientState.Closed,
@@ -83,7 +85,7 @@ val mcpRuntimeValuesTest by testSuite {
             setOf(
                 "serverName", "transport", "enabled", "authentication", "connection", "toolCount",
                 "headerNames", "environmentNames", "oauth", "streamableHttpUrl", "stdioCommand",
-                "stdioArguments", "stdioWorkingDirectory",
+                "stdioArguments", "stdioWorkingDirectory", "description", "stdioEnvironmentId",
             ),
             encoded.keys,
         )
@@ -100,7 +102,8 @@ val mcpRuntimeValuesTest by testSuite {
 
     test("disabled stdio snapshot retains its string path and null connection") {
         val encoded = json.encodeToJsonElement(McpManagedServerState.serializer(), stdio).jsonObject
-        assertEquals(JsonPrimitive(stdio.stdioWorkingDirectory.toString()), encoded.getValue("stdioWorkingDirectory"))
+        assertEquals(JsonPrimitive(stdio.stdioWorkingDirectory?.value), encoded.getValue("stdioWorkingDirectory"))
+        assertEquals(JsonPrimitive(stdio.stdioEnvironmentId), encoded.getValue("stdioEnvironmentId"))
         assertEquals(JsonNull, encoded.getValue("connection"))
         assertEquals(JsonNull, encoded.getValue("oauth"))
         assertEquals(stdio, json.decodeFromJsonElement(McpManagedServerState.serializer(), encoded))

@@ -20,7 +20,10 @@ import io.github.stream29.kodex.cli.settings.KodexAuthSource
 import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
 import io.github.stream29.kodex.cli.settings.SessionTitleSettings
 import io.github.stream29.kodex.cli.settings.UnifiedSettingsStore
+import io.github.stream29.kodex.mcp.contract.McpConfigurationStore
+import io.github.stream29.kodex.mcp.contract.McpOAuthTokenRefresher
 import io.github.stream29.kodex.mcp.contract.McpServerConfiguration
+import io.github.stream29.kodex.mcp.contract.McpService
 import io.github.stream29.kodex.mcp.impl.DefaultMcpOAuthClient
 import io.github.stream29.kodex.openai.client.OpenAiClient
 import io.github.stream29.kodex.openai.client.OpenAiLoginClient
@@ -59,6 +62,14 @@ import kotlinx.io.files.Path
 import kotlinx.rpc.RpcServer
 import kotlin.time.Clock
 
+/** Transport composition and durable environment admission supplied by the hosting backend. */
+public class BackendMcpRuntime(
+    public val createService: CoroutineScope.(
+        StateFlow<BackendSettings>, McpConfigurationStore, McpOAuthTokenRefresher,
+    ) -> McpService,
+    public val isStdioEnvironmentAvailable: suspend (String) -> Boolean,
+)
+
 /**
  * Owns a complete backend graph backed by a caller-supplied [BackendPersistence] implementation
  * and optional OAuth callback seam.
@@ -84,6 +95,7 @@ public suspend fun <R> withBackendServicesWithPersistence(
     turnStore: TurnStore? = null,
     openOAuthListener: suspend (CoroutineScope, OAuthTarget, List<String>) -> OAuthLoopbackListener,
     oauthCandidates: ((OAuthTarget) -> List<String>)? = null,
+    mcpRuntime: BackendMcpRuntime? = null,
     createPersistence: suspend (
         owner: CoroutineScope,
         dependencies: KodexAgentDependencies,
@@ -103,6 +115,7 @@ public suspend fun <R> withBackendServicesWithPersistence(
     turnStore = turnStore,
     openOAuthListener = openOAuthListener,
     oauthCandidates = oauthCandidates,
+    mcpRuntime = mcpRuntime,
     createPersistence = createPersistence,
     block = block,
 )
@@ -120,6 +133,7 @@ internal suspend fun <R> withBackendServicesCore(
     turnStore: TurnStore? = null,
     openOAuthListener: suspend (CoroutineScope, OAuthTarget, List<String>) -> OAuthLoopbackListener,
     oauthCandidates: ((OAuthTarget) -> List<String>)? = null,
+    mcpRuntime: BackendMcpRuntime? = null,
     createPersistence: suspend (
         owner: CoroutineScope,
         dependencies: KodexAgentDependencies,
@@ -151,6 +165,7 @@ internal suspend fun <R> withBackendServicesCore(
             auth,
             mcpOAuth,
             mcpOAuth,
+            mcpRuntime,
         ) { global ->
             val account = BackendAccountState(owner, auth, api)
             val oauth = BackendOAuth(

@@ -5,11 +5,14 @@ import io.github.stream29.kodex.app.mcpsettings.*
 import io.github.stream29.kodex.app.settings.contract.McpServerSettingsState
 import io.github.stream29.kodex.app.settings.contract.McpServerSettingsStatus
 import io.github.stream29.kodex.app.ui.*
+import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
+import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.mcp.contract.*
 
 @Composable
 public actual fun McpEditorContent(
     editor: McpSettingsDialog.Editing, renderer: SettingsRenderer,
+    environments: List<EnvironmentDescriptor>,
     onDraftChange: ((McpEditorDraft) -> McpEditorDraft) -> Unit, onDismiss: () -> Unit, onSave: () -> Unit,
     frame: McpDialogFrameSlot,
 ) {
@@ -38,7 +41,28 @@ public actual fun McpEditorContent(
                     if (transport == McpTransportKind.StreamableHttp) current.copy(httpUrl = value) else current.copy(command = value)
                 }
             }
+            renderer.TextField(editor.token, "Description", draft.description, autoFocus = false) { value ->
+                onDraftChange { it.copy(description = value) }
+            }
             if (transport == McpTransportKind.Stdio) {
+                val options = environments.filter { it.status != EnvironmentStatus.Revoked }.map { environment ->
+                    val id = environment.environmentId.value
+                    val name = environment.displayName
+                    val label = if (name.isBlank() || name == id) id else "$name ($id)"
+                    UiChoiceOption(id, if (environment.status == EnvironmentStatus.Offline) "$label · Offline" else label)
+                }
+                val selected = draft.stdioEnvironmentId
+                renderer.Choice(
+                    McpChoiceField.TargetEnvironment.name, "Target environment", options,
+                    selectedKey = when {
+                        selected == null -> "Select an environment"
+                        options.any { it.key == selected } -> selected
+                        else -> "$selected (unavailable)"
+                    },
+                    onSelect = { value -> onDraftChange { it.copy(stdioEnvironmentId = value) } },
+                    enabled = options.isNotEmpty(),
+                    supportingText = if (options.isEmpty()) "No registered environments are available." else null,
+                )
                 renderer.TextField(editor.token, "Arguments (space separated)", draft.arguments, autoFocus = false) { value ->
                     onDraftChange { it.copy(arguments = value) }
                 }
@@ -96,6 +120,7 @@ public actual fun McpDetailsContent(
     frame: McpDialogFrameSlot,
 ) {
     frame(server.serverName, onDismiss) {
+        if (server.description.isNotBlank()) UiProse("Description: ${server.description}", UiTextRole.Supporting)
         Detail("Transport", server.transport.settingsLabel())
         Detail("Status", server.status.settingsLabel())
         Detail("Authentication", server.authentication.settingsLabel())
@@ -105,9 +130,10 @@ public actual fun McpDetailsContent(
             UiAction("Cancel manual authorization", onClick = it.cancel)
         }
         server.streamableHttpUrl?.let { Detail("URL", it) }
+        server.stdioEnvironmentId?.let { Detail("Target environment", it) }
         server.stdioCommand?.let { Detail("Command", it) }
         if (server.stdioArguments.isNotEmpty()) Detail("Arguments", server.stdioArguments.joinToString(" "))
-        server.stdioWorkingDirectory?.let { Detail("Working directory", it.toString()) }
+        server.stdioWorkingDirectory?.let { Detail("Working directory", it.value) }
         if (server.headerNames.isNotEmpty()) Detail("Headers", "${server.headerNames.joinToString()} (values hidden)")
         if (server.environmentNames.isNotEmpty()) Detail("Environment", "${server.environmentNames.joinToString()} (values hidden)")
         server.oauth?.let { oauth ->
@@ -150,65 +176,4 @@ public actual fun McpDeleteContent(
             UiAction("Delete", onClick = onConfirm, role = UiActionRole.Destructive)
         }
     }
-}
-
-@Composable
-public actual fun McpImportContent(
-    preview: McpImportPreview?,
-    decisions: Map<String, McpImportDecision>,
-    renderer: SettingsRenderer,
-    onToggle: (String) -> Unit,
-    onSelectAll: () -> Unit,
-    onClear: () -> Unit,
-    onFilter: (String) -> Unit,
-    onApply: () -> Unit,
-    onDismiss: () -> Unit,
-    error: String?,
-    failed: Boolean,
-    onRetry: () -> Unit,
-    frame: McpImportFrameSlot,
-) {
-    val selectedCount = decisions.values.count { it != McpImportDecision.Skip }
-    frame("Import MCP servers from Codex", onDismiss, {
-        if (preview == null) {
-            if (failed) {
-                UiText("The Codex MCP settings could not be loaded.", UiTextRole.Error)
-                UiAction("Retry", onClick = onRetry)
-            } else UiText("Loading Codex MCP servers…")
-        } else {
-            renderer.TextField(preview.id, "Filter", preview.filter, autoFocus = false, onChange = onFilter)
-            UiText("All supported servers are selected. Select a server to toggle it.", UiTextRole.Supporting)
-            UiActions {
-                UiAction("Select all", onClick = onSelectAll, enabled = decisions.isNotEmpty())
-                UiAction("Clear", onClick = onClear, enabled = selectedCount > 0)
-            }
-            if (preview.items.isEmpty()) UiText("No Codex MCP servers found.")
-            preview.items.forEach { item ->
-                val decision = decisions[item.serverName] ?: McpImportDecision.Skip
-                val marker = when {
-                    !item.selectable -> "–"
-                    decision == McpImportDecision.Skip -> " "
-                    else -> "✓"
-                }
-                key(item.serverName) {
-                    renderer.Entry("$marker ${item.serverName} ${item.kind.importLabel()}", enabled = item.selectable) {
-                        onToggle(item.serverName)
-                    }
-                    item.detail?.let { UiText("  $it", UiTextRole.Supporting) }
-                }
-            }
-        }
-    }, {
-        error?.let { UiText(it, UiTextRole.Error) }
-        UiActions {
-            UiAction("Cancel", onClick = onDismiss)
-            UiAction("Import selected ($selectedCount)", onClick = onApply, enabled = preview != null && selectedCount > 0, role = UiActionRole.Primary)
-        }
-    })
-}
-
-private fun McpImportItemKind.importLabel(): String = when (this) {
-    McpImportItemKind.New -> "New"
-    McpImportItemKind.Conflict -> "Replace existing"
-    McpImportItemKind.Unsupported -> "Unsupported"
 }

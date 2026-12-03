@@ -17,6 +17,7 @@ import io.github.stream29.kodex.env.protocol.EnvironmentOperationResult
 import io.github.stream29.kodex.env.protocol.ExecutionCallId
 import io.github.stream29.kodex.env.protocol.HandshakeErrorCode
 import io.github.stream29.kodex.env.protocol.RemoteCallState
+import io.github.stream29.kodex.env.protocol.RemoteStdioMcpState
 import io.github.stream29.kodex.env.protocol.validateAgentHandshake
 import io.ktor.serialization.WebsocketContentConverter
 import io.ktor.serialization.deserialize
@@ -66,6 +67,10 @@ internal class LiveAgentSession(
     val maxConcurrentCalls: Int = capabilities.maxConcurrentCalls
     val pendingCalls: MutableMap<ExecutionCallId, PendingCallHandle> = mutableMapOf()
     val terminals: MutableMap<Int, RemoteTerminalHandle> = mutableMapOf()
+    // Accessed only under the hub state lock.
+    var stdioSync: EnvironmentControlFrame.McpStdioConfigSync? = null
+    var stdioSyncFailed: Boolean = false
+    var stdioStates: Map<String, RemoteStdioMcpState> = emptyMap()
 }
 
 internal suspend fun EnvironmentConnectionHub.runAgentWebSocketSession(
@@ -183,6 +188,7 @@ internal suspend fun EnvironmentConnectionHub.runAgentWebSocketSession(
                 val prev = liveSessions[hello.environmentId]
                 liveSessions[hello.environmentId] = created
                 publishedSession = created
+                stdioMcp.connectedLocked(created)
                 prev
             }
             if (previousSession != null) {
@@ -410,11 +416,14 @@ private suspend fun CoroutineScope.processIncomingAgentFrames(
                 )
             }
 
+            is EnvironmentControlFrame.McpStdioStatePush -> hub.stdioMcp.accept(receivingSession, controlFrame)
+
             is EnvironmentControlFrame.AgentHello,
             is EnvironmentControlFrame.BackendWelcome,
             is EnvironmentControlFrame.HandshakeRejected,
             is EnvironmentControlFrame.DispatchCall,
             is EnvironmentControlFrame.CancelCall,
+            is EnvironmentControlFrame.McpStdioConfigSync,
             -> wsSessionLogger.warn {
                 "Ignoring unexpected control frame ${controlFrame::class.simpleName} " +
                     "from '${receivingSession.environmentId}' generation=${receivingSession.generation}"

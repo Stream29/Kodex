@@ -6,12 +6,13 @@ import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.app.settings.contract.SettingsWriteAdmission
 import io.github.stream29.kodex.app.settings.contract.McpServerSettingsState
 import io.github.stream29.kodex.app.settings.contract.McpServerSettingsStatus
+import io.github.stream29.kodex.app.settings.contract.asMcpServerSettingsState
+import io.github.stream29.kodex.env.protocol.*
 import io.github.stream29.kodex.mcp.contract.*
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
-import kotlinx.io.files.Path
 import kotlin.test.*
 
 val mcpSettingsViewModelTest by testSuite {
@@ -40,13 +41,12 @@ val mcpSettingsViewModelTest by testSuite {
             } finally { vm.close() }
         }
     }
-    test("construction observes sanitized rows without implicit Codex read or commands") {
+    test("construction observes sanitized rows without implicit commands") {
         runTest {
             val deps = McpPorts()
             val vm = createMcpSettingsViewModel(deps, backgroundScope)
             runCurrent()
             assertEquals(deps.servers.value, vm.state.value.servers)
-            assertEquals(0, deps.reads)
             assertTrue(deps.saved.isEmpty())
             deps.servers.value = emptyList()
             runCurrent()
@@ -65,16 +65,53 @@ val mcpSettingsViewModelTest by testSuite {
             vm.updateDraft(token) { it.copy(name = "  added  ") }
             vm.save(token)
             assertEquals("A URL or command is required.", vm.editor().error)
-            vm.updateDraft(token) { it.copy(httpUrl = "  https://new.example/mcp  ") }
+            vm.updateDraft(token) { it.copy(httpUrl = "  https://new.example/mcp  ", description = "  Search docs  ") }
             assertNull(vm.editor().error)
             vm.save(token)
             vm.save(token)
             val saved = deps.saved.single().second as McpServerDraft.StreamableHttp
             assertEquals("added", saved.serverName)
             assertEquals("https://new.example/mcp", saved.configuration.url)
+            assertEquals("  Search docs  ", saved.description)
             assertEquals(1, deps.editors.single().releases)
             assertEquals(McpSettingsDialog.Hidden, vm.state.value.dialog)
             assertEquals("existing", vm.state.value.servers.single().serverName)
+            vm.close()
+        }
+    }
+    test("stdio edit requires a current non-revoked target but can save an offline target with a raw path") {
+        runTest {
+            val deps = McpPorts()
+            val previous = McpServerDraft.Stdio(
+                "existing", configuration = McpStdioDraft("example", "previous", workingDirectory = PlatformPath("../old")),
+                description = "Previous description",
+            )
+            deps.initial = previous
+            val vm = createMcpSettingsViewModel(deps, backgroundScope)
+            vm.details("existing")
+            vm.edit(vm.detailsToken())
+            val token = vm.editor().token
+            assertEquals("previous", vm.editor().draft.stdioEnvironmentId)
+            assertEquals("Previous description", vm.editor().draft.description)
+            assertEquals("../old", vm.editor().draft.workingDirectory)
+
+            val offline = EnvironmentDescriptor(
+                EnvironmentId("offline"), "Offline target", OsPlatform.Windows, "example", EnvironmentCapabilities(),
+                EnvironmentStatus.Offline,
+            )
+            val path = """ C:\Workspace\..\docs """
+            vm.updateDraft(token) { it.copy(stdioEnvironmentId = null, description = "New description", workingDirectory = path) }
+            vm.save(token, listOf(offline))
+            assertEquals("A stdio environment is required.", vm.editor().error)
+            vm.updateDraft(token) { it.copy(stdioEnvironmentId = "offline") }
+            vm.save(token, listOf(offline.copy(status = EnvironmentStatus.Revoked)))
+            assertEquals("Select an available stdio environment.", vm.editor().error)
+            assertTrue(deps.saved.isEmpty())
+            vm.save(token, listOf(offline))
+            val saved = assertIs<McpServerDraft.Stdio>(deps.saved.single().second)
+            assertEquals("offline", saved.configuration.environmentId)
+            assertEquals(PlatformPath(path), saved.configuration.workingDirectory)
+            assertEquals("New description", saved.description)
             vm.close()
         }
     }
@@ -208,110 +245,10 @@ val mcpSettingsViewModelTest by testSuite {
             assertEquals(1, deps.editors.last().releases)
             vm.close()
             vm.add()
-            vm.importCodex()
             vm.details("existing")
             assertTrue(vm.state.value.closed)
             assertEquals(McpSettingsDialog.Hidden, vm.state.value.dialog)
             assertTrue(deps.saved.isEmpty())
-            assertEquals(0, deps.reads)
-        }
-    }
-    test("explicit import defaults filtering and unsupported toggles stay in VM") {
-        runTest {
-            val deps = McpPorts()
-            val vm = createMcpSettingsViewModel(deps, backgroundScope)
-            vm.importCodex()
-            assertIs<McpSettingsDialog.ImportLoading>(vm.state.value.dialog)
-            runCurrent()
-            val token = vm.preview().token
-            assertEquals(mapOf("new" to McpImportDecision.Import, "conflict" to McpImportDecision.Replace,
-                "unsupported" to McpImportDecision.Skip), vm.preview().decisions)
-            vm.toggleImport(token, "unsupported")
-            assertEquals(McpImportDecision.Skip, vm.preview().decisions["unsupported"])
-            vm.toggleImport(token, "new")
-            vm.filterImport(token, "conf")
-            assertEquals(listOf("conflict"), vm.preview().preview.items.map { it.serverName })
-            assertEquals(McpImportDecision.Skip, vm.preview().decisions["new"])
-            assertEquals(1, deps.reads)
-            vm.clearImports(token)
-            vm.applyImport(token)
-            assertTrue(deps.imported.isEmpty())
-            vm.selectAllImports(token)
-            assertEquals(McpImportDecision.Import, vm.preview().decisions["new"])
-            vm.applyImport(token)
-            vm.applyImport(token)
-            assertEquals(1, deps.imported.size)
-            assertEquals(1, deps.imports.single().releases)
-            assertEquals(McpSettingsDialog.Hidden, vm.state.value.dialog)
-            vm.close()
-            // Fake queue drains later; release and close did not erase its copied decisions.
-            assertEquals(McpImportDecision.Replace, deps.imported.single().second["conflict"])
-        }
-    }
-    test("import rejection keeps preview and decisions for retry") {
-        runTest {
-            val deps = McpPorts()
-            deps.admission = SettingsWriteAdmission.Rejected("The import target changed. Open a new preview.")
-            val vm = createMcpSettingsViewModel(deps, backgroundScope)
-            vm.importCodex()
-            runCurrent()
-            val token = vm.preview().token
-            vm.applyImport(token)
-            assertSame(token, vm.preview().token)
-            assertNotNull(vm.preview().error)
-            assertEquals(0, deps.imports.single().releases)
-            assertTrue(deps.failures.isEmpty())
-            vm.hidePage()
-            assertEquals(1, deps.imports.single().releases)
-            vm.close()
-        }
-    }
-    test("import read error is generic with explicit retry and application failure") {
-        runTest {
-            val deps = McpPorts()
-            deps.readFailure = IllegalStateException("raw private Codex configuration")
-            val vm = createMcpSettingsViewModel(deps, backgroundScope)
-            vm.importCodex()
-            runCurrent()
-            val failed = vm.state.value.dialog as McpSettingsDialog.ImportFailed
-            assertEquals(1, deps.failures.size)
-            assertTrue(vm.state.value.operationFailure)
-            deps.readFailure = null
-            vm.retryImport(failed.token)
-            runCurrent()
-            assertIs<McpSettingsDialog.ImportPreview>(vm.state.value.dialog)
-            assertEquals(2, deps.reads)
-            vm.close()
-        }
-    }
-    test("cancelled read does not become failure or eternal loading") {
-        runTest {
-            val deps = McpPorts()
-            deps.readFailure = CancellationException("cancelled")
-            val vm = createMcpSettingsViewModel(deps, backgroundScope)
-            vm.importCodex()
-            runCurrent()
-            assertEquals(McpSettingsDialog.Hidden, vm.state.value.dialog)
-            assertTrue(deps.failures.isEmpty())
-            vm.close()
-        }
-    }
-    test("late noncooperative import completion is released and cannot reopen replacement") {
-        runTest {
-            val deps = McpPorts()
-            val finish = CompletableDeferred<Unit>()
-            deps.delayedRead = finish
-            val vm = createMcpSettingsViewModel(deps, backgroundScope)
-            vm.importCodex()
-            runCurrent()
-            vm.add()
-            val next = vm.editor().token
-            finish.complete(Unit)
-            runCurrent()
-            assertSame(next, vm.editor().token)
-            assertEquals(1, deps.imports.single().releases)
-            assertTrue(deps.imported.isEmpty())
-            vm.close()
         }
     }
     test("OAuth effect failure releases exact old attempt not newer same name") {
@@ -528,7 +465,6 @@ val mcpSettingsViewModelTest by testSuite {
 }
 
 private fun McpSettingsViewModel.editor(): McpSettingsDialog.Editing = state.value.dialog as McpSettingsDialog.Editing
-private fun McpSettingsViewModel.preview(): McpSettingsDialog.ImportPreview = state.value.dialog as McpSettingsDialog.ImportPreview
 private fun McpSettingsViewModel.detailsToken(): McpDialogToken = (state.value.dialog as McpSettingsDialog.Details).token
 
 private class McpPorts : McpSettingsDependencies {
@@ -543,20 +479,15 @@ private class McpPorts : McpSettingsDependencies {
     )
     var admission: SettingsWriteAdmission = SettingsWriteAdmission.Accepted
     var writeFailure: Throwable? = null
-    var readFailure: Throwable? = null
-    var delayedRead: CompletableDeferred<Unit>? = null
     var loginGate: CompletableDeferred<Unit>? = null
     var loginFailure: Throwable? = null
     var onWrite: (() -> Unit)? = null
-    var reads = 0
     val editors = mutableListOf<Editor>()
     val targets = mutableListOf<Target>()
-    val imports = mutableListOf<Import>()
     val logins = mutableListOf<Login>()
     val saved = mutableListOf<Pair<String, McpServerDraft>>()
     val deleted = mutableListOf<String>()
     val enabled = mutableListOf<Pair<String, Boolean>>()
-    val imported = mutableListOf<Pair<Long, Map<String, McpImportDecision>>>()
     val failures = mutableListOf<Throwable>()
     val reconnections = mutableListOf<String>()
     val logouts = mutableListOf<String>()
@@ -594,30 +525,6 @@ private class McpPorts : McpSettingsDependencies {
         }
         override fun release() { releases++ }
     }
-    override suspend fun readImport(): McpImportHandle {
-        reads++
-        readFailure?.let { throw it }
-        val handle = Import(reads.toLong()).also(imports::add)
-        delayedRead?.let { withContext(NonCancellable) { it.await() } }
-        return handle
-    }
-    inner class Import(id: Long) : McpImportHandle {
-        var releases = 0
-        override val preview = McpImportPreview(id, "", listOf(
-            McpImportItem("new", McpTransportKind.StreamableHttp, McpImportItemKind.New, true, true),
-            McpImportItem("conflict", McpTransportKind.Stdio, McpImportItemKind.Conflict, true, true),
-            McpImportItem("unsupported", null, McpImportItemKind.Unsupported, null, false),
-        ))
-        override fun filter(filter: String): McpImportPreview =
-            preview.copy(filter = filter, items = preview.items.filter { it.serverName.contains(filter, true) })
-        override fun apply(decisions: Map<String, McpImportDecision>): SettingsWriteAdmission {
-            check(releases == 0)
-            writeFailure?.let { throw it }
-            if (admission == SettingsWriteAdmission.Accepted) imported += preview.id to decisions.toMap()
-            return admission
-        }
-        override fun release() { releases++ }
-    }
     override suspend fun startLogin(serverName: String, interactionScope: CoroutineScope): McpSettingsLogin {
         loginFailure?.let { throw it }
         val login = Login(serverName).also(logins::add)
@@ -642,17 +549,17 @@ private class McpPorts : McpSettingsDependencies {
 val mcpEditorParserTest by testSuite {
     test("stdio quoted escaped empty arguments round trip and cwd remains text") {
         val original = McpServerDraft.Stdio("stdio", false, McpStdioDraft(
-            command = "server", args = listOf("", "two words", "quote\"", "back\\slash", "single'quote"),
-            environment = mapOf("TOKEN" to McpSecretDraft.Keep), workingDirectory = Path("../cwd"),
+            command = "server", environmentId = "dev", args = listOf("", "two words", "quote\"", "back\\slash", "single'quote"),
+            environment = mapOf("TOKEN" to McpSecretDraft.Keep), workingDirectory = PlatformPath("../cwd"),
         ))
         assertEquals(original, original.editorFields().validatedDraft())
         val saved = McpEditorDraft(
-            name = " name ", transport = McpTransportKind.Stdio, command = " cmd ",
+            name = " name ", transport = McpTransportKind.Stdio, command = " cmd ", stdioEnvironmentId = "dev",
             arguments = "one 'two words' \"\" escaped\\ space",
             environment = "TOKEN=<keep>;OTHER=a=b", workingDirectory = " ",
         ).validatedDraft() as McpServerDraft.Stdio
         assertEquals(listOf("one", "two words", "", "escaped space"), saved.configuration.args)
-        assertEquals(Path("."), saved.configuration.workingDirectory)
+        assertEquals(PlatformPath(" "), saved.configuration.workingDirectory)
         assertEquals(McpSecretDraft.Keep, saved.configuration.environment["TOKEN"])
         assertEquals(McpSecretDraft.Replace("a=b"), saved.configuration.environment["OTHER"])
     }
@@ -678,12 +585,32 @@ val mcpEditorParserTest by testSuite {
     for ((fields, message) in listOf(
         McpEditorDraft(name = "a", httpUrl = "url", headers = "bad") to "Each secret entry must use KEY=value.",
         McpEditorDraft(name = "a", httpUrl = "url", headers = "A=x;A=y") to "Secret entry names must be unique.",
-        McpEditorDraft(name = "a", transport = McpTransportKind.Stdio, command = "cmd", arguments = "'bad") to "An argument quote is not closed.",
-        McpEditorDraft(name = "a", transport = McpTransportKind.Stdio, command = "cmd", arguments = "bad\\") to "An argument cannot end with an escape character.",
+        McpEditorDraft(name = "a", transport = McpTransportKind.Stdio, command = "cmd", stdioEnvironmentId = " ") to "A stdio environment is required.",
+        McpEditorDraft(name = "a", transport = McpTransportKind.Stdio, command = "cmd", stdioEnvironmentId = "dev", arguments = "'bad") to "An argument quote is not closed.",
+        McpEditorDraft(name = "a", transport = McpTransportKind.Stdio, command = "cmd", stdioEnvironmentId = "dev", arguments = "bad\\") to "An argument cannot end with an escape character.",
         McpEditorDraft(name = "a", httpUrl = "url", oauthEnabled = true, oauthRedirect = " ") to "OAuth redirect URI is required.",
     )) {
         test("validation displays $message") {
             assertEquals(message, assertFailsWith<IllegalArgumentException> { fields.validatedDraft() }.message)
+        }
+    }
+}
+
+val mcpServerSettingsProjectionTest by testSuite {
+    test("stdio summaries retain description, raw working directory and target while status follows the runtime") {
+        val initializing = McpManagedServerState(
+            "stdio", McpTransportKind.Stdio, true, McpAuthenticationState.NotConfigured, McpClientState.Initializing, 0,
+            description = "Search workspace", stdioEnvironmentId = "dev", stdioWorkingDirectory = PlatformPath("""D:\Docs"""),
+        )
+        val row = initializing.asMcpServerSettingsState()
+        assertEquals("Search workspace", row.description)
+        assertEquals("dev", row.stdioEnvironmentId)
+        assertEquals(PlatformPath("""D:\Docs"""), row.stdioWorkingDirectory)
+        assertEquals(McpServerSettingsStatus.Initializing, row.status)
+        assertEquals(McpServerSettingsStatus.Disabled, initializing.copy(enabled = false).asMcpServerSettingsState().status)
+        for (reason in listOf(McpClientFailureReason.EnvironmentOffline, McpClientFailureReason.EnvironmentUnsupported)) {
+            val failed = initializing.copy(connection = McpClientState.Failed(reason)).asMcpServerSettingsState()
+            assertEquals(McpServerSettingsStatus.Failed(reason), failed.status)
         }
     }
 }

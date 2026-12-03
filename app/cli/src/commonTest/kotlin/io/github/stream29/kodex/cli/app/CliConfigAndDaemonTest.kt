@@ -8,7 +8,11 @@ import io.github.stream29.kodex.clientagent.ClientAgentConfigStore
 import io.github.stream29.kodex.clientagent.KodexDaemonConfigEnvironmentVariable
 import io.github.stream29.kodex.env.protocol.BackendInstanceId
 import io.github.stream29.kodex.env.protocol.EnvironmentId
+import io.github.stream29.kodex.mcp.contract.McpAuthenticationState
 import io.github.stream29.kodex.mcp.contract.McpCatalogTool
+import io.github.stream29.kodex.mcp.contract.McpClientState
+import io.github.stream29.kodex.mcp.contract.McpManagedServerState
+import io.github.stream29.kodex.mcp.contract.McpTransportKind
 import io.github.stream29.kodex.openai.CallToolResult
 import io.github.stream29.kodex.rpc.client.RestoringRpcClient
 import io.github.stream29.kodex.rpc.contract.AgentRuntimeRpc
@@ -320,6 +324,12 @@ val cliConfigAndDaemonTest by testSuite(compartment = { TestCompartment.RealTime
                 withInMemoryRpc(backend::register) { baseRaw ->
                     val baseServices = RpcServices(RestoringRpcClient(baseRaw))
                     val customGlobal = object : GlobalRpc by baseServices.global {
+                        override suspend fun getMcpServers(): List<McpManagedServerState> = listOf(
+                            McpManagedServerState(
+                                "github", McpTransportKind.StreamableHttp, true,
+                                McpAuthenticationState.NotConfigured, McpClientState.Healthy, toolCount = 1,
+                            ),
+                        )
                         override suspend fun listMcpTools(): List<McpCatalogTool> = listOf(mcpTool)
                         override suspend fun callMcpTool(
                             serverName: String,

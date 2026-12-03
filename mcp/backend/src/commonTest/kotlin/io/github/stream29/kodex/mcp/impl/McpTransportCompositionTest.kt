@@ -6,6 +6,7 @@ import io.github.stream29.kodex.mcp.contract.McpClientState
 import io.github.stream29.kodex.mcp.contract.McpSecret
 import io.github.stream29.kodex.mcp.contract.McpServerConfiguration
 import io.github.stream29.kodex.mcp.contract.McpSettings
+import io.github.stream29.kodex.mcp.contract.PlatformPath
 import io.github.stream29.kodex.utils.processclient.ProcessClient
 import io.github.stream29.kodex.utils.processclient.ProcessCommand
 import io.github.stream29.kodex.utils.processclient.ProcessException
@@ -27,6 +28,7 @@ import kotlin.coroutines.CoroutineContext
 import kotlin.coroutines.EmptyCoroutineContext
 import kotlin.test.assertEquals
 import kotlin.test.assertIs
+import kotlin.test.assertNotSame
 import kotlin.time.Duration.Companion.seconds
 
 val mcpTransportCompositionTest by testSuite(compartment = { TestCompartment.RealTime }) {
@@ -47,18 +49,17 @@ val mcpTransportCompositionTest by testSuite(compartment = { TestCompartment.Rea
             install(SSE)
         }
         val owner = Job()
+        val configuration = McpServerConfiguration.Stdio(
+            environmentId = "dev",
+            command = "sentinel-stdio",
+            args = listOf("literal-arg"),
+            workingDirectory = PlatformPath("/sentinel/cwd"),
+            environment = mapOf("SENTINEL" to McpSecret("secret-value")),
+        )
+        val settings = MutableStateFlow(transportSettings(configuration))
         val service = McpServiceImpl(
             scope = CoroutineScope(owner),
-            settings = MutableStateFlow(
-                transportSettings(
-                    McpServerConfiguration.Stdio(
-                        command = "sentinel-stdio",
-                        args = listOf("literal-arg"),
-                        workingDirectory = Path("/sentinel/cwd"),
-                        environment = mapOf("SENTINEL" to McpSecret("secret-value")),
-                    ),
-                ),
-            ),
+            settings = settings,
             configurationStore = null,
             tokenRefresher = null,
             processClient = processClient,
@@ -76,6 +77,15 @@ val mcpTransportCompositionTest by testSuite(compartment = { TestCompartment.Rea
             assertIs<McpClientState.Failed>(
                 withTimeout(5.seconds) { client.state.first { it is McpClientState.Failed } },
             )
+            settings.value = transportSettings(configuration.copy(environmentId = "other-dev"))
+            val rebound = withTimeout(5.seconds) {
+                service.clients.first { it["sentinel"] != null && it["sentinel"] !== client }.getValue("sentinel")
+            }
+            assertNotSame(client, rebound)
+            withTimeout(5.seconds) {
+                client.state.first { it == McpClientState.Closed }
+                rebound.state.first { it is McpClientState.Failed }
+            }
         } finally {
             service.cancel()
             owner.cancelAndJoin()

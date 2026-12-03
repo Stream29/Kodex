@@ -138,6 +138,7 @@ public expect class PreparedMcpOAuthLogin(
 /**
  * Validates complete proposals at the persistence boundary without normalizing values or silently
  * changing the CAS update. Runtime credentials cannot move to a different server identity.
+ * [validateStdioEnvironment] is called only for new stdio servers or a changed environment ID.
  *
  * @throws IllegalArgumentException if names are blank, a changed transport's required
  * configuration is blank, or initialized credentials are moved to a different server identity.
@@ -145,4 +146,5 @@ public expect class PreparedMcpOAuthLogin(
 public expect fun validateMcpConfigurationUpdate(
     current: Map<String, McpServerConfiguration>,
     update: Map<String, McpServerConfiguration>,
+    validateStdioEnvironment: (String) -> Unit = {},
 )

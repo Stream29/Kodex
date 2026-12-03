@@ -389,6 +389,41 @@ val rpcSettingsTest by testSuite(compartment = { TestCompartment.RealTime }) {
             } finally { proceed.complete(Unit); page.close(); global.close(); global.join() }
         }
     }
+    test("RPC MCP settings preserve the remote environment, description, path and Initializing state") {
+        frontend {
+            val initial = McpManagedServerState(
+                serverName = "remote",
+                transport = McpTransportKind.Stdio,
+                enabled = true,
+                authentication = McpAuthenticationState.NotConfigured,
+                connection = McpClientState.Initializing,
+                toolCount = 0,
+                description = "Remote workbench",
+                stdioEnvironmentId = "test-workstation",
+                stdioWorkingDirectory = PlatformPath("""C:\workspace\mcp"""),
+            )
+            val states = MutableStateFlow(listOf(initial))
+            val rpc = object : GlobalRpc by services.global {
+                override suspend fun getMcpServers() = states.value
+                override fun getMcpServersFlow(): Flow<List<McpManagedServerState>> = states
+            }
+            val global = RpcGlobalSettings.open(rpc, this, 80)
+            val mcp = RpcMcpSettings(global, rpc, this)
+            try {
+                val server = mcp.servers.value.single()
+                assertEquals("Remote workbench", server.description)
+                assertEquals("test-workstation", server.stdioEnvironmentId)
+                assertEquals(initial.stdioWorkingDirectory, server.stdioWorkingDirectory)
+                assertEquals(McpServerSettingsStatus.Initializing, server.status)
+
+                val offline = McpClientFailureReason.EnvironmentOffline
+                states.value = listOf(initial.copy(connection = McpClientState.Failed(offline)))
+                withTimeout(5_000) {
+                    mcp.servers.first { it.single().status == McpServerSettingsStatus.Failed(offline) }
+                }
+            } finally { mcp.close(); global.close(); global.join() }
+        }
+    }
     test("accepted MCP settings edit keeps its source alive until the write drains") {
         val entered = CompletableDeferred<Unit>()
         val proceed = CompletableDeferred<Unit>()
@@ -419,40 +454,6 @@ val rpcSettingsTest by testSuite(compartment = { TestCompartment.RealTime }) {
                 proceed.complete(Unit)
                 global.settings.first { "after-close" in it.mcpServers }
                 assertNotNull(services.global.getSettings().mcpServers["after-close"])
-            } finally { proceed.complete(Unit); page.close(); global.close(); global.join() }
-        }
-    }
-    test("accepted MCP import retains candidates across hiding and closing its component") {
-        frontend {
-            val entered = CompletableDeferred<Unit>()
-            val proceed = CompletableDeferred<Unit>()
-            val candidate = McpServerConfiguration.StreamableHttp("https://example.invalid/import", enabled = false)
-            val rpc = object : GlobalRpc by services.global {
-                override suspend fun getCodexMcpSettings(): List<McpCodexImportCandidate> =
-                    listOf(McpCodexImportCandidate.Supported("imported", candidate))
-                override suspend fun compareAndSetSettings(expect: BackendSettings, update: BackendSettings): Boolean {
-                    entered.complete(Unit)
-                    proceed.await()
-                    return services.global.compareAndSetSettings(expect, update)
-                }
-            }
-            val global = RpcGlobalSettings.open(rpc, this, 80)
-            val page = RpcGlobalEditor(global, rpc, this, home.toString())
-            try {
-                val child = page.mcpSettings
-                child.importCodex()
-                val ready = child.state.first {
-                    it.dialog is io.github.stream29.kodex.app.mcpsettings.McpSettingsDialog.ImportPreview
-                }
-                val preview = assertIs<io.github.stream29.kodex.app.mcpsettings.McpSettingsDialog.ImportPreview>(ready.dialog)
-                child.applyImport(preview.token)
-                entered.await()
-                child.hidePage()
-                page.close()
-                proceed.complete(Unit)
-                global.settings.first { it.mcpServers["imported"] == candidate }
-                assertEquals(candidate, services.global.getSettings().mcpServers["imported"])
-                assertFalse(global.operationFailure.value)
             } finally { proceed.complete(Unit); page.close(); global.close(); global.join() }
         }
     }
@@ -599,28 +600,18 @@ val rpcSettingsTest by testSuite(compartment = { TestCompartment.RealTime }) {
             } finally { draft.close() }
         }
     }
-    test("MCP edit and import use values only, with sanitized observations") {
+    test("MCP edit uses values only, with sanitized observations") {
         frontend {
             val existing = McpServerConfiguration.StreamableHttp("https://example.invalid/mcp", enabled = false)
             val before = services.global.getSettings()
             services.global.compareAndSetSettings(before, before.copy(mcpServers = mapOf("remote" to existing)))
             var reconnects = 0
             val rpc = object : GlobalRpc by services.global {
-                override suspend fun getCodexMcpSettings(): List<McpCodexImportCandidate> =
-                    listOf(McpCodexImportCandidate.Supported("remote", existing))
                 override suspend fun reconnectMcpServer(serverName: String) { reconnects++ }
             }
             val global = RpcGlobalSettings.open(rpc, this, 80)
             val mcp = RpcMcpSettings(global, rpc, this)
             try {
-                var write: (suspend () -> Unit)? = null
-                val imported = mcp.readImport { write = it; true }
-                assertEquals(McpImportItemKind.Conflict, imported.preview.items.single().kind)
-                assertSame(SettingsWriteAdmission.Accepted,
-                    imported.apply(mapOf("remote" to McpImportDecision.Replace)))
-                imported.release()
-                requireNotNull(write).invoke()
-                assertEquals(0, reconnects)
                 assertEquals(existing, services.global.getSettings().mcpServers["remote"])
                 mcp.servers.first { it.singleOrNull()?.status == McpServerSettingsStatus.Disabled }
                 val captured = mcp.capture()
@@ -628,6 +619,7 @@ val rpcSettingsTest by testSuite(compartment = { TestCompartment.RealTime }) {
                     "renamed", enabled = false, McpStreamableHttpDraft("https://example.invalid/new"),
                 )))
                 global.settings.first { "renamed" in it.mcpServers }
+                assertEquals(0, reconnects)
                 assertFalse("remote" in services.global.getSettings().mcpServers)
             } finally { mcp.close(); global.close(); global.join() }
         }

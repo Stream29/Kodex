@@ -41,6 +41,7 @@ val mcpManagerImplTest by testSuite {
                 ),
                 "beta" to McpServerConfiguration.Stdio(
                     command = "stdio-mcp",
+                    environmentId = "dev",
                     environment = mapOf(
                         "Z_TOKEN" to McpSecret("env-z"),
                         "A_TOKEN" to McpSecret("env-a"),
@@ -214,7 +215,7 @@ val mcpManagerImplTest by testSuite {
         val client = TestMcpClient("server")
         val manager = testScope.backgroundScope.McpManagerImpl(
             store = TestMcpConfigurationStore(
-                mapOf("server" to McpServerConfiguration.Stdio(command = "server")),
+                mapOf("server" to McpServerConfiguration.Stdio("server", "dev")),
             ),
             service = TestMcpService(mapOf("server" to client)),
             loginPreparer = { error("Login is not expected.") },

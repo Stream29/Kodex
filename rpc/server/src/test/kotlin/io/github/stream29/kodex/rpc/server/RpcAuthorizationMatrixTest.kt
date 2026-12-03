@@ -30,7 +30,7 @@ import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputQuestion
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 import io.github.stream29.kodex.utils.rpcexception.BackendLocalCredentialRequired
 import kotlinx.coroutines.flow.first
-import kotlinx.io.files.Path
+import io.github.stream29.kodex.mcp.contract.PlatformPath
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertNull
@@ -85,7 +85,7 @@ val rpcAuthorizationMatrixTest by testSuite(compartment = { TestCompartment.Real
             streamableHttpUrl = "https://internal.secret/mcp",
             stdioCommand = "/usr/bin/secret-mcp",
             stdioArguments = listOf("--api-key", "secret"),
-            stdioWorkingDirectory = Path("/secret/dir"),
+            stdioWorkingDirectory = PlatformPath("/secret/dir"),
         ).redactForAgentCli()
 
         assertEquals("demo", redacted.serverName)

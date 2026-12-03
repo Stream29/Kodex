@@ -11,10 +11,6 @@ import io.github.stream29.kodex.app.settings.contract.McpServerSettingsStatus
 import io.github.stream29.kodex.cli.components.TuiPopupHost
 import io.github.stream29.kodex.mcp.contract.McpAuthenticationState
 import io.github.stream29.kodex.mcp.contract.McpClientFailureReason
-import io.github.stream29.kodex.mcp.contract.McpImportDecision
-import io.github.stream29.kodex.mcp.contract.McpImportItem
-import io.github.stream29.kodex.mcp.contract.McpImportItemKind
-import io.github.stream29.kodex.mcp.contract.McpImportPreview
 import io.github.stream29.kodex.mcp.contract.McpTransportKind
 import de.infix.testBalloon.framework.core.testSuite
 import kotlin.test.assertFalse
@@ -37,6 +33,7 @@ val mcpSettingsContentTest by testSuite {
                                 status = McpServerSettingsStatus.Healthy(toolCount = 2),
                                 headerNames = listOf("Authorization"),
                                 streamableHttpUrl = "https://healthy.example.test/mcp",
+                                description = "Search docs\nA longer second line",
                             ),
                             McpServerSettingsState(
                                 serverName = "lost",
@@ -60,14 +57,14 @@ val mcpSettingsContentTest by testSuite {
                         renderer = renderer,
                         onAdd = {},
                         onOpenDetails = {},
-                        onImport = {},
                     )
                 }
             }
             }
 
-            assertTrue("MCP servers [Add] [Import from Codex]" in snapshot, snapshot)
-            assertTrue("[healthy · Healthy (2 tools)]" in snapshot, snapshot)
+            assertTrue("MCP servers [Add]" in snapshot, snapshot)
+            assertTrue("[healthy · Healthy (2 tools) · Search docs]" in snapshot, snapshot)
+            assertFalse("A longer second line" in snapshot, snapshot)
             assertTrue("[lost · Failed: Connection lost]" in snapshot, snapshot)
             assertTrue("[disabled · Disabled]" in snapshot, snapshot)
             assertFalse("https://healthy.example.test/mcp" in snapshot, snapshot)
@@ -122,65 +119,4 @@ val mcpSettingsContentTest by testSuite {
         }
     }
 
-    test("importDialogShowsLoadedSelectionWithoutPreviewStep") {
-        runMosaicTest {
-            val snapshot = setContentAndSnapshot {
-                io.github.stream29.kodex.app.ui.WithMosaicComponentRenderers {
-                Box {
-                    TuiPopupHost(modifier = Modifier.width(80).height(24)) {
-                        McpImportDialog(
-                            preview = importPreview(),
-                            decisions = mapOf(
-                                "new" to McpImportDecision.Import,
-                                "conflict" to McpImportDecision.Replace,
-                                "unsupported" to McpImportDecision.Skip,
-                            ),
-                            onToggle = {}, onSelectAll = {}, onClear = {}, onFilter = {},
-                            onApply = {},
-                            onDismiss = {},
-                        )
-                    }
-                }
-            }
-            }
-
-            assertTrue("All supported servers are selected." in snapshot, snapshot)
-            assertTrue("[✓ new New]" in snapshot, snapshot)
-            assertTrue("[✓ conflict Replace existing]" in snapshot, snapshot)
-            assertTrue("[– unsupported Unsupported]" in snapshot, snapshot)
-            assertTrue("[Import selected (2)]" in snapshot, snapshot)
-            assertFalse("[Preview]" in snapshot, snapshot)
-        }
-    }
-
 }
-
-private fun importPreview(): McpImportPreview =
-    McpImportPreview(
-        id = 1,
-        filter = "",
-        items = listOf(
-            McpImportItem(
-                serverName = "new",
-                transport = McpTransportKind.StreamableHttp,
-                kind = McpImportItemKind.New,
-                enabled = true,
-                selectable = true,
-            ),
-            McpImportItem(
-                serverName = "conflict",
-                transport = McpTransportKind.Stdio,
-                kind = McpImportItemKind.Conflict,
-                enabled = true,
-                selectable = true,
-            ),
-            McpImportItem(
-                serverName = "unsupported",
-                transport = null,
-                kind = McpImportItemKind.Unsupported,
-                enabled = null,
-                selectable = false,
-                detail = "Unsupported Codex configuration.",
-            ),
-        ),
-    )

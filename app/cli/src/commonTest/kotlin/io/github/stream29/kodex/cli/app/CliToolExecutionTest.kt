@@ -13,6 +13,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessag
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.app.faketest.FakeDaemonId
 import io.github.stream29.kodex.app.faketest.fakeDefaultBackendSettings
+import io.github.stream29.kodex.app.faketest.fakeDeleteTestDirectory
 import io.github.stream29.kodex.app.faketest.withFakeBackendServices
 import io.github.stream29.kodex.cli.rpc.RpcServices
 import io.github.stream29.kodex.env.protocol.EnvironmentCapabilities
@@ -65,13 +66,11 @@ import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.Instant
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.awaitCancellation
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeout
 import kotlinx.io.files.Path
 import kotlinx.io.files.SystemTemporaryDirectory
@@ -502,6 +501,12 @@ val cliToolExecutionTest by testSuite(compartment = { TestCompartment.RealTime }
                 withInMemoryRpc(backend::register) { baseRaw ->
                     val baseServices = RpcServices(RestoringRpcClient(baseRaw))
                     val customGlobal = object : GlobalRpc by baseServices.global {
+                        override suspend fun getMcpServers(): List<McpManagedServerState> = listOf(
+                            McpManagedServerState(
+                                "github", McpTransportKind.StreamableHttp, true,
+                                McpAuthenticationState.NotConfigured, McpClientState.Healthy, toolCount = 1,
+                            ),
+                        )
                         override suspend fun listMcpTools(): List<McpCatalogTool> = listOf(published)
                         override suspend fun callMcpTool(
                             serverName: String,
@@ -587,7 +592,66 @@ val cliToolExecutionTest by testSuite(compartment = { TestCompartment.RealTime }
         }
     }
 
-    test("unknown top-level commands treat target as MCP, wait through cold Connecting, and report actionable diagnostics") {
+    test("tool list reads server snapshots without expanding tool catalogs") {
+        val home = Path(SystemTemporaryDirectory, "kodex-cli-tool-list-${Random.nextLong()}")
+        try {
+            withFakeBackendServices(home = home) { backend ->
+                val offline = McpManagedServerState(
+                    serverName = "remote",
+                    transport = McpTransportKind.Stdio,
+                    enabled = true,
+                    authentication = McpAuthenticationState.NotConfigured,
+                    connection = McpClientState.Failed(McpClientFailureReason.EnvironmentOffline),
+                    toolCount = 0,
+                    description = " \n\t",
+                    stdioEnvironmentId = "build-host",
+                )
+                val described = McpManagedServerState(
+                    serverName = "docs",
+                    transport = McpTransportKind.StreamableHttp,
+                    enabled = true,
+                    authentication = McpAuthenticationState.NotConfigured,
+                    connection = McpClientState.Healthy,
+                    toolCount = 2,
+                    description = "Read documentation.\n\tSearch references.",
+                )
+                val global = object : GlobalRpc by backend.global {
+                    override suspend fun getMcpServers(): List<McpManagedServerState> =
+                        listOf(offline, described.copy(serverName = "settings", description = "Reserved collision."), described)
+
+                    override suspend fun listMcpTools(): List<McpCatalogTool> = error("Tool list must not fetch catalogs")
+                }
+                withInMemoryRpc(registerServices = { registerService<GlobalRpc> { global } }) { raw ->
+                    val services = RpcServices(RestoringRpcClient(raw))
+                    val stdout = mutableListOf<String>()
+                    assertEquals(0, dispatchCliWithToolRpc(
+                        arguments = listOf("tool", "list"),
+                        output = { message, error ->
+                            assertFalse(error, message)
+                            stdout += message
+                        },
+                        resolveBackend = { CloudBackendConfig("https://kodex.example.test", "fixture-token") },
+                        openServices = { _, use -> use(services) },
+                    ) { leaf, invokeTool -> invokeTool(assertIs<KodexToolLeafCommand>(leaf)) })
+                    assertTrue(stdout.any { it.startsWith("kodex terminal list\t") })
+                    assertTrue(stdout.any { it.startsWith("kodex settings get\t") })
+                    assertTrue(stdout.all { it.count { char -> char == '\t' } == 1 })
+                    assertEquals(
+                        listOf(
+                            "kodex docs\tRead documentation. Search references.",
+                            "kodex remote\tMCP server (environment offline; stdio environment 'build-host').",
+                        ),
+                        stdout.filter { it.startsWith("kodex docs") || it.startsWith("kodex remote") },
+                    )
+                    assertTrue(stdout.none { it.startsWith("kodex settings\t") })
+                }
+            }
+        } finally {
+            fakeDeleteTestDirectory(home)
+        }
+    }
+
+    test("dynamic MCP dispatch waits through Initializing and Connecting and diagnoses terminal states") {
         val config = CloudBackendConfig("https://kodex.example.test", "test-device-token")
         val root = Path(SystemTemporaryDirectory, "kodex-cli-mcp-diag-${Random.nextLong()}")
         fun serverState(
@@ -599,6 +663,7 @@ val cliToolExecutionTest by testSuite(compartment = { TestCompartment.RealTime }
         ): McpManagedServerState = McpManagedServerState(
             serverName = name,
             transport = McpTransportKind.Stdio,
+            stdioEnvironmentId = "dev",
             enabled = enabled,
             authentication = authentication,
             connection = connection,
@@ -637,19 +702,44 @@ val cliToolExecutionTest by testSuite(compartment = { TestCompartment.RealTime }
                     )
                     val serversFlow = MutableStateFlow(
                         listOf(
-                            serverState("chrome-devtools", enabled = true, connection = McpClientState.Connecting),
+                            serverState("chrome-devtools", connection = McpClientState.Initializing),
                             serverState("disabled-srv", enabled = false, connection = null),
                             serverState("failed-srv", enabled = true, connection = McpClientState.Failed(McpClientFailureReason.Transport)),
+                            serverState("offline-srv", connection = McpClientState.Failed(McpClientFailureReason.EnvironmentOffline), toolCount = 1),
+                            serverState("unsupported-srv", connection = McpClientState.Failed(McpClientFailureReason.EnvironmentUnsupported), toolCount = 1),
                             serverState("oauth-srv", enabled = true, connection = McpClientState.AuthenticationBlocked, authentication = McpAuthenticationState.LoginRequired),
                             serverState("stuck-srv", enabled = true, connection = McpClientState.Connecting),
+                            serverState("initializing-srv", connection = McpClientState.Initializing),
                             serverState("empty-srv", enabled = true, connection = McpClientState.Healthy, toolCount = 0),
                         ),
                     )
-                    var publishedTools = emptyList<McpCatalogTool>()
+                    // Retained catalogs for terminal failures must not mask their diagnostics.
+                    var publishedTools = listOf(
+                        publishedTool.copy(serverName = "offline-srv"),
+                        publishedTool.copy(serverName = "unsupported-srv"),
+                    )
+                    var flowSubscriptions = 0
+                    var catalogReads = 0
                     val customGlobal = object : GlobalRpc by baseServices.global {
                         override suspend fun getMcpServers(): List<McpManagedServerState> = serversFlow.value
-                        override fun getMcpServersFlow(): Flow<List<McpManagedServerState>> = serversFlow
-                        override suspend fun listMcpTools(): List<McpCatalogTool> = publishedTools
+                        override fun getMcpServersFlow(): Flow<List<McpManagedServerState>> = flow {
+                            flowSubscriptions++
+                            emit(serversFlow.value)
+                            if (serversFlow.value.any { it.serverName == "chrome-devtools" && it.connection == McpClientState.Initializing }) {
+                                emit(serversFlow.value.map {
+                                    if (it.serverName == "chrome-devtools") it.copy(connection = McpClientState.Connecting) else it
+                                })
+                                publishedTools = publishedTools + publishedTool
+                                serversFlow.value = serversFlow.value.map {
+                                    if (it.serverName == "chrome-devtools") it.copy(connection = McpClientState.Healthy, toolCount = 1) else it
+                                }
+                            }
+                            serversFlow.collect { emit(it) }
+                        }
+                        override suspend fun listMcpTools(): List<McpCatalogTool> {
+                            catalogReads++
+                            return publishedTools
+                        }
                         override suspend fun callMcpTool(
                             serverName: String,
                             toolName: String,
@@ -684,39 +774,35 @@ val cliToolExecutionTest by testSuite(compartment = { TestCompartment.RealTime }
                             return code to errors
                         }
 
-                        // 2. Cold start: chrome-devtools starts Connecting and transitions to Healthy while CLI waits.
+                        // 2. Cold start: both transient states are observed before the catalog is ready.
                         val stdout = mutableListOf<String>()
-                        val readyCode = kotlinx.coroutines.coroutineScope {
-                            val transition = launch {
-                                delay(30.milliseconds)
-                                publishedTools = listOf(publishedTool)
-                                serversFlow.value = serversFlow.value.map {
-                                    if (it.serverName == "chrome-devtools") {
-                                        it.copy(connection = McpClientState.Healthy, toolCount = 1)
-                                    } else {
-                                        it
-                                    }
-                                }
-                            }
-                            try {
-                                dispatchCliWithToolRpc(
-                                    arguments = listOf("chrome-devtools", "list_pages"),
-                                    output = { msg, _ -> error("Unexpected diagnostic output: $msg") },
-                                    resolveBackend = { config },
-                                    mcpConnectTimeout = 2_000.milliseconds,
-                                    openServices = { _, use -> use(mcpServices) },
-                                    executeTool = { toolLeaf, services ->
-                                        executeCliToolCommand(toolLeaf, services, writeStdout = stdout::add)
-                                    },
-                                ) { leaf, invokeTool ->
-                                    invokeTool(assertIs<KodexToolLeafCommand>(leaf))
-                                }
-                            } finally {
-                                transition.join()
-                            }
+                        val readyCode = dispatchCliWithToolRpc(
+                            arguments = listOf("chrome-devtools", "list_pages"),
+                            output = { msg, err ->
+                                assertFalse(err, msg)
+                                stdout += msg
+                            },
+                            resolveBackend = { config },
+                            mcpConnectTimeout = 2.seconds,
+                            openServices = { _, use -> use(mcpServices) },
+                        ) { leaf, invokeTool ->
+                            invokeTool(assertIs<KodexToolLeafCommand>(leaf))
                         }
                         assertEquals(0, readyCode)
                         assertContains(stdout.single(), "pages-ok")
+                        assertEquals(1, flowSubscriptions)
+                        assertEquals(1, catalogReads)
+
+                        val (offlineCode, offlineErr) = runDynamic(listOf("offline-srv", "list_pages"))
+                        assertEquals(1, offlineCode)
+                        assertContains(offlineErr.single(), "stdio environment 'dev' is offline")
+                        assertContains(offlineErr.single(), "kodex daemon run")
+                        val (unsupportedCode, unsupportedErr) = runDynamic(listOf("unsupported-srv", "list_pages"))
+                        assertEquals(1, unsupportedCode)
+                        assertContains(unsupportedErr.single(), "stdio environment 'dev' does not support stdio MCP")
+                        assertContains(unsupportedErr.single(), "Upgrade its daemon")
+                        assertEquals(1, flowSubscriptions, "Environment failures must not subscribe")
+                        assertEquals(1, catalogReads, "Environment failures must not try a stale catalog")
 
                         // 3. Unconfigured server lists available servers and never reports extra arguments.
                         val (missingCode, missingErr) = runDynamic(listOf("unknown-srv", "ping"))
@@ -747,6 +833,11 @@ val cliToolExecutionTest by testSuite(compartment = { TestCompartment.RealTime }
                         val (stuckCode, stuckErr) = runDynamic(listOf("stuck-srv", "ping"))
                         assertEquals(1, stuckCode)
                         assertContains(stuckErr.single(), "still connecting")
+                        val (initializingCode, initializingErr) = runDynamic(listOf("initializing-srv", "ping"))
+                        assertEquals(1, initializingCode)
+                        assertContains(initializingErr.single(), "still initializing on stdio environment 'dev'")
+                        assertContains(initializingErr.single(), "did not become ready within")
+                        assertEquals(3, flowSubscriptions, "Both stuck transient states must subscribe")
 
                         // 8. Healthy server with 0 tools explains it publishes no tools.
                         val (emptyCode, emptyErr) = runDynamic(listOf("empty-srv", "ping"))

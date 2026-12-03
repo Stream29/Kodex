@@ -51,7 +51,6 @@ import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.env.protocol.OsPlatform
 import io.github.stream29.kodex.mcp.contract.McpCatalogTool
-import io.github.stream29.kodex.mcp.contract.McpCodexImportCandidate
 import io.github.stream29.kodex.mcp.contract.McpManagedServerState
 import io.github.stream29.kodex.openai.CallToolResult
 import io.github.stream29.kodex.openai.ContentItem
@@ -473,7 +472,6 @@ public actual class FakeBackendServices internal constructor(
         override fun getMcpServersFlow(): Flow<List<McpManagedServerState>> = mcpFlow.asStateFlow()
         override suspend fun reconnectMcpServer(serverName: String) = Unit
         override suspend fun logoutMcpServer(serverName: String) = Unit
-        override suspend fun getCodexMcpSettings(): List<McpCodexImportCandidate> = emptyList()
 
         override suspend fun getEnvironments(): List<EnvironmentDescriptor> = environmentsFlow.value
         override fun getEnvironmentsFlow(): Flow<List<EnvironmentDescriptor>> = environmentsFlow.asStateFlow()

@@ -41,7 +41,12 @@ import io.github.stream29.kodex.env.protocol.HandshakeErrorCode
 import io.github.stream29.kodex.env.protocol.NotDispatchedReason
 import io.github.stream29.kodex.env.protocol.OsPlatform
 import io.github.stream29.kodex.env.protocol.RemoteCallState
+import io.github.stream29.kodex.env.protocol.RemoteStdioMcpState
 import io.github.stream29.kodex.env.protocol.TokenRole
+import io.github.stream29.kodex.mcp.contract.McpCatalogTool
+import io.github.stream29.kodex.mcp.contract.McpClientState
+import io.github.stream29.kodex.mcp.contract.McpServerConfiguration
+import io.github.stream29.kodex.openai.CallToolResult
 import io.github.stream29.kodex.openai.ModelsResponse
 import io.github.stream29.kodex.openai.OpenAiAuthorizationCodeExchange
 import io.github.stream29.kodex.openai.OpenAiLoginAuthorization
@@ -106,6 +111,7 @@ import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.boolean
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.schema.json.ObjectPropertyDefinition
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
@@ -126,7 +132,7 @@ import kotlin.time.Duration.Companion.minutes
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.Clock
 
-private data class Stage404PgEnv(
+internal data class Stage404PgEnv(
     val host: String,
     val port: Int,
     val db: String,
@@ -136,7 +142,7 @@ private data class Stage404PgEnv(
     val roPassword: String,
 )
 
-private fun loadStage404PgEnvOrNull(): Stage404PgEnv? {
+internal fun loadStage404PgEnvOrNull(): Stage404PgEnv? {
     val cloudHost = System.getenv("KODEX_TEST_CLOUD_PG_HOST")?.takeIf { it.isNotBlank() }
     val pgHost = System.getenv("KODEX_TEST_PG_HOST")?.takeIf { it.isNotBlank() }
     val host = cloudHost ?: pgHost ?: return null
@@ -209,7 +215,7 @@ private suspend fun withIsolatedStage404Schema(
     }
 }
 
-private suspend fun withStage404LiveServer(
+internal suspend fun withStage404LiveServer(
     env: Stage404PgEnv,
     hubConfig: EnvironmentHubConfig = EnvironmentHubConfig(),
     onTerminalExited: (suspend (EnvironmentTerminalExitedEvent) -> Unit)? = null,
@@ -246,6 +252,7 @@ private suspend fun withStage404LiveServer(
                     }
                 },
                 turnStore = turnStore,
+                mcpRuntime = environmentBridge.cloudMcpRuntime(tokenStore),
                 openOAuthListener = { scope, target, candidates ->
                     oauthHub.openListener(scope, target, candidates)
                 },
@@ -965,6 +972,98 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                 // Rejected handshakes do not register anything.
                 assertTrue(handle.environmentHub.refreshEnvironments().isEmpty())
                 assertNull(tokenStore.getEnvironment(envId))
+            }
+        }
+    }
+
+    test("cloud MCP config, push, tool call, reconnect and revoke round-trip over the environment socket") {
+        val env = loadStage404PgEnvOrNull() ?: return@test
+        withTimeout(45.seconds) {
+            withStage404LiveServer(env = env) { _, tokenStore, services, handle, httpClient, _, baseWs ->
+                val id = EnvironmentId("mcp-workstation")
+                val capabilities = EnvironmentCapabilities(mcpStdio = true)
+                val global = services.global
+                val initial = global.getSettings()
+                val stdio = McpServerConfiguration.Stdio("never-run-in-cloud", id.value)
+                val configured = initial.copy(mcpServers = mapOf(
+                    "remote" to stdio, "disabled" to stdio.copy(enabled = false),
+                ))
+                assertFailsWith<IllegalArgumentException> { global.compareAndSetSettings(initial, configured) }
+                tokenStore.upsertEnvironment(id, "MCP Workstation", OsPlatform.Linux, "mcp-host", capabilities)
+                val agent = tokenStore.createToken("mcp-agent", TokenRole.EnvironmentAgent, id)
+                assertTrue(global.compareAndSetSettings(initial, configured))
+
+                suspend fun awaitState(expected: McpClientState) {
+                    withTimeout(5.seconds) {
+                        global.getMcpServersFlow().first { states ->
+                            states.any { it.serverName == "remote" && it.connection == expected }
+                        }
+                    }
+                }
+                awaitState(StdioEnvironmentOffline)
+                val (socket, welcome) = connectAgentAndWelcome(httpClient, baseWs, agent.plaintextToken,
+                    EnvironmentControlFrame.AgentHello(
+                        EnvironmentControlProtocolVersion, handle.backendInstanceId, id,
+                        "MCP Workstation", OsPlatform.Linux, "mcp-host", capabilities,
+                    ),
+                )
+                try {
+                    val sync = assertIs<EnvironmentControlFrame.McpStdioConfigSync>(socket.receiveNextNonHeartbeatFrame())
+                    assertEquals(welcome.connectionGeneration, sync.generation)
+                    assertEquals(setOf("remote"), sync.servers.keys)
+                    awaitState(McpClientState.Initializing)
+
+                    val tool = McpCatalogTool("remote", toolName = "echo", inputSchema = ObjectPropertyDefinition())
+                    val state = RemoteStdioMcpState(McpClientState.Healthy, 1, listOf(tool))
+                    val push = EnvironmentControlFrame.McpStdioStatePush(sync.generation, sync.revision, mapOf("remote" to state))
+                    socket.sendControlFrame(push)
+                    awaitState(McpClientState.Healthy)
+                    assertEquals(listOf(tool), global.listMcpTools())
+
+                    coroutineScope {
+                        val arguments = buildJsonObject { put("value", "remote-result") }
+                        val result = CallToolResult(content = emptyList(), structuredContent = arguments)
+                        val call = async { global.callMcpTool("remote", "echo", arguments) }
+                        val frame = assertIs<EnvironmentControlFrame.DispatchCall>(socket.receiveNextNonHeartbeatFrame())
+                        assertEquals(EnvironmentOperation.McpCallTool("remote", "echo", arguments), frame.operation)
+                        socket.sendControlFrame(EnvironmentControlFrame.CallResult(
+                            frame.callId, frame.generation,
+                            EnvironmentCallOutcome.Succeeded(EnvironmentOperationResult.McpCallToolOutput(result)),
+                        ))
+                        assertEquals(result, call.await())
+
+                        val reconnect = async { global.reconnectMcpServer("remote") }
+                        val reconnectFrame = assertIs<EnvironmentControlFrame.DispatchCall>(socket.receiveNextNonHeartbeatFrame())
+                        assertEquals(EnvironmentOperation.McpReconnect("remote"), reconnectFrame.operation)
+                        socket.sendControlFrame(EnvironmentControlFrame.CallResult(
+                            reconnectFrame.callId, reconnectFrame.generation,
+                            EnvironmentCallOutcome.Succeeded(EnvironmentOperationResult.McpReconnectOutput),
+                        ))
+                        reconnect.await()
+                    }
+
+                    val edited = configured.copy(mcpServers = configured.mcpServers + ("remote" to stdio.copy(command = "new-command")))
+                    assertTrue(global.compareAndSetSettings(configured, edited))
+                    val next = assertIs<EnvironmentControlFrame.McpStdioConfigSync>(socket.receiveNextNonHeartbeatFrame())
+                    assertTrue(next.revision > sync.revision)
+                    assertEquals("new-command", next.servers.getValue("remote").command)
+                    socket.sendControlFrame(push)
+                    awaitState(McpClientState.Initializing)
+                    socket.sendControlFrame(push.copy(revision = next.revision))
+                    awaitState(McpClientState.Healthy)
+
+                    assertTrue(global.revokeEnvironment(id))
+                    awaitState(StdioEnvironmentOffline)
+                    assertEquals(listOf(tool), global.listMcpTools())
+                    assertEquals(true, global.callMcpTool("remote", "echo", buildJsonObject {}).isError)
+                    val afterRevoke = edited.copy(mcpServers = edited.mcpServers + ("remote" to stdio.copy(description = "retained")))
+                    assertTrue(global.compareAndSetSettings(edited, afterRevoke))
+                    assertFailsWith<IllegalArgumentException> {
+                        global.compareAndSetSettings(afterRevoke, afterRevoke.copy(mcpServers = afterRevoke.mcpServers + ("new" to stdio)))
+                    }
+                } finally {
+                    runCatching { socket.close() }
+                }
             }
         }
     }

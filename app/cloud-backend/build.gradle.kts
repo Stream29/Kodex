@@ -141,6 +141,7 @@ dependencies {
     implementation(project(":agent-state-contract"))
     implementation(project(":agent-storage-clean-models"))
     implementation(project(":agent-storage-core"))
+    implementation(project(":mcp-backend"))
     implementation(project(":openai-client"))
     implementation(project(":openai-models"))
     implementation(project(":rpc-client"))
@@ -168,6 +169,7 @@ dependencies {
     implementation(libs.kotlinx.rpc.krpc.ktor.server)
     implementation(libs.kotlinx.rpc.krpc.server)
     implementation(libs.kotlinx.rpc.krpc.serialization.json)
+    implementation(libs.kotlinx.schema.json)
     implementation(libs.ktor.http)
     implementation(libs.ktor.serialization.kotlinx.json)
     implementation(libs.ktor.server.auth)
@@ -211,6 +213,7 @@ val cloudE2eEnvNames = listOf(
     "KODEX_TEST_CLOUD_PG_RO_USER",
     "KODEX_TEST_CLOUD_PG_RO_PASSWORD",
     "KODEX_TEST_CLOUD_REDIS_URI",
+    "KODEX_TEST_CLOUD_CLI",
     "KODEX_TEST_PG_HOST",
     "KODEX_TEST_PG_PORT",
     "KODEX_TEST_PG_DB",

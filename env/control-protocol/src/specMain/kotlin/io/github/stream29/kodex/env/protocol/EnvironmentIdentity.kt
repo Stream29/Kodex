@@ -1,5 +1,7 @@
 package io.github.stream29.kodex.env.protocol
 
+import kotlinx.serialization.EncodeDefault
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.Serializable
 import kotlin.jvm.JvmInline
 
@@ -142,6 +144,11 @@ public enum class EnvironmentStatus {
 public data class EnvironmentCapabilities(
     public val maxFrameBytes: Int = DefaultEnvironmentMaxFrameBytes,
     public val maxConcurrentCalls: Int = DefaultEnvironmentMaxConcurrentCalls,
+    /** Whether this agent can host stdio MCP servers. */
+    // Legacy protocol-v2 peers reject unknown keys; advertise only when supported.
+    @OptIn(ExperimentalSerializationApi::class)
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    public val mcpStdio: Boolean = false,
 ) {
     init {
         require(maxFrameBytes > 0) { "maxFrameBytes must be positive: $maxFrameBytes" }

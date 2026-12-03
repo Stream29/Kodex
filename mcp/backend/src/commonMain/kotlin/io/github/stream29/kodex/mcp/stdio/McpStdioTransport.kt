@@ -16,6 +16,7 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.io.Buffer
+import kotlinx.io.files.Path
 import kotlin.concurrent.atomics.AtomicBoolean
 import kotlin.concurrent.atomics.ExperimentalAtomicApi
 import kotlin.time.Duration.Companion.seconds
@@ -40,7 +41,7 @@ internal suspend fun ProcessClient.openMcpStdioTransport(
         ProcessCommand(
             executable = configuration.command,
             arguments = configuration.args,
-            workingDirectory = configuration.workingDirectory,
+            workingDirectory = Path(configuration.workingDirectory.value),
             environment = configuration.environment.mapValues { (_, secret) -> secret.value },
         ),
     )

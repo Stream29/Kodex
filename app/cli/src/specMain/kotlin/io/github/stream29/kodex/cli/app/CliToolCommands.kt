@@ -329,5 +329,6 @@ public class ToolCommand : KodexGroupCommand(
 
 public class ToolListCommand : KodexToolLeafCommand(
     "list",
-    "Print '<command>\\t<summary>' lines for built-in CLI tools and enabled MCP tools.",
+    "Print '<command>\\t<summary>' lines for built-in CLI tools and MCP servers. " +
+        "Use 'kodex <server> --help' to see a server's tools.",
 )

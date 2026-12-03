@@ -144,7 +144,7 @@ private object OrchestrationStubLoginClient : OpenAiLoginClient {
     ): OpenAiLoginResult<OpenAiSubscriptionTokenRefresh> = error("Unused in orchestration test")
 }
 
-private class OrchestrationRpcSession(
+internal class OrchestrationRpcSession(
     val socket: DefaultClientWebSocketSession,
     val transport: WebSocketRpcTransport,
     val global: GlobalRpc,
@@ -299,7 +299,7 @@ private suspend fun withLiveTlsCloudBackend(
     }
 }
 
-private suspend fun openBearerRpcSession(
+internal suspend fun openBearerRpcSession(
     httpClient: HttpClient,
     baseWss: String,
     bearerToken: String,

@@ -22,6 +22,7 @@ public actual fun McpServerDraft.toConfiguration(
             headers = configuration.headers.resolveSecrets(previous?.headers.orEmpty(), "header"),
             oauth = configuration.oauth?.toConfiguration(previous?.oauth, preserveOAuth && previous?.url == url),
             enabled = enabled,
+            description = description,
         )
     }
     is McpServerDraft.Stdio -> {
@@ -30,8 +31,10 @@ public actual fun McpServerDraft.toConfiguration(
         require(command.isNotEmpty()) { "An MCP stdio command must not be blank." }
         McpServerConfiguration.Stdio(
             command = command, args = configuration.args,
+            environmentId = configuration.environmentId,
             environment = configuration.environment.resolveSecrets(previous?.environment.orEmpty(), "environment"),
             workingDirectory = configuration.workingDirectory, enabled = enabled,
+            description = description,
         )
     }
 }

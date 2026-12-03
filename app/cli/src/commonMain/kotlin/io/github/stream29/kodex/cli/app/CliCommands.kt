@@ -115,8 +115,7 @@ internal fun collectToolListLines(
     prefix: String = command.commandName,
 ): List<String> = when (command) {
     is KodexLeafCommand -> if (command.isToolCommand) {
-        val singleLineSummary = command.summary.replace(Regex("[\\r\\n\\t]+"), " ").trim()
-        listOf("$prefix\t$singleLineSummary")
+        listOf(formatToolListLine(prefix, command.summary))
     } else {
         emptyList()
     }
@@ -128,6 +127,9 @@ internal fun collectToolListLines(
         emptyList()
     }
 }
+
+internal fun formatToolListLine(command: String, summary: String): String =
+    "$command\t${summary.replace(Regex("[\\r\\n\\t]+"), " ").trim()}"
 
 private fun parseDynamicBackendUrlOption(raw: String): String =
     try {

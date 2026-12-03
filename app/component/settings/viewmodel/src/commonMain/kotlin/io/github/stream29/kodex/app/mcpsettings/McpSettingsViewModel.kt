@@ -2,9 +2,9 @@ package io.github.stream29.kodex.app.mcpsettings
 
 import io.github.stream29.kodex.app.settings.contract.McpServerSettingsState
 import io.github.stream29.kodex.app.settings.contract.SettingsWriteAdmission
-import io.github.stream29.kodex.mcp.contract.McpImportDecision
-import io.github.stream29.kodex.mcp.contract.McpImportItemKind
-import io.github.stream29.kodex.mcp.contract.McpImportPreview
+import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
+import io.github.stream29.kodex.env.protocol.EnvironmentStatus
+import io.github.stream29.kodex.mcp.contract.McpServerDraft
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -39,8 +39,6 @@ private class DefaultMcpSettingsViewModel(
     override val effects: Flow<McpSettingsEffect> = effectChannel.receiveAsFlow()
     private var editor: McpEditHandle? = null
     private var deletion: McpServerHandle? = null
-    private var imported: McpImportHandle? = null
-    private var importRead: Job? = null
     private val logins = mutableMapOf<String, LoginWork>()
 
     init {
@@ -99,11 +97,17 @@ private class DefaultMcpSettingsViewModel(
             mutable.value = mutable.value.copy(dialog = current.copy(draft = update(current.draft), error = null))
         }
     }
-    override fun save(token: McpDialogToken) {
+    override fun save(token: McpDialogToken, environments: List<EnvironmentDescriptor>) {
         val current = mutable.value.dialog as? McpSettingsDialog.Editing ?: return
         if (!active || current.token !== token) return
         val draft = try {
-            current.draft.validatedDraft()
+            current.draft.validatedDraft().also { draft ->
+                if (draft is McpServerDraft.Stdio) {
+                    require(environments.any {
+                        it.environmentId.value == draft.configuration.environmentId && it.status != EnvironmentStatus.Revoked
+                    }) { "Select an available stdio environment." }
+                }
+            }
         } catch (failure: IllegalArgumentException) {
             mutable.value = mutable.value.copy(dialog = current.copy(error =
                 failure.message ?: "The MCP server configuration is invalid.",
@@ -221,101 +225,13 @@ private class DefaultMcpSettingsViewModel(
     private fun bumpAuthorizationRevision() {
         mutable.value = mutable.value.copy(authorizationRevision = mutable.value.authorizationRevision + 1)
     }
-    override fun importCodex() {
-        if (!active) return
-        clearDialog()
-        val token = McpDialogToken()
-        mutable.value = mutable.value.copy(dialog = McpSettingsDialog.ImportLoading(token))
-        importRead = scope.launch {
-            var handle: McpImportHandle? = null
-            try {
-                handle = dependencies.readImport()
-                if (!active || mutable.value.dialog.tokenOrNull() !== token) return@launch
-                imported = handle
-                val preview = handle.preview
-                mutable.value = mutable.value.copy(dialog = McpSettingsDialog.ImportPreview(
-                    token, preview, preview.defaultDecisions(),
-                ))
-                handle = null // ownership transferred to imported; finally only releases late results.
-            } catch (cancelled: CancellationException) {
-                // An adapter may cancel while the owner remains alive; don't leave eternal Loading.
-                if (active && mutable.value.dialog.tokenOrNull() === token) {
-                    mutable.value = mutable.value.copy(dialog = McpSettingsDialog.Hidden)
-                }
-                throw cancelled
-            } catch (failure: Throwable) {
-                dependencies.reportFailure(failure)
-                if (active && mutable.value.dialog.tokenOrNull() === token) {
-                    mutable.value = mutable.value.copy(dialog = McpSettingsDialog.ImportFailed(token))
-                }
-            } finally {
-                handle?.release()
-            }
-        }
-    }
-    override fun retryImport(token: McpDialogToken) {
-        val current = mutable.value.dialog as? McpSettingsDialog.ImportFailed ?: return
-        if (active && current.token === token) importCodex()
-    }
-    private fun preview(token: McpDialogToken): McpSettingsDialog.ImportPreview? =
-        (mutable.value.dialog as? McpSettingsDialog.ImportPreview)
-            ?.takeIf { active && it.token === token }
-
-    override fun filterImport(token: McpDialogToken, filter: String) {
-        val current = preview(token) ?: return
-        val handle = imported ?: return
-        mutable.value = mutable.value.copy(dialog = current.copy(preview = handle.filter(filter)))
-    }
-    override fun toggleImport(token: McpDialogToken, serverName: String) {
-        val current = preview(token) ?: return
-        val item = current.preview.items.find { it.serverName == serverName && it.selectable } ?: return
-        val previous = current.decisions[serverName] ?: McpImportDecision.Skip
-        val selected = if (previous != McpImportDecision.Skip) McpImportDecision.Skip else when (item.kind) {
-            McpImportItemKind.New -> McpImportDecision.Import
-            McpImportItemKind.Conflict -> McpImportDecision.Replace
-            McpImportItemKind.Unsupported -> return
-        }
-        mutable.value = mutable.value.copy(dialog = current.copy(
-            decisions = current.decisions + (serverName to selected), error = null,
-        ))
-    }
-    override fun selectAllImports(token: McpDialogToken) {
-        val current = preview(token) ?: return
-        val handle = imported ?: return
-        mutable.value = mutable.value.copy(dialog = current.copy(
-            decisions = handle.preview.defaultDecisions(), error = null,
-        ))
-    }
-    override fun clearImports(token: McpDialogToken) {
-        val current = preview(token) ?: return
-        mutable.value = mutable.value.copy(dialog = current.copy(
-            decisions = current.decisions.mapValues { McpImportDecision.Skip }, error = null,
-        ))
-    }
-    override fun applyImport(token: McpDialogToken) {
-        val current = preview(token) ?: return
-        if (current.decisions.values.none { it != McpImportDecision.Skip }) return
-        val admission = safely { imported?.apply(current.decisions.toMap()) }
-            ?: SettingsWriteAdmission.Rejected("The import could not be queued.")
-        if (!active || mutable.value.dialog.tokenOrNull() !== token) return
-        when (admission) {
-            SettingsWriteAdmission.Accepted -> clearDialog()
-            is SettingsWriteAdmission.Rejected ->
-                mutable.value = mutable.value.copy(dialog = current.copy(error = admission.message))
-        }
-    }
     override fun dismiss(token: McpDialogToken) {
         if (active && mutable.value.dialog.tokenOrNull() === token) clearDialog()
     }
     override fun hidePage() { if (active) clearDialog() }
     override fun dismissFailure() { if (active) dependencies.dismissFailure() }
     private fun clearDialog() {
-        // Invalidate token BEFORE cancelling: cancelled or noncooperative old reads cannot reopen UI.
         mutable.value = mutable.value.copy(dialog = McpSettingsDialog.Hidden)
-        importRead?.cancel()
-        importRead = null
-        imported?.release()
-        imported = null
         editor?.release()
         editor = null
         deletion?.release()
@@ -357,15 +273,4 @@ private fun McpSettingsDialog.tokenOrNull(): McpDialogToken? = when (this) {
     is McpSettingsDialog.Details -> token
     is McpSettingsDialog.Editing -> token
     is McpSettingsDialog.Deleting -> token
-    is McpSettingsDialog.ImportLoading -> token
-    is McpSettingsDialog.ImportFailed -> token
-    is McpSettingsDialog.ImportPreview -> token
 }
-
-private fun McpImportPreview.defaultDecisions(): Map<String, McpImportDecision> =
-    items.associate { item -> item.serverName to when {
-        !item.selectable -> McpImportDecision.Skip
-        item.kind == McpImportItemKind.New -> McpImportDecision.Import
-        item.kind == McpImportItemKind.Conflict -> McpImportDecision.Replace
-        else -> McpImportDecision.Skip
-    } }

@@ -20,6 +20,7 @@ kotlin {
         }
         commonMain.dependencies {
             implementation(project(":agent-context-settings"))
+            implementation(project(":mcp-backend"))
             implementation(project(":tool-apply-patch"))
             implementation(project(":tool-read-media-contract"))
             implementation(project(":tool-unified-exec"))

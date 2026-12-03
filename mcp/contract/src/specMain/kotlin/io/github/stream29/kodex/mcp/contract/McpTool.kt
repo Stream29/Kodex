@@ -2,8 +2,12 @@ package io.github.stream29.kodex.mcp.contract
 
 import io.github.stream29.kodex.openai.CallToolResult
 import kotlinx.schema.json.ObjectPropertyDefinition
+import kotlinx.serialization.KSerializer
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.encoding.Encoder
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonEncoder
 import kotlinx.serialization.json.JsonObject
 
 /**
@@ -38,7 +42,7 @@ public interface McpTool {
 
 /**
  * Serializable catalog metadata for a published [McpTool] exposed via
- * `GlobalRpc.listMcpTools()`, `kodex tool list`, `kodex mcp status`, and dynamic
+ * `GlobalRpc.listMcpTools()`, `kodex mcp status`, and dynamic
  * `kodex <server> <tool>` CLI domains.
  */
 @Serializable
@@ -51,7 +55,24 @@ public data class McpCatalogTool(
     public val toolName: String,
     public val description: String = "",
     @SerialName("input_schema")
+    @Serializable(with = McpCatalogSchemaSerializer::class)
     public val inputSchema: ObjectPropertyDefinition,
     @SerialName("output_schema")
+    @Serializable(with = McpCatalogSchemaSerializer::class)
     public val outputSchema: ObjectPropertyDefinition? = null,
 )
+
+private object McpCatalogSchemaSerializer :
+    KSerializer<ObjectPropertyDefinition> by ObjectPropertyDefinition.serializer() {
+    override fun serialize(encoder: Encoder, value: ObjectPropertyDefinition) {
+        val schema = ObjectPropertyDefinition.serializer()
+        if (encoder is JsonEncoder && encoder.json.configuration.explicitNulls) {
+            // The schema decoder uses keyword presence to distinguish nested types. With
+            // encodeDefaults=true, "oneOf":null would turn every typed property into a union.
+            val schemaJson = Json(encoder.json) { explicitNulls = false }
+            encoder.encodeJsonElement(schemaJson.encodeToJsonElement(schema, value))
+        } else {
+            schema.serialize(encoder, value)
+        }
+    }
+}

@@ -10,8 +10,6 @@ import io.github.stream29.kodex.app.hooksettings.HookSettingsDialog
 import io.github.stream29.kodex.app.mcpsettings.McpEditorDraft
 import io.github.stream29.kodex.app.mcpsettings.McpManualAuthorization
 import io.github.stream29.kodex.app.mcpsettings.McpSettingsDialog
-import io.github.stream29.kodex.mcp.contract.McpImportDecision
-import io.github.stream29.kodex.mcp.contract.McpImportPreview
 import io.github.stream29.kodex.app.sessionrename.contract.SessionRenameViewModel
 import io.github.stream29.kodex.app.settings.contract.*
 import io.github.stream29.kodex.app.workingdirectory.contract.WorkingDirectoryViewModel
@@ -21,6 +19,7 @@ import io.github.stream29.kodex.cli.sessionrename.SessionRenamePopup
 import io.github.stream29.kodex.cli.sessionrename.SessionRenamePresentation
 import io.github.stream29.kodex.cli.sessionsettings.SessionChoiceField
 import io.github.stream29.kodex.cli.workingdirectory.WorkingDirectoryPopup
+import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.rpc.models.NotificationHook
 import io.github.stream29.kodex.rpc.models.NotificationHookType
 
@@ -243,9 +242,10 @@ internal fun BoxScope.HookDeleteConfirmationDialog(
 
 internal class MosaicMcpDialogs(private val box: BoxScope) : McpDialogRenderer {
     @Composable override fun Editor(
-        editor: McpSettingsDialog.Editing, onDraftChange: ((McpEditorDraft) -> McpEditorDraft) -> Unit,
+        editor: McpSettingsDialog.Editing, environments: List<EnvironmentDescriptor>,
+        onDraftChange: ((McpEditorDraft) -> McpEditorDraft) -> Unit,
         onDismiss: () -> Unit, onSave: () -> Unit,
-    ) { with(box) { McpServerEditorDialog(editor, onDraftChange, onDismiss, onSave) } }
+    ) { with(box) { McpServerEditorDialog(editor, environments, onDraftChange, onDismiss, onSave) } }
     @Composable override fun Details(
         server: McpServerSettingsState, onDismiss: () -> Unit, onEdit: () -> Unit, onDelete: () -> Unit,
         onSetEnabled: () -> Unit, onLogin: () -> Unit, onCancelLogin: () -> Unit, onLogout: () -> Unit, onReconnect: () -> Unit,
@@ -261,25 +261,16 @@ internal class MosaicMcpDialogs(private val box: BoxScope) : McpDialogRenderer {
     @Composable override fun Deleting(server: McpServerSettingsState, error: String?, onDismiss: () -> Unit, onConfirm: () -> Unit) {
         with(box) { McpDeleteConfirmationDialog(server, onDismiss, onConfirm, error) }
     }
-    @Composable override fun Import(
-        preview: McpImportPreview?, decisions: Map<String, McpImportDecision>,
-        onToggle: (String) -> Unit, onSelectAll: () -> Unit, onClear: () -> Unit, onFilter: (String) -> Unit,
-        onApply: () -> Unit, onDismiss: () -> Unit, error: String?, failed: Boolean, onRetry: () -> Unit,
-    ) {
-        with(box) {
-            McpImportDialog(preview, decisions, onToggle, onSelectAll, onClear, onFilter, onApply, onDismiss, error, failed, onRetry)
-        }
-    }
 }
 
 @Composable
 internal fun BoxScope.McpServerEditorDialog(
-    editor: McpSettingsDialog.Editing, onDraftChange: ((McpEditorDraft) -> McpEditorDraft) -> Unit,
+    editor: McpSettingsDialog.Editing, environments: List<EnvironmentDescriptor>,
+    onDraftChange: ((McpEditorDraft) -> McpEditorDraft) -> Unit,
     onDismiss: () -> Unit, onSave: () -> Unit,
 ) {
-    val transport = rememberTuiDropdownState()
-    val renderer = remember(transport) { MosaicSettingsRenderer(mapOf(McpChoiceField.Transport.name to transport)) }
-    McpEditorContent(editor, renderer, onDraftChange, onDismiss, onSave) { title, dismiss, content ->
+    val renderer = rememberTwoChoiceDropdowns(McpChoiceField.Transport.name, McpChoiceField.TargetEnvironment.name).renderer
+    McpEditorContent(editor, renderer, environments, onDraftChange, onDismiss, onSave) { title, dismiss, content ->
         SettingsModalDialogFrame(title, 84, dismiss, content)
     }
     with(renderer) { Menus() }
@@ -305,33 +296,6 @@ internal fun BoxScope.McpDeleteConfirmationDialog(
 ) {
     McpDeleteContent(server, error, onDismiss, onConfirm) { title, dismiss, content ->
         SettingsModalDialogFrame(title, 56, dismiss, content)
-    }
-}
-
-@Composable
-internal fun BoxScope.McpImportDialog(
-    preview: McpImportPreview?, decisions: Map<String, McpImportDecision>,
-    onToggle: (String) -> Unit, onSelectAll: () -> Unit, onClear: () -> Unit, onFilter: (String) -> Unit,
-    onApply: () -> Unit, onDismiss: () -> Unit, error: String? = null, failed: Boolean = false, onRetry: () -> Unit = {},
-) {
-    val size = LocalTerminalState.current.size
-    val width = (size.columns - 4).coerceIn(1, 76)
-    val height = (size.rows - 4).coerceIn(1, 28)
-    val scroll = remember(preview?.id) { ScrollState() }
-    val renderer = remember { MosaicSettingsRenderer() }
-    McpImportContent(
-        preview, decisions, renderer, onToggle, onSelectAll, onClear, onFilter, onApply, onDismiss, error, failed, onRetry,
-    ) { title, dismiss, body, footer ->
-        TuiDialog(
-            onDismissRequest = dismiss,
-            modifier = Modifier.width(width).height(height).background(SettingsDialogBackground),
-        ) {
-            Column(Modifier.fillMaxWidth().background(SettingsDialogBackground)) {
-                SettingsDialogHeader(title)
-                Column(Modifier.fillMaxWidth().weight(1f).verticalScroll(scroll)) { body() }
-                footer()
-            }
-        }
     }
 }
 

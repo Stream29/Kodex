@@ -468,6 +468,13 @@ public class PostgresDeviceTokenStore(
         return rawRow?.let(::decodePersistedEnvironment)
     }
 
+    internal suspend fun isMcpStdioEnvironmentAvailable(value: String): Boolean {
+        val id = runCatching { EnvironmentId(value) }.getOrElse { return false }
+        return kotlinx.coroutines.withContext(ioDispatcher) {
+            getEnvironment(id)?.let { it.revokedAt == null } == true
+        }
+    }
+
     public fun revokeEnvironment(environmentId: EnvironmentId): Boolean {
         val now = clock.now()
         return database.transaction {

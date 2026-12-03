@@ -38,7 +38,39 @@ import kotlin.random.Random
 import kotlin.test.*
 
 val backendGlobalStateTest by testSuite(testConfig = TestConfig.testScope(isEnabled = false)) {
-    test("complete snapshot preserves secrets and a same-value import never writes") {
+    test("stdio environment admission checks only added or rebound settings entries") {
+        val checked = mutableListOf<String>()
+        val allowed = mutableSetOf("old", "new")
+        withGlobalFixture(isStdioEnvironmentAvailable = { id -> checked += id; id in allowed }) { global, _, fs, _ ->
+            val initial = global.settings.value
+            val old = McpServerConfiguration.Stdio("never-run", "old", enabled = false)
+            val added = initial.copy(mcpServers = initial.mcpServers + ("stdio" to old))
+            assertTrue(global.compareAndSetSettings(initial, added))
+            assertEquals(listOf("old"), checked)
+            allowed.remove("old") // The environment was subsequently revoked.
+
+            val edited = added.copy(mcpServers = added.mcpServers + ("stdio" to old.copy(
+                command = "edited-command", enabled = true, description = "Other settings may still change",
+            )))
+            assertTrue(global.compareAndSetSettings(added, edited))
+            assertEquals(listOf("old"), checked)
+            val invalid = edited.copy(mcpServers = edited.mcpServers + ("stdio" to old.copy(environmentId = "unknown")))
+            assertFalse(global.compareAndSetSettings(added, invalid))
+            assertEquals(listOf("old"), checked)
+            val beforeReject = fs.moves
+            assertFailsWith<IllegalArgumentException> { global.compareAndSetSettings(edited, invalid) }
+            val renamed = edited.copy(mcpServers = edited.mcpServers - "stdio" + ("renamed" to old))
+            assertFailsWith<IllegalArgumentException> { global.compareAndSetSettings(edited, renamed) }
+            assertEquals(beforeReject, fs.moves)
+            assertEquals(edited, global.settings.value)
+
+            val rebound = edited.copy(mcpServers = edited.mcpServers + ("stdio" to old.copy(environmentId = "new")))
+            assertTrue(global.compareAndSetSettings(edited, rebound))
+            assertEquals(listOf("old", "unknown", "old", "new"), checked)
+        }
+    }
+
+    test("complete snapshot preserves secrets and a same-value CAS never writes") {
         withGlobalFixture { global, _, fs, _ ->
             val initial = global.settings.value
             assertTrue(global.compareAndSetSettings(initial, initial))
@@ -80,14 +112,14 @@ val backendGlobalStateTest by testSuite(testConfig = TestConfig.testScope(isEnab
             val initial = global.settings.value
             assertFailsWith<IllegalArgumentException> {
                 global.compareAndSetSettings(initial, initial.copy(mcpServers = mapOf(
-                    " " to McpServerConfiguration.Stdio("never-run", enabled = false),
+                    " " to McpServerConfiguration.Stdio("never-run", "dev", enabled = false),
                 )))
             }
             assertEquals(0, fs.moves)
             assertEquals(initial, global.settings.value)
             // A stale proposal is rejected by comparison, not validated against a different snapshot.
             assertFalse(global.compareAndSetSettings(initial.copy(mcpServers = emptyMap()),
-                initial.copy(mcpServers = mapOf("" to McpServerConfiguration.Stdio("never-run")))))
+                initial.copy(mcpServers = mapOf("" to McpServerConfiguration.Stdio("never-run", "dev")))))
         }
     }
     test("rename requires OAuth reset while nonidentity edits preserve complete credentials") {
@@ -172,36 +204,6 @@ val backendGlobalStateTest by testSuite(testConfig = TestConfig.testScope(isEnab
             assertEquals(Path(root, "codex"), context.codexHome)
         }
     }
-    test("explicit Codex read distinguishes absent configuration and malformed TOML") {
-        withGlobalFixture { global, _, _, root ->
-            assertEquals(emptyList(), global.getCodexMcpSettings())
-            val home = Path(root, "codex")
-            SystemCoroutineFileSystem.createDirectories(home)
-            SystemCoroutineFileSystem.writeString(Path(home, "config.toml"), "[invalid\n")
-            assertFails { global.getCodexMcpSettings() }
-        }
-    }
-    test("Codex import is sorted and contains declarations but no initialized OAuth") {
-        withGlobalFixture { global, _, _, root ->
-            val home = Path(root, "codex")
-            SystemCoroutineFileSystem.createDirectories(home)
-            SystemCoroutineFileSystem.writeString(Path(home, "config.toml"), """
-                [mcp_servers.zeta]
-                command = "never-run"
-                [mcp_servers.alpha]
-                url = "https://example.test/mcp"
-                scopes = ["read"]
-                [mcp_servers.alpha.http_headers]
-                Authorization = "import-secret"
-            """.trimIndent())
-            val result = global.getCodexMcpSettings()
-            assertEquals(listOf("alpha", "zeta"), result.map { it.serverName })
-            val config = assertIs<McpServerConfiguration.StreamableHttp>(
-                assertIs<McpCodexImportCandidate.Supported>(result.first()).configuration)
-            assertIs<McpOAuthConfiguration.Uninitialized>(config.oauth)
-            assertEquals(McpSecret("import-secret"), config.headers["Authorization"])
-        }
-    }
     test("model bootstrap preserves source order under the backend owner") {
         val expected = listOf("z-model", "a-model").map { ModelInfo(OpenAiModelId(it), it) }
         val client = mockOpenAiClient { listModels { OpenAiResult.Success(ModelsResponse(expected)) } }
@@ -263,6 +265,7 @@ val backendGlobalStateTest by testSuite(testConfig = TestConfig.testScope(isEnab
 
 private suspend fun withGlobalFixture(
     client: OpenAiClient = mockOpenAiClient { listModels { awaitCancellation() } },
+    isStdioEnvironmentAvailable: (suspend (String) -> Boolean)? = null,
     block: suspend (BackendGlobalState, GlobalTestMcpService, GlobalTestFileSystem, Path) -> Unit,
 ) {
     val root = Path(SystemTemporaryDirectory, "kodex-rpc-global-${Random.nextLong()}")
@@ -275,6 +278,7 @@ private suspend fun withGlobalFixture(
             InMemoryOpenAiAuthStore(OpenAiSubscriptionAuthState("test-token")),
             loginPreparer = { error("No browser login in this fixture.") },
             serviceFactory = { _, _ -> service },
+            isStdioEnvironmentAvailable = isStdioEnvironmentAvailable,
         ) { global -> block(global, service, fs, root) }
         assertTrue(service.closed)
     } finally {

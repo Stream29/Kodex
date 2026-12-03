@@ -641,7 +641,6 @@ private class RootMcpPorts : McpSettingsDependencies {
     }
     override fun captureEditor(serverName: String?): McpEditHandle? = error("No editor expected")
     override fun captureServer(serverName: String): McpServerHandle? = error("No mutation expected")
-    override suspend fun readImport(): McpImportHandle = error("No import expected")
     override suspend fun reconnect(serverName: String) = error("No reconnect expected")
     override suspend fun logout(serverName: String) = error("No logout expected")
     override fun reportFailure(failure: Throwable) { operationFailure.value = true }

@@ -7,7 +7,7 @@ import io.github.stream29.kodex.mcp.contract.McpServerDraft
 import io.github.stream29.kodex.mcp.contract.McpStdioDraft
 import io.github.stream29.kodex.mcp.contract.McpStreamableHttpDraft
 import io.github.stream29.kodex.mcp.contract.McpTransportKind
-import kotlinx.io.files.Path
+import io.github.stream29.kodex.mcp.contract.PlatformPath
 
 /** Baseline renderer parsers moved intact to the business owner; no secret resolution occurs here. */
 internal fun McpEditorDraft.validatedDraft(): McpServerDraft {
@@ -22,6 +22,7 @@ internal fun McpEditorDraft.validatedDraft(): McpServerDraft {
         McpTransportKind.StreamableHttp -> McpServerDraft.StreamableHttp(
             serverName = serverName,
             enabled = enabled,
+            description = description,
             configuration = McpStreamableHttpDraft(
                 url = endpointValue,
                 headers = parseSecretEntries(headers),
@@ -43,11 +44,15 @@ internal fun McpEditorDraft.validatedDraft(): McpServerDraft {
         McpTransportKind.Stdio -> McpServerDraft.Stdio(
             serverName = serverName,
             enabled = enabled,
+            description = description,
             configuration = McpStdioDraft(
                 command = endpointValue,
                 args = parseArguments(arguments),
                 environment = parseSecretEntries(environment),
-                workingDirectory = Path(workingDirectory.trim().ifEmpty { "." }),
+                workingDirectory = PlatformPath(workingDirectory),
+                environmentId = requireNotNull(stdioEnvironmentId?.takeUnless { it.isBlank() }) {
+                    "A stdio environment is required."
+                },
             ),
         )
     }
@@ -65,7 +70,9 @@ internal fun McpServerDraft?.editorFields(): McpEditorDraft {
         arguments = stdio?.args?.formatArguments().orEmpty(),
         headers = http?.headers?.formatSecrets().orEmpty(),
         environment = stdio?.environment?.formatSecrets().orEmpty(),
-        workingDirectory = stdio?.workingDirectory?.toString() ?: ".",
+        workingDirectory = stdio?.workingDirectory?.value ?: ".",
+        stdioEnvironmentId = stdio?.environmentId,
+        description = description,
         oauthEnabled = oauth != null,
         oauthClientId = oauth?.clientId.orEmpty(),
         oauthClientSecret = oauth?.clientSecret?.editorText().orEmpty(),
