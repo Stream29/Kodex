@@ -22,8 +22,16 @@ import kotlinx.coroutines.DisposableHandle
 import kotlinx.io.IOException
 import kotlinx.io.readByteArray
 import libcurl.*
+import platform.posix.POLLERR
+import platform.posix.POLLHUP
+import platform.posix.POLLOUT
 import platform.posix.getenv
+import platform.posix.poll
+import platform.posix.pollfd
 import platform.posix.size_tVar
+import platform.posix.usleep
+import kotlin.time.Duration.Companion.seconds
+import kotlin.time.TimeSource
 
 // Local to Curl release. Identity traversal is bounded even for a supplied
 // exception graph that already contains a cycle.
@@ -401,28 +409,63 @@ internal class KodexCurlMultiApiHandler(
         data: ByteArray,
     ) = memScoped {
         var offset = 0
+        var startedFragment = false
         val sent = alloc<size_tVar>()
+        val deadline = TimeSource.Monotonic.markNow() + WebSocketSendTimeout
         data.usePinned { pinned ->
             while (true) {
-                val bufferStart = if (data.isNotEmpty()) pinned.addressOf(offset) else null
-                val remaining = if (data.isNotEmpty()) data.size - offset else 0
+                val remaining = data.size - offset
+                val bufferStart = if (remaining > 0) pinned.addressOf(offset) else null
+                val sendFlags = when {
+                    data.isEmpty() -> flags
+                    startedFragment -> CURLWS_OFFSET
+                    else -> flags or CURLWS_OFFSET
+                }
+                val fragSize = if (startedFragment || data.isEmpty()) 0L else data.size.toLong()
                 val status = curl_ws_send(
                     curl = easyHandle,
                     buffer_arg = bufferStart,
                     buflen = remaining.convert(),
                     sent = sent.ptr,
-                    fragsize = 0,
-                    flags = flags.convert(),
+                    fragsize = fragSize.convert(),
+                    flags = sendFlags.convert(),
                 )
                 when (status) {
                     CURLE_OK -> {
-                        offset += sent.value.toInt()
-                        if (data.isEmpty() || offset == data.size) break
+                        val written = sent.value.toInt()
+                        if (written > 0) startedFragment = true
+                        offset += written
+                        if (data.isEmpty() || offset >= data.size) break
+                    }
+
+                    CURLE_AGAIN -> {
+                        if (deadline.hasPassedNow()) {
+                            throw SocketTimeoutException("Timed out waiting for WebSocket socket to become writable")
+                        }
+                        waitForWebSocketWritable(easyHandle)
                     }
 
                     else -> status.verify()
                 }
             }
+        }
+    }
+
+    private fun waitForWebSocketWritable(easyHandle: EasyHandle) = memScoped {
+        val sockfd = alloc<curl_socket_tVar>()
+        val infoStatus = curl_easy_getinfo(easyHandle, CURLINFO_ACTIVESOCKET, sockfd.ptr)
+        val fd = sockfd.value
+        if (infoStatus == CURLE_OK && fd >= 0) {
+            val pfd = alloc<pollfd>()
+            pfd.fd = fd
+            pfd.events = POLLOUT.toShort()
+            pfd.revents = 0
+            poll(pfd.ptr, 1.convert(), 50)
+            if ((pfd.revents.toInt() and (POLLERR or POLLHUP)) != 0) {
+                throw IOException("WebSocket socket closed while waiting to send")
+            }
+        } else {
+            usleep(5_000u)
         }
     }
 
@@ -683,6 +726,7 @@ internal class KodexCurlMultiApiHandler(
 
     private companion object {
         private const val DefaultPollTimeoutMs: Int = 100
+        private val WebSocketSendTimeout = 15.seconds
         val pollTimeout: Int by lazy {
             getenv("KTOR_CURL_POLL_TIMEOUT")?.toKString()?.toInt() ?: DefaultPollTimeoutMs
         }

@@ -54,8 +54,17 @@ internal class KodexCurlWebSocketSession(
     init {
         socketJob.invokeOnCompletion { close(it) }
         launch(CoroutineName("kodex-curl-ws-outgoing")) {
-            while (!closed.value) {
-                sendNextFrame(outgoingChannel.receive())
+            try {
+                while (!closed.value) {
+                    sendNextFrame(outgoingChannel.receive())
+                }
+            } catch (cause: Throwable) {
+                close(cause)
+                socketJob.completeExceptionally(cause)
+                if (cause !is CancellationException) {
+                    // Already propagated to socketJob / incoming; avoid leaking unhandled exception
+                    // out of the session scope without closing the peer.
+                }
             }
         }
     }
