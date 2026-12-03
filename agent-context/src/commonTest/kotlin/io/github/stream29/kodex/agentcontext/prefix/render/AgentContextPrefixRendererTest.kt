@@ -72,7 +72,7 @@ val agentContextPrefixRendererTest by testSuite {
         )
     }
 
-    test("both question modes distinguish child delegation, independent work, and rejected delegation") {
+    test("both question modes distinguish delegation and explain how to archive temporary Sessions") {
         for (mode in listOf(RequestUserInputMode.AskUser, RequestUserInputMode.NoQuestion)) {
             val instructions = contextPrefix(requestUserInputMode = mode).render()
                 .filterIsInstance<ResponseItem.Message>()
@@ -90,6 +90,17 @@ val agentContextPrefixRendererTest by testSuite {
                     "the user requests a separate line of work.",
                 message = mode.toString(),
             )
+            assertContains(
+                instructions.lineSequence().single { it.startsWith("- `kodex session spawn ") },
+                "If you created a temporary Session, archive it after accepting its result.",
+                message = mode.toString(),
+            )
+            assertContains(
+                instructions,
+                "`kodex session (rename | archive | unarchive | delete) --agent <root_agent_id>`",
+                message = mode.toString(),
+            )
+            assertFalse(instructions.contains("--session"), message = mode.toString())
             assertContains(
                 instructions,
                 "If child creation is unavailable or rejected, report the blocker; do not fall back to `kodex session spawn`.",

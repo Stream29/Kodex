@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.cli.app
 
+import com.github.ajalt.clikt.core.Context
 import com.github.ajalt.clikt.core.ParameterHolder
 import com.github.ajalt.clikt.core.UsageError
 import com.github.ajalt.clikt.parameters.arguments.argument
@@ -86,6 +87,10 @@ public class AgentSpawnCommand : SessionAgentOperation("spawn", "Delegate one ta
 }
 
 public class SessionSpawnCommand : SessionAgentOperation("spawn", "Create an independent Session, optionally submitting its first message.") {
+    override fun help(context: Context): String =
+        super.help(context) + "\n\nFor a temporary task, keep the returned `root_agent_id`. " +
+            "After accepting the result, archive the Session with `kodex session archive --agent <root_agent_id>`."
+
     public val cwd: String? by option("--cwd", metavar = "DIR", help = "Initial directory on the selected daemon. Defaults to the inherited directory or daemon home.")
     public val envId: String? by option("--env-id", metavar = "ENV_ID", help = "Online daemon ID. Defaults to the calling Agent's environment or the only online daemon.")
     public val model: OpenAiModelId? by option("--model", metavar = "MODEL", help = "Override the initial model.")
@@ -147,7 +152,9 @@ public class SessionRenameCommand : ExplicitSessionOperation("rename", "Update o
         .convert { it.trim().also { name -> require(name.isNotEmpty()) { "Session title must not be blank." } } }.required()
 }
 
-public class SessionArchiveCommand : ExplicitSessionOperation("archive", "Archive the Session without stopping it.")
+public class SessionArchiveCommand : ExplicitSessionOperation(
+    "archive", "Archive the Session while preserving its history. Any running turn continues.",
+)
 
 public class SessionUnarchiveCommand : ExplicitSessionOperation("unarchive", "Remove the Session's archived flag.")
 
