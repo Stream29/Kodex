@@ -23,7 +23,7 @@ private val fetchOwner = Mutex()
 private suspend fun withCloudFetch(mode: String, block: suspend (JsAny) -> Unit) {
     withContext(Dispatchers.Default.limitedParallelism(1)) {
         fetchOwner.withLock {
-            val state = interceptCloudFetch(mode)
+            val state = interceptCloudFetch(mode, BackendBusinessProtocol)
             try {
                 block(state)
             } finally {
@@ -39,7 +39,7 @@ internal val cloudBrowserTransportTest by testSuite {
             val status = fetchCloudSession(CloudTestOrigin)
             assertTrue(status.authenticated)
             assertEquals(BackendBusinessProtocol, status.businessProtocol)
-            assertEquals("/workspace", status.workingDirectory)
+            assertNull(status.backendUrl)
             assertEquals("my-laptop", status.tokenLabel)
             assertEquals(1, cloudFetchCalls(state))
             assertTrue(cloudFetchClean(state))
@@ -48,14 +48,12 @@ internal val cloudBrowserTransportTest by testSuite {
             val status = fetchCloudSession(CloudTestOrigin)
             assertFalse(status.authenticated)
             assertEquals(BackendBusinessProtocol, status.businessProtocol)
-            assertNull(status.workingDirectory)
             assertEquals(1, cloudFetchCalls(state))
         }
         withCloudFetch("session-unauth-401") { state ->
             val status = fetchCloudSession(CloudTestOrigin)
             assertFalse(status.authenticated)
             assertEquals(BackendBusinessProtocol, status.businessProtocol)
-            assertNull(status.workingDirectory)
             assertEquals(1, cloudFetchCalls(state))
         }
     }
@@ -67,7 +65,6 @@ internal val cloudBrowserTransportTest by testSuite {
             val status = loginCloudSession(CloudTestOrigin, "device-token-123")
             assertTrue(status.authenticated)
             assertEquals(BackendBusinessProtocol, status.businessProtocol)
-            assertEquals("/workspace", status.workingDirectory)
             assertEquals("my-laptop", status.tokenLabel)
             assertEquals(1, cloudFetchCalls(state))
             assertTrue(cloudFetchClean(state))
@@ -110,9 +107,22 @@ internal val cloudBrowserTransportTest by testSuite {
             assertEquals(1, cloudFetchCalls(state))
         }
     }
+
+    test("desktop relay errors retain host-managed auth and the host's banner message") {
+        for (code in listOf(401, 426)) {
+            withCloudFetch("host-$code") { state ->
+                val failure = assertFailsWith<CloudSessionException> {
+                    withCloudBrowserClient(CloudTestOrigin) { _, _ -> fail("Should not enter block") }
+                }
+                assertTrue(failure.hostManagedAuth)
+                assertEquals("Desktop relay rejected the session (HTTP $code).", failure.message)
+                assertEquals(1, cloudFetchCalls(state))
+            }
+        }
+    }
 }
 
-@JsFun("""(mode) => {
+@JsFun("""(mode, businessProtocol) => {
     const original = globalThis.fetch;
     const prefix = 'https://cloud.kodex.test';
     const state = {calls: 0, clean: true};
@@ -125,8 +135,7 @@ internal val cloudBrowserTransportTest by testSuite {
             state.clean &&= url === prefix + '/api/v1/auth/session' && method === 'GET' && init.redirect === 'manual';
             return new Response(JSON.stringify({
                 authenticated: true,
-                business_protocol: '0.8.0',
-                working_directory: '/workspace',
+                business_protocol: businessProtocol,
                 token_label: 'my-laptop'
             }), {status: 200, headers: {'Content-Type': 'application/json'}});
         }
@@ -134,7 +143,7 @@ internal val cloudBrowserTransportTest by testSuite {
             state.clean &&= url === prefix + '/api/v1/auth/session' && method === 'GET';
             return new Response(JSON.stringify({
                 authenticated: false,
-                business_protocol: '0.8.0'
+                business_protocol: businessProtocol
             }), {status: 200, headers: {'Content-Type': 'application/json'}});
         }
         if (mode === 'session-unauth-401') {
@@ -144,10 +153,15 @@ internal val cloudBrowserTransportTest by testSuite {
         if (mode === 'session-protocol-mismatch') {
             return new Response(JSON.stringify({
                 authenticated: true,
-                business_protocol: '0.7.9',
-                working_directory: '/workspace',
+                business_protocol: '0.10.0',
                 token_label: 'my-laptop'
             }), {status: 200});
+        }
+        if (mode.startsWith('host-')) {
+            const status = Number(mode.slice(5));
+            return new Response(JSON.stringify({
+                hostManagedAuth: true, error: 'Desktop relay rejected the session (HTTP ' + status + ').'
+            }), {status});
         }
         if (mode === 'login-ok') {
             const body = JSON.parse(await new Response(init.body).text());
@@ -159,8 +173,7 @@ internal val cloudBrowserTransportTest by testSuite {
                 && Object.keys(body).length === 1;
             return new Response(JSON.stringify({
                 authenticated: true,
-                business_protocol: '0.8.0',
-                working_directory: '/workspace',
+                business_protocol: businessProtocol,
                 token_label: 'my-laptop'
             }), {status: 200, headers: {'Content-Type': 'application/json'}});
         }
@@ -183,7 +196,7 @@ internal val cloudBrowserTransportTest by testSuite {
     globalThis.fetch = replacement;
     return state;
 }""")
-private external fun interceptCloudFetch(mode: String): JsAny
+private external fun interceptCloudFetch(mode: String, businessProtocol: String): JsAny
 
 @JsFun("(state) => state.calls")
 private external fun cloudFetchCalls(state: JsAny): Int

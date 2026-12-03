@@ -50,7 +50,11 @@ import io.github.stream29.kodex.tool.applypatch.ApplyPatchToolClient
 import io.github.stream29.kodex.tool.contract.Tool
 import io.github.stream29.kodex.tool.plan.PlanTools
 import io.github.stream29.kodex.tool.plan.updatePlanTool
-import io.github.stream29.kodex.tool.unifiedexec.UnifiedExecToolClient
+import io.github.stream29.kodex.tool.unifiedexec.ExecCommandArguments
+import io.github.stream29.kodex.tool.unifiedexec.UnifiedExecClient
+import io.github.stream29.kodex.tool.unifiedexec.UnifiedExecOutput
+import io.github.stream29.kodex.tool.unifiedexec.UnifiedExecProcessSession
+import io.github.stream29.kodex.tool.unifiedexec.UnifiedExecToolException
 import io.github.stream29.kodex.tool.unifiedexec.UnifiedExecTools
 import io.github.stream29.kodex.utils.coroutines.cancelAndJoin
 import io.github.stream29.kodex.utils.coroutines.supervisorChildScope
@@ -58,11 +62,9 @@ import io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSys
 import io.github.stream29.kodex.utils.logging.agent
 import io.github.stream29.kodex.utils.logging.global
 import io.github.stream29.kodex.utils.logging.session
-import io.github.stream29.kodex.utils.shellclient.Shell
-import io.github.stream29.kodex.utils.shellclient.ShellSettings
-import io.github.stream29.kodex.utils.shellclient.ShellType
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.job
 import kotlinx.io.files.Path
@@ -555,7 +557,7 @@ val kodexToolRuntimeTest by testSuite {
         test("exec command and failed exec command persist independent completions") {
             val execCall = ResponseItem.FunctionCall(
                 name = "exec_command",
-                arguments = "{\"cmd\":\"sleep 1\",\"name\":\"Exercise background wait\",\"yield_time_ms\":250}",
+                arguments = "{\"cmd\":\"daemon fixture command\",\"name\":\"Exercise command completion\",\"yield_time_ms\":250}",
                 callId = "call_exec",
             )
             val failedExecCall = ResponseItem.FunctionCall(
@@ -697,14 +699,7 @@ private class ToolRuntimeTestContext(
                 ),
             )
             add(updatePlanTool())
-            add(
-                UnifiedExecTools.createTool(
-                    UnifiedExecToolClient(
-                        settingsProvider = { TestShellSettings() },
-                        workingDirectoryProvider = { Path(storage.getSettingsAt(storage.latestIndex()).cwd) },
-                    ),
-                ),
-            )
+            add(UnifiedExecTools.createTool(TestDaemonExecClient))
             addAll(extraTools)
         }
         coroutineContext.job.invokeOnCompletion {
@@ -737,9 +732,16 @@ private class RequestOnlyRuntime(
     }
 }
 
-private data class TestShellSettings(
-    override val shell: Shell = Shell(ShellType.Sh, Path("/bin/sh")),
-) : ShellSettings
+private object TestDaemonExecClient : UnifiedExecClient {
+    override val activeSessions = MutableStateFlow<Map<Int, UnifiedExecProcessSession>>(emptyMap())
+
+    override suspend fun execCommand(arguments: ExecCommandArguments): UnifiedExecOutput {
+        if (arguments.command.isBlank()) throw UnifiedExecToolException("Process command must not be blank.")
+        return UnifiedExecOutput("test-chunk", 0.0, exitCode = 0, originalTokenCount = 2, output = "daemon output")
+    }
+
+    override fun close(): Unit = Unit
+}
 
 private class RuntimeTestTool(
     name: String,

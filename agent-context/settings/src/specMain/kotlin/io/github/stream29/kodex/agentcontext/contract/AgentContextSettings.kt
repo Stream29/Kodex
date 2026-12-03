@@ -47,12 +47,6 @@ public data class AgentContextCustomSource(
     }
 }
 
-/** One request's deduplicated global and project context roots. */
-public data class AgentContextSourcePlan(
-    public val globalRoots: List<Path>,
-    public val projectRoots: List<Path>,
-)
-
 /**
  * Context document (`AGENTS.md`, `AGENTS.override.md`, or `SKILL.md`) fetched from a bound remote
  * execution environment instead of the local host filesystem.
@@ -64,3 +58,13 @@ public data class RemoteContextDocument(
     public val kind: String,
     public val content: String,
 )
+
+/** Result of a fresh daemon context scan. Invalid paths and scan limits remain errors. */
+public sealed interface RemoteContextScan {
+    public data class Available(public val documents: List<RemoteContextDocument>) : RemoteContextScan
+
+    public data class Offline(
+        public val boundEnvironmentId: String,
+        public val onlineEnvironmentIds: List<String>,
+    ) : RemoteContextScan
+}

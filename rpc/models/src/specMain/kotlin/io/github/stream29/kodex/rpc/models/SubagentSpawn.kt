@@ -46,6 +46,9 @@ public enum class SubagentSpawnRejection {
     InvalidDirectory,
     InvalidConfiguration,
     InvalidMessage,
+    UnknownEnvironment,
+    EnvironmentOffline,
+    EnvironmentRevoked,
 }
 
 @Serializable

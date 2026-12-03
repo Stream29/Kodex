@@ -9,6 +9,10 @@ import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.client.contract.OpenAiClient
 import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
 import io.github.stream29.kodex.openai.modelcatalog.OpenAiModelCatalogStore
+import io.github.stream29.kodex.tool.unifiedexec.ExecCommandArguments
+import io.github.stream29.kodex.tool.unifiedexec.UnifiedExecClient
+import io.github.stream29.kodex.tool.unifiedexec.UnifiedExecOutput
+import io.github.stream29.kodex.tool.unifiedexec.UnifiedExecProcessSession
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlin.time.Clock
@@ -18,6 +22,7 @@ public fun testKodexAgentDependencies(
     client: OpenAiClient = mockOpenAiClient(),
     clock: Clock = Clock.System,
     turnStore: TurnStore = InMemoryTurnStore(),
+    execClient: UnifiedExecClient? = null,
 ): KodexAgentDependencies {
     val model = ModelInfo(
         slug = OpenAiModelId(TestModel),
@@ -32,7 +37,35 @@ public fun testKodexAgentDependencies(
         shellSettings = TestAgentContextSettings,
         clock = clock,
         turnStore = turnStore,
+        toolSetFactory = execClient?.let { fake -> { _, _, _, _ -> emptyList<io.github.stream29.kodex.tool.contract.Tool>() to fake } },
+    ).withTestToolSet()
+}
+
+public const val TestDaemonId: String = "test-daemon"
+
+/** Supplies an inert tool set unless the test injects its own tools. Never starts a process. */
+public fun KodexAgentDependencies.withTestToolSet(): KodexAgentDependencies {
+    if (toolSetFactory != null) return this
+    return KodexAgentDependencies(
+        client = client,
+        modelCatalog = modelCatalog,
+        contextSettings = contextSettings,
+        shellSettings = shellSettings,
+        clock = clock,
+        turnStore = turnStore,
+        remoteContextProvider = remoteContextProvider,
+        additionalToolSpecs = additionalToolSpecs,
+        toolSetFactory = { _, _, _, _ -> emptyList<io.github.stream29.kodex.tool.contract.Tool>() to TestExecClient },
     )
+}
+
+private object TestExecClient : UnifiedExecClient {
+    override val activeSessions: StateFlow<Map<Int, UnifiedExecProcessSession>> = MutableStateFlow(emptyMap())
+
+    override suspend fun execCommand(arguments: ExecCommandArguments): UnifiedExecOutput =
+        error("This test did not configure daemon command execution.")
+
+    override fun close(): Unit = Unit
 }
 
 private class TestModelCatalogStore(

@@ -8,13 +8,18 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionCatalogEntry
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupPage
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupSummary
-import io.github.stream29.kodex.env.protocol.BuiltInLocalEnvironmentIdValue
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.rpc.models.SessionSpawnRequest
 import io.github.stream29.kodex.rpc.models.SessionSpawnResult
 import io.github.stream29.kodex.rpc.models.AgentSqlQueryResult
 import io.github.stream29.kodex.rpc.models.AgentSqlSchemaResult
+import io.github.stream29.kodex.rpc.models.AccessDeviceToken
+import io.github.stream29.kodex.rpc.models.AccessPasskey
+import io.github.stream29.kodex.rpc.models.AccessPasswordChangeResult
+import io.github.stream29.kodex.rpc.models.ChangeAccessPassword
+import io.github.stream29.kodex.rpc.models.CreateAccessDeviceToken
+import io.github.stream29.kodex.rpc.models.IssuedAccessDeviceToken
 import io.github.stream29.kodex.app.settings.contract.SettingsAccountUsageState
 import io.github.stream29.kodex.app.settings.contract.SettingsAuthenticationState
 import io.github.stream29.kodex.cli.settings.KodexAuthSource
@@ -52,6 +57,24 @@ import kotlin.time.Instant
  */
 @Rpc
 public interface GlobalRpc {
+    /** Operator-only cloud access management. Lists never contain plaintext credentials or hashes. */
+    public suspend fun listDeviceTokens(): List<AccessDeviceToken>
+
+    /** Returns the bearer token once. A transport failure does not prove creation failed. */
+    public suspend fun createDeviceToken(request: CreateAccessDeviceToken): IssuedAccessDeviceToken
+
+    /** Revokes only the specified device credential and connections using it. */
+    public suspend fun revokeDeviceToken(id: String): Boolean
+
+    public suspend fun listPasskeys(): List<AccessPasskey>
+    public suspend fun deletePasskey(id: String): Boolean
+
+    /** A successful password change invalidates all browser sessions, possibly including this caller. */
+    public suspend fun changeAccessPassword(request: ChangeAccessPassword): AccessPasswordChangeResult
+
+    /** Browser cookies are invalidated; independently issued device credentials are not revoked. */
+    public suspend fun logoutAllBrowserSessions()
+
     /**
      * Resolves and validates a directory without listing children. Safe operational failures are
      * result values; cancellation/transport failure still propagate. Does not write or retain a
@@ -289,28 +312,25 @@ public interface GlobalRpc {
     public suspend fun getSessionCatalog(includeArchived: Boolean): List<SessionCatalogEntry>
 
     /**
-     * Reads the current environment inventory snapshot, always led by the Cloud Backend's own
-     * built-in `"local"` environment (`EnvironmentId("local")`, `Online`, non-revocable) followed
-     * by all registered `kodex daemon` environments.
+     * Reads the current inventory of registered `kodex daemon` environments. It may be empty.
      */
     public suspend fun getEnvironments(): List<EnvironmentDescriptor>
 
     /**
      * Emits the current environment inventory snapshot when collection begins, followed by live
-     * updates as daemon environments connect, disconnect, heartbeat, or are revoked. Built-in
-     * `"local"` is always the leading entry.
+     * updates as daemon environments connect, disconnect, heartbeat, or are revoked.
      */
     public fun getEnvironmentsFlow(): Flow<List<EnvironmentDescriptor>>
 
     /**
      * Revokes registered daemon environment [environmentId], disconnecting any live socket and
-     * preventing reconnection. Built-in `"local"` can never be revoked and cleanly returns `false`.
+     * preventing reconnection. Returns false when there is nothing to revoke.
      */
     public suspend fun revokeEnvironment(environmentId: EnvironmentId): Boolean
 
     /**
-     * Returns the bound `environmentId` (e.g. `"local"` or `"macbook"`) of root Session
-     * [rootAgentId], throwing `SessionNotFound` if [rootAgentId] is absent or is a child subagent.
+     * Returns the bound daemon ID for [rootAgentId], including when passed a child Agent ID.
+     * Throws `SessionNotFound` if no session binding exists.
      */
     public suspend fun getSessionEnvironmentId(rootAgentId: AgentId): String
 
@@ -322,14 +342,14 @@ public interface GlobalRpc {
     /** Emits the current process-local token for this exact `(environmentId, cwd)` group. */
     public fun getSessionGroupNonceFlow(
         cwd: String?,
-        environmentId: String = BuiltInLocalEnvironmentIdValue,
+        environmentId: String = "",
     ): Flow<Long>
 
     public suspend fun listSessionsInGroup(
         cwd: String?,
         includeArchived: Boolean,
         limit: Int? = null,
-        environmentId: String = BuiltInLocalEnvironmentIdValue,
+        environmentId: String = "",
     ): SessionGroupPage
 
     /**
@@ -339,12 +359,12 @@ public interface GlobalRpc {
     public suspend fun isRootAgent(agentId: AgentId): Boolean
 
     /**
-     * Allocates and initializes a persisted Session bound to [environmentId] (defaulting to
-     * `"local"`), returning its root [AgentId] without submitting content.
+     * Allocates and initializes a persisted Session bound to the selected online [environmentId],
+     * returning its root [AgentId] without submitting content.
      *
      * The backend captures its current [BackendSettings.newSession] once at actual creation,
-     * combines its four model defaults with [cwd] (resolving and validating [cwd] on the remote
-     * environment when `environmentId != "local"`), and validates and initializes the settings.
+     * combines its four model defaults with [cwd] (resolving and validating [cwd] on that daemon),
+     * and validates and initializes the settings.
      * Frontend settings projections are not creation inputs; no configuration synchronization
      * barrier is added. Edits not yet held by the backend need not affect this creation.
      * The title is "Session <index>" using the allocated index. No title or first message is accepted.
@@ -356,7 +376,7 @@ public interface GlobalRpc {
      */
     public suspend fun createSession(
         cwd: String,
-        environmentId: String = BuiltInLocalEnvironmentIdValue,
+        environmentId: String,
     ): AgentId
 
     /** Creates an independent root with verified source settings and/or explicit overrides. Never submits work. */

@@ -36,4 +36,7 @@ public sealed interface SessionSpawnResult {
 }
 
 @Serializable
-public enum class SessionSpawnRejection { InvalidSource, InvalidDirectory, InvalidConfiguration }
+public enum class SessionSpawnRejection {
+    InvalidSource, InvalidDirectory, InvalidConfiguration,
+    EnvironmentRequired, UnknownEnvironment, EnvironmentOffline, EnvironmentRevoked,
+}

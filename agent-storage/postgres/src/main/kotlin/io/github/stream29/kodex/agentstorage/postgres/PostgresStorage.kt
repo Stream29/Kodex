@@ -32,6 +32,7 @@ import org.jetbrains.exposed.v1.core.count
 import org.jetbrains.exposed.v1.core.eq
 import org.jetbrains.exposed.v1.core.greaterEq
 import org.jetbrains.exposed.v1.core.inList
+import org.jetbrains.exposed.v1.core.innerJoin
 import org.jetbrains.exposed.v1.core.intLiteral
 import org.jetbrains.exposed.v1.core.max
 import org.jetbrains.exposed.v1.core.plus
@@ -46,7 +47,10 @@ import kotlin.time.Instant
 
 private data class TimelineState(val latestIndex: Int, val nonce: Long)
 private data class WriteOutcome(val state: TimelineState, val timelineChanged: Boolean, val catalogChanged: Boolean)
-private data class LockedAgentRow(val cacheNonce: Long, val isRoot: Boolean)
+private data class LockedAgentRow(val cacheNonce: Long, val rootAgentId: AgentId, val isRoot: Boolean)
+
+/** Directory of one Agent and the execution environment of its root Session. */
+public data class PostgresAgentWorkspace(public val environmentId: String, public val cwd: String)
 private data class RawIndexedCommitRow(
     val index: Int,
     val wireType: String,
@@ -160,12 +164,13 @@ public class PostgresAgentStorage private constructor(
 
     private fun JdbcTransaction.lockAgentRow(): LockedAgentRow {
         val row = AgentsTable
-            .select(AgentsTable.cacheNonce, AgentsTable.parentAgentId)
+            .select(AgentsTable.cacheNonce, AgentsTable.rootAgentId, AgentsTable.parentAgentId)
             .where { AgentsTable.agentId eq sqlAgentId }
             .forUpdate()
             .single()
         return LockedAgentRow(
             cacheNonce = row[AgentsTable.cacheNonce],
+            rootAgentId = AgentId(row[AgentsTable.rootAgentId]),
             isRoot = row[AgentsTable.parentAgentId] == null,
         )
     }
@@ -231,6 +236,70 @@ public class PostgresAgentStorage private constructor(
             ?.get(MaxCommitIndexExpr) ?: -1
 
     public override suspend fun latestIndex(): Int = read { tailUnsafe() }
+
+    /** Reads the durable routing binding, rather than capturing an environment at runtime open. */
+    public suspend fun getWorkspace(): PostgresAgentWorkspace = read {
+        val row = AgentsTable
+            .innerJoin(SessionCatalogViewTable, { rootAgentId }, { rootAgentId })
+            .select(AgentsTable.parentAgentId, SessionCatalogViewTable.environmentId, SessionCatalogViewTable.cwd)
+            .where { AgentsTable.agentId eq sqlAgentId }
+            .single()
+        val cwd = if (row[AgentsTable.parentAgentId] == null) row[SessionCatalogViewTable.cwd] else latestSettings()?.cwd
+        PostgresAgentWorkspace(row[SessionCatalogViewTable.environmentId], checkNotNull(cwd) { "Agent has no cwd." })
+    }
+
+    private fun JdbcTransaction.latestSettings(): KodexAgentSettings? =
+        AgentCommitsTable
+            .select(AgentCommitsTable.payloadJson)
+            .where {
+                (AgentCommitsTable.agentId eq sqlAgentId) and
+                    (AgentCommitsTable.type eq AgentCommitType.SettingsSnapshot.wireName)
+            }
+            .orderBy(AgentCommitsTable.commitIndex to SortOrder.DESC)
+            .limit(1)
+            .singleOrNull()
+            ?.let { AgentCommitType.SettingsSnapshot.decodePayloadJson(it[AgentCommitsTable.payloadJson]) as KodexAgentSettings }
+
+    /**
+     * Compare the workspace used for daemon validation, and patch only cwd in the latest settings.
+     * For roots, the settings snapshot and catalog environment change in the same transaction.
+     * Call through the live AgentState's write boundary when an owner is resident.
+     */
+    public suspend fun compareAndSetWorkspace(
+        expected: PostgresAgentWorkspace,
+        updated: PostgresAgentWorkspace,
+        timestamp: Instant,
+    ): Boolean {
+        require(updated.environmentId.isNotBlank() && updated.cwd.isNotBlank())
+        var matched = false
+        writeTimeline(setOf(AgentCommitType.SettingsSnapshot)) { locked ->
+            require(locked.isRoot || expected.environmentId == updated.environmentId) {
+                "Only a root Agent can change its Session environment."
+            }
+            val group = SessionCatalogViewTable
+                .select(SessionCatalogViewTable.environmentId)
+                .where { SessionCatalogViewTable.rootAgentId eq locked.rootAgentId.value }
+                .forUpdate()
+                .single()
+            val tail = tailUnsafe()
+            val settings = checkNotNull(latestSettings()) { "Agent has no settings." }
+            matched = group[SessionCatalogViewTable.environmentId] == expected.environmentId && settings.cwd == expected.cwd
+            if (!matched || updated == expected) {
+                return@writeTimeline WriteOutcome(TimelineState(tail, locked.cacheNonce), false, false)
+            }
+            check(tail < Int.MAX_VALUE) { "Agent storage index is exhausted." }
+            val index = tail + 1
+            val nextSettings = settings.copy(cwd = updated.cwd)
+            insertEncodedCommits(
+                index,
+                timestamp,
+                listOf(nextSettings.commitType.wireName to nextSettings.encodePayloadJson(OpenAiJsonCodec)),
+            )
+            if (locked.isRoot) appendSessionCatalog(sqlAgentId, index, timestamp, nextSettings, updated.environmentId)
+            WriteOutcome(TimelineState(index, locked.cacheNonce), true, locked.isRoot)
+        }
+        return matched
+    }
 
     public override suspend fun cacheNonce(): Long = read {
         AgentsTable

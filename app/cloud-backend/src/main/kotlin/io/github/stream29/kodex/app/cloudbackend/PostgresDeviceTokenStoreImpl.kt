@@ -7,8 +7,6 @@ import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.agentstorage.postgres.ensureKodexPostgresSchema
 import io.github.stream29.kodex.env.protocol.AuthenticatedTokenContext
 import io.github.stream29.kodex.env.protocol.BackendInstanceId
-import io.github.stream29.kodex.env.protocol.BuiltInLocalEnvironmentId
-import io.github.stream29.kodex.env.protocol.BuiltInLocalEnvironmentIdValue
 import io.github.stream29.kodex.env.protocol.EnvironmentCapabilities
 import io.github.stream29.kodex.env.protocol.EnvironmentControlJson
 import io.github.stream29.kodex.env.protocol.EnvironmentId
@@ -21,7 +19,7 @@ import org.jetbrains.exposed.v1.core.VarCharColumnType
 import org.jetbrains.exposed.v1.core.and
 import org.jetbrains.exposed.v1.core.eq
 import org.jetbrains.exposed.v1.core.inSubQuery
-import org.jetbrains.exposed.v1.core.innerJoin
+import org.jetbrains.exposed.v1.core.leftJoin
 import org.jetbrains.exposed.v1.core.isNotNull
 import org.jetbrains.exposed.v1.core.isNull
 import org.jetbrains.exposed.v1.core.lessEq
@@ -36,6 +34,7 @@ import org.jetbrains.exposed.v1.jdbc.select
 import org.jetbrains.exposed.v1.jdbc.selectAll
 import org.jetbrains.exposed.v1.jdbc.update
 import org.jetbrains.exposed.v1.jdbc.upsertReturning
+import org.jetbrains.exposed.v1.jdbc.JdbcTransaction
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.Base64
@@ -56,8 +55,7 @@ internal const val DefaultTokenTouchMinIntervalMillis: Long = 60_000L
 private const val DefaultOpportunisticPruneIntervalMillis: Long = 60_000L
 
 /**
- * Idempotently ensures `cloud_backend_metadata`, `cloud_environments`, `cloud_device_tokens`,
- * and `cloud_browser_sessions` tables (including role/environment columns) exist in PostgreSQL.
+ * Idempotently creates and migrates the private cloud identity, token and environment tables.
  */
 public fun ensureCloudAuthSchema(database: PostgresDatabase) {
     val initialBackendInstanceId = UUID.randomUUID().toString()
@@ -73,14 +71,11 @@ public fun ensureCloudAuthSchema(database: PostgresDatabase) {
         }
         if (CloudBrowserSessionsTable.exists()) {
             exec("ALTER TABLE cloud_browser_sessions ADD COLUMN IF NOT EXISTS last_seen_at TIMESTAMPTZ")
+            exec("ALTER TABLE cloud_browser_sessions ALTER COLUMN token_id DROP NOT NULL")
+            exec("ALTER TABLE cloud_browser_sessions ADD COLUMN IF NOT EXISTS auth_method TEXT NOT NULL DEFAULT 'device_token'")
             exec("CREATE INDEX IF NOT EXISTS idx_cloud_browser_sessions_expires_at ON cloud_browser_sessions(expires_at)")
         }
-        SchemaUtils.create(
-            CloudBackendMetadataTable,
-            CloudEnvironmentsTable,
-            CloudDeviceTokensTable,
-            CloudBrowserSessionsTable,
-        )
+        SchemaUtils.create(*CloudAuthTables.toTypedArray())
         CloudBackendMetadataTable.insertIgnore {
             it[singletonKey] = 1
             it[backendInstanceId] = initialBackendInstanceId
@@ -174,7 +169,17 @@ public class PostgresDeviceTokenStore(
         role: TokenRole = TokenRole.FrontendClient,
         boundEnvironmentId: EnvironmentId? = null,
         expiresAt: Instant? = null,
-    ): IssuedDeviceToken {
+    ): IssuedDeviceToken = database.transaction {
+        insertToken(this, label, role, boundEnvironmentId, expiresAt)
+    }
+
+    internal fun insertToken(
+        transaction: JdbcTransaction,
+        label: String,
+        role: TokenRole,
+        boundEnvironmentId: EnvironmentId?,
+        expiresAt: Instant? = null,
+    ): IssuedDeviceToken = with(transaction) {
         val trimmedLabel = label.trim()
         require(trimmedLabel.isNotEmpty()) { "Device token label must not be blank." }
         when (role) {
@@ -193,18 +198,16 @@ public class PostgresDeviceTokenStore(
         val tokenId = "tok_${randomHex(12)}"
         val plaintextToken = "kdx_${randomUrlSafeToken(32)}"
         val tokenHash = sha256Hex(plaintextToken)
-        database.transaction {
-            CloudDeviceTokensTable.insert {
-                it[CloudDeviceTokensTable.tokenId] = tokenId
-                it[CloudDeviceTokensTable.label] = trimmedLabel
-                it[CloudDeviceTokensTable.tokenHash] = tokenHash
-                it[CloudDeviceTokensTable.role] = role.name
-                it[CloudDeviceTokensTable.boundEnvironmentId] = boundEnvironmentId?.value
-                it[CloudDeviceTokensTable.createdAt] = now
-                it[CloudDeviceTokensTable.expiresAt] = expiresAt
-            }
+        CloudDeviceTokensTable.insert {
+            it[CloudDeviceTokensTable.tokenId] = tokenId
+            it[CloudDeviceTokensTable.label] = trimmedLabel
+            it[CloudDeviceTokensTable.tokenHash] = tokenHash
+            it[CloudDeviceTokensTable.role] = role.name
+            it[CloudDeviceTokensTable.boundEnvironmentId] = boundEnvironmentId?.value
+            it[CloudDeviceTokensTable.createdAt] = now
+            it[CloudDeviceTokensTable.expiresAt] = expiresAt
         }
-        return IssuedDeviceToken(
+        IssuedDeviceToken(
             record = DeviceTokenRecord(
                 tokenId = tokenId,
                 label = trimmedLabel,
@@ -466,9 +469,6 @@ public class PostgresDeviceTokenStore(
     }
 
     public fun revokeEnvironment(environmentId: EnvironmentId): Boolean {
-        if (environmentId == BuiltInLocalEnvironmentId || environmentId.value.trim() == BuiltInLocalEnvironmentIdValue) {
-            return false
-        }
         val now = clock.now()
         return database.transaction {
             val envRow = CloudEnvironmentsTable
@@ -528,27 +528,36 @@ public class PostgresDeviceTokenStore(
         }
     }
 
-    public fun createBrowserSession(tokenId: String, ttlSeconds: Long): String {
+    public fun createBrowserSession(tokenId: String, ttlSeconds: Long): String = database.transaction {
+        insertBrowserSession(this, tokenId, BrowserAuthMethod.DeviceToken, ttlSeconds)
+    }
+
+    internal fun insertBrowserSession(
+        transaction: JdbcTransaction,
+        tokenId: String?,
+        method: BrowserAuthMethod,
+        ttlSeconds: Long,
+    ): String = with(transaction) {
         require(ttlSeconds > 0L) { "Session TTL must be positive: $ttlSeconds" }
+        require((tokenId != null) == (method == BrowserAuthMethod.DeviceToken))
         val now = clock.now()
         val expiresAt = now + ttlSeconds.seconds
         val sessionId = randomUrlSafeToken(32)
         val sessionIdHash = sha256Hex(sessionId)
-        database.transaction {
-            pruneExpiredRowsInTransaction(now)
-            CloudBrowserSessionsTable.insert {
-                it[CloudBrowserSessionsTable.sessionIdHash] = sessionIdHash
-                it[CloudBrowserSessionsTable.tokenId] = tokenId
-                it[createdAt] = now
-                it[CloudBrowserSessionsTable.expiresAt] = expiresAt
-                it[CloudBrowserSessionsTable.lastSeenAt] = now
-            }
+        pruneExpiredRowsInTransaction(now)
+        CloudBrowserSessionsTable.insert {
+            it[CloudBrowserSessionsTable.sessionIdHash] = sessionIdHash
+            it[CloudBrowserSessionsTable.tokenId] = tokenId
+            it[CloudBrowserSessionsTable.authMethod] = method.wireName
+            it[createdAt] = now
+            it[CloudBrowserSessionsTable.expiresAt] = expiresAt
+            it[CloudBrowserSessionsTable.lastSeenAt] = now
         }
         lastSessionTouchEpochMs[sessionIdHash] = now.toEpochMilliseconds()
-        return sessionId
+        sessionId
     }
 
-    public fun verifyBrowserSession(sessionId: String): DeviceTokenRecord? {
+    internal fun verifyBrowserSession(sessionId: String): VerifiedBrowserSession? {
         if (sessionId.isBlank()) return null
         val candidateHash = sha256Hex(sessionId)
         val now = clock.now()
@@ -558,7 +567,7 @@ public class PostgresDeviceTokenStore(
                 pruneExpiredRowsInTransaction(now)
             }
             val row = CloudBrowserSessionsTable
-                .innerJoin(CloudDeviceTokensTable, { tokenId }, { tokenId })
+                .leftJoin(CloudDeviceTokensTable, { tokenId }, { tokenId })
                 .selectAll()
                 .where { CloudBrowserSessionsTable.sessionIdHash eq candidateHash }
                 .limit(1)
@@ -572,23 +581,31 @@ public class PostgresDeviceTokenStore(
             if (sessionRevokedAt != null || sessionExpiresAt <= now) {
                 return@transaction null
             }
-            val tokenExpiresAt = row[CloudDeviceTokensTable.expiresAt]
-            val tokenRevokedAt = row[CloudDeviceTokensTable.revokedAt]
-            if (tokenRevokedAt != null || (tokenExpiresAt != null && tokenExpiresAt <= now)) {
-                return@transaction null
+            val method = BrowserAuthMethod.entries.firstOrNull { it.wireName == row[CloudBrowserSessionsTable.authMethod] }
+                ?: return@transaction null
+            val tokenId = row[CloudBrowserSessionsTable.tokenId]
+            if ((tokenId != null) != (method == BrowserAuthMethod.DeviceToken)) return@transaction null
+            val token = if (tokenId != null) {
+                if (row.getOrNull(CloudDeviceTokensTable.tokenId) == null) return@transaction null
+                rowToDeviceTokenRecord(row).also {
+                    if (it.revokedAt != null || it.expiresAt?.let { expiry -> expiry <= now } == true ||
+                        it.role != TokenRole.FrontendClient
+                    ) return@transaction null
+                }
+            } else {
+                null
             }
-            val tokenId = row[CloudDeviceTokensTable.tokenId]
             if (shouldPersistTouch(lastSessionTouchEpochMs, candidateHash, nowMs)) {
                 CloudBrowserSessionsTable.update({ CloudBrowserSessionsTable.sessionIdHash eq candidateHash }) {
                     it[lastSeenAt] = now
                 }
             }
-            if (shouldPersistTouch(lastTokenTouchEpochMs, tokenId, nowMs)) {
+            if (tokenId != null && shouldPersistTouch(lastTokenTouchEpochMs, tokenId, nowMs)) {
                 CloudDeviceTokensTable.update({ CloudDeviceTokensTable.tokenId eq tokenId }) {
                     it[lastUsedAt] = now
                 }
             }
-            rowToDeviceTokenRecord(row).copy(revokedAt = null, lastUsedAt = now)
+            VerifiedBrowserSession(method, token)
         }
     }
 
@@ -607,6 +624,14 @@ public class PostgresDeviceTokenStore(
         }
     }
 }
+
+internal enum class BrowserAuthMethod(val wireName: String) {
+    DeviceToken("device_token"),
+    Password("password"),
+    Passkey("passkey"),
+}
+
+internal data class VerifiedBrowserSession(val method: BrowserAuthMethod, val token: DeviceTokenRecord?)
 
 private fun parseTokenRoleColumn(raw: String): TokenRole =
     TokenRole.entries.firstOrNull { it.name.equals(raw.trim(), ignoreCase = true) }
@@ -682,7 +707,7 @@ internal fun sha256Hex(input: String): String {
 internal fun constantTimeEquals(a: String, b: String): Boolean =
     MessageDigest.isEqual(a.toByteArray(Charsets.UTF_8), b.toByteArray(Charsets.UTF_8))
 
-private fun randomUrlSafeToken(byteCount: Int): String {
+internal fun randomUrlSafeToken(byteCount: Int): String {
     val bytes = ByteArray(byteCount)
     TokenRandom.nextBytes(bytes)
     return UrlSafeBase64.encodeToString(bytes)

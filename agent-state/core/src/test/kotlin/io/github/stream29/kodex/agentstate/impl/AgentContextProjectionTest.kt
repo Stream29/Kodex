@@ -3,7 +3,10 @@ package io.github.stream29.kodex.agentstate.impl
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentcontext.contract.AgentContextSettings
 import io.github.stream29.kodex.agentcontext.contract.AgentContextSourceSettings
+import io.github.stream29.kodex.agentcontext.contract.RemoteContextDocument
+import io.github.stream29.kodex.agentcontext.contract.RemoteContextScan
 import io.github.stream29.kodex.agentstate.tool.visibleToolSpecs
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContextCompaction
@@ -27,14 +30,11 @@ import io.github.stream29.kodex.openai.UpdatePlanArgs
 import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
 import io.github.stream29.kodex.utils.coroutines.cancelAndJoin
 import io.github.stream29.kodex.utils.coroutines.supervisorChildScope
-import io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSystem
 import io.github.stream29.kodex.utils.shellclient.Shell
 import io.github.stream29.kodex.utils.shellclient.ShellType
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.io.files.Path
-import kotlinx.io.files.SystemTemporaryDirectory
-import kotlin.random.Random
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
@@ -45,18 +45,19 @@ val agentContextProjectionTest by testSuite {
     } closeWith {
         cancelAndJoin()
     } asContextForEach {
-        test("projects filesystem context and tool CLI instructions without persisting them") {
+        test("projects daemon context and tool CLI instructions without persisting them") {
             val fixture = contextFixture("projection")
-            try {
+            run {
                 fixture.writeUserAgentsMd("user instructions")
                 fixture.writeKodexAgentsMd("kodex instructions")
                 fixture.writeProjectAgentsMd("project instructions")
-                val storage = InMemoryKodexAgentStorage(settings(cwd = fixture.project))
+                val storage = InMemoryKodexAgentStorage(settings(cwd = fixture.project), AgentId(1))
                 val requests = mutableListOf<ResponsesApiRequest>()
                 val agent = KodexAgentState(
                     client = recordingClient(requests),
                     storage = storage,
                     contextSettings = fixture.settings,
+                    remoteContextProvider = fixture::scan,
                 )
                 val user = userMessage("hello")
 
@@ -75,28 +76,23 @@ val agentContextProjectionTest by testSuite {
                 assertEquals(StableUserMessage(user.content), storage.getIndexEntryAt(1))
                 assertEquals(1, storage.getCommitAtOrBefore(Int.MAX_VALUE, AgentCommitType.IndexTypes)?.index)
                 assertEquals(1, storage.latestIndex())
-            } finally {
-                deleteRecursively(fixture.root)
             }
         }
 
         test("samples current context and RequestUserInputMode for every response request while keeping static 5 tools") {
             val fixture = contextFixture("live-state")
-            try {
+            run {
                 fixture.writeUserAgentsMd("first instructions")
                 val initialSettings = settings(cwd = fixture.project)
                 val updatedProject = Path(fixture.root, "updated")
-                SystemCoroutineFileSystem.createDirectories(Path(updatedProject, ".git"))
-                SystemCoroutineFileSystem.writeString(
-                    Path(updatedProject, "AGENTS.md"),
-                    "updated project instructions",
-                )
-                val storage = InMemoryKodexAgentStorage(initialSettings)
+                fixture.writeProjectAgentsMd("updated project instructions", updatedProject)
+                val storage = InMemoryKodexAgentStorage(initialSettings, AgentId(1))
                 val requests = mutableListOf<ResponsesApiRequest>()
                 val agent = KodexAgentState(
                     client = recordingClient(requests),
                     storage = storage,
                     contextSettings = fixture.settings,
+                    remoteContextProvider = fixture::scan,
                 )
                 val user = userMessage("continue")
 
@@ -125,19 +121,18 @@ val agentContextProjectionTest by testSuite {
                 assertFalse(requests[1].input.developerText().contains("kodex ask (create | list | get)"))
                 assertEquals(visibleToolSpecs(), requests[0].tools)
                 assertEquals(visibleToolSpecs(), requests[1].tools)
-            } finally {
-                deleteRecursively(fixture.root)
             }
         }
 
         test("remote compaction excludes transient context and uses static 5 tools") {
             val fixture = contextFixture("compaction")
-            try {
+            run {
                 fixture.writeUserAgentsMd("must not be compacted")
                 val storage = InMemoryKodexAgentStorage(
                     settings(cwd = fixture.project).copy(
                         requestUserInputMode = RequestUserInputMode.NoQuestion,
                     ),
+                    AgentId(1),
                 )
                 val compactionRequests = mutableListOf<ResponsesApiRequest>()
                 val agent = KodexAgentState(
@@ -154,6 +149,7 @@ val agentContextProjectionTest by testSuite {
                     },
                     storage = storage,
                     contextSettings = fixture.settings,
+                    remoteContextProvider = fixture::scan,
                 )
                 val user = userMessage("compact this")
 
@@ -178,8 +174,6 @@ val agentContextProjectionTest by testSuite {
                     ),
                     storage.getIndexEntryAt(compactIndex),
                 )
-            } finally {
-                deleteRecursively(fixture.root)
             }
         }
     }
@@ -240,27 +234,29 @@ private class ContextFixture(
     val project: Path,
     val settings: MutableStateFlow<AgentContextSettings>,
 ) {
-    suspend fun writeUserAgentsMd(text: String) {
-        SystemCoroutineFileSystem.writeString(Path(agentsHome, "AGENTS.md"), text)
+    private val docs = linkedMapOf<String, RemoteContextDocument>()
+
+    fun writeUserAgentsMd(text: String) = write(agentsHome, "user", text)
+    fun writeProjectAgentsMd(text: String, cwd: Path = project) = write(cwd, "project", text)
+    fun writeKodexAgentsMd(text: String) = write(kodexHome, "user", text)
+
+    private fun write(directory: Path, scope: String, text: String) {
+        val path = "$directory/AGENTS.md"
+        docs[path] = RemoteContextDocument(path, scope, "agents_md", text)
     }
 
-    suspend fun writeProjectAgentsMd(text: String) {
-        SystemCoroutineFileSystem.writeString(Path(project, "AGENTS.md"), text)
-    }
-
-    suspend fun writeKodexAgentsMd(text: String) {
-        SystemCoroutineFileSystem.writeString(Path(kodexHome, "AGENTS.md"), text)
+    fun scan(agentId: AgentId, cwd: String, sources: AgentContextSourceSettings): RemoteContextScan.Available {
+        assertEquals(AgentId(1), agentId)
+        assertEquals(settings.value.sources, sources)
+        return RemoteContextScan.Available(docs.values.filter { it.scope != "project" || it.path == "$cwd/AGENTS.md" })
     }
 }
 
-private suspend fun contextFixture(name: String): ContextFixture {
-    val root = Path(SystemTemporaryDirectory, "kodex-state-context-$name-${Random.nextLong()}")
+private fun contextFixture(name: String): ContextFixture {
+    val root = Path("/daemon-fixtures/$name")
     val agentsHome = Path(root, "agents-home")
     val kodexHome = Path(root, "kodex-home")
     val project = Path(root, "project")
-    SystemCoroutineFileSystem.createDirectories(agentsHome)
-    SystemCoroutineFileSystem.createDirectories(kodexHome)
-    SystemCoroutineFileSystem.createDirectories(Path(project, ".git"))
     return ContextFixture(
         root = root,
         agentsHome = agentsHome,
@@ -283,11 +279,3 @@ private data class ProjectionContextSettings(
     override val codexHome: Path = Path(kodexHome, "codex-home"),
     override val sources: AgentContextSourceSettings = AgentContextSourceSettings(),
 ) : AgentContextSettings
-
-private suspend fun deleteRecursively(path: Path) {
-    val metadata = SystemCoroutineFileSystem.metadataOrNull(path) ?: return
-    if (metadata.isDirectory) {
-        SystemCoroutineFileSystem.list(path).forEach { child -> deleteRecursively(child) }
-    }
-    SystemCoroutineFileSystem.delete(path, mustExist = false)
-}

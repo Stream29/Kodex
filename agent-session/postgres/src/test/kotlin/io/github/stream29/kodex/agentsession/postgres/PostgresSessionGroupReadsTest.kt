@@ -1,6 +1,7 @@
 package io.github.stream29.kodex.agentsession.postgres
 
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.agentsession.test.TestDaemonId
 import io.github.stream29.kodex.agentstorage.postgres.AgentsTable
 import io.github.stream29.kodex.agentstorage.postgres.SessionCatalogViewTable
 import org.jetbrains.exposed.v1.core.eq
@@ -37,13 +38,13 @@ val postgresSessionGroupReadsTest by testSuite {
                     val updatedAt: Instant?,
                 )
                 val catalogSeed = listOf(
-                    CatalogSeed(10, "local", "whole", "/a", Instant.parse("2026-11-21T01:00:00.000000Z")),
-                    CatalogSeed(11, "local", "millisecond", "/a", Instant.parse("2026-11-21T01:00:00.001000Z")),
-                    CatalogSeed(12, "local", "archived-tie", "/a", Instant.parse("2026-11-21T01:00:00.001000Z")),
-                    CatalogSeed(13, "local", "unknown", "/a", null),
-                    CatalogSeed(14, "local", "archived-group", "/archived", Instant.parse("2026-11-21T01:00:00.002000Z")),
-                    CatalogSeed(15, "local", "unset", null, Instant.parse("2026-11-21T01:00:00.003000Z")),
-                    CatalogSeed(16, "env-remote", "remote-a", "/a", Instant.parse("2026-11-21T01:00:00.004000Z")),
+                    CatalogSeed(10, TestDaemonId, "whole", "/a", Instant.parse("2026-11-21T01:00:00.000000Z")),
+                    CatalogSeed(11, TestDaemonId, "millisecond", "/a", Instant.parse("2026-11-21T01:00:00.001000Z")),
+                    CatalogSeed(12, TestDaemonId, "archived-tie", "/a", Instant.parse("2026-11-21T01:00:00.001000Z")),
+                    CatalogSeed(13, TestDaemonId, "unknown", "/a", null),
+                    CatalogSeed(14, TestDaemonId, "archived-group", "/archived", Instant.parse("2026-11-21T01:00:00.002000Z")),
+                    CatalogSeed(15, TestDaemonId, "unset", null, Instant.parse("2026-11-21T01:00:00.003000Z")),
+                    CatalogSeed(16, "env-b", "other-a", "/a", Instant.parse("2026-11-21T01:00:00.004000Z")),
                 )
                 SessionCatalogViewTable.batchInsert(catalogSeed, shouldReturnGeneratedValues = false) { seed ->
                     this[SessionCatalogViewTable.rootAgentId] = seed.rootId
@@ -58,19 +59,19 @@ val postgresSessionGroupReadsTest by testSuite {
             db.transaction {
                 assertEquals(
                     listOf(
-                        "env-remote" to "/a",
-                        "local" to "/archived",
-                        "local" to "/a",
-                        "local" to null,
+                        "env-b" to "/a",
+                        TestDaemonId to "/archived",
+                        TestDaemonId to "/a",
+                        TestDaemonId to null,
                     ),
                     readSessionGroupHeads().map { it.environmentId to it.cwd },
                 )
                 assertEquals(
                     mapOf(
-                        ("env-remote" to "/a") to true,
-                        ("local" to "/archived") to false,
-                        ("local" to "/a") to true,
-                        ("local" to null) to true,
+                        ("env-b" to "/a") to true,
+                        (TestDaemonId to "/archived") to false,
+                        (TestDaemonId to "/a") to true,
+                        (TestDaemonId to null) to true,
                     ),
                     readSessionGroupHeads().associate { (it.environmentId to it.cwd) to it.hasUnarchived },
                 )
@@ -78,25 +79,25 @@ val postgresSessionGroupReadsTest by testSuite {
                 assertEquals(false, readSessionGroupHeads().single { it.cwd == null }.hasUnarchived)
                 AgentsTable.update({ AgentsTable.agentId eq 15 }) { it[completed] = false }
 
-                val limited = readSessionGroupPage("/a", false, 2, environmentId = "local")
+                val limited = readSessionGroupPage("/a", false, 2, environmentId = TestDaemonId)
                 assertEquals(listOf(11, 10), limited.entries.map { it.rootAgentId.value })
                 assertEquals(1, limited.hiddenCount)
 
-                // Remote /a page is completely isolated from local /a!
-                val remotePage = readSessionGroupPage("/a", true, null, environmentId = "env-remote")
-                assertEquals(listOf(16), remotePage.entries.map { it.rootAgentId.value })
-                assertEquals(0, remotePage.hiddenCount)
+                // Identical paths on different daemons belong to separate pages.
+                val otherPage = readSessionGroupPage("/a", true, null, environmentId = "env-b")
+                assertEquals(listOf(16), otherPage.entries.map { it.rootAgentId.value })
+                assertEquals(0, otherPage.hiddenCount)
 
                 // NULL updated_at (13) MUST sort LAST (NULLS LAST), never first!
-                val all = readSessionGroupPage("/a", true, null, environmentId = "local")
+                val all = readSessionGroupPage("/a", true, null, environmentId = TestDaemonId)
                 assertEquals(listOf(12, 11, 10, 13), all.entries.map { it.rootAgentId.value })
                 assertEquals(0, all.hiddenCount)
 
-                assertTrue(readSessionGroupPage("/archived", false, 5).entries.isEmpty())
-                assertEquals(listOf(15), readSessionGroupPage(null, false, 5).entries.map { it.rootAgentId.value })
-                assertTrue(readSessionGroupPage("/missing", true, 5).entries.isEmpty())
-                assertEquals(0, readSessionGroupPage("/missing", true, 0).hiddenCount)
-                assertTrue(readSessionGroupPage("/archived", true, 5, environmentId = "env-remote").entries.isEmpty())
+                assertTrue(readSessionGroupPage("/archived", false, 5, TestDaemonId).entries.isEmpty())
+                assertEquals(listOf(15), readSessionGroupPage(null, false, 5, TestDaemonId).entries.map { it.rootAgentId.value })
+                assertTrue(readSessionGroupPage("/missing", true, 5, TestDaemonId).entries.isEmpty())
+                assertEquals(0, readSessionGroupPage("/missing", true, 0, TestDaemonId).hiddenCount)
+                assertTrue(readSessionGroupPage("/archived", true, 5, environmentId = "env-b").entries.isEmpty())
             }
         }
     }

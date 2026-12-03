@@ -7,9 +7,10 @@ import kotlinx.coroutines.CoroutineScope
 public data class CloudSessionStatus(
     public val authenticated: Boolean,
     public val businessProtocol: String,
-    public val workingDirectory: String? = null,
     public val tokenLabel: String? = null,
     public val hostManagedAuth: Boolean = false,
+    /** Public upstream base URL supplied by a desktop relay, never used for browser requests. */
+    public val backendUrl: String? = null,
 )
 
 /** Typed session probe/connection error carrying whether auth is managed by the desktop host. */
@@ -48,12 +49,12 @@ public expect suspend fun logoutCloudSession(origin: String): Unit
  * Connects to the same-origin cloud backend kRPC WebSocket (`/rpc/v1?protocol=...`) using the
  * browser's session cookie. On disconnect, re-probes `/api/v1/auth/session` and transitions to
  * terminal failure if the session is unauthenticated or protocol-incompatible rather than
- * retrying indefinitely.
+ * retrying indefinitely. The block also receives the public backend URL for onboarding, when known.
  *
  * @throws IllegalArgumentException if [origin] is invalid or the backend business protocol is incompatible.
  * @throws IllegalStateException if the session is unauthenticated or the initial connection cannot be established.
  */
 public expect suspend fun <R> withCloudBrowserClient(
     origin: String,
-    block: suspend CoroutineScope.(workingDirectory: String, FrontendRpcConnection) -> R,
+    block: suspend CoroutineScope.(backendUrl: String?, FrontendRpcConnection) -> R,
 ): R

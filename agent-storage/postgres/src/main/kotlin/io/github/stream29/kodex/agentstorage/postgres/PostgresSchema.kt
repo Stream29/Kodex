@@ -42,7 +42,7 @@ private val PostgresSchemaStatements: List<String> = listOf(
     """
     CREATE TABLE session_catalog_view (
         root_agent_id INTEGER PRIMARY KEY REFERENCES agents(agent_id) ON DELETE CASCADE,
-        environment_id TEXT NOT NULL DEFAULT '$DefaultSessionEnvironmentId',
+        environment_id TEXT NOT NULL,
         name TEXT,
         cwd TEXT,
         created_at TIMESTAMPTZ,
@@ -160,7 +160,6 @@ private fun JdbcTransaction.queryExistingTables(schema: String, includePartition
 public const val PostgresSchemaVersion: Int = 1
 
 /** Default environment identifier bound to sessions before multi-environment routing is attached. */
-public const val DefaultSessionEnvironmentId: String = "local"
 
 /**
  * Creates the full PostgreSQL 14+ Kodex schema (`agents`, `agent_commits` with `TEXT COMPRESSION lz4`,
@@ -222,7 +221,10 @@ public fun ensureKodexPostgresSchema(database: PostgresDatabase) {
         }
         if ("session_catalog_view" in existingTables) {
             exec(
-                "ALTER TABLE $schemaIdent.session_catalog_view ADD COLUMN IF NOT EXISTS environment_id TEXT NOT NULL DEFAULT '$DefaultSessionEnvironmentId'",
+                "ALTER TABLE $schemaIdent.session_catalog_view ADD COLUMN IF NOT EXISTS environment_id TEXT NOT NULL",
+            )
+            exec(
+                "ALTER TABLE $schemaIdent.session_catalog_view ALTER COLUMN environment_id DROP DEFAULT",
             )
             exec(
                 "CREATE INDEX IF NOT EXISTS idx_session_catalog_view_env_cwd_updated ON $schemaIdent.session_catalog_view(environment_id, cwd, updated_at DESC NULLS LAST, root_agent_id DESC)",

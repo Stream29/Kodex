@@ -10,6 +10,7 @@ import io.ktor.server.plugins.MutableOriginConnectionPoint
 import io.ktor.server.plugins.forwardedheaders.XForwardedHeaders
 import io.ktor.server.plugins.origin
 import java.net.InetAddress
+import java.util.HexFormat
 
 internal data class CidrRange(
     val networkBytes: ByteArray,
@@ -195,6 +196,22 @@ internal fun originsMatch(originHeader: String, expectedOrigin: String): Boolean
     val left = parseNormalizedOrigin(originHeader.trim()) ?: return false
     val right = parseNormalizedOrigin(expectedOrigin.trim()) ?: return false
     return left == right
+}
+
+/** Trust only a right-to-left chain appended by explicitly trusted proxies. */
+internal fun clientIpRateLimitKey(call: ApplicationCall, proxies: TrustedProxyAllowlist): String {
+    val peer = call.request.local
+    val peerAddress = peer.remoteAddress
+    val chain = if (proxies.isTrustedPeer(peer)) {
+        call.request.headers.getAll("X-Forwarded-For").orEmpty().joinToString(",")
+            .takeIf { it.length <= 4096 && it.isNotBlank() }
+            ?.split(',')?.map(String::trim).orEmpty()
+    } else {
+        emptyList()
+    }
+    val client = chain.takeIf { addresses -> addresses.all { parseIpLiteralBytesOrNull(it) != null } }
+        ?.lastOrNull { !proxies.isTrusted(it) } ?: peerAddress
+    return parseIpLiteralBytesOrNull(client)?.let(HexFormat.of()::formatHex) ?: client
 }
 
 private data class NormalizedOrigin(

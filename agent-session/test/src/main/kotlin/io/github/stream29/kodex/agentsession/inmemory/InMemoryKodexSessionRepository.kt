@@ -1,5 +1,8 @@
 package io.github.stream29.kodex.agentsession.inmemory
 
+import io.github.stream29.kodex.agentsession.test.TestDaemonId
+import io.github.stream29.kodex.agentsession.test.withTestToolSet
+
 import io.github.stream29.kodex.agentruntime.contract.AgentRuntime
 import io.github.stream29.kodex.agentruntime.contract.AgentStopEvent
 import io.github.stream29.kodex.agentruntime.contract.PendingAwaitDeadline
@@ -64,7 +67,7 @@ import kotlin.time.TimeSource
 
 /** Composite `(environmentId, cwd)` key identifying a session group in [InMemoryKodexSessionRepository]. */
 public data class InMemorySessionGroupKey(
-    public val environmentId: String = "local",
+    public val environmentId: String = TestDaemonId,
     public val cwd: String?,
 )
 
@@ -179,7 +182,7 @@ public class InMemoryKodexSessionRepository internal constructor(
     override suspend fun create(): AgentId = create(environmentId = null)
 
     override suspend fun create(environmentId: String?): AgentId {
-        val resolvedEnvId = environmentId?.trim()?.takeIf(String::isNotEmpty) ?: "local"
+        val resolvedEnvId = environmentId?.trim()?.takeIf(String::isNotEmpty) ?: TestDaemonId
         val rootAgentId = entriesMutex.withLock {
             requireOpen()
             val id = nextAgentId()
@@ -237,7 +240,7 @@ public class InMemoryKodexSessionRepository internal constructor(
                 }
             }
             val rootAgentId = nextAgentId()
-            val sourceRootEnv = sessions[sourceAgentId]?.let { sessions[it.rootAgentId]?.environmentId } ?: "local"
+            val sourceRootEnv = checkNotNull(sessions[sourceAgentId]?.let { sessions[it.rootAgentId]?.environmentId })
             sessions[rootAgentId] = SessionNode(rootAgentId, rootAgentId, null, forkStorage(rootAgentId, commits)).also {
                 it.environmentId = sourceRootEnv
             }
@@ -312,8 +315,9 @@ public class InMemoryKodexSessionRepository internal constructor(
                 remoteContextProvider = dependencies.remoteContextProvider?.let { provider ->
                     { id, cwd, sources -> provider(id, boundEnvironmentId, cwd, sources) }
                 },
+                additionalToolSpecs = dependencies.additionalToolSpecs,
             ).buildMasterAgentRuntime(
-                dependencies = dependencies,
+                dependencies = dependencies.withTestToolSet(),
                 turnStore = effectiveTurnStore,
                 environmentId = boundEnvironmentId,
             )
@@ -334,7 +338,6 @@ public class InMemoryKodexSessionRepository internal constructor(
                 rootAgentId = node.rootAgentId,
                 storage = storage,
                 runtime = runtime,
-                environmentId = boundEnvironmentId,
             )
             residency.installLocked(agentId, session, storageScope)
         } catch (failure: Throwable) {
@@ -471,7 +474,7 @@ public class InMemoryKodexSessionRepository internal constructor(
             node.toStoredAgent() to initialSettings?.cwd
         }
         if (parentAgentId == null) {
-            onSessionGroupsChanged(setOf(InMemorySessionGroupKey("local", cwd)))
+            onSessionGroupsChanged(setOf(InMemorySessionGroupKey(TestDaemonId, cwd)))
         }
         return stored
     }
@@ -581,7 +584,6 @@ private class InMemoryKodexAgentSession(
     override val rootAgentId: AgentId,
     override val storage: MutableObservableKodexAgentStorage,
     override val runtime: AgentRuntime,
-    override val environmentId: String = "local",
 ) : KodexAgentSession, CoroutineScope by scope
 
 /** Creates an in-memory session repository owned by this scope. */
@@ -620,7 +622,7 @@ internal class SessionNode(
     val deleted = MutableStateFlow(false)
     var archived: Boolean = false
     var completed: Boolean = false
-    var environmentId: String = "local"
+    var environmentId: String = TestDaemonId
 
     fun toStoredAgent(): StoredAgent = StoredAgent(agentId, rootAgentId, parentAgentId, completed)
 

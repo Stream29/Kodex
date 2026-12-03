@@ -4,6 +4,13 @@ package io.github.stream29.kodex.app.cloudbackend
 
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.agentcontext.contract.AgentContextSourceSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableJsonTool
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingFunctionToolCall
+import io.github.stream29.kodex.agentstorage.postgres.PostgresAgentStorage
+import io.github.stream29.kodex.agentstorage.postgres.PostgresAgentWorkspace
+import io.github.stream29.kodex.tool.unifiedexec.ExecCommandArguments
+import io.github.stream29.kodex.tool.unifiedexec.UnifiedExecToolException
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.postgres.PostgresConfig
 import io.github.stream29.kodex.agentstorage.postgres.PostgresCredentials
@@ -17,7 +24,6 @@ import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
 import io.github.stream29.kodex.cli.settings.SessionTitleSettings
 import io.github.stream29.kodex.env.protocol.AgentConnectWebSocketPath
 import io.github.stream29.kodex.env.protocol.BackendInstanceId
-import io.github.stream29.kodex.env.protocol.BuiltInLocalEnvironmentId
 import io.github.stream29.kodex.env.protocol.ConnectionGeneration
 import io.github.stream29.kodex.env.protocol.DiscoveredContextFile
 import io.github.stream29.kodex.env.protocol.DisconnectReason
@@ -26,7 +32,6 @@ import io.github.stream29.kodex.env.protocol.EnvironmentCapabilities
 import io.github.stream29.kodex.env.protocol.EnvironmentControlFrame
 import io.github.stream29.kodex.env.protocol.EnvironmentControlJson
 import io.github.stream29.kodex.env.protocol.EnvironmentControlProtocolVersion
-import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentOperation
 import io.github.stream29.kodex.env.protocol.EnvironmentOperationResult
@@ -50,6 +55,13 @@ import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
 import io.github.stream29.kodex.rpc.client.RestoringRpcClient
 import io.github.stream29.kodex.rpc.client.RpcWireSerializers
 import io.github.stream29.kodex.rpc.contract.GlobalRpc
+import io.github.stream29.kodex.rpc.models.DirectoryListResult
+import io.github.stream29.kodex.rpc.models.DirectoryQuery
+import io.github.stream29.kodex.rpc.models.DirectoryQueryFailure
+import io.github.stream29.kodex.rpc.models.DirectoryValidationResult
+import io.github.stream29.kodex.rpc.models.SessionSpawnRejection
+import io.github.stream29.kodex.rpc.models.SessionSpawnRequest
+import io.github.stream29.kodex.rpc.models.SessionSpawnResult
 import io.github.stream29.kodex.rpc.server.BackendServices
 import io.github.stream29.kodex.rpc.server.defaultBackendSettings
 import io.github.stream29.kodex.rpc.server.withBackendServicesWithPersistence
@@ -77,6 +89,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
@@ -111,6 +124,7 @@ import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.minutes
 import kotlin.time.Duration.Companion.seconds
+import kotlin.time.Clock
 
 private data class Stage404PgEnv(
     val host: String,
@@ -210,7 +224,6 @@ private suspend fun withStage404LiveServer(
     ) -> Unit,
 ) {
     val tempRoot = Files.createTempDirectory("kodex-stage404-").toFile()
-    val workspaceDir = File(tempRoot, "workspace").apply { mkdirs() }
     try {
         withIsolatedStage404Schema(env) { database, _ ->
             val tokenStore = PostgresDeviceTokenStore(database)
@@ -261,7 +274,6 @@ private suspend fun withStage404LiveServer(
                     host = "127.0.0.1",
                     port = 0,
                     insecureHttp = true,
-                    workingDirectory = workspaceDir.absolutePath,
                     environmentHub = hubConfig,
                 )
                 withCloudBackendServer(
@@ -359,6 +371,32 @@ private suspend fun connectAgentAndWelcome(
     return socket to welcome
 }
 
+private suspend fun DefaultClientWebSocketSession.replyToDirectoryValidation(
+    expectedPath: String,
+    result: EnvironmentOperationResult.DirectoryValidation,
+) {
+    val call = assertIs<EnvironmentControlFrame.DispatchCall>(receiveNextNonHeartbeatFrame())
+    assertEquals(EnvironmentOperation.ValidateDirectory(expectedPath), call.operation)
+    assertTrue(call.injectedEnv.isEmpty())
+    sendControlFrame(
+        EnvironmentControlFrame.CallResult(
+            callId = call.callId,
+            generation = call.generation,
+            outcome = EnvironmentCallOutcome.Succeeded(result),
+        ),
+    )
+}
+
+private suspend fun <T> DefaultClientWebSocketSession.withDirectoryValidation(
+    expectedPath: String,
+    result: EnvironmentOperationResult.DirectoryValidation,
+    request: suspend () -> T,
+): T = coroutineScope {
+    val response = async { request() }
+    replyToDirectoryValidation(expectedPath, result)
+    response.await()
+}
+
 val cloudRemoteDispatchUnitTest by testSuite(compartment = { TestCompartment.RealTime }) {
     test("formatRemoteCallFailureForAgent explicitly distinguishes FAILED_NOT_DISPATCHED vs FAILED_DISCONNECTED_UNKNOWN_OUTCOME") {
         val envId = EnvironmentId("env-unit-1")
@@ -430,6 +468,148 @@ val cloudRemoteDispatchUnitTest by testSuite(compartment = { TestCompartment.Rea
 }
 
 val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartment.RealTime }) {
+    test("a connected daemon's invalid context root and 2 MiB cap remain explicit failures") {
+        val env = loadStage404PgEnvOrNull() ?: return@test
+        withTimeout(30.seconds) {
+            withStage404LiveServer(env) { _, tokens, _, handle, http, baseHttp, _ ->
+                val id = EnvironmentId("context-error-daemon")
+                val token = tokens.createToken("context-error", TokenRole.EnvironmentAgent, id)
+                val errorsByPath = mapOf(
+                    "/invalid" to "Invalid context root",
+                    "/too-large" to "Encoded context scan exceeds the 2 MiB cap",
+                )
+                withTrackOneCloudTestDaemon(baseHttp, handle, id, token.plaintextToken, httpClient = http,
+                    handleOperation = { operation ->
+                        if (operation is EnvironmentOperation.ScanEnvironmentContext) {
+                            error(errorsByPath.getValue(operation.workingDirectory))
+                        }
+                        null
+                    },
+                ) {
+                    val bridge = CloudEnvironmentRuntimeBridge(initialHub = handle.environmentHub)
+                    for ((cwd, expected) in errorsByPath) {
+                        val failure = assertFailsWith<IllegalStateException> {
+                            bridge.provideRemoteContext(AgentId(0), id.value, cwd, AgentContextSourceSettings())
+                        }
+                        assertTrue(expected in failure.message.orEmpty(), failure.message)
+                    }
+                }
+            }
+        }
+    }
+
+    test("set_cwd validates on the chosen daemon, commits canonical paths and retires old managed terminals") {
+        val env = loadStage404PgEnvOrNull() ?: return@test
+        withTimeout(40.seconds) {
+            withStage404LiveServer(env) { _, tokens, services, handle, http, baseHttp, _ ->
+                val a = EnvironmentId("set-cwd-a")
+                val b = EnvironmentId("set-cwd-b")
+                val tokenA = tokens.createToken("set-cwd-a", TokenRole.EnvironmentAgent, a)
+                val tokenB = tokens.createToken("set-cwd-b", TokenRole.EnvironmentAgent, b)
+                val closed = CompletableDeferred<EnvironmentOperation.CloseShellSession>()
+                withTrackOneCloudTestDaemon(baseHttp, handle, a, tokenA.plaintextToken, httpClient = http,
+                    handleOperation = { operation ->
+                        when (operation) {
+                            is EnvironmentOperation.ValidateDirectory -> {
+                                val resolved = mapOf("/start" to "/start", "/start/child" to "/canonical/child",
+                                    "/absolute" to "/absolute", "~" to "/home/a")[operation.path]
+                                EnvironmentOperationResult.DirectoryValidation(resolved != null, resolved)
+                            }
+                            is EnvironmentOperation.ExecCommand -> {
+                                assertEquals("/home/a", operation.workingDirectory)
+                                EnvironmentOperationResult.ShellOutput(1, "first-terminal", "A", null, true)
+                            }
+                            is EnvironmentOperation.CloseShellSession -> {
+                                closed.complete(operation)
+                                EnvironmentOperationResult.ShellOutput(1, "first-terminal", "", 0, false)
+                            }
+                            else -> null
+                        }
+                    },
+                ) {
+                    val id = services.global.createSession("/start", a.value)
+                    val owner = services.sessionRepository.open(id)
+                    val storage = assertIs<PostgresAgentStorage>(owner.storage)
+                    val bridge = CloudEnvironmentRuntimeBridge(initialHub = handle.environmentHub)
+                    val (tools, execClient) = bridge.createRemoteToolSet(owner.runtime, owner.runtime.invocationId, a.value, Clock.System)
+                    val tool = tools.single { it.spec == SetCwdSpec }
+                    suspend fun setCwd(path: String, target: EnvironmentId? = null): StableJsonTool =
+                        assertIs(tool.handle(PendingFunctionToolCall(
+                            callId = "call-set-cwd",
+                            name = "set_cwd",
+                            arguments = buildJsonObject {
+                                put("path", path)
+                                if (target != null) put("environment_id", target.value)
+                            },
+                        )))
+                    suspend fun assertRejected(path: String, target: EnvironmentId?, error: String) {
+                        val before = storage.getWorkspace()
+                        val index = storage.latestIndex()
+                        val result = setCwd(path, target)
+                        assertEquals(false, result.success)
+                        assertTrue(result.result.jsonObject.getValue("error").jsonPrimitive.content.contains(error))
+                        assertEquals(before, storage.getWorkspace())
+                        assertEquals(index, storage.latestIndex())
+                    }
+                    try {
+                        for ((path, canonical) in listOf("child" to "/canonical/child", "/absolute" to "/absolute", "~" to "/home/a")) {
+                            val before = storage.getWorkspace().cwd
+                            val result = setCwd(path)
+                            assertEquals(true, result.success)
+                            assertEquals(buildJsonObject {
+                                put("previous_cwd", before)
+                                put("cwd", canonical)
+                                put("previous_environment_id", a.value)
+                                put("environment_id", a.value)
+                            }, result.result)
+                        }
+                        assertRejected("/missing", null, "not a directory")
+                        // Register B, disconnect it and verify it cannot be selected until it is online.
+                        withTrackOneCloudTestDaemon(baseHttp, handle, b, tokenB.plaintextToken, httpClient = http) { }
+                        services.global.getEnvironmentsFlow().first { list -> list.any {
+                            it.environmentId == b && it.status == EnvironmentStatus.Offline
+                        } }
+                        assertRejected("/new", b, "offline")
+
+                        val exec = ExecCommandArguments("printf ok", "Check daemon", yieldTimeMillis = 1000)
+                        val oldId = checkNotNull(execClient.execCommand(exec).sessionId)
+                        val oldTerminal = execClient.activeSessions.value.getValue(oldId)
+                        withTrackOneCloudTestDaemon(baseHttp, handle, b, tokenB.plaintextToken, httpClient = http,
+                            handleOperation = { op ->
+                                when (op) {
+                                    is EnvironmentOperation.ValidateDirectory ->
+                                        EnvironmentOperationResult.DirectoryValidation(op.path == "~/new", "/home/b/new".takeIf { op.path == "~/new" })
+                                    is EnvironmentOperation.ExecCommand -> {
+                                        assertEquals("/home/b/new", op.workingDirectory)
+                                        EnvironmentOperationResult.ShellOutput(1, "second-terminal", "B", null, true)
+                                    }
+                                    is EnvironmentOperation.CloseShellSession ->
+                                        EnvironmentOperationResult.ShellOutput(1, "second-terminal", "", 0, false)
+                                    else -> null
+                                }
+                            },
+                        ) {
+                            assertRejected("child", b, "require an absolute path or ~")
+                            assertEquals(true, setCwd("~/new", b).success)
+                            assertEquals(PostgresAgentWorkspace(b.value, "/home/b/new"), storage.getWorkspace())
+                            assertNotNull(oldTerminal.unavailableReason)
+                            assertFailsWith<UnifiedExecToolException> { oldTerminal.writeStdin("ignored", false) }
+                            assertEquals("first-terminal", closed.await().registrationNonce)
+                            val newTerminal = execClient.execCommand(exec)
+                            assertEquals("B", newTerminal.output)
+                            assertNotEquals(oldId, assertNotNull(newTerminal.sessionId))
+                            assertTrue(services.global.revokeEnvironment(a))
+                            assertRejected("/start", a, "revoked")
+                            execClient.close()
+                        }
+                    } finally {
+                        execClient.close()
+                    }
+                }
+            }
+        }
+    }
+
     test("PG identity, schema upgrade idempotency, role-scoped token constraints, and environment revocation cascade") {
         val env = loadStage404PgEnvOrNull() ?: return@test
         withTimeout(60.seconds) {
@@ -465,6 +645,7 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                         agentId = AgentId(77),
                         invocationId = "inv-77",
                         environmentId = envId,
+                        connectionGeneration = ConnectionGeneration(1L),
                     ),
                     ttl = 15.minutes,
                 )
@@ -582,6 +763,7 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                         agentId = AgentId(1),
                         invocationId = "inv-1",
                         environmentId = envId,
+                        connectionGeneration = ConnectionGeneration(1L),
                     ),
                 )
 
@@ -650,6 +832,13 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                 }
                 assertEquals(HttpStatusCode.OK, loginResp.status)
                 val cookiePair = loginResp.headers.getAll(HttpHeaders.SetCookie)!!.single().substringBefore(';')
+                val sessionResp = httpClient.get("$baseHttp/api/v1/auth/session") {
+                    header(HttpHeaders.Cookie, cookiePair)
+                }
+                assertEquals(HttpStatusCode.OK, sessionResp.status)
+                val sessionInfo = Stage404Json.parseToJsonElement(sessionResp.bodyAsText()).jsonObject
+                assertTrue(sessionInfo.getValue("authenticated").jsonPrimitive.boolean)
+                assertFalse("working_directory" in sessionInfo)
 
                 run {
                     val socket = httpClient.webSocketSession(
@@ -773,11 +962,8 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                     expectedCode = HandshakeErrorCode.UNSUPPORTED_PROTOCOL,
                 )
 
-                // Zero daemon registration occurred from any rejected handshake (only built-in "local" is present)!
-                assertEquals(
-                    listOf(BuiltInLocalEnvironmentId),
-                    handle.environmentHub.refreshEnvironments().map { it.environmentId },
-                )
+                // Rejected handshakes do not register anything.
+                assertTrue(handle.environmentHub.refreshEnvironments().isEmpty())
                 assertNull(tokenStore.getEnvironment(envId))
             }
         }
@@ -836,8 +1022,7 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                     val unexpectedQueued = agentWs.receiveNextNonHeartbeatFrameOrNull(250L)
                     assertNull(unexpectedQueued, "Offline call must never be queued or dispatched after connect")
 
-                    // Verify GlobalRpc.getEnvironments reports built-in local Online first + envId Online with generation 1
-                    // and built-in "local" cannot be revoked
+                    // The successfully registered daemon is the entire environment inventory.
                     run {
                         val feWs = httpClient.webSocketSession(
                             urlString = "$baseWs/rpc/v1?protocol=$BackendBusinessProtocol",
@@ -851,15 +1036,10 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                                 opened,
                             ) {}
                             val global = RestoringRpcClient(rawClient).withService<GlobalRpc>()
-                            val listed = global.getEnvironments()
-                            assertEquals(2, listed.size)
-                            assertEquals(BuiltInLocalEnvironmentId, listed[0].environmentId)
-                            assertEquals(EnvironmentStatus.Online, listed[0].status)
-                            assertNull(listed[0].connectionGeneration)
-                            assertEquals(envId, listed[1].environmentId)
-                            assertEquals(EnvironmentStatus.Online, listed[1].status)
-                            assertEquals(ConnectionGeneration(1L), listed[1].connectionGeneration)
-                            assertFalse(global.revokeEnvironment(BuiltInLocalEnvironmentId))
+                            val daemon = global.getEnvironments().single()
+                            assertEquals(envId, daemon.environmentId)
+                            assertEquals(EnvironmentStatus.Online, daemon.status)
+                            assertEquals(ConnectionGeneration(1L), daemon.connectionGeneration)
                         } finally {
                             withContext(NonCancellable) {
                                 transport?.shutdown()
@@ -1319,7 +1499,7 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
         }
     }
 
-    test("POST /api/v1/environments/{id}/revoke disconnects active Agent, fails in-flight calls, and rejects reconnect") {
+    test("GlobalRpc revocation disconnects the active daemon, fails in-flight calls, and rejects reconnect") {
         val env = loadStage404PgEnvOrNull() ?: return@test
         withTimeout(60.seconds) {
             withStage404LiveServer(env) { _, tokenStore, _, handle, httpClient, baseHttp, baseWs ->
@@ -1457,12 +1637,22 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                         feTransport,
                     ) {}
                     val global = RestoringRpcClient(feClient).withService<GlobalRpc>()
-                    val localDir = Files.createTempDirectory("kodex-stage404-work-a-").toFile().apply { deleteOnExit() }
-                    val sessionId = global.createSession(localDir.absolutePath)
+                    withTimeout(5.seconds) {
+                        global.getEnvironmentsFlow().first { environments ->
+                            environments.any { it.environmentId == envA && it.status == EnvironmentStatus.Online }
+                        }
+                    }
+                    val cwd = "/work/a"
+                    val sessionId = wsA.withDirectoryValidation(
+                        expectedPath = cwd,
+                        result = EnvironmentOperationResult.DirectoryValidation(valid = true, canonicalPath = cwd),
+                    ) { global.createSession(cwd, environmentId = envA.value) }
+                    val boundEnvironment = EnvironmentId(global.getSessionEnvironmentId(sessionId))
+                    assertEquals(envA, boundEnvironment)
 
-                    val gatewayA = RemoteEnvironmentExecutionGateway(handle.environmentHub, envA, sessionId)
+                    val gatewayA = RemoteEnvironmentExecutionGateway(handle.environmentHub, boundEnvironment, sessionId)
                     val inFlightA = async {
-                        gatewayA.execCommand(EnvironmentOperation.ExecCommand("echo still-alive", "/work/a"))
+                        gatewayA.execCommand(EnvironmentOperation.ExecCommand("echo still-alive", cwd))
                     }
                     val reqA = assertIs<EnvironmentControlFrame.DispatchCall>(wsA.receiveNextNonHeartbeatFrame())
 
@@ -1503,7 +1693,7 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                     assertEquals(ConnectionGeneration(1L), handle.environmentHub.activeGeneration(envB))
                     assertNotEquals(envA, envB)
 
-                    // Dispatching on gatewayA MUST immediately fail with EnvironmentOffline — NEVER route to env-B or local host!
+                    // An offline binding must fail immediately, without routing to env-B.
                     val offlineDir = assertIs<RemoteExecutionResult.Failure>(
                         gatewayA.validateDirectory(EnvironmentOperation.ValidateDirectory("/tmp")),
                     )
@@ -1524,12 +1714,14 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
         }
     }
 
-    test("GlobalRpc exposes built-in local plus live daemons, revokeEnvironment, remote createSession, and isolated (environmentId, cwd) session groups") {
+    test("GlobalRpc starts with no environments, routes to registered daemons, and isolates same-cwd session groups through revocation") {
         val env = loadStage404PgEnvOrNull() ?: return@test
         withTimeout(90.seconds) {
             withStage404LiveServer(env = env) { _, tokenStore, _, handle, httpClient, _, baseWs ->
-                val envMac = EnvironmentId("env-macbook")
+                // The former reserved ID is now just another daemon ID, not a default or a fallback.
+                val envMac = EnvironmentId("local")
                 val envLinux = EnvironmentId("env-linuxbox")
+                val sharedPath = "/workspace/shared"
                 val frontendTok = tokenStore.createToken("multi-env-fe", TokenRole.FrontendClient)
                 val tokMac = tokenStore.createToken("tok-mac", TokenRole.EnvironmentAgent, envMac)
                 val tokLinux = tokenStore.createToken("tok-linux", TokenRole.EnvironmentAgent, envLinux)
@@ -1541,8 +1733,6 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                 var feTransport: WebSocketRpcTransport? = null
                 var wsMac: DefaultClientWebSocketSession? = null
                 var wsLinux: DefaultClientWebSocketSession? = null
-                var macResponder: kotlinx.coroutines.Job? = null
-                var linuxResponder: kotlinx.coroutines.Job? = null
                 try {
                     val openedTransport = WebSocketRpcTransport(feWs, currentCoroutineContext()).also { feTransport = it }
                     val feClient = object : InitializedKrpcClient(
@@ -1551,40 +1741,36 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                     ) {}
                     val global = RestoringRpcClient(feClient).withService<GlobalRpc>()
 
-                    // 1. Before any daemon connects, GlobalRpc exposes built-in "local" Online and refuses revoking it
-                    val initialEnvs = global.getEnvironments()
-                    assertEquals(listOf(BuiltInLocalEnvironmentId), initialEnvs.map { it.environmentId })
-                    assertEquals(EnvironmentStatus.Online, initialEnvs.single().status)
-                    assertFalse(global.revokeEnvironment(BuiltInLocalEnvironmentId))
-
-                    // 2. Reject daemon attempting to impersonate built-in "local"
-                    val fakeLocalTok = tokenStore.createToken("tok-fake-local", TokenRole.EnvironmentAgent, BuiltInLocalEnvironmentId)
-                    val localHijackWs = httpClient.webSocketSession(
-                        urlString = "$baseWs$AgentConnectWebSocketPath",
-                        block = { header(HttpHeaders.Authorization, "Bearer ${fakeLocalTok.plaintextToken}") },
-                    )
-                    try {
-                        localHijackWs.sendControlFrame(
-                            EnvironmentControlFrame.AgentHello(
-                                protocolVersion = EnvironmentControlProtocolVersion,
-                                expectedBackendInstanceId = handle.backendInstanceId,
-                                environmentId = BuiltInLocalEnvironmentId,
-                                displayName = "Spoofed Local",
-                                osPlatform = OsPlatform.Linux,
-                                hostname = "spoof",
-                                capabilities = EnvironmentCapabilities(),
-                            ),
+                    assertTrue(global.getEnvironments().isEmpty())
+                    assertTrue(withTimeout(5.seconds) { global.getEnvironmentsFlow().first() }.isEmpty())
+                    val directoryQuery = DirectoryQuery(path = sharedPath, launchBaseDirectory = "")
+                    suspend fun assertDirectoryFailure(environmentId: String?, expected: DirectoryQueryFailure) {
+                        val selected = directoryQuery.copy(environmentId = environmentId)
+                        assertEquals(
+                            DirectoryValidationResult.Failure(expected),
+                            global.validateDirectory(selected),
                         )
-                        val rejected = assertIs<EnvironmentControlFrame.HandshakeRejected>(
-                            localHijackWs.receiveNextNonHeartbeatFrame(),
+                        assertEquals(
+                            DirectoryListResult.Failure(expected),
+                            global.listDirectories(selected),
                         )
-                        assertEquals(HandshakeErrorCode.INVALID_HELLO, rejected.code)
-                    } finally {
-                        runCatching { localHijackWs.close() }
                     }
 
-                    // 3. Connect two live daemons (envMac & envLinux) and respond to ValidateDirectory("/workspace/shared")
-                    val sharedPath = Files.createTempDirectory("kodex-stage404-shared-").toFile().apply { deleteOnExit() }.canonicalPath
+                    assertDirectoryFailure(null, DirectoryQueryFailure.EnvironmentRequired)
+                    assertDirectoryFailure(envMac.value, DirectoryQueryFailure.UnknownEnvironment)
+                    assertEquals(
+                        SessionSpawnResult.Rejected(SessionSpawnRejection.EnvironmentRequired),
+                        global.spawnSession(SessionSpawnRequest(launchDirectory = sharedPath)),
+                    )
+                    assertEquals(
+                        SessionSpawnResult.Rejected(SessionSpawnRejection.UnknownEnvironment),
+                        global.spawnSession(
+                            SessionSpawnRequest(launchDirectory = sharedPath, environmentId = envMac.value),
+                        ),
+                    )
+                    assertFalse(global.revokeEnvironment(EnvironmentId("never-registered-no-token")))
+                    assertTrue(global.listSessionGroups().isEmpty())
+
                     val (connectedMac, _) = connectAgentAndWelcome(
                         httpClient,
                         baseWs,
@@ -1595,38 +1781,11 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                             environmentId = envMac,
                             displayName = "MacBook Pro",
                             osPlatform = OsPlatform.Macos,
-                            hostname = "mbp.local",
+                            hostname = "dev.mac",
                             capabilities = EnvironmentCapabilities(),
                         ),
                     )
                     wsMac = connectedMac
-                    macResponder = launch {
-                        try {
-                            while (true) {
-                                val frame = connectedMac.receiveNextNonHeartbeatFrameOrNull(200L) ?: continue
-                                if (frame is EnvironmentControlFrame.DispatchCall &&
-                                    frame.operation is EnvironmentOperation.ValidateDirectory
-                                ) {
-                                    val target = (frame.operation as EnvironmentOperation.ValidateDirectory).path
-                                    connectedMac.sendControlFrame(
-                                        EnvironmentControlFrame.CallResult(
-                                            callId = frame.callId,
-                                            generation = frame.generation,
-                                            outcome = EnvironmentCallOutcome.Succeeded(
-                                                EnvironmentOperationResult.DirectoryValidation(
-                                                    valid = target == sharedPath,
-                                                    canonicalPath = if (target == sharedPath) sharedPath else null,
-                                                ),
-                                            ),
-                                        ),
-                                    )
-                                }
-                            }
-                        } catch (_: kotlinx.coroutines.channels.ClosedReceiveChannelException) {
-                            // Expected when global.revokeEnvironment(envMac) closes the daemon WebSocket.
-                        }
-                    }
-
                     val (connectedLinux, _) = connectAgentAndWelcome(
                         httpClient,
                         baseWs,
@@ -1642,66 +1801,49 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                         ),
                     )
                     wsLinux = connectedLinux
-                    linuxResponder = launch {
-                        try {
-                            while (true) {
-                                val frame = connectedLinux.receiveNextNonHeartbeatFrameOrNull(200L) ?: continue
-                                if (frame is EnvironmentControlFrame.DispatchCall &&
-                                    frame.operation is EnvironmentOperation.ValidateDirectory
-                                ) {
-                                    val target = (frame.operation as EnvironmentOperation.ValidateDirectory).path
-                                    connectedLinux.sendControlFrame(
-                                        EnvironmentControlFrame.CallResult(
-                                            callId = frame.callId,
-                                            generation = frame.generation,
-                                            outcome = EnvironmentCallOutcome.Succeeded(
-                                                EnvironmentOperationResult.DirectoryValidation(
-                                                    valid = target == sharedPath,
-                                                    canonicalPath = if (target == sharedPath) sharedPath else null,
-                                                ),
-                                            ),
-                                        ),
-                                    )
-                                }
-                            }
-                        } catch (_: kotlinx.coroutines.channels.ClosedReceiveChannelException) {
-                            // Clean shutdown when socket closes.
+
+                    withTimeout(10.seconds) {
+                        global.getEnvironmentsFlow().first { environments ->
+                            environments.associate { it.environmentId to it.status } == mapOf(
+                                envMac to EnvironmentStatus.Online,
+                                envLinux to EnvironmentStatus.Online,
+                            )
                         }
                     }
 
-                    val onlineSnapshot = withTimeout(10.seconds) {
-                        global.getEnvironmentsFlow().first { list ->
-                            list.size == 3 &&
-                                list.first().environmentId == BuiltInLocalEnvironmentId &&
-                                list.any { it.environmentId == envMac && it.status == EnvironmentStatus.Online } &&
-                                list.any { it.environmentId == envLinux && it.status == EnvironmentStatus.Online }
-                        }
+                    // Create sessions at the same daemon path. Each validation must reach the selected socket.
+                    val validDirectory = EnvironmentOperationResult.DirectoryValidation(
+                        valid = true,
+                        canonicalPath = sharedPath,
+                    )
+                    val macRoot = connectedMac.withDirectoryValidation(sharedPath, validDirectory) {
+                        global.createSession(sharedPath, environmentId = envMac.value)
                     }
-                    assertEquals(BuiltInLocalEnvironmentId, onlineSnapshot.first().environmentId)
+                    val linuxRoot = connectedLinux.withDirectoryValidation(sharedPath, validDirectory) {
+                        global.createSession(sharedPath, environmentId = envLinux.value)
+                    }
 
-                    // 4. Create sessions with the IDENTICAL cwd across "local", envMac, and envLinux
-                    val localRoot = global.createSession(sharedPath)
-                    val macRoot = global.createSession(sharedPath, environmentId = envMac.value)
-                    val linuxRoot = global.createSession(sharedPath, environmentId = envLinux.value)
-
-                    assertEquals("local", global.getSessionEnvironmentId(localRoot))
                     assertEquals(envMac.value, global.getSessionEnvironmentId(macRoot))
                     assertEquals(envLinux.value, global.getSessionEnvironmentId(linuxRoot))
 
-                    // Invalid remote directory on envMac is rejected cleanly
-                    assertFailsWith<Exception> {
-                        global.createSession("/workspace/missing", environmentId = envMac.value)
+                    val missingPath = "$sharedPath/missing"
+                    connectedMac.withDirectoryValidation(
+                        expectedPath = missingPath,
+                        result = EnvironmentOperationResult.DirectoryValidation(valid = false, canonicalPath = null),
+                    ) {
+                        assertFailsWith<Exception> {
+                            global.createSession(missingPath, environmentId = envMac.value)
+                        }
                     }
 
-                    // 5. Verify 3 distinct SessionGroupSummary rows and strictly isolated listSessionsInGroup pages!
+                    // The (environmentId, cwd) key keeps the groups and their pages distinct.
                     val allGroups = global.listSessionGroups().filter { it.cwd == sharedPath }
-                    assertEquals(3, allGroups.size)
+                    assertEquals(2, allGroups.size)
                     assertEquals(
-                        setOf("local", envMac.value, envLinux.value),
+                        setOf(envMac.value, envLinux.value),
                         allGroups.map { it.environmentId }.toSet(),
                     )
 
-                    val localPage = global.listSessionsInGroup(sharedPath, includeArchived = true, limit = 10)
                     val macPage = global.listSessionsInGroup(
                         cwd = sharedPath,
                         includeArchived = true,
@@ -1714,26 +1856,33 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                         limit = 10,
                         environmentId = envLinux.value,
                     )
-                    assertEquals("local", localPage.environmentId)
-                    assertEquals(listOf(localRoot), localPage.entries.map { it.rootAgentId })
                     assertEquals(envMac.value, macPage.environmentId)
                     assertEquals(listOf(macRoot), macPage.entries.map { it.rootAgentId })
                     assertEquals(envLinux.value, linuxPage.environmentId)
                     assertEquals(listOf(linuxRoot), linuxPage.entries.map { it.rootAgentId })
 
-                    // 6. Revoke envMac over GlobalRpc -> transitions to Revoked on getEnvironmentsFlow() while local & envLinux stay Online
+                    // Revoking this daemon must not affect the other daemon or rebind its sessions.
                     assertTrue(global.revokeEnvironment(envMac))
                     val postRevoke = withTimeout(10.seconds) {
                         global.getEnvironmentsFlow().first { list ->
                             list.any { it.environmentId == envMac && it.status == EnvironmentStatus.Revoked }
                         }
                     }
-                    assertEquals(EnvironmentStatus.Online, postRevoke.first { it.environmentId == BuiltInLocalEnvironmentId }.status)
-                    assertEquals(EnvironmentStatus.Online, postRevoke.first { it.environmentId == envLinux }.status)
+                    assertEquals(EnvironmentStatus.Online, postRevoke.single { it.environmentId == envLinux }.status)
+                    assertDirectoryFailure(envMac.value, DirectoryQueryFailure.EnvironmentRevoked)
+                    assertEquals(envMac.value, global.getSessionEnvironmentId(macRoot))
+                    assertNull(connectedLinux.receiveNextNonHeartbeatFrameOrNull())
+
+                    connectedLinux.close()
+                    withTimeout(10.seconds) {
+                        global.getEnvironmentsFlow().first { environments ->
+                            environments.any { it.environmentId == envLinux && it.status == EnvironmentStatus.Offline }
+                        }
+                    }
+                    assertDirectoryFailure(envLinux.value, DirectoryQueryFailure.EnvironmentOffline)
+                    assertEquals(envLinux.value, global.getSessionEnvironmentId(linuxRoot))
                 } finally {
                     withContext(NonCancellable) {
-                        macResponder?.cancelAndJoin()
-                        linuxResponder?.cancelAndJoin()
                         runCatching { wsMac?.close() }
                         runCatching { wsLinux?.close() }
                         feTransport?.shutdown()

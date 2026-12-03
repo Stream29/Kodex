@@ -4,7 +4,6 @@ import io.github.stream29.kodex.agentsession.contract.StoredAgent
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.postgres.AgentCommitsTable
 import io.github.stream29.kodex.agentstorage.postgres.AgentsTable
-import io.github.stream29.kodex.agentstorage.postgres.DefaultSessionEnvironmentId
 import io.github.stream29.kodex.agentstorage.postgres.SessionCatalogViewTable
 import org.jetbrains.exposed.v1.core.CustomFunction
 import org.jetbrains.exposed.v1.core.LongColumnType
@@ -78,7 +77,7 @@ internal object PostgresAgentRecords {
             ?.toStoredAgent()
 
     fun JdbcTransaction.createRoot(
-        environmentId: String = DefaultSessionEnvironmentId,
+        environmentId: String,
     ): AgentId {
         val nextId = Table.Dual.select(NextAgentIdExpr).single()[NextAgentIdExpr].toInt()
         AgentsTable.insert {

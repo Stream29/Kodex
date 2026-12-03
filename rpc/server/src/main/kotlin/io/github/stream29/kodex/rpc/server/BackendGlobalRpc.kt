@@ -14,8 +14,6 @@ import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupSummary
 import io.github.stream29.kodex.app.settings.contract.SettingsAccountUsageState
 import io.github.stream29.kodex.app.settings.contract.SettingsAuthenticationState
 import io.github.stream29.kodex.cli.settings.KodexAuthSource
-import io.github.stream29.kodex.env.protocol.BuiltInLocalEnvironmentId
-import io.github.stream29.kodex.env.protocol.BuiltInLocalEnvironmentIdValue
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.mcp.contract.McpCatalogTool
@@ -27,7 +25,6 @@ import io.github.stream29.kodex.openai.accountusage.CodexRateLimitResetOutcome
 import io.github.stream29.kodex.rpc.contract.GlobalRpc
 import io.github.stream29.kodex.rpc.models.*
 import io.github.stream29.kodex.utils.coroutines.supervisorChildScope
-import io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSystem
 import io.github.stream29.kodex.utils.osenvironment.userHomeDirectory
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.async
@@ -56,11 +53,19 @@ internal class BackendGlobalRpc(
     private val home: Path? = null,
     private val clock: Clock = Clock.System,
 ) : GlobalRpc {
+    // Cloud access operations belong to the authenticated transport, not the backend business graph.
+    override suspend fun listDeviceTokens(): List<AccessDeviceToken> = cloudAccessUnavailable()
+    override suspend fun createDeviceToken(request: CreateAccessDeviceToken): IssuedAccessDeviceToken = cloudAccessUnavailable()
+    override suspend fun revokeDeviceToken(id: String): Boolean = cloudAccessUnavailable()
+    override suspend fun listPasskeys(): List<AccessPasskey> = cloudAccessUnavailable()
+    override suspend fun deletePasskey(id: String): Boolean = cloudAccessUnavailable()
+    override suspend fun changeAccessPassword(request: ChangeAccessPassword): AccessPasswordChangeResult = cloudAccessUnavailable()
+    override suspend fun logoutAllBrowserSessions(): Unit = cloudAccessUnavailable()
+
     private val operations: CoroutineScope = scope.supervisorChildScope()
-    private val paths by lazy {
+    private val contextPaths by lazy {
         val roots = settings.contextSettings.value
-        BackendPathProvider(
-            SystemCoroutineFileSystem,
+        BackendContextPathEvaluator(
             userHomeDirectory(),
             roots.agentsHome,
             roots.kodexHome,
@@ -90,24 +95,22 @@ internal class BackendGlobalRpc(
     override suspend fun validateDirectory(query: DirectoryQuery): DirectoryValidationResult {
         ensureAdmission()
         val envId = query.environmentId?.trim()?.takeIf(String::isNotEmpty)
-        if (envId != null) {
-            persistence.validateEnvironmentDirectory(envId, query)?.let { return it }
-        }
-        return paths.validateDirectory(query)
+            ?: return DirectoryValidationResult.Failure(DirectoryQueryFailure.EnvironmentRequired)
+        return persistence.validateEnvironmentDirectory(envId, query)
+            ?: DirectoryValidationResult.Failure(DirectoryQueryFailure.EnvironmentOffline)
     }
 
     override suspend fun listDirectories(query: DirectoryQuery): DirectoryListResult {
         ensureAdmission()
         val envId = query.environmentId?.trim()?.takeIf(String::isNotEmpty)
-        if (envId != null) {
-            persistence.listEnvironmentDirectories(envId, query)?.let { return it }
-        }
-        return paths.listDirectories(query)
+            ?: return DirectoryListResult.Failure(DirectoryQueryFailure.EnvironmentRequired)
+        return persistence.listEnvironmentDirectories(envId, query)
+            ?: DirectoryListResult.Failure(DirectoryQueryFailure.EnvironmentOffline)
     }
 
     override suspend fun evaluateContextPaths(query: ContextPathQuery): ContextPathEvaluation {
         ensureAdmission()
-        return paths.evaluateContextPaths(query)
+        return contextPaths.evaluate(query)
     }
 
     override suspend fun getSettings(): BackendSettings = observation { settings.settings.value }
@@ -170,11 +173,7 @@ internal class BackendGlobalRpc(
     }
 
     override suspend fun revokeEnvironment(environmentId: EnvironmentId): Boolean = inBackend {
-        if (environmentId == BuiltInLocalEnvironmentId || environmentId.value.trim() == BuiltInLocalEnvironmentIdValue) {
-            false
-        } else {
-            persistence.revokeEnvironment(environmentId)
-        }
+        persistence.revokeEnvironment(environmentId)
     }
 
     override suspend fun getSessionEnvironmentId(rootAgentId: AgentId): String =
@@ -203,7 +202,7 @@ internal class BackendGlobalRpc(
 
     override fun getSessionGroupNonceFlow(cwd: String?, environmentId: String): Flow<Long> = flow {
         ensureAdmission()
-        val normalizedEnv = environmentId.trim().ifEmpty { BuiltInLocalEnvironmentIdValue }
+        val normalizedEnv = environmentId.trim()
         emitAll(persistence.sessionGroupNonce(cwd, normalizedEnv))
     }
 
@@ -214,7 +213,7 @@ internal class BackendGlobalRpc(
         environmentId: String,
     ): SessionGroupPage {
         ensureAdmission()
-        val normalizedEnv = environmentId.trim().ifEmpty { BuiltInLocalEnvironmentIdValue }
+        val normalizedEnv = environmentId.trim()
         val page = persistence.listSessionsInGroup(cwd, includeArchived, limit, normalizedEnv)
         return SessionGroupPage(
             cwd = cwd,

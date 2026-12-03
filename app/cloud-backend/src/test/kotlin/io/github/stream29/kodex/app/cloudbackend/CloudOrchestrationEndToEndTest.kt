@@ -10,6 +10,7 @@ import io.github.stream29.kodex.agentstorage.postgres.PostgresCredentials
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.agentstorage.postgres.PostgresSslMode
 import io.github.stream29.kodex.agentstorage.postgres.grantReadOnlySqlRole
+import io.github.stream29.kodex.agentturn.inmemory.InMemoryTurnStore
 import io.github.stream29.kodex.backend.BackendBusinessProtocol
 import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
 import io.github.stream29.kodex.cli.settings.SessionTitleSettings
@@ -185,7 +186,6 @@ private suspend fun withLiveTlsCloudBackend(
     block: suspend CoroutineScope.(LiveTlsCloudContext) -> Unit,
 ) {
     val tempRoot = Files.createTempDirectory("kodex-c3-orchestration-").toFile()
-    val defaultWorkspace = File(tempRoot, "server-workspace").apply { mkdirs() }
     val certFile = File(tempRoot, "server.crt")
     val keyFile = File(tempRoot, "server.key")
     generateOrchestrationLoopbackCert(certFile, keyFile)
@@ -224,6 +224,7 @@ private suspend fun withLiveTlsCloudBackend(
                         newSession = KodexNewSessionSettings(model = OpenAiModelId("test-model")),
                     ),
                     createLoginClient = { OrchestrationStubLoginClient },
+                    turnStore = InMemoryTurnStore(),
                     createClient = {
                         mockOpenAiClient {
                             listModels { OpenAiResult.Success(ModelsResponse(emptyList())) }
@@ -249,7 +250,6 @@ private suspend fun withLiveTlsCloudBackend(
                             certificatePath = certFile.absolutePath,
                             privateKeyPath = keyFile.absolutePath,
                         ),
-                        workingDirectory = defaultWorkspace.absolutePath,
                         environmentHub = hubConfig,
                     )
                     withCloudBackendServer(
@@ -589,7 +589,9 @@ val cloudOrchestrationEndToEndTest by testSuite(compartment = { TestCompartment.
                     val sessionId = run {
                         val fe1 = openBearerRpcSession(ctx.httpClient, ctx.baseWss, frontend1Token.plaintextToken)
                         try {
-                            fe1.global.createSession(alphaWork.absolutePath)
+                            fe1.global.createSession(alphaWork.absolutePath, envAlphaId.value).also {
+                                assertEquals(envAlphaId.value, fe1.global.getSessionEnvironmentId(it))
+                            }
                         } finally {
                             fe1.closeCleanly()
                         }
@@ -808,8 +810,9 @@ val cloudOrchestrationEndToEndTest by testSuite(compartment = { TestCompartment.
                         assertFailsWith<BackendLocalCredentialRequired> {
                             browserRpc.global.queryAgentSql("SELECT agent_id, root_agent_id FROM agents")
                         }
-                        val cookieSessionId = browserRpc.global.createSession(betaWork.absolutePath)
+                        val cookieSessionId = browserRpc.global.createSession(betaWork.absolutePath, envBetaId.value)
                         assertTrue(browserRpc.global.isRootAgent(cookieSessionId))
+                        assertEquals(envBetaId.value, browserRpc.global.getSessionEnvironmentId(cookieSessionId))
                         val catalog = browserRpc.global.getSessionCatalog(includeArchived = false)
                         assertTrue(catalog.any { it.rootAgentId == sessionId })
                         assertTrue(catalog.any { it.rootAgentId == cookieSessionId })
@@ -912,7 +915,7 @@ val cloudOrchestrationEndToEndTest by testSuite(compartment = { TestCompartment.
 
                     // 1. frontend-1 connects via Bearer /rpc/v1, creates a Session, keeps alive, and mutates persisted settings.
                     val fe1 = openBearerRpcSession(ctx.httpClient, ctx.baseWss, fe1Token.plaintextToken)
-                    val sessionId = fe1.global.createSession(alphaWork.absolutePath)
+                    val sessionId = fe1.global.createSession(alphaWork.absolutePath, envAlphaId.value)
                     fe1.runtime.keepAgentAlive(sessionId)
                     val nonce1 = fe1.runtime.getCacheNonce(sessionId)
                     val latestIdx1 = fe1.runtime.getLatestIndex(sessionId)

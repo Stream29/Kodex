@@ -10,10 +10,10 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCreatedEvent
 import io.github.stream29.kodex.agentstorage.contract.ext.initialize
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAtOrNull
-import io.github.stream29.kodex.env.protocol.BuiltInLocalEnvironmentIdValue
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.ModelInfo
 import io.github.stream29.kodex.rpc.models.DirectoryQuery
+import io.github.stream29.kodex.rpc.models.DirectoryQueryFailure
 import io.github.stream29.kodex.rpc.models.DirectoryValidationResult
 import io.github.stream29.kodex.rpc.models.SubagentSpawnRejection
 import io.github.stream29.kodex.rpc.models.SubagentSpawnRequest
@@ -50,29 +50,29 @@ internal class BackendSubagentSpawner(
         val sessionEnvId = repository.getSessionEnvironmentId(parentId)
             ?.trim()
             ?.takeIf(String::isNotEmpty)
-            ?: BuiltInLocalEnvironmentIdValue
+            ?: return SubagentSpawnResult.Rejected(SubagentSpawnRejection.InvalidSource)
+        var directoryFailure: DirectoryQueryFailure? = null
         val settings = when (val decision = decideSubagentCreation(
             parent = parentSettings,
             modelOverride = request.model,
             effortOverride = request.reasoningEffort,
             directoryOverride = request.workingDirectory,
             models = models,
-            resolveDirectory = { value, mustBeAbsolute ->
-                if (sessionEnvId != BuiltInLocalEnvironmentIdValue) {
-                    val remoteResult = validateEnvironmentDirectory(
-                        sessionEnvId,
-                        DirectoryQuery(
-                            path = value,
-                            launchBaseDirectory = parentSettings.cwd,
-                            environmentId = sessionEnvId,
-                        ),
-                    )
-                    when (remoteResult) {
-                        is DirectoryValidationResult.Directory -> remoteResult.path
-                        is DirectoryValidationResult.Failure, null -> null
+            resolveDirectory = { value, _ ->
+                val result = validateEnvironmentDirectory(
+                    sessionEnvId,
+                    DirectoryQuery(value, parentSettings.cwd, sessionEnvId),
+                )
+                when (result) {
+                    is DirectoryValidationResult.Directory -> result.path
+                    is DirectoryValidationResult.Failure -> {
+                        directoryFailure = result.reason
+                        null
                     }
-                } else {
-                    resolveSpawnDirectory(value, mustBeAbsolute)
+                    null -> {
+                        directoryFailure = DirectoryQueryFailure.EnvironmentOffline
+                        null
+                    }
                 }
             },
         )) {
@@ -80,7 +80,12 @@ internal class BackendSubagentSpawner(
             SubagentCreationDecision.Rejected.CreationRejected ->
                 return SubagentSpawnResult.Rejected(SubagentSpawnRejection.CreationRejected)
             SubagentCreationDecision.Rejected.InvalidDirectory ->
-                return SubagentSpawnResult.Rejected(SubagentSpawnRejection.InvalidDirectory)
+                return SubagentSpawnResult.Rejected(when (directoryFailure) {
+                    DirectoryQueryFailure.UnknownEnvironment -> SubagentSpawnRejection.UnknownEnvironment
+                    DirectoryQueryFailure.EnvironmentOffline -> SubagentSpawnRejection.EnvironmentOffline
+                    DirectoryQueryFailure.EnvironmentRevoked -> SubagentSpawnRejection.EnvironmentRevoked
+                    else -> SubagentSpawnRejection.InvalidDirectory
+                })
             SubagentCreationDecision.Rejected.InvalidConfiguration ->
                 return SubagentSpawnResult.Rejected(SubagentSpawnRejection.InvalidConfiguration)
         }

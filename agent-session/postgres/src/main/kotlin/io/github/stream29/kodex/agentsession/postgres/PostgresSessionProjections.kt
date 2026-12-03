@@ -9,7 +9,6 @@ import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.lockA
 import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.requireRoot
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.postgres.AgentsTable
-import io.github.stream29.kodex.agentstorage.postgres.DefaultSessionEnvironmentId
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.agentstorage.postgres.SessionCatalogGroup
 import io.github.stream29.kodex.agentstorage.postgres.SessionCatalogViewTable
@@ -291,7 +290,7 @@ internal class PostgresSessionProjections(
             .withDistinct()
             .where { AgentsTable.agentId inList runningAgentIds.map { it.value } }
             .associate { row ->
-                val envId = row[SessionCatalogViewTable.environmentId].ifBlank { DefaultSessionEnvironmentId }
+                val envId = row[SessionCatalogViewTable.environmentId]
                 AgentId(row[AgentsTable.rootAgentId]) to SessionCatalogGroup(
                     cwd = row[SessionCatalogViewTable.cwd],
                     environmentId = envId,

@@ -15,7 +15,6 @@ import io.github.stream29.kodex.cli.sessiontitle.SessionTitleGenerator
 import io.github.stream29.kodex.cli.sessiontitle.attachSessionTitleGeneration
 import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
 import io.github.stream29.kodex.cli.settings.SessionTitleSettings
-import io.github.stream29.kodex.env.protocol.BuiltInLocalEnvironmentIdValue
 import io.github.stream29.kodex.openai.Reasoning
 import io.github.stream29.kodex.openai.ModelInfo
 import io.github.stream29.kodex.rpc.models.DirectoryQuery
@@ -48,7 +47,6 @@ internal class BackendSessionManagement(
     private val titleGenerator: SessionTitleGenerator,
     private val checkAdmission: () -> Unit = {},
     private val validateEnvironmentDirectory: suspend (String, DirectoryQuery) -> DirectoryValidationResult? = { _, _ -> null },
-    private val isEnvironmentRevoked: suspend (String) -> Boolean = { false },
 ) {
     private val operations: CoroutineScope = repository.supervisorChildScope()
     private val commands = Mutex()
@@ -73,36 +71,13 @@ internal class BackendSessionManagement(
 
     suspend fun createSession(
         cwd: String,
-        environmentId: String = BuiltInLocalEnvironmentIdValue,
+        environmentId: String,
     ): AgentId = inBackend {
         commands.withLock {
-            val normalizedEnvId = environmentId.trim().ifEmpty { BuiltInLocalEnvironmentIdValue }
-            if (normalizedEnvId != BuiltInLocalEnvironmentIdValue && isEnvironmentRevoked(normalizedEnvId)) {
-                throw IllegalArgumentException("Environment '$normalizedEnvId' is revoked.")
-            }
-            val resolvedCwd = if (normalizedEnvId == BuiltInLocalEnvironmentIdValue) {
-                resolveSpawnDirectory(cwd, mustBeAbsolute = false)
-                    ?: throw IllegalArgumentException("Invalid working directory '$cwd' on environment '$normalizedEnvId'.")
-            } else {
-                val remoteValidated = validateEnvironmentDirectory(
-                    normalizedEnvId,
-                    DirectoryQuery(
-                        path = cwd,
-                        launchBaseDirectory = "",
-                        environmentId = normalizedEnvId,
-                    ),
-                )
-                when (remoteValidated) {
-                    is DirectoryValidationResult.Directory -> remoteValidated.path
-                    is DirectoryValidationResult.Failure ->
-                        throw IllegalArgumentException(
-                            "Invalid working directory '$cwd' on environment '$normalizedEnvId': ${remoteValidated.reason}",
-                        )
-                    null ->
-                        throw IllegalArgumentException(
-                            "Environment '$normalizedEnvId' is unavailable or cannot validate working directory '$cwd'.",
-                        )
-                }
+            val normalizedEnvId = environmentId.trim()
+            require(normalizedEnvId.isNotEmpty()) { "Select an online kodex daemon before creating a session." }
+            val resolvedCwd = requireValidatedDirectory(normalizedEnvId, cwd) { query ->
+                validateEnvironmentDirectory(normalizedEnvId, query)
             }
             val defaults = newSessionDefaults()
             val initialSettings = KodexAgentSettings(
@@ -142,40 +117,23 @@ internal class BackendSessionManagement(
                     ?: return@withLock SessionSpawnResult.Rejected(SessionSpawnRejection.InvalidSource)
             }
             val sourceEnvId = request.source?.let { source ->
-                repository.getSessionEnvironmentId(source.agentId)?.trim()?.ifEmpty { BuiltInLocalEnvironmentIdValue }
+                repository.getSessionEnvironmentId(source.agentId)?.trim()?.takeIf(String::isNotEmpty)
+                    ?: return@withLock SessionSpawnResult.Rejected(SessionSpawnRejection.InvalidSource)
             }
-            val effectiveEnvironmentId = requestedEnvironmentId?.trim()?.ifEmpty { BuiltInLocalEnvironmentIdValue }
+            val effectiveEnvironmentId = requestedEnvironmentId?.trim()
                 ?: sourceEnvId
-                ?: BuiltInLocalEnvironmentIdValue
-            if (effectiveEnvironmentId != BuiltInLocalEnvironmentIdValue && isEnvironmentRevoked(effectiveEnvironmentId)) {
-                return@withLock SessionSpawnResult.Rejected(SessionSpawnRejection.InvalidConfiguration)
-            }
+                ?: return@withLock SessionSpawnResult.Rejected(SessionSpawnRejection.EnvironmentRequired)
             // Forbid inheriting or rebasing cwd across different execution environments.
-            val canInheritCwd = inherited != null && (sourceEnvId == null || sourceEnvId == effectiveEnvironmentId)
-            val cwd = if (effectiveEnvironmentId != BuiltInLocalEnvironmentIdValue) {
-                val remoteTargetPath = request.workingDirectory
-                    ?: (if (canInheritCwd) inherited.cwd else null)
-                    ?: "~"
-                val remoteLaunchBase = if (canInheritCwd) inherited.cwd else ""
-                val remoteValidated = validateEnvironmentDirectory(
-                    effectiveEnvironmentId,
-                    DirectoryQuery(
-                        path = remoteTargetPath,
-                        launchBaseDirectory = remoteLaunchBase,
-                        environmentId = effectiveEnvironmentId,
-                    ),
-                )
-                when (remoteValidated) {
-                    is DirectoryValidationResult.Directory -> remoteValidated.path
-                    is DirectoryValidationResult.Failure, null ->
-                        return@withLock SessionSpawnResult.Rejected(SessionSpawnRejection.InvalidDirectory)
-                }
-            } else {
-                val localRawDirectory = request.workingDirectory
-                    ?: (if (canInheritCwd) inherited.cwd else null)
-                    ?: request.launchDirectory
-                resolveSpawnDirectory(localRawDirectory, mustBeAbsolute = true)
-                    ?: return@withLock SessionSpawnResult.Rejected(SessionSpawnRejection.InvalidDirectory)
+            val inheritedCwd = inherited?.cwd?.takeIf { sourceEnvId == effectiveEnvironmentId }
+            val target = request.workingDirectory ?: inheritedCwd ?: "~"
+            val cwd = when (val result = validateEnvironmentDirectory(
+                effectiveEnvironmentId,
+                DirectoryQuery(target, inheritedCwd.orEmpty(), effectiveEnvironmentId),
+            )) {
+                is DirectoryValidationResult.Directory -> result.path
+                is DirectoryValidationResult.Failure ->
+                    return@withLock SessionSpawnResult.Rejected(result.reason.toSpawnRejection())
+                null -> return@withLock SessionSpawnResult.Rejected(SessionSpawnRejection.EnvironmentOffline)
             }
             val defaults = newSessionDefaults()
             val model = request.model ?: inherited?.model ?: defaults.model
@@ -303,7 +261,7 @@ internal class BackendSessionManagement(
     private suspend fun create(
         initialSettings: KodexAgentSettings,
         attachAutoTitle: Boolean,
-        environmentId: String? = null,
+        environmentId: String,
         name: (AgentId) -> String,
     ): Pair<AgentId, KodexAgentSession> {
         val rootAgentId = repository.create(environmentId)

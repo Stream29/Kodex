@@ -80,18 +80,14 @@ internal interface ResumableAgentLayer : KodexAgentState {
 }
 
 /**
- * Builds the root Agent runtime.
- *
- * Spawned `exec_command` subprocesses receive `KODEX_HOME` from
- * [KodexAgentDependencies.contextSettings] and `KODEX_AGENT_ID` when
- * [KodexAgentState.agentId] is non-null.
+ * Builds the Agent runtime with tools supplied by the execution environment bridge.
  */
 @OptIn(kotlin.uuid.ExperimentalUuidApi::class)
 public fun KodexAgentState.buildMasterAgentRuntime(
     dependencies: KodexAgentDependencies,
     admitTurn: suspend (() -> Unit) -> Unit = { claim -> claim() },
     turnStore: TurnStore = this.turnStore,
-    environmentId: String = "local",
+    environmentId: String,
 ): AgentRuntime {
     val sessionLogger = RuntimeLogger.session(storage.agentId?.value)
     return try {

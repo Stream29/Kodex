@@ -52,6 +52,7 @@ private fun JdbcTransaction.rootAgent(id: Int) {
     }
     SessionCatalogViewTable.insert {
         it[rootAgentId] = id
+        it[environmentId] = StorageTestDaemonId
     }
 }
 
@@ -348,8 +349,8 @@ val postgresSchemaTest by testSuite {
                 }
                 SessionCatalogViewTable.insert {
                     it[rootAgentId] = 3
-                    it[environmentId] = "local"
-                    it[name] = "Unset Local"
+                    it[environmentId] = StorageTestDaemonId
+                    it[name] = "Unset Daemon Directory"
                     it[cwd] = null
                 }
                 // Simulate legacy retired session_groups and pending_ask_user_deliveries tables present before upgrade.
@@ -399,7 +400,7 @@ val postgresSchemaTest by testSuite {
         withIsolatedPostgresDatabase { db ->
             db.transaction {
                 rootAgent(0)
-                assertEquals(listOf(0, DefaultSessionEnvironmentId, null, null, null, null), catalog(0))
+                assertEquals(listOf(0, StorageTestDaemonId, null, null, null, null), catalog(0))
 
                 val defaultPayload = """{"model":"synthetic"}"""
                 val t2 = Instant.fromEpochSeconds(100, 999_000)
@@ -415,13 +416,13 @@ val postgresSchemaTest by testSuite {
                 put(0, "settings_snapshot", 12, settingsPayload("new", "/new"), createdAt = t2)
                 put(0, "user_message", 15, "{}", createdAt = t15)
                 recomputeSessionCatalog(AgentId(0))
-                assertEquals(listOf(0, DefaultSessionEnvironmentId, "new", "/new", t0, t15), catalog(0))
+                assertEquals(listOf(0, StorageTestDaemonId, "new", "/new", t0, t15), catalog(0))
 
                 AgentCommitsTable.deleteWhere {
                     (agentId eq 0) and (commitIndex greaterEq 12)
                 }
                 recomputeSessionCatalog(AgentId(0))
-                assertEquals(listOf(0, DefaultSessionEnvironmentId, "", ".", t0, t2), catalog(0))
+                assertEquals(listOf(0, StorageTestDaemonId, "", ".", t0, t2), catalog(0))
 
                 put(0, "assistant_message_final", 0, "{}", createdAt = t15)
                 AgentsTable.insert {
@@ -433,7 +434,7 @@ val postgresSchemaTest by testSuite {
                 put(100, "settings_snapshot", 20, settingsPayload("child", "/child"), createdAt = Instant.fromEpochSeconds(1000))
                 recomputeSessionCatalog(AgentId(100))
                 recomputeSessionCatalog(AgentId(0))
-                assertEquals(listOf(0, DefaultSessionEnvironmentId, "", ".", t15, t2), catalog(0))
+                assertEquals(listOf(0, StorageTestDaemonId, "", ".", t15, t2), catalog(0))
                 assertTrue(
                     SessionCatalogViewTable
                         .selectAll()

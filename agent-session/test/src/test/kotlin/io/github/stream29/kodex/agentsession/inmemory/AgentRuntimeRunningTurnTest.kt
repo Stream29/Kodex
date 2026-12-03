@@ -105,7 +105,10 @@ val agentRuntimeRunningTurnTest by testSuite {
                 override suspend fun completeToolCall(completed: AgentCommit.CompletedTool): Int =
                     throw cleanup
             }
-            val runtime = faultingState.buildMasterAgentRuntime(testKodexAgentDependencies(client))
+            val runtime = faultingState.buildMasterAgentRuntime(
+                testKodexAgentDependencies(client),
+                environmentId = io.github.stream29.kodex.agentsession.test.TestDaemonId,
+            )
             val actual = assertFailsWith<CancellationException> { runtime.resume() }
             // Crossing the request child can copy exceptions for JVM stack
             // recovery; preserve cancellation and cleanup, not object identity.

@@ -9,7 +9,6 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettin
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.decodePayloadJson
 import io.github.stream29.kodex.agentstorage.postgres.AgentCommitsTable
 import io.github.stream29.kodex.agentstorage.postgres.AgentsTable
-import io.github.stream29.kodex.agentstorage.postgres.DefaultSessionEnvironmentId
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentOperation
@@ -18,36 +17,22 @@ import io.github.stream29.kodex.rpc.models.NotificationHook
 import io.github.stream29.kodex.rpc.models.NotificationHookType
 import io.github.stream29.kodex.utils.coroutines.cancelAndJoin
 import io.github.stream29.kodex.utils.coroutines.supervisorChildScope
-import io.github.stream29.kodex.utils.shellclient.ProcessSession
-import io.github.stream29.kodex.utils.shellclient.Shell
-import io.github.stream29.kodex.utils.shellclient.ShellClient
-import io.github.stream29.kodex.utils.shellclient.ShellProcessCommand
-import io.github.stream29.kodex.utils.shellclient.default
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineName
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
-import kotlinx.coroutines.NonCancellable
-import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
-import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeout
-import kotlinx.io.files.Path
 import kotlinx.serialization.json.Json
 import org.jetbrains.exposed.v1.core.SortOrder
 import org.jetbrains.exposed.v1.core.and
 import org.jetbrains.exposed.v1.core.eq
 import org.jetbrains.exposed.v1.jdbc.select
-import kotlin.time.Duration.Companion.seconds
 
 private val hookDispatcherLogger = KotlinLogging.logger {}
 private const val NotificationHookQueueCapacity: Int = 64
-private val LocalHookTimeout = 10.seconds
 
 private data class QueuedNotificationHook(
     val notification: Notification,
@@ -63,8 +48,7 @@ private data class QueuedNotificationHook(
  *   `DROP_OLDEST` channel.
  * - Carries root/agent ID, event identity, bound environment, and `cwd`.
  * - Drops stale queued items after session deletion or history revert.
- * - Executes `"local"` hooks on the backend host (non-login, non-TTY, no `AgentCli` credentials)
- *   and remote hooks on the bound Environment Agent via [EnvironmentOperation.InvokeEnvironmentHook]
+ * - Executes hooks on the bound daemon via [EnvironmentOperation.InvokeEnvironmentHook]
  *   (non-login, non-TTY, no replay, no `AgentCli` credentials).
  */
 internal class CloudNotificationHookDispatcher(
@@ -103,35 +87,22 @@ internal class CloudNotificationHookDispatcher(
         }
 
         dispatcherScope.launch(CoroutineName("cloud-notification-hook-worker")) {
-            val localShellScope = supervisorChildScope()
-            val localShell = localShellScope.ShellClient()
-            try {
-                for (item in queue) {
-                    val selected = hooksProvider().filter { item.notification.hookType in it.types }
-                    if (selected.isEmpty()) continue
-                    val stillValid = runCatching { isQueuedItemStillValid(item) }.getOrDefault(false)
-                    if (!stillValid) continue
-                    val payloadJson = Json.encodeToString(Notification.serializer(), item.notification)
-                    for (hook in selected) {
-                        try {
-                            if (item.environmentId == DefaultSessionEnvironmentId) {
-                                executeLocalHook(localShell, hook, item.workingDirectory, payloadJson)
-                            } else {
-                                executeRemoteHook(item.environmentId, hook, item.workingDirectory, payloadJson)
-                            }
-                        } catch (cancelled: CancellationException) {
-                            throw cancelled
-                        } catch (failure: Throwable) {
-                            hookDispatcherLogger.warn(failure) {
-                                "Notification hook '${hook.name}' failed for env='${item.environmentId}' agent=${item.notification.agentId}."
-                            }
+            for (item in queue) {
+                val selected = hooksProvider().filter { item.notification.hookType in it.types }
+                if (selected.isEmpty()) continue
+                val stillValid = runCatching { isQueuedItemStillValid(item) }.getOrDefault(false)
+                if (!stillValid) continue
+                val payloadJson = Json.encodeToString(Notification.serializer(), item.notification)
+                for (hook in selected) {
+                    try {
+                        executeRemoteHook(item.environmentId, hook, item.workingDirectory, payloadJson)
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (failure: Throwable) {
+                        hookDispatcherLogger.warn(failure) {
+                            "Notification hook '${hook.name}' failed for env='${item.environmentId}' agent=${item.notification.agentId}."
                         }
                     }
-                }
-            } finally {
-                withContext(NonCancellable) {
-                    runCatching<Unit> { localShell.close() }
-                    localShellScope.cancelAndJoin()
                 }
             }
         }
@@ -235,49 +206,6 @@ internal class CloudNotificationHookDispatcher(
                         .any()
                 }
                 is Notification.Stop.UnhandledError -> true
-            }
-        }
-    }
-
-    private suspend fun executeLocalHook(
-        shellClient: ShellClient,
-        hook: NotificationHook,
-        workingDirectory: String,
-        payloadJson: String,
-    ) {
-        var process: ProcessSession? = null
-        try {
-            withTimeout(LocalHookTimeout) {
-                val started = shellClient.start(
-                    ShellProcessCommand(
-                        command = hook.command,
-                        workingDirectory = Path(workingDirectory),
-                        shell = Shell.default,
-                        login = false,
-                        tty = false,
-                        environment = emptyMap(),
-                    ),
-                ).also { process = it }
-                started.stdin.send(payloadJson)
-                started.stdin.close()
-                val code = started.exitCode.await()
-                if (code != 0) {
-                    hookDispatcherLogger.warn {
-                        "Local notification hook '${hook.name}' exited with code $code."
-                    }
-                }
-            }
-        } catch (timeout: TimeoutCancellationException) {
-            currentCoroutineContext().ensureActive()
-            hookDispatcherLogger.warn(timeout) {
-                "Local notification hook '${hook.name}' timed out after ${LocalHookTimeout.inWholeSeconds}s."
-            }
-        } finally {
-            withContext(NonCancellable) {
-                process?.let { started ->
-                    runCatching { started.close() }
-                    runCatching { started.exitCode.await() }
-                }
             }
         }
     }

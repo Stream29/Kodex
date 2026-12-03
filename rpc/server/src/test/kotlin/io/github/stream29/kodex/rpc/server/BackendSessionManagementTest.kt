@@ -29,6 +29,7 @@ import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
 import io.github.stream29.kodex.cli.settings.SessionTitleSettings
 import io.github.stream29.kodex.openai.*
 import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
+import io.github.stream29.kodex.rpc.models.DirectoryValidationResult
 import io.github.stream29.kodex.rpc.models.SessionSpawnRequest
 import io.github.stream29.kodex.rpc.models.SessionSpawnSource
 import io.github.stream29.kodex.rpc.models.SessionSpawnResult
@@ -51,7 +52,8 @@ val backendSessionManagementTest by testSuite(compartment = { TestCompartment.Re
             val management = testSessionManagement(repository)
             val directory = SystemCoroutineFileSystem.resolve(SystemTemporaryDirectory)
             val source = assertIs<SessionSpawnResult.Created>(management.spawnSession(SessionSpawnRequest(
-                launchDirectory = directory.toString(), model = OpenAiModelId("caller"), reasoningEffort = ReasoningEffort.High,
+                launchDirectory = "/ignored", workingDirectory = directory.toString(), environmentId = FixtureDaemonId,
+                model = OpenAiModelId("caller"), reasoningEffort = ReasoningEffort.High,
                 serviceTier = ServiceTier.Flex, requestUserInputMode = RequestUserInputMode.NoQuestion,
             )) { emptyList() })
             val caller = repository.openSessions.value.getValue(source.rootAgentId)
@@ -84,10 +86,10 @@ val backendSessionManagementTest by testSuite(compartment = { TestCompartment.Re
             assertEquals(SessionSpawnResult.Rejected(SessionSpawnRejection.InvalidSource),
                 management.spawnSession(request.copy(source = SessionSpawnSource(source.rootAgentId, source.invocationId))) { emptyList() })
             assertEquals(unchanged, repository.listEntries().map { it.rootAgentId })
-            assertEquals(SessionSpawnResult.Rejected(SessionSpawnRejection.InvalidDirectory),
-                management.spawnSession(SessionSpawnRequest("relative-path")) { emptyList() })
+            assertEquals(SessionSpawnResult.Rejected(SessionSpawnRejection.EnvironmentRequired),
+                management.spawnSession(SessionSpawnRequest("/not-a-daemon")) { emptyList() })
             assertEquals(SessionSpawnResult.Rejected(SessionSpawnRejection.InvalidConfiguration),
-                management.spawnSession(SessionSpawnRequest(directory.toString(), model = OpenAiModelId("unavailable"))) {
+                management.spawnSession(SessionSpawnRequest("/ignored", environmentId = FixtureDaemonId, model = OpenAiModelId("unavailable"))) {
                     listOf(ModelInfo(slug = OpenAiModelId("available"), displayName = "Fixture"))
                 })
         }
@@ -115,9 +117,7 @@ val backendSessionManagementTest by testSuite(compartment = { TestCompartment.Re
             var defaults = testNewSessionDefaults()
             var captures = 0
             val management = testSessionManagement(repository, { captures++; defaults })
-            val cwdDir = Path(SystemTemporaryDirectory, "kodex-session-mgmt-项目 with spaces-${kotlin.random.Random.nextInt(1_000_000)}")
-            SystemCoroutineFileSystem.createDirectories(cwdDir)
-            val cwd = SystemCoroutineFileSystem.resolve(cwdDir).toString()
+            val cwd = "/daemon/workspace/项目 with spaces"
             val first = management.createSession(cwd)
             val original = repository.openSessions.value.getValue(first).storage.getSettingsAt(0)
             defaults = KodexNewSessionSettings(
@@ -601,7 +601,14 @@ private fun testSessionManagement(
         newSessionDefaults = newSessionDefaults,
         titleSettings = titleSettings,
         titleGenerator = titleGenerator,
+        validateEnvironmentDirectory = { id, query ->
+            assertEquals(FixtureDaemonId, id)
+            DirectoryValidationResult.Directory(if (query.path in listOf(".", "~")) "/home/fixture" else query.path)
+        },
     )
 
 private fun testNewSessionDefaults(): KodexNewSessionSettings =
     KodexNewSessionSettings(model = OpenAiModelId("test-model"))
+
+private suspend fun BackendSessionManagement.createSession(cwd: String): AgentId =
+    createSession(cwd, FixtureDaemonId)

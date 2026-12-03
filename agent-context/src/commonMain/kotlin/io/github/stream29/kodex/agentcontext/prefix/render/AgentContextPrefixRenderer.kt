@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.agentcontext.prefix.render
 
+import io.github.stream29.kodex.agentcontext.contract.RemoteContextScan
 import io.github.stream29.kodex.agentcontext.prefix.agentsmd.contract.AgentsMdInstructions
 import io.github.stream29.kodex.agentcontext.prefix.contract.AgentContextPrefix
 import io.github.stream29.kodex.agentcontext.prefix.contract.AgentSessionMeta
@@ -18,6 +19,7 @@ import kotlinx.datetime.toLocalDateTime
 
 public actual fun AgentContextPrefix.render(): List<ResponseItem.HistoryItem> {
     val developerSections = listOfNotNull(
+        offlineContext?.render(),
         renderToolCliInstructions(requestUserInputMode),
         availableSkills.takeIf { it.isNotEmpty() }?.render(),
     )
@@ -48,6 +50,21 @@ public actual fun AgentContextPrefix.render(): List<ResponseItem.HistoryItem> {
     }
 }
 
+private fun RemoteContextScan.Offline.render(): String = promptXml {
+    tag("degraded_context") {
+        tag("bound_environment_id") { text(boundEnvironmentId) }
+        text("The bound kodex daemon is offline or disconnected. Its AGENTS.md and Skills were not loaded.")
+        tag("online_environment_ids") {
+            if (onlineEnvironmentIds.isEmpty()) text("(none)")
+            for (id in onlineEnvironmentIds) tag("environment_id") { text(id) }
+        }
+        text(
+            "If you are the root Agent and an appropriate daemon is online, call set_cwd with its " +
+                "environment_id and an absolute directory on that daemon (or ~). Otherwise report the blocker.",
+        )
+    }
+}
+
 internal fun List<AvailableSkill>.render(): String {
     val skills = this
     return promptXml(indented = false) {
@@ -71,7 +88,7 @@ internal fun List<AvailableSkill>.render(): String {
 internal fun renderToolCliInstructions(mode: RequestUserInputMode): String = buildString {
     appendLine("<tool_cli_instructions>")
     appendLine("## Kodex Tool Surface & CLI")
-    appendLine("Direct model tools are fixed to: `exec_command`, `apply_patch`, `read_media`, `update_plan`, and `await_event`.")
+    appendLine("Use the direct model tools advertised in this request. If `set_cwd` is available, use it to change the Agent's working directory.")
     appendLine("Every `exec_command` subprocess automatically inherits `KODEX_AGENT_ID` and `KODEX_HOME`. Use the `kodex` CLI inside `exec_command` for extended capabilities:")
     appendLine("- `kodex tool list`: List all built-in CLI tools and enabled MCP server tools (`<command>\\t<summary>`). Filter with `grep` and run `<command> --help` to inspect options or MCP JSON schemas.")
     appendLine("- `kodex terminal (list | read | write | kill)`: Inspect output, write stdin (`--stdin` / `--eof`), or terminate background shell sessions. Instead of polling, call `await_event` with `{\"events\":[{\"type\":\"terminal_exited\",\"session_id\":123},{\"type\":\"timeout\",\"duration_ms\":300000}]}`, replacing 123 with the terminal ID.")

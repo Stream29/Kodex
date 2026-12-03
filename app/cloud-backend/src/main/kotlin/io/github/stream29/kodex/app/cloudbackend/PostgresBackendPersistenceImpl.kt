@@ -14,7 +14,6 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.contract.StorageFrontier
-import io.github.stream29.kodex.agentstorage.postgres.DefaultSessionEnvironmentId
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentId
@@ -46,7 +45,6 @@ public suspend fun createPostgresBackendPersistence(
     database: PostgresDatabase,
     dependencies: KodexAgentDependencies,
     checkAdmission: () -> Unit = {},
-    environmentId: String = DefaultSessionEnvironmentId,
     dispatcher: CoroutineDispatcher = database.ioDispatcher,
     environmentHub: EnvironmentConnectionHub? = null,
     environmentBridge: CloudEnvironmentRuntimeBridge? = null,
@@ -65,7 +63,6 @@ public suspend fun createPostgresBackendPersistence(
         persistenceScope.PostgresKodexSessionRepository(
             database = database,
             dependencies = effectiveDependencies,
-            environmentId = environmentId,
             dispatcher = dispatcher,
             onDeleteInTransaction = { tx, rootAgentId ->
                 schedules.deleteForSessionInTransaction(tx, rootAgentId)

@@ -114,6 +114,8 @@ exposed-java-time = { module = "org.jetbrains.exposed:exposed-java-time", versio
 exposed-kotlin-datetime = { module = "org.jetbrains.exposed:exposed-kotlin-datetime", version.ref = "exposed" }
 slf4j-simple = { module = "org.slf4j:slf4j-simple", version.ref = "slf4j" }
 bcpkix-jdk18on = { module = "org.bouncycastle:bcpkix-jdk18on", version.ref = "bcpkix" }
+bcprov-jdk18on = { module = "org.bouncycastle:bcprov-jdk18on", version = "1.80.2" }
+webauthn4j-core = { module = "com.webauthn4j:webauthn4j-core", version = "0.32.1.RELEASE" }
 logback-classic = { module = "ch.qos.logback:logback-classic", version.ref = "logback" }
 
 [bundles]

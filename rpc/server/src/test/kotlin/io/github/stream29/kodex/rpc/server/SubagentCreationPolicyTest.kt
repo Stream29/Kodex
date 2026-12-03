@@ -92,3 +92,6 @@ val subagentCreationPolicyTest by testSuite {
             decideSubagentCreation(parent.copy(serviceTier = ServiceTier.Ultrafast), known, null, null, models = { catalog }, resolveDirectory = ::resolveSpawnDirectory))
     }
 }
+
+private fun resolveSpawnDirectory(value: String, mustBeAbsolute: Boolean): String? =
+    value.takeIf { it.isNotBlank() && '\u0000' !in it && (!mustBeAbsolute || Path(it).isAbsolute) }

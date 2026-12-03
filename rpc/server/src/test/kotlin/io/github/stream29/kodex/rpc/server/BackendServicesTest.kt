@@ -70,7 +70,7 @@ val backendServicesTest by testSuite(compartment = { TestCompartment.RealTime })
             val groupChanged = async(start = CoroutineStart.UNDISPATCHED) {
                 services.global.getSessionGroupsNonceFlow().first { it != groupNonce }
             }
-            val agentId = services.global.createSession(home.toString())
+            val agentId = services.global.createSession(home.toString(), FixtureDaemonId)
             groupChanged.await()
             assertEquals(agentId, services.global.getSessionCatalog(false).single().rootAgentId)
 
@@ -158,7 +158,7 @@ val backendServicesTest by testSuite(compartment = { TestCompartment.RealTime })
             }
         }
     }
-    test("real JSON path RPCs use captured backend base and actual built-ins without acquiring a Session") {
+    test("real JSON path RPCs require a daemon and keep config paths lexical without acquiring a Session") {
         withServices { services, _ ->
             val roots = services.settings.contextSettings.value
             val base = Path(roots.kodexHome, "captured-base")
@@ -171,24 +171,30 @@ val backendServicesTest by testSuite(compartment = { TestCompartment.RealTime })
             assertNull(SystemCoroutineFileSystem.metadataOrNull(repository))
             withInMemoryRpc(services::register) { raw ->
                 val global = RestoringRpcClient(raw).withService<GlobalRpc>()
-                val selected = assertIs<DirectoryValidationResult.Directory>(
+                assertEquals(
+                    DirectoryValidationResult.Failure(DirectoryQueryFailure.EnvironmentRequired),
                     global.validateDirectory(DirectoryQuery(".", base.toString())),
                 )
-                val resolved = SystemCoroutineFileSystem.resolve(base).toString()
+                assertEquals(
+                    DirectoryListResult.Failure(DirectoryQueryFailure.UnknownEnvironment),
+                    global.listDirectories(DirectoryQuery(".", base.toString(), "unknown-daemon")),
+                )
+                val selected = assertIs<DirectoryValidationResult.Directory>(
+                    global.validateDirectory(DirectoryQuery(".", base.toString(), FixtureDaemonId)),
+                )
+                val resolved = base.toString()
                 assertEquals(resolved, selected.path)
                 val listing = assertIs<DirectoryListResult.Directories>(
-                    global.listDirectories(DirectoryQuery(".", base.toString())),
+                    global.listDirectories(DirectoryQuery(".", base.toString(), FixtureDaemonId)),
                 )
                 assertEquals(resolved, listing.directory)
-                assertEquals(listOf("a", "B"), listing.children.map { it.name })
-                assertEquals(listOf(Path(Path(resolved), "a").toString(), Path(Path(resolved), "B").toString()),
-                    listing.children.map { it.path })
+                assertTrue(listing.children.isEmpty(), "The daemon listing must not include backend disk entries.")
                 val failure = assertIs<DirectoryValidationResult.Failure>(
-                    global.validateDirectory(DirectoryQuery("not-a-directory", base.toString())),
+                    global.validateDirectory(DirectoryQuery("not-a-directory", base.toString(), FixtureDaemonId)),
                 )
                 assertEquals(DirectoryQueryFailure.NotDirectory, failure.reason)
                 val invalidBase = assertIs<DirectoryListResult.Failure>(
-                    global.listDirectories(DirectoryQuery(".", "relative-base")),
+                    global.listDirectories(DirectoryQuery(".", "relative-base", FixtureDaemonId)),
                 )
                 assertEquals(DirectoryQueryFailure.InvalidLaunchBase, invalidBase.reason)
                 val evaluation = assertIs<ContextPathEvaluation.Evaluated>(
@@ -214,10 +220,8 @@ val backendServicesTest by testSuite(compartment = { TestCompartment.RealTime })
                 val global = client.withService<GlobalRpc>()
                 val runtime = client.withService<AgentRuntimeRpc>()
                 val staleFrontend = global.getSettings()
-                val baseDir = Path(SystemTemporaryDirectory, "kodex-backend-services-${kotlin.random.Random.nextInt(1_000_000)}")
-                val firstCwdPath = Path(baseDir, "旧目录 with spaces").also { SystemCoroutineFileSystem.createDirectories(it) }
-                val firstCwd = SystemCoroutineFileSystem.resolve(firstCwdPath).toString()
-                val first = global.createSession(firstCwd)
+                val firstCwd = "/daemon/workspace/旧目录 with spaces"
+                val first = global.createSession(firstCwd, FixtureDaemonId)
                 val firstNonce = runtime.getCacheNonce(first)
                 val original = runtime.getLastCommitsIn(first, firstNonce, 0, 0, AgentCommitType.SettingsTypes, 1).single().commit as KodexAgentSettings
                 val defaults = KodexNewSessionSettings(
@@ -232,9 +236,8 @@ val backendServicesTest by testSuite(compartment = { TestCompartment.RealTime })
                     staleFrontend, staleFrontend.copy(newSession = defaults),
                 ))
                 assertNotEquals(defaults, staleFrontend.newSession)
-                val cwdPath = Path(baseDir, "新目录 with spaces").also { SystemCoroutineFileSystem.createDirectories(it) }
-                val cwd = SystemCoroutineFileSystem.resolve(cwdPath).toString()
-                val second = global.createSession(cwd)
+                val cwd = "/daemon/workspace/新目录 with spaces"
+                val second = global.createSession(cwd, FixtureDaemonId)
                 val current = runtime.getLastCommitsIn(second, runtime.getCacheNonce(second), 0, 0, AgentCommitType.SettingsTypes, 1).single().commit as KodexAgentSettings
                 assertEquals(defaults.model, current.model)
                 assertEquals(defaults.reasoningEffort, current.reasoning.effort)
@@ -263,11 +266,11 @@ val backendServicesTest by testSuite(compartment = { TestCompartment.RealTime })
                 val global = RestoringRpcClient(raw).withService<GlobalRpc>()
                 val before = global.getSettings()
                 val front = global.getFrontendSettings()
-                val index = global.createSession(".")
+                val index = global.createSession(".", FixtureDaemonId)
                 admitted = false // The graph/transport are deliberately still alive.
                 assertTrue(coroutineContext[Job]!!.isActive)
                 // Unknown RPC failures do not promise a concrete Exception type on Native.
-                assertTrue(runCatching { global.createSession(".") }.isFailure)
+                assertTrue(runCatching { global.createSession(".", FixtureDaemonId) }.isFailure)
                 assertTrue(runCatching { global.archiveSession(index) }.isFailure)
                 assertTrue(runCatching { global.compareAndSetSettings(before, before.copy(sessionTitle = SessionTitleSettings(enabled = !before.sessionTitle.enabled))) }.isFailure)
                 assertTrue(runCatching { global.compareAndSetFrontendSettings(front, front.copy(newLineKey = io.github.stream29.kodex.cli.settings.NewLineKey.Enter)) }.isFailure)
@@ -292,7 +295,7 @@ val backendServicesTest by testSuite(compartment = { TestCompartment.RealTime })
                 assertTrue(global.compareAndSetSettings(settings, settings.copy(sessionTitle = SessionTitleSettings(true))))
                 assertFalse(global.compareAndSetSettings(settings, settings))
                 assertEquals(emptyList(), global.getSessionCatalog(false))
-                val agentId = global.createSession(".")
+                val agentId = global.createSession(".", FixtureDaemonId)
                 runtime.keepAgentAlive(agentId)
                 assertEquals(0, runtime.getLatestIndex(agentId))
                 assertTrue(global.getSessionCatalog(false).single().isActive)
@@ -335,7 +338,7 @@ val backendServicesTest by testSuite(compartment = { TestCompartment.RealTime })
                 assertTrue(global.compareAndSetSettings(before, updatedSettings))
                 val settingsFile = Path(home, "settings.yml")
                 assertTrue(fs.readString(settingsFile).contains("kodex"))
-                val agentId = global.createSession(".")
+                val agentId = global.createSession(".", FixtureDaemonId)
                 runtime.submit(agentId, listOf(ContentItem.InputText("Persistence mutation")))
                 runtime.getRunningTurnFlow(agentId).first { !it }
                 assertNull(fs.metadataOrNull(Path(home, "sessions")))
@@ -381,7 +384,7 @@ val backendServicesTest by testSuite(compartment = { TestCompartment.RealTime })
                 val client = RestoringRpcClient(raw)
                 val global = client.withService<GlobalRpc>()
                 val runtime = client.withService<AgentRuntimeRpc>()
-                val agentId = global.createSession(".")
+                val agentId = global.createSession(".", FixtureDaemonId)
                 val event = async(start = CoroutineStart.UNDISPATCHED) { services.notifications.first() }
                 services.notificationSubscriptionCount.first { it > 0 }
                 runtime.submit(agentId, listOf(ContentItem.InputText("question")))
@@ -400,7 +403,7 @@ val backendServicesTest by testSuite(compartment = { TestCompartment.RealTime })
                 val client = RestoringRpcClient(raw)
                 val global = client.withService<GlobalRpc>()
                 val runtime = client.withService<AgentRuntimeRpc>()
-                val index = global.createSession(".")
+                val index = global.createSession(".", FixtureDaemonId)
                 val event = async(start = CoroutineStart.UNDISPATCHED) { services.notifications.first() }
                 services.notificationSubscriptionCount.first { it > 0 }
 
@@ -459,7 +462,7 @@ val backendServicesTest by testSuite(compartment = { TestCompartment.RealTime })
                 val client = RestoringRpcClient(raw)
                 val global = client.withService<GlobalRpc>()
                 val runtime = client.withService<AgentRuntimeRpc>()
-                val index = global.createSession(".")
+                val index = global.createSession(".", FixtureDaemonId)
                 val event = async(start = CoroutineStart.UNDISPATCHED) { services.notifications.first() }
                 services.notificationSubscriptionCount.first { it > 0 }
 

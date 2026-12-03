@@ -2,6 +2,8 @@ package io.github.stream29.kodex.agentstorage.postgres
 
 import kotlin.random.Random
 
+internal const val StorageTestDaemonId: String = "storage-test-daemon"
+
 internal data class PgTestEnv(
     val host: String,
     val port: Int,

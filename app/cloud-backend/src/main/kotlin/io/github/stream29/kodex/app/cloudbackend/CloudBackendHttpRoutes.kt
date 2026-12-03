@@ -53,6 +53,10 @@ internal fun Routing.installCloudHttpRoutes(
     database: PostgresDatabase,
     tokenStore: PostgresDeviceTokenStore,
     agentCliRegistry: AgentCliCredentialRegistry,
+    adminStore: CloudAdminStore,
+    passwordAuth: CloudPasswordAuth,
+    passkeyAuth: CloudPasskeyAuth,
+    deviceAuth: CloudDeviceAuth,
     activeHub: EnvironmentConnectionHub,
     oauthCallbackHub: CloudOAuthCallbackHub,
     onBrowserSessionRevoked: suspend (sessionId: String) -> Unit,
@@ -113,21 +117,31 @@ internal fun Routing.installCloudHttpRoutes(
                 )
                 return@get
             }
-            val payload = if (principal != null) {
-                CloudSessionAuthInfo(
-                    authenticated = true,
-                    businessProtocol = BackendBusinessProtocol,
-                    workingDirectory = config.workingDirectory,
-                    tokenLabel = principal.label,
-                    backendInstanceId = activeHub.backendInstanceId.value,
-                )
-            } else {
-                CloudSessionAuthInfo(authenticated = false, businessProtocol = BackendBusinessProtocol)
-            }
+            val admin = withContext(database.ioDispatcher) { adminStore.status() }
+            val payload = CloudSessionAuthInfo(
+                authenticated = principal != null,
+                businessProtocol = BackendBusinessProtocol,
+                tokenLabel = principal?.label,
+                backendInstanceId = activeHub.backendInstanceId.value.takeIf { principal != null },
+                setupRequired = admin.username == null,
+                passkeyAvailable = admin.passkeyAvailable &&
+                    PasskeyRelyingParty.from(resolveEffectiveOrigin(call, config, trustedProxies)) != null,
+                username = admin.username,
+            )
             call.respond(HttpStatusCode.OK, payload)
         }
 
+        installCloudPasswordRoutes(
+            config, trustedProxies, database, tokenStore, agentCliRegistry, passwordAuth, activeHub.backendInstanceId,
+        )
+        installCloudPasskeyRoutes(
+            config, trustedProxies, database, tokenStore, agentCliRegistry, passkeyAuth, activeHub.backendInstanceId,
+        )
+        installCloudDeviceAuthApi(config, trustedProxies, database, tokenStore, agentCliRegistry, deviceAuth)
+
         post("/auth/login") {
+            val effectiveOrigin = resolveEffectiveOrigin(call, config, trustedProxies)
+            if (!call.allowAuthFacadeRequest(database, tokenStore, agentCliRegistry, effectiveOrigin)) return@post
             val token = call.receiveNullable<LoginRequest>()?.token?.trim()
             if (token.isNullOrEmpty()) {
                 call.respond(HttpStatusCode.BadRequest, CloudErrorResponse("Device token is required."))
@@ -152,7 +166,6 @@ internal fun Routing.installCloudHttpRoutes(
             val sessionId = withContext(database.ioDispatcher) {
                 tokenStore.createBrowserSession(record.tokenId, config.sessionTtlSeconds)
             }
-            val effectiveOrigin = resolveEffectiveOrigin(call, config, trustedProxies)
             call.appendBrowserSessionCookie(
                 value = sessionId,
                 maxAgeSeconds = config.sessionTtlSeconds.coerceAtMost(Int.MAX_VALUE.toLong()).toInt(),
@@ -163,7 +176,6 @@ internal fun Routing.installCloudHttpRoutes(
                 CloudSessionAuthInfo(
                     authenticated = true,
                     businessProtocol = BackendBusinessProtocol,
-                    workingDirectory = config.workingDirectory,
                     tokenLabel = record.label,
                     backendInstanceId = activeHub.backendInstanceId.value,
                 ),
@@ -171,16 +183,19 @@ internal fun Routing.installCloudHttpRoutes(
         }
 
         post("/auth/logout") {
+            val effectiveOrigin = resolveEffectiveOrigin(call, config, trustedProxies)
+            if (!call.allowAuthFacadeRequest(database, tokenStore, agentCliRegistry, effectiveOrigin)) return@post
             val sessionId = call.sessions.get<CloudSessionCookie>()?.sessionId?.trim()
             if (!sessionId.isNullOrEmpty()) {
                 withContext(database.ioDispatcher) { tokenStore.revokeBrowserSession(sessionId) }
                 onBrowserSessionRevoked(sessionId)
             }
-            val effectiveOrigin = resolveEffectiveOrigin(call, config, trustedProxies)
             call.appendBrowserSessionCookie(value = "", maxAgeSeconds = 0, secure = effectiveOrigin.isSecure)
             call.respond(HttpStatusCode.NoContent)
         }
     }
+
+    installCloudDeviceApproval(config, trustedProxies, database, tokenStore, agentCliRegistry, deviceAuth)
 
     for ((callbackPath, target) in listOf(
         CloudMcpOAuthCallbackPath to CloudOAuthCallbackTarget.Mcp,

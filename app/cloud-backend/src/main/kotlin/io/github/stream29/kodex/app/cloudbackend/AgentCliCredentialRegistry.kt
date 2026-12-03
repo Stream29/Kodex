@@ -18,14 +18,13 @@ import kotlin.time.Instant
 /**
  * Execution-host binding key for an in-memory [AgentCliCredentialRegistry] entry.
  *
- * For `"local"` executions, [connectionGeneration] is `null`. For remote `kodex daemon`
- * executions, [connectionGeneration] binds the credential to the exact live WebSocket generation.
+ * [connectionGeneration] binds the credential to the exact live daemon WebSocket generation.
  */
 public data class AgentCliHostKey(
     public val agentId: AgentId,
     public val invocationId: String,
     public val environmentId: EnvironmentId,
-    public val connectionGeneration: ConnectionGeneration? = null,
+    public val connectionGeneration: ConnectionGeneration,
 )
 
 /** Verified in-memory `AgentCli` credential bound to one active execution host. */

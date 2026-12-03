@@ -31,6 +31,8 @@ import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputQuestion
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 import io.github.stream29.kodex.tool.unifiedexec.ExecCommandArguments
+import io.github.stream29.kodex.tool.unifiedexec.UnifiedExecClient
+import io.github.stream29.kodex.tool.unifiedexec.UnifiedExecOutput
 import io.github.stream29.kodex.tool.unifiedexec.UnifiedExecProcessSession
 import io.github.stream29.kodex.utils.coroutines.cancelAndJoin as cancelScopeAndJoin
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSystem
@@ -394,15 +396,15 @@ val backendRuntimeRpcTest by testSuite(compartment = { TestCompartment.RealTime 
         }
     }
 
-    test("shell completion output cursor and stdin write work over RPC") {
-        runtimeFixture { repository, index, backend ->
+    test("daemon shell completion, output cursor and stdin write work over RPC") {
+        runtimeFixture(execClient = FixtureTerminalClient()) { repository, index, backend ->
             withInMemoryRpc(registerServices = { registerService(AgentRuntimeRpc::class) { backend } }) { raw ->
                 val rpc = RestoringRpcClient(raw).withService<AgentRuntimeRpc>()
                 val shell = repository.openSessions.value.getValue(index).runtime.unifiedExecToolClient
                 val result = withContext(Dispatchers.Default) {
                     shell.execCommand(
-                        io.github.stream29.kodex.tool.unifiedexec.ExecCommandArguments(
-                            command = "printf 'ready\\n'; read line; printf 'got:%s\\n' \"\$line\"",
+                        ExecCommandArguments(
+                            command = "fake daemon command",
                             name = "Exercise the RPC terminal",
                             yieldTimeMillis = 250,
                         ),
@@ -757,13 +759,14 @@ internal suspend fun runtimeFixture(
     client: OpenAiClient = mockOpenAiClient(),
     generator: SessionTitleGenerator = SessionTitleGenerator { _, _, _ -> error("Titles disabled in fixture") },
     settings: SessionTitleSettings = SessionTitleSettings(enabled = false),
+    execClient: UnifiedExecClient? = null,
     block: suspend CoroutineScope.(KodexSessionRepository, AgentId, BackendAgentRuntimeRpc) -> Unit,
 ) = withTimeout(30.seconds) {
     val root = Path(SystemTemporaryDirectory, "kodex-rpc-runtime-${Random.nextLong()}")
     val repoOwner = CoroutineScope(coroutineContext + SupervisorJob())
     try {
         SystemCoroutineFileSystem.createDirectories(root)
-        val repository = repoOwner.InMemoryKodexSessionRepository(testKodexAgentDependencies(client))
+        val repository = repoOwner.InMemoryKodexSessionRepository(testKodexAgentDependencies(client, execClient = execClient))
         try {
             val eventBus = AgentEventBus(repository)
             val index = repository.create()
@@ -805,5 +808,43 @@ internal suspend fun runtimeFixture(
             }
             delete(root)
         }
+    }
+}
+
+private class FixtureTerminalClient : UnifiedExecClient {
+    override val activeSessions = MutableStateFlow<Map<Int, UnifiedExecProcessSession>>(emptyMap())
+
+    override suspend fun execCommand(arguments: ExecCommandArguments): UnifiedExecOutput {
+        val process = object : UnifiedExecProcessSession {
+            override val sessionId = 42
+            override val registrationNonce = "fixture-registration"
+            override val cwd = Path("/daemon/work")
+            override val arguments = arguments
+            override val exitCode = MutableStateFlow<Int?>(null)
+            private val output = MutableStateFlow("ready\n")
+
+            override suspend fun readOutput(offset: ULong, limit: UInt): StdoutSlice {
+                val bytes = output.value.encodeToByteArray()
+                val start = minOf(offset, bytes.size.toULong()).toInt()
+                val end = start + minOf(limit.toULong(), (bytes.size - start).toULong()).toInt()
+                return StdoutSlice(bytes.copyOfRange(start, end), byteArrayOf(), 0uL, start.toULong(), end.toULong(), bytes.size.toULong())
+            }
+
+            override suspend fun writeStdin(chars: String, closeInput: Boolean) {
+                output.update { "$it" + "got:$chars" }
+                if (closeInput) close()
+            }
+
+            override fun close() {
+                exitCode.value = 0
+            }
+        }
+        activeSessions.value = mapOf(process.sessionId to process)
+        return UnifiedExecOutput("ready", 0.0, sessionId = process.sessionId, originalTokenCount = 1, output = "ready\n")
+    }
+
+    override fun close() {
+        activeSessions.value.values.forEach { it.close() }
+        activeSessions.value = emptyMap()
     }
 }

@@ -10,11 +10,8 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.contract.StorageFrontier
-import io.github.stream29.kodex.env.protocol.BuiltInLocalEnvironmentIdValue
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentId
-import io.github.stream29.kodex.env.protocol.OsPlatform
-import io.github.stream29.kodex.env.protocol.createBuiltInLocalEnvironmentDescriptor
 import io.github.stream29.kodex.rpc.models.AgentSqlQueryResult
 import io.github.stream29.kodex.rpc.models.AgentSqlSchemaResult
 import io.github.stream29.kodex.rpc.models.DirectoryListResult
@@ -34,14 +31,14 @@ public data class BackendSessionGroupSummary(
     public val latestUpdatedAt: Instant?,
     public val hasRunning: Boolean,
     public val hasUnarchived: Boolean,
-    public val environmentId: String = BuiltInLocalEnvironmentIdValue,
+    public val environmentId: String,
 )
 
 /** One page of session entries in an `(environmentId, cwd)` group. */
 public data class BackendSessionGroupPage(
     public val entries: List<KodexSessionEntry>,
     public val hiddenCount: Int,
-    public val environmentId: String = BuiltInLocalEnvironmentIdValue,
+    public val environmentId: String,
 )
 
 /** Optional read-only SQL query service backed by the persistence layer. */
@@ -72,18 +69,17 @@ public interface BackendPersistence {
     public val sessionGroupsNonce: Flow<Long>
     public fun sessionGroupNonce(
         cwd: String?,
-        environmentId: String = BuiltInLocalEnvironmentIdValue,
+        environmentId: String,
     ): Flow<Long>
     public suspend fun listSessionGroups(): List<BackendSessionGroupSummary>
     public suspend fun listSessionsInGroup(
         cwd: String?,
         includeArchived: Boolean,
         limit: Int?,
-        environmentId: String = BuiltInLocalEnvironmentIdValue,
+        environmentId: String,
     ): BackendSessionGroupPage
 
-    public suspend fun getEnvironments(): List<EnvironmentDescriptor> =
-        listOf(createBuiltInLocalEnvironmentDescriptor(OsPlatform.Linux, "localhost"))
+    public suspend fun getEnvironments(): List<EnvironmentDescriptor> = emptyList()
 
     public fun getEnvironmentsFlow(): Flow<List<EnvironmentDescriptor>> = flow {
         emit(getEnvironments())

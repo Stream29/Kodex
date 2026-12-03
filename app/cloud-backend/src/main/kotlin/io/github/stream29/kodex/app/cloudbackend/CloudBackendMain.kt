@@ -4,7 +4,7 @@ package io.github.stream29.kodex.app.cloudbackend
 
 import com.github.ajalt.clikt.core.CoreCliktCommand
 import com.github.ajalt.clikt.core.Context
-import com.github.ajalt.clikt.core.PrintMessage
+import com.github.ajalt.clikt.core.UsageError
 import com.github.ajalt.clikt.core.context
 import com.github.ajalt.clikt.core.main as cliktMain
 import com.github.ajalt.clikt.core.subcommands
@@ -16,7 +16,6 @@ import com.github.ajalt.clikt.parameters.options.split
 import com.github.ajalt.clikt.parameters.types.int
 import com.github.ajalt.clikt.parameters.types.long
 import io.github.oshai.kotlinlogging.KotlinLogging
-import io.github.stream29.kodex.agentstorage.postgres.DefaultSessionEnvironmentId
 import io.github.stream29.kodex.agentstorage.postgres.PostgresConfig
 import io.github.stream29.kodex.agentstorage.postgres.PostgresCredentials
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
@@ -42,7 +41,6 @@ import kotlinx.serialization.json.put
 import java.io.File
 import java.util.UUID
 import kotlin.time.Clock
-import kotlin.time.Duration.Companion.seconds
 import kotlin.time.Duration.Companion.days
 
 private val cliLogger by lazy { KotlinLogging.logger {} }
@@ -54,7 +52,7 @@ private val CliJson: Json = Json {
     explicitNulls = false
 }
 
-/** CLI entrypoint for `kodex-cloud-backend` (`serve`, `token create|list|revoke`, `env list|revoke`). */
+/** CLI entrypoint for `kodex-cloud-backend` (`serve`, `user`, `token`, `env`). */
 public fun main(args: Array<String>) {
     buildCloudBackendCli().cliktMain(args)
 }
@@ -62,6 +60,7 @@ public fun main(args: Array<String>) {
 internal fun buildCloudBackendCli(): CoreCliktCommand =
     KodexCloudBackendCommand().subcommands(
         ServeCommand(),
+        UserCommand().subcommands(UserInitCommand(), UserResetPasswordCommand()),
         TokenCommand().subcommands(
             TokenCreateCommand(),
             TokenListCommand(),
@@ -158,6 +157,81 @@ internal abstract class PostgresCliCommand(name: String) : CoreCliktCommand(name
     }
 }
 
+internal class UserCommand : CoreCliktCommand(name = "user") {
+    override val printHelpOnEmptyArgs: Boolean = true
+    override fun help(context: Context): String = "Initialize or recover the single cloud administrator."
+    override fun run() = Unit
+}
+
+internal abstract class AdminPasswordCommand(name: String) : PostgresCliCommand(name) {
+    private val passwordStdin: Boolean by option(
+        "--password-stdin", help = "Read one password line from standard input (never pass the password as an argument).",
+    ).flag()
+
+    protected fun readNewPasswordHash(): String {
+        val password = if (passwordStdin) {
+            System.`in`.bufferedReader(Charsets.UTF_8).readLine()?.toCharArray()
+        } else {
+            val console = System.console()
+                ?: throw UsageError("No interactive console. Use --password-stdin.")
+            val value = console.readPassword("New administrator password: ")
+                ?: throw UsageError("No password was read.")
+            val confirmed = console.readPassword("Confirm password: ")
+            try {
+                if (confirmed == null || !value.contentEquals(confirmed)) {
+                    value.fill('\u0000')
+                    throw UsageError("Passwords did not match.")
+                }
+            } finally {
+                confirmed?.fill('\u0000')
+            }
+            value
+        } ?: throw UsageError("No password was read.")
+        return try {
+            if (!AdminPasswordHash.isValidNewPassword(password)) {
+                throw UsageError("Password must be 12–1024 characters and not blank.")
+            }
+            AdminPasswordHash.hash(password)
+        } finally {
+            password.fill('\u0000')
+        }
+    }
+}
+
+internal class UserInitCommand : AdminPasswordCommand(name = "init") {
+    override fun help(context: Context): String = "Initialize the administrator account once."
+    private val username: String by option("--username", help = "Administrator username").required()
+
+    override fun run() {
+        if (!validAdminUsername(username)) {
+            throw UsageError("Username must be 1–128 characters with no spaces or control characters.")
+        }
+        val hash = readNewPasswordHash()
+        openPostgresDatabase(includeReadOnly = false).use { database ->
+            ensureCloudAuthSchema(database)
+            if (!CloudAdminStore(database).initialize(username, hash)) {
+                throw UsageError("An administrator already exists; use user reset-password.")
+            }
+        }
+        echo("Administrator initialized.")
+    }
+}
+
+internal class UserResetPasswordCommand : AdminPasswordCommand(name = "reset-password") {
+    override fun help(context: Context): String = "Reset the administrator password and revoke all browser sessions."
+
+    override fun run() {
+        val hash = readNewPasswordHash()
+        openPostgresDatabase(includeReadOnly = false).use { database ->
+            ensureCloudAuthSchema(database)
+            if (!CloudAdminStore(database).resetPassword(hash)) {
+                throw UsageError("No administrator exists; use user init.")
+            }
+        }
+        echo("Administrator password reset. Browser sessions revoked.")
+    }
+}
+
 internal class ServeCommand : PostgresCliCommand(name = "serve") {
     override fun help(context: Context): String = "Start the Kodex Cloud JVM Backend server."
 
@@ -186,11 +260,6 @@ internal class ServeCommand : PostgresCliCommand(name = "serve") {
         envvar = "KODEX_STATIC_DIR",
         help = "Optional external directory for Wasm static files (overrides embedded static/web)",
     )
-    private val workingDirectory: String by option(
-        "--working-directory",
-        envvar = "KODEX_WORKING_DIRECTORY",
-        help = "Default working directory exposed to browser sessions",
-    ).default(File(System.getProperty("user.dir") ?: ".").absolutePath)
     private val homeDir: String by option(
         "--home",
         envvar = "KODEX_HOME",
@@ -224,11 +293,6 @@ internal class ServeCommand : PostgresCliCommand(name = "serve") {
         envvar = "KODEX_SESSION_TTL_SECONDS",
         help = "Browser cookie session TTL in seconds",
     ).long().default(CloudBackendServerConfig.DefaultBrowserSessionTtlSeconds)
-    private val environmentId: String by option(
-        "--environment-id",
-        envvar = "KODEX_ENVIRONMENT_ID",
-        help = "Session environment identifier",
-    ).default(DefaultSessionEnvironmentId)
     private val turnKeyPrefix: String by option(
         "--turn-key-prefix",
         envvar = "KODEX_TURN_KEY_PREFIX",
@@ -276,7 +340,6 @@ internal class ServeCommand : PostgresCliCommand(name = "serve") {
             insecureHttp = insecureHttp,
             publicBaseUrl = publicBaseUrl,
             staticDir = staticDir,
-            workingDirectory = workingDirectory,
             sessionTtlSeconds = sessionTtlSeconds,
             turnKeyPrefix = turnKeyPrefix,
             turnLeaseTtlMs = turnLeaseTtlMs,
@@ -333,7 +396,6 @@ internal class ServeCommand : PostgresCliCommand(name = "serve") {
                                     val scheme = if (tls != null) "https" else "http"
                                     "$scheme://$host:$port"
                                 }
-                                val backendInstanceIdValue = tokenStore.getBackendInstanceId().value
                                 val agentCliRegistry = AgentCliCredentialRegistry()
                                 val environmentBridge = CloudEnvironmentRuntimeBridge(dispatcher = database.ioDispatcher)
                                 withBackendServicesWithPersistence(
@@ -345,29 +407,12 @@ internal class ServeCommand : PostgresCliCommand(name = "serve") {
                                     openOAuthListener = { scope, target, candidates ->
                                         oauthHub.openListener(scope, target, candidates)
                                     },
-                                    localExecEnvironmentProvider = { agentId, invocationId ->
-                                        val issued = agentCliRegistry.rotate(
-                                            hostKey = AgentCliHostKey(
-                                                agentId = agentId,
-                                                invocationId = invocationId,
-                                                environmentId = io.github.stream29.kodex.env.protocol.BuiltInLocalEnvironmentId,
-                                                connectionGeneration = null,
-                                            ),
-                                            ttl = serverConfig.environmentHub.agentCliTokenTtlSeconds.seconds,
-                                        )
-                                        buildMap {
-                                            put("KODEX_BACKEND_URL", effectiveBase)
-                                            put("KODEX_BACKEND_ID", backendInstanceIdValue)
-                                            put("KODEX_BACKEND_TOKEN", issued.plaintextToken)
-                                        }
-                                    },
                                     createPersistence = { owner, dependencies, checkAdmission ->
                                         createPostgresBackendPersistence(
                                             owner = owner,
                                             database = database,
                                             dependencies = dependencies,
                                             checkAdmission = checkAdmission,
-                                            environmentId = environmentId,
                                             environmentBridge = environmentBridge,
                                         )
                                     },

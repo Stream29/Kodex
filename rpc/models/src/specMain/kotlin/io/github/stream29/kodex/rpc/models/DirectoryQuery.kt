@@ -4,11 +4,8 @@ import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
 /**
- * Read-only path observation in the authenticated backend's environment.
- * Both strings use backend OS syntax, never browser Path parsing. [launchBaseDirectory] is the
- * captured absolute CLI/welcome directory, not the daemon's cwd and not a mutable Session cwd.
- * Resolve relative [path] against that base and expand current-user ~ using backend Home.
- * These observations neither change the connection's admitted initial directory nor grant access.
+ * Read-only path observation on the selected daemon, using its OS path syntax and home.
+ * Relative paths can be anchored to a canonical [launchBaseDirectory] on that daemon.
  */
 @Serializable
 public data class DirectoryQuery(
@@ -21,6 +18,7 @@ public data class DirectoryQuery(
 @Serializable
 public enum class DirectoryQueryFailure {
     InvalidPath, InvalidLaunchBase, HomeDirectoryUnavailable, NotDirectory, FileSystem, LimitExceeded,
+    EnvironmentRequired, UnknownEnvironment, EnvironmentOffline, EnvironmentRevoked,
 }
 
 /** Paths and display names are backend-produced; clients must not infer parents using their OS. */

@@ -1,253 +1,100 @@
 package io.github.stream29.kodex.agentcontext.prefix.impl
 
 import de.infix.testBalloon.framework.core.testSuite
-import io.github.stream29.kodex.agentcontext.prefix.agentsmd.contract.AgentsMdInstruction
 import io.github.stream29.kodex.agentcontext.contract.AgentContextSettings
 import io.github.stream29.kodex.agentcontext.contract.AgentContextSourceSettings
+import io.github.stream29.kodex.agentcontext.contract.RemoteContextDocument
+import io.github.stream29.kodex.agentcontext.contract.RemoteContextScan
+import io.github.stream29.kodex.agentcontext.prefix.agentsmd.contract.AgentsMdInstruction
+import io.github.stream29.kodex.agentcontext.prefix.render.render
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.openai.OpenAiModelId
-import io.github.stream29.kodex.openai.RequestUserInputMode
-import io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSystem
+import io.github.stream29.kodex.openai.ContentItem
+import io.github.stream29.kodex.openai.MessageRole
+import io.github.stream29.kodex.openai.ResponseItem
 import io.github.stream29.kodex.utils.shellclient.Shell
 import io.github.stream29.kodex.utils.shellclient.ShellType
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.io.files.Path
-import kotlinx.io.files.SystemTemporaryDirectory
-import kotlin.random.Random
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 val agentContextPrefixResolverTest by testSuite {
-    test("resolves four-layer AGENTS.md and Skills from real files") {
-        val root = Path(SystemTemporaryDirectory, "kodex-context-${Random.nextLong()}")
-        val home = Path(root, "home")
-        val agentsHome = Path(home, ".agents")
-        val kodexHome = Path(home, ".kodex")
-        val project = Path(root, "project")
-        val cwd = Path(project, "module")
-        val skill = Path(agentsHome, "skills/gradle")
-        val kodexSkill = Path(kodexHome, "skills/kodex")
-        SystemCoroutineFileSystem.createDirectories(Path(project, ".git"))
-        SystemCoroutineFileSystem.createDirectories(cwd)
-        SystemCoroutineFileSystem.createDirectories(agentsHome)
-        SystemCoroutineFileSystem.createDirectories(kodexHome)
-        SystemCoroutineFileSystem.createDirectories(skill)
-        SystemCoroutineFileSystem.createDirectories(kodexSkill)
-        try {
-            SystemCoroutineFileSystem.writeString(Path(root, "AGENTS.md"), "outside project")
-            SystemCoroutineFileSystem.writeString(Path(agentsHome, "AGENTS.md"), "user rules")
-            SystemCoroutineFileSystem.writeString(Path(kodexHome, "AGENTS.md"), "Kodex rules")
-            SystemCoroutineFileSystem.writeString(Path(project, "AGENTS.md"), "project rules")
-            SystemCoroutineFileSystem.writeString(Path(cwd, "AGENTS.md"), "module rules")
-            SystemCoroutineFileSystem.writeString(Path(cwd, "AGENTS.override.md"), "module override")
-            writeSkill(skill, "gradle", "Build Gradle projects.")
-            writeSkill(kodexSkill, "kodex", "Kodex Home skill.")
+    test("renders only daemon-returned documents for the current cwd and source settings") {
+        val sourceSettings = AgentContextSourceSettings(workingDirectoryEnabled = false)
+        val context = MutableStateFlow(TestContext(sources = sourceSettings))
+        val agent = AgentId(8)
+        val resolver = AgentContextPrefixResolver(context) { id, cwd, sources ->
+            assertEquals(agent, id)
+            assertEquals(sourceSettings, sources)
+            RemoteContextScan.Available(listOf(
+                RemoteContextDocument("/daemon/home/AGENTS.md", "user", "agents_md", "user rules"),
+                RemoteContextDocument("$cwd/AGENTS.override.md", "project", "agents_override_md", "rules for $cwd"),
+                RemoteContextDocument("/daemon/home/skill/SKILL.md", "user", "skill", "---\nname: tools\ndescription: User.\n---"),
+                RemoteContextDocument("$cwd/skill/SKILL.md", "project", "skill", "---\nname: tools\ndescription: >\n  Project\n  tools.\n---"),
+                RemoteContextDocument("$cwd/invalid/SKILL.md", "project", "skill", "not frontmatter"),
+            ))
+        }
 
-            val resolver = AgentContextPrefixResolver(
-                contextSettings = MutableStateFlow(testContextSettings(agentsHome, kodexHome, testShell)),
-            )
-            val settings = settings(cwd)
-            val prefix = resolver.resolve(settings, AgentId(1))
-
-            assertEquals(
-                listOf("user rules", "Kodex rules"),
-                prefix.agentMd.globalInstructions.map(AgentsMdInstruction::text),
-            )
-            assertEquals(
-                listOf("project rules", "module rules", "module override"),
-                prefix.agentMd.projectInstructions.map(AgentsMdInstruction::text),
-            )
-            assertEquals(
-                listOf(
-                    SystemCoroutineFileSystem.resolve(Path(agentsHome, "AGENTS.md")),
-                    SystemCoroutineFileSystem.resolve(Path(kodexHome, "AGENTS.md")),
-                    SystemCoroutineFileSystem.resolve(Path(project, "AGENTS.md")),
-                    SystemCoroutineFileSystem.resolve(Path(cwd, "AGENTS.md")),
-                    SystemCoroutineFileSystem.resolve(Path(cwd, "AGENTS.override.md")),
-                ),
-                prefix.agentMd.globalInstructions.map(AgentsMdInstruction::source) +
-                    prefix.agentMd.projectInstructions.map(AgentsMdInstruction::source),
-            )
-            assertTrue(
-                prefix.availableSkills.any { available ->
-                    available.name == "gradle" &&
-                    available.path == SystemCoroutineFileSystem.resolve(Path(skill, "SKILL.md"))
-                },
-            )
-            assertTrue(
-                prefix.availableSkills.any { available ->
-                    available.name == "kodex" &&
-                        available.path == SystemCoroutineFileSystem.resolve(Path(kodexSkill, "SKILL.md"))
-                },
-            )
-
-            SystemCoroutineFileSystem.writeString(Path(cwd, "AGENTS.override.md"), "updated module override")
-            assertEquals(
-                "updated module override",
-                resolver.resolve(settings, AgentId(1)).agentMd.projectInstructions.last().text,
-            )
-        } finally {
-            deleteRecursively(root)
+        for (cwd in listOf("/daemon/repo-a", "/daemon/repo-b")) {
+            val prefix = resolver.resolve(KodexAgentSettings(OpenAiModelId("model"), cwd = cwd), agent)
+            assertEquals(cwd, prefix.cwd)
+            assertEquals(listOf("user rules"), prefix.agentMd.globalInstructions.map(AgentsMdInstruction::text))
+            assertEquals(listOf("rules for $cwd"), prefix.agentMd.projectInstructions.map(AgentsMdInstruction::text))
+            assertEquals("Project tools.", prefix.availableSkills.single().description)
+            assertEquals(Path("$cwd/skill/SKILL.md"), prefix.availableSkills.single().path)
         }
     }
 
-    test("returns only environment context when no project documents exist") {
-        val root = Path(SystemTemporaryDirectory, "kodex-empty-context-${Random.nextLong()}")
-        val home = Path(root, "home")
-        val cwd = Path(root, "working")
-        SystemCoroutineFileSystem.createDirectories(home)
-        SystemCoroutineFileSystem.createDirectories(cwd)
-        try {
-            val resolver = AgentContextPrefixResolver(
-                contextSettings = MutableStateFlow(
-                    testContextSettings(Path(home, ".agents"), Path(home, ".kodex"), testShell),
-                ),
-            )
-            val prefix = resolver.resolve(settings(cwd), AgentId(1))
+    test("offline scans emit a transient system notice without reusing the previous daemon files") {
+        val settings = KodexAgentSettings(OpenAiModelId("model"), cwd = "/daemon/project")
+        var scan: RemoteContextScan = RemoteContextScan.Available(
+            listOf(RemoteContextDocument("/daemon/project/AGENTS.md", "project", "agents_md", "stale project rules")),
+        )
+        val resolver = AgentContextPrefixResolver(MutableStateFlow(TestContext())) { _, _, _ -> scan }
+        assertEquals("stale project rules", resolver.resolve(settings, AgentId(8)).agentMd.projectInstructions.single().text)
 
-            assertTrue(prefix.agentMd.globalInstructions.isEmpty())
-            assertTrue(prefix.agentMd.projectInstructions.isEmpty())
-            assertEquals(cwd.toString(), prefix.cwd)
-            assertEquals(testShell, prefix.shell)
-            assertEquals(RequestUserInputMode.AskUser, prefix.requestUserInputMode)
+        scan = RemoteContextScan.Offline("old-daemon", listOf("spare&ready"))
+        val prefix = resolver.resolve(settings, AgentId(8))
+        assertTrue(prefix.agentMd.projectInstructions.isEmpty())
+        assertTrue(prefix.agentMd.globalInstructions.isEmpty())
+        assertTrue(prefix.availableSkills.isEmpty())
+        val message = prefix.render().filterIsInstance<ResponseItem.Message>().first()
+        assertEquals(MessageRole.Developer, message.role)
+        val notice = message.content.filterIsInstance<ContentItem.InputText>().first().text
+        assertTrue("<degraded_context>" in notice)
+        assertTrue("<bound_environment_id>old-daemon</bound_environment_id>" in notice)
+        assertTrue("<environment_id>spare&amp;ready</environment_id>" in notice)
+        assertTrue("set_cwd" in notice)
+        assertFalse("stale project rules" in prefix.render().toString())
+    }
 
-            val noQuestionPrefix = resolver.resolve(
-                settings(cwd).copy(requestUserInputMode = RequestUserInputMode.NoQuestion),
-                AgentId(1),
-            )
-            assertEquals(RequestUserInputMode.NoQuestion, noQuestionPrefix.requestUserInputMode)
-        } finally {
-            deleteRecursively(root)
+    test("propagates non-connectivity daemon scan failures without a local fallback") {
+        for (message in listOf("Invalid context root", "Context scan exceeds the 2 MiB cap")) {
+            val resolver = AgentContextPrefixResolver(MutableStateFlow(TestContext())) { _, _, _ -> error(message) }
+            val error = assertFailsWith<IllegalStateException> {
+                resolver.resolve(KodexAgentSettings(OpenAiModelId("model")), AgentId(8))
+            }
+            assertEquals(message, error.message)
         }
     }
 
-    test("uses the current settings cwd for environment and AGENTS.md discovery") {
-        val root = Path(SystemTemporaryDirectory, "kodex-changing-context-${Random.nextLong()}")
-        val firstAgentsHome = Path(root, "first-agents-home")
-        val secondAgentsHome = Path(root, "second-agents-home")
-        val firstKodexHome = Path(root, "first-kodex-home")
-        val secondKodexHome = Path(root, "second-kodex-home")
-        val first = Path(root, "first")
-        val second = Path(root, "second")
-        val firstSkill = Path(firstAgentsHome, "skills/first")
-        val secondSkill = Path(secondAgentsHome, "skills/second")
-        val firstKodexSkill = Path(firstKodexHome, "skills/first-kodex")
-        val secondKodexSkill = Path(secondKodexHome, "skills/second-kodex")
-        SystemCoroutineFileSystem.createDirectories(firstAgentsHome)
-        SystemCoroutineFileSystem.createDirectories(secondAgentsHome)
-        SystemCoroutineFileSystem.createDirectories(firstKodexHome)
-        SystemCoroutineFileSystem.createDirectories(secondKodexHome)
-        SystemCoroutineFileSystem.createDirectories(Path(first, ".git"))
-        SystemCoroutineFileSystem.createDirectories(Path(second, ".git"))
-        SystemCoroutineFileSystem.createDirectories(firstSkill)
-        SystemCoroutineFileSystem.createDirectories(secondSkill)
-        SystemCoroutineFileSystem.createDirectories(firstKodexSkill)
-        SystemCoroutineFileSystem.createDirectories(secondKodexSkill)
-        try {
-            SystemCoroutineFileSystem.writeString(Path(firstAgentsHome, "AGENTS.md"), "first Agents rules")
-            SystemCoroutineFileSystem.writeString(Path(secondAgentsHome, "AGENTS.md"), "second Agents rules")
-            SystemCoroutineFileSystem.writeString(Path(firstKodexHome, "AGENTS.md"), "first Kodex rules")
-            SystemCoroutineFileSystem.writeString(Path(secondKodexHome, "AGENTS.md"), "second Kodex rules")
-            SystemCoroutineFileSystem.writeString(Path(first, "AGENTS.md"), "first rules")
-            SystemCoroutineFileSystem.writeString(Path(second, "AGENTS.md"), "second rules")
-            writeSkill(firstSkill, "first", "First Agents home.")
-            writeSkill(secondSkill, "second", "Second Agents home.")
-            writeSkill(firstKodexSkill, "first-kodex", "First Kodex Home.")
-            writeSkill(secondKodexSkill, "second-kodex", "Second Kodex Home.")
-            val contextSettings = MutableStateFlow(
-                testContextSettings(firstAgentsHome, firstKodexHome, testShell),
-            )
-            val resolver = AgentContextPrefixResolver(
-                contextSettings = contextSettings,
-            )
-
-            val initial = resolver.resolve(settings(first), AgentId(1))
-            assertEquals(
-                listOf("first Agents rules", "first Kodex rules"),
-                initial.agentMd.globalInstructions.map(AgentsMdInstruction::text),
-            )
-            assertEquals("first rules", initial.agentMd.projectInstructions.single().text)
-            assertTrue(
-                initial.availableSkills.any { skill ->
-                    skill.name == "first" &&
-                    skill.path == SystemCoroutineFileSystem.resolve(Path(firstSkill, "SKILL.md"))
-                },
-            )
-            assertTrue(
-                initial.availableSkills.any { skill ->
-                    skill.name == "first-kodex" &&
-                        skill.path == SystemCoroutineFileSystem.resolve(Path(firstKodexSkill, "SKILL.md"))
-                },
-            )
-            assertEquals(testShell, initial.shell)
-
-            contextSettings.value = testContextSettings(secondAgentsHome, secondKodexHome, testZsh)
-            val updated = resolver.resolve(settings(second), AgentId(2))
-
-            assertEquals(
-                listOf("second Agents rules", "second Kodex rules"),
-                updated.agentMd.globalInstructions.map(AgentsMdInstruction::text),
-            )
-            assertEquals("second rules", updated.agentMd.projectInstructions.single().text)
-            assertTrue(
-                updated.availableSkills.any { skill ->
-                    skill.name == "second" &&
-                    skill.path == SystemCoroutineFileSystem.resolve(Path(secondSkill, "SKILL.md"))
-                },
-            )
-            assertTrue(
-                updated.availableSkills.any { skill ->
-                    skill.name == "second-kodex" &&
-                        skill.path == SystemCoroutineFileSystem.resolve(Path(secondKodexSkill, "SKILL.md"))
-                },
-            )
-            assertEquals(second.toString(), updated.cwd)
-            assertEquals(testZsh, updated.shell)
-        } finally {
-            deleteRecursively(root)
-        }
+    test("no provider supplies no files even for the build working directory") {
+        val resolver = AgentContextPrefixResolver(MutableStateFlow(TestContext()))
+        val prefix = resolver.resolve(KodexAgentSettings(OpenAiModelId("model"), cwd = "."), null)
+        assertTrue(prefix.agentMd.globalInstructions.isEmpty())
+        assertTrue(prefix.agentMd.projectInstructions.isEmpty())
+        assertTrue(prefix.availableSkills.isEmpty())
     }
 }
 
-private fun settings(cwd: Path): KodexAgentSettings =
-    KodexAgentSettings(model = OpenAiModelId("test-model"), cwd = cwd.toString())
-
-private fun testContextSettings(
-    agentsHome: Path,
-    kodexHome: Path,
-    shell: Shell,
-    codexHome: Path = Path(kodexHome, "codex-home"),
-): AgentContextSettings = TestAgentContextSettings(agentsHome, kodexHome, codexHome, shell)
-
-private data class TestAgentContextSettings(
-    override val agentsHome: Path,
-    override val kodexHome: Path,
-    override val codexHome: Path,
-    override val shell: Shell,
+private data class TestContext(
+    override val agentsHome: Path = Path("/backend/agents"),
+    override val kodexHome: Path = Path("/backend/kodex"),
+    override val codexHome: Path = Path("/backend/codex"),
+    override val shell: Shell = Shell(ShellType.Bash, Path("/bin/bash")),
     override val sources: AgentContextSourceSettings = AgentContextSourceSettings(),
 ) : AgentContextSettings
-
-private val testShell: Shell = Shell(ShellType.Bash, Path("/bin/bash"))
-private val testZsh: Shell = Shell(ShellType.Zsh, Path("/bin/zsh"))
-
-private suspend fun writeSkill(directory: Path, name: String, description: String) {
-    SystemCoroutineFileSystem.writeString(
-        Path(directory, "SKILL.md"),
-        """
-        ---
-        name: $name
-        description: $description
-        ---
-        Skill instructions.
-        """.trimIndent(),
-    )
-}
-
-private suspend fun deleteRecursively(path: Path) {
-    val metadata = SystemCoroutineFileSystem.metadataOrNull(path) ?: return
-    if (metadata.isDirectory) {
-        SystemCoroutineFileSystem.list(path).forEach { child -> deleteRecursively(child) }
-    }
-    SystemCoroutineFileSystem.delete(path, mustExist = false)
-}

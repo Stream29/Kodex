@@ -5,7 +5,6 @@ import io.github.stream29.kodex.agentsession.contract.DefaultKodexSessionTtl
 import io.github.stream29.kodex.agentsession.contract.KodexAgentDependencies
 import io.github.stream29.kodex.agentsession.contract.KodexSessionEntry
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.postgres.DefaultSessionEnvironmentId
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.agentstorage.postgres.requireKodexPostgresSchema
 import io.github.stream29.kodex.utils.coroutines.cancelAndJoin
@@ -26,7 +25,7 @@ public data class StoredSessionGroup(
     public val latestUpdatedAt: Instant?,
     public val hasRunning: Boolean,
     public val hasUnarchived: Boolean,
-    public val environmentId: String = DefaultSessionEnvironmentId,
+    public val environmentId: String,
 )
 
 public data class StoredSessionGroupPage(
@@ -42,7 +41,6 @@ public data class StoredSessionGroupPage(
 public suspend fun CoroutineScope.PostgresKodexSessionRepository(
     database: PostgresDatabase,
     dependencies: KodexAgentDependencies,
-    environmentId: String = DefaultSessionEnvironmentId,
     sessionTtl: Duration = DefaultKodexSessionTtl,
     timeSource: TimeSource = TimeSource.Monotonic,
     onTurnActiveRenewal: suspend () -> Unit = {},
@@ -51,7 +49,6 @@ public suspend fun CoroutineScope.PostgresKodexSessionRepository(
     onDeleteInTransaction: (tx: JdbcTransaction, rootAgentId: AgentId) -> (suspend () -> Unit) = { _, _ -> {} },
 ): PostgresKodexSessionRepository {
     require(sessionTtl.isPositive()) { "sessionTtl must be positive: $sessionTtl" }
-    require(environmentId.isNotBlank()) { "environmentId must not be blank." }
     val turnStore = requireNotNull(dependencies.turnStore) {
         "PostgresKodexSessionRepository requires an explicit TurnStore in KodexAgentDependencies."
     }
@@ -70,7 +67,6 @@ public suspend fun CoroutineScope.PostgresKodexSessionRepository(
                 database = database,
                 dependencies = dependencies,
                 turnStore = turnStore,
-                environmentId = environmentId,
                 dispatcher = dispatcher,
                 initialInventory = initialInventory,
                 sessionTtl = sessionTtl,

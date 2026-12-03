@@ -19,12 +19,7 @@ kotlin {
             }
         }
         commonMain.dependencies {
-            implementation(project(":utils-kotlinx-io-coroutines"))
-            implementation(project(":utils-os-environment"))
             implementation(libs.kotlinx.datetime)
-        }
-        commonTest.dependencies {
-            implementation(project(":utils-kotlinx-io-coroutines"))
         }
     }
 }

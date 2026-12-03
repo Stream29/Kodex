@@ -49,6 +49,7 @@ val postgresAgentSqlTest by testSuite(compartment = { TestCompartment.RealTime }
                 }
                 SessionCatalogViewTable.insert {
                     it[rootAgentId] = 12
+                    it[environmentId] = StorageTestDaemonId
                     it[name] = "demo"
                     it[cwd] = "/work"
                 }
@@ -81,7 +82,7 @@ val postgresAgentSqlTest by testSuite(compartment = { TestCompartment.RealTime }
                     listOf(
                         buildJsonObject { put("type", "integer"); put("value", "12") },
                         JsonPrimitive(false),
-                        JsonPrimitive(DefaultSessionEnvironmentId),
+                        JsonPrimitive(StorageTestDaemonId),
                         JsonPrimitive("demo"),
                         JsonPrimitive("/work"),
                     ),

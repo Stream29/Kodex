@@ -114,7 +114,7 @@ internal data class ReadyzResponse(
 internal data class LoginRequest(val token: String? = null)
 
 internal data class AuthenticatedPrincipal(
-    val tokenId: String,
+    val tokenId: String?,
     val label: String?,
     val role: TokenRole,
     val boundEnvironmentId: EnvironmentId?,
@@ -244,7 +244,7 @@ internal fun Application.installCloudSecurityAndAuthPlugins(
             cookie.path = "/"
             cookie.secure = config.tls != null
             cookie.httpOnly = true
-            cookie.extensions["SameSite"] = "Lax"
+            cookie.extensions["SameSite"] = "Strict"
         }
     }
     install(Authentication) {
@@ -277,7 +277,7 @@ internal fun Application.installCloudSecurityAndAuthPlugins(
 
         bearer(FrontendBearerAuth) {
             authHeader { call -> call.singleAuthHeaderOrNull() }
-            skipWhen { call -> !call.hasBearerHeader() }
+            skipWhen { call -> call.request.headers[HttpHeaders.Authorization] == null }
             authenticate { credential ->
                 val rawToken = credential.token.trim()
                 if (rawToken.isEmpty()) {
@@ -316,7 +316,7 @@ internal fun Application.installCloudSecurityAndAuthPlugins(
         }
 
         session<CloudSessionCookie>(FrontendSessionAuth) {
-            skipWhen { call -> call.isHandled || call.hasBearerHeader() }
+            skipWhen { call -> call.isHandled || call.request.headers[HttpHeaders.Authorization] != null }
             validate { sessionCookie ->
                 val sessionId = sessionCookie.sessionId.trim()
                 if (sessionId.isEmpty()) return@validate null
@@ -336,17 +336,11 @@ internal fun Application.installCloudSecurityAndAuthPlugins(
                 }
                 val record = withContext(database.ioDispatcher) { tokenStore.verifyBrowserSession(sessionId) }
                     ?: return@validate null
-                if (record.role == TokenRole.EnvironmentAgent) {
-                    return@validate rejectAuth(
-                        HttpStatusCode.Forbidden,
-                        "EnvironmentAgent tokens are forbidden on frontend endpoints.",
-                    )
-                }
                 AuthenticatedPrincipal(
-                    tokenId = record.tokenId,
-                    label = record.label,
-                    role = record.role,
-                    boundEnvironmentId = record.boundEnvironmentId,
+                    tokenId = record.token?.tokenId,
+                    label = record.token?.label,
+                    role = TokenRole.FrontendClient,
+                    boundEnvironmentId = null,
                     viaCookie = true,
                     allowAgentSql = false,
                     sessionId = sessionId,
@@ -470,15 +464,16 @@ internal suspend fun ApplicationCall.resolveOptionalSessionPrincipal(
             )
         }
     }
+    if (request.headers[HttpHeaders.Authorization] != null) return null
     val sessionCookie = sessions.get<CloudSessionCookie>()?.sessionId?.trim()
     if (!sessionCookie.isNullOrEmpty()) {
         val record = withContext(database.ioDispatcher) { tokenStore.verifyBrowserSession(sessionCookie) }
         return record?.let {
             AuthenticatedPrincipal(
-                tokenId = it.tokenId,
-                label = it.label,
-                role = it.role,
-                boundEnvironmentId = it.boundEnvironmentId,
+                tokenId = it.token?.tokenId,
+                label = it.token?.label,
+                role = TokenRole.FrontendClient,
+                boundEnvironmentId = null,
                 viaCookie = true,
                 allowAgentSql = false,
                 sessionId = sessionCookie,
@@ -492,10 +487,6 @@ internal fun ApplicationCall.singleAuthHeaderOrNull(): HttpAuthHeader? =
     request.headers.getAll(HttpHeaders.Authorization)
         ?.singleOrNull()
         ?.let { raw -> runCatching { parseAuthorizationHeader(raw) }.getOrNull() }
-
-internal fun ApplicationCall.hasBearerHeader(): Boolean =
-    (singleAuthHeaderOrNull() as? HttpAuthHeader.Single)
-        ?.authScheme.equals("Bearer", ignoreCase = true)
 
 internal suspend fun ApplicationCall.rejectAuth(status: HttpStatusCode, message: String): Nothing? {
     respondNoStore(status, CloudErrorResponse(message))
@@ -519,7 +510,7 @@ internal fun ApplicationCall.appendBrowserSessionCookie(value: String, maxAgeSec
             path = "/",
             secure = secure,
             httpOnly = true,
-            extensions = mapOf("SameSite" to "Lax"),
+            extensions = mapOf("SameSite" to "Strict"),
         ),
     )
 }
@@ -529,5 +520,6 @@ internal fun isStaticWebPath(path: String): Boolean =
         !path.startsWith("/rpc/") &&
         !path.startsWith("/agent/") &&
         !path.startsWith("/oauth/") &&
+        !path.startsWith("/auth/") &&
         path != "/healthz" &&
         path != "/readyz"

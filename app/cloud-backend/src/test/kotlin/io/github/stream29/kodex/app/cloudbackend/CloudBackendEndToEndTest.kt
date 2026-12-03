@@ -9,9 +9,12 @@ import io.github.stream29.kodex.agentstorage.postgres.PostgresCredentials
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.agentstorage.postgres.PostgresSslMode
 import io.github.stream29.kodex.agentstorage.postgres.grantReadOnlySqlRole
+import io.github.stream29.kodex.agentturn.inmemory.InMemoryTurnStore
 import io.github.stream29.kodex.backend.BackendBusinessProtocol
 import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
 import io.github.stream29.kodex.cli.settings.SessionTitleSettings
+import io.github.stream29.kodex.env.protocol.EnvironmentId
+import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.openai.ModelsResponse
 import io.github.stream29.kodex.openai.OpenAiAuthorizationCodeExchange
 import io.github.stream29.kodex.openai.OpenAiLoginAuthorization
@@ -26,6 +29,10 @@ import io.github.stream29.kodex.rpc.client.RestoringRpcClient
 import io.github.stream29.kodex.rpc.client.RpcWireSerializers
 import io.github.stream29.kodex.rpc.contract.AgentRuntimeRpc
 import io.github.stream29.kodex.rpc.contract.GlobalRpc
+import io.github.stream29.kodex.rpc.models.AccessDeviceRole
+import io.github.stream29.kodex.rpc.models.AccessPasswordChangeResult
+import io.github.stream29.kodex.rpc.models.ChangeAccessPassword
+import io.github.stream29.kodex.rpc.models.CreateAccessDeviceToken
 import io.github.stream29.kodex.rpc.models.AgentSqlError
 import io.github.stream29.kodex.rpc.models.OAuthTarget
 import io.github.stream29.kodex.rpc.server.defaultBackendSettings
@@ -52,6 +59,7 @@ import io.ktor.http.HttpStatusCode
 import io.ktor.http.contentType
 import kotlinx.coroutines.async
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withTimeout
 import kotlinx.io.files.Path
 import kotlinx.rpc.krpc.client.InitializedKrpcClient
@@ -114,7 +122,7 @@ val cloudBackendEndToEndTest by testSuite(compartment = { TestCompartment.RealTi
         val env = loadCloudE2eEnvOrNull() ?: return@test
         withTimeout(90.seconds) {
             val tempRoot = Files.createTempDirectory("kodex-cloud-e2e-tls-").toFile()
-            val workspaceDir = File(tempRoot, "workspace").apply { mkdirs() }
+            val daemonCwd = "/fixture/tls-workspace"
             val certFile = File(tempRoot, "server.crt")
             val keyFile = File(tempRoot, "server.key")
             generateLoopbackSelfSignedCert(certFile, keyFile)
@@ -124,6 +132,7 @@ val cloudBackendEndToEndTest by testSuite(compartment = { TestCompartment.RealTi
                 withIsolatedCloudSchema(env, schemaName) { database ->
                     val tokenStore = PostgresDeviceTokenStore(database)
                     val oauthHub = CloudOAuthCallbackHub()
+                    val environmentBridge = CloudEnvironmentRuntimeBridge(dispatcher = database.ioDispatcher)
                     SharedRedisClient.open(RedisConnectionConfig(uri = env.redisUri)).use { sharedRedis ->
                         withBackendServicesWithPersistence(
                             home = Path(File(tempRoot, "home").absolutePath),
@@ -134,6 +143,7 @@ val cloudBackendEndToEndTest by testSuite(compartment = { TestCompartment.RealTi
                                 newSession = KodexNewSessionSettings(model = OpenAiModelId("test-model")),
                             ),
                             createLoginClient = { E2eStubLoginClient },
+                            turnStore = InMemoryTurnStore(),
                             createClient = {
                                 mockOpenAiClient {
                                     listModels { OpenAiResult.Success(ModelsResponse(emptyList())) }
@@ -148,17 +158,18 @@ val cloudBackendEndToEndTest by testSuite(compartment = { TestCompartment.RealTi
                                     database = database,
                                     dependencies = deps,
                                     checkAdmission = admission,
+                                    environmentBridge = environmentBridge,
                                 )
                             },
                         ) { services ->
                             val serverConfig = CloudBackendServerConfig(
                                 host = "127.0.0.1",
                                 port = 0,
+                                authReverifyIntervalMs = 30_000L,
                                 tls = CloudTlsConfig(
                                     certificatePath = certFile.absolutePath,
                                     privateKeyPath = keyFile.absolutePath,
                                 ),
-                                workingDirectory = workspaceDir.absolutePath,
                             )
                             withCloudBackendServer(
                                 config = serverConfig,
@@ -168,6 +179,7 @@ val cloudBackendEndToEndTest by testSuite(compartment = { TestCompartment.RealTi
                                 oauthCallbackHub = oauthHub,
                                 checkRedisReady = { sharedRedis.ping() },
                                 checkTurnWakeupWorkerReady = { true },
+                                environmentBridge = environmentBridge,
                             ) { handle ->
                                 assertTrue(handle.isTls)
                                 val baseHttps = "https://127.0.0.1:${handle.boundPort}"
@@ -273,14 +285,14 @@ val cloudBackendEndToEndTest by testSuite(compartment = { TestCompartment.RealTi
                                         assertTrue(setCookieHeader.contains("kodex_session="))
                                         assertTrue(setCookieHeader.contains("HttpOnly", ignoreCase = true))
                                         assertTrue(setCookieHeader.contains("Secure", ignoreCase = true))
-                                        assertTrue(setCookieHeader.contains("SameSite=Lax", ignoreCase = true))
+                                        assertTrue(setCookieHeader.contains("SameSite=Strict", ignoreCase = true))
                                         assertTrue(setCookieHeader.contains("Path=/", ignoreCase = true))
                                         val cookiePair = setCookieHeader.substringBefore(';')
 
                                         val loginBody = E2eJson.parseToJsonElement(goodLogin.bodyAsText()).jsonObject
                                         assertTrue(loginBody["authenticated"]!!.jsonPrimitive.boolean)
                                         assertEquals(BackendBusinessProtocol, loginBody["business_protocol"]!!.jsonPrimitive.content)
-                                        assertEquals(workspaceDir.absolutePath, loginBody["working_directory"]!!.jsonPrimitive.content)
+                                        assertFalse("working_directory" in loginBody)
                                         assertEquals("e2e-laptop", loginBody["token_label"]!!.jsonPrimitive.content)
 
                                         val authSession = client.get("$baseHttps/api/v1/auth/session") {
@@ -290,6 +302,7 @@ val cloudBackendEndToEndTest by testSuite(compartment = { TestCompartment.RealTi
                                         val authSessionJson = E2eJson.parseToJsonElement(authSession.bodyAsText()).jsonObject
                                         assertTrue(authSessionJson["authenticated"]!!.jsonPrimitive.boolean)
                                         assertEquals("e2e-laptop", authSessionJson["token_label"]!!.jsonPrimitive.content)
+                                        assertFalse("working_directory" in authSessionJson)
 
                                         // 4. Pre-upgrade WSS security gates: protocol mismatch (426), missing auth (401), CSWSH (403)
                                         val badProto = client.get("$baseHttps/rpc/v1?protocol=0.7.9") {
@@ -332,27 +345,64 @@ val cloudBackendEndToEndTest by testSuite(compartment = { TestCompartment.RealTi
                                                 val global = rpcClient.withService<GlobalRpc>()
                                                 val runtime = rpcClient.withService<AgentRuntimeRpc>()
 
-                                                val sessionId = global.createSession(workspaceDir.absolutePath)
-                                                createdSessionId = sessionId.value
-                                                assertTrue(global.isRootAgent(sessionId))
-
-                                                val catalog = global.getSessionCatalog(includeArchived = false)
-                                                assertTrue(catalog.any { it.rootAgentId == sessionId })
-
-                                                runtime.keepAgentAlive(sessionId)
-
-                                                // Real PG kodex_sql_ro query over WSS kRPC!
-                                                val sqlRes = global.queryAgentSql(
-                                                    "SELECT agent_id, root_agent_id FROM agents WHERE agent_id = ${sessionId.value}",
+                                                assertTrue(global.getEnvironments().isEmpty())
+                                                assertTrue(global.listPasskeys().isEmpty())
+                                                val rpcIssued = global.createDeviceToken(
+                                                    CreateAccessDeviceToken("issued via RPC", AccessDeviceRole.Frontend, expiresInDays = 7),
                                                 )
-                                                assertNull(sqlRes.error, "Expected SQL query to succeed: $sqlRes")
-                                                assertEquals("postgresql", sqlRes.engine)
-                                                assertEquals(listOf("agent_id", "root_agent_id"), sqlRes.columns)
-                                                assertEquals(1, sqlRes.rows?.size)
+                                                assertTrue(global.listDeviceTokens().any { it.id == rpcIssued.metadata.id && it.label == "issued via RPC" })
+                                                assertEquals(rpcIssued.metadata.id, tokenStore.verifyDeviceToken(rpcIssued.token)?.tokenId)
+                                                assertTrue(global.revokeDeviceToken(rpcIssued.metadata.id))
+                                                assertNull(tokenStore.verifyDeviceToken(rpcIssued.token))
+                                                val daemonId = EnvironmentId("tls-e2e-daemon")
+                                                val daemonToken = global.createDeviceToken(
+                                                    CreateAccessDeviceToken("tls-e2e-daemon", AccessDeviceRole.Agent, daemonId.value),
+                                                )
+                                                withTrackOneCloudTestDaemon(
+                                                    backendUrl = baseHttps,
+                                                    handle = handle,
+                                                    daemonId = daemonId,
+                                                    token = daemonToken.token,
+                                                    acceptsDirectory = { it == daemonCwd },
+                                                    httpClient = client,
+                                                ) {
+                                                    val environment = global.getEnvironments().single()
+                                                    assertEquals(daemonId, environment.environmentId)
+                                                    assertEquals(EnvironmentStatus.Online, environment.status)
 
-                                                // Private table denied by kodex_sql_ro
-                                                val deniedRes = global.queryAgentSql("SELECT * FROM schedules")
-                                                assertEquals(AgentSqlError.DENIED, deniedRes.error?.code)
+                                                    val sessionId = global.createSession(daemonCwd, daemonId.value)
+                                                    createdSessionId = sessionId.value
+                                                    assertTrue(global.isRootAgent(sessionId))
+                                                    assertEquals(daemonId.value, global.getSessionEnvironmentId(sessionId))
+
+                                                    val catalog = global.getSessionCatalog(includeArchived = false)
+                                                    assertTrue(catalog.any { it.rootAgentId == sessionId })
+
+                                                    runtime.keepAgentAlive(sessionId)
+
+                                                    // Real PG kodex_sql_ro query over WSS kRPC!
+                                                    val sqlRes = global.queryAgentSql(
+                                                        "SELECT agent_id, root_agent_id FROM agents WHERE agent_id = ${sessionId.value}",
+                                                    )
+                                                    assertNull(sqlRes.error, "Expected SQL query to succeed: $sqlRes")
+                                                    assertEquals("postgresql", sqlRes.engine)
+                                                    assertEquals(listOf("agent_id", "root_agent_id"), sqlRes.columns)
+                                                    assertEquals(1, sqlRes.rows?.size)
+
+                                                    // Private table denied by kodex_sql_ro
+                                                    val deniedRes = global.queryAgentSql("SELECT * FROM schedules")
+                                                    assertEquals(AgentSqlError.DENIED, deniedRes.error?.code)
+                                                    val authTable = global.queryAgentSql("SELECT * FROM cloud_admin_user")
+                                                    assertEquals(AgentSqlError.DENIED, authTable.error?.code)
+                                                    assertTrue(global.revokeDeviceToken(daemonToken.metadata.id))
+                                                    withTimeout(3.seconds) {
+                                                        handle.environmentHub.environments.first { environments ->
+                                                            environments.none {
+                                                                it.environmentId == daemonId && it.status == EnvironmentStatus.Online
+                                                            }
+                                                        }
+                                                    }
+                                                }
                                             } finally {
                                                 withContext(NonCancellable) {
                                                     transport?.shutdown()
@@ -447,6 +497,55 @@ val cloudBackendEndToEndTest by testSuite(compartment = { TestCompartment.RealTi
                                             E2eJson.parseToJsonElement(postLogoutSession.bodyAsText())
                                                 .jsonObject["authenticated"]!!.jsonPrimitive.boolean,
                                         )
+
+                                        // 9. Active password-authenticated WSS closes on an out-of-band password reset.
+                                        val adminStore = CloudAdminStore(database)
+                                        val currentPassword = "end to end old admin password"
+                                        val nextPassword = "end to end new admin password"
+                                        assertTrue(adminStore.initialize("admin", AdminPasswordHash.hash(currentPassword.toCharArray())))
+                                        val passwordResponse = client.post("$baseHttps/api/v1/auth/login/password") {
+                                            contentType(ContentType.Application.Json)
+                                            setBody(WireJson.encodeToString(PasswordLoginRequest("admin", currentPassword)))
+                                        }
+                                        assertEquals(HttpStatusCode.OK, passwordResponse.status)
+                                        val passwordCookie = passwordResponse.headers.getAll(HttpHeaders.SetCookie)!!.single().substringBefore(';')
+                                        val passwordSocket = client.webSocketSession("$baseWss/rpc/v1?protocol=$BackendBusinessProtocol") {
+                                            header(HttpHeaders.Cookie, passwordCookie)
+                                            header(HttpHeaders.Origin, baseHttps)
+                                        }
+                                        val bearerSocket = client.webSocketSession("$baseWss/rpc/v1?protocol=$BackendBusinessProtocol") {
+                                            header(HttpHeaders.Authorization, "Bearer ${freshToken.plaintextToken}")
+                                        }
+                                        val browserTransport = WebSocketRpcTransport(passwordSocket, currentCoroutineContext())
+                                        val bearerTransport = WebSocketRpcTransport(bearerSocket, currentCoroutineContext())
+                                        try {
+                                            fun openGlobal(transport: WebSocketRpcTransport): GlobalRpc = object : InitializedKrpcClient(
+                                                rpcClientConfig { serialization { json { serializersModule = RpcWireSerializers } } },
+                                                transport,
+                                            ) {}.withService<GlobalRpc>()
+                                            val browserRpc = openGlobal(browserTransport)
+                                            val bearerRpc = openGlobal(bearerTransport)
+                                            assertTrue(browserRpc.listDeviceTokens().isNotEmpty())
+                                            assertEquals(
+                                                AccessPasswordChangeResult.WrongPassword,
+                                                bearerRpc.changeAccessPassword(ChangeAccessPassword("wrong old password", nextPassword)),
+                                            )
+                                            assertTrue(adminStore.resetPassword(AdminPasswordHash.hash(nextPassword.toCharArray())))
+                                            assertNotNull(withTimeout(3.seconds) { passwordSocket.closeReason.await() })
+                                            assertEquals(
+                                                AccessPasswordChangeResult.Changed,
+                                                bearerRpc.changeAccessPassword(ChangeAccessPassword(nextPassword, currentPassword)),
+                                            )
+                                            bearerRpc.logoutAllBrowserSessions()
+                                            assertTrue(bearerRpc.listDeviceTokens().isNotEmpty())
+                                        } finally {
+                                            withContext(NonCancellable) {
+                                                browserTransport.shutdown()
+                                                bearerTransport.shutdown()
+                                                passwordSocket.close()
+                                                bearerSocket.close()
+                                            }
+                                        }
                                     } finally {
                                         client.close()
                                     }
@@ -464,7 +563,6 @@ val cloudBackendEndToEndTest by testSuite(compartment = { TestCompartment.RealTi
         val env = loadCloudE2eEnvOrNull() ?: return@test
         withTimeout(60.seconds) {
             val tempRoot = Files.createTempDirectory("kodex-cloud-e2e-proxy-").toFile()
-            val workspaceDir = File(tempRoot, "workspace").apply { mkdirs() }
             val schemaName = "cloud_proxy_${System.nanoTime()}"
             try {
                 withIsolatedCloudSchema(env, schemaName) { database ->
@@ -476,6 +574,7 @@ val cloudBackendEndToEndTest by testSuite(compartment = { TestCompartment.RealTi
                         codexHome = Path(File(tempRoot, "codex").absolutePath),
                         agentsHome = Path(File(tempRoot, "agents").absolutePath),
                         createLoginClient = { E2eStubLoginClient },
+                        turnStore = InMemoryTurnStore(),
                         createClient = {
                             mockOpenAiClient { listModels { OpenAiResult.Success(ModelsResponse(emptyList())) } }
                         },
@@ -494,7 +593,6 @@ val cloudBackendEndToEndTest by testSuite(compartment = { TestCompartment.RealTi
                                     host = "127.0.0.1",
                                     port = 0,
                                     trustedProxies = listOf("127.0.0.1/32"),
-                                    workingDirectory = workspaceDir.absolutePath,
                                 ),
                                 database = database,
                                 tokenStore = tokenStore,
@@ -516,7 +614,7 @@ val cloudBackendEndToEndTest by testSuite(compartment = { TestCompartment.RealTi
                                         assertNotNull(setCookie)
                                         assertTrue(setCookie.contains("Secure", ignoreCase = true), "Expected Secure cookie behind trusted HTTPS proxy: $setCookie")
                                         assertTrue(setCookie.contains("HttpOnly", ignoreCase = true))
-                                        assertTrue(setCookie.contains("SameSite=Lax", ignoreCase = true))
+                                        assertTrue(setCookie.contains("SameSite=Strict", ignoreCase = true))
                                     }
 
                                     // B. Untrusted proxy allowlist (10.99.0.0/16) -> loopback peer is UNTRUSTED, spoofed headers ignored!
@@ -525,7 +623,6 @@ val cloudBackendEndToEndTest by testSuite(compartment = { TestCompartment.RealTi
                                             host = "127.0.0.1",
                                             port = 0,
                                             trustedProxies = listOf("10.99.0.0/16"),
-                                            workingDirectory = workspaceDir.absolutePath,
                                         ),
                                         database = database,
                                         tokenStore = tokenStore,
@@ -564,7 +661,6 @@ val cloudBackendEndToEndTest by testSuite(compartment = { TestCompartment.RealTi
         val env = loadCloudE2eEnvOrNull() ?: return@test
         withTimeout(60.seconds) {
             val tempRoot = Files.createTempDirectory("kodex-cloud-e2e-oauth-").toFile()
-            val workspaceDir = File(tempRoot, "workspace").apply { mkdirs() }
             val certFile = File(tempRoot, "server.crt")
             val keyFile = File(tempRoot, "server.key")
             generateLoopbackSelfSignedCert(certFile, keyFile)
@@ -581,6 +677,7 @@ val cloudBackendEndToEndTest by testSuite(compartment = { TestCompartment.RealTi
                         codexHome = Path(File(tempRoot, "codex").absolutePath),
                         agentsHome = Path(File(tempRoot, "agents").absolutePath),
                         createLoginClient = { E2eStubLoginClient },
+                        turnStore = InMemoryTurnStore(),
                         createClient = {
                             mockOpenAiClient { listModels { OpenAiResult.Success(ModelsResponse(emptyList())) } }
                         },
@@ -596,7 +693,6 @@ val cloudBackendEndToEndTest by testSuite(compartment = { TestCompartment.RealTi
                                 host = "127.0.0.1",
                                 port = 0,
                                 tls = CloudTlsConfig(certFile.absolutePath, keyFile.absolutePath),
-                                workingDirectory = workspaceDir.absolutePath,
                             ),
                             database = database,
                             tokenStore = tokenStore,

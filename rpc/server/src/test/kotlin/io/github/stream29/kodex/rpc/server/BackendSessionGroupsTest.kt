@@ -5,7 +5,6 @@ import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
-import io.github.stream29.kodex.env.protocol.BuiltInLocalEnvironmentId
 import io.github.stream29.kodex.env.protocol.ConnectionGeneration
 import io.github.stream29.kodex.env.protocol.EnvironmentCapabilities
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
@@ -71,11 +70,11 @@ val backendSessionGroupsTest by testSuite(compartment = { TestCompartment.RealTi
 
                     assertTrue(observer.listSessionGroups().isEmpty())
                     var root: AgentId? = null
-                    change(observer.getSessionGroupsNonceFlow()) { root = mutator.createSession(oldCwd.toString()) }
+                    change(observer.getSessionGroupsNonceFlow()) { root = mutator.createSession(oldCwd.toString(), FixtureDaemonId) }
                     val sessionId = checkNotNull(root)
-                    assertEquals("local", observer.getSessionEnvironmentId(sessionId))
-                    val page = observer.listSessionsInGroup(oldPath, false, 5)
-                    assertEquals("local", page.environmentId)
+                    assertEquals(FixtureDaemonId, observer.getSessionEnvironmentId(sessionId))
+                    val page = observer.listSessionsInGroup(oldPath, false, 5, FixtureDaemonId)
+                    assertEquals(FixtureDaemonId, page.environmentId)
                     assertEquals(sessionId, page.entries.single().rootAgentId)
                     assertEquals(0, page.hiddenCount)
 
@@ -83,25 +82,25 @@ val backendSessionGroupsTest by testSuite(compartment = { TestCompartment.RealTi
                     val settings = runtime.getLastCommitsIn(sessionId, runtime.getCacheNonce(sessionId), 0, Int.MAX_VALUE,
                         setOf(AgentCommitType.SettingsSnapshot), 1).single().commit as KodexAgentSettings
                     val renamed = settings.copy(name = "Grouped fixture")
-                    change(observer.getSessionGroupNonceFlow(oldPath)) {
+                    change(observer.getSessionGroupNonceFlow(oldPath, FixtureDaemonId)) {
                         assertTrue(runtime.compareAndSetSettings(sessionId, settings, renamed))
                     }
-                    assertEquals("Grouped fixture", observer.listSessionsInGroup(oldPath, false).entries.single().name)
+                    assertEquals("Grouped fixture", observer.listSessionsInGroup(oldPath, false, environmentId = FixtureDaemonId).entries.single().name)
                     change(observer.getSessionGroupsNonceFlow()) {
                         assertTrue(runtime.compareAndSetSettings(sessionId, renamed, renamed.copy(cwd = newCwd.toString())))
                     }
                     assertEquals(listOf(newPath), observer.listSessionGroups().map { it.cwd })
                     assertTrue(observer.listSessionGroups().single().hasUnarchived)
-                    assertTrue(observer.listSessionsInGroup(oldPath, true).entries.isEmpty())
+                    assertTrue(observer.listSessionsInGroup(oldPath, true, environmentId = FixtureDaemonId).entries.isEmpty())
                     change(observer.getSessionGroupsNonceFlow()) { mutator.archiveSession(sessionId) }
                     assertEquals(newPath, observer.listSessionGroups().single().cwd)
                     assertFalse(observer.listSessionGroups().single().hasUnarchived)
-                    assertTrue(observer.listSessionsInGroup(newPath, false, 5).entries.isEmpty())
-                    assertTrue(observer.listSessionsInGroup(newPath, true, 5).entries.single().archived)
+                    assertTrue(observer.listSessionsInGroup(newPath, false, 5, FixtureDaemonId).entries.isEmpty())
+                    assertTrue(observer.listSessionsInGroup(newPath, true, 5, FixtureDaemonId).entries.single().archived)
                     change(observer.getSessionGroupsNonceFlow()) { mutator.unarchiveSession(sessionId) }
                     assertTrue(observer.listSessionGroups().single().hasUnarchived)
                     assertEquals(sessionId, observer.getSessionCatalog(false).single().rootAgentId)
-                    change(observer.getSessionGroupNonceFlow(newPath)) { assertTrue(mutator.deleteSession(sessionId)) }
+                    change(observer.getSessionGroupNonceFlow(newPath, FixtureDaemonId)) { assertTrue(mutator.deleteSession(sessionId)) }
                     assertTrue(observer.listSessionGroups().isEmpty())
                 }
             }
@@ -124,18 +123,19 @@ val backendSessionGroupsTest by testSuite(compartment = { TestCompartment.RealTi
                     val global = RestoringRpcClient(rawClient).withService<GlobalRpc>()
                     val runtime = RestoringRpcClient(rawClient).withService<AgentRuntimeRpc>()
 
-                    // 1. Built-in "local" is always leading, Online, and non-revocable
+                    // 1. Only environments registered by the fixture are listed.
+                    val fixtureId = EnvironmentId(FixtureDaemonId)
                     val initialEnvs = global.getEnvironments()
                     assertEquals(1, initialEnvs.size)
-                    assertEquals(BuiltInLocalEnvironmentId, initialEnvs.first().environmentId)
+                    assertEquals(fixtureId, initialEnvs.first().environmentId)
                     assertEquals(EnvironmentStatus.Online, initialEnvs.first().status)
-                    assertFalse(global.revokeEnvironment(BuiltInLocalEnvironmentId))
+                    assertFalse(global.revokeEnvironment(EnvironmentId("unregistered")))
 
                     coroutineScope {
                         val envEvents = global.getEnvironmentsFlow().produceIn(this)
                         try {
                             val firstSnapshot = withTimeout(5.seconds) { envEvents.receive() }
-                            assertEquals(listOf(BuiltInLocalEnvironmentId), firstSnapshot.map { it.environmentId })
+                            assertEquals(listOf(fixtureId), firstSnapshot.map { it.environmentId })
 
                             val envA = EnvironmentDescriptor(
                                 environmentId = EnvironmentId("env-a"),
@@ -158,14 +158,14 @@ val backendSessionGroupsTest by testSuite(compartment = { TestCompartment.RealTi
                             persistence.upsertRemoteEnvironment(envA)
                             val afterA = withTimeout(5.seconds) { envEvents.receive() }
                             assertEquals(
-                                listOf(BuiltInLocalEnvironmentId, EnvironmentId("env-a")),
+                                listOf(fixtureId, EnvironmentId("env-a")),
                                 afterA.map { it.environmentId },
                             )
 
                             persistence.upsertRemoteEnvironment(envB)
                             val afterB = withTimeout(5.seconds) { envEvents.receive() }
                             assertEquals(
-                                listOf(BuiltInLocalEnvironmentId, EnvironmentId("env-a"), EnvironmentId("env-b")),
+                                listOf(fixtureId, EnvironmentId("env-a"), EnvironmentId("env-b")),
                                 afterB.map { it.environmentId },
                             )
 
@@ -212,10 +212,10 @@ val backendSessionGroupsTest by testSuite(compartment = { TestCompartment.RealTi
 
                             val pageA = global.listSessionsInGroup("/workspace/repo", includeArchived = true, environmentId = "env-a")
                             val pageB = global.listSessionsInGroup("/workspace/repo", includeArchived = true, environmentId = "env-b")
-                            val pageLocal = global.listSessionsInGroup("/workspace/repo", includeArchived = true, environmentId = "local")
+                            val otherPage = global.listSessionsInGroup("/workspace/repo", includeArchived = true, environmentId = FixtureDaemonId)
                             assertEquals(listOf(rootA), pageA.entries.map { it.rootAgentId })
                             assertEquals(listOf(rootB), pageB.entries.map { it.rootAgentId })
-                            assertTrue(pageLocal.entries.isEmpty())
+                            assertTrue(otherPage.entries.isEmpty())
 
                             // Independent group nonces: mutating rootA advances env-a:/workspace/repo without advancing env-b:/workspace/repo!
                             val nonceEventsA = global.getSessionGroupNonceFlow("/workspace/repo", environmentId = "env-a").produceIn(this)
@@ -240,7 +240,7 @@ val backendSessionGroupsTest by testSuite(compartment = { TestCompartment.RealTi
                             // 3. Revoking env-b emits Revoked update, rejects repeat revoke, and fails remote createSession on revoked env-b
                             assertTrue(global.revokeEnvironment(EnvironmentId("env-b")))
                             val afterRevoke = withTimeout(5.seconds) { envEvents.receive() }
-                            assertEquals(BuiltInLocalEnvironmentId, afterRevoke.first().environmentId)
+                            assertEquals(fixtureId, afterRevoke.first().environmentId)
                             assertEquals(
                                 EnvironmentStatus.Revoked,
                                 afterRevoke.single { it.environmentId == EnvironmentId("env-b") }.status,

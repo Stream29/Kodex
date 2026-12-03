@@ -46,7 +46,8 @@ internal object CloudDeviceTokensTable : Table("cloud_device_tokens") {
 
 internal object CloudBrowserSessionsTable : Table("cloud_browser_sessions") {
     val sessionIdHash = text("session_id_hash")
-    val tokenId = text("token_id").references(CloudDeviceTokensTable.tokenId, onDelete = ReferenceOption.CASCADE)
+    val tokenId = text("token_id").references(CloudDeviceTokensTable.tokenId, onDelete = ReferenceOption.CASCADE).nullable()
+    val authMethod = text("auth_method").default("device_token")
     val createdAt = instantWithTimeZone("created_at")
     val expiresAt = instantWithTimeZone("expires_at")
     val revokedAt = instantWithTimeZone("revoked_at").nullable()
@@ -60,9 +61,34 @@ internal object CloudBrowserSessionsTable : Table("cloud_browser_sessions") {
     }
 }
 
+internal object CloudAdminUserTable : Table("cloud_admin_user") {
+    val id = integer("id").check("chk_cloud_admin_user_singleton") { it eq 1 }
+    val username = text("username")
+    val passwordHash = text("password_hash")
+    val passwordUpdatedAt = instantWithTimeZone("password_updated_at")
+    val createdAt = instantWithTimeZone("created_at")
+
+    override val primaryKey = PrimaryKey(id)
+}
+
+internal object CloudWebAuthnCredentialsTable : Table("cloud_webauthn_credentials") {
+    val credentialId = text("credential_id")
+    val label = text("label")
+    val publicKeyCose = binary("public_key_cose")
+    val signCount = long("sign_count")
+    val transportsJson = text("transports_json")
+    val aaguid = text("aaguid").nullable()
+    val createdAt = instantWithTimeZone("created_at")
+    val lastUsedAt = instantWithTimeZone("last_used_at").nullable()
+
+    override val primaryKey = PrimaryKey(credentialId)
+}
+
 internal val CloudAuthTables: List<Table> = listOf(
     CloudBackendMetadataTable,
     CloudEnvironmentsTable,
     CloudDeviceTokensTable,
     CloudBrowserSessionsTable,
+    CloudAdminUserTable,
+    CloudWebAuthnCredentialsTable,
 )

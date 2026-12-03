@@ -25,6 +25,8 @@ plugins {
 
 configurations.configureEach {
     exclude(group = "org.slf4j", module = "slf4j-simple")
+    // The backend uses an explicit uncolored call formatter; no native ANSI console is needed.
+    exclude(group = "org.fusesource.jansi", module = "jansi")
 }
 
 val webDistribution = configurations.create("webDistribution") {
@@ -159,6 +161,8 @@ dependencies {
     implementation(project(":utils-shell-client"))
     implementation(project(":utils-shell-client-system"))
     implementation(libs.bcpkix.jdk18on)
+    implementation(libs.bcprov.jdk18on)
+    implementation(libs.webauthn4j.core)
     implementation(libs.clikt.core)
     implementation(libs.kotlin.logging)
     implementation(libs.kotlinx.rpc.krpc.ktor.server)

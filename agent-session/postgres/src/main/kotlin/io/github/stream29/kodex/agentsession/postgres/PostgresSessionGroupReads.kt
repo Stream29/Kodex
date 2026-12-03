@@ -2,7 +2,6 @@ package io.github.stream29.kodex.agentsession.postgres
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.postgres.AgentsTable
-import io.github.stream29.kodex.agentstorage.postgres.DefaultSessionEnvironmentId
 import io.github.stream29.kodex.agentstorage.postgres.SessionCatalogViewTable
 import org.jetbrains.exposed.v1.core.BooleanColumnType
 import org.jetbrains.exposed.v1.core.CustomFunction
@@ -62,7 +61,7 @@ internal fun decodeCatalogEntryRow(row: ResultRow): CatalogEntryRow = CatalogEnt
     cwd = row[SessionCatalogViewTable.cwd],
     createdAt = row[SessionCatalogViewTable.createdAt],
     updatedAt = row[SessionCatalogViewTable.updatedAt],
-    environmentId = row[SessionCatalogViewTable.environmentId].ifBlank { DefaultSessionEnvironmentId },
+    environmentId = row[SessionCatalogViewTable.environmentId],
 )
 
 internal fun JdbcTransaction.readSessionGroupHeads(): List<PostgresSessionGroupHead> {
@@ -96,7 +95,7 @@ internal fun JdbcTransaction.readSessionGroupHeads(): List<PostgresSessionGroupH
         )
         .map { row ->
             PostgresSessionGroupHead(
-                environmentId = row[SessionCatalogViewTable.environmentId].ifBlank { DefaultSessionEnvironmentId },
+                environmentId = row[SessionCatalogViewTable.environmentId],
                 cwd = row[SessionCatalogViewTable.cwd],
                 latestUpdatedAt = row[latestExpr],
                 hasUnarchived = row[hasUnarchivedExpr],
@@ -108,11 +107,11 @@ internal fun JdbcTransaction.readSessionGroupPage(
     cwd: String?,
     includeArchived: Boolean,
     limit: Int?,
-    environmentId: String = DefaultSessionEnvironmentId,
+    environmentId: String,
 ): PostgresSessionGroupPage {
     require(limit == null || limit >= 0) { "Session group limit must not be negative." }
     require(cwd == null || cwd.isNotEmpty()) { "An empty cwd is reserved for the unset-directory key." }
-    val normalizedEnv = environmentId.trim().ifEmpty { DefaultSessionEnvironmentId }
+    val normalizedEnv = environmentId.trim()
 
     val cwdMatch: Op<Boolean> = if (cwd == null) {
         SessionCatalogViewTable.cwd.isNull()

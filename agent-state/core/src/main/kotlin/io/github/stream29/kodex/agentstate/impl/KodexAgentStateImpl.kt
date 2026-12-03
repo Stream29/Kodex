@@ -2,7 +2,7 @@ package io.github.stream29.kodex.agentstate.impl
 
 import io.github.stream29.kodex.agentcontext.contract.AgentContextSettings
 import io.github.stream29.kodex.agentcontext.contract.AgentContextSourceSettings
-import io.github.stream29.kodex.agentcontext.contract.RemoteContextDocument
+import io.github.stream29.kodex.agentcontext.contract.RemoteContextScan
 import io.github.stream29.kodex.agentcontext.prefix.impl.AgentContextPrefixResolver
 import io.github.stream29.kodex.agentcontext.prefix.render.render
 import io.github.stream29.kodex.agentstate.contract.KodexAgentState
@@ -84,6 +84,7 @@ import io.github.stream29.kodex.openai.CompactionStrategy
 import io.github.stream29.kodex.openai.CompactionTurnMetadata
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.MessageRole
+import io.github.stream29.kodex.openai.ToolSpec
 import io.github.stream29.kodex.openai.OpenAiResponseStreamIncompleteException
 import io.github.stream29.kodex.openai.CompactionPhase
 import io.github.stream29.kodex.openai.CompactionReason
@@ -148,7 +149,8 @@ public suspend fun CoroutineScope.KodexAgentState(
     contextSettings: StateFlow<AgentContextSettings>,
     turnStore: TurnStore,
     clock: Clock = Clock.System,
-    remoteContextProvider: (suspend (agentId: AgentId, cwd: String, sources: AgentContextSourceSettings) -> List<RemoteContextDocument>?)? = null,
+    remoteContextProvider: (suspend (agentId: AgentId, cwd: String, sources: AgentContextSourceSettings) -> RemoteContextScan?)? = null,
+    additionalToolSpecs: List<ToolSpec> = emptyList(),
 ): KodexAgentState {
     val stateScope = supervisorChildScope()
     try {
@@ -160,6 +162,7 @@ public suspend fun CoroutineScope.KodexAgentState(
             turnStore = turnStore,
             contextSettings = contextSettings,
             remoteContextProvider = remoteContextProvider,
+            toolSpecs = visibleToolSpecs() + additionalToolSpecs,
             clock = clock,
             fallbackThreadId = Uuid.random().toString(),
             loadedLatestIndex = loadedLatestIndex,
@@ -185,7 +188,8 @@ private class KodexAgentStateImpl(
     override val storage: MutableKodexAgentStorage,
     override val turnStore: TurnStore,
     contextSettings: StateFlow<AgentContextSettings>,
-    remoteContextProvider: (suspend (agentId: AgentId, cwd: String, sources: AgentContextSourceSettings) -> List<RemoteContextDocument>?)?,
+    remoteContextProvider: (suspend (agentId: AgentId, cwd: String, sources: AgentContextSourceSettings) -> RemoteContextScan?)?,
+    private val toolSpecs: List<ToolSpec>,
     private val clock: Clock,
     private val fallbackThreadId: String,
     loadedLatestIndex: Int,
@@ -271,7 +275,7 @@ private class KodexAgentStateImpl(
                 instructions = settings.instructions,
                 store = false,
                 previousResponseId = settings.previousResponseId,
-                tools = visibleToolSpecs(),
+                tools = toolSpecs,
                 toolChoice = settings.toolChoice,
                 parallelToolCalls = settings.parallelToolCalls,
                 reasoning = settings.reasoning,
@@ -468,7 +472,7 @@ private class KodexAgentStateImpl(
                 request = snapshot.settings.toResponsesApiRequest(
                     input = input + ResponseItem.CompactionTrigger,
                     clientMetadata = clientMetadata,
-                    tools = visibleToolSpecs(),
+                    tools = toolSpecs,
                 ),
             )
             commitCompaction(

@@ -39,10 +39,6 @@ public interface KodexAgentSession : CoroutineScope {
 
     /** The AgentRuntime owned by this open session. */
     public val runtime: AgentRuntime
-
-    /** Immutable effective root execution environment ID bound when this session was opened. */
-    public val environmentId: String
-        get() = "local"
 }
 
 /** Persisted metadata and commands for one root Session entry. */

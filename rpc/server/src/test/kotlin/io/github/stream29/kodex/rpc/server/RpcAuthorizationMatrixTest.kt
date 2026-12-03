@@ -18,6 +18,9 @@ import io.github.stream29.kodex.mcp.contract.McpTransportKind
 import io.github.stream29.kodex.rpc.contract.AgentRuntimeRpc
 import io.github.stream29.kodex.rpc.contract.GlobalRpc
 import io.github.stream29.kodex.rpc.models.ImageGenToolArguments
+import io.github.stream29.kodex.rpc.models.AccessDeviceRole
+import io.github.stream29.kodex.rpc.models.ChangeAccessPassword
+import io.github.stream29.kodex.rpc.models.CreateAccessDeviceToken
 import io.github.stream29.kodex.rpc.models.OAuthTarget
 import io.github.stream29.kodex.rpc.models.SessionSpawnRequest
 import io.github.stream29.kodex.rpc.models.SessionSpawnSource
@@ -101,13 +104,24 @@ val rpcAuthorizationMatrixTest by testSuite(compartment = { TestCompartment.Real
             val caller = RpcCallerIdentity.AgentCli(
                 boundAgentId = AgentId(10),
                 boundInvocationId = "inv-10",
-                boundEnvironmentId = "local",
+                boundEnvironmentId = FixtureDaemonId,
             )
             val agentGlobal = AuthorizedGlobalRpc(services.global, caller, services.schedules)
             val agentRuntime = AuthorizedAgentRuntimeRpc(services.runtime, caller)
             val cookieGlobal = AuthorizedGlobalRpc(services.global, RpcCallerIdentity.Operator(allowAgentSql = false), services.schedules)
 
             // Operator-only GlobalRpc methods denied for AgentCli
+            assertFailsWith<RpcAuthorizationDeniedException> { agentGlobal.listDeviceTokens() }
+            assertFailsWith<RpcAuthorizationDeniedException> {
+                agentGlobal.createDeviceToken(CreateAccessDeviceToken("denied", AccessDeviceRole.Frontend))
+            }
+            assertFailsWith<RpcAuthorizationDeniedException> { agentGlobal.revokeDeviceToken("token") }
+            assertFailsWith<RpcAuthorizationDeniedException> { agentGlobal.listPasskeys() }
+            assertFailsWith<RpcAuthorizationDeniedException> { agentGlobal.deletePasskey("passkey") }
+            assertFailsWith<RpcAuthorizationDeniedException> {
+                agentGlobal.changeAccessPassword(ChangeAccessPassword("old fixture password", "new fixture password"))
+            }
+            assertFailsWith<RpcAuthorizationDeniedException> { agentGlobal.logoutAllBrowserSessions() }
             assertFailsWith<RpcAuthorizationDeniedException> { agentGlobal.getSettings() }
             assertFailsWith<RpcAuthorizationDeniedException> { agentGlobal.getSettingsFlow().first() }
             assertFailsWith<RpcAuthorizationDeniedException> { agentGlobal.getFrontendSettings() }
@@ -118,7 +132,7 @@ val rpcAuthorizationMatrixTest by testSuite(compartment = { TestCompartment.Real
             assertFailsWith<RpcAuthorizationDeniedException> { agentGlobal.deleteSession(AgentId(10)) }
             assertFailsWith<RpcAuthorizationDeniedException> { agentGlobal.archiveSession(AgentId(10)) }
             assertFailsWith<RpcAuthorizationDeniedException> { agentGlobal.forkAgent(AgentId(10)) }
-            assertFailsWith<RpcAuthorizationDeniedException> { agentGlobal.createSession(".") }
+            assertFailsWith<RpcAuthorizationDeniedException> { agentGlobal.createSession(".", FixtureDaemonId) }
             assertFailsWith<RpcAuthorizationDeniedException> { agentGlobal.spawnSession(SessionSpawnRequest(launchDirectory = ".")) }
             assertFailsWith<RpcAuthorizationDeniedException> { agentGlobal.setMcpServerEnabled("demo", true) }
             assertFailsWith<RpcAuthorizationDeniedException> { agentGlobal.queryAgentSql("SELECT 1") }

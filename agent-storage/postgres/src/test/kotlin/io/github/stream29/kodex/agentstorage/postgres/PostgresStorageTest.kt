@@ -61,6 +61,7 @@ private fun PostgresDatabase.seedRootZero() {
         }
         SessionCatalogViewTable.insert {
             it[rootAgentId] = 0
+            it[environmentId] = StorageTestDaemonId
         }
     }
 }
@@ -134,7 +135,10 @@ val postgresStorageTest by testSuite(compartment = { TestCompartment.RealTime })
                     }
                 }
                 for (root in listOf(12, 90)) {
-                    SessionCatalogViewTable.insert { it[rootAgentId] = root }
+                    SessionCatalogViewTable.insert {
+                        it[rootAgentId] = root
+                        it[environmentId] = StorageTestDaemonId
+                    }
                 }
             }
             val directParent = PostgresAgentStorage(db, AgentId(91))

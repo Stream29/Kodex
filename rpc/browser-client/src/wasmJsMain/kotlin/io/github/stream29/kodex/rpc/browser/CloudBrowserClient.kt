@@ -114,7 +114,6 @@ private suspend fun fetchCloudSessionWithClient(http: HttpClient, baseOrigin: St
                         ?: CloudSessionStatus(
                             authenticated = false,
                             businessProtocol = BackendBusinessProtocol,
-                            workingDirectory = null,
                             tokenLabel = null,
                             hostManagedAuth = details.hostManagedAuth,
                         )
@@ -220,28 +219,20 @@ public actual suspend fun logoutCloudSession(origin: String): Unit {
 
 public actual suspend fun <R> withCloudBrowserClient(
     origin: String,
-    block: suspend CoroutineScope.(workingDirectory: String, FrontendRpcConnection) -> R,
+    block: suspend CoroutineScope.(backendUrl: String?, FrontendRpcConnection) -> R,
 ): R = coroutineScope {
     val baseOrigin = canonicalCloudOrigin(origin)
     val http = newCloudHttpClient(webSockets = true)
     val connection = ManagedFrontendRpcConnection()
-    val initial = CompletableDeferred<String>()
-    var canonicalDirectory: String? = null
+    val initial = CompletableDeferred<String?>()
 
-    suspend fun probeSessionForRpc(): Pair<String, String> {
+    suspend fun probeSessionForRpc(): CloudSessionStatus {
         val status = fetchCloudSessionWithClient(http, baseOrigin)
         if (!status.authenticated) throw CloudSessionRejected(CloudSessionRejectedMessage)
         if (status.businessProtocol != BackendBusinessProtocol) {
             throw CloudProtocolRejected(CloudProtocolMismatchMessage)
         }
-        val directory = status.workingDirectory
-        if (directory.isNullOrBlank() || '\u0000' in directory) {
-            throw CloudSessionRejected("Invalid cloud backend working directory.")
-        }
-        if (canonicalDirectory != null && canonicalDirectory != directory) {
-            throw CloudSessionRejected("Cloud backend working directory changed.")
-        }
-        return directory to cloudWebSocketUrl(baseOrigin, status.businessProtocol)
+        return status
     }
 
     val loop = launch connectionLoop@ {
@@ -250,7 +241,8 @@ public actual suspend fun <R> withCloudBrowserClient(
             var transport: WebSocketRpcTransport? = null
             var peer: ActiveRpcPeer? = null
             try {
-                val (directory, wsUrl) = probeSessionForRpc()
+                val session = probeSessionForRpc()
+                val wsUrl = cloudWebSocketUrl(baseOrigin, session.businessProtocol)
                 val socket = withTimeout(10_000) { http.webSocketSession(wsUrl) }
                 try {
                     val opened = WebSocketRpcTransport(socket, currentCoroutineContext()).also {
@@ -270,8 +262,7 @@ public actual suspend fun <R> withCloudBrowserClient(
                         if (opened.alive) throw CloudRecoveryFailed(failure)
                     }
                     if (opened.alive) {
-                        if (canonicalDirectory == null) canonicalDirectory = directory
-                        initial.complete(directory)
+                        initial.complete(cloudBackendUrlForOnboarding(baseOrigin, session))
                         opened.awaitClosed()
                     }
                 } finally {

@@ -1,7 +1,6 @@
 package io.github.stream29.kodex.agentsession.postgres
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.postgres.DefaultSessionEnvironmentId
 import io.github.stream29.kodex.agentstorage.postgres.SessionCatalogGroup
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -28,11 +27,11 @@ internal class SessionGroupNonces {
 
     fun group(
         cwd: String?,
-        environmentId: String = DefaultSessionEnvironmentId,
+        environmentId: String,
     ): Flow<Long> = group(
         SessionCatalogGroup(
             cwd = cwd,
-            environmentId = environmentId.trim().ifEmpty { DefaultSessionEnvironmentId },
+            environmentId = environmentId.trim(),
         ),
     )
 

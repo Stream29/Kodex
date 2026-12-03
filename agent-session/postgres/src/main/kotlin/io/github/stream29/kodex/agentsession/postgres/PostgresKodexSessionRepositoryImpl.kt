@@ -32,7 +32,6 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.decodePayloadJson
 import io.github.stream29.kodex.agentstorage.postgres.AgentsTable
-import io.github.stream29.kodex.agentstorage.postgres.DefaultSessionEnvironmentId
 import io.github.stream29.kodex.agentstorage.postgres.PostgresAgentStorage
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.agentstorage.postgres.queryAgentAwaitDeadline
@@ -81,7 +80,6 @@ public class PostgresKodexSessionRepository internal constructor(
     private val database: PostgresDatabase,
     private val dependencies: KodexAgentDependencies,
     override val turnStore: TurnStore,
-    private val environmentId: String,
     private val dispatcher: CoroutineDispatcher,
     initialInventory: RepositoryInventory,
     sessionTtl: Duration,
@@ -187,7 +185,7 @@ public class PostgresKodexSessionRepository internal constructor(
     public override suspend fun getEntry(rootAgentId: AgentId): KodexSessionEntry =
         projections.getEntry(rootAgentId)
 
-    public fun sessionGroupNonce(cwd: String?, environmentId: String = DefaultSessionEnvironmentId): Flow<Long> =
+    public fun sessionGroupNonce(cwd: String?, environmentId: String): Flow<Long> =
         projections.sessionGroupNonce(cwd, environmentId)
 
     public suspend fun listSessionGroups(): List<StoredSessionGroup> = projections.listSessionGroups()
@@ -196,7 +194,7 @@ public class PostgresKodexSessionRepository internal constructor(
         cwd: String?,
         includeArchived: Boolean,
         limit: Int?,
-        environmentId: String = DefaultSessionEnvironmentId,
+        environmentId: String,
     ): StoredSessionGroupPage = projections.listSessionsInGroup(cwd, includeArchived, limit, environmentId)
 
     public override suspend fun getSessionEnvironmentId(agentId: AgentId): String? = dbTransaction {
@@ -230,7 +228,6 @@ public class PostgresKodexSessionRepository internal constructor(
                         remoteRunning = remoteRunning,
                         untilExclusive = untilExclusive,
                         expectedCacheNonce = expectedCacheNonce,
-                        defaultEnvironmentId = environmentId,
                     )
                 } ?: return@withContext null
 
@@ -252,7 +249,6 @@ public class PostgresKodexSessionRepository internal constructor(
             createCopyInTransaction(
                 sourceAgent = null,
                 window = null,
-                defaultEnvironmentId = environmentId,
                 environmentIdOverride = environmentIdOverride,
             )
         }
@@ -332,8 +328,12 @@ public class PostgresKodexSessionRepository internal constructor(
                 contextSettings = dependencies.contextSettings,
                 clock = dependencies.clock,
                 turnStore = turnStore,
+                additionalToolSpecs = dependencies.additionalToolSpecs,
                 remoteContextProvider = dependencies.remoteContextProvider?.let { provider ->
-                    { id, cwd, sources -> provider(id, boundEnvironmentId, cwd, sources) }
+                    { id, cwd, sources ->
+                        val environmentId = checkNotNull(getSessionEnvironmentId(id)) { "Missing environment binding for agent $id." }
+                        provider(id, environmentId, cwd, sources)
+                    }
                 },
             )
             val runtime = withContext(dispatcher) {
@@ -358,7 +358,7 @@ public class PostgresKodexSessionRepository internal constructor(
                     mutableStopEvents.tryEmit(IndexedAgentStopEvent(record.rootAgentId, stopEvent, agentId))
                 }
             }
-            val session = PostgresSession(sessionScope, record.rootAgentId, storage, runtime, boundEnvironmentId)
+            val session = PostgresSession(sessionScope, record.rootAgentId, storage, runtime)
             residency.installLocked(agentId, session, storageScope)
         } catch (failure: Throwable) {
             withContext(NonCancellable) {
@@ -471,5 +471,4 @@ private class PostgresSession(
     override val rootAgentId: AgentId,
     override val storage: PostgresAgentStorage,
     override val runtime: AgentRuntime,
-    override val environmentId: String,
 ) : KodexAgentSession, CoroutineScope by scope

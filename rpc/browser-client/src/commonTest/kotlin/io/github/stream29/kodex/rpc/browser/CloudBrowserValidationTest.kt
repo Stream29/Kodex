@@ -15,14 +15,14 @@ internal val cloudBrowserValidationTest by testSuite {
             {
               "authenticated": true,
               "business_protocol": "$BackendBusinessProtocol",
-              "working_directory": "/workspace",
+              "backend_url": "https://ignored.example.com",
               "token_label": "my-laptop"
             }
             """.trimIndent(),
         )
         assertTrue(authenticated.authenticated)
         assertEquals(BackendBusinessProtocol, authenticated.businessProtocol)
-        assertEquals("/workspace", authenticated.workingDirectory)
+        assertNull(authenticated.backendUrl)
         assertEquals("my-laptop", authenticated.tokenLabel)
         assertFalse(authenticated.hostManagedAuth)
 
@@ -31,7 +31,7 @@ internal val cloudBrowserValidationTest by testSuite {
             {
               "authenticated": true,
               "business_protocol": "$BackendBusinessProtocol",
-              "working_directory": "/workspace",
+              "backend_url": "https://kodex.example.com:8443/base",
               "token_label": "kodex.example.com:8443",
               "hostManagedAuth": true
             }
@@ -39,7 +39,7 @@ internal val cloudBrowserValidationTest by testSuite {
         )
         assertTrue(desktopHostManaged.authenticated)
         assertEquals(BackendBusinessProtocol, desktopHostManaged.businessProtocol)
-        assertEquals("/workspace", desktopHostManaged.workingDirectory)
+        assertEquals("https://kodex.example.com:8443/base", desktopHostManaged.backendUrl)
         assertEquals("kodex.example.com:8443", desktopHostManaged.tokenLabel)
         assertTrue(desktopHostManaged.hostManagedAuth)
 
@@ -53,14 +53,12 @@ internal val cloudBrowserValidationTest by testSuite {
         )
         assertFalse(unauthenticatedOmitted.authenticated)
         assertEquals(BackendBusinessProtocol, unauthenticatedOmitted.businessProtocol)
-        assertNull(unauthenticatedOmitted.workingDirectory)
         assertNull(unauthenticatedOmitted.tokenLabel)
 
         val unauthenticatedExplicitNulls = parseCloudSessionStatus(
-            """{"authenticated":false,"business_protocol":"$BackendBusinessProtocol","working_directory":null,"token_label":null,"extra_field":123}""",
+            """{"authenticated":false,"business_protocol":"$BackendBusinessProtocol","token_label":null,"extra_field":123}""",
         )
         assertFalse(unauthenticatedExplicitNulls.authenticated)
-        assertNull(unauthenticatedExplicitNulls.workingDirectory)
         assertNull(unauthenticatedExplicitNulls.tokenLabel)
     }
 
@@ -74,7 +72,6 @@ internal val cloudBrowserValidationTest by testSuite {
             """{"authenticated":true}""",
             """{"authenticated":true,"business_protocol":""}""",
             """{"authenticated":true,"business_protocol":8}""",
-            """{"authenticated":true,"business_protocol":"$BackendBusinessProtocol","working_directory":42}""",
             """{"authenticated":true,"business_protocol":"$BackendBusinessProtocol","token_label":true}""",
             """{"authenticated":true,"business_protocol":"$BackendBusinessProtocol","hostManagedAuth":"true"}""",
             """{"authenticated":true,"business_protocol":"$BackendBusinessProtocol","hostManagedAuth":1}""",
@@ -126,53 +123,33 @@ internal val cloudBrowserValidationTest by testSuite {
             }
         }
 
-        for (wrongProtocol in listOf("", "0.7.9", "0.9.0", "1.0.0")) {
+        for (wrongProtocol in listOf("", "0.7.9", "0.10.0", "1.0.0")) {
             assertFailsWith<IllegalArgumentException> {
                 cloudWebSocketUrl("https://kodex.example.com", wrongProtocol)
             }
         }
     }
 
-    test("validateCloudSessionForRpc rejects unauthenticated, protocol mismatch, and invalid working directory") {
-        assertEquals(
-            "/workspace",
-            validateCloudSessionForRpc(
-                CloudSessionStatus(
-                    authenticated = true,
-                    businessProtocol = BackendBusinessProtocol,
-                    workingDirectory = "/workspace",
-                    tokenLabel = "laptop",
-                ),
-            ),
-        )
-        assertFailsWith<IllegalStateException> {
-            validateCloudSessionForRpc(
-                CloudSessionStatus(
-                    authenticated = false,
-                    businessProtocol = BackendBusinessProtocol,
-                    workingDirectory = "/workspace",
-                ),
+    test("onboarding uses the direct origin or the public upstream base, never a desktop relay origin") {
+        val relayOrigin = "http://127.0.0.1:8049"
+        val directOrigin = "https://direct.example.com"
+        val session = CloudSessionStatus(authenticated = true, businessProtocol = BackendBusinessProtocol)
+        assertEquals(directOrigin, cloudBackendUrlForOnboarding(directOrigin, session))
+        val upstreamBase = "https://upstream.example.com:8443/base"
+        val relay = session.copy(hostManagedAuth = true, backendUrl = upstreamBase)
+        assertEquals(upstreamBase, cloudBackendUrlForOnboarding(relayOrigin, relay))
+        assertNull(cloudBackendUrlForOnboarding(relayOrigin, relay.copy(backendUrl = null)))
+
+        for (metadata in listOf(
+            "123", "null", "\"file:///tmp\"", "\"https://user:pass@upstream.example.com\"",
+            "\"https://upstream.example.com/base?ticket=secret\"", "\"https://upstream.example.com/#secret\"",
+        )) {
+            val parsed = parseCloudSessionStatus(
+                """{"authenticated":true,"business_protocol":"$BackendBusinessProtocol","hostManagedAuth":true,"backend_url":$metadata}""",
             )
-        }
-        assertFailsWith<IllegalArgumentException> {
-            validateCloudSessionForRpc(
-                CloudSessionStatus(
-                    authenticated = true,
-                    businessProtocol = "0.7.9",
-                    workingDirectory = "/workspace",
-                ),
-            )
-        }
-        for (badDir in listOf(null, "", "   ", "/workspace\u0000")) {
-            assertFailsWith<IllegalArgumentException> {
-                validateCloudSessionForRpc(
-                    CloudSessionStatus(
-                        authenticated = true,
-                        businessProtocol = BackendBusinessProtocol,
-                        workingDirectory = badDir,
-                    ),
-                )
-            }
+            assertTrue(parsed.authenticated)
+            assertTrue(parsed.hostManagedAuth)
+            assertNull(cloudBackendUrlForOnboarding(relayOrigin, parsed))
         }
     }
 

@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.agentcontext.prefix.contract
 
+import io.github.stream29.kodex.agentcontext.contract.RemoteContextScan
 import io.github.stream29.kodex.agentcontext.prefix.agentsmd.contract.AgentsMdInstructions
 import io.github.stream29.kodex.agentcontext.prefix.skill.contract.AvailableSkill
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
@@ -29,4 +30,5 @@ public data class AgentContextPrefix(
     public val availableSkills: List<AvailableSkill>,
     public val sessionMeta: AgentSessionMeta,
     public val requestUserInputMode: RequestUserInputMode = RequestUserInputMode.AskUser,
+    public val offlineContext: RemoteContextScan.Offline? = null,
 )

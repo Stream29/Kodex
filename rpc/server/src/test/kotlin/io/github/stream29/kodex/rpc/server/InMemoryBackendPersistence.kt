@@ -24,13 +24,14 @@ import io.github.stream29.kodex.agentstorage.contract.getCommitExact
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAtOrNull
 import io.github.stream29.kodex.cli.sessiontitle.OpenAiSessionTitleGenerator
 import io.github.stream29.kodex.cli.sessiontitle.SessionTitleGenerator
-import io.github.stream29.kodex.env.protocol.BuiltInLocalEnvironmentId
-import io.github.stream29.kodex.env.protocol.BuiltInLocalEnvironmentIdValue
+import io.github.stream29.kodex.agentsession.test.TestDaemonId
+import io.github.stream29.kodex.env.protocol.ConnectionGeneration
+import io.github.stream29.kodex.env.protocol.EnvironmentCapabilities
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.env.protocol.OsPlatform
-import io.github.stream29.kodex.env.protocol.createBuiltInLocalEnvironmentDescriptor
+import io.github.stream29.kodex.rpc.models.DirectoryListResult
 import io.github.stream29.kodex.openai.client.OpenAiClient
 import io.github.stream29.kodex.openai.client.OpenAiLoginClient
 import io.github.stream29.kodex.openai.client.contract.OpenAiAuthStore
@@ -72,6 +73,8 @@ import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Instant
 
+internal const val FixtureDaemonId = TestDaemonId
+
 internal class InMemoryBackendPersistence(
     owner: CoroutineScope,
     private val dependencies: KodexAgentDependencies,
@@ -94,21 +97,19 @@ internal class InMemoryBackendPersistence(
 
     private val groupsNonceFlow = MutableStateFlow(1L)
     private val perGroupNonces = MutableStateFlow<Map<InMemorySessionGroupKey, Long>>(emptyMap())
-    private val localEnvironmentDescriptor: EnvironmentDescriptor =
-        createBuiltInLocalEnvironmentDescriptor(OsPlatform.Linux, "localhost")
-    private val remoteEnvironments = MutableStateFlow<List<EnvironmentDescriptor>>(emptyList())
-    private val environmentsSnapshot = MutableStateFlow(listOf(localEnvironmentDescriptor))
+    private val remoteEnvironments = MutableStateFlow(listOf(
+        EnvironmentDescriptor(
+            EnvironmentId(FixtureDaemonId), "Fixture daemon", OsPlatform.Linux, "fixture",
+            EnvironmentCapabilities(), EnvironmentStatus.Online, ConnectionGeneration(1),
+        ),
+    ))
     private var remoteDirectoryValidator: (suspend (String, DirectoryQuery) -> DirectoryValidationResult)? = null
 
     fun upsertRemoteEnvironment(descriptor: EnvironmentDescriptor) {
-        require(descriptor.environmentId != BuiltInLocalEnvironmentId) {
-            "Cannot overwrite built-in local environment."
-        }
         remoteEnvironments.update { current ->
             val filtered = current.filterNot { it.environmentId == descriptor.environmentId }
             filtered + descriptor
         }
-        environmentsSnapshot.value = listOf(localEnvironmentDescriptor) + remoteEnvironments.value
     }
 
     fun setRemoteDirectoryValidator(validator: (suspend (String, DirectoryQuery) -> DirectoryValidationResult)?) {
@@ -196,7 +197,7 @@ internal class InMemoryBackendPersistence(
     override val sessionGroupsNonce: Flow<Long> = groupsNonceFlow.asStateFlow()
 
     override fun sessionGroupNonce(cwd: String?, environmentId: String): Flow<Long> = flow {
-        val normalizedEnv = environmentId.trim().ifEmpty { BuiltInLocalEnvironmentIdValue }
+        val normalizedEnv = environmentId.trim()
         val key = InMemorySessionGroupKey(normalizedEnv, cwd)
         var last: Long? = null
         combine(perGroupNonces, sessions.openSessions) { map, _ ->
@@ -217,7 +218,7 @@ internal class InMemoryBackendPersistence(
             val storage = sessions.storageOrNull(entry.rootAgentId)
             val latest = storage?.latestIndex() ?: -1
             val cwd = if (latest >= 0) storage?.getSettingsAtOrNull(latest)?.cwd else null
-            val envId = entry.environmentId?.trim()?.takeIf(String::isNotEmpty) ?: BuiltInLocalEnvironmentIdValue
+            val envId = checkNotNull(entry.environmentId)
             grouped.getOrPut(InMemorySessionGroupKey(envId, cwd)) { mutableListOf() }.add(entry)
         }
         return grouped.entries.map { (groupKey, groupEntries) ->
@@ -243,9 +244,9 @@ internal class InMemoryBackendPersistence(
         environmentId: String,
     ): BackendSessionGroupPage {
         ensureAdmission()
-        val normalizedEnv = environmentId.trim().ifEmpty { BuiltInLocalEnvironmentIdValue }
+        val normalizedEnv = environmentId.trim()
         val entries = sessions.listEntries(includeArchived = includeArchived).filter { entry ->
-            val entryEnv = entry.environmentId?.trim()?.takeIf(String::isNotEmpty) ?: BuiltInLocalEnvironmentIdValue
+            val entryEnv = entry.environmentId
             if (entryEnv != normalizedEnv) return@filter false
             val storage = sessions.storageOrNull(entry.rootAgentId)
             val latest = storage?.latestIndex() ?: -1
@@ -266,16 +267,13 @@ internal class InMemoryBackendPersistence(
 
     override suspend fun getEnvironments(): List<EnvironmentDescriptor> {
         ensureAdmission()
-        return environmentsSnapshot.value
+        return remoteEnvironments.value
     }
 
-    override fun getEnvironmentsFlow(): Flow<List<EnvironmentDescriptor>> = environmentsSnapshot.asStateFlow()
+    override fun getEnvironmentsFlow(): Flow<List<EnvironmentDescriptor>> = remoteEnvironments.asStateFlow()
 
     override suspend fun revokeEnvironment(environmentId: EnvironmentId): Boolean {
         ensureAdmission()
-        if (environmentId == BuiltInLocalEnvironmentId || environmentId.value.trim() == BuiltInLocalEnvironmentIdValue) {
-            return false
-        }
         var changed = false
         remoteEnvironments.update { current ->
             current.map { desc ->
@@ -287,9 +285,6 @@ internal class InMemoryBackendPersistence(
                 }
             }
         }
-        if (changed) {
-            environmentsSnapshot.value = listOf(localEnvironmentDescriptor) + remoteEnvironments.value
-        }
         return changed
     }
 
@@ -298,24 +293,38 @@ internal class InMemoryBackendPersistence(
         query: DirectoryQuery,
     ): DirectoryValidationResult? {
         ensureAdmission()
-        if (environmentId == BuiltInLocalEnvironmentIdValue) return null
-        remoteDirectoryValidator?.let { return it(environmentId, query) }
         val desc = remoteEnvironments.value.firstOrNull { it.environmentId.value == environmentId }
-        if (desc == null || desc.status != EnvironmentStatus.Online) {
-            return DirectoryValidationResult.Failure(DirectoryQueryFailure.FileSystem)
+        when (desc?.status) {
+            null -> return DirectoryValidationResult.Failure(DirectoryQueryFailure.UnknownEnvironment)
+            EnvironmentStatus.Offline -> return DirectoryValidationResult.Failure(DirectoryQueryFailure.EnvironmentOffline)
+            EnvironmentStatus.Revoked -> return DirectoryValidationResult.Failure(DirectoryQueryFailure.EnvironmentRevoked)
+            EnvironmentStatus.Online -> Unit
         }
+        remoteDirectoryValidator?.let { return it(environmentId, query) }
         val raw = query.path.trim()
         if (raw.isEmpty() || '\u0000' in raw) {
             return DirectoryValidationResult.Failure(DirectoryQueryFailure.InvalidPath)
         }
+        val base = query.launchBaseDirectory
+        if (base.isNotEmpty() && !base.startsWith("/")) {
+            return DirectoryValidationResult.Failure(DirectoryQueryFailure.InvalidLaunchBase)
+        }
         val resolved = when {
             raw == "~" -> "/home/${desc.hostname}"
             raw.startsWith("~/") -> "/home/${desc.hostname}/${raw.removePrefix("~/")}"
-            raw == "." -> query.launchBaseDirectory.trim().ifEmpty { "/home/${desc.hostname}" }
+            raw == "." -> base.ifEmpty { "/home/${desc.hostname}" }
+            raw == "not-a-directory" -> return DirectoryValidationResult.Failure(DirectoryQueryFailure.NotDirectory)
             else -> raw
         }
         return DirectoryValidationResult.Directory(resolved)
     }
+
+    override suspend fun listEnvironmentDirectories(environmentId: String, query: DirectoryQuery): DirectoryListResult =
+        when (val result = validateEnvironmentDirectory(environmentId, query)) {
+            is DirectoryValidationResult.Directory -> DirectoryListResult.Directories(result.path, null, emptyList())
+            is DirectoryValidationResult.Failure -> DirectoryListResult.Failure(result.reason, result.parentDirectory)
+            null -> DirectoryListResult.Failure(DirectoryQueryFailure.EnvironmentOffline)
+        }
 
     @OptIn(ExperimentalCoroutinesApi::class)
     override fun startScheduleRunner(eventBus: AgentEventBus) {

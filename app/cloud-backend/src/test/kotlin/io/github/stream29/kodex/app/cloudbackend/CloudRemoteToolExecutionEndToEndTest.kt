@@ -4,14 +4,17 @@ package io.github.stream29.kodex.app.cloudbackend
 
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.agentruntime.contract.AgentStopEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableCommandExecution
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableCommandExecutionResult
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableJsonTool
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePatch
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePatchToolExecutionResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableReadMedia
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableReadMediaResult
+import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
 import io.github.stream29.kodex.agentstorage.postgres.PostgresConfig
 import io.github.stream29.kodex.agentstorage.postgres.PostgresCredentials
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
@@ -23,9 +26,14 @@ import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
 import io.github.stream29.kodex.cli.settings.SessionTitleSettings
 import io.github.stream29.kodex.clientagent.ClientAgentConfig
 import io.github.stream29.kodex.clientagent.ClientAgentDaemon
+import io.github.stream29.kodex.clientagent.ClientAgentExecutor
 import io.github.stream29.kodex.clientagent.ClientAgentSessionState
 import io.github.stream29.kodex.clientagent.DefaultClientAgentExecutor
 import io.github.stream29.kodex.env.protocol.EnvironmentId
+import io.github.stream29.kodex.env.protocol.EnvironmentOperation
+import io.github.stream29.kodex.env.protocol.EnvironmentOperationResult
+import io.github.stream29.kodex.env.protocol.EnvironmentStatus
+import io.github.stream29.kodex.env.protocol.ExecutionCallId
 import io.github.stream29.kodex.env.protocol.TokenRole
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.MessageRole
@@ -41,6 +49,7 @@ import io.github.stream29.kodex.openai.Response
 import io.github.stream29.kodex.openai.ResponseItem
 import io.github.stream29.kodex.openai.ResponseItemId
 import io.github.stream29.kodex.openai.ResponsesApiRequest
+import io.github.stream29.kodex.openai.ResponsesApiTool
 import io.github.stream29.kodex.openai.ResponsesStreamEvent
 import io.github.stream29.kodex.openai.client.contract.OpenAiClient
 import io.github.stream29.kodex.openai.client.contract.OpenAiLoginClient
@@ -71,7 +80,9 @@ import io.ktor.client.request.header
 import io.ktor.http.HttpHeaders
 import io.ktor.websocket.close
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
@@ -85,6 +96,8 @@ import kotlinx.rpc.krpc.rpcClientConfig
 import kotlinx.rpc.krpc.serialization.json.json
 import kotlinx.rpc.withService
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import java.awt.image.BufferedImage
 import java.io.ByteArrayInputStream
@@ -99,12 +112,28 @@ import javax.net.ssl.TrustManagerFactory
 import javax.net.ssl.X509TrustManager
 import kotlin.random.Random
 import kotlin.test.assertEquals
-import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.seconds
+
+/** Linux Native covers real PTYs; this JVM transport fixture uses pipes on the daemon side. */
+private class PipeShellFixtureExecutor(
+    private val implementation: ClientAgentExecutor,
+) : ClientAgentExecutor by implementation {
+    override suspend fun execute(
+        callId: ExecutionCallId,
+        agentId: AgentId?,
+        operation: EnvironmentOperation,
+        injectedEnv: Map<String, String>,
+    ): EnvironmentOperationResult = implementation.execute(
+        callId,
+        agentId,
+        if (operation is EnvironmentOperation.ExecCommand) operation.copy(tty = false) else operation,
+        injectedEnv,
+    )
+}
 
 private data class RemoteToolPgEnv(
     val host: String,
@@ -150,14 +179,33 @@ private object RemoteToolStubLoginClient : OpenAiLoginClient {
     ): OpenAiLoginResult<OpenAiSubscriptionTokenRefresh> = error("Unused")
 }
 
+private fun ResponsesApiRequest.degradedNotice(): String =
+    input.filterIsInstance<ResponseItem.Message>()
+        .filter { it.role == MessageRole.Developer }
+        .flatMap { it.content.filterIsInstance<ContentItem.InputText>() }
+        .singleOrNull { "<degraded_context>" in it.text }
+        ?.text.orEmpty()
+
+private fun scriptedToolCall(step: Int, callId: String, name: String, arguments: String) = flowOf(
+    ResponsesStreamEvent.OutputItemDone(
+        0,
+        ResponseItem.FunctionCall(id = ResponseItemId("fc-$step"), callId = callId, name = name, arguments = arguments),
+    ),
+    ResponsesStreamEvent.Completed(Response(id = "resp-$step", endTurn = false)),
+)
+
 val cloudRemoteToolExecutionEndToEndTest by testSuite(compartment = { TestCompartment.RealTime }) {
-    test("Bound remote environment routes directory queries, context scan, exec_command, write_stdin, apply_patch, read_media, subagent inheritance, and disconnect states over private-CA WSS") {
+    test("A running Turn self-rescues from an offline daemon and executes on the new host over private-CA WSS") {
         val pgEnv = loadRemoteToolPgEnvOrNull() ?: return@test
         withTimeout(120.seconds) {
             val tempRoot = Files.createTempDirectory("kodex-remote-tools-e2e-").toFile()
             val serverWorkspace = File(tempRoot, "cloud-host-workspace").apply { mkdirs() }
             val remoteWorkspace = File(tempRoot, "remote-agent-workspace").apply { mkdirs() }
             val remoteSubdir = File(remoteWorkspace, "subproject").apply { mkdirs() }
+            val recoveryWorkspace = File(tempRoot, "recovery-workspace").apply { mkdirs() }
+            File(recoveryWorkspace, "AGENTS.md").writeText("RECOVERY_DAEMON_CONTEXT_317\n")
+            val remoteEnvId = EnvironmentId("env-remote-node")
+            val recoveryEnvId = EnvironmentId("env-recovery-node")
             val certFile = File(tempRoot, "ca-server.crt")
             val keyFile = File(tempRoot, "ca-server.key")
             runOpenSsl(
@@ -216,11 +264,9 @@ val cloudRemoteToolExecutionEndToEndTest by testSuite(compartment = { TestCompar
                     val childTurnFinished = CompletableDeferred<Unit>()
                     val interactiveSessionReady = CompletableDeferred<Int>()
                     val interactiveStdoutCaptured = CompletableDeferred<String>()
-                    val disconnectStartedFile = File(remoteWorkspace, "inflight-started.pid")
+                    val disconnectStartedFile = File(recoveryWorkspace, "inflight-started.pid")
                     val readyForOfflineTest = CompletableDeferred<Unit>()
                     val offlineTestReady = CompletableDeferred<Unit>()
-                    val readyForReconnectDisconnectTest = CompletableDeferred<Unit>()
-                    val reconnectReady = CompletableDeferred<Unit>()
 
                     val openAiClient: OpenAiClient = mockOpenAiClient {
                         listModels { OpenAiResult.Success(ModelsResponse(emptyList())) }
@@ -397,7 +443,31 @@ val cloudRemoteToolExecutionEndToEndTest by testSuite(compartment = { TestCompar
                                     emit(ResponsesStreamEvent.Completed(Response(id = "resp-4", endTurn = false)))
                                 }
 
-                                5 -> flow {
+                                5 -> {
+                                    val notice = request.degradedNotice()
+                                    assertTrue("<bound_environment_id>${remoteEnvId.value}</bound_environment_id>" in notice)
+                                    assertTrue("<environment_id>${recoveryEnvId.value}</environment_id>" in notice)
+                                    assertFalse("<environment_id>${remoteEnvId.value}</environment_id>" in notice)
+                                    assertFalse(serializedInput.contains("REMOTE_AGENTS_SENTINEL_991"))
+                                    assertTrue(request.tools.filterIsInstance<ResponsesApiTool>().any { it.name == "set_cwd" })
+                                    scriptedToolCall(5, "call-recover", "set_cwd", buildJsonObject {
+                                        put("path", recoveryWorkspace.absolutePath)
+                                        put("environment_id", recoveryEnvId.value)
+                                    }.toString())
+                                }
+
+                                6 -> {
+                                    assertTrue(serializedInput.contains("RECOVERY_DAEMON_CONTEXT_317"))
+                                    assertFalse(serializedInput.contains("REMOTE_AGENTS_SENTINEL_991"))
+                                    assertTrue(request.degradedNotice().isEmpty())
+                                    scriptedToolCall(6, "call-recovery-exec", UnifiedExecTools.ExecCommandName, buildJsonObject {
+                                        put("cmd", "pwd")
+                                        put("name", "Confirm recovery directory")
+                                        put("yield_time_ms", 5_000L)
+                                    }.toString())
+                                }
+
+                                7 -> {
                                     val slowArgs = buildJsonObject {
                                         put(
                                             "cmd",
@@ -406,31 +476,25 @@ val cloudRemoteToolExecutionEndToEndTest by testSuite(compartment = { TestCompar
                                         put("name", "Mid-flight disconnect command")
                                         put("yield_time_ms", 10_000L)
                                     }.toString()
-                                    emit(
-                                        ResponsesStreamEvent.OutputItemDone(
-                                            0,
-                                            ResponseItem.FunctionCall(
-                                                id = ResponseItemId("fc-5"),
-                                                callId = "call-midflight-drop",
-                                                name = UnifiedExecTools.ExecCommandName,
-                                                arguments = slowArgs,
-                                            ),
-                                        ),
-                                    )
-                                    emit(ResponsesStreamEvent.Completed(Response(id = "resp-5", endTurn = false)))
+                                    scriptedToolCall(7, "call-midflight-drop", UnifiedExecTools.ExecCommandName, slowArgs)
                                 }
 
-                                6 -> flowOf(
-                                    ResponsesStreamEvent.OutputItemDone(
-                                        0,
-                                        ResponseItem.Message(
-                                            id = ResponseItemId("msg-final"),
-                                            role = MessageRole.Assistant,
-                                            content = listOf(ContentItem.OutputText("all remote tool checks verified")),
+                                8 -> {
+                                    val notice = request.degradedNotice()
+                                    assertTrue("<bound_environment_id>${recoveryEnvId.value}</bound_environment_id>" in notice)
+                                    assertTrue("(none)" in notice)
+                                    flowOf(
+                                        ResponsesStreamEvent.OutputItemDone(
+                                            0,
+                                            ResponseItem.Message(
+                                                id = ResponseItemId("msg-final"),
+                                                role = MessageRole.Assistant,
+                                                content = listOf(ContentItem.OutputText("all remote tool checks verified")),
+                                            ),
                                         ),
-                                    ),
-                                    ResponsesStreamEvent.Completed(Response(id = "resp-6", endTurn = true)),
-                                )
+                                        ResponsesStreamEvent.Completed(Response(id = "resp-8", endTurn = true)),
+                                    )
+                                }
 
                                 else -> error("Unexpected root turn step $step")
                             }
@@ -471,7 +535,6 @@ val cloudRemoteToolExecutionEndToEndTest by testSuite(compartment = { TestCompar
                                 certificatePath = certFile.absolutePath,
                                 privateKeyPath = keyFile.absolutePath,
                             ),
-                            workingDirectory = serverWorkspace.absolutePath,
                         )
                         withCloudBackendServer(
                             config = serverConfig,
@@ -485,7 +548,6 @@ val cloudRemoteToolExecutionEndToEndTest by testSuite(compartment = { TestCompar
                         ) { handle ->
                             val baseHttps = "https://127.0.0.1:${handle.boundPort}"
                             val baseWss = "wss://127.0.0.1:${handle.boundPort}"
-                            val remoteEnvId = EnvironmentId("env-remote-node")
 
                             val frontendToken = tokenStore.createToken(
                                 label = "cli-frontend",
@@ -495,6 +557,11 @@ val cloudRemoteToolExecutionEndToEndTest by testSuite(compartment = { TestCompar
                                 label = "remote-node",
                                 role = TokenRole.EnvironmentAgent,
                                 boundEnvironmentId = remoteEnvId,
+                            )
+                            val recoveryToken = tokenStore.createToken(
+                                label = "recovery-node",
+                                role = TokenRole.EnvironmentAgent,
+                                boundEnvironmentId = recoveryEnvId,
                             )
 
                             val agentConfig = ClientAgentConfig(
@@ -511,7 +578,7 @@ val cloudRemoteToolExecutionEndToEndTest by testSuite(compartment = { TestCompar
                             )
                             val initialDaemon = ClientAgentDaemon(
                                 config = agentConfig,
-                                executor = initialExec,
+                                executor = PipeShellFixtureExecutor(initialExec),
                                 httpClient = rpcHttpClient,
                             )
                             var exec1: DefaultClientAgentExecutor? = initialExec
@@ -524,6 +591,19 @@ val cloudRemoteToolExecutionEndToEndTest by testSuite(compartment = { TestCompar
                                 withTimeout(15.seconds) {
                                     initialDaemon.state.first { it is ClientAgentSessionState.Connected }
                                 }
+                                val recoveryExec = DefaultClientAgentExecutor(
+                                    defaultWorkingDirectory = Path(recoveryWorkspace.absolutePath),
+                                ).also { exec2 = it }
+                                val recoveryDaemon = ClientAgentDaemon(
+                                    config = agentConfig.copy(
+                                        token = recoveryToken.plaintextToken,
+                                        environmentId = recoveryEnvId,
+                                        displayName = "Recovery Node",
+                                    ),
+                                    executor = PipeShellFixtureExecutor(recoveryExec),
+                                    httpClient = rpcHttpClient,
+                                ).also { daemon2 = it }
+                                recoveryDaemon.start()
 
                                 val rpcSocket = rpcHttpClient.webSocketSession(
                                     urlString = "$baseWss/rpc/v1?protocol=$BackendBusinessProtocol",
@@ -541,6 +621,13 @@ val cloudRemoteToolExecutionEndToEndTest by testSuite(compartment = { TestCompar
                                 val runtimeRpc = restoringRpc.withService<AgentRuntimeRpc>()
 
                                 try {
+                                    withTimeout(15.seconds) {
+                                        globalRpc.getEnvironmentsFlow().first { list ->
+                                            setOf(remoteEnvId, recoveryEnvId).all { id ->
+                                                list.any { it.environmentId == id && it.status == EnvironmentStatus.Online }
+                                            }
+                                        }
+                                    }
                                     // 1. Remote directory validation and listing over GlobalRpc with environmentId
                                     val validatedDir = globalRpc.validateDirectory(
                                         DirectoryQuery(
@@ -644,46 +731,30 @@ val cloudRemoteToolExecutionEndToEndTest by testSuite(compartment = { TestCompar
                                         initialExec.close()
                                         daemon1 = null
                                         exec1 = null
+                                        globalRpc.getEnvironmentsFlow().first { list ->
+                                            list.any { it.environmentId == remoteEnvId && it.status == EnvironmentStatus.Offline }
+                                        }
                                         offlineTestReady.complete(Unit)
                                     }
 
-                                    // 4. Submit root turn: Steps 1-4 run, then daemon goes offline so offline tools fail
-                                    //    with FAILED_NOT_DISPATCHED and the next LLM context scan fails explicitly (no stale cache).
-                                    runtimeRpc.submit(
-                                        rootAgentId,
-                                        listOf(ContentItem.InputText("Run remote verification suite")),
+                                    // After the interactive wake, one admitted Turn sees the offline notice,
+                                    // changes daemon, runs a command and survives a second disconnect.
+                                    val rootRuntime = services.sessionRepository.openSessions.value.getValue(rootAgentId).runtime
+                                    val stopped = async(start = CoroutineStart.UNDISPATCHED) { rootRuntime.stopEvents.first() }
+                                    val newPage = globalRpc.getSessionGroupNonceFlow(
+                                        recoveryWorkspace.canonicalPath, recoveryEnvId.value,
                                     )
-                                    withTimeout(45.seconds) {
-                                        runtimeRpc.getRunningTurnFlow(rootAgentId).first { it }
-                                        runtimeRpc.getRunningTurnFlow(rootAgentId).first { !it }
-                                    }
-                                    orchestratorJob.join()
-
-                                    // 5. Reconnect daemon2, resume for Step 5, and abruptly drop daemon2 mid-flight.
-                                    val secondExec = DefaultClientAgentExecutor(
-                                        defaultWorkingDirectory = Path(remoteWorkspace.absolutePath),
-                                    )
-                                    val secondDaemon = ClientAgentDaemon(
-                                        config = agentConfig,
-                                        executor = secondExec,
-                                        httpClient = rpcHttpClient,
-                                    )
-                                    exec2 = secondExec
-                                    daemon2 = secondDaemon
-                                    secondDaemon.start()
-                                    withTimeout(15.seconds) {
-                                        secondDaemon.state.first { it is ClientAgentSessionState.Connected }
-                                    }
-
+                                    val newPageBaseline = newPage.first()
+                                    val newPageChanged = async(start = CoroutineStart.UNDISPATCHED) { newPage.first { it > newPageBaseline } }
                                     val midflightDropJob = launch {
-                                        withTimeout(15.seconds) {
+                                        withTimeout(45.seconds) {
                                             while (!disconnectStartedFile.isFile || disconnectStartedFile.readText().isBlank()) {
                                                 delay(25L)
                                             }
                                         }
                                         val droppedPid = disconnectStartedFile.readText().trim().toLong()
-                                        secondDaemon.shutdown("simulate-midflight-drop")
-                                        secondExec.close()
+                                        recoveryDaemon.shutdown("simulate-midflight-drop")
+                                        recoveryExec.close()
                                         daemon2 = null
                                         exec2 = null
                                         withTimeout(10.seconds) {
@@ -692,36 +763,20 @@ val cloudRemoteToolExecutionEndToEndTest by testSuite(compartment = { TestCompar
                                             }
                                         }
                                     }
-                                    assertFailsWith<io.github.stream29.kodex.utils.rpcexception.AgentRunFailureReported> {
-                                        runtimeRpc.resume(rootAgentId)
-                                    }
+                                    runtimeRpc.submit(
+                                        rootAgentId,
+                                        listOf(ContentItem.InputText("Run remote verification suite")),
+                                    )
                                     withTimeout(45.seconds) {
-                                        runtimeRpc.getRunningTurnFlow(rootAgentId).first { !it }
+                                        assertIs<AgentStopEvent.AssistantMessage>(stopped.await())
+                                        rootRuntime.runningTurn.first { it == null }
+                                        newPageChanged.await()
                                     }
+                                    orchestratorJob.join()
                                     midflightDropJob.join()
 
-                                    // 6. Reconnect daemon3 so Step 6's live remote context scan succeeds and finishes the turn.
-                                    val thirdExec = DefaultClientAgentExecutor(
-                                        defaultWorkingDirectory = Path(remoteWorkspace.absolutePath),
-                                    )
-                                    val thirdDaemon = ClientAgentDaemon(
-                                        config = agentConfig,
-                                        executor = thirdExec,
-                                        httpClient = rpcHttpClient,
-                                    )
-                                    exec2 = thirdExec
-                                    daemon2 = thirdDaemon
-                                    thirdDaemon.start()
-                                    withTimeout(15.seconds) {
-                                        thirdDaemon.state.first { it is ClientAgentSessionState.Connected }
-                                    }
-                                    runtimeRpc.resume(rootAgentId)
-                                    withTimeout(45.seconds) {
-                                        runtimeRpc.getRunningTurnFlow(rootAgentId).first { !it }
-                                    }
-
                                     // Verify remote context (AGENTS.md + SKILL.md) was injected into request 1
-                                    assertEquals(6, capturedRequests.size)
+                                    assertEquals(8, capturedRequests.size)
                                     val firstPromptText = capturedRequests.first().input.toString()
                                     assertTrue(
                                         firstPromptText.contains("REMOTE_AGENTS_SENTINEL_991"),
@@ -743,12 +798,28 @@ val cloudRemoteToolExecutionEndToEndTest by testSuite(compartment = { TestCompar
                                     // Verify committed tool events in PostgreSQL storage
                                     val rootSession = services.sessionRepository.open(rootAgentId)
                                     val latestIdx = rootSession.storage.latestIndex()
+                                    assertEquals(rootRuntime.invocationId, rootSession.runtime.invocationId)
+                                    assertEquals(recoveryEnvId.value, globalRpc.getSessionEnvironmentId(rootAgentId))
+                                    assertEquals(recoveryEnvId.value, services.sessionRepository.getSessionEnvironmentId(subSpawn.agentId))
+                                    assertEquals(rootAgentId, services.sessionRepository.getAgentRecord(subSpawn.agentId)?.parentAgentId)
+                                    assertEquals(recoveryWorkspace.canonicalPath, rootSession.storage.getSettingsAt(latestIdx).cwd)
+                                    assertTrue(globalRpc.listSessionsInGroup(remoteWorkspace.canonicalPath, false, 20, remoteEnvId.value).entries.isEmpty())
+                                    assertEquals(listOf(rootAgentId), globalRpc.listSessionsInGroup(
+                                        recoveryWorkspace.canonicalPath, false, 20, recoveryEnvId.value,
+                                    ).entries.map { it.rootAgentId })
                                     val commits = rootSession.storage
                                         .getFirstCommitsIn(0..latestIdx, AgentCommitType.WorkTypes, 200)
                                         .map { it.commit }
 
                                     val cmdCommits = commits.filterIsInstance<StableCommandExecution>()
                                         .associateBy { it.callId }
+                                    val recovered = commits.filterIsInstance<StableJsonTool>().single { it.callId == "call-recover" }
+                                    assertEquals(true, recovered.success)
+                                    assertEquals(recoveryEnvId.value, recovered.result.jsonObject.getValue("environment_id").jsonPrimitive.content)
+                                    val recoveryOutput = assertIs<StableCommandExecutionResult.Output>(
+                                        cmdCommits.getValue("call-recovery-exec").result,
+                                    ).value.output
+                                    assertEquals(recoveryWorkspace.canonicalPath, recoveryOutput.trim())
                                     val envOut = assertIs<StableCommandExecutionResult.Output>(
                                         cmdCommits.getValue("call-env-check").result,
                                     ).value.output

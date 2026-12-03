@@ -6,6 +6,7 @@ import io.github.stream29.kodex.agentruntime.contract.submitUserMessage
 import io.github.stream29.kodex.agentsession.contract.AgentForkSourceChanged
 import io.github.stream29.kodex.agentsession.contract.RunningSubagentsPreventDeletion
 import io.github.stream29.kodex.agentsession.contract.StoredAgent
+import io.github.stream29.kodex.agentsession.test.TestDaemonId
 import io.github.stream29.kodex.agentsession.test.testKodexAgentDependencies
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
@@ -82,7 +83,7 @@ val postgresAgentIdStorageTest by testSuite(compartment = { TestCompartment.Real
                 }
                 testKodexAgentDependencies(client).use { dependencies ->
                     scope.PostgresKodexSessionRepository(db, dependencies).use { repository ->
-                        val rootId = repository.create()
+                        val rootId = repository.create(TestDaemonId)
                         assertTrue(repository.isRootAgent(rootId))
                         val root = repository.open(rootId)
                         assertEquals(rootId, root.runtime.agentId)
@@ -131,6 +132,7 @@ val postgresAgentIdStorageTest by testSuite(compartment = { TestCompartment.Real
                 }
                 SessionCatalogViewTable.batchInsert(listOf(12, 90), shouldReturnGeneratedValues = false) { id ->
                     this[SessionCatalogViewTable.rootAgentId] = id
+                    this[SessionCatalogViewTable.environmentId] = TestDaemonId
                 }
                 alignAgentIdSequenceForTest()
             }
@@ -206,7 +208,7 @@ val postgresAgentIdStorageTest by testSuite(compartment = { TestCompartment.Real
                         assertNull(repository.getAgentRecord(AgentId(91)))
                         assertNull(repository.getAgentRecord(AgentId(92)))
                         assertEquals(AgentId(12), repository.getEntry(AgentId(12)).rootAgentId)
-                        val created = repository.create()
+                        val created = repository.create(TestDaemonId)
                         assertEquals(AgentId(95), created)
                     }
                 }
@@ -222,7 +224,7 @@ val postgresAgentIdStorageTest by testSuite(compartment = { TestCompartment.Real
             try {
                 testKodexAgentDependencies().use { dependencies ->
                     scope.PostgresKodexSessionRepository(db, dependencies).use { repository ->
-                        val agentId = repository.create()
+                        val agentId = repository.create(TestDaemonId)
                         val source = repository.open(agentId)
                         source.runtime.modify {
                             it.initialize(settings("initial settings"))

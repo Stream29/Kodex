@@ -84,7 +84,6 @@ public suspend fun <R> withBackendServicesWithPersistence(
     turnStore: TurnStore? = null,
     openOAuthListener: suspend (CoroutineScope, OAuthTarget, List<String>) -> OAuthLoopbackListener,
     oauthCandidates: ((OAuthTarget) -> List<String>)? = null,
-    localExecEnvironmentProvider: (suspend (AgentId, String) -> Map<String, String>)? = null,
     createPersistence: suspend (
         owner: CoroutineScope,
         dependencies: KodexAgentDependencies,
@@ -104,7 +103,6 @@ public suspend fun <R> withBackendServicesWithPersistence(
     turnStore = turnStore,
     openOAuthListener = openOAuthListener,
     oauthCandidates = oauthCandidates,
-    localExecEnvironmentProvider = localExecEnvironmentProvider,
     createPersistence = createPersistence,
     block = block,
 )
@@ -122,7 +120,6 @@ internal suspend fun <R> withBackendServicesCore(
     turnStore: TurnStore? = null,
     openOAuthListener: suspend (CoroutineScope, OAuthTarget, List<String>) -> OAuthLoopbackListener,
     oauthCandidates: ((OAuthTarget) -> List<String>)? = null,
-    localExecEnvironmentProvider: (suspend (AgentId, String) -> Map<String, String>)? = null,
     createPersistence: suspend (
         owner: CoroutineScope,
         dependencies: KodexAgentDependencies,
@@ -200,7 +197,6 @@ internal suspend fun <R> withBackendServicesCore(
                 global.contextSettings,
                 clock,
                 turnStore = turnStore,
-                localExecEnvironmentProvider = localExecEnvironmentProvider,
             )
             var persistence: BackendPersistence? = null
             var operationFailure: Throwable? = null
@@ -231,12 +227,6 @@ internal suspend fun <R> withBackendServicesCore(
                     titleGenerator = createTitleGenerator(api),
                     checkAdmission = activePersistence::ensureAdmission,
                     validateEnvironmentDirectory = activePersistence::validateEnvironmentDirectory,
-                    isEnvironmentRevoked = { envId ->
-                        activePersistence.getEnvironments().any {
-                            it.environmentId.value == envId &&
-                                it.status == io.github.stream29.kodex.env.protocol.EnvironmentStatus.Revoked
-                        }
-                    },
                 )
                 val runtime = BackendAgentRuntimeRpc(
                     repository = activePersistence.sessionRepository,
@@ -363,11 +353,12 @@ public class BackendServices internal constructor(
      * Registers authorization-wrapped [GlobalRpc] and [AgentRuntimeRpc] enforcing the explicit
      * default-deny policy for [caller].
      */
-    public fun register(server: RpcServer, caller: RpcCallerIdentity) {
+    public fun register(server: RpcServer, caller: RpcCallerIdentity, cloudAccess: CloudAccessOperations? = null) {
         val authorizedGlobal: GlobalRpc = AuthorizedGlobalRpc(
             delegate = global,
             caller = caller,
             schedules = schedules,
+            cloudAccess = cloudAccess,
         )
         val authorizedRuntime: AgentRuntimeRpc = AuthorizedAgentRuntimeRpc(
             delegate = runtime,

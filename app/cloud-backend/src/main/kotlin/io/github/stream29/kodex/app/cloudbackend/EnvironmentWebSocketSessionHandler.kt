@@ -5,8 +5,6 @@ package io.github.stream29.kodex.app.cloudbackend
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.env.protocol.AuthenticatedTokenContext
 import io.github.stream29.kodex.env.protocol.BackendInstanceId
-import io.github.stream29.kodex.env.protocol.BuiltInLocalEnvironmentId
-import io.github.stream29.kodex.env.protocol.BuiltInLocalEnvironmentIdValue
 import io.github.stream29.kodex.env.protocol.ConnectionGeneration
 import io.github.stream29.kodex.env.protocol.DisconnectReason
 import io.github.stream29.kodex.env.protocol.EnvironmentCallOutcome
@@ -105,17 +103,6 @@ internal suspend fun EnvironmentConnectionHub.runAgentWebSocketSession(
         )
         return
     }
-    if (hello.environmentId == BuiltInLocalEnvironmentId ||
-        hello.environmentId.value.trim() == BuiltInLocalEnvironmentIdValue
-    ) {
-        sendHandshakeRejection(
-            session = session,
-            code = HandshakeErrorCode.INVALID_HELLO,
-            message = "Built-in 'local' environment ID is reserved and cannot be registered by a remote daemon.",
-        )
-        return
-    }
-
     val loopJob = Job(currentCoroutineContext()[Job])
     var publishedSession: LiveAgentSession? = null
 

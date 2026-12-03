@@ -199,13 +199,13 @@ val cloudBackendUnitTest by testSuite(compartment = { TestCompartment.RealTime }
         // Non-loopback without TLS, trustedProxies, or insecureHttp -> rejected
         assertFailsWith<IllegalArgumentException> {
             validateTransportConfig(
-                CloudBackendServerConfig(host = "0.0.0.0", port = 8080, workingDirectory = "/tmp"),
+                CloudBackendServerConfig(host = "0.0.0.0", port = 8080),
             )
         }
         // Loopback without TLS, trustedProxies, or insecureHttp -> rejected
         assertFailsWith<IllegalArgumentException> {
             validateTransportConfig(
-                CloudBackendServerConfig(host = "127.0.0.1", port = 8080, workingDirectory = "/tmp"),
+                CloudBackendServerConfig(host = "127.0.0.1", port = 8080),
             )
         }
         // Allowed with trustedProxies
@@ -214,7 +214,6 @@ val cloudBackendUnitTest by testSuite(compartment = { TestCompartment.RealTime }
                 host = "0.0.0.0",
                 port = 8080,
                 trustedProxies = listOf("10.0.0.0/8"),
-                workingDirectory = "/tmp",
             ),
         )
         assertTrue(proxyAllowlist.isTrusted("10.1.2.3"))
@@ -225,7 +224,6 @@ val cloudBackendUnitTest by testSuite(compartment = { TestCompartment.RealTime }
                 host = "127.0.0.1",
                 port = 8080,
                 insecureHttp = true,
-                workingDirectory = "/tmp",
             ),
         )
     }
@@ -430,7 +428,6 @@ val cloudBackendUnitTest by testSuite(compartment = { TestCompartment.RealTime }
                 host = "127.0.0.1",
                 port = 0,
                 trustedProxies = listOf("127.0.0.1/32"),
-                workingDirectory = "/tmp",
             )
             val trustedAllowlist = validateTransportConfig(trustedCfg)
             val trustedEngine = embeddedServer(Netty, configure = { connector { host = "127.0.0.1"; port = 0 } }) {
@@ -450,7 +447,6 @@ val cloudBackendUnitTest by testSuite(compartment = { TestCompartment.RealTime }
                 host = "127.0.0.1",
                 port = 0,
                 trustedProxies = listOf("10.99.0.0/16"),
-                workingDirectory = "/tmp",
             )
             val untrustedAllowlist = validateTransportConfig(untrustedCfg)
             val untrustedEngine = embeddedServer(Netty, configure = { connector { host = "127.0.0.1"; port = 0 } }) {

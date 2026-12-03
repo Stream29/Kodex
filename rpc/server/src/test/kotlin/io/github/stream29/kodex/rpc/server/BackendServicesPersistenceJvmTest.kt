@@ -72,7 +72,7 @@ val backendServicesPersistenceJvmTest by testSuite(compartment = { TestCompartme
 
                         assertEquals(emptyList(), global.getSessionCatalog(includeArchived = true))
 
-                        val sessionId = global.createSession(workspace.toString())
+                        val sessionId = global.createSession(workspace.toString(), FixtureDaemonId)
                         assertTrue(global.isRootAgent(sessionId))
 
                         val catalog = global.getSessionCatalog(includeArchived = false)

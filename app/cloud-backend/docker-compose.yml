@@ -53,12 +53,10 @@ services:
       KODEX_PG_RO_PASSWORD: "${KODEX_PG_RO_PASSWORD:-kodex_ro_change_me}"
       KODEX_PG_SSL_MODE: "${KODEX_PG_SSL_MODE:-disable}"
       KODEX_REDIS_URI: "redis://redis:6379"
-      KODEX_WORKING_DIRECTORY: "/workspace"
     ports:
       - "${KODEX_PUBLISH_PORT:-8080}:${KODEX_PORT:-8080}"
     volumes:
       - kodex_backend_home:/var/lib/kodex
-      - ${KODEX_WORKSPACE_HOST_DIR:-.}:/workspace
 
 volumes:
   kodex_pg_data:

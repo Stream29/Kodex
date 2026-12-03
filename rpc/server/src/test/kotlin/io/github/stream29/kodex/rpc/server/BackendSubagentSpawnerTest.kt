@@ -1,5 +1,9 @@
 package io.github.stream29.kodex.rpc.server
 
+import io.github.stream29.kodex.rpc.models.DirectoryQuery
+import io.github.stream29.kodex.rpc.models.DirectoryQueryFailure
+import io.github.stream29.kodex.rpc.models.DirectoryValidationResult
+
 
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
@@ -23,6 +27,33 @@ import kotlinx.coroutines.flow.flow
 import kotlin.test.*
 
 val backendSubagentSpawnerTest by testSuite(compartment = { TestCompartment.RealTime }) {
+    test("unavailable bound daemons reject child creation before allocation") {
+        runtimeFixture { repository, rootId, _ ->
+            val root = checkNotNull(repository.openAgent(rootId))
+            val request = SubagentSpawnRequest(SessionSpawnSource(rootId, root.runtime.invocationId), "task", "Worker")
+            for ((reason, expected) in listOf(
+                DirectoryQueryFailure.UnknownEnvironment to SubagentSpawnRejection.UnknownEnvironment,
+                DirectoryQueryFailure.EnvironmentOffline to SubagentSpawnRejection.EnvironmentOffline,
+                DirectoryQueryFailure.EnvironmentRevoked to SubagentSpawnRejection.EnvironmentRevoked,
+            )) {
+                val spawner = BackendSubagentSpawner(
+                    repository = repository,
+                    models = { error("Availability must be checked first") },
+                    allocate = { _, _ -> error("Must not allocate a child") },
+                    discardUninitialized = { error("No child was allocated") },
+                    record = { _, _ -> error("No child was allocated") },
+                    submit = { _, _ -> error("No child was allocated") },
+                    validateEnvironmentDirectory = { id, query ->
+                        assertEquals(FixtureDaemonId, id)
+                        assertEquals(FixtureDaemonId, query.environmentId)
+                        DirectoryValidationResult.Failure(reason)
+                    },
+                )
+                assertEquals(SubagentSpawnResult.Rejected(expected), spawner.spawn(root, request))
+            }
+        }
+    }
+
     test("spawn is bound to a live owner and creates new history at each level") {
         val client = mockOpenAiClient { createResponse { flow { awaitCancellation() } } }
         runtimeFixture(client) { repository, rootId, _ ->
@@ -31,6 +62,7 @@ val backendSubagentSpawnerTest by testSuite(compartment = { TestCompartment.Real
             val rpc = BackendAgentRuntimeRpc(repo, bus, subagentSpawner = BackendSubagentSpawner(
                 repo, { emptyList() }, repo::createChild, repo::discardUninitializedChild,
                 bus::recordSubagentCreation, bus::submitUserMessage,
+                validateEnvironmentDirectory = ::validateFixtureDirectory,
             ))
             val root = checkNotNull(repo.openAgent(rootId))
             root.runtime.appendUserMessage(listOf(ContentItem.InputText("root-private")))
@@ -106,6 +138,7 @@ val backendSubagentSpawnerTest by testSuite(compartment = { TestCompartment.Real
                         submitCalled = true
                         error("Fixture input failure")
                     },
+                    validateEnvironmentDirectory = ::validateFixtureDirectory,
                 ))
                 val result = assertIs<SubagentSpawnResult.Partial>(rpc.spawnSubagent(request))
                 assertEquals(stage, result.stage)
@@ -117,4 +150,9 @@ val backendSubagentSpawnerTest by testSuite(compartment = { TestCompartment.Real
             }
         }
     }
+}
+
+private fun validateFixtureDirectory(id: String, query: DirectoryQuery): DirectoryValidationResult {
+    assertEquals(FixtureDaemonId, id)
+    return DirectoryValidationResult.Directory(if (query.path == ".") "/fixture/work" else query.path)
 }

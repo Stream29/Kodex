@@ -1,0 +1,240 @@
+package io.github.stream29.kodex.app.cloudbackend
+
+import com.webauthn4j.WebAuthnManager
+import com.webauthn4j.converter.exception.DataConversionException
+import com.webauthn4j.converter.jackson.deserializer.cbor.COSEKeyEnvelope
+import com.webauthn4j.converter.util.ObjectConverter
+import com.webauthn4j.credential.CredentialRecordImpl
+import com.webauthn4j.data.AuthenticationParameters
+import com.webauthn4j.data.PublicKeyCredentialParameters
+import com.webauthn4j.data.PublicKeyCredentialType
+import com.webauthn4j.data.RegistrationParameters
+import com.webauthn4j.data.attestation.authenticator.AAGUID
+import com.webauthn4j.data.attestation.authenticator.AttestedCredentialData
+import com.webauthn4j.data.attestation.statement.COSEAlgorithmIdentifier
+import com.webauthn4j.data.client.Origin
+import com.webauthn4j.data.client.challenge.DefaultChallenge
+import com.webauthn4j.server.ServerProperty
+import com.webauthn4j.verifier.attestation.statement.none.NoneAttestationStatementVerifier
+import com.webauthn4j.verifier.attestation.trustworthiness.certpath.NullCertPathTrustworthinessVerifier
+import com.webauthn4j.verifier.attestation.trustworthiness.self.NullSelfAttestationTrustworthinessVerifier
+import com.webauthn4j.verifier.exception.VerificationException
+import io.github.stream29.kodex.env.protocol.BackendInstanceId
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
+import java.net.URI
+import java.security.MessageDigest
+import java.util.Base64
+import kotlin.time.Duration.Companion.minutes
+
+private val WebAuthnTtl = 5.minutes
+private val WebAuthnB64 = Base64.getUrlEncoder().withoutPadding()
+private val WebAuthnDecoder = Base64.getUrlDecoder()
+private val WebAuthnAlgorithms = listOf(COSEAlgorithmIdentifier.ES256, COSEAlgorithmIdentifier.RS256)
+private val WebAuthnTransports = setOf("usb", "nfc", "ble", "smart-card", "hybrid", "internal")
+
+internal data class PasskeyRelyingParty(val origin: String, val id: String) {
+    companion object {
+        fun from(origin: EffectiveRequestOrigin): PasskeyRelyingParty? {
+            val url = try {
+                URI(origin.origin)
+            } catch (_: java.net.URISyntaxException) {
+                return null
+            }
+            val host = url.host?.lowercase() ?: return null
+            // Browser WebAuthn requires a secure context and a domain RP ID. localhost is the
+            // browser's development exception; do not offer passkeys for IP literals.
+            if ((!origin.isSecure && host != "localhost") || parseIpLiteralBytesOrNull(host) != null) return null
+            val port = url.port.takeUnless { it == (if (origin.isSecure) 443 else 80) } ?: -1
+            val canonical = URI(url.scheme, null, host, port, null, null, null).toString()
+            return PasskeyRelyingParty(canonical, host)
+        }
+    }
+}
+
+internal data class PasskeyRegistration(val owner: String, val label: String, val admin: AdminPasswordRecord)
+internal data class PasskeyChallenge(val rp: PasskeyRelyingParty, val registration: PasskeyRegistration? = null)
+
+/** Challenges are bounded, monotonic, short-lived, purpose-bound and consumed before verification. */
+internal class PasskeyChallenges(
+    private val capacity: Int = 2048,
+    private val nanoTime: () -> Long = System::nanoTime,
+) {
+    private data class Entry(val challenge: PasskeyChallenge, val started: Long)
+    private val pending = LinkedHashMap<String, Entry>()
+
+    @Synchronized
+    fun issue(challenge: PasskeyChallenge): String? {
+        val now = nanoTime()
+        while (pending.isNotEmpty() && now - pending.values.first().started >= WebAuthnTtl.inWholeNanoseconds) {
+            pending.remove(pending.keys.first())
+        }
+        if (pending.size >= capacity) return null
+        val id = generateSequence { randomUrlSafeToken(32) }.first { it !in pending }
+        pending[id] = Entry(challenge, now)
+        return id
+    }
+
+    @Synchronized
+    fun take(id: String, rp: PasskeyRelyingParty, owner: String?): PasskeyChallenge? {
+        val entry = pending[id] ?: return null
+        if (nanoTime() - entry.started >= WebAuthnTtl.inWholeNanoseconds) {
+            pending.remove(id)
+            return null
+        }
+        if (entry.challenge.rp != rp || entry.challenge.registration?.owner != owner) return null
+        pending.remove(id)
+        return entry.challenge
+    }
+}
+
+@Serializable
+internal data class PasskeyLoginOptions(
+    val challenge: String,
+    val rpId: String,
+    val timeout: Long = WebAuthnTtl.inWholeMilliseconds,
+    val userVerification: String = "required",
+)
+
+@Serializable
+internal data class PasskeyRegistrationOptions(
+    val challenge: String,
+    val rp: Rp,
+    val user: User,
+    val pubKeyCredParams: List<Algorithm>,
+    val excludeCredentials: List<Descriptor>,
+    val timeout: Long = WebAuthnTtl.inWholeMilliseconds,
+    val attestation: String = "none",
+    val authenticatorSelection: Selection = Selection(),
+) {
+    @Serializable data class Rp(val id: String, val name: String = "Kodex")
+    @Serializable data class User(val id: String, val name: String, val displayName: String = name)
+    @Serializable data class Algorithm(val alg: Long, val type: String = "public-key")
+    @Serializable data class Descriptor(val id: String, val type: String = "public-key")
+    @Serializable data class Selection(
+        val residentKey: String = "required",
+        val requireResidentKey: Boolean = true,
+        val userVerification: String = "required",
+    )
+}
+
+@Serializable
+internal class PasskeyVerifyRequest(val challenge: String, val credential: JsonObject)
+
+internal class CloudPasskeyAuth(
+    private val adminStore: CloudAdminStore,
+    val store: CloudPasskeyStore,
+    private val tokenStore: PostgresDeviceTokenStore,
+    backendId: BackendInstanceId,
+    private val challenges: PasskeyChallenges = PasskeyChallenges(),
+) {
+    private val converter = ObjectConverter()
+    private val verifier = WebAuthnManager(
+        listOf(NoneAttestationStatementVerifier()),
+        NullCertPathTrustworthinessVerifier(),
+        NullSelfAttestationTrustworthinessVerifier(),
+        emptyList(),
+        emptyList(),
+        converter,
+    )
+    private val publicKeyParameters = WebAuthnAlgorithms.map {
+        PublicKeyCredentialParameters(PublicKeyCredentialType.PUBLIC_KEY, it)
+    }
+    // A stable, backend-specific opaque user handle. No user key is added to application records.
+    private val userHandle = MessageDigest.getInstance("SHA-256")
+        .digest("kodex:webauthn:admin:${backendId.value}".encodeToByteArray())
+
+    fun loginOptions(rp: PasskeyRelyingParty): PasskeyLoginOptions? =
+        challenges.issue(PasskeyChallenge(rp))?.let { PasskeyLoginOptions(it, rp.id) }
+
+    fun registerOptions(rp: PasskeyRelyingParty, owner: String, label: String): PasskeyRegistrationOptions? {
+        val admin = adminStore.read() ?: return null
+        val existing = store.list()
+        if (existing.size >= MaxPasskeys) return null
+        val challenge = challenges.issue(PasskeyChallenge(rp, PasskeyRegistration(owner, label, admin))) ?: return null
+        return PasskeyRegistrationOptions(
+            challenge,
+            PasskeyRegistrationOptions.Rp(rp.id),
+            PasskeyRegistrationOptions.User(WebAuthnB64.encodeToString(userHandle), admin.username),
+            WebAuthnAlgorithms.map { PasskeyRegistrationOptions.Algorithm(it.value) },
+            existing.map { PasskeyRegistrationOptions.Descriptor(it.id) },
+        )
+    }
+
+    fun register(rp: PasskeyRelyingParty, owner: String, request: PasskeyVerifyRequest): PasskeyInfo? {
+        val registration = challenges.take(request.challenge, rp, owner)?.registration ?: return null
+        val expectedId = request.credential.validCredentialId() ?: return null
+        val data = verifyCredential {
+            verifier.verifyRegistrationResponseJSON(
+                request.credential.toString(),
+                RegistrationParameters(rp.serverProperty(request.challenge), publicKeyParameters, true, true),
+            )
+        } ?: return null
+        if (data.collectedClientData?.crossOrigin != false) return null
+        val authenticator = data.attestationObject?.authenticatorData ?: return null
+        val credential = authenticator.attestedCredentialData ?: return null
+        val cose = credential.coseKey
+        if (!MessageDigest.isEqual(expectedId, credential.credentialId) || !cose.hasPublicKey() || cose.hasPrivateKey()) return null
+        val transports = data.transports.orEmpty().map { it.value }.filter { it in WebAuthnTransports }.distinct()
+        val encoded = converter.cborMapper.writeValueAsBytes(cose)
+        return adminStore.issueIfUnchanged(registration.admin) {
+            store.insert(
+                this, WebAuthnB64.encodeToString(expectedId), registration.label, encoded, authenticator.signCount,
+                transports, credential.aaguid.value?.toString(),
+            )
+        }
+    }
+
+    fun login(rp: PasskeyRelyingParty, request: PasskeyVerifyRequest, ttlSeconds: Long): String? {
+        challenges.take(request.challenge, rp, null) ?: return null
+        val id = request.credential.validCredentialId() ?: return null
+        val admin = adminStore.read() ?: return null
+        val saved = store.get(WebAuthnB64.encodeToString(id)) ?: return null
+        val publicKey = converter.cborMapper.readValue(saved.publicKeyCose, COSEKeyEnvelope::class.java)?.coseKey ?: return null
+        val credentialRecord = CredentialRecordImpl(
+            null, true, null, null, saved.count, AttestedCredentialData(AAGUID(saved.aaguid), id, publicKey),
+            null, null, null, null,
+        )
+        val data = verifyCredential {
+            verifier.verifyAuthenticationResponseJSON(
+                request.credential.toString(),
+                AuthenticationParameters(rp.serverProperty(request.challenge), credentialRecord, listOf(id), true, true),
+            )
+        } ?: return null
+        if (data.collectedClientData?.crossOrigin != false ||
+            data.userHandle?.let { MessageDigest.isEqual(it, userHandle) } != true
+        ) return null
+        val count = data.authenticatorData?.signCount ?: return null
+        return adminStore.issueIfUnchanged(admin) {
+            if (!store.advanceCounter(this, saved, count)) return@issueIfUnchanged null
+            tokenStore.insertBrowserSession(this, null, BrowserAuthMethod.Passkey, ttlSeconds)
+        }
+    }
+}
+
+private fun PasskeyRelyingParty.serverProperty(challenge: String): ServerProperty =
+    ServerProperty.builder().origin(Origin.create(origin)).rpId(id).challenge(DefaultChallenge(challenge)).build()
+
+private fun JsonObject.validCredentialId(): ByteArray? {
+    if ((get("type") as? JsonPrimitive)?.contentOrNull != "public-key") return null
+    val raw = (get("rawId") as? JsonPrimitive)?.contentOrNull ?: return null
+    if (raw.length !in 1..1366 || raw.any { !it.isLetterOrDigit() && it != '-' && it != '_' }) return null
+    if ((get("id") as? JsonPrimitive)?.contentOrNull != raw) return null
+    return try {
+        WebAuthnDecoder.decode(raw).takeIf { WebAuthnB64.encodeToString(it) == raw }
+    } catch (_: IllegalArgumentException) {
+        null
+    }
+}
+
+private inline fun <T> verifyCredential(action: () -> T): T? = try {
+    action()
+} catch (_: VerificationException) {
+    null
+} catch (_: DataConversionException) {
+    null
+} catch (_: IllegalArgumentException) {
+    null
+}

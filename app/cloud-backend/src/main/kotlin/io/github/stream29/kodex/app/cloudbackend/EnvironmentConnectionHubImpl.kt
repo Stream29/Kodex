@@ -6,8 +6,6 @@ import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.env.protocol.AuthenticatedTokenContext
 import io.github.stream29.kodex.env.protocol.BackendInstanceId
-import io.github.stream29.kodex.env.protocol.BuiltInLocalEnvironmentId
-import io.github.stream29.kodex.env.protocol.BuiltInLocalEnvironmentIdValue
 import io.github.stream29.kodex.env.protocol.ConnectionGeneration
 import io.github.stream29.kodex.env.protocol.DisconnectReason
 import io.github.stream29.kodex.env.protocol.EnvironmentCapabilities
@@ -16,9 +14,7 @@ import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentOperation
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.env.protocol.ExecutionCallId
-import io.github.stream29.kodex.env.protocol.OsPlatform
 import io.github.stream29.kodex.env.protocol.RemoteCallState
-import io.github.stream29.kodex.env.protocol.createBuiltInLocalEnvironmentDescriptor
 import io.ktor.server.websocket.DefaultWebSocketServerSession
 import io.ktor.websocket.CloseReason
 import kotlinx.coroutines.CancellationException
@@ -33,28 +29,12 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
-import java.net.InetAddress
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.time.Clock
 
 private val hubLogger = KotlinLogging.logger {}
 
 internal const val DbHeartbeatPersistMinIntervalMillis: Long = 30_000L
-
-internal fun buildHostLocalEnvironmentDescriptor(): EnvironmentDescriptor {
-    val rawOs = System.getProperty("os.name").orEmpty().lowercase()
-    val osPlatform = when {
-        "mac" in rawOs || "darwin" in rawOs -> OsPlatform.Macos
-        "win" in rawOs -> OsPlatform.Windows
-        else -> OsPlatform.Linux
-    }
-    val hostname = runCatching { InetAddress.getLocalHost().hostName }
-        .getOrNull()
-        ?.trim()
-        ?.takeIf { it.isNotEmpty() }
-        ?: "localhost"
-    return createBuiltInLocalEnvironmentDescriptor(osPlatform = osPlatform, hostname = hostname)
-}
 
 /**
  * Central Cloud Backend hub managing outbound Environment Agent WebSocket connections
@@ -76,7 +56,6 @@ public class EnvironmentConnectionHub(
     internal val terminalCallStates: LinkedHashMap<ExecutionCallId, RemoteCallState> = LinkedHashMap()
     private val lastHeartbeatPersistMs: ConcurrentHashMap<EnvironmentId, Long> = ConcurrentHashMap()
     internal val backgroundShellCliTokens: ConcurrentHashMap<BackgroundShellKey, String> = ConcurrentHashMap()
-    private val localEnvironmentDescriptor: EnvironmentDescriptor = buildHostLocalEnvironmentDescriptor()
 
     public val backendInstanceId: BackendInstanceId = tokenStore.getBackendInstanceId()
 
@@ -126,10 +105,8 @@ public class EnvironmentConnectionHub(
                 .filterValues { !it.closed }
                 .mapValues { (_, live) -> live.capabilities }
         }
-        val descriptors = buildList(persisted.size + 1) {
-            add(localEnvironmentDescriptor)
+        val descriptors = buildList(persisted.size) {
             for (record in persisted) {
-                if (record.environmentId == BuiltInLocalEnvironmentId) continue
                 val liveInfo = liveSnapshot[record.environmentId]
                 val status = when {
                     record.revokedAt != null -> EnvironmentStatus.Revoked
@@ -213,9 +190,6 @@ public class EnvironmentConnectionHub(
     )
 
     public suspend fun revokeEnvironment(environmentId: EnvironmentId): Boolean {
-        if (environmentId == BuiltInLocalEnvironmentId || environmentId.value.trim() == BuiltInLocalEnvironmentIdValue) {
-            return false
-        }
         return admissionLockFor(environmentId).withLock {
             val revokedInDb = withContext(tokenStore.ioDispatcher) {
                 tokenStore.revokeEnvironment(environmentId)
@@ -252,6 +226,15 @@ public class EnvironmentConnectionHub(
             }
         }
         withContext(tokenStore.ioDispatcher) { refreshEnvironments() }
+    }
+
+    internal suspend fun disconnectRevokedToken(tokenId: String) {
+        val snapshot = synchronized(stateLock) { liveSessions.values.filter { !it.closed && it.tokenId == tokenId } }
+        for (live in snapshot) {
+            agentCliRegistry.revokeByEnvironment(live.environmentId, live.generation)
+            detachSession(live, DisconnectReason.EnvironmentRevoked)
+        }
+        if (snapshot.isNotEmpty()) withContext(tokenStore.ioDispatcher) { refreshEnvironments() }
     }
 
     public suspend fun closeAll() {

@@ -52,7 +52,6 @@ internal fun JdbcTransaction.executeAgentForkInTransaction(
     remoteRunning: Boolean,
     untilExclusive: Int?,
     expectedCacheNonce: Long?,
-    defaultEnvironmentId: String,
 ): AgentForkTxOutcome? {
     val sourceCacheNonce = lockAgentCacheNonce(sourceAgentId) ?: return null
     if (activeOwner !== expectedOwner) throw AgentForkSourceChanged()
@@ -106,7 +105,6 @@ internal fun JdbcTransaction.executeAgentForkInTransaction(
     val (targetAgent, groups) = createCopyInTransaction(
         sourceAgent = sourceAgentId,
         window = checkpoint..last,
-        defaultEnvironmentId = defaultEnvironmentId,
     )
     return AgentForkTxOutcome(
         targetAgent = targetAgent,
@@ -118,12 +116,11 @@ internal fun JdbcTransaction.executeAgentForkInTransaction(
 internal fun JdbcTransaction.createCopyInTransaction(
     sourceAgent: AgentId?,
     window: IntRange?,
-    defaultEnvironmentId: String,
     environmentIdOverride: String? = null,
 ): Pair<AgentId, Set<SessionCatalogGroup>> {
     val resolvedEnvironmentId = environmentIdOverride?.trim()?.takeIf(String::isNotEmpty)
         ?: sourceAgent?.let { queryAgentEnvironmentId(it) }
-        ?: defaultEnvironmentId
+        ?: error("An explicit execution environment is required for a new session.")
     val targetAgent = createRoot(resolvedEnvironmentId)
     if (sourceAgent != null) {
         val copyWindow = requireNotNull(window) { "Fork copy requires an explicit commit window." }

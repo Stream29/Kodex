@@ -8,10 +8,10 @@ import io.github.stream29.kodex.openai.Reasoning
 import io.github.stream29.kodex.openai.ReasoningEffort
 import io.github.stream29.kodex.openai.ServiceTier
 import io.github.stream29.kodex.openai.availableServiceTiers
-import io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSystem
-import io.github.stream29.kodex.utils.osenvironment.userHomeDirectory
-import kotlinx.coroutines.CancellationException
-import kotlinx.io.files.Path
+import io.github.stream29.kodex.rpc.models.DirectoryQuery
+import io.github.stream29.kodex.rpc.models.DirectoryQueryFailure
+import io.github.stream29.kodex.rpc.models.DirectoryValidationResult
+import io.github.stream29.kodex.rpc.models.SessionSpawnRejection
 
 internal sealed interface SubagentCreationDecision {
     data class Allowed(val settings: KodexAgentSettings) : SubagentCreationDecision
@@ -66,26 +66,23 @@ internal fun supportsSpawnConfiguration(
         tier in info.availableServiceTiers()
 }
 
-internal suspend fun resolveSpawnDirectory(value: String, mustBeAbsolute: Boolean = true): String? {
-    if (value.isBlank() || '\u0000' in value) return null
-    return try {
-        val path = when {
-            value == "~" -> userHomeDirectory() ?: return null
-            value.startsWith("~/") || value.startsWith("~\\") -> {
-                val home = userHomeDirectory() ?: return null
-                Path(home, value.substring(2))
-            }
-            else -> {
-                val raw = Path(value)
-                if (mustBeAbsolute && !raw.isAbsolute) return null
-                raw
-            }
-        }
-        val resolved = SystemCoroutineFileSystem.resolve(path)
-        resolved.takeIf { SystemCoroutineFileSystem.metadataOrNull(it)?.isDirectory == true }?.toString()
-    } catch (cancelled: CancellationException) {
-        throw cancelled
-    } catch (_: Exception) {
-        null
+internal suspend fun requireValidatedDirectory(
+    environmentId: String,
+    path: String,
+    base: String = "",
+    validate: suspend (DirectoryQuery) -> DirectoryValidationResult?,
+): String = when (val result = validate(DirectoryQuery(path, base, environmentId))) {
+    is DirectoryValidationResult.Directory -> result.path
+    else -> {
+        val reason = (result as? DirectoryValidationResult.Failure)?.reason ?: DirectoryQueryFailure.EnvironmentOffline
+        throw IllegalArgumentException("Cannot use working directory '$path' on environment '$environmentId': $reason.")
     }
+}
+
+internal fun DirectoryQueryFailure.toSpawnRejection(): SessionSpawnRejection = when (this) {
+    DirectoryQueryFailure.EnvironmentRequired -> SessionSpawnRejection.EnvironmentRequired
+    DirectoryQueryFailure.UnknownEnvironment -> SessionSpawnRejection.UnknownEnvironment
+    DirectoryQueryFailure.EnvironmentOffline -> SessionSpawnRejection.EnvironmentOffline
+    DirectoryQueryFailure.EnvironmentRevoked -> SessionSpawnRejection.EnvironmentRevoked
+    else -> SessionSpawnRejection.InvalidDirectory
 }

@@ -6,7 +6,7 @@ import kotlinx.serialization.Serializable
 /**
  * Lexical comparison, not filesystem identity or an existence/readability check.
  * A null key means invalid syntax (blank, '$', unsupported relative spelling); matching built-ins
- * means one of the actual Agents/Kodex/Codex static roots used by this backend's Context resolver.
+ * means one of the configured Agents/Kodex/Codex roots displayed by the backend settings.
  * No case folding, realpath, symlink identity, directory scan or settings mutation is implied.
  */
 @Serializable

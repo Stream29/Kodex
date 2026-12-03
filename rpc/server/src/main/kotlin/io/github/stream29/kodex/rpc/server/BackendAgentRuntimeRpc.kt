@@ -32,10 +32,6 @@ import io.github.stream29.kodex.openai.SearchCommands
 import io.github.stream29.kodex.openai.SearchResponse
 import io.github.stream29.kodex.openai.client.contract.OpenAiClient
 import io.github.stream29.kodex.openai.getOrThrow
-import io.github.stream29.kodex.env.protocol.BuiltInLocalEnvironmentIdValue
-import io.github.stream29.kodex.env.protocol.EnvironmentStatus
-import io.github.stream29.kodex.rpc.models.DirectoryQuery
-import io.github.stream29.kodex.rpc.models.DirectoryValidationResult
 import io.github.stream29.kodex.rpc.contract.AgentRuntimeRpc
 import io.github.stream29.kodex.rpc.models.AgentStateValue
 import io.github.stream29.kodex.rpc.models.GeneratedImagePayload
@@ -282,35 +278,9 @@ internal class BackendAgentRuntimeRpc(
                 val envId = repository.getSessionEnvironmentId(agentId)
                     ?.trim()
                     ?.takeIf(String::isNotEmpty)
-                    ?: BuiltInLocalEnvironmentIdValue
-                val resolvedCwd = if (envId == BuiltInLocalEnvironmentIdValue) {
-                    resolveSpawnDirectory(update.cwd, mustBeAbsolute = false)
-                        ?: throw IllegalArgumentException("Invalid working directory '${update.cwd}' on environment '$envId'.")
-                } else {
-                    val activePersistence = persistence
-                        ?: throw IllegalArgumentException("Environment '$envId' directory validation is unavailable.")
-                    if (activePersistence.getEnvironments().any {
-                            it.environmentId.value == envId && it.status == EnvironmentStatus.Revoked
-                        }
-                    ) {
-                        throw IllegalArgumentException("Environment '$envId' is revoked.")
-                    }
-                    when (
-                        val result = activePersistence.validateEnvironmentDirectory(
-                            envId,
-                            DirectoryQuery(path = update.cwd, launchBaseDirectory = "", environmentId = envId),
-                        )
-                    ) {
-                        is DirectoryValidationResult.Directory -> result.path
-                        is DirectoryValidationResult.Failure ->
-                            throw IllegalArgumentException(
-                                "Invalid working directory '${update.cwd}' on environment '$envId': ${result.reason}",
-                            )
-                        null ->
-                            throw IllegalArgumentException(
-                                "Environment '$envId' is unavailable or cannot validate working directory '${update.cwd}'.",
-                            )
-                    }
+                    ?: throw IllegalArgumentException("Agent $agentId has no execution environment binding.")
+                val resolvedCwd = requireValidatedDirectory(envId, update.cwd, expect.cwd) { query ->
+                    persistence?.validateEnvironmentDirectory(envId, query)
                 }
                 update.copy(cwd = resolvedCwd)
             } else {

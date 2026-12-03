@@ -67,6 +67,14 @@ Run from the `Kodex/` root directory:
 
 The server refuses to start without either Direct TLS, an explicit `--trusted-proxies` CIDR allowlist, or `--insecure-http` (loopback testing only).
 
+`kodex-cloud-backend` is a control plane, not an execution host. It does not need
+the native `kodex` binary or a workspace mount. Remove the former `--working-directory`
+flag and `KODEX_WORKING_DIRECTORY` setting when upgrading. An execution machine
+must run its own registered native daemon, including when it shares the backend host.
+Existing session bindings are preserved. If any historical sessions referenced the
+retired built-in environment, bind them to the appropriate daemon before expecting
+those sessions to execute; the backend does not infer or rewrite their bindings.
+
 ### Option A: Direct TLS (HTTPS + WSS terminated by Netty)
 
 ```bash
@@ -157,7 +165,7 @@ java -jar kodex-cloud-backend-all.jar env revoke --id <environment_id>
 ```
 
 Authenticated `FrontendClient` operators inspect and manage environments over `/rpc/v1` (`GlobalRpc`):
-- `GlobalRpc.getEnvironments` / `GlobalRpc.getEnvironmentsFlow` — live environment inventory (always led by built-in `"local"`).
+- `GlobalRpc.getEnvironments` / `GlobalRpc.getEnvironmentsFlow` — registered daemon environments and their live status; inventory can be empty.
 - `GlobalRpc.revokeEnvironment(environmentId)` — **immediate live disconnect** of the active agent socket, immediate revocation of in-memory `AgentCli` credentials bound to that environment, and persistent revocation in PostgreSQL.
 - Admin CLI `env revoke` / `token revoke` writes directly to PostgreSQL; active persistent frontend and daemon sockets are detected and disconnected on the running backend's bounded periodic PG re-verification interval (default `5s`).
 
@@ -170,10 +178,10 @@ Authenticated `FrontendClient` operators inspect and manage environments over `/
 On each machine hosting local workspace execution (outbound-only WSS; no inbound ports required on the workstation):
 
 ```bash
-# Optional: persist registration to ~/.kodex/daemon.yml (0600 permissions; override path via --config or KODEX_DAEMON_CONFIG)
+# Approve registration in a browser and save ~/.kodex/daemon.yml (0600).
+# Use --password for a hidden terminal prompt, or --token for a preissued environment token.
 kodex daemon register \
   --backend-url https://kodex.example.com:8443 \
-  --token "$ENV_AGENT_TOKEN" \
   --env-id env-workstation-linux \
   --name "Linux Workstation" \
   --backend-id "<backend_instance_id from /healthz>"
@@ -194,13 +202,15 @@ kodex daemon run \
 
 ### B. Native CLI / TUI & Desktop Kauri Frontend (`kodex`)
 
-Connect from any terminal or desktop device using a `FrontendClient` token (effective precedence per field: `CLI flag > Env var > ~/.kodex/client.yml`):
+Sign in from a terminal or desktop device to obtain a `FrontendClient` token. An existing credential can still be supplied with `--token` (effective precedence: CLI flag, environment, saved config, with tokens scoped to their backend URL).
 
 ```bash
-# Persist client credentials once to ~/.kodex/client.yml (0600; verifies /rpc/v1 unless --no-verify is passed)
-kodex config login \
-  --backend-url https://kodex.example.com:8443 \
-  --token "$FRONTEND_TOKEN"
+# Sign in via browser approval, or use a hidden password prompt on a headless terminal.
+kodex config login --backend-url https://kodex.example.com:8443
+# Alternatively:
+kodex config login --backend-url https://kodex.example.com:8443 --password --username admin
+
+# Client credentials are saved to ~/.kodex/client.yml (0600).
 kodex config status
 
 # Launch TUI, desktop window, local browser bridge, or CLI tools using saved client.yml
@@ -220,14 +230,20 @@ kodex tui --backend-url https://kodex.example.com:8443 --token "$FRONTEND_TOKEN"
 
 In `kodex app` / `kodex web` mode, all external Cloud Backend networking, TLS, Bearer device tokens, and reconnection stay strictly inside the native main process; the embedded Wasm WebView only talks to a scoped `127.0.0.1` loopback kRPC bridge protected by a single-use launch ticket, `HttpOnly; SameSite=Strict` cookie, strict `Host`/`Origin` validation, and a loopback-only CSP (`connect-src 'self' ws://127.0.0.1:<port>`).
 
-Inside both `"local"` and remote `exec_command` shells, the Cloud Backend automatically injects `KODEX_BACKEND_URL`, `KODEX_BACKEND_ID`, `KODEX_AGENT_ID`, `KODEX_INVOCATION_ID`, and a host-bound in-memory `KODEX_BACKEND_TOKEN` (`AgentCli`, zero PG token churn, immediately revoked on host/session close, session delete, environment revocation, or connection generation supersession). `AgentCli` credentials are governed by a default-deny kRPC authorization matrix scoped strictly to the bound `(agentId, invocationId)` plus redacted MCP tool discovery/call and model listing.
+Missing or rejected credentials open a local **Connect & Sign In** screen in App and Web mode, or a terminal sign-in prompt for the TUI. Password and device authorization require HTTPS except for an explicitly local loopback backend.
+
+Inside daemon `exec_command` shells, Kodex automatically injects `KODEX_BACKEND_URL`, `KODEX_BACKEND_ID`, `KODEX_AGENT_ID`, `KODEX_INVOCATION_ID`, and a connection-bound in-memory `KODEX_BACKEND_TOKEN` (`AgentCli`, zero PG token churn, immediately revoked on host/session close, session delete, environment revocation, or connection generation supersession). `AgentCli` credentials are governed by a default-deny kRPC authorization matrix scoped strictly to the bound `(agentId, invocationId)` plus redacted MCP tool discovery/call and model listing.
 
 ### C. Browser Same-Origin Wasm UI
 
 1. Open `https://kodex.example.com:8443/` in a modern browser with WebAssembly support.
-2. Enter your `FrontendClient` token at the sign-in screen (`POST /api/v1/auth/login`).
-3. The backend sets an `HttpOnly; Secure; SameSite=Lax` cookie (`kodex_session`) and upgrades same-origin `/rpc/v1` WebSocket connections after verifying the `Origin` header (CSWSH protection).
+2. Before serving public traffic, initialize the single administrator with `kodex-cloud-backend user init --username <name>`. It prompts for a hidden password (or accepts one line via `--password-stdin`). On an uninitialized server, the startup log also contains a one-time browser setup code. Treat that code as a secret.
+3. Browser password and fallback `FrontendClient` token login both set an `HttpOnly; SameSite=Strict` cookie (`kodex_session`, also `Secure` on HTTPS). The backend verifies `Origin` before upgrading cookie-authenticated `/rpc/v1` WebSockets.
 4. Browser sessions have full operator Session/TUI access; read-only SQL RPCs (`queryAgentSql`, `getAgentSqlSchema`) remain restricted to operator `FrontendClient` Bearer tokens (denied for browser cookies and `AgentCli`).
+5. `kodex-cloud-backend user reset-password` replaces the password and revokes all browser sessions. It does not revoke CLI or daemon device tokens.
+6. Register a passkey under **Settings → Access / Security** while connected directly to the backend in a browser. Passkeys use the public hostname as their RP ID, so configure `--public-base-url` when serving through a reverse proxy and use the same hostname for subsequent sign-in.
+
+Device authorization uses a five-minute approval code. Compare it with the code shown by the client and approve only sign-ins you initiated. The credential is minted on the first successful poll after approval; an approval that expires unclaimed leaves no active token.
 
 ---
 

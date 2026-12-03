@@ -58,7 +58,6 @@ public data class CloudBackendServerConfig(
     public val insecureHttp: Boolean = false,
     public val publicBaseUrl: String? = null,
     public val staticDir: String? = null,
-    public val workingDirectory: String,
     public val sessionTtlSeconds: Long = DefaultBrowserSessionTtlSeconds,
     public val environmentHub: EnvironmentHubConfig = EnvironmentHubConfig(),
     public val turnKeyPrefix: String = DefaultTurnKeyPrefix,
@@ -71,9 +70,6 @@ public data class CloudBackendServerConfig(
     init {
         require(host.isNotBlank()) { "Bind host must not be blank." }
         require(port in 0..65535) { "Bind port must be in 0..65535: $port" }
-        require(workingDirectory.isNotBlank() && '\u0000' !in workingDirectory) {
-            "Working directory must be non-blank and free of NUL characters."
-        }
         require(sessionTtlSeconds > 0L) { "sessionTtlSeconds must be positive: $sessionTtlSeconds" }
         require(turnKeyPrefix.trimEnd(':').isNotBlank()) { "turnKeyPrefix must not be blank." }
         require(turnLeaseTtlMs > 0L) { "turnLeaseTtlMs must be positive: $turnLeaseTtlMs" }
@@ -134,9 +130,11 @@ public data class IssuedDeviceToken(
 public data class CloudSessionAuthInfo(
     public val authenticated: Boolean,
     @SerialName("business_protocol") public val businessProtocol: String,
-    @SerialName("working_directory") public val workingDirectory: String? = null,
     @SerialName("token_label") public val tokenLabel: String? = null,
     @SerialName("backend_instance_id") public val backendInstanceId: String? = null,
+    @SerialName("setup_required") public val setupRequired: Boolean = false,
+    @SerialName("passkey_available") public val passkeyAvailable: Boolean = false,
+    public val username: String? = null,
 )
 
 /** Runtime handle for a started cloud backend HTTP/HTTPS server. */

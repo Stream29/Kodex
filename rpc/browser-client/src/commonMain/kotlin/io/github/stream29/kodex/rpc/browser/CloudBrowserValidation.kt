@@ -73,15 +73,8 @@ internal fun cloudWebSocketUrl(origin: String, protocol: String = BackendBusines
     return "$wsOrigin$CloudRpcPath?protocol=$protocol"
 }
 
-internal fun validateCloudSessionForRpc(status: CloudSessionStatus): String {
-    check(status.authenticated) { CloudSessionRejectedMessage }
-    validateCloudBusinessProtocol(status.businessProtocol)
-    val directory = status.workingDirectory
-    require(!directory.isNullOrBlank() && '\u0000' !in directory) {
-        "Invalid cloud backend working directory."
-    }
-    return directory
-}
+internal fun cloudBackendUrlForOnboarding(origin: String, session: CloudSessionStatus): String? =
+    if (session.hostManagedAuth) session.backendUrl else origin
 
 internal fun parseCloudSessionStatus(text: String): CloudSessionStatus {
     check(text.encodeToByteArray().size <= CloudResponseMaxBytes) { "Cloud session response is too large." }
@@ -101,17 +94,28 @@ internal fun parseCloudSessionStatus(text: String): CloudSessionStatus {
     val businessProtocol = protocolElement.takeIf { it.isString }?.content?.takeIf { it.isNotBlank() }
         ?: error("Invalid cloud session response: 'business_protocol' must be a non-empty string.")
 
-    val workingDirectory = parseOptionalString(root, "working_directory")
     val tokenLabel = parseOptionalString(root, "token_label")
     val hostManagedAuth = parseOptionalBoolean(root, "hostManagedAuth")
+    val backendUrl = if (hostManagedAuth) {
+        (root["backend_url"] as? JsonPrimitive)?.takeIf { it.isString }?.content?.let(::publicBackendBaseUrl)
+    } else {
+        null
+    }
 
     return CloudSessionStatus(
         authenticated = authenticated,
         businessProtocol = businessProtocol,
-        workingDirectory = workingDirectory,
         tokenLabel = tokenLabel,
         hostManagedAuth = hostManagedAuth,
+        backendUrl = backendUrl,
     )
+}
+
+private fun publicBackendBaseUrl(value: String): String? {
+    if (value.any { it <= ' ' || it == '\u007f' || it in "?#@\\" }) return null
+    val authorityEnd = value.indexOf('/', startIndex = value.indexOf("://") + 3)
+    val origin = if (authorityEnd < 0) value else value.substring(0, authorityEnd)
+    return runCatching { canonicalCloudOrigin(origin) }.getOrNull()?.let { value }
 }
 
 internal data class CloudErrorDetails(

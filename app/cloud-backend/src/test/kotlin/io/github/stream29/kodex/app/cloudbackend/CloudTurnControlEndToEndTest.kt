@@ -34,6 +34,8 @@ import io.github.stream29.kodex.agentturn.core.asTurnWakeupSource
 import io.github.stream29.kodex.agentturn.redis.RedisTurnStore
 import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
 import io.github.stream29.kodex.cli.settings.SessionTitleSettings
+import io.github.stream29.kodex.env.protocol.EnvironmentId
+import io.github.stream29.kodex.env.protocol.TokenRole
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.MessageRole
 import io.github.stream29.kodex.openai.ModelsResponse
@@ -260,8 +262,6 @@ private suspend fun withDualCloudBackend(
     block: suspend CoroutineScope.(DualCloudContext) -> Unit,
 ) {
     val tempRoot = Files.createTempDirectory("kodex-turn-505-").toFile()
-    val workspaceA = File(tempRoot, "ws-a").apply { mkdirs() }
-    val workspaceB = File(tempRoot, "ws-b").apply { mkdirs() }
     val schemaName = "turn_505_${Random.nextLong().toULong().toString(16)}"
     val turnPrefix = "kodex:turn:505:${UUID.randomUUID()}"
     val wakeupStreamKey = "$turnPrefix:wakeups"
@@ -304,6 +304,8 @@ private suspend fun withDualCloudBackend(
                                 RedisTurnWakeups(sharedClient = redisB, streamKey = wakeupStreamKey).use { wakeupsB ->
                                     val oauthA = CloudOAuthCallbackHub()
                                     val oauthB = CloudOAuthCallbackHub()
+                                    val bridgeA = CloudEnvironmentRuntimeBridge(dispatcher = database.ioDispatcher)
+                                    val bridgeB = CloudEnvironmentRuntimeBridge(dispatcher = database.ioDispatcher)
                                     withBackendServicesWithPersistence(
                                         home = Path(File(tempRoot, "home-a").absolutePath),
                                         codexHome = Path(File(tempRoot, "codex-a").absolutePath),
@@ -324,6 +326,7 @@ private suspend fun withDualCloudBackend(
                                                 database = database,
                                                 dependencies = deps,
                                                 checkAdmission = admission,
+                                                environmentBridge = bridgeA,
                                             )
                                         },
                                     ) { servicesA ->
@@ -347,6 +350,7 @@ private suspend fun withDualCloudBackend(
                                                     database = database,
                                                     dependencies = deps,
                                                     checkAdmission = admission,
+                                                    environmentBridge = bridgeB,
                                                 )
                                             },
                                         ) { servicesB ->
@@ -354,7 +358,6 @@ private suspend fun withDualCloudBackend(
                                                 host = "127.0.0.1",
                                                 port = 0,
                                                 insecureHttp = true,
-                                                workingDirectory = workspaceA.absolutePath,
                                                 turnKeyPrefix = turnPrefix,
                                                 turnLeaseTtlMs = turnLeaseTtlMs,
                                                 turnClaimTtlMs = turnClaimTtlMs,
@@ -363,7 +366,6 @@ private suspend fun withDualCloudBackend(
                                                 host = "127.0.0.1",
                                                 port = 0,
                                                 insecureHttp = true,
-                                                workingDirectory = workspaceB.absolutePath,
                                                 turnKeyPrefix = turnPrefix,
                                                 turnLeaseTtlMs = turnLeaseTtlMs,
                                                 turnClaimTtlMs = turnClaimTtlMs,
@@ -374,6 +376,7 @@ private suspend fun withDualCloudBackend(
                                                 tokenStore = tokenStore,
                                                 services = servicesA,
                                                 oauthCallbackHub = oauthA,
+                                                environmentBridge = bridgeA,
                                                 checkRedisReady = { true },
                                                 turnStore = turnStoreA,
                                                 turnWakeupSource = wakeupsA.asTurnWakeupSource(),
@@ -386,19 +389,29 @@ private suspend fun withDualCloudBackend(
                                                     tokenStore = tokenStore,
                                                     services = servicesB,
                                                     oauthCallbackHub = oauthB,
+                                                    environmentBridge = bridgeB,
                                                     checkRedisReady = { true },
                                                     turnStore = turnStoreB,
                                                     turnWakeupSource = wakeupsB.asTurnWakeupSource(),
                                                     enableTurnWakeupWorker = enableWakeupWorkerB,
                                                     enableTurnWatchdog = enableWatchdogB,
                                                 ) { handleB ->
-                                                    block(
-                                                        DualCloudContext(
-                                                            database = database,
-                                                            nodeA = CloudNodeContext(servicesA, handleA, turnStoreA),
-                                                            nodeB = CloudNodeContext(servicesB, handleB, turnStoreB),
-                                                        ),
-                                                    )
+                                                    val daemonToken = tokenStore.createToken(
+                                                        label = "turn-control-fixture",
+                                                        role = TokenRole.EnvironmentAgent,
+                                                        boundEnvironmentId = TurnControlDaemonId,
+                                                    ).plaintextToken
+                                                    withTrackOneCloudTestDaemon("http://127.0.0.1:${handleA.boundPort}", handleA, TurnControlDaemonId, daemonToken) {
+                                                        withTrackOneCloudTestDaemon("http://127.0.0.1:${handleB.boundPort}", handleB, TurnControlDaemonId, daemonToken) {
+                                                            block(
+                                                                DualCloudContext(
+                                                                    database = database,
+                                                                    nodeA = CloudNodeContext(servicesA, handleA, turnStoreA),
+                                                                    nodeB = CloudNodeContext(servicesB, handleB, turnStoreB),
+                                                                ),
+                                                            )
+                                                        }
+                                                    }
                                                 }
                                             }
                                         }
@@ -420,12 +433,14 @@ private suspend fun withDualCloudBackend(
     }
 }
 
+private val TurnControlDaemonId = EnvironmentId("turn-control-test-daemon")
+
 private suspend fun createInitializedUnopenedRootAgent(
     ctx: DualCloudContext,
     cwd: String = "/multi-instance-work",
 ): AgentId {
     val repoA = ctx.nodeA.services.sessionRepository
-    val agentId = repoA.create()
+    val agentId = repoA.create(TurnControlDaemonId.value)
     val session = repoA.open(agentId)
     session.runtime.modify { storage ->
         storage.initialize(KodexAgentSettings(model = OpenAiModelId("test-model"), cwd = cwd))

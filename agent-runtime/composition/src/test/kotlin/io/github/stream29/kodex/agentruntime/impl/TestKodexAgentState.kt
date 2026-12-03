@@ -2,7 +2,7 @@ package io.github.stream29.kodex.agentruntime.impl
 
 import io.github.stream29.kodex.agentcontext.contract.AgentContextSettings
 import io.github.stream29.kodex.agentcontext.contract.AgentContextSourceSettings
-import io.github.stream29.kodex.agentcontext.contract.RemoteContextDocument
+import io.github.stream29.kodex.agentcontext.contract.RemoteContextScan
 import io.github.stream29.kodex.agentstate.contract.KodexAgentState as KodexAgentStateContract
 import io.github.stream29.kodex.agentstate.impl.KodexAgentState as ProductionKodexAgentState
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
@@ -22,7 +22,7 @@ internal suspend fun CoroutineScope.KodexAgentState(
     storage: MutableKodexAgentStorage,
     contextSettings: StateFlow<AgentContextSettings>,
     clock: Clock = Clock.System,
-    remoteContextProvider: (suspend (agentId: AgentId, cwd: String, sources: AgentContextSourceSettings) -> List<RemoteContextDocument>?)? = null,
+    remoteContextProvider: (suspend (agentId: AgentId, cwd: String, sources: AgentContextSourceSettings) -> RemoteContextScan?)? = null,
 ): KodexAgentStateContract {
     val store = InMemoryTurnStore()
     return try {

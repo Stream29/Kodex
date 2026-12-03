@@ -235,7 +235,7 @@ public interface KodexAgentState : CoroutineScope {
      * The implementation passes the settings visible at the request snapshot
      * to its bound context-prefix provider, renders the result, then prepends
      * that prefix to persisted model input without writing it to storage or
-     * compaction history. It supplies the fixed 5-tool direct model surface.
+     * compaction history. It supplies the built-in model tool surface configured for this Agent.
      *
      * The operation atomically claims [KodexAgentStateValue.RequestResponse]
      * and captures one storage snapshot, then releases the write queue while

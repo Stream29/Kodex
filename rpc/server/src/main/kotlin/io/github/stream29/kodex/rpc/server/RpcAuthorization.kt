@@ -63,6 +63,12 @@ import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
 import kotlinx.io.files.Path
 import kotlinx.serialization.json.JsonObject
+import io.github.stream29.kodex.rpc.models.AccessDeviceToken
+import io.github.stream29.kodex.rpc.models.AccessPasskey
+import io.github.stream29.kodex.rpc.models.AccessPasswordChangeResult
+import io.github.stream29.kodex.rpc.models.ChangeAccessPassword
+import io.github.stream29.kodex.rpc.models.CreateAccessDeviceToken
+import io.github.stream29.kodex.rpc.models.IssuedAccessDeviceToken
 
 /**
  * Authenticated caller identity for a `/rpc/v1` connection.
@@ -109,6 +115,13 @@ public enum class RpcMethodPolicy {
 
 /** Exhaustive default-deny classification of every method on [GlobalRpc]. */
 public val GlobalRpcAuthorizationMatrix: Map<String, RpcMethodPolicy> = mapOf(
+    "listDeviceTokens" to RpcMethodPolicy.OperatorOnly,
+    "createDeviceToken" to RpcMethodPolicy.OperatorOnly,
+    "revokeDeviceToken" to RpcMethodPolicy.OperatorOnly,
+    "listPasskeys" to RpcMethodPolicy.OperatorOnly,
+    "deletePasskey" to RpcMethodPolicy.OperatorOnly,
+    "changeAccessPassword" to RpcMethodPolicy.OperatorOnly,
+    "logoutAllBrowserSessions" to RpcMethodPolicy.OperatorOnly,
     "validateDirectory" to RpcMethodPolicy.OperatorOnly,
     "listDirectories" to RpcMethodPolicy.OperatorOnly,
     "evaluateContextPaths" to RpcMethodPolicy.OperatorOnly,
@@ -223,7 +236,29 @@ internal class AuthorizedGlobalRpc(
     private val delegate: GlobalRpc,
     private val caller: RpcCallerIdentity,
     private val schedules: ScheduleRepository,
+    private val cloudAccess: CloudAccessOperations? = null,
 ) : GlobalRpc {
+    private fun accessFor(method: String): CloudAccessOperations {
+        requireOperator(method)
+        return cloudAccess ?: cloudAccessUnavailable()
+    }
+
+    override suspend fun listDeviceTokens(): List<AccessDeviceToken> = accessFor("listDeviceTokens").listDeviceTokens()
+
+    override suspend fun createDeviceToken(request: CreateAccessDeviceToken): IssuedAccessDeviceToken =
+        accessFor("createDeviceToken").createDeviceToken(request)
+
+    override suspend fun revokeDeviceToken(id: String): Boolean = accessFor("revokeDeviceToken").revokeDeviceToken(id)
+
+    override suspend fun listPasskeys(): List<AccessPasskey> = accessFor("listPasskeys").listPasskeys()
+
+    override suspend fun deletePasskey(id: String): Boolean = accessFor("deletePasskey").deletePasskey(id)
+
+    override suspend fun changeAccessPassword(request: ChangeAccessPassword): AccessPasswordChangeResult =
+        accessFor("changeAccessPassword").changeAccessPassword(request)
+
+    override suspend fun logoutAllBrowserSessions() = accessFor("logoutAllBrowserSessions").logoutAllBrowserSessions()
+
     private fun requireOperator(method: String) {
         if (caller !is RpcCallerIdentity.Operator) {
             throw RpcAuthorizationDeniedException("AgentCli credentials are not authorized to call GlobalRpc.$method.")

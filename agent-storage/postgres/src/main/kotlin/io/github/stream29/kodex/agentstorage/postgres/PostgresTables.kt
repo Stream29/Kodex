@@ -66,7 +66,7 @@ public object AgentCommitsTable : Table("agent_commits") {
 public object SessionCatalogViewTable : Table("session_catalog_view") {
     public val rootAgentId: Column<Int> =
         integer("root_agent_id").references(AgentsTable.agentId, onDelete = ReferenceOption.CASCADE)
-    public val environmentId: Column<String> = text("environment_id").default(DefaultSessionEnvironmentId)
+    public val environmentId: Column<String> = text("environment_id")
     public val name: Column<String?> = text("name").nullable()
     public val cwd: Column<String?> = text("cwd").nullable()
     public val createdAt: Column<Instant?> = instantWithTimeZone("created_at").nullable()

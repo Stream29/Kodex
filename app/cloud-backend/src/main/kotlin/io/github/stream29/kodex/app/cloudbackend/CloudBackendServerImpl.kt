@@ -14,6 +14,7 @@ import io.github.stream29.kodex.env.protocol.EnvironmentControlJson
 import io.github.stream29.kodex.env.protocol.TokenRole
 import io.github.stream29.kodex.rpc.client.RpcWireSerializers
 import io.github.stream29.kodex.rpc.server.BackendServices
+import io.github.stream29.kodex.rpc.server.CloudAccessOperations
 import io.github.stream29.kodex.rpc.server.RpcCallerIdentity
 import io.github.stream29.kodex.utils.coroutines.cancelAndJoin
 import io.github.stream29.kodex.utils.coroutines.supervisorChildScope
@@ -91,6 +92,11 @@ public suspend fun <R> withCloudBackendServer(
 ): R = coroutineScope {
     val trustedProxies = validateTransportConfig(config)
     val loadedTls = config.tls?.let(::loadPemKeyStore)
+    val adminStore = CloudAdminStore(database)
+    val bootstrapCode = withContext(database.ioDispatcher) {
+        if (adminStore.read() == null) randomUrlSafeToken(24) else null
+    }
+    val passwordAuth = CloudPasswordAuth(adminStore, bootstrapCode)
 
     var resolvedBackendUrl = config.publicBaseUrl?.trimEnd('/').orEmpty()
     val effectiveRegistry = environmentHub?.agentCliRegistry ?: agentCliRegistry ?: AgentCliCredentialRegistry()
@@ -100,6 +106,8 @@ public suspend fun <R> withCloudBackendServer(
         backendUrlProvider = { resolvedBackendUrl },
         agentCliRegistry = effectiveRegistry,
     )
+    val passkeyAuth = CloudPasskeyAuth(adminStore, CloudPasskeyStore(database), tokenStore, activeHub.backendInstanceId)
+    val deviceAuth = CloudDeviceAuth()
     environmentBridge?.attachHub(activeHub)
 
     val connectionsMutex = Mutex()
@@ -209,6 +217,10 @@ public suspend fun <R> withCloudBackendServer(
                 database = database,
                 tokenStore = tokenStore,
                 agentCliRegistry = effectiveRegistry,
+                adminStore = adminStore,
+                passwordAuth = passwordAuth,
+                passkeyAuth = passkeyAuth,
+                deviceAuth = deviceAuth,
                 activeHub = activeHub,
                 oauthCallbackHub = oauthCallbackHub,
                 onBrowserSessionRevoked = { revokedSessionId ->
@@ -242,6 +254,18 @@ public suspend fun <R> withCloudBackendServer(
                         coroutineContext[Job]?.invokeOnCompletion {
                             activeRpcSessions.remove(wsSession)
                         }
+                        val stillValid = withContext(database.ioDispatcher) {
+                            when {
+                                principal.sessionId != null -> tokenStore.verifyBrowserSession(principal.sessionId) != null
+                                principal.agentCliCredential != null -> effectiveRegistry.isActive(principal.agentCliCredential.credentialId)
+                                principal.tokenId != null -> tokenStore.isTokenActive(principal.tokenId)
+                                else -> false
+                            }
+                        }
+                        if (!stillValid) {
+                            close(CloseReason(CloseReason.Codes.VIOLATED_POLICY, "Authentication revoked"))
+                            return@rpc
+                        }
                         val caller: RpcCallerIdentity = principal.agentCliCredential?.let { cred ->
                             RpcCallerIdentity.AgentCli(
                                 boundAgentId = cred.hostKey.agentId,
@@ -249,7 +273,25 @@ public suspend fun <R> withCloudBackendServer(
                                 boundEnvironmentId = cred.hostKey.environmentId.value,
                             )
                         } ?: RpcCallerIdentity.Operator(allowAgentSql = principal.allowAgentSql)
-                        services.register(this, caller = caller)
+                        val cloudAccess = if (caller is RpcCallerIdentity.Operator) {
+                            CloudAccessOperationsImpl(
+                                tokenStore, passkeyAuth.store, adminStore, passwordAuth,
+                                rateLimitIp = clientIpRateLimitKey(call, trustedProxies),
+                                onTokenRevoked = { tokenId ->
+                                    backgroundScope.launch(CoroutineName("device-token-revocation-close")) {
+                                        coroutineScope {
+                                            launch { activeHub.disconnectRevokedToken(tokenId) }
+                                            closeRpcSessionsMatching(
+                                                CloseReason(CloseReason.Codes.VIOLATED_POLICY, "Device token revoked"),
+                                            ) { it.tokenId == tokenId }
+                                        }
+                                    }
+                                },
+                            )
+                        } else {
+                            null
+                        }
+                        services.register(this, caller = caller, cloudAccess = cloudAccess)
                     }
                     get {
                         call.respond(HttpStatusCode.BadRequest, CloudErrorResponse("WebSocket upgrade required."))
@@ -288,10 +330,30 @@ public suspend fun <R> withCloudBackendServer(
         // Register in-process bounded notification hook dispatcher BEFORE readiness (§2.3.4).
         notificationHookDispatcher.start()
         engine.startSuspend(wait = false)
+        if (bootstrapCode != null) {
+            serverLogger.warn { "No administrator is configured. One-time browser setup code: $bootstrapCode" }
+        }
         val boundPort = engine.engine.resolvedConnectors().single().port
         if (resolvedBackendUrl.isEmpty()) {
             val scheme = if (loadedTls != null) "https" else "http"
             resolvedBackendUrl = "$scheme://${config.host}:$boundPort"
+        }
+        backgroundScope.launch(CoroutineName("cloud-browser-revocations")) {
+            listenForBrowserRevocations(database) {
+                coroutineScope {
+                    activeRpcSessions.entries.mapNotNull { (session, principal) ->
+                        principal.sessionId?.let { id ->
+                            async {
+                                if (tokenStore.verifyBrowserSession(id) == null) {
+                                    closeRpcSessionBounded(
+                                        session, CloseReason(CloseReason.Codes.VIOLATED_POLICY, "Authentication revoked"),
+                                    )
+                                }
+                            }
+                        }
+                    }.awaitAll()
+                }
+            }
         }
         // Start bounded periodic PG re-verification for active persistent frontend & daemon connections (§1.5.3).
         backgroundScope.launch(CoroutineName("cloud-auth-reverify")) {
@@ -308,7 +370,7 @@ public suspend fun <R> withCloudBackendServer(
                                     withContext(database.ioDispatcher) {
                                         tokenStore.verifyBrowserSession(principal.sessionId) != null
                                     }
-                                principal.role == TokenRole.FrontendClient ->
+                                principal.role == TokenRole.FrontendClient && principal.tokenId != null ->
                                     withContext(database.ioDispatcher) {
                                         tokenStore.isTokenActive(principal.tokenId)
                                     }
@@ -452,7 +514,7 @@ private fun startCloudTurnWorkers(
     return watchdog
 }
 
-private fun BackendServices.register(route: KrpcRoute, caller: RpcCallerIdentity) {
+private fun BackendServices.register(route: KrpcRoute, caller: RpcCallerIdentity, cloudAccess: CloudAccessOperations?) {
     register(
         server = object : RpcServer {
             override fun <Service : Any> registerService(
@@ -467,5 +529,6 @@ private fun BackendServices.register(route: KrpcRoute, caller: RpcCallerIdentity
             }
         },
         caller = caller,
+        cloudAccess = cloudAccess,
     )
 }

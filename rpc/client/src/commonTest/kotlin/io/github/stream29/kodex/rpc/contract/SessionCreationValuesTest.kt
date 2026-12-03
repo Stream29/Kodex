@@ -14,10 +14,9 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
-import kotlin.test.assertTrue
 
 val sessionCreationValuesTest by testSuite {
-    test("generated GlobalRpc creation and multi-env descriptors expose required cwd and optional environmentId") {
+    test("generated GlobalRpc creation requires both cwd and an environmentId") {
         val descriptor = serviceDescriptorOf<GlobalRpc>()
         val creation = assertNotNull(descriptor.getCallable("createSession"))
         assertEquals(2, creation.parameters.size)
@@ -27,7 +26,8 @@ val sessionCreationValuesTest by testSuite {
         assertEquals(String::class, cwd.type.kType.classifier)
         val environmentId = creation.parameters[1]
         assertEquals("environmentId", environmentId.name)
-        assertTrue(environmentId.isOptional)
+        assertFalse(environmentId.isOptional)
+        assertEquals(String::class, environmentId.type.kType.classifier)
 
         assertNotNull(descriptor.getCallable("getEnvironments"))
         assertNotNull(descriptor.getCallable("getEnvironmentsFlow"))

@@ -179,8 +179,8 @@ private suspend fun withNotificationRpc(
                 // The isolated Home has no account; the model catalog starts with built-ins
                 // and resolves the fake model through its normal fallback.
                 global.getModelsFlow().first()
-                val index = global.createSession(root.toString())
-                val probeIndex = global.createSession(root.toString())
+                val index = global.createSession(root.toString(), "test-daemon")
+                val probeIndex = global.createSession(root.toString(), "test-daemon")
                 runtime.keepAgentAlive(index)
                 runtime.keepAgentAlive(probeIndex)
                 val ready = CompletableDeferred<Unit>()
