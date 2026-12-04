@@ -283,6 +283,33 @@ internal class MosaicEnvironmentDialogs(private val box: BoxScope) : Environment
             }
         }
     }
+
+    @Composable override fun Connecting(
+        connecting: io.github.stream29.kodex.app.environmentsettings.EnvironmentSettingsDialog.Connecting,
+        onDisplayNameChange: (String) -> Unit,
+        onForegroundChange: (Boolean) -> Unit,
+        onDismiss: () -> Unit,
+        onGenerate: () -> Unit,
+    ) {
+        with(box) {
+            val renderer = MosaicSettingsRenderer(emptyMap())
+            EnvironmentConnectContent(
+                connecting = connecting,
+                renderer = renderer,
+                copyableText = { value, copyLabel -> MosaicCopyableText(renderer, value, copyLabel) },
+                onDisplayNameChange = onDisplayNameChange,
+                onForegroundChange = onForegroundChange,
+                onDismiss = onDismiss,
+                onGenerate = onGenerate,
+            ) { title, dismiss, content ->
+                SettingsModalDialogFrame(title, 72, dismiss, content)
+            }
+        }
+    }
+
+    @Composable override fun CopyableText(value: String, copyLabel: String) {
+        MosaicCopyableText(MosaicSettingsRenderer(emptyMap()), value, copyLabel)
+    }
 }
 
 internal class MosaicMcpDialogs(private val box: BoxScope) : McpDialogRenderer {

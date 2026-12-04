@@ -6,6 +6,7 @@ import com.github.ajalt.clikt.core.UsageError
 import com.github.ajalt.clikt.parameters.arguments.argument
 import com.github.ajalt.clikt.parameters.arguments.check
 import com.github.ajalt.clikt.parameters.arguments.convert
+import com.github.ajalt.clikt.parameters.arguments.validate
 import com.github.ajalt.clikt.parameters.groups.MutuallyExclusiveOptions
 import com.github.ajalt.clikt.parameters.groups.mutuallyExclusiveOptions
 import com.github.ajalt.clikt.parameters.groups.provideDelegate
@@ -20,6 +21,7 @@ import com.github.ajalt.clikt.parameters.options.switch
 import com.github.ajalt.clikt.parameters.types.int
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
+import io.github.stream29.kodex.env.protocol.normalizeOptionalEnvironmentDisplayName
 import io.github.stream29.kodex.env.workspace.parseQualifiedCwd
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.ReasoningEffort
@@ -33,13 +35,95 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.decodeFromJsonElement
 
 public class EnvironmentCommand : KodexGroupCommand(
-    "environment", "Inspect execution environments registered on the backend.",
+    "environment", "Inspect, connect, rename, or remove execution environments registered on the backend.",
     EnvironmentListCommand(),
+    EnvironmentConnectCommand(),
+    EnvironmentRenameCommand(),
+    EnvironmentRemoveCommand(),
     isToolGroup = true,
 )
 
 public class EnvironmentListCommand : KodexToolLeafCommand(
     "list", "List registered execution environments and their status as JSON.",
+)
+
+public class EnvironmentConnectCommand : KodexToolLeafCommand(
+    "connect",
+    "Generate a one-time onboarding command to install kodex and connect a new remote environment.",
+) {
+    public val displayName: String? by option(
+        "--name",
+        metavar = "NAME",
+        help = "Optional initial display name for the newly connected environment.",
+    ).convert {
+        try {
+            requireNotNull(normalizeOptionalEnvironmentDisplayName(it))
+        } catch (invalid: IllegalArgumentException) {
+            fail(invalid.message ?: "Invalid environment name.")
+        }
+    }
+
+    public val foreground: Boolean by option(
+        "--foreground",
+        help = "Run the remote daemon in the foreground instead of installing a background service.",
+    ).flag(default = false)
+}
+
+public class EnvironmentRenameCommand : KodexToolLeafCommand(
+    "rename", "Rename an active execution environment identified by its current env_name.",
+) {
+    public val currentName: String by argument(
+        "name",
+        help = "Current execution environment display name.",
+    ).validate {
+        if (it.isBlank()) fail("Environment name must not be blank.")
+    }
+
+    public val newName: String by argument(
+        "new_name",
+        help = "New execution environment display name.",
+    ).convert {
+        try {
+            requireNotNull(normalizeOptionalEnvironmentDisplayName(it))
+        } catch (invalid: IllegalArgumentException) {
+            fail(invalid.message ?: "Invalid environment name.")
+        }
+    }
+}
+
+public class EnvironmentRemoveCommand : KodexToolLeafCommand(
+    "remove", "Revoke and remove an execution environment identified by its env_name.",
+) {
+    public val targetName: String by argument(
+        "name",
+        help = "Execution environment display name to remove.",
+    ).validate {
+        if (it.isBlank()) fail("Environment name must not be blank.")
+    }
+}
+
+@Serializable
+public data class CliEnvironmentConnectOutput(
+    @SerialName("unix_command") public val unixCommand: String,
+    @SerialName("windows_command") public val windowsCommand: String,
+    @SerialName("expires_at") public val expiresAt: String,
+    @SerialName("display_name") public val displayName: String? = null,
+    public val foreground: Boolean = false,
+) {
+    override fun toString(): String =
+        "CliEnvironmentConnectOutput(unixCommand=<redacted>, windowsCommand=<redacted>, expiresAt=$expiresAt, displayName=$displayName, foreground=$foreground)"
+}
+
+@Serializable
+public data class CliEnvironmentRenameOutput(
+    @SerialName("env_name") public val envName: String,
+    public val status: String,
+)
+
+@Serializable
+public data class CliEnvironmentRemoveOutput(
+    @SerialName("env_name") public val envName: String,
+    public val removed: Boolean,
 )
 
 public class SessionCommand : KodexGroupCommand(

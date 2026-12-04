@@ -7,6 +7,7 @@ import com.github.ajalt.clikt.parameters.options.check
 import com.github.ajalt.clikt.parameters.options.convert
 import com.github.ajalt.clikt.parameters.options.flag
 import com.github.ajalt.clikt.parameters.options.option
+import com.github.ajalt.clikt.parameters.options.required
 import com.github.ajalt.clikt.parameters.types.long
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
@@ -141,12 +142,13 @@ public class ConfigLogoutCommand : ConfigLeafCommand(
     "Remove the saved Cloud Backend client configuration file (~/.kodex/client.yml).",
 )
 
-/** `kodex daemon (register | run)` — local Client Agent execution daemon domain. */
+/** `kodex daemon (register | run | enroll)` — local Client Agent execution daemon domain. */
 public class DaemonCommand : KodexGroupCommand(
     "daemon",
-    "Register or run the local Client Agent execution daemon (~/.kodex/daemon.yml).",
+    "Register, enroll, or run the local Client Agent execution daemon (~/.kodex/daemon.yml).",
     DaemonRegisterCommand(),
     DaemonRunCommand(),
+    DaemonEnrollCommand(),
 )
 
 /** Options shared by `kodex daemon register` and `kodex daemon run`. */
@@ -229,3 +231,76 @@ public class DaemonRunCommand : DaemonLeafCommand(
     "run",
     "Run the Client Agent outbound WebSocket daemon against a Kodex Cloud Backend.",
 )
+
+public class DaemonEnrollCommand : KodexLeafCommand(
+    "enroll",
+    "Redeem a single-use connect token, save daemon.yml, and start the daemon service.",
+    isToolCommand = false,
+) {
+    public val backendUrl: String by option(
+        "--backend-url",
+        metavar = "URL",
+        help = "Cloud Backend base URL.",
+    ).convert {
+        val trimmed = it.trim()
+        if (trimmed.isEmpty()) fail("Backend URL must not be blank.") else trimmed
+    }.required()
+
+    public val token: String by option(
+        "--token",
+        metavar = "TOKEN",
+        help = "Single-use environment enrollment token.",
+    ).convert {
+        try {
+            validateBackendTokenValue(it)
+        } catch (invalid: IllegalArgumentException) {
+            fail(invalid.message ?: "Invalid enrollment token.")
+        }
+    }.required()
+
+    public val displayName: String? by option(
+        "--name",
+        metavar = "NAME",
+        help = "Optional environment display name override.",
+    ).convert {
+        val trimmed = it.trim()
+        if (trimmed.isEmpty()) fail("Environment display name must not be blank.") else trimmed
+    }
+
+    public val hostname: String? by option(
+        "--hostname",
+        metavar = "HOST",
+        help = "Override reported hostname.",
+    ).convert {
+        val trimmed = it.trim()
+        if (trimmed.isEmpty()) fail("Hostname must not be blank.") else trimmed
+    }
+
+    public val configPath: String? by option(
+        "--config",
+        metavar = "PATH",
+        help = "Path to daemon.yml configuration file (defaults to KODEX_DAEMON_CONFIG or ~/.kodex/daemon.yml).",
+    ).convert {
+        val trimmed = it.trim()
+        if (trimmed.isEmpty()) fail("Config path must not be blank.") else trimmed
+    }
+
+    public val kodexBin: String? by option(
+        "--kodex-bin",
+        metavar = "PATH",
+        help = "Executable path used when configuring background service auto-start.",
+    ).convert {
+        val trimmed = it.trim()
+        if (trimmed.isEmpty()) fail("Kodex binary path must not be blank.") else trimmed
+    }
+
+    public val foreground: Boolean by option(
+        "--foreground",
+        help = "Run the daemon in the foreground instead of installing a background service.",
+    ).flag(default = false)
+
+    public val allowInsecureLocal: Boolean by option(
+        "--allow-insecure-local",
+        help = "Allow ws:// or http:// on loopback hosts.",
+    ).flag(default = false)
+}

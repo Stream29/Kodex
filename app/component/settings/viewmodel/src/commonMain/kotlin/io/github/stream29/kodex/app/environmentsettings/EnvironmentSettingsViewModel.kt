@@ -3,6 +3,7 @@ package io.github.stream29.kodex.app.environmentsettings
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
+import io.github.stream29.kodex.rpc.models.EnvironmentConnectCommand
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
@@ -95,6 +96,7 @@ private class DefaultEnvironmentSettingsViewModel(
             val latest = visible.firstOrNull { it.environmentId == dialog.environment.environmentId }
             if (latest == null) EnvironmentSettingsDialog.Hidden else dialog.copy(environment = latest)
         }
+        is EnvironmentSettingsDialog.Connecting -> dialog
     }
 
     override fun details(environmentId: EnvironmentId) {
@@ -242,6 +244,91 @@ private class DefaultEnvironmentSettingsViewModel(
         }
     }
 
+    override fun connect() {
+        if (!active) return
+        mutableDialog.value = EnvironmentSettingsDialog.Connecting(
+            token = issueToken(),
+        )
+    }
+
+    override fun updateConnectDisplayName(token: String, displayName: String) {
+        if (!active) return
+        mutableDialog.update { current ->
+            if (current is EnvironmentSettingsDialog.Connecting && current.token == token && !current.generating) {
+                current.copy(displayName = displayName, error = null)
+            } else {
+                current
+            }
+        }
+    }
+
+    override fun setConnectForeground(token: String, foreground: Boolean) {
+        if (!active) return
+        mutableDialog.update { current ->
+            if (current is EnvironmentSettingsDialog.Connecting && current.token == token && !current.generating) {
+                current.copy(foreground = foreground, error = null)
+            } else {
+                current
+            }
+        }
+    }
+
+    override fun generateConnectCommand(token: String) {
+        if (!active) return
+        val current = mutableDialog.value as? EnvironmentSettingsDialog.Connecting ?: return
+        if (current.token != token || current.generating) return
+        val trimmed = current.displayName.trim()
+        if (trimmed.length > 128) {
+            mutableDialog.update { dialog ->
+                if (dialog is EnvironmentSettingsDialog.Connecting && dialog.token == token) {
+                    dialog.copy(error = "Display name must be 128 characters or fewer.")
+                } else {
+                    dialog
+                }
+            }
+            return
+        }
+        val normalizedDisplayName = trimmed.ifEmpty { null }
+        val foreground = current.foreground
+        mutableDialog.update { dialog ->
+            if (dialog is EnvironmentSettingsDialog.Connecting && dialog.token == token) {
+                dialog.copy(generating = true, error = null)
+            } else {
+                dialog
+            }
+        }
+        scope.launch {
+            try {
+                val issued = dependencies.createConnectCommand(
+                    displayName = normalizedDisplayName,
+                    foreground = foreground,
+                )
+                dependencies.dismissFailure()
+                mutableDialog.update { dialog ->
+                    if (dialog is EnvironmentSettingsDialog.Connecting && dialog.token == token) {
+                        dialog.copy(generating = false, command = issued, error = null)
+                    } else {
+                        dialog
+                    }
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Throwable) {
+                dependencies.reportFailure(failure)
+                mutableDialog.update { dialog ->
+                    if (dialog is EnvironmentSettingsDialog.Connecting && dialog.token == token) {
+                        dialog.copy(
+                            generating = false,
+                            error = failure.message ?: "Failed to generate connect command.",
+                        )
+                    } else {
+                        dialog
+                    }
+                }
+            }
+        }
+    }
+
     override fun dismiss(token: String) {
         if (!active) return
         mutableDialog.update { current ->
@@ -250,6 +337,7 @@ private class DefaultEnvironmentSettingsViewModel(
                 is EnvironmentSettingsDialog.Details -> if (current.token == token) EnvironmentSettingsDialog.Hidden else current
                 is EnvironmentSettingsDialog.Editing -> if (current.token == token && !current.saving) EnvironmentSettingsDialog.Hidden else current
                 is EnvironmentSettingsDialog.Deleting -> if (current.token == token && !current.deleting) EnvironmentSettingsDialog.Hidden else current
+                is EnvironmentSettingsDialog.Connecting -> if (current.token == token && !current.generating) EnvironmentSettingsDialog.Hidden else current
             }
         }
     }

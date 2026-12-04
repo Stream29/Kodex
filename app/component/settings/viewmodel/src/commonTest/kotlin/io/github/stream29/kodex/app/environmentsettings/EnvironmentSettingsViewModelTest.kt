@@ -8,6 +8,7 @@ import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.env.protocol.OsPlatform
+import io.github.stream29.kodex.rpc.models.EnvironmentConnectCommand
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -195,6 +196,62 @@ val environmentSettingsViewModelTest by testSuite {
             parent.cancel()
         }
     }
+
+    test("connect dialog trims optional display name, tracks generating/dismiss, and surfaces errors") {
+        runTest {
+            val ports = FakeEnvironmentPorts(emptyList())
+            val issued = CompletableDeferred<EnvironmentConnectCommand>()
+            ports.connectBody = { displayName, foreground ->
+                issued.await().copy(displayName = displayName, foreground = foreground)
+            }
+            val vm = createEnvironmentSettingsViewModel(ports, backgroundScope)
+
+            vm.connect()
+            runCurrent()
+            val opening = assertIs<EnvironmentSettingsDialog.Connecting>(vm.state.value.dialog)
+            vm.updateConnectDisplayName(opening.token, "  macbook-pro  ")
+            vm.setConnectForeground(opening.token, true)
+            vm.generateConnectCommand(opening.token)
+            runCurrent()
+            val generating = assertIs<EnvironmentSettingsDialog.Connecting>(vm.state.value.dialog)
+            assertTrue(generating.generating)
+
+            // Cannot dismiss while generating command
+            vm.dismiss(generating.token)
+            runCurrent()
+            assertIs<EnvironmentSettingsDialog.Connecting>(vm.state.value.dialog)
+
+            val expected = EnvironmentConnectCommand(
+                unixCommand = "curl -fsSL https://kodex.example/connect.sh | sh -s -- --token tok1 --foreground",
+                windowsCommand = "& ([scriptblock]::Create((irm 'https://kodex.example/connect.ps1'))) -Token 'tok1' -Foreground",
+                expiresAt = kotlin.time.Instant.fromEpochSeconds(1_800_000_000),
+            )
+            issued.complete(expected)
+            runCurrent()
+
+            val done = assertIs<EnvironmentSettingsDialog.Connecting>(vm.state.value.dialog)
+            assertFalse(done.generating)
+            assertEquals("macbook-pro" to true, ports.connectRequests.single())
+            assertEquals(expected.unixCommand, done.command?.unixCommand)
+            assertEquals(1, ports.dismissals)
+
+            // Blank optional display name passes null and failure keeps dialog open with error
+            vm.updateConnectDisplayName(done.token, "   ")
+            vm.setConnectForeground(done.token, false)
+            ports.connectBody = { _, _ -> throw IllegalStateException("rate limited") }
+            vm.generateConnectCommand(done.token)
+            runCurrent()
+            val failed = assertIs<EnvironmentSettingsDialog.Connecting>(vm.state.value.dialog)
+            assertFalse(failed.generating)
+            assertEquals(null to false, ports.connectRequests.last())
+            assertEquals("rate limited", failed.error)
+            assertTrue(ports.operationFailure.value)
+
+            vm.dismiss(failed.token)
+            runCurrent()
+            assertEquals(EnvironmentSettingsDialog.Hidden, vm.state.value.dialog)
+        }
+    }
 }
 
 private class FakeEnvironmentPorts(
@@ -204,9 +261,19 @@ private class FakeEnvironmentPorts(
     override val operationFailure = MutableStateFlow(false)
     val revokedIds = mutableListOf<EnvironmentId>()
     val renamed = mutableListOf<Pair<EnvironmentId, String>>()
+    val connectRequests = mutableListOf<Pair<String?, Boolean>>()
     val failures = mutableListOf<Throwable>()
     var dismissals = 0
     var revokeBody: suspend (EnvironmentId) -> Boolean = { true }
+    var connectBody: suspend (String?, Boolean) -> EnvironmentConnectCommand = { displayName, foreground ->
+        EnvironmentConnectCommand(
+            unixCommand = "curl -fsSL https://kodex.example/connect.sh | sh -s -- --token tok",
+            windowsCommand = "& ([scriptblock]::Create((irm 'https://kodex.example/connect.ps1'))) -Token 'tok'",
+            expiresAt = kotlin.time.Instant.fromEpochSeconds(1_800_000_000),
+            displayName = displayName,
+            foreground = foreground,
+        )
+    }
 
     override suspend fun revoke(environmentId: EnvironmentId): Boolean {
         revokedIds += environmentId
@@ -222,6 +289,14 @@ private class FakeEnvironmentPorts(
             }
         }
         return updated ?: error("Unknown environment: $environmentId")
+    }
+
+    override suspend fun createConnectCommand(
+        displayName: String?,
+        foreground: Boolean,
+    ): EnvironmentConnectCommand {
+        connectRequests += displayName to foreground
+        return connectBody(displayName, foreground)
     }
 
     override fun reportFailure(failure: Throwable) {

@@ -183,8 +183,8 @@ val cliCommandsTest by testSuite {
             listOf("web"),
             listOf("app"),
             listOf("config"), listOf("config", "login"), listOf("config", "status"), listOf("config", "logout"),
-            listOf("daemon"), listOf("daemon", "register"), listOf("daemon", "run"),
-            listOf("environment"), listOf("environment", "list"),
+            listOf("daemon"), listOf("daemon", "enroll"), listOf("daemon", "register"), listOf("daemon", "run"),
+            listOf("environment"), listOf("environment", "list"), listOf("environment", "connect"), listOf("environment", "rename"), listOf("environment", "remove"),
             listOf("terminal"), listOf("terminal", "read"), listOf("terminal", "write"),
             listOf("ask"), listOf("ask", "create"), listOf("ask", "answer"),
             listOf("schedule"), listOf("schedule", "create"),
@@ -548,6 +548,46 @@ val cliCommandsTest by testSuite {
             withMcpDomains = { _, _ -> fail("Built-in environment must NEVER query MCP domains") },
         ) { leaf ->
             assertIs<EnvironmentListCommand>(leaf)
+            0
+        })
+        assertEquals(0, dispatchCli(
+            listOf("daemon", "enroll", "--backend-url", "https://kodex.example.com", "--token", "enr_tok", "--name", "Node 1", "--foreground"),
+            { _, _ -> fail("Unexpected output") },
+            withMcpDomains = { _, _ -> fail("Built-in daemon must NEVER query MCP domains") },
+        ) { leaf ->
+            val enroll = assertIs<DaemonEnrollCommand>(leaf)
+            assertEquals("enr_tok", enroll.token)
+            assertEquals("Node 1", enroll.displayName)
+            assertTrue(enroll.foreground)
+            0
+        })
+        assertEquals(0, dispatchCli(
+            listOf("environment", "connect", "--name", "Work Laptop", "--foreground"),
+            { _, _ -> fail("Unexpected output") },
+            withMcpDomains = { _, _ -> fail("Built-in environment must NEVER query MCP domains") },
+        ) { leaf ->
+            val connect = assertIs<EnvironmentConnectCommand>(leaf)
+            assertEquals("Work Laptop", connect.displayName)
+            assertTrue(connect.foreground)
+            0
+        })
+        assertEquals(0, dispatchCli(
+            listOf("environment", "rename", "OldBox", "NewBox"),
+            { _, _ -> fail("Unexpected output") },
+            withMcpDomains = { _, _ -> fail("Built-in environment must NEVER query MCP domains") },
+        ) { leaf ->
+            val rename = assertIs<EnvironmentRenameCommand>(leaf)
+            assertEquals("OldBox", rename.currentName)
+            assertEquals("NewBox", rename.newName)
+            0
+        })
+        assertEquals(0, dispatchCli(
+            listOf("environment", "remove", "OldBox"),
+            { _, _ -> fail("Unexpected output") },
+            withMcpDomains = { _, _ -> fail("Built-in environment must NEVER query MCP domains") },
+        ) { leaf ->
+            val remove = assertIs<EnvironmentRemoveCommand>(leaf)
+            assertEquals("OldBox", remove.targetName)
             0
         })
         assertNotEquals(0, dispatchCli(

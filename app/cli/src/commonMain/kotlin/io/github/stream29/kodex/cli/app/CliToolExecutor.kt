@@ -17,6 +17,7 @@ import io.github.stream29.kodex.backend.http.BusinessEffect
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
+import io.github.stream29.kodex.rpc.models.EnvironmentConnectRequest
 import io.github.stream29.kodex.env.workspace.CwdEnvironmentMatch
 import io.github.stream29.kodex.env.workspace.isCwdEnvironmentName
 import io.github.stream29.kodex.env.workspace.matchCwdEnvironment
@@ -602,6 +603,68 @@ internal suspend fun executeCliToolCommand(
         is EnvironmentListCommand -> {
             val rows = projectCliEnvironments(services.global.getEnvironments())
             writeStdout(CliToolJson.encodeToString(ListSerializer(CliEnvironmentListRow.serializer()), rows))
+        }
+        is EnvironmentConnectCommand -> {
+            val issued = services.global.createEnvironmentConnectCommand(
+                EnvironmentConnectRequest(displayName = command.displayName, foreground = command.foreground),
+            )
+            writeStdout(
+                CliToolJson.encodeToString(
+                    CliEnvironmentConnectOutput.serializer(),
+                    CliEnvironmentConnectOutput(
+                        unixCommand = issued.unixCommand,
+                        windowsCommand = issued.windowsCommand,
+                        expiresAt = issued.expiresAt.toString(),
+                        displayName = issued.displayName,
+                        foreground = issued.foreground,
+                    ),
+                ),
+            )
+        }
+        is EnvironmentRenameCommand -> {
+            val target = try {
+                resolveMutableEnvironmentByName(services.global.getEnvironments(), command.currentName)
+            } catch (rejected: OperationRejected) {
+                return writeOperationFailure(
+                    code = rejected.code,
+                    message = rejected.diagnostic,
+                    phase = "resolve_environment",
+                    outcome = CliOperationOutcome.Rejected,
+                    write = writeStdout,
+                )
+            }
+            val updated = services.global.renameEnvironment(target.environmentId, command.newName)
+            val status = when (updated.status) {
+                EnvironmentStatus.Online -> "online"
+                EnvironmentStatus.Offline -> "offline"
+                EnvironmentStatus.Revoked -> "revoked"
+            }
+            writeStdout(
+                CliToolJson.encodeToString(
+                    CliEnvironmentRenameOutput.serializer(),
+                    CliEnvironmentRenameOutput(envName = updated.displayName, status = status),
+                ),
+            )
+        }
+        is EnvironmentRemoveCommand -> {
+            val target = try {
+                resolveMutableEnvironmentByName(services.global.getEnvironments(), command.targetName)
+            } catch (rejected: OperationRejected) {
+                return writeOperationFailure(
+                    code = rejected.code,
+                    message = rejected.diagnostic,
+                    phase = "resolve_environment",
+                    outcome = CliOperationOutcome.Rejected,
+                    write = writeStdout,
+                )
+            }
+            val removed = services.global.revokeEnvironment(target.environmentId)
+            writeStdout(
+                CliToolJson.encodeToString(
+                    CliEnvironmentRemoveOutput.serializer(),
+                    CliEnvironmentRemoveOutput(envName = target.displayName, removed = removed),
+                ),
+            )
         }
         is ToolListCommand -> {
             val servers = services.global.getMcpServers()
@@ -1343,5 +1406,24 @@ internal fun projectCliEnvironments(environments: List<EnvironmentDescriptor>): 
             status = status,
             cwdUnusableReason = reason,
         )
+    }
+}
+
+private fun resolveMutableEnvironmentByName(
+    environments: List<EnvironmentDescriptor>,
+    requestedName: String,
+): EnvironmentDescriptor {
+    val active = environments.filter { !isTombstoneEnvironment(it) && it.status != EnvironmentStatus.Revoked }
+    val matches = active.filter { it.displayName == requestedName }
+    return when {
+        matches.isEmpty() -> throw OperationRejected(
+            "unknown_environment",
+            "Unknown execution environment '$requestedName'. Run `kodex environment list` to inspect available environments.",
+        )
+        matches.size > 1 -> throw OperationRejected(
+            "ambiguous_environment",
+            "Environment name '$requestedName' matches multiple environments; rename or remove duplicates in Settings first.",
+        )
+        else -> matches.single()
     }
 }

@@ -67,6 +67,8 @@ private class GlobalBusinessViewPort(private val g: GlobalBusiness) : GlobalRpc 
     override suspend fun revokeEnvironment(environmentId: EnvironmentId) = g.revokeEnvironment(environmentId)
     override suspend fun renameEnvironment(environmentId: EnvironmentId, displayName: String) =
         knownRejection { g.renameEnvironment(environmentId, displayName) }
+    override suspend fun createEnvironmentConnectCommand(request: EnvironmentConnectRequest) =
+        g.createEnvironmentConnectCommand(request)
     override suspend fun getSessionEnvironmentId(rootAgentId: AgentId) = knownRejection { g.getSessionEnvironmentId(rootAgentId) }
     override fun getSessionGroupsNonceFlow() = g.getSessionGroupsNonceFlow()
     override suspend fun listSessionGroups() = g.listSessionGroups()

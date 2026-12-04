@@ -47,3 +47,39 @@ public expect suspend fun executeClientAgentRun(
     output: (message: String, error: Boolean) -> Unit = { message, _ -> println(message) },
     env: ((String) -> String?)? = null,
 ): Int
+
+/**
+ * CLI options for `kodex daemon enroll`, which exchanges a single-use enrollment token,
+ * persists `daemon.yml`, and launches the daemon as a background service (or foreground).
+ */
+public data class ClientAgentEnrollOptions(
+    public val backendUrl: String,
+    public val enrollmentToken: String,
+    public val displayName: String? = null,
+    public val hostname: String? = null,
+    public val configPath: String? = null,
+    public val kodexBin: String? = null,
+    public val foreground: Boolean = false,
+    public val allowInsecureLocal: Boolean = false,
+) {
+    override fun toString(): String =
+        "ClientAgentEnrollOptions(" +
+            "backendUrl=$backendUrl, " +
+            "enrollmentToken=<redacted>, " +
+            "displayName=$displayName, " +
+            "hostname=$hostname, " +
+            "configPath=$configPath, " +
+            "kodexBin=$kodexBin, " +
+            "foreground=$foreground, " +
+            "allowInsecureLocal=$allowInsecureLocal" +
+            ")"
+}
+
+/**
+ * Exchanges a single-use enrollment token, stores `daemon.yml`, and starts the daemon service.
+ */
+public expect suspend fun executeClientAgentEnroll(
+    options: ClientAgentEnrollOptions,
+    output: (message: String, error: Boolean) -> Unit = { message, _ -> println(message) },
+    env: ((String) -> String?)? = null,
+): Int

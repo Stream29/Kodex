@@ -9,6 +9,7 @@ import io.github.stream29.kodex.app.ui.SettingsRenderer
 import io.github.stream29.kodex.app.ui.UiAction
 import io.github.stream29.kodex.app.ui.UiActionRole
 import io.github.stream29.kodex.app.ui.UiActions
+import io.github.stream29.kodex.app.ui.UiColumn
 import io.github.stream29.kodex.app.ui.UiText
 import io.github.stream29.kodex.app.ui.UiTextRole
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
@@ -27,6 +28,7 @@ public actual fun EnvironmentSettingsPage(
         EnvironmentSettingsContent(
             environments = state.environments,
             renderer = renderer,
+            onConnect = viewModel::connect,
             onOpenDetails = { viewModel.details(it.environmentId) },
         )
     }
@@ -66,6 +68,15 @@ public actual fun EnvironmentSettingsDialogHost(
                 onConfirm = { viewModel.confirmDelete(dialog.token) },
             )
         }
+        is EnvironmentSettingsDialog.Connecting -> key(viewModel, dialog.token) {
+            renderer.Connecting(
+                connecting = dialog,
+                onDisplayNameChange = { viewModel.updateConnectDisplayName(dialog.token, it) },
+                onForegroundChange = { viewModel.setConnectForeground(dialog.token, it) },
+                onDismiss = { viewModel.dismiss(dialog.token) },
+                onGenerate = { viewModel.generateConnectCommand(dialog.token) },
+            )
+        }
     }
 }
 
@@ -73,9 +84,19 @@ public actual fun EnvironmentSettingsDialogHost(
 public actual fun EnvironmentSettingsContent(
     environments: List<EnvironmentDescriptor>,
     renderer: SettingsRenderer,
+    onConnect: () -> Unit,
     onOpenDetails: (EnvironmentDescriptor) -> Unit,
 ) {
-    renderer.Section("Execution environments") {
+    UiColumn {
+        renderer.SectionHeader("Execution environments") {
+            renderer.Action(
+                label = "Connect",
+                onClick = onConnect,
+                enabled = true,
+                autoFocus = false,
+                role = UiActionRole.Secondary,
+            )
+        }
         if (environments.isEmpty()) {
             UiText("No execution environments available", UiTextRole.Supporting)
         } else {
@@ -191,6 +212,65 @@ public actual fun EnvironmentDeleteContent(
                 enabled = !deleting,
                 role = UiActionRole.Destructive,
             )
+        }
+    }
+}
+
+@Composable
+public actual fun EnvironmentConnectContent(
+    connecting: EnvironmentSettingsDialog.Connecting,
+    renderer: SettingsRenderer,
+    copyableText: @Composable (value: String, copyLabel: String) -> Unit,
+    onDisplayNameChange: (String) -> Unit,
+    onForegroundChange: (Boolean) -> Unit,
+    onDismiss: () -> Unit,
+    onGenerate: () -> Unit,
+    frame: EnvironmentDialogFrameSlot,
+) {
+    key(connecting.token) {
+        frame("Connect remote environment", onDismiss) {
+            UiText(
+                "Generate a single-use 15-minute command to enroll a remote machine and start its daemon.",
+                UiTextRole.Supporting,
+            )
+            renderer.TextField(
+                connecting.token,
+                "Display name (optional)",
+                connecting.displayName,
+                autoFocus = true,
+                onChange = onDisplayNameChange,
+            )
+            renderer.Toggle(
+                label = "Foreground mode",
+                checked = connecting.foreground,
+                onChange = onForegroundChange,
+                enabled = !connecting.generating,
+                supportingText = "Run in foreground instead of installing a background service.",
+            )
+            connecting.error?.let { UiText(it, UiTextRole.Error) }
+            connecting.command?.let { issued ->
+                UiText(
+                    "Expires at ${issued.expiresAt}. Treat the token as sensitive and do not share it.",
+                    UiTextRole.Supporting,
+                )
+                UiText("Linux / macOS (sh)", UiTextRole.Supporting)
+                copyableText(issued.unixCommand, "Copy Unix command")
+                UiText("Windows (PowerShell)", UiTextRole.Supporting)
+                copyableText(issued.windowsCommand, "Copy PowerShell command")
+            }
+            UiActions {
+                UiAction("Close", onClick = onDismiss, enabled = !connecting.generating)
+                UiAction(
+                    label = when {
+                        connecting.generating -> "Generating…"
+                        connecting.command == null -> "Generate command"
+                        else -> "Regenerate command"
+                    },
+                    onClick = onGenerate,
+                    enabled = !connecting.generating,
+                    role = UiActionRole.Primary,
+                )
+            }
         }
     }
 }

@@ -5,10 +5,12 @@ import com.charleskorn.kaml.Yaml
 import com.charleskorn.kaml.YamlConfiguration
 import io.github.stream29.kodex.clientagent.ClientAgentConfigStore
 import io.github.stream29.kodex.clientagent.ClientAgentDaemonOptions
+import io.github.stream29.kodex.clientagent.ClientAgentEnrollOptions
 import io.github.stream29.kodex.clientagent.CloudDeviceLoginRole
 import io.github.stream29.kodex.clientagent.CloudDeviceLoginTarget
 import io.github.stream29.kodex.clientagent.clientAgentWebSocketUrl
 import io.github.stream29.kodex.clientagent.defaultClientAgentConfigFile
+import io.github.stream29.kodex.clientagent.executeClientAgentEnroll
 import io.github.stream29.kodex.clientagent.executeClientAgentRegister
 import io.github.stream29.kodex.clientagent.executeClientAgentRun
 import io.github.stream29.kodex.env.protocol.BackendInstanceId
@@ -261,6 +263,25 @@ internal suspend fun executeCliDaemonCommand(
         is DaemonRunCommand -> executeClientAgentRun(options, output = output, env = env)
     }
 }
+
+internal suspend fun executeCliDaemonEnrollCommand(
+    command: DaemonEnrollCommand,
+    output: (message: String, error: Boolean) -> Unit = ::printCliMessage,
+    env: ((String) -> String?)? = null,
+): Int = executeClientAgentEnroll(
+    ClientAgentEnrollOptions(
+        backendUrl = command.backendUrl,
+        enrollmentToken = command.token,
+        displayName = command.displayName,
+        hostname = command.hostname,
+        configPath = command.configPath,
+        kodexBin = command.kodexBin,
+        foreground = command.foreground,
+        allowInsecureLocal = command.allowInsecureLocal,
+    ),
+    output = output,
+    env = env,
+)
 
 private suspend fun authorizeDaemonRegistration(
     options: ClientAgentDaemonOptions,

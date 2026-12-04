@@ -17,6 +17,7 @@ import io.github.stream29.kodex.app.environmentsettings.EnvironmentSettingsDialo
 import io.github.stream29.kodex.app.ui.UiText
 import io.github.stream29.kodex.app.ui.UiTextRole
 import io.github.stream29.kodex.app.ui.compose.EditorDialog as Dialog
+import io.github.stream29.kodex.cli.settings.EnvironmentConnectContent
 import io.github.stream29.kodex.cli.settings.EnvironmentDeleteContent
 import io.github.stream29.kodex.cli.settings.EnvironmentDetailsContent
 import io.github.stream29.kodex.cli.settings.EnvironmentDialogRenderer
@@ -75,6 +76,33 @@ private class ComposeEnvironmentDialogs : EnvironmentDialogRenderer {
         ) { title, dismiss, content ->
             EnvironmentDialogFrame(title, dismiss, content)
         }
+    }
+
+    @Composable
+    override fun Connecting(
+        connecting: EnvironmentSettingsDialog.Connecting,
+        onDisplayNameChange: (String) -> Unit,
+        onForegroundChange: (Boolean) -> Unit,
+        onDismiss: () -> Unit,
+        onGenerate: () -> Unit,
+    ) {
+        val renderer = rememberComposeSettingsRenderer()
+        EnvironmentConnectContent(
+            connecting = connecting,
+            renderer = renderer,
+            copyableText = { value, copyLabel -> ComposeCopyableText(renderer, value, copyLabel) },
+            onDisplayNameChange = onDisplayNameChange,
+            onForegroundChange = onForegroundChange,
+            onDismiss = onDismiss,
+            onGenerate = onGenerate,
+        ) { title, dismiss, content ->
+            EnvironmentDialogFrame(title, dismiss, content)
+        }
+    }
+
+    @Composable
+    override fun CopyableText(value: String, copyLabel: String) {
+        ComposeCopyableText(rememberComposeSettingsRenderer(), value, copyLabel)
     }
 }
 

@@ -2,6 +2,7 @@ package io.github.stream29.kodex.app.environmentsettings
 
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentId
+import io.github.stream29.kodex.rpc.models.EnvironmentConnectCommand
 import kotlinx.coroutines.flow.StateFlow
 
 /**
@@ -24,6 +25,14 @@ public interface EnvironmentSettingsDependencies {
      * Rename registered daemon environment [environmentId] to [displayName].
      */
     public suspend fun rename(environmentId: EnvironmentId, displayName: String): EnvironmentDescriptor
+
+    /**
+     * Generate a short-lived single-use onboarding command for a new remote daemon environment.
+     */
+    public suspend fun createConnectCommand(
+        displayName: String?,
+        foreground: Boolean,
+    ): EnvironmentConnectCommand
 
     /** Record an ordinary non-cancellation failure at the shared failure authority. */
     public fun reportFailure(failure: Throwable): Unit
@@ -54,6 +63,15 @@ public sealed interface EnvironmentSettingsDialog {
         public val deleting: Boolean = false,
         public val error: String? = null,
     ) : EnvironmentSettingsDialog
+
+    public data class Connecting(
+        public val token: String,
+        public val displayName: String = "",
+        public val foreground: Boolean = false,
+        public val generating: Boolean = false,
+        public val command: EnvironmentConnectCommand? = null,
+        public val error: String? = null,
+    ) : EnvironmentSettingsDialog
 }
 
 public data class EnvironmentSettingsState(
@@ -80,6 +98,10 @@ public interface EnvironmentSettingsViewModel : AutoCloseable {
     public fun save(token: String): Unit
     public fun requestDelete(token: String): Unit
     public fun confirmDelete(token: String): Unit
+    public fun connect(): Unit
+    public fun updateConnectDisplayName(token: String, displayName: String): Unit
+    public fun setConnectForeground(token: String, foreground: Boolean): Unit
+    public fun generateConnectCommand(token: String): Unit
     public fun dismiss(token: String): Unit
     public fun revokeEnvironment(environmentId: EnvironmentId): Unit
     override fun close(): Unit

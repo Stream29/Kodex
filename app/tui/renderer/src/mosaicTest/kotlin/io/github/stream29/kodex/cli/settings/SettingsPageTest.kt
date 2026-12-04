@@ -87,6 +87,17 @@ val settingsPageTest by testSuite {
                         }
                         return updated
                     }
+                    override suspend fun createConnectCommand(
+                        displayName: String?,
+                        foreground: Boolean,
+                    ): io.github.stream29.kodex.rpc.models.EnvironmentConnectCommand =
+                        io.github.stream29.kodex.rpc.models.EnvironmentConnectCommand(
+                            unixCommand = "curl -fsSL https://kodex.example/connect.sh | sh -s -- --token tui_tok",
+                            windowsCommand = "& ([scriptblock]::Create((irm 'https://kodex.example/connect.ps1'))) -Token 'tui_tok'",
+                            expiresAt = kotlin.time.Instant.fromEpochSeconds(1_800_000_000),
+                            displayName = displayName,
+                            foreground = foreground,
+                        )
                     override fun reportFailure(failure: Throwable) { throw AssertionError(failure) }
                     override fun dismissFailure() { failure.value = false }
                 },
@@ -160,6 +171,39 @@ val settingsPageTest by testSuite {
                 }
                 assertEquals(listOf(EnvironmentId("env-uuid-1")), revokedIds)
                 assertTrue("No execution environments available" in snapshot, snapshot)
+                assertTrue("[Connect]" in snapshot, snapshot)
+
+                // Click [Connect] -> opens Connect remote environment modal -> click [Generate command]
+                val connectLines = snapshot.lines()
+                val connectRow = connectLines.indexOfFirst { "[Connect]" in it }
+                assertTrue(connectRow >= 0, snapshot)
+                val connectCol = connectLines[connectRow].indexOf("[Connect]") + 1
+                sendMouseEvent(MouseEvent(connectCol, connectRow, MouseEvent.Type.Press, MouseEvent.Button.Left))
+                try { awaitSnapshot() } catch (_: TimeoutCancellationException) { }
+                sendMouseEvent(MouseEvent(connectCol, connectRow, MouseEvent.Type.Release))
+                repeat(5) {
+                    snapshot = try { awaitSnapshot() } catch (_: TimeoutCancellationException) {
+                        draw().render(AnsiLevel.NONE, supportsKittyUnderlines = false)
+                    }
+                    if ("Connect remote environment" in snapshot) return@repeat
+                }
+                assertTrue("Connect remote environment" in snapshot, snapshot)
+                val genLines = snapshot.lines()
+                val genRow = genLines.indexOfFirst { "[Generate command]" in it }
+                assertTrue(genRow >= 0, snapshot)
+                val genCol = genLines[genRow].indexOf("[Generate command]") + 1
+                sendMouseEvent(MouseEvent(genCol, genRow, MouseEvent.Type.Press, MouseEvent.Button.Left))
+                try { awaitSnapshot() } catch (_: TimeoutCancellationException) { }
+                sendMouseEvent(MouseEvent(genCol, genRow, MouseEvent.Type.Release))
+                repeat(5) {
+                    snapshot = try { awaitSnapshot() } catch (_: TimeoutCancellationException) {
+                        draw().render(AnsiLevel.NONE, supportsKittyUnderlines = false)
+                    }
+                    if ("tui_tok" in snapshot) return@repeat
+                }
+                assertTrue("tui_tok" in snapshot, snapshot)
+                assertTrue("[Copy Unix command]" in snapshot, snapshot)
+                assertTrue("[Copy PowerShell command]" in snapshot, snapshot)
             } finally {
                 viewModel.close()
             }

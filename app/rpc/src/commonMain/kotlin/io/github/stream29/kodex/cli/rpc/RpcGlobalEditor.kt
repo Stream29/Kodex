@@ -19,6 +19,8 @@ import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.openai.accountusage.CodexRateLimitResetOutcome
 import io.github.stream29.kodex.rpc.contract.GlobalRpc
+import io.github.stream29.kodex.rpc.models.EnvironmentConnectCommand
+import io.github.stream29.kodex.rpc.models.EnvironmentConnectRequest
 import io.github.stream29.kodex.rpc.models.OAuthTarget
 import io.github.stream29.kodex.rpc.models.OpenAiOAuthTarget
 import kotlinx.coroutines.*
@@ -61,6 +63,16 @@ public actual class RpcGlobalEditor internal constructor(
                 rpc.revokeEnvironment(environmentId)
             override suspend fun rename(environmentId: EnvironmentId, displayName: String): EnvironmentDescriptor =
                 rpc.renameEnvironment(environmentId, displayName)
+            override suspend fun createConnectCommand(
+                displayName: String?,
+                foreground: Boolean,
+            ): EnvironmentConnectCommand =
+                rpc.createEnvironmentConnectCommand(
+                    EnvironmentConnectRequest(
+                        displayName = displayName,
+                        foreground = foreground,
+                    ),
+                )
             override fun reportFailure(failure: Throwable) { global.reportOperationFailure(failure) }
             override fun dismissFailure() { global.dismissOperationFailure() }
         },

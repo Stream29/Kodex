@@ -36,7 +36,8 @@ private suspend fun runLeafCommand(
     invokeTool: suspend (KodexToolLeafCommand) -> Int,
 ): Int {
     var result = 0
-    val errorToStderr = command.isToolCommand || command is ConfigLeafCommand || command is DaemonLeafCommand
+    val errorToStderr = command.isToolCommand || command is ConfigLeafCommand ||
+        command is DaemonLeafCommand || command is DaemonEnrollCommand
     val outputHandler: (String) -> Unit = if (errorToStderr) {
         { message -> printCliMessage(message, true) }
     } else {
@@ -81,6 +82,9 @@ private suspend fun runLeafCommand(
             }
             is DaemonLeafCommand -> {
                 result = executeCliDaemonCommand(command, output = ::printCliMessage)
+            }
+            is DaemonEnrollCommand -> {
+                result = executeCliDaemonEnrollCommand(command, output = ::printCliMessage)
             }
             is KodexToolLeafCommand -> {
                 result = invokeTool(command)

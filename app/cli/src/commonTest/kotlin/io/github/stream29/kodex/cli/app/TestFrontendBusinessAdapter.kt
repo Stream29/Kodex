@@ -122,6 +122,8 @@ private fun GlobalRpc.asGlobalBusiness(): GlobalBusiness {
         override suspend fun revokeEnvironment(environmentId: EnvironmentId): Boolean = mapLegacy { rpc.revokeEnvironment(environmentId) }
         override suspend fun renameEnvironment(environmentId: EnvironmentId, displayName: String): EnvironmentDescriptor =
             mapLegacy { rpc.renameEnvironment(environmentId, displayName) }
+        override suspend fun createEnvironmentConnectCommand(request: EnvironmentConnectRequest): io.github.stream29.kodex.rpc.models.EnvironmentConnectCommand =
+            mapLegacy { rpc.createEnvironmentConnectCommand(request) }
         override suspend fun getSessionEnvironmentId(rootAgentId: AgentId): String = mapLegacy { rpc.getSessionEnvironmentId(rootAgentId) }
         override fun getSessionGroupsNonceFlow(): Flow<Long> = rpc.getSessionGroupsNonceFlow().mapLegacyFlow()
         override suspend fun listSessionGroups(): List<SessionGroupSummary> = mapLegacy { rpc.listSessionGroups() }

@@ -90,6 +90,8 @@ import io.github.stream29.kodex.rpc.models.DirectoryListResult
 import io.github.stream29.kodex.rpc.models.DirectoryQuery
 import io.github.stream29.kodex.rpc.models.DirectoryQueryFailure
 import io.github.stream29.kodex.rpc.models.DirectoryValidationResult
+import io.github.stream29.kodex.rpc.models.EnvironmentConnectCommand
+import io.github.stream29.kodex.rpc.models.EnvironmentConnectRequest
 import io.github.stream29.kodex.rpc.models.FrontendErrorAdmission
 import io.github.stream29.kodex.rpc.models.GeneratedImagePayload
 import io.github.stream29.kodex.rpc.models.ImageGenToolArguments
@@ -404,6 +406,8 @@ public actual class FakeBackendServices internal constructor(
         override suspend fun changeAccessPassword(request: ChangeAccessPassword): AccessPasswordChangeResult =
             AccessPasswordChangeResult.Uninitialized
         override suspend fun logoutAllBrowserSessions() = Unit
+        override suspend fun createEnvironmentConnectCommand(request: EnvironmentConnectRequest): EnvironmentConnectCommand =
+            error("No cloud environment connect service in this fixture.")
 
         override suspend fun validateDirectory(query: DirectoryQuery): DirectoryValidationResult {
             val envId = query.environmentId ?: return DirectoryValidationResult.Failure(DirectoryQueryFailure.EnvironmentRequired)

@@ -47,6 +47,8 @@ import io.github.stream29.kodex.rpc.inmemory.withInMemoryRpc
 import io.github.stream29.kodex.rpc.models.AgentSqlError
 import io.github.stream29.kodex.rpc.models.AgentSqlQueryResult
 import io.github.stream29.kodex.rpc.models.AgentSqlResultJson
+import io.github.stream29.kodex.rpc.models.EnvironmentConnectCommand as RpcEnvironmentConnectCommand
+import io.github.stream29.kodex.rpc.models.EnvironmentConnectRequest
 import io.github.stream29.kodex.rpc.models.SessionSpawnRequest
 import io.github.stream29.kodex.rpc.models.SessionSpawnRejection
 import io.github.stream29.kodex.rpc.models.SessionSpawnResult
@@ -1309,6 +1311,147 @@ val cliToolExecutionTest by testSuite(compartment = { TestCompartment.RealTime }
                     val failure = assertFailsWith<BusinessCallException> { runEnvList(failedOutput) }
                     assertEquals(BusinessErrorCode.FORBIDDEN, assertIs<BusinessCallFailure.Reported>(failure.failure).error.code)
                     assertTrue(failedOutput.isEmpty())
+                }
+            }
+        } finally {
+            fakeDeleteTestDirectory(home)
+        }
+    }
+
+    test("environment connect, rename, and remove enforce unique non-revoked env_name without leaking env_id") {
+        val home = Path(SystemTemporaryDirectory, "kodex-cli-env-manage-${Random.nextLong().toULong()}")
+        try {
+            withFakeBackendServices(home = home) { backend ->
+                fun daemon(id: String, name: String, status: EnvironmentStatus) = EnvironmentDescriptor(
+                    environmentId = EnvironmentId(id),
+                    displayName = name,
+                    osPlatform = OsPlatform.Linux,
+                    hostname = "host-$id",
+                    capabilities = EnvironmentCapabilities(),
+                    status = status,
+                )
+                var inventory = mutableListOf(
+                    daemon("secret-id-alpha", "Alpha", EnvironmentStatus.Online),
+                    daemon("secret-id-dup-1", "DupBox", EnvironmentStatus.Online),
+                    daemon("secret-id-dup-2", "DupBox", EnvironmentStatus.Offline),
+                    daemon("secret-id-tombstone", "secret-id-tombstone", EnvironmentStatus.Revoked),
+                )
+                val connectRequests = mutableListOf<EnvironmentConnectRequest>()
+                val renamedCalls = mutableListOf<Pair<EnvironmentId, String>>()
+                val revokedCalls = mutableListOf<EnvironmentId>()
+                val global = object : GlobalRpc by backend.global {
+                    override suspend fun getEnvironments(): List<EnvironmentDescriptor> = inventory.toList()
+                    override suspend fun createEnvironmentConnectCommand(request: EnvironmentConnectRequest): RpcEnvironmentConnectCommand {
+                        connectRequests += request
+                        return RpcEnvironmentConnectCommand(
+                            unixCommand = "curl -fsSL https://cloud.example.com/kodex/connect.sh | sh -s -- --token tok_once",
+                            windowsCommand = "& ([scriptblock]::Create((irm 'https://cloud.example.com/kodex/connect.ps1'))) -Token 'tok_once'",
+                            expiresAt = kotlin.time.Instant.fromEpochSeconds(1_800_000_000),
+                            displayName = request.displayName,
+                            foreground = request.foreground,
+                        )
+                    }
+
+                    override suspend fun renameEnvironment(environmentId: EnvironmentId, displayName: String): EnvironmentDescriptor {
+                        renamedCalls += environmentId to displayName
+                        val idx = inventory.indexOfFirst { it.environmentId == environmentId }
+                        val updated = inventory[idx].copy(displayName = displayName)
+                        inventory[idx] = updated
+                        return updated
+                    }
+
+                    override suspend fun revokeEnvironment(environmentId: EnvironmentId): Boolean {
+                        revokedCalls += environmentId
+                        val idx = inventory.indexOfFirst { it.environmentId == environmentId }
+                        inventory[idx] = inventory[idx].copy(status = EnvironmentStatus.Revoked)
+                        return true
+                    }
+                }
+                withInMemoryRpc(registerServices = { registerService(GlobalRpc::class) { global } }) { raw ->
+                    val services = RpcServices(RestoringRpcClient(raw)).asFrontendBusiness()
+                    suspend fun runEnvCmd(args: List<String>, expectedExit: Int = 0): String {
+                        val captured = mutableListOf<Pair<Boolean, String>>()
+                        val exit = dispatchCliWithToolRpc(
+                            arguments = args,
+                            output = { value, error -> captured += error to value },
+                            resolveBackend = { CloudBackendConfig("https://cloud.example.com/kodex", "fixture-env-token") },
+                            openServices = { _, use -> use(services) },
+                        ) { leaf, invoke ->
+                            when (leaf) {
+                                is EnvironmentConnectCommand -> invoke(leaf)
+                                is EnvironmentRenameCommand -> invoke(leaf)
+                                is EnvironmentRemoveCommand -> invoke(leaf)
+                                else -> kotlin.test.fail("Unexpected command: $leaf")
+                            }
+                        }
+                        assertEquals(expectedExit, exit)
+                        val text = captured.joinToString("\n") { it.second }
+                        assertFalse("fixture-env-token" in text)
+                        assertFalse("secret-id-alpha" in text)
+                        assertFalse("secret-id-dup-1" in text)
+                        assertFalse("secret-id-dup-2" in text)
+                        if ("secret-id-tombstone" !in args) assertFalse("secret-id-tombstone" in text)
+                        return captured.single().second
+                    }
+
+                    // 1. Connect issues one-time command without env_id
+                    val connectJson = CliToolJson.decodeFromString(
+                        CliEnvironmentConnectOutput.serializer(),
+                        runEnvCmd(listOf("environment", "connect", "--name", "My Node", "--foreground")),
+                    )
+                    assertEquals(EnvironmentConnectRequest(displayName = "My Node", foreground = true), connectRequests.single())
+                    assertEquals("My Node", connectJson.displayName)
+                    assertTrue(connectJson.foreground)
+                    assertContains(connectJson.unixCommand, "connect.sh")
+                    assertContains(connectJson.windowsCommand, "connect.ps1")
+
+                    // 2. Rename rejects unknown, revoked tombstone, and ambiguous names
+                    val unknownRename = checkNotNull(
+                        CliToolJson.decodeFromString(
+                            CliOperationEnvelope.serializer(),
+                            runEnvCmd(listOf("environment", "rename", "Missing", "Beta"), expectedExit = 1),
+                        ).error,
+                    )
+                    assertEquals("unknown_environment", unknownRename.code)
+                    val tombstoneRename = checkNotNull(
+                        CliToolJson.decodeFromString(
+                            CliOperationEnvelope.serializer(),
+                            runEnvCmd(listOf("environment", "rename", "secret-id-tombstone", "Beta"), expectedExit = 1),
+                        ).error,
+                    )
+                    assertEquals("unknown_environment", tombstoneRename.code)
+                    val dupRename = checkNotNull(
+                        CliToolJson.decodeFromString(
+                            CliOperationEnvelope.serializer(),
+                            runEnvCmd(listOf("environment", "rename", "DupBox", "Beta"), expectedExit = 1),
+                        ).error,
+                    )
+                    assertEquals("ambiguous_environment", dupRename.code)
+
+                    // 3. Rename unique active environment succeeds
+                    val renameOut = CliToolJson.decodeFromString(
+                        CliEnvironmentRenameOutput.serializer(),
+                        runEnvCmd(listOf("environment", "rename", "Alpha", "Beta")),
+                    )
+                    assertEquals(listOf(EnvironmentId("secret-id-alpha") to "Beta"), renamedCalls)
+                    assertEquals("Beta", renameOut.envName)
+                    assertEquals("online", renameOut.status)
+
+                    // 4. Remove rejects ambiguous and unknown, succeeds on Beta
+                    val dupRemove = checkNotNull(
+                        CliToolJson.decodeFromString(
+                            CliOperationEnvelope.serializer(),
+                            runEnvCmd(listOf("environment", "remove", "DupBox"), expectedExit = 1),
+                        ).error,
+                    )
+                    assertEquals("ambiguous_environment", dupRemove.code)
+                    val removeOut = CliToolJson.decodeFromString(
+                        CliEnvironmentRemoveOutput.serializer(),
+                        runEnvCmd(listOf("environment", "remove", "Beta")),
+                    )
+                    assertEquals(listOf(EnvironmentId("secret-id-alpha")), revokedCalls)
+                    assertEquals("Beta", removeOut.envName)
+                    assertTrue(removeOut.removed)
                 }
             }
         } finally {

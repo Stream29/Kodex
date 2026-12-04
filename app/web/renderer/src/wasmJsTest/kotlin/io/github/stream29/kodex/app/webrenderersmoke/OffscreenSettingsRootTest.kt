@@ -769,6 +769,18 @@ val offscreenSettingsRootTest by testSuite {
                     scene.hasText("No execution environments available") &&
                     !scene.hasText("Workshop renamed")
             }
+
+            scene.click("Connect")
+            scene.settle {
+                scene.hasText("Connect remote environment") && scene.hasText("Generate command")
+            }
+            scene.click("Generate command")
+            scene.settle {
+                scene.hasText("curl -fsSL https://kodex.example/connect.sh | sh -s -- --token web_tok") &&
+                    scene.hasText("Copy Unix command") &&
+                    scene.hasText("Copy PowerShell command") &&
+                    scene.hasText("Regenerate command")
+            }
         } finally { scene.close() }
     } }
 }
@@ -859,6 +871,17 @@ internal class RootGlobalFixture(owner: CoroutineScope) : GlobalSettingsViewMode
             }
             return updated
         }
+        override suspend fun createConnectCommand(
+            displayName: String?,
+            foreground: Boolean,
+        ): io.github.stream29.kodex.rpc.models.EnvironmentConnectCommand =
+            io.github.stream29.kodex.rpc.models.EnvironmentConnectCommand(
+                unixCommand = "curl -fsSL https://kodex.example/connect.sh | sh -s -- --token web_tok",
+                windowsCommand = "& ([scriptblock]::Create((irm 'https://kodex.example/connect.ps1'))) -Token 'web_tok'",
+                expiresAt = kotlin.time.Instant.fromEpochSeconds(1_800_000_000),
+                displayName = displayName,
+                foreground = foreground,
+            )
         override fun reportFailure(failure: Throwable) { operationFailure.value = true }
         override fun dismissFailure() { operationFailure.value = false }
     }, owner)

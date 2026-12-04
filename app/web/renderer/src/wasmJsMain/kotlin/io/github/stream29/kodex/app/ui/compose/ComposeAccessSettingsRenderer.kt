@@ -39,14 +39,7 @@ private class ComposeAccessSettingsRenderer(override val fields: SettingsRendere
 
     @Composable
     override fun CopyableText(value: String, copyLabel: String) {
-        val result = remember { mutableStateOf<Boolean?>(null) }
-        SelectionContainer { UiText(value) }
-        fields.Action(copyLabel, { copyAccessText(value) { copied -> result.value = copied } }, true, false, UiActionRole.Normal)
-        when (result.value) {
-            true -> UiText("Copied.", UiTextRole.Supporting)
-            false -> UiText("Clipboard unavailable. Select and copy the text above.", UiTextRole.Supporting)
-            null -> Unit
-        }
+        ComposeCopyableText(fields, value, copyLabel)
     }
 
     override suspend fun registerPasskey(label: String) {
@@ -54,6 +47,22 @@ private class ComposeAccessSettingsRenderer(override val fields: SettingsRendere
             registerNativePasskey(label) { if (continuation.isActive) continuation.resume(it) }
         }
         check(registered) { "Browser passkey registration could not be confirmed." }
+    }
+}
+
+@Composable
+internal fun ComposeCopyableText(
+    fields: SettingsRenderer,
+    value: String,
+    copyLabel: String,
+) {
+    val result = remember(value) { mutableStateOf<Boolean?>(null) }
+    SelectionContainer { UiText(value) }
+    fields.Action(copyLabel, { copyAccessText(value) { copied -> result.value = copied } }, true, false, UiActionRole.Normal)
+    when (result.value) {
+        true -> UiText("Copied.", UiTextRole.Supporting)
+        false -> UiText("Clipboard unavailable. Select and copy the text above.", UiTextRole.Supporting)
+        null -> Unit
     }
 }
 

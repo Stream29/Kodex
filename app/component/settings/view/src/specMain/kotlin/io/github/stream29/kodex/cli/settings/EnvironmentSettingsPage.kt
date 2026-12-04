@@ -35,6 +35,21 @@ public interface EnvironmentDialogRenderer {
         onDismiss: () -> Unit,
         onConfirm: () -> Unit,
     ): Unit
+
+    @Composable
+    public fun Connecting(
+        connecting: EnvironmentSettingsDialog.Connecting,
+        onDisplayNameChange: (String) -> Unit,
+        onForegroundChange: (Boolean) -> Unit,
+        onDismiss: () -> Unit,
+        onGenerate: () -> Unit,
+    ): Unit
+
+    @Composable
+    public fun CopyableText(
+        value: String,
+        copyLabel: String,
+    ): Unit
 }
 
 @Composable
@@ -53,6 +68,7 @@ public expect fun EnvironmentSettingsDialogHost(
 public expect fun EnvironmentSettingsContent(
     environments: List<EnvironmentDescriptor>,
     renderer: SettingsRenderer,
+    onConnect: () -> Unit,
     onOpenDetails: (EnvironmentDescriptor) -> Unit,
 ): Unit
 
@@ -82,5 +98,17 @@ public expect fun EnvironmentDeleteContent(
     error: String?,
     onDismiss: () -> Unit,
     onConfirm: () -> Unit,
+    frame: EnvironmentDialogFrameSlot,
+): Unit
+
+@Composable
+public expect fun EnvironmentConnectContent(
+    connecting: EnvironmentSettingsDialog.Connecting,
+    renderer: SettingsRenderer,
+    copyableText: @Composable (value: String, copyLabel: String) -> Unit,
+    onDisplayNameChange: (String) -> Unit,
+    onForegroundChange: (Boolean) -> Unit,
+    onDismiss: () -> Unit,
+    onGenerate: () -> Unit,
     frame: EnvironmentDialogFrameSlot,
 ): Unit

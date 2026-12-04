@@ -1,0 +1,381 @@
+package io.github.stream29.kodex.clientagent
+
+import io.github.stream29.kodex.env.protocol.EnvironmentEnrollmentRedeemPath
+import io.github.stream29.kodex.env.protocol.EnvironmentEnrollmentRedeemRequest
+import io.github.stream29.kodex.env.protocol.EnvironmentEnrollmentRedeemResponse
+import io.github.stream29.kodex.env.protocol.OsPlatform
+import io.github.stream29.kodex.env.protocol.normalizeOptionalEnvironmentDisplayName
+import io.github.stream29.kodex.env.protocol.parseNormalizedBackendEndpoint
+import io.github.stream29.kodex.env.protocol.validateRemoteBackendUrl
+import io.github.stream29.kodex.utils.kotlinxiocoroutines.CoroutineFileSystem
+import io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSystem
+import io.github.stream29.kodex.utils.osenvironment.environmentVariable
+import io.github.stream29.kodex.utils.osenvironment.requireUserHomeDirectory
+import io.github.stream29.kodex.utils.shellclient.Shell
+import io.github.stream29.kodex.utils.shellclient.ShellProcessCommand
+import io.github.stream29.kodex.utils.shellclient.ShellType
+import io.github.stream29.kodex.utils.shellclient.ShellClient
+import io.github.stream29.kodex.utils.shellclient.renderedBytes
+import io.ktor.client.HttpClient
+import io.ktor.client.request.header
+import io.ktor.client.request.post
+import io.ktor.client.request.setBody
+import io.ktor.client.statement.bodyAsText
+import io.ktor.http.ContentType
+import io.ktor.http.HttpHeaders
+import io.ktor.http.HttpStatusCode
+import io.ktor.http.contentType
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.io.files.Path
+import kotlinx.serialization.json.Json
+import kotlin.time.Duration.Companion.seconds
+
+private val EnrollJson = Json {
+    ignoreUnknownKeys = true
+    encodeDefaults = true
+    explicitNulls = true
+}
+
+internal data class EnrollShellOutcome(
+    val exitCode: Int?,
+    val output: String,
+)
+
+internal fun interface EnrollShellRunner {
+    suspend fun run(shell: Shell, command: String): EnrollShellOutcome
+}
+
+public actual suspend fun executeClientAgentEnroll(
+    options: ClientAgentEnrollOptions,
+    output: (message: String, error: Boolean) -> Unit,
+    env: ((String) -> String?)?,
+): Int = executeClientAgentEnrollInternal(
+    options = options,
+    output = output,
+    env = env,
+)
+
+internal suspend fun executeClientAgentEnrollInternal(
+    options: ClientAgentEnrollOptions,
+    output: (message: String, error: Boolean) -> Unit,
+    env: ((String) -> String?)? = null,
+    httpClient: HttpClient? = null,
+    fileSystem: CoroutineFileSystem = SystemCoroutineFileSystem,
+    osPlatform: OsPlatform = currentOsPlatform(),
+    shellRunner: EnrollShellRunner? = null,
+    runForeground: suspend (ClientAgentDaemonOptions, (String, Boolean) -> Unit, ((String) -> String?)?) -> Int =
+        { daemonOpts, out, e -> executeClientAgentRun(daemonOpts, out, e) },
+): Int {
+    val effectiveEnv = env ?: ::environmentVariable
+    return try {
+        val cleanToken = options.enrollmentToken.trim()
+        require(cleanToken.isNotEmpty() && cleanToken.none { it.isWhitespace() || it.isISOControl() }) {
+            "Enrollment token must be non-blank and must not contain whitespace."
+        }
+        validateRemoteBackendUrl(options.backendUrl, options.allowInsecureLocal)
+        val endpoint = parseNormalizedBackendEndpoint(options.backendUrl, stripAgentConnectSuffix = true)
+        val normalizedName = normalizeOptionalEnvironmentDisplayName(options.displayName)
+        val hostname = options.hostname?.trim()?.takeIf { it.isNotEmpty() } ?: defaultHostname()
+        require(hostname.isNotBlank()) { "Hostname must not be blank." }
+
+        val configPath = options.configPath?.trim()?.takeIf { it.isNotEmpty() }?.let(::Path)
+            ?: effectiveEnv(KodexDaemonConfigEnvironmentVariable)?.trim()?.takeIf { it.isNotEmpty() }?.let(::Path)
+            ?: Path(homeDirectory(effectiveEnv), DefaultClientAgentConfigRelativePath)
+
+        val redeemed = redeemEnrollmentToken(
+            httpClient = httpClient,
+            httpBaseUrl = endpoint.httpBaseUrl,
+            request = EnvironmentEnrollmentRedeemRequest(
+                enrollmentToken = cleanToken,
+                displayName = normalizedName,
+                hostname = hostname,
+                osPlatform = osPlatform,
+            ),
+        )
+
+        val savedConfig = ClientAgentConfig(
+            backendUrl = redeemed.backendUrl,
+            token = redeemed.agentToken,
+            environmentId = redeemed.environmentId,
+            displayName = redeemed.displayName,
+            hostname = hostname,
+            osPlatform = osPlatform,
+            allowInsecureLoopback = options.allowInsecureLocal,
+            agentConfigFile = configPath,
+        )
+        ClientAgentConfigStore.save(configPath, savedConfig)
+        output(
+            "Enrolled environment '${savedConfig.displayName}' and saved configuration to $configPath",
+            false,
+        )
+
+        if (options.foreground) {
+            return runForeground(
+                ClientAgentDaemonOptions(
+                    configPath = configPath.toString(),
+                    allowInsecureLocal = options.allowInsecureLocal,
+                ),
+                output,
+                effectiveEnv,
+            )
+        }
+
+        val runner = shellRunner ?: defaultEnrollShellRunner()
+        installAndStartDaemonService(
+            osPlatform = osPlatform,
+            configPath = configPath,
+            kodexBin = resolveKodexBinaryPath(options.kodexBin, osPlatform, effectiveEnv),
+            explicitConfigPath = options.configPath?.trim()?.takeIf { it.isNotEmpty() } != null,
+            fileSystem = fileSystem,
+            env = effectiveEnv,
+            runner = runner,
+            output = output,
+        )
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (failure: IllegalArgumentException) {
+        output("Error: ${failure.message}", true)
+        1
+    } catch (failure: IllegalStateException) {
+        output("Error: ${failure.message}", true)
+        1
+    }
+}
+
+private suspend fun redeemEnrollmentToken(
+    httpClient: HttpClient?,
+    httpBaseUrl: String,
+    request: EnvironmentEnrollmentRedeemRequest,
+): EnvironmentEnrollmentRedeemResponse {
+    val client = httpClient ?: createPlatformClientAgentHttpClient {
+        expectSuccess = false
+    }
+    try {
+        val response = client.post("${httpBaseUrl.trimEnd('/')}$EnvironmentEnrollmentRedeemPath") {
+            contentType(ContentType.Application.Json)
+            header(HttpHeaders.Accept, ContentType.Application.Json.toString())
+            setBody(EnrollJson.encodeToString(EnvironmentEnrollmentRedeemRequest.serializer(), request))
+        }
+        val body = response.bodyAsText()
+        if (response.status != HttpStatusCode.OK) {
+            throw IllegalStateException("Enrollment failed (${response.status.value}): ${body.trim().ifEmpty { response.status.description }}")
+        }
+        return EnrollJson.decodeFromString(EnvironmentEnrollmentRedeemResponse.serializer(), body)
+    } finally {
+        if (httpClient == null) {
+            runCatching { client.close() }
+        }
+    }
+}
+
+private fun resolveKodexBinaryPath(
+    explicit: String?,
+    osPlatform: OsPlatform,
+    env: (String) -> String?,
+): Path {
+    explicit?.trim()?.takeIf { it.isNotEmpty() }?.let { return Path(it) }
+    val home = homeDirectory(env)
+    return when (osPlatform) {
+        OsPlatform.Windows -> {
+            val localAppData = env("LOCALAPPDATA")?.trim()?.takeIf { it.isNotEmpty() }
+            if (localAppData != null) Path(localAppData, "kodex", "bin", "kodex.exe")
+            else Path(home, "AppData", "Local", "kodex", "bin", "kodex.exe")
+        }
+        OsPlatform.Linux, OsPlatform.Macos -> Path(home, ".local", "bin", "kodex")
+    }
+}
+
+private fun homeDirectory(env: (String) -> String?): Path =
+    env("HOME")?.trim()?.takeIf { it.isNotEmpty() }?.let(::Path)
+        ?: env("USERPROFILE")?.trim()?.takeIf { it.isNotEmpty() }?.let(::Path)
+        ?: requireUserHomeDirectory()
+
+private suspend fun installAndStartDaemonService(
+    osPlatform: OsPlatform,
+    configPath: Path,
+    kodexBin: Path,
+    explicitConfigPath: Boolean,
+    fileSystem: CoroutineFileSystem,
+    env: (String) -> String?,
+    runner: EnrollShellRunner,
+    output: (String, Boolean) -> Unit,
+): Int {
+    val home = homeDirectory(env)
+    val configFlag = if (explicitConfigPath) " --config ${posixSingleQuote(configPath.toString())}" else ""
+    return when (osPlatform) {
+        OsPlatform.Linux -> {
+            val shell = Shell(ShellType.Sh, Path("/bin/sh"))
+            val systemdAvailable = runner.run(shell, "command -v systemctl >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1").exitCode == 0
+            if (systemdAvailable) {
+                val unitDir = Path(home, ".config", "systemd", "user")
+                val unitFile = Path(unitDir, "kodex-daemon.service")
+                fileSystem.createDirectories(unitDir)
+                val execCmd = "exec ${posixSingleQuote(kodexBin.toString())} daemon run$configFlag"
+                val unitContents = """
+                    [Unit]
+                    Description=Kodex Client Agent Daemon
+                    After=network-online.target
+
+                    [Service]
+                    Type=simple
+                    ExecStart=/bin/sh -lc ${posixSingleQuote(execCmd)}
+                    Restart=always
+                    RestartSec=3
+
+                    [Install]
+                    WantedBy=default.target
+                """.trimIndent() + "\n"
+                fileSystem.writeString(unitFile, unitContents)
+                val startRes = runner.run(
+                    shell,
+                    "systemctl --user daemon-reload && systemctl --user enable kodex-daemon.service && systemctl --user restart kodex-daemon.service",
+                )
+                if (startRes.exitCode == 0) {
+                    output("Installed and started systemd user service kodex-daemon.service ($unitFile).", false)
+                    return 0
+                }
+                output("Warning: systemd user service start failed (${startRes.output.trim()}); falling back to background daemon.", true)
+            }
+            launchPosixBackgroundDaemon(shell, home, kodexBin, configFlag, fileSystem, runner, output)
+        }
+        OsPlatform.Macos -> {
+            val shell = Shell(ShellType.Sh, Path("/bin/sh"))
+            val launchAgentsDir = Path(home, "Library", "LaunchAgents")
+            val logsDir = Path(home, "Library", "Logs")
+            val plistFile = Path(launchAgentsDir, "io.github.stream29.kodex.daemon.plist")
+            fileSystem.createDirectories(launchAgentsDir)
+            fileSystem.createDirectories(logsDir)
+            val argNodes = buildList {
+                add(xmlEscape(kodexBin.toString()))
+                add("daemon")
+                add("run")
+                if (explicitConfigPath) {
+                    add("--config")
+                    add(xmlEscape(configPath.toString()))
+                }
+            }.joinToString("\n        ") { "<string>$it</string>" }
+            val plist = """
+                <?xml version="1.0" encoding="UTF-8"?>
+                <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+                <plist version="1.0">
+                <dict>
+                    <key>Label</key>
+                    <string>io.github.stream29.kodex.daemon</string>
+                    <key>ProgramArguments</key>
+                    <array>
+                        $argNodes
+                    </array>
+                    <key>RunAtLoad</key>
+                    <true/>
+                    <key>KeepAlive</key>
+                    <true/>
+                    <key>StandardOutPath</key>
+                    <string>${xmlEscape(Path(logsDir, "kodex-daemon.stdout.log").toString())}</string>
+                    <key>StandardErrorPath</key>
+                    <string>${xmlEscape(Path(logsDir, "kodex-daemon.stderr.log").toString())}</string>
+                </dict>
+                </plist>
+            """.trimIndent() + "\n"
+            fileSystem.writeString(plistFile, plist)
+            val uidRes = runner.run(
+                shell,
+                "uid=${'$'}(id -u); launchctl bootout \"gui/${'$'}uid/io.github.stream29.kodex.daemon\" >/dev/null 2>&1 || true; " +
+                    "launchctl bootstrap \"gui/${'$'}uid\" ${posixSingleQuote(plistFile.toString())} && " +
+                    "launchctl kickstart -k \"gui/${'$'}uid/io.github.stream29.kodex.daemon\"",
+            )
+            if (uidRes.exitCode == 0) {
+                output("Installed and started LaunchAgent io.github.stream29.kodex.daemon ($plistFile).", false)
+                return 0
+            }
+            output("Warning: launchctl bootstrap failed (${uidRes.output.trim()}); falling back to background daemon.", true)
+            launchPosixBackgroundDaemon(shell, home, kodexBin, configFlag, fileSystem, runner, output)
+        }
+        OsPlatform.Windows -> {
+            val shell = Shell(ShellType.PowerShell, Path("powershell.exe"))
+            val argsList = buildList {
+                add("daemon")
+                add("run")
+                if (explicitConfigPath) {
+                    add("--config")
+                    add(configPath.toString())
+                }
+            }
+            val psArgs = argsList.joinToString(", ") { psSingleQuote(it) }
+            val exeQuoted = psSingleQuote(kodexBin.toString())
+            val trArgs = argsList.joinToString(" ") { if (' ' in it) "\\\"$it\\\"" else it }
+            val schRes = runner.run(
+                shell,
+                "& schtasks /Create /F /SC ONLOGON /TN KodexDaemon /TR ${psSingleQuote("\"${kodexBin}\" $trArgs")}; " +
+                    "if (${'$'}LASTEXITCODE -eq 0) { & schtasks /Run /TN KodexDaemon }",
+            )
+            if (schRes.exitCode == 0) {
+                output("Installed and started Windows scheduled task KodexDaemon.", false)
+                return 0
+            }
+            val bgRes = runner.run(
+                shell,
+                "Start-Process -FilePath $exeQuoted -ArgumentList @($psArgs) -WindowStyle Hidden",
+            )
+            if (bgRes.exitCode == 0) {
+                output("Started Kodex daemon in background on Windows.", false)
+                0
+            } else {
+                output("Error: failed to start Kodex daemon on Windows (${bgRes.output.trim()}).", true)
+                1
+            }
+        }
+    }
+}
+
+private suspend fun launchPosixBackgroundDaemon(
+    shell: Shell,
+    home: Path,
+    kodexBin: Path,
+    configFlag: String,
+    fileSystem: CoroutineFileSystem,
+    runner: EnrollShellRunner,
+    output: (String, Boolean) -> Unit,
+): Int {
+    val logDir = Path(home, ".kodex", "log")
+    val logFile = Path(logDir, "daemon-service.log")
+    fileSystem.createDirectories(logDir)
+    val cmd = "nohup ${posixSingleQuote(kodexBin.toString())} daemon run$configFlag </dev/null >>${posixSingleQuote(logFile.toString())} 2>&1 & echo ${'$'}!"
+    val res = runner.run(shell, cmd)
+    return if (res.exitCode == 0) {
+        val pid = res.output.trim().lineSequence().lastOrNull().orEmpty()
+        output("Started Kodex daemon in background (pid=${pid.ifEmpty { "unknown" }}, log=$logFile).", false)
+        0
+    } else {
+        output("Error: failed to launch background Kodex daemon (${res.output.trim()}).", true)
+        1
+    }
+}
+
+private fun defaultEnrollShellRunner(): EnrollShellRunner = EnrollShellRunner { shell, command ->
+    coroutineScope {
+        val client = ShellClient()
+        try {
+            val session = client.start(ShellProcessCommand(command = command, workingDirectory = Path("."), shell = shell))
+            val exitCode = withTimeoutOrNull(20.seconds) { session.exitCode.await() }
+            val text = session.stdout.read(offset = 0uL, limit = 64u * 1024u).renderedBytes().decodeToString()
+            EnrollShellOutcome(exitCode = exitCode, output = text)
+        } finally {
+            runCatching { client.close() }
+        }
+    }
+}
+
+private fun posixSingleQuote(value: String): String =
+    "'" + value.replace("'", "'\\''") + "'"
+
+private fun psSingleQuote(value: String): String =
+    "'" + value.replace("'", "''") + "'"
+
+private fun xmlEscape(value: String): String = value
+    .replace("&", "&amp;")
+    .replace("<", "&lt;")
+    .replace(">", "&gt;")
+    .replace("\"", "&quot;")
+    .replace("'", "&apos;")

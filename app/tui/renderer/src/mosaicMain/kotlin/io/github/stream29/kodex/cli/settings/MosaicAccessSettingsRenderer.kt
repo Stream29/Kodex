@@ -22,9 +22,7 @@ internal class MosaicAccessSettingsRenderer(override val fields: SettingsRendere
 
     @Composable
     override fun CopyableText(value: String, copyLabel: String) {
-        UiProse(value.map { if (it.isISOControl()) '�' else it }.joinToString(""))
-        // OSC 52 is sent only in response to a direct user copy action. Never print the text itself.
-        fields.Action(copyLabel, { print(terminalClipboardControlSequence(value)) }, true, false, UiActionRole.Normal)
+        MosaicCopyableText(fields, value, copyLabel)
     }
 
     @Composable
@@ -54,6 +52,13 @@ internal class MosaicAccessSettingsRenderer(override val fields: SettingsRendere
             }
         }
     }
+}
+
+@Composable
+internal fun MosaicCopyableText(fields: SettingsRenderer, value: String, copyLabel: String) {
+    UiProse(value.map { if (it.isISOControl()) '\uFFFD' else it }.joinToString(""))
+    // OSC 52 is sent only in response to a direct user copy action. Never print the text itself.
+    fields.Action(copyLabel, { print(terminalClipboardControlSequence(value)) }, true, false, UiActionRole.Normal)
 }
 
 internal fun maskPassword(value: TextInputValue): TextInputValue = value.copy(text = "*".repeat(value.text.length))
