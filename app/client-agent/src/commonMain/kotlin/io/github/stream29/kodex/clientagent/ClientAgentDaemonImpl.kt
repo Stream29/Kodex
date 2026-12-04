@@ -106,6 +106,7 @@ public actual class ClientAgentDaemon internal constructor(
 
     private var supervisorJob: Job? = null
     private var activeSessionJob: Job? = null
+    private var stdioMcpHost: ClientAgentStdioMcpHost? = null
     private var shuttingDown: Boolean = false
     private var drainReason: String? = null
 
@@ -143,6 +144,8 @@ public actual class ClientAgentDaemon internal constructor(
             activeSessionJob?.cancel(CancellationException("Daemon closed"))
         }
         if (supervisorJob == null || supervisorJob?.isCompleted == true) {
+            stdioMcpHost?.releaseConfigurationNow()
+            stdioMcpHost = null
             if (ownsHttpClient) {
                 runCatching { httpClient.close() }
             }
@@ -219,6 +222,8 @@ public actual class ClientAgentDaemon internal constructor(
             }
         } finally {
             withContext(NonCancellable) {
+                runCatching { stdioMcpHost?.releaseConfigurationAndJoin() }
+                stdioMcpHost = null
                 if (shuttingDown) {
                     runCatching { executor.cleanupDisconnected() }
                     mutableState.value = ClientAgentSessionState.Closed
@@ -277,19 +282,19 @@ public actual class ClientAgentDaemon internal constructor(
             }
 
             activeGeneration = welcome.connectionGeneration
-            mcpHost = defaultExecutor?.openStdioMcpHost(
-                sessionScope = callsScope,
-                environmentId = config.environmentId,
-                generation = welcome.connectionGeneration,
-            ) { push ->
-                try {
-                    sendFrame(push)
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (_: ClosedSendChannelException) {
-                    // The WebSocket receive loop owns teardown.
-                } catch (_: Exception) {
-                    socket.cancel(CancellationException("Could not send stdio MCP state"))
+            mcpHost = defaultExecutor?.let { exec ->
+                (stdioMcpHost ?: exec.createStdioMcpHost(daemonScope, config.environmentId).also { stdioMcpHost = it }).also { host ->
+                    host.attachSession(welcome.connectionGeneration) { push ->
+                        try {
+                            sendFrame(push)
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (_: ClosedSendChannelException) {
+                            // The WebSocket receive loop owns teardown.
+                        } catch (_: Exception) {
+                            socket.cancel(CancellationException("Could not send stdio MCP state"))
+                        }
+                    }
                 }
             }
             // Fresh per-Welcome connection-scoped activeJobs + bounded recentCompletedIds (KX-R1-H7).
@@ -413,7 +418,9 @@ public actual class ClientAgentDaemon internal constructor(
                     Unit
                 } ?: socket.cancel()
                 callsScope.cancelAndJoin()
-                mcpHost?.releaseConfiguration()
+                if (activeGeneration != null) {
+                    mcpHost?.detachSession(activeGeneration)
+                }
                 connectionCalls?.clear()
                 runCatching { executor.cleanupDisconnected() }
             }

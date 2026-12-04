@@ -92,13 +92,11 @@ public actual class DefaultClientAgentExecutor internal constructor(
     public actual override val terminalExitPushes: Flow<EnvironmentControlFrame.TerminalExitedPush> =
         mutableTerminalExitPushes.asSharedFlow()
 
-    internal fun openStdioMcpHost(
-        sessionScope: CoroutineScope,
+    internal fun createStdioMcpHost(
+        daemonScope: CoroutineScope,
         environmentId: EnvironmentId,
-        generation: ConnectionGeneration,
-        sendState: suspend (EnvironmentControlFrame.McpStdioStatePush) -> Unit,
     ): ClientAgentStdioMcpHost =
-        ClientAgentStdioMcpHost(sessionScope, environmentId, generation, pathResolver.effectiveUserHomePhysical(), sendState)
+        ClientAgentStdioMcpHost(daemonScope, environmentId, pathResolver.effectiveUserHomePhysical())
 
     public actual override suspend fun execute(
         callId: ExecutionCallId,

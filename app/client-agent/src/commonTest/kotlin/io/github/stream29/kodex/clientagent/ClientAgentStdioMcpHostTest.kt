@@ -7,12 +7,14 @@ import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentOperation
 import io.github.stream29.kodex.env.protocol.EnvironmentOperationResult
 import io.github.stream29.kodex.env.protocol.ExecutionCallId
+import io.github.stream29.kodex.env.protocol.HandshakeErrorCode
 import io.github.stream29.kodex.env.protocol.OsPlatform
 import io.github.stream29.kodex.env.protocol.StdioMcpSpec
 import io.github.stream29.kodex.mcp.contract.McpClientState
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSystem
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import kotlinx.io.files.Path
@@ -83,12 +85,13 @@ class ClientAgentStdioMcpHostTest {
     }
 
     @Test
-    fun cancelCallReachesTheMcpPeerAndSessionExitReapsProcesses(): Unit = runBlocking {
+    fun cancelCallReachesTheMcpPeerAndServersPersistAcrossReconnectsUntilShutdown(): Unit = runBlocking {
         if (currentOsPlatform() != OsPlatform.Linux) return@runBlocking
         withFixture {
             val first = backend.awaitConnection(env)
-            sync(first.generation, 20, mapOf("echo" to spec("first"), "slow" to spec("nonhealthy", mode = "hung")))
-            healthy(first.generation, 20)
+            val originalSpecs = mapOf("echo" to spec("first"), "slow" to spec("nonhealthy", mode = "hung"))
+            sync(first.generation, 20, originalSpecs)
+            val firstHealthy = healthy(first.generation, 20)
             val firstPid = marker("pid.first")
             val slowPid = marker("pid.nonhealthy")
             val connecting = assertIs<EnvironmentCallOutcome.ToolError>(
@@ -105,37 +108,73 @@ class ClientAgentStdioMcpHostTest {
             assertIs<EnvironmentCallOutcome.Succeeded>(dispatch("after-cancel", toolCall()))
 
             // Disconnect with another request still running and with another server still initializing.
+            // The in-flight call must cancel without killing hosted stdio MCP servers.
             SystemCoroutineFileSystem.delete(Path(root, "blocked.first"))
+            SystemCoroutineFileSystem.delete(Path(root, "cancelled.first"))
             backend.dispatch(env, ExecutionCallId("disconnect"), toolCall("block"))
-            marker("blocked.first")
+            val disconnectReqId = marker("blocked.first")
             backend.forceDropConnection(env)
             val second = backend.awaitConnection(env, ConnectionGeneration(2))
-            assertGone(firstPid)
-            assertGone(slowPid)
+            assertEquals(disconnectReqId, marker("cancelled.first"))
+            assertAlive(firstPid)
+            assertAlive(slowPid)
             assertIs<EnvironmentCallOutcome.ToolError>(dispatch("no-replay", toolCall()))
-            sync(second.generation, 1, mapOf("echo" to spec("second")))
-            healthy(second.generation, 1)
-            val secondPid = marker("pid.second")
+            sync(second.generation, 1, originalSpecs)
+            val secondHealthy = healthy(second.generation, 1)
+            assertEquals(firstHealthy.servers.getValue("echo").catalogGeneration, secondHealthy.servers.getValue("echo").catalogGeneration)
+            assertEquals(firstPid, marker("pid.first"))
+            assertIs<EnvironmentCallOutcome.Succeeded>(dispatch("reused-after-drop", toolCall()))
 
+            // AgentDraining reconnect also preserves the hosted server, whereas spec changes replace it.
             backend.sendFrame(env, EnvironmentControlFrame.AgentDraining(first.generation))
             assertIs<EnvironmentCallOutcome.Succeeded>(dispatch("stale-drain", toolCall()))
             backend.sendFrame(env, EnvironmentControlFrame.AgentDraining(second.generation))
             val third = backend.awaitConnection(env, ConnectionGeneration(3))
-            assertGone(secondPid)
+            assertAlive(firstPid)
+            assertAlive(slowPid)
 
-            sync(third.generation, 1, mapOf("echo" to spec("third")))
-            healthy(third.generation, 1)
-            val thirdPid = marker("pid.third")
+            sync(third.generation, 1, mapOf("echo" to spec("replaced")))
+            val replacedHealthy = healthy(third.generation, 1, afterCatalog = secondHealthy.servers.getValue("echo").catalogGeneration)
+            assertTrue(replacedHealthy.servers.getValue("echo").catalogGeneration > secondHealthy.servers.getValue("echo").catalogGeneration)
+            assertGone(firstPid)
+            assertGone(slowPid)
+            val replacedPid = marker("pid.replaced")
+            assertIs<EnvironmentCallOutcome.Succeeded>(dispatch("after-replace", toolCall()))
+
             daemon.shutdown("mcp shutdown test")
             assertEquals(third.generation, backend.awaitDraining(env).generation)
-            assertGone(thirdPid)
+            assertGone(replacedPid)
+        }
+    }
+
+    @Test
+    fun terminalHandshakeRejectionReapsPersistedStdioServers(): Unit = runBlocking {
+        if (currentOsPlatform() != OsPlatform.Linux) return@runBlocking
+        var rejectNext = false
+        withFixture(handshakeDecider = { _, _ -> if (rejectNext) HandshakeErrorCode.ENVIRONMENT_REVOKED else null }) {
+            val first = backend.awaitConnection(env)
+            sync(first.generation, 1, mapOf("echo" to spec("terminal")))
+            healthy(first.generation, 1)
+            val pid = marker("pid.terminal")
+            assertAlive(pid)
+
+            rejectNext = true
+            backend.forceDropConnection(env)
+            val state = withTimeout(5_000L) {
+                daemon.state.first { it is ClientAgentSessionState.Rejected }
+            }
+            assertEquals(HandshakeErrorCode.ENVIRONMENT_REVOKED, assertIs<ClientAgentSessionState.Rejected>(state).code)
+            assertGone(pid)
         }
     }
 }
 
-private suspend fun CoroutineScope.withFixture(block: suspend McpFixture.() -> Unit) {
+private suspend fun CoroutineScope.withFixture(
+    handshakeDecider: (String?, EnvironmentControlFrame.AgentHello) -> HandshakeErrorCode? = { _, _ -> null },
+    block: suspend McpFixture.() -> Unit,
+) {
     val root = createTempTestDirectory("agent-stdio-mcp")
-    val backend = MockBackendWsServer()
+    val backend = MockBackendWsServer(handshakeDecider = handshakeDecider)
     try {
         val home = Path(root, "home")
         SystemCoroutineFileSystem.createDirectories(Path(home, "child with space"))
@@ -215,6 +254,11 @@ private class McpFixture(
             if (value.isEmpty()) delay(10)
         }
         value
+    }
+
+    suspend fun assertAlive(pid: String) {
+        assertTrue(pid.toInt() > 0)
+        assertTrue(SystemCoroutineFileSystem.exists(Path("/proc", pid)))
     }
 
     // Assert the actual direct child exited and was reaped, not only that a state frame was sent.

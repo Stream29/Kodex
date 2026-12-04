@@ -16,6 +16,7 @@ import io.github.stream29.kodex.mcp.impl.McpServiceImpl
 import io.github.stream29.kodex.utils.coroutines.supervisorChildScope
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
@@ -30,40 +31,66 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.io.files.Path
 
-/** Lives only within one welcomed WebSocket session. No configuration store or OAuth is supplied. */
+/** Persists hosted stdio MCP servers across WebSocket reconnects for the daemon's lifetime. */
 internal class ClientAgentStdioMcpHost(
-    private val sessionScope: CoroutineScope,
+    daemonScope: CoroutineScope,
     private val environmentId: EnvironmentId,
-    private val generation: ConnectionGeneration,
     private val userHome: Path?,
-    sendState: suspend (EnvironmentControlFrame.McpStdioStatePush) -> Unit,
 ) {
+    private val hostScope = daemonScope.supervisorChildScope()
+    private val activeSession = MutableStateFlow<SessionBinding?>(null)
     private val applied = MutableStateFlow<AppliedConfig?>(null)
     private val changes = Channel<Unit>(Channel.CONFLATED)
     private val catalogSequence = MutableStateFlow(0L)
+    private var nextSyncNonce: Long = 0L
 
     init {
-        sessionScope.launch {
+        hostScope.launch {
+            var lastSentSyncNonce = -1L
             var lastPush: EnvironmentControlFrame.McpStdioStatePush? = null
             for (ignored in changes) {
+                val session = activeSession.value ?: continue
                 val config = applied.value ?: continue
+                if (config.generation != session.generation) continue
                 val push = EnvironmentControlFrame.McpStdioStatePush(
-                    generation = generation,
+                    generation = config.generation,
                     revision = config.revision,
                     servers = config.servers.mapValues { (_, server) -> server.state.value },
                 )
-                if (push != lastPush && applied.value === config) {
-                    sendState(push)
+                if ((lastSentSyncNonce != config.syncNonce || push != lastPush) &&
+                    activeSession.value === session &&
+                    applied.value === config
+                ) {
+                    session.sendState(push)
+                    lastSentSyncNonce = config.syncNonce
                     lastPush = push
                 }
             }
         }
     }
 
-    /** Called by the session's single frame reader, never by jobs handling concurrent dispatches. */
+    /** Binds the currently welcomed WebSocket session to receive state pushes. */
+    fun attachSession(
+        generation: ConnectionGeneration,
+        sendState: suspend (EnvironmentControlFrame.McpStdioStatePush) -> Unit,
+    ) {
+        activeSession.value = SessionBinding(generation, sendState)
+    }
+
+    /** Detaches a closing WebSocket session without stopping already-hosted stdio servers. */
+    fun detachSession(generation: ConnectionGeneration) {
+        val current = activeSession.value ?: return
+        if (current.generation == generation) {
+            activeSession.value = null
+        }
+    }
+
+    /** Called by the active session's single frame reader, never by jobs handling concurrent dispatches. */
     fun apply(frame: EnvironmentControlFrame.McpStdioConfigSync) {
+        val session = activeSession.value ?: return
         val previous = applied.value
-        if (frame.generation != generation || (previous != null && frame.revision < previous.revision)) return
+        if (frame.generation != session.generation) return
+        if (previous != null && previous.generation == frame.generation && frame.revision < previous.revision) return
 
         val previousServers = previous?.servers.orEmpty()
         for ((name, server) in previousServers) {
@@ -72,19 +99,34 @@ internal class ClientAgentStdioMcpHost(
         val servers = frame.servers.mapValues { (name, spec) ->
             previousServers[name]?.takeIf { it.spec == spec } ?: HostedServer(name, spec)
         }
-        applied.value = AppliedConfig(frame.revision, servers)
+        applied.value = AppliedConfig(frame.generation, frame.revision, ++nextSyncNonce, servers)
         changes.trySend(Unit)
     }
 
-    /** Called after the session's child jobs (including all service/process owners) have stopped. */
-    fun releaseConfiguration() {
+    /** Releases all hosted stdio servers immediately without awaiting subprocess shutdown. */
+    fun releaseConfigurationNow() {
+        activeSession.value = null
         applied.value = null
         changes.close()
+        hostScope.cancel()
+    }
+
+    /** Stops and joins all hosted stdio servers when the daemon shuts down or hits terminal rejection. */
+    suspend fun releaseConfigurationAndJoin() {
+        withContext(NonCancellable) {
+            releaseConfigurationNow()
+            hostScope.coroutineContext[Job]?.join()
+        }
     }
 
     suspend fun <T> withClient(name: String, block: suspend (McpClient) -> T): T {
-        val server = applied.value?.servers?.get(name)
-            ?: throw IllegalArgumentException("Stdio MCP server '$name' is not configured in this session.")
+        val session = activeSession.value
+        val config = applied.value
+        val server = if (session != null && config != null && config.generation == session.generation) {
+            config.servers[name]
+        } else {
+            null
+        } ?: throw IllegalArgumentException("Stdio MCP server '$name' is not configured in this session.")
 
         // The request belongs to both lifetimes: CancelCall cancels/joins it below, and replacing
         // or disconnecting the server cancels it through the server scope before transport cleanup.
@@ -104,12 +146,22 @@ internal class ClientAgentStdioMcpHost(
         }
     }
 
-    private data class AppliedConfig(val revision: Long, val servers: Map<String, HostedServer>)
+    private class SessionBinding(
+        val generation: ConnectionGeneration,
+        val sendState: suspend (EnvironmentControlFrame.McpStdioStatePush) -> Unit,
+    )
+
+    private class AppliedConfig(
+        val generation: ConnectionGeneration,
+        val revision: Long,
+        val syncNonce: Long,
+        val servers: Map<String, HostedServer>,
+    )
 
     private inner class HostedServer(name: String, val spec: StdioMcpSpec) {
         // Independent, immutable-identity service slots prevent slow initialization from
         // blocking other servers and prevent older clients from being reported under a replacement.
-        val scope = sessionScope.supervisorChildScope()
+        val scope = hostScope.supervisorChildScope()
         val state = MutableStateFlow(RemoteStdioMcpState(McpClientState.Connecting, 0, emptyList()))
         val service = MutableStateFlow<McpService?>(null)
 
