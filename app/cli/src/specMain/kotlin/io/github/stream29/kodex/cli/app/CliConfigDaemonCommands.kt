@@ -94,7 +94,7 @@ public class ConfigLoginCommand : ConfigLeafCommand(
 
     public val noVerify: Boolean by option(
         "--no-verify",
-        help = "Skip live /rpc/v1 authentication verification before saving.",
+        help = "Skip live authentication verification before saving.",
     ).flag(default = false)
 
     override fun validate(): Unit = login.validateWithToken(token)

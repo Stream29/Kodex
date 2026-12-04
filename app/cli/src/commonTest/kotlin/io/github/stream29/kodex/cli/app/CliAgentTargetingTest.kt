@@ -52,7 +52,7 @@ val cliAgentTargetingTest by testSuite(compartment = { TestCompartment.RealTime 
                 val parentTail = backend.runtime.getLatestIndex(parent.rootAgentId)
 
                 withInMemoryRpc(backend::register) { raw ->
-                    val services = RpcServices(RestoringRpcClient(raw))
+                    val services = RpcServices(RestoringRpcClient(raw)).asFrontendBusiness()
                     suspend fun issue(operation: String, id: AgentId, vararg arguments: String, expectedExit: Int = 0): CliOperationEnvelope {
                         val lines = mutableListOf<String>()
                         val exit = dispatchCli(listOf("agent", operation, "--agent", id.toString()) + arguments,

@@ -1,0 +1,249 @@
+package io.github.stream29.kodex.cli.app
+
+import io.github.stream29.kodex.agentcontext.contract.ContextPathEvaluation
+import io.github.stream29.kodex.agentschedule.contract.ScheduleRecord
+import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
+import io.github.stream29.kodex.app.sessioncatalog.contract.SessionCatalogEntry
+import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupPage
+import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupSummary
+import io.github.stream29.kodex.app.settings.contract.SettingsAccountUsageState
+import io.github.stream29.kodex.app.settings.contract.SettingsAuthenticationState
+import io.github.stream29.kodex.backend.http.BusinessCallException
+import io.github.stream29.kodex.backend.http.BusinessCallFailure
+import io.github.stream29.kodex.backend.http.BusinessEffect
+import io.github.stream29.kodex.backend.http.BusinessError
+import io.github.stream29.kodex.backend.http.BusinessErrorCode
+import io.github.stream29.kodex.cli.rpc.RpcServices
+import io.github.stream29.kodex.cli.settings.KodexAuthSource
+import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
+import io.github.stream29.kodex.env.protocol.EnvironmentId
+import io.github.stream29.kodex.mcp.contract.McpCatalogTool
+import io.github.stream29.kodex.mcp.contract.McpManagedServerState
+import io.github.stream29.kodex.openai.CallToolResult
+import io.github.stream29.kodex.openai.ContentItem
+import io.github.stream29.kodex.openai.ModelInfo
+import io.github.stream29.kodex.openai.SearchCommands
+import io.github.stream29.kodex.openai.SearchResponse
+import io.github.stream29.kodex.openai.accountusage.CodexRateLimitResetOutcome
+import io.github.stream29.kodex.rpc.contract.AgentRuntimeRpc
+import io.github.stream29.kodex.rpc.contract.GlobalRpc
+import io.github.stream29.kodex.rpc.contract.http.AgentBusiness
+import io.github.stream29.kodex.rpc.contract.http.FrontendBusiness
+import io.github.stream29.kodex.rpc.contract.http.GlobalBusiness
+import io.github.stream29.kodex.rpc.models.*
+import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
+import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
+import io.github.stream29.kodex.utils.rpcexception.AgentCompleted
+import io.github.stream29.kodex.utils.rpcexception.AgentNotActive
+import io.github.stream29.kodex.utils.rpcexception.AgentNotFound
+import io.github.stream29.kodex.utils.rpcexception.AskAnswerRejected
+import io.github.stream29.kodex.utils.rpcexception.BackendLocalCredentialRequired
+import io.github.stream29.kodex.utils.rpcexception.CacheNonceMismatch
+import io.github.stream29.kodex.utils.rpcexception.SessionHasRunningSubagents
+import io.github.stream29.kodex.utils.rpcexception.SessionNotActive
+import io.github.stream29.kodex.utils.rpcexception.SessionNotFound
+import io.github.stream29.kodex.utils.rpcexception.ShellSessionNotRegistered
+import io.github.stream29.kodex.utils.rpcexception.SubagentCompletionNoticeFailed
+import io.github.stream29.kodex.utils.shellclient.StdoutSlice
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.catch
+import kotlinx.serialization.json.JsonObject
+
+internal fun RpcServices.asFrontendBusiness(): FrontendBusiness {
+    val services = this
+    return object : FrontendBusiness {
+        override val global: GlobalBusiness = services.global.asGlobalBusiness()
+        override val agent: AgentBusiness = services.runtime.asAgentBusiness()
+    }
+}
+
+private fun GlobalRpc.asGlobalBusiness(): GlobalBusiness {
+    val rpc = this
+    return object : GlobalBusiness {
+        override suspend fun listDeviceTokens(): List<AccessDeviceToken> = mapLegacy { rpc.listDeviceTokens() }
+        override suspend fun createDeviceToken(request: CreateAccessDeviceToken): IssuedAccessDeviceToken = mapLegacy { rpc.createDeviceToken(request) }
+        override suspend fun revokeDeviceToken(id: String): Boolean = mapLegacy { rpc.revokeDeviceToken(id) }
+        override suspend fun listPasskeys(): List<AccessPasskey> = mapLegacy { rpc.listPasskeys() }
+        override suspend fun deletePasskey(id: String): Boolean = mapLegacy { rpc.deletePasskey(id) }
+        override suspend fun changeAccessPassword(request: ChangeAccessPassword): AccessPasswordChangeResult = mapLegacy { rpc.changeAccessPassword(request) }
+        override suspend fun logoutAllBrowserSessions(): Unit = mapLegacy { rpc.logoutAllBrowserSessions() }
+        override suspend fun validateDirectory(query: DirectoryQuery): DirectoryValidationResult = mapLegacy { rpc.validateDirectory(query) }
+        override suspend fun listDirectories(query: DirectoryQuery): DirectoryListResult = mapLegacy { rpc.listDirectories(query) }
+        override suspend fun evaluateContextPaths(query: ContextPathQuery): ContextPathEvaluation = mapLegacy { rpc.evaluateContextPaths(query) }
+        override suspend fun getFrontendSettings(): CliFrontendSettings = mapLegacy { rpc.getFrontendSettings() }
+        override fun getFrontendSettingsFlow(): Flow<CliFrontendSettings> = rpc.getFrontendSettingsFlow().mapLegacyFlow()
+        override suspend fun compareAndSetFrontendSettings(expect: CliFrontendSettings, update: CliFrontendSettings): Boolean =
+            mapLegacy { rpc.compareAndSetFrontendSettings(expect, update) }
+        override suspend fun getSettings(): BackendSettings = mapLegacy { rpc.getSettings() }
+        override fun getSettingsFlow(): Flow<BackendSettings> = rpc.getSettingsFlow().mapLegacyFlow()
+        override suspend fun compareAndSetSettings(expect: BackendSettings, update: BackendSettings): Boolean =
+            mapLegacy { rpc.compareAndSetSettings(expect, update) }
+        override suspend fun getModels(): List<ModelInfo> = mapLegacy { rpc.getModels() }
+        override fun getModelsFlow(): Flow<List<ModelInfo>> = rpc.getModelsFlow().mapLegacyFlow()
+        override suspend fun getAuthentication(): SettingsAuthenticationState = mapLegacy { rpc.getAuthentication() }
+        override fun getAuthenticationFlow(): Flow<SettingsAuthenticationState> = rpc.getAuthenticationFlow().mapLegacyFlow()
+        override suspend fun getAccountUsage(): SettingsAccountUsageState = mapLegacy { rpc.getAccountUsage() }
+        override fun getAccountUsageFlow(): Flow<SettingsAccountUsageState> = rpc.getAccountUsageFlow().mapLegacyFlow()
+        override suspend fun refreshAccountUsage(): Unit = mapLegacy { rpc.refreshAccountUsage() }
+        override suspend fun consumeUsageReset(creditId: String): CodexRateLimitResetOutcome = mapLegacy { rpc.consumeUsageReset(creditId) }
+        override suspend fun startOAuthAttempt(target: OAuthTarget): OAuthAttemptStarted =
+            error("OAuth attempts are not supported by legacy RpcServices test adapter.")
+        override suspend fun getOAuthAttempt(ref: AttemptRef): OAuthAttemptState =
+            error("OAuth attempts are not supported by legacy RpcServices test adapter.")
+        override fun observeOAuthAttempt(ref: AttemptRef): Flow<OAuthAttemptState> =
+            error("OAuth attempts are not supported by legacy RpcServices test adapter.")
+        override suspend fun releasePendingOAuthAttempt(ref: AttemptRef): Unit =
+            error("OAuth attempts are not supported by legacy RpcServices test adapter.")
+        override suspend fun cancelOAuthAttempt(ref: AttemptRef): Unit =
+            error("OAuth attempts are not supported by legacy RpcServices test adapter.")
+        override suspend fun reportFrontendError(message: String?): FrontendErrorAdmission = mapLegacy { rpc.reportFrontendError(message) }
+        override suspend fun removeAuthentication(source: KodexAuthSource): Unit = mapLegacy { rpc.removeAuthentication(source) }
+        override suspend fun getMcpServers(): List<McpManagedServerState> = mapLegacy { rpc.getMcpServers() }
+        override fun getMcpServersFlow(): Flow<List<McpManagedServerState>> = rpc.getMcpServersFlow().mapLegacyFlow()
+        override suspend fun setMcpServerEnabled(serverName: String, enabled: Boolean): McpManagedServerState =
+            mapLegacy { rpc.setMcpServerEnabled(serverName, enabled) }
+        override suspend fun reconnectMcpServer(serverName: String): Unit = mapLegacy { rpc.reconnectMcpServer(serverName) }
+        override suspend fun logoutMcpServer(serverName: String): Unit = mapLegacy { rpc.logoutMcpServer(serverName) }
+        override suspend fun getSessionCatalog(includeArchived: Boolean): List<SessionCatalogEntry> =
+            mapLegacy { rpc.getSessionCatalog(includeArchived) }
+        override suspend fun getEnvironments(): List<EnvironmentDescriptor> = mapLegacy { rpc.getEnvironments() }
+        override fun getEnvironmentsFlow(): Flow<List<EnvironmentDescriptor>> = rpc.getEnvironmentsFlow().mapLegacyFlow()
+        override suspend fun revokeEnvironment(environmentId: EnvironmentId): Boolean = mapLegacy { rpc.revokeEnvironment(environmentId) }
+        override suspend fun getSessionEnvironmentId(rootAgentId: AgentId): String = mapLegacy { rpc.getSessionEnvironmentId(rootAgentId) }
+        override fun getSessionGroupsNonceFlow(): Flow<Long> = rpc.getSessionGroupsNonceFlow().mapLegacyFlow()
+        override suspend fun listSessionGroups(): List<SessionGroupSummary> = mapLegacy { rpc.listSessionGroups() }
+        override fun getSessionGroupNonceFlow(cwd: String?, environmentId: String): Flow<Long> =
+            rpc.getSessionGroupNonceFlow(cwd, environmentId).mapLegacyFlow()
+        override suspend fun listSessionsInGroup(cwd: String?, includeArchived: Boolean, limit: Int?, environmentId: String): SessionGroupPage =
+            mapLegacy { rpc.listSessionsInGroup(cwd, includeArchived, limit, environmentId) }
+        override suspend fun isRootAgent(agentId: AgentId): Boolean = mapLegacy { rpc.isRootAgent(agentId) }
+        override suspend fun createSession(cwd: String, environmentId: String): AgentId = mapLegacy { rpc.createSession(cwd, environmentId) }
+        override suspend fun spawnSession(request: SessionSpawnRequest): SessionSpawnResult = mapLegacy { rpc.spawnSession(request) }
+        override suspend fun queryAgentSql(sql: String): AgentSqlQueryResult = mapLegacy { rpc.queryAgentSql(sql) }
+        override suspend fun getAgentSqlSchema(): AgentSqlSchemaResult = mapLegacy { rpc.getAgentSqlSchema() }
+        override suspend fun createSchedule(agentId: AgentId, trigger: ScheduleTriggerSpec, description: String): ScheduleRecord =
+            mapLegacy { rpc.createSchedule(agentId, trigger, description) }
+        override suspend fun listSchedules(agentId: AgentId): List<ScheduleRecord> = mapLegacy { rpc.listSchedules(agentId) }
+        override suspend fun deleteSchedule(scheduleId: Long): Boolean = mapLegacy { rpc.deleteSchedule(scheduleId) }
+        override suspend fun listMcpTools(): List<McpCatalogTool> = mapLegacy { rpc.listMcpTools() }
+        override suspend fun callMcpTool(serverName: String, toolName: String, arguments: JsonObject): CallToolResult =
+            mapLegacy { rpc.callMcpTool(serverName, toolName, arguments) }
+        override suspend fun archiveSession(rootAgentId: AgentId): Unit = mapLegacy { rpc.archiveSession(rootAgentId) }
+        override suspend fun unarchiveSession(rootAgentId: AgentId): Unit = mapLegacy { rpc.unarchiveSession(rootAgentId) }
+        override suspend fun forkAgent(agentId: AgentId): AgentId = mapLegacy { rpc.forkAgent(agentId) }
+        override suspend fun forkAgentHistory(agentId: AgentId, untilExclusive: Int, expectedCacheNonce: Long): AgentId =
+            mapLegacy { rpc.forkAgentHistory(agentId, untilExclusive, expectedCacheNonce) }
+        override suspend fun deleteSession(rootAgentId: AgentId): Boolean = mapLegacy { rpc.deleteSession(rootAgentId) }
+    }
+}
+
+private fun AgentRuntimeRpc.asAgentBusiness(): AgentBusiness {
+    val rpc = this
+    return object : AgentBusiness {
+        override suspend fun spawnSubagent(request: SubagentSpawnRequest): SubagentSpawnResult = mapLegacy { rpc.spawnSubagent(request) }
+        override suspend fun completeAgent(agentId: AgentId, expectedInvocationId: String?): Unit =
+            mapLegacy { rpc.completeAgent(agentId, expectedInvocationId) }
+        override suspend fun keepAgentAlive(agentId: AgentId): Unit = mapLegacy { rpc.keepAgentAlive(agentId) }
+        override suspend fun getCacheNonce(agentId: AgentId): Long = mapLegacy { rpc.getCacheNonce(agentId) }
+        override fun getCacheNonceFlow(agentId: AgentId): Flow<Long> = rpc.getCacheNonceFlow(agentId).mapLegacyFlow()
+        override suspend fun getLatestIndex(agentId: AgentId): Int = mapLegacy { rpc.getLatestIndex(agentId) }
+        override fun getLatestIndexFlow(agentId: AgentId): Flow<Int> = rpc.getLatestIndexFlow(agentId).mapLegacyFlow()
+        override suspend fun countCommitsIn(
+            agentId: AgentId,
+            cacheNonce: Long,
+            fromInclusive: Int,
+            toInclusive: Int,
+            types: Set<AgentCommitType>,
+        ): Int = mapLegacy { rpc.countCommitsIn(agentId, cacheNonce, fromInclusive, toInclusive, types) }
+        override suspend fun getFirstCommitsIn(
+            agentId: AgentId,
+            cacheNonce: Long,
+            fromInclusive: Int,
+            toInclusive: Int,
+            types: Set<AgentCommitType>,
+            limit: Int,
+        ): List<IndexedAgentCommit> = mapLegacy { rpc.getFirstCommitsIn(agentId, cacheNonce, fromInclusive, toInclusive, types, limit) }
+        override suspend fun getLastCommitsIn(
+            agentId: AgentId,
+            cacheNonce: Long,
+            fromInclusive: Int,
+            toInclusive: Int,
+            types: Set<AgentCommitType>,
+            limit: Int,
+        ): List<IndexedAgentCommit> = mapLegacy { rpc.getLastCommitsIn(agentId, cacheNonce, fromInclusive, toInclusive, types, limit) }
+        override suspend fun compareAndSetSettings(agentId: AgentId, expect: KodexAgentSettings, update: KodexAgentSettings): Boolean =
+            mapLegacy { rpc.compareAndSetSettings(agentId, expect, update) }
+        override suspend fun getState(agentId: AgentId): AgentStateSnapshot =
+            error("AgentStateSnapshot is not supported by legacy RpcServices test adapter.")
+        override fun getStateFlow(agentId: AgentId): Flow<AgentStateSnapshot> =
+            error("AgentStateSnapshot flow is not supported by legacy RpcServices test adapter.")
+        override fun followText(agentId: AgentId, nonce: Long, textKey: TextKey, offset: UInt): Flow<String> =
+            error("followText is not supported by legacy RpcServices test adapter.")
+        override suspend fun submit(agentId: AgentId, content: List<ContentItem>, expectedInvocationId: String?): Unit =
+            mapLegacy { rpc.submit(agentId, content, expectedInvocationId) }
+        override suspend fun submitAskUserAnswer(agentId: AgentId, askId: AskId, response: RequestUserInputResponse): Unit =
+            mapLegacy { rpc.submitAskUserAnswer(agentId, askId, response) }
+        override suspend fun getPendingSteer(agentId: AgentId): List<AgentCommit.Steerable> = mapLegacy { rpc.getPendingSteer(agentId) }
+        override fun getPendingSteerFlow(agentId: AgentId): Flow<List<AgentCommit.Steerable>> = rpc.getPendingSteerFlow(agentId).mapLegacyFlow()
+        override suspend fun createAskUser(agentId: AgentId, arguments: RequestUserInputArgs): AskUserEntry =
+            mapLegacy { rpc.createAskUser(agentId, arguments) }
+        override suspend fun runWebSearch(agentId: AgentId, commands: SearchCommands): SearchResponse =
+            mapLegacy { rpc.runWebSearch(agentId, commands) }
+        override suspend fun generateImage(agentId: AgentId, arguments: ImageGenToolArguments): GeneratedImagePayload =
+            mapLegacy { rpc.generateImage(agentId, arguments) }
+        override suspend fun resume(agentId: AgentId): Unit = mapLegacy { rpc.resume(agentId) }
+        override suspend fun requestResume(agentId: AgentId): Boolean = mapLegacy { rpc.requestResume(agentId) }
+        override suspend fun forcedCompact(agentId: AgentId): Int = mapLegacy { rpc.forcedCompact(agentId) }
+        override suspend fun clearPending(agentId: AgentId): Int = mapLegacy { rpc.clearPending(agentId) }
+        override suspend fun revertHistory(agentId: AgentId, untilExclusive: Int, expectedCacheNonce: Long): Unit =
+            mapLegacy { rpc.revertHistory(agentId, untilExclusive, expectedCacheNonce) }
+        override suspend fun getShellSessions(agentId: AgentId): Map<Int, ShellSessionState> = mapLegacy { rpc.getShellSessions(agentId) }
+        override fun getShellSessionsFlow(agentId: AgentId): Flow<Map<Int, ShellSessionState>> = rpc.getShellSessionsFlow(agentId).mapLegacyFlow()
+        override suspend fun readShellSessionOutput(
+            agentId: AgentId,
+            shellSessionId: Int,
+            offset: ULong,
+            limit: UInt,
+            expectedRegistrationNonce: String?,
+        ): StdoutSlice = mapLegacy { rpc.readShellSessionOutput(agentId, shellSessionId, offset, limit, expectedRegistrationNonce) }
+        override suspend fun writeShellSessionStdin(agentId: AgentId, shellSessionId: Int, chars: String, closeInput: Boolean): Unit =
+            mapLegacy { rpc.writeShellSessionStdin(agentId, shellSessionId, chars, closeInput) }
+        override suspend fun closeShellSession(agentId: AgentId, shellSessionId: Int, expectedRegistrationNonce: String?): Unit =
+            mapLegacy { rpc.closeShellSession(agentId, shellSessionId, expectedRegistrationNonce) }
+        override suspend fun getRunningTurn(agentId: AgentId): Boolean = mapLegacy { rpc.getRunningTurn(agentId) }
+        override fun getRunningTurnFlow(agentId: AgentId): Flow<Boolean> = rpc.getRunningTurnFlow(agentId).mapLegacyFlow()
+        override suspend fun cancelRunningTurn(agentId: AgentId): Unit = mapLegacy { rpc.cancelRunningTurn(agentId) }
+    }
+}
+
+private suspend inline fun <T> mapLegacy(block: () -> T): T = try {
+    block()
+} catch (failure: Throwable) {
+    throw failure.toTestBusinessCallExceptionOrSelf()
+}
+
+private fun <T> Flow<T>.mapLegacyFlow(): Flow<T> = catch { throw it.toTestBusinessCallExceptionOrSelf() }
+
+private fun Throwable.toTestBusinessCallExceptionOrSelf(): Throwable {
+    val (code, effect) = when (this) {
+        is AgentNotFound -> BusinessErrorCode.AGENT_NOT_FOUND to BusinessEffect.NotApplied
+        is AgentNotActive, is SessionNotActive -> BusinessErrorCode.AGENT_NOT_ACTIVE to BusinessEffect.NotApplied
+        is SessionNotFound -> BusinessErrorCode.SESSION_NOT_FOUND to BusinessEffect.NotApplied
+        is AgentCompleted -> BusinessErrorCode.AGENT_COMPLETED to BusinessEffect.NotApplied
+        is SessionHasRunningSubagents -> BusinessErrorCode.SESSION_HAS_RUNNING_SUBAGENTS to BusinessEffect.NotApplied
+        is AskAnswerRejected -> (if (alreadyAnswered) BusinessErrorCode.ASK_ALREADY_ANSWERED else BusinessErrorCode.ASK_NOT_FOUND) to BusinessEffect.NotApplied
+        is CacheNonceMismatch -> BusinessErrorCode.CACHE_NONCE_MISMATCH to BusinessEffect.NotApplied
+        is ShellSessionNotRegistered -> BusinessErrorCode.SHELL_NOT_REGISTERED to BusinessEffect.NotApplied
+        is SubagentCompletionNoticeFailed -> BusinessErrorCode.SUBAGENT_NOTICE_FAILED to BusinessEffect.Partial
+        is BackendLocalCredentialRequired -> BusinessErrorCode.SQL_REQUIRES_OPERATOR_BEARER to BusinessEffect.NotApplied
+        else -> return this
+    }
+    return BusinessCallException(BusinessCallFailure.Reported(BusinessError(code, "test-request-id", effect)))
+}

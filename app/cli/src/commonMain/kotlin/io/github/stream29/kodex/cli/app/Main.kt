@@ -52,8 +52,9 @@ private suspend fun runLeafCommand(
                 if (SystemCoroutineFileSystem.exists(home)) {
                     initializeTuiLogging(resolveCliLoggingHome(home)) { it == processId() }
                 }
-                withCloudRpcClient(config.backendUrl, config.token) { connection ->
-                    withFrontendApplication(connection, backendUrl = config.backendUrl) { application ->
+                preflightCloudBackendSession(config.backendUrl, config.token)
+                withCloudNativeBusinessClient(config.backendUrl, config.token) { http ->
+                    withFrontendApplication(httpFrontendServices(http), backendUrl = config.backendUrl) { application ->
                         runTuiApplication(application)
                     }
                 }

@@ -10,7 +10,6 @@ import org.jetbrains.kotlin.gradle.plugin.mpp.KotlinNativeTarget
 plugins {
     id("kodex.spec-api-module")
     id("kodex.kmp-spec-impl")
-    id("kodex.krpc-utils-patch")
     id("kodex.kmp-cli-executable")
     alias(libs.plugins.kotlin.serialization)
     id("kodex.kmp-tests")
@@ -93,6 +92,7 @@ kotlin {
         named("specMain").dependencies {
             api(libs.clikt.core)
             api(project(":app-rpc-protocol"))
+            api(project(":env-workspace"))
             api(project(":mcp-contract"))
             api(project(":openai-models"))
             api(project(":tool-request-user-input"))
@@ -105,8 +105,6 @@ kotlin {
             implementation(libs.kotlinx.coroutines.core)
             implementation(libs.kotlinx.datetime)
             implementation(libs.kotlinx.io.core)
-            implementation(libs.kotlinx.rpc.krpc.client)
-            implementation(libs.kotlinx.rpc.krpc.serialization.json)
             implementation(libs.kotlinx.serialization.json)
             implementation(libs.ktor.client.core)
             implementation(libs.ktor.client.websockets)
@@ -119,7 +117,6 @@ kotlin {
             implementation(project(":rpc-client"))
             implementation(project(":rpc-connection"))
             implementation(project(":rpc-models"))
-            implementation(project(":rpc-websocket"))
             implementation(project(":tool-unified-exec-contract"))
             implementation(project(":utils-external-url"))
             implementation(project(":utils-kauri"))

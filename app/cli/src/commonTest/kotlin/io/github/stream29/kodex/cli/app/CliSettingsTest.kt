@@ -10,6 +10,7 @@ import io.github.stream29.kodex.mcp.contract.McpServerConfiguration
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.rpc.client.RestoringRpcClient
 import io.github.stream29.kodex.rpc.contract.GlobalRpc
+import io.github.stream29.kodex.rpc.contract.http.FrontendBusiness
 import io.github.stream29.kodex.rpc.inmemory.withInMemoryRpc
 import io.github.stream29.kodex.rpc.models.BackendSettings
 import kotlin.random.Random
@@ -134,7 +135,7 @@ private class SettingsBackendProbe(delegate: GlobalRpc, var current: BackendSett
     }
 }
 
-private suspend fun withSettingsBackend(block: suspend (SettingsBackendProbe, RpcServices) -> Unit) {
+private suspend fun withSettingsBackend(block: suspend (SettingsBackendProbe, FrontendBusiness) -> Unit) {
     val home = Path(SystemTemporaryDirectory, "kodex-cli-settings-${Random.nextLong()}")
     val initial = fakeDefaultBackendSettings().copy(
         mcpServers = mapOf(
@@ -149,7 +150,7 @@ private suspend fun withSettingsBackend(block: suspend (SettingsBackendProbe, Rp
         withFakeBackendServices(home = home) { backend ->
             val probe = SettingsBackendProbe(backend.global, initial)
             withInMemoryRpc(registerServices = { registerService<GlobalRpc> { probe } }) { raw ->
-                block(probe, RpcServices(RestoringRpcClient(raw)))
+                block(probe, RpcServices(RestoringRpcClient(raw)).asFrontendBusiness())
             }
         }
     } finally {
@@ -170,7 +171,7 @@ private data class SettingsCliResult(val status: Int, val stdout: List<String>, 
     }
 }
 
-private suspend fun RpcServices.runSettings(vararg args: String, stdin: String? = null): SettingsCliResult {
+private suspend fun FrontendBusiness.runSettings(vararg args: String, stdin: String? = null): SettingsCliResult {
     val stdout = mutableListOf<String>()
     val stderr = mutableListOf<String>()
     val status = dispatchCliWithToolRpc(

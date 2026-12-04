@@ -11,9 +11,16 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
-import io.github.stream29.kodex.cli.rpc.RpcServices
+import io.github.stream29.kodex.backend.http.BusinessCallException
+import io.github.stream29.kodex.backend.http.BusinessCallFailure
+import io.github.stream29.kodex.backend.http.BusinessEffect
+import io.github.stream29.kodex.backend.http.BusinessErrorCode
+import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
-import io.github.stream29.kodex.env.protocol.daemonRegistrationCommand
+import io.github.stream29.kodex.env.workspace.CwdEnvironmentMatch
+import io.github.stream29.kodex.env.workspace.isCwdEnvironmentName
+import io.github.stream29.kodex.env.workspace.matchCwdEnvironment
+import io.github.stream29.kodex.env.workspace.parseQualifiedCwd
 import io.github.stream29.kodex.mcp.contract.McpAuthenticationState
 import io.github.stream29.kodex.mcp.contract.McpCatalogTool
 import io.github.stream29.kodex.mcp.contract.McpClientFailureReason
@@ -26,8 +33,13 @@ import io.github.stream29.kodex.openai.SearchCommands
 import io.github.stream29.kodex.openai.contextWindowTokenStatus
 import io.github.stream29.kodex.openai.effectiveContextWindow
 import io.github.stream29.kodex.openai.resolvedAutoCompactionTokenLimit
-import io.github.stream29.kodex.rpc.client.RestoringRpcClient
-import io.github.stream29.kodex.rpc.contract.AgentRuntimeRpc
+import io.github.stream29.kodex.rpc.client.http.httpAgentBusiness
+import io.github.stream29.kodex.rpc.client.http.httpAgentPreview
+import io.github.stream29.kodex.rpc.client.http.httpGlobalBusiness
+import io.github.stream29.kodex.rpc.client.http.httpOAuthAttemptBusiness
+import io.github.stream29.kodex.rpc.contract.http.AgentBusiness
+import io.github.stream29.kodex.rpc.contract.http.FrontendBusiness
+import io.github.stream29.kodex.rpc.contract.http.GlobalBusiness
 import io.github.stream29.kodex.rpc.models.GeneratedImageArtifact
 import io.github.stream29.kodex.rpc.models.AgentSqlError
 import io.github.stream29.kodex.rpc.models.AgentSqlInputBytes
@@ -53,16 +65,6 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
 import kotlin.io.encoding.Base64
 import kotlin.uuid.Uuid
-import io.github.stream29.kodex.utils.rpcexception.CacheNonceMismatch
-import io.github.stream29.kodex.utils.rpcexception.AskAnswerRejected
-import io.github.stream29.kodex.utils.rpcexception.SessionNotFound
-import io.github.stream29.kodex.utils.rpcexception.SessionNotActive
-import io.github.stream29.kodex.utils.rpcexception.AgentNotActive
-import io.github.stream29.kodex.utils.rpcexception.AgentNotFound
-import io.github.stream29.kodex.utils.rpcexception.AgentCompleted
-import io.github.stream29.kodex.utils.rpcexception.SubagentCompletionNoticeFailed
-import io.github.stream29.kodex.utils.rpcexception.SessionHasRunningSubagents
-import io.github.stream29.kodex.utils.rpcexception.ShellSessionNotRegistered
 import io.github.stream29.kodex.utils.shellclient.StdoutSlice
 import kotlin.time.Clock
 import kotlin.time.Duration
@@ -151,25 +153,31 @@ internal suspend fun dispatchCliWithToolRpc(
         resolveCloudBackendConfig(target, env)
     },
     mcpConnectTimeout: Duration = DefaultCliMcpConnectTimeout,
-    openServices: suspend (CloudBackendConfig, suspend (RpcServices) -> Int) -> Int =
+    openServices: suspend (CloudBackendConfig, suspend (FrontendBusiness) -> Int) -> Int =
         { config, use ->
-            withCloudRpcClient(config.backendUrl, config.token) { connection ->
-                use(RpcServices(RestoringRpcClient(connection)))
+            withCloudNativeBusinessClient(config.backendUrl, config.token) { http ->
+                val oauth = httpOAuthAttemptBusiness(http)
+                use(
+                    object : FrontendBusiness {
+                        override val global: GlobalBusiness = httpGlobalBusiness(http, oauth)
+                        override val agent: AgentBusiness = httpAgentBusiness(http, httpAgentPreview(http))
+                    },
+                )
             }
         },
-    executeTool: (suspend (KodexToolLeafCommand, RpcServices) -> Int)? = null,
+    executeTool: (suspend (KodexToolLeafCommand, FrontendBusiness) -> Int)? = null,
     executeLeaf: suspend (
         command: KodexLeafCommand,
         invokeTool: suspend (KodexToolLeafCommand) -> Int,
     ) -> Int,
 ): Int {
-    suspend fun executeWithBackend(command: KodexToolLeafCommand, services: RpcServices, backendUrl: String): Int =
+    suspend fun executeWithBackend(command: KodexToolLeafCommand, services: FrontendBusiness, backendUrl: String): Int =
         executeTool?.invoke(command, services) ?: executeCliToolCommand(
             command, services, env = env, writeStdout = { output(it, false) }, backendUrl = backendUrl,
             writeStderr = { output(it, true) },
         )
 
-    var preopened: Triple<CliBackendTarget?, RpcServices, String>? = null
+    var preopened: Triple<CliBackendTarget?, FrontendBusiness, String>? = null
     return dispatchCli(
         arguments = arguments,
         output = output,
@@ -246,7 +254,7 @@ internal suspend fun dispatchCliWithToolRpc(
 }
 
 private suspend fun resolveDynamicMcpDomains(
-    services: RpcServices,
+    services: FrontendBusiness,
     serverName: String,
     mcpConnectTimeout: Duration,
 ): DynamicMcpResolution {
@@ -382,7 +390,7 @@ private fun McpManagedServerState.toolListSummary(): String = description.ifBlan
 
 internal suspend fun executeCliToolCommand(
     command: KodexToolLeafCommand,
-    services: RpcServices,
+    services: FrontendBusiness,
     env: (String) -> String? = ::environmentVariable,
     readStdin: () -> String = when (command) {
         is AgentSqlCommand -> { { readCliStdinTextStrict(AgentSqlInputBytes) } }
@@ -397,8 +405,8 @@ internal suspend fun executeCliToolCommand(
     when (command) {
         is TerminalListCommand -> {
             val agentId = resolveTargetAgentId(command.agent, env)
-            services.runtime.keepAgentAlive(agentId)
-            val sessions = services.runtime.getShellSessions(agentId)
+            services.agent.keepAgentAlive(agentId)
+            val sessions = services.agent.getShellSessions(agentId)
                 .entries
                 .sortedBy { it.key }
                 .map { (id, state) ->
@@ -413,9 +421,9 @@ internal suspend fun executeCliToolCommand(
         }
         is TerminalReadCommand -> {
             val agentId = resolveTargetAgentId(command.agent, env)
-            services.runtime.keepAgentAlive(agentId)
+            services.agent.keepAgentAlive(agentId)
             val slice = withTerminalRegistration {
-                services.runtime.readShellSessionOutput(
+                services.agent.readShellSessionOutput(
                     agentId = agentId,
                     shellSessionId = command.sessionId,
                     offset = command.offset,
@@ -431,8 +439,8 @@ internal suspend fun executeCliToolCommand(
                 command.chars != null -> command.chars!!
                 else -> ""
             }
-            services.runtime.keepAgentAlive(agentId)
-            services.runtime.writeShellSessionStdin(
+            services.agent.keepAgentAlive(agentId)
+            services.agent.writeShellSessionStdin(
                 agentId = agentId,
                 shellSessionId = command.sessionId,
                 chars = text,
@@ -451,8 +459,8 @@ internal suspend fun executeCliToolCommand(
         }
         is TerminalKillCommand -> {
             val agentId = resolveTargetAgentId(command.agent, env)
-            services.runtime.keepAgentAlive(agentId)
-            withTerminalRegistration { services.runtime.closeShellSession(agentId, command.sessionId) }
+            services.agent.keepAgentAlive(agentId)
+            withTerminalRegistration { services.agent.closeShellSession(agentId, command.sessionId) }
             writeStdout(
                 CliToolJson.encodeToString(
                     CliTerminalKillOutput.serializer(),
@@ -463,20 +471,20 @@ internal suspend fun executeCliToolCommand(
         is AskCreateCommand -> {
             val agentId = resolveTargetAgentId(command.agent, env)
             val args = command.arguments.resolve(RequestUserInputArgs.serializer(), readStdin)
-            services.runtime.keepAgentAlive(agentId)
-            val created = services.runtime.createAskUser(agentId, args)
+            services.agent.keepAgentAlive(agentId)
+            val created = services.agent.createAskUser(agentId, args)
             writeStdout(CliToolJson.encodeToString(AskUserEntry.serializer(), created))
         }
         is AskListCommand -> {
             val agentId = resolveTargetAgentId(command.agent, env)
-            services.runtime.keepAgentAlive(agentId)
-            val entries = readAskUsers(services.runtime, agentId)
+            services.agent.keepAgentAlive(agentId)
+            val entries = readAskUsers(services.agent, agentId)
             writeStdout(CliToolJson.encodeToString(ListSerializer(AskUserEntry.serializer()), entries))
         }
         is AskGetCommand -> {
             val agentId = resolveTargetAgentId(command.agent, env)
-            services.runtime.keepAgentAlive(agentId)
-            val entry = readAskUsers(services.runtime, agentId).firstOrNull { it.askId == command.askId }
+            services.agent.keepAgentAlive(agentId)
+            val entry = readAskUsers(services.agent, agentId).firstOrNull { it.askId == command.askId }
                 ?: error("Ask entry ${command.askId} not found in Agent $agentId.")
             writeStdout(CliToolJson.encodeToString(AskUserEntry.serializer(), entry))
         }
@@ -514,15 +522,15 @@ internal suspend fun executeCliToolCommand(
         is SearchCommand -> {
             val agentId = resolveTargetAgentId(command.agent, env)
             val commands = command.resolveCommands().resolve(SearchCommands.serializer(), readStdin)
-            services.runtime.keepAgentAlive(agentId)
-            val response = services.runtime.runWebSearch(agentId, commands)
+            services.agent.keepAgentAlive(agentId)
+            val response = services.agent.runWebSearch(agentId, commands)
             writeStdout(response.output)
         }
         is ImageCommand -> {
             val agentId = resolveTargetAgentId(command.agent, env)
-            services.runtime.keepAgentAlive(agentId)
+            services.agent.keepAgentAlive(agentId)
             val referencedImages = readLocalReferencedImages(command.referencedImagePaths.orEmpty())
-            val payload = services.runtime.generateImage(
+            val payload = services.agent.generateImage(
                 agentId,
                 ImageGenToolArguments(
                     prompt = command.prompt,
@@ -586,6 +594,10 @@ internal suspend fun executeCliToolCommand(
         }
         is SettingsGetCommand -> return getCliSettings(services.global, writeStdout, writeStderr)
         is SettingsSetCommand -> return setCliSettings(command, services.global, readStdin, writeStderr)
+        is EnvironmentListCommand -> {
+            val rows = projectCliEnvironments(services.global.getEnvironments())
+            writeStdout(CliToolJson.encodeToString(ListSerializer(CliEnvironmentListRow.serializer()), rows))
+        }
         is ToolListCommand -> {
             val servers = services.global.getMcpServers()
             collectToolListLines(KodexCommand()).forEach(writeStdout)
@@ -614,7 +626,7 @@ private fun writeOperationFailure(
 private class OperationRejected(val code: String, val diagnostic: String) : Exception(diagnostic)
 
 private suspend fun executeSessionAgentOperation(
-    command: SessionAgentOperation, services: RpcServices, write: (String) -> Unit, now: () -> Instant,
+    command: SessionAgentOperation, services: FrontendBusiness, write: (String) -> Unit, now: () -> Instant,
     env: (String) -> String?, readStdin: () -> String, backendUrl: String?,
 ): Int {
     var agentId = (command as? ExplicitAgentOperation)?.agentId ?: (command as? AgentCompleteCommand)?.agentId
@@ -624,13 +636,13 @@ private suspend fun executeSessionAgentOperation(
     var mutationStarted = false
     suspend fun activate(id: AgentId) {
         phase = "activate"
-        services.runtime.keepAgentAlive(id)
+        services.agent.keepAgentAlive(id)
     }
     suspend fun submit(id: AgentId, text: String, invocationId: String? = null) {
         if (invocationId == null) activate(id)
         phase = "submit"
         mutationStarted = true
-        services.runtime.submit(id, listOf(ContentItem.InputText(text)), invocationId)
+        services.agent.submit(id, listOf(ContentItem.InputText(text)), invocationId)
     }
     fun agentReceipt(id: AgentId, accepted: Boolean = false): JsonObject = buildJsonObject {
         put("agent_id", id.value)
@@ -659,19 +671,27 @@ private suspend fun executeSessionAgentOperation(
                 if (text.isBlank()) throw OperationRejected("invalid_message", "A nonblank task is required.")
                 val source = readInvocationSource(env)
                     ?: throw OperationRejected("invalid_source", "Run this command from the calling Agent's tool context.")
-                val directory = command.cwd?.let { raw ->
-                    require('\u0000' !in raw)
-                    if (raw == "~" || raw.startsWith("~/") || raw.startsWith("~\\")) {
-                        raw
-                    } else {
-                        val path = Path(raw)
-                        (if (path.isAbsolute) path else Path(SystemCoroutineFileSystem.resolve(Path(".")), raw)).toString()
+                val parsedCwd = command.cwd?.let { raw ->
+                    if ('\u0000' in raw) {
+                        throw OperationRejected("invalid_directory", "Working directory must not contain NUL bytes.")
                     }
+                    parseQualifiedCwd(raw) ?: throw OperationRejected(
+                        "invalid_directory",
+                        "Working directory must be in the form <env_name>:<path>.",
+                    )
                 }
                 phase = "spawn"
                 mutationStarted = true
-                when (val reply = services.runtime.spawnSubagent(
-                    SubagentSpawnRequest(source, text, command.name, command.model, command.reasoningEffort, directory),
+                when (val reply = services.agent.spawnSubagent(
+                    SubagentSpawnRequest(
+                        source = source,
+                        message = text,
+                        name = command.name,
+                        model = command.model,
+                        reasoningEffort = command.reasoningEffort,
+                        workingDirectory = parsedCwd?.path,
+                        expectedEnvironmentName = parsedCwd?.environmentName,
+                    ),
                 )) {
                     is SubagentSpawnResult.Created -> buildJsonObject {
                         put("root_agent_id", reply.rootAgentId.value)
@@ -690,6 +710,11 @@ private suspend fun executeSessionAgentOperation(
                             OperationRejected("invalid_configuration", "The child's name or model configuration is invalid.")
                         SubagentSpawnRejection.InvalidMessage ->
                             OperationRejected("invalid_message", "A nonblank task is required.")
+                        SubagentSpawnRejection.EnvironmentNameMismatch ->
+                            OperationRejected(
+                                "environment_name_mismatch",
+                                "The requested environment must match the calling Agent's bound environment.",
+                            )
                         SubagentSpawnRejection.UnknownEnvironment ->
                             OperationRejected("unknown_environment", "The calling Agent's daemon is not registered.")
                         SubagentSpawnRejection.EnvironmentOffline ->
@@ -712,24 +737,56 @@ private suspend fun executeSessionAgentOperation(
             is SessionSpawnCommand -> {
                 val message = command.message?.readText(readStdin)
                 val source = readInvocationSource(env)
-                val overrideDir = command.cwd?.also { require('\u0000' !in it) }
-                // Source inheritance is resolved and verified by the backend, not by the
-                // operator-only environment inventory. Explicit targets also need no lookup here.
-                val targetEnvId = command.envId?.trim() ?: if (source != null) null else {
+                val parsedCwd = command.cwd?.let { raw ->
+                    if ('\u0000' in raw) {
+                        throw OperationRejected("invalid_directory", "Working directory must not contain NUL bytes.")
+                    }
+                    parseQualifiedCwd(raw) ?: throw OperationRejected(
+                        "invalid_directory",
+                        "Working directory must be in the form <env_name>:<path>.",
+                    )
+                }
+                val overrideDir = parsedCwd?.path
+                val targetEnvId = if (parsedCwd != null) {
+                    phase = "resolve_environment"
+                    val named = services.global.getEnvironments().filter { !isTombstoneEnvironment(it) }
+                    when (val match = named.matchCwdEnvironment(parsedCwd.environmentName, EnvironmentDescriptor::displayName)) {
+                        CwdEnvironmentMatch.Unknown -> throw OperationRejected(
+                            "unknown_environment",
+                            "No environment is registered with that exact name. Run `kodex environment list` to view available environments.",
+                        )
+                        CwdEnvironmentMatch.Ambiguous -> throw OperationRejected(
+                            "ambiguous_environment",
+                            "Multiple registered environments share that name.",
+                        )
+                        is CwdEnvironmentMatch.Unique -> when (match.environment.status) {
+                            EnvironmentStatus.Online -> match.environment.environmentId.value
+                            EnvironmentStatus.Offline -> throw OperationRejected(
+                                "environment_offline",
+                                "The selected environment is offline. Start it or choose another online environment via `kodex environment list`.",
+                            )
+                            EnvironmentStatus.Revoked -> throw OperationRejected(
+                                "environment_revoked",
+                                "The selected environment has been revoked. Choose another online environment via `kodex environment list`.",
+                            )
+                        }
+                    }
+                } else if (source != null) {
+                    // Source inheritance is resolved and verified by the backend without reading the operator inventory.
+                    null
+                } else {
                     phase = "select_environment"
                     val online = services.global.getEnvironments()
                         .filter { it.status == EnvironmentStatus.Online }
-                        .map { it.environmentId.value }
                     when (online.size) {
                         0 -> throw OperationRejected(
                             "environment_required",
-                            "No Kodex daemons are online. Start an existing daemon or register one on the execution machine:\n" +
-                                daemonRegistrationCommand(backendUrl) + "\nThen start it with `kodex daemon run`.",
+                            "No Kodex daemons are online. Start an existing daemon or register one on the execution machine, then run `kodex environment list` to verify status.",
                         )
-                        1 -> online.single()
+                        1 -> online.single().environmentId.value
                         else -> throw OperationRejected(
                             "environment_required",
-                            "Multiple Kodex daemons are online. Choose one with --env-id <id>: ${online.sorted().joinToString()}.",
+                            "Multiple Kodex daemons are online. Run `kodex environment list` and specify `--cwd <env_name>:<path>`.",
                         )
                     }
                 }
@@ -752,16 +809,16 @@ private suspend fun executeSessionAgentOperation(
                         SessionSpawnRejection.InvalidDirectory -> throw OperationRejected("invalid_directory", "The initial working directory is not a valid directory.")
                         SessionSpawnRejection.InvalidConfiguration -> throw OperationRejected("invalid_configuration", "The selected model does not support the requested configuration.")
                         SessionSpawnRejection.EnvironmentRequired -> throw OperationRejected(
-                            "environment_required", "An online Kodex daemon is required. Specify one with --env-id <id>.",
+                            "environment_required", "An online Kodex daemon is required. Run `kodex environment list` and specify `--cwd <env_name>:<path>`.",
                         )
                         SessionSpawnRejection.UnknownEnvironment -> throw OperationRejected(
-                            "unknown_environment", "The selected environment is not registered. Specify a registered daemon with --env-id <id>.",
+                            "unknown_environment", "The selected environment is not registered. Run `kodex environment list` and retry with `--cwd <env_name>:<path>`.",
                         )
                         SessionSpawnRejection.EnvironmentOffline -> throw OperationRejected(
-                            "environment_offline", "The selected daemon is offline. Start it or specify another online daemon with --env-id <id>.",
+                            "environment_offline", "The selected daemon is offline. Run `kodex environment list` and retry with an online environment.",
                         )
                         SessionSpawnRejection.EnvironmentRevoked -> throw OperationRejected(
-                            "environment_revoked", "The selected daemon has been revoked. Specify another online daemon with --env-id <id>.",
+                            "environment_revoked", "The selected daemon has been revoked. Run `kodex environment list` and choose another online environment.",
                         )
                     }
                 }
@@ -782,7 +839,7 @@ private suspend fun executeSessionAgentOperation(
                 activate(command.agentId)
                 phase = "resume"
                 mutationStarted = true
-                if (!services.runtime.requestResume(command.agentId)) {
+                if (!services.agent.requestResume(command.agentId)) {
                     throw OperationRejected("resume_not_admitted", "The Agent cannot accept a new turn now.")
                 }
                 agentReceipt(command.agentId, accepted = true)
@@ -791,7 +848,7 @@ private suspend fun executeSessionAgentOperation(
                 activate(command.agentId)
                 phase = "stop"
                 mutationStarted = true
-                services.runtime.cancelRunningTurn(command.agentId)
+                services.agent.cancelRunningTurn(command.agentId)
                 agentReceipt(command.agentId)
             }
             is AgentCompleteCommand -> {
@@ -808,13 +865,17 @@ private suspend fun executeSessionAgentOperation(
                 phase = "complete"
                 mutationStarted = true
                 try {
-                    services.runtime.completeAgent(target, source?.invocationId)
-                } catch (failure: AgentNotActive) {
-                    if (source == null) throw failure
-                    throw OperationRejected("invalid_source", "The calling Agent is not live on the selected backend.")
-                } catch (failure: AgentNotFound) {
-                    if (source == null) throw failure
-                    throw OperationRejected("invalid_source", "The calling Agent is not live on the selected backend.")
+                    services.agent.completeAgent(target, source?.invocationId)
+                } catch (failure: BusinessCallException) {
+                    val reported = (failure.failure as? BusinessCallFailure.Reported)?.error
+                    if (source != null && reported != null && reported.effect == BusinessEffect.NotApplied &&
+                        (reported.code == BusinessErrorCode.AGENT_NOT_ACTIVE ||
+                            reported.code == BusinessErrorCode.AGENT_NOT_FOUND ||
+                            reported.code == BusinessErrorCode.FORBIDDEN)
+                    ) {
+                        throw OperationRejected("invalid_source", "The calling Agent is not live on the selected backend.")
+                    }
+                    throw failure
                 }
                 buildJsonObject {
                     put("agent_id", target.value)
@@ -823,10 +884,12 @@ private suspend fun executeSessionAgentOperation(
             }
             is SessionRenameCommand -> {
                 phase = "activate"
-                if (!services.global.isRootAgent(command.rootAgentId)) throw SessionNotFound()
+                if (!services.global.isRootAgent(command.rootAgentId)) {
+                    throw OperationRejected("target_not_found", "The target does not exist.")
+                }
                 activate(command.rootAgentId)
                 phase = "rename"
-                renameSessionTitle(services.runtime, command.rootAgentId, command.name) { mutationStarted = true }
+                renameSessionTitle(services.agent, command.rootAgentId, command.name) { mutationStarted = true }
                 buildJsonObject {
                     put("root_agent_id", command.rootAgentId.value)
                     put("name", command.name)
@@ -867,7 +930,7 @@ private suspend fun executeSessionAgentOperation(
                 activate(target)
                 phase = if (compact) "compact" else "clear_pending"
                 mutationStarted = true
-                val latest = if (compact) services.runtime.forcedCompact(target) else services.runtime.clearPending(target)
+                val latest = if (compact) services.agent.forcedCompact(target) else services.agent.clearPending(target)
                 buildJsonObject {
                     put("agent_id", target.value)
                     put("latest_index", latest)
@@ -878,7 +941,7 @@ private suspend fun executeSessionAgentOperation(
                 activate(command.agentId)
                 phase = "answer"
                 mutationStarted = true
-                services.runtime.submitAskUserAnswer(command.agentId, command.askId, response)
+                services.agent.submitAskUserAnswer(command.agentId, command.askId, response)
                 buildJsonObject {
                     put("agent_id", command.agentId.value)
                     put("ask_id", command.askId.value)
@@ -890,29 +953,39 @@ private suspend fun executeSessionAgentOperation(
         throw cancelled
     } catch (rejected: OperationRejected) {
         return fail(rejected.code, rejected.diagnostic, CliOperationOutcome.Rejected)
-    } catch (rejected: AskAnswerRejected) {
-        return if (rejected.alreadyAnswered) {
-            fail("already_answered", "The question has already been answered.", CliOperationOutcome.Rejected)
-        } else {
-            fail("ask_not_found", "The question does not exist on the target Agent.", CliOperationOutcome.Rejected)
+    } catch (failure: BusinessCallException) {
+        val reported = (failure.failure as? BusinessCallFailure.Reported)?.error
+        if (reported?.code == BusinessErrorCode.SUBAGENT_NOTICE_FAILED) {
+            phase = "notify"
+            return fail("completion_notice_failed", "Completion was recorded, but notifying the parent failed.", CliOperationOutcome.Failed)
         }
-    } catch (_: SessionNotFound) {
-        return fail("target_not_found", "The target does not exist.", CliOperationOutcome.Rejected)
-    } catch (_: AgentNotFound) {
-        return fail("target_not_found", "The target Agent does not exist.", CliOperationOutcome.Rejected)
-    } catch (_: SessionHasRunningSubagents) {
-        return fail("session_has_running_subagents", "The Session has running subagents and was not deleted.", CliOperationOutcome.Rejected)
-    } catch (_: AgentNotActive) {
-        return fail("agent_not_active", "The target Agent is no longer active.", CliOperationOutcome.Rejected)
-    } catch (_: AgentCompleted) {
-        return fail("agent_completed", "The completed Agent does not accept new work.", CliOperationOutcome.Rejected)
-    } catch (_: SubagentCompletionNoticeFailed) {
-        phase = "notify"
-        return fail("completion_notice_failed", "Completion was recorded, but notifying the parent failed.", CliOperationOutcome.Failed)
-    } catch (_: SessionNotActive) {
-        return fail("agent_not_active", "The target Agent is no longer active.", CliOperationOutcome.Rejected)
+        if (reported != null && reported.effect == BusinessEffect.NotApplied) {
+            when (reported.code) {
+                BusinessErrorCode.ASK_ALREADY_ANSWERED ->
+                    return fail("already_answered", "The question has already been answered.", CliOperationOutcome.Rejected)
+                BusinessErrorCode.ASK_NOT_FOUND ->
+                    return fail("ask_not_found", "The question does not exist on the target Agent.", CliOperationOutcome.Rejected)
+                BusinessErrorCode.SESSION_NOT_FOUND ->
+                    return fail("target_not_found", "The target does not exist.", CliOperationOutcome.Rejected)
+                BusinessErrorCode.AGENT_NOT_FOUND ->
+                    return fail("target_not_found", "The target Agent does not exist.", CliOperationOutcome.Rejected)
+                BusinessErrorCode.SESSION_HAS_RUNNING_SUBAGENTS ->
+                    return fail("session_has_running_subagents", "The Session has running subagents and was not deleted.", CliOperationOutcome.Rejected)
+                BusinessErrorCode.AGENT_NOT_ACTIVE ->
+                    return fail("agent_not_active", "The target Agent is no longer active.", CliOperationOutcome.Rejected)
+                BusinessErrorCode.AGENT_COMPLETED ->
+                    return fail("agent_completed", "The completed Agent does not accept new work.", CliOperationOutcome.Rejected)
+                BusinessErrorCode.FORBIDDEN ->
+                    return fail("forbidden", "The selected credential is not authorized for this operation.", CliOperationOutcome.Rejected)
+                else -> Unit
+            }
+        }
+        return when {
+            phase == "input" -> fail("invalid_input", "Input must be valid, nonempty UTF-8 in the required format.", CliOperationOutcome.Rejected)
+            mutationStarted -> fail("result_unknown", "The selected backend did not confirm the operation. Do not replay it blindly.", CliOperationOutcome.Unknown)
+            else -> fail("operation_failed", "The selected backend did not complete this operation.", CliOperationOutcome.Failed)
+        }
     } catch (failure: Throwable) {
-        // kRPC on Native represents an untyped remote failure as a bare Throwable, not an Exception.
         if (failure is Error) throw failure
         currentCoroutineContext().ensureActive()
         return when {
@@ -925,20 +998,26 @@ private suspend fun executeSessionAgentOperation(
     return 0
 }
 
+private fun Throwable.isCacheNonceMismatch(): Boolean {
+    val reported = ((this as? BusinessCallException)?.failure as? BusinessCallFailure.Reported)?.error
+    return reported?.code == BusinessErrorCode.CACHE_NONCE_MISMATCH && reported.effect == BusinessEffect.NotApplied
+}
+
 private suspend fun renameSessionTitle(
-    runtime: AgentRuntimeRpc, id: AgentId, name: String, onCompareAndSet: (Boolean) -> Unit,
+    agent: AgentBusiness, id: AgentId, name: String, onCompareAndSet: (Boolean) -> Unit,
 ) {
     fun conflict(): Nothing = throw OperationRejected("rename_conflict", "The Session title or history changed concurrently.")
-    val nonce = runtime.getCacheNonce(id)
+    val nonce = agent.getCacheNonce(id)
     suspend fun read(): KodexAgentSettings {
-        val top = runtime.getLatestIndex(id)
+        val top = agent.getLatestIndex(id)
         if (top < 0) throw OperationRejected("uninitialized_session", "The Session does not have initial settings.")
         return try {
-            runtime.getLastCommitsIn(id, nonce, 0, top, AgentCommitType.SettingsTypes, limit = 1)
+            agent.getLastCommitsIn(id, nonce, 0, top, AgentCommitType.SettingsTypes, limit = 1)
                 .lastOrNull()?.commit as? KodexAgentSettings
                 ?: throw OperationRejected("uninitialized_session", "The Session does not have initial settings.")
-        } catch (_: CacheNonceMismatch) {
-            conflict()
+        } catch (failure: Throwable) {
+            if (failure.isCacheNonceMismatch()) conflict()
+            throw failure
         }
     }
     var current = read()
@@ -947,7 +1026,7 @@ private suspend fun renameSessionTitle(
         if (current.name != originalTitle) conflict()
         if (current.name == name) return
         onCompareAndSet(true)
-        if (runtime.compareAndSetSettings(id, current, current.copy(name = name))) return
+        if (agent.compareAndSetSettings(id, current, current.copy(name = name))) return
         onCompareAndSet(false) // A false CAS attests no title write by this attempt.
         current = read()
     }
@@ -971,10 +1050,10 @@ private fun readInvocationSource(env: (String) -> String?): SessionSpawnSource? 
     return SessionSpawnSource(AgentId(index), owner)
 }
 
-private suspend fun readAgentStatus(services: RpcServices, agentId: AgentId, now: () -> Instant): CliAgentStatusOutput {
-    services.runtime.keepAgentAlive(agentId)
-    val (latestIndex, settings, tokenMeta) = readAgentStatusSnapshot(services.runtime, agentId)
-    val running = services.runtime.getRunningTurn(agentId)
+private suspend fun readAgentStatus(services: FrontendBusiness, agentId: AgentId, now: () -> Instant): CliAgentStatusOutput {
+    services.agent.keepAgentAlive(agentId)
+    val (latestIndex, settings, tokenMeta) = readAgentStatusSnapshot(services.agent, agentId)
+    val running = services.agent.getRunningTurn(agentId)
     val modelInfo = services.global.getModels().firstOrNull { it.slug == settings.model }
     val contextWindow = modelInfo?.effectiveContextWindow()?.let { effectiveWindow ->
         if (tokenMeta != null) {
@@ -1009,7 +1088,7 @@ private fun <T> CliPayloadInput<T>.resolve(
 }
 
 private suspend fun setMcpServerEnabled(
-    services: RpcServices,
+    services: FrontendBusiness,
     serverName: String,
     enabled: Boolean,
 ): McpManagedServerState = services.global.setMcpServerEnabled(serverName, enabled)
@@ -1156,16 +1235,17 @@ private fun inferImageMimeFromExtension(path: String): String? = when (path.subs
 }
 
 private suspend fun <T> withConsistentStorageSnapshot(
-    runtime: AgentRuntimeRpc,
+    agent: AgentBusiness,
     agentId: AgentId,
     block: suspend (cacheNonce: Long, latestIndex: Int) -> T,
 ): T {
     while (true) {
-        val nonce = runtime.getCacheNonce(agentId)
-        val latestIndex = runtime.getLatestIndex(agentId)
+        val nonce = agent.getCacheNonce(agentId)
+        val latestIndex = agent.getLatestIndex(agentId)
         try {
             return block(nonce, latestIndex)
-        } catch (_: CacheNonceMismatch) {
+        } catch (failure: Throwable) {
+            if (!failure.isCacheNonceMismatch()) throw failure
             delay(10)
         }
     }
@@ -1173,25 +1253,29 @@ private suspend fun <T> withConsistentStorageSnapshot(
 
 internal suspend fun <R> withTerminalRegistration(action: suspend () -> R): R = try {
     action()
-} catch (_: ShellSessionNotRegistered) {
-    error("Shell session is no longer registered.")
+} catch (failure: BusinessCallException) {
+    val reported = (failure.failure as? BusinessCallFailure.Reported)?.error
+    if (reported?.code == BusinessErrorCode.SHELL_NOT_REGISTERED && reported.effect == BusinessEffect.NotApplied) {
+        error("Shell session is no longer registered.")
+    }
+    throw failure
 }
 
 private suspend fun readAskUsers(
-    runtime: AgentRuntimeRpc,
+    agent: AgentBusiness,
     agentId: AgentId,
 ): List<AskUserEntry> {
-    val commit = readLatestCommitOrNull(runtime, agentId, AgentCommitType.AskUserTypes)?.commit as? AskUserSnapshot
+    val commit = readLatestCommitOrNull(agent, agentId, AgentCommitType.AskUserTypes)?.commit as? AskUserSnapshot
     return commit?.entries ?: emptyList()
 }
 
 private suspend fun readAgentStatusSnapshot(
-    runtime: AgentRuntimeRpc,
+    agent: AgentBusiness,
     agentId: AgentId,
 ): Triple<Int, KodexAgentSettings, LlmRequestMeta?> =
-    withConsistentStorageSnapshot(runtime, agentId) { nonce, latestIndex ->
+    withConsistentStorageSnapshot(agent, agentId) { nonce, latestIndex ->
         if (latestIndex < 0) error("Agent $agentId storage is not initialized.")
-        val settingsCommit = runtime.getLastCommitsIn(
+        val settingsCommit = agent.getLastCommitsIn(
             agentId = agentId,
             cacheNonce = nonce,
             fromInclusive = 0,
@@ -1200,7 +1284,7 @@ private suspend fun readAgentStatusSnapshot(
             limit = 1,
         ).lastOrNull()?.commit as? KodexAgentSettings
             ?: error("Agent $agentId has no committed settings.")
-        val tokenMeta = runtime.getLastCommitsIn(
+        val tokenMeta = agent.getLastCommitsIn(
             agentId = agentId,
             cacheNonce = nonce,
             fromInclusive = 0,
@@ -1212,13 +1296,13 @@ private suspend fun readAgentStatusSnapshot(
     }
 
 private suspend fun readLatestCommitOrNull(
-    runtime: AgentRuntimeRpc,
+    agent: AgentBusiness,
     agentId: AgentId,
     types: Set<AgentCommitType>,
 ): IndexedAgentCommit? =
-    withConsistentStorageSnapshot(runtime, agentId) { nonce, latestIndex ->
+    withConsistentStorageSnapshot(agent, agentId) { nonce, latestIndex ->
         if (latestIndex < 0) null
-        else runtime.getLastCommitsIn(
+        else agent.getLastCommitsIn(
             agentId = agentId,
             cacheNonce = nonce,
             fromInclusive = 0,
@@ -1227,3 +1311,32 @@ private suspend fun readLatestCommitOrNull(
             limit = 1,
         ).lastOrNull()
     }
+
+private fun isTombstoneEnvironment(descriptor: EnvironmentDescriptor): Boolean =
+    descriptor.status == EnvironmentStatus.Revoked && descriptor.displayName == descriptor.environmentId.value
+
+internal fun projectCliEnvironments(environments: List<EnvironmentDescriptor>): List<CliEnvironmentListRow> {
+    val publicNames = environments.map { env ->
+        if (isTombstoneEnvironment(env) || env.displayName.isBlank()) null else env.displayName
+    }
+    val counts = publicNames.filterNotNull().groupingBy { it }.eachCount()
+    return environments.mapIndexed { index, env ->
+        val publicName = publicNames[index]
+        val status = when (env.status) {
+            EnvironmentStatus.Online -> "online"
+            EnvironmentStatus.Offline -> "offline"
+            EnvironmentStatus.Revoked -> "revoked"
+        }
+        val reason = when {
+            publicName == null -> "name_unavailable"
+            !isCwdEnvironmentName(publicName) -> "name_contains_colon"
+            (counts[publicName] ?: 0) > 1 -> "ambiguous_name"
+            else -> null
+        }
+        CliEnvironmentListRow(
+            envName = publicName,
+            status = status,
+            cwdUnusableReason = reason,
+        )
+    }
+}

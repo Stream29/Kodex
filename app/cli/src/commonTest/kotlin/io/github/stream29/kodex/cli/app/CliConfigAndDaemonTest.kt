@@ -132,7 +132,7 @@ val cliConfigAndDaemonTest by testSuite(compartment = { TestCompartment.RealTime
                         verify = { url, tok ->
                             assertEquals("https://kodex.example.com:8443/sub", url)
                             assertEquals(secretToken, tok)
-                            RpcServices(RestoringRpcClient(raw)).global.getAuthentication()
+                            RpcServices(RestoringRpcClient(raw)).asFrontendBusiness().global.getAuthentication()
                             verifiedCalls++
                         },
                     )
@@ -348,7 +348,7 @@ val cliConfigAndDaemonTest by testSuite(compartment = { TestCompartment.RealTime
                         registerService<GlobalRpc> { customGlobal }
                         registerService<AgentRuntimeRpc> { baseServices.runtime }
                     }) { rpcRaw ->
-                        val services = RpcServices(RestoringRpcClient(rpcRaw))
+                        val services = RpcServices(RestoringRpcClient(rpcRaw)).asFrontendBusiness()
                         val observedConfigs = mutableListOf<CloudBackendConfig>()
 
                         // 1) `kodex session list` resolves credentials from client.yml

@@ -47,25 +47,33 @@ val cliCommandsTest by testSuite {
         }
     }
 
-    test("cloud URL normalization, WebSocket endpoint derivation, and token redaction") {
+    test("cloud URL normalization, session preflight classification, and token redaction") {
         assertEquals("https://kodex.example.com", parseCloudBackendUrl("https://kodex.example.com"))
         assertEquals("https://kodex.example.com", parseCloudBackendUrl("https://kodex.example.com/"))
         assertEquals("https://kodex.example.com:8443/sub/path", parseCloudBackendUrl("https://kodex.example.com:8443/sub/path/"))
         assertEquals("http://127.0.0.1:8080", parseCloudBackendUrl("http://127.0.0.1:8080"))
         assertEquals("https://[::1]:8443", parseCloudBackendUrl("https://[::1]:8443/"))
 
-        assertEquals(
-            "wss://kodex.example.com/rpc/v1?protocol=$BackendBusinessProtocol",
-            cloudBackendWebSocketUrl("https://kodex.example.com/"),
-        )
-        assertEquals(
-            "wss://kodex.example.com:8443/base/rpc/v1?protocol=$BackendBusinessProtocol",
-            cloudBackendWebSocketUrl("https://kodex.example.com:8443/base/"),
-        )
-        assertEquals(
-            "ws://127.0.0.1:8080/rpc/v1?protocol=$BackendBusinessProtocol",
-            cloudBackendWebSocketUrl("http://127.0.0.1:8080"),
-        )
+        assertContains(assertNotNull(terminalRejectionMessageForStatus(401)), "HTTP 401")
+        assertContains(assertNotNull(terminalRejectionMessageForStatus(403)), "HTTP 403")
+        val upgradeMsg = assertNotNull(terminalRejectionMessageForStatus(426))
+        assertContains(upgradeMsg, "HTTP 426")
+        assertContains(upgradeMsg, BackendBusinessProtocol)
+        assertNull(terminalRejectionMessageForStatus(500))
+
+        assertFailsWith<CloudBackendAuthenticationRequiredException> {
+            checkCloudBackendSessionResponse(401) { fail("401 must not read body") }
+        }
+        val forbiddenFailure = assertFailsWith<IllegalStateException> {
+            checkCloudBackendSessionResponse(403) { fail("403 must not read body") }
+        }
+        assertContains(forbiddenFailure.message.orEmpty(), "HTTP 403")
+        val upgradeFailure = assertFailsWith<IllegalStateException> {
+            checkCloudBackendSessionResponse(426) { fail("426 must not read body") }
+        }
+        assertContains(upgradeFailure.message.orEmpty(), "HTTP 426")
+        assertContains(upgradeFailure.message.orEmpty(), BackendBusinessProtocol)
+        checkCloudBackendSessionResponse(200) { """{"authenticated":true,"business_protocol":"$BackendBusinessProtocol"}""" }
 
         assertEquals("kodex.example.com", cloudBackendDisplayLabel("https://kodex.example.com/"))
         assertEquals("kodex.example.com:8443", cloudBackendDisplayLabel("https://kodex.example.com:8443/sub/path/"))
@@ -122,12 +130,11 @@ val cliCommandsTest by testSuite {
             0
         })
         assertEquals(0, dispatchCli(
-            listOf("session", "spawn", "--env-id", "env-macbook", "--cwd", "/Users/stream/work", "--message", "hi"),
+            listOf("session", "spawn", "--cwd", "macbook:/Users/stream/work", "--message", "hi"),
             { _, _ -> fail("Unexpected output") },
         ) { leaf ->
             val spawn = assertIs<SessionSpawnCommand>(leaf)
-            assertEquals("env-macbook", spawn.envId)
-            assertEquals("/Users/stream/work", spawn.cwd)
+            assertEquals("macbook:/Users/stream/work", spawn.cwd)
             0
         })
         assertEquals(0, dispatchCli(
@@ -177,6 +184,7 @@ val cliCommandsTest by testSuite {
             listOf("app"),
             listOf("config"), listOf("config", "login"), listOf("config", "status"), listOf("config", "logout"),
             listOf("daemon"), listOf("daemon", "register"), listOf("daemon", "run"),
+            listOf("environment"), listOf("environment", "list"),
             listOf("terminal"), listOf("terminal", "read"), listOf("terminal", "write"),
             listOf("ask"), listOf("ask", "create"), listOf("ask", "answer"),
             listOf("schedule"), listOf("schedule", "create"),
@@ -194,6 +202,7 @@ val cliCommandsTest by testSuite {
             emptyList(),
             listOf("config"),
             listOf("daemon"),
+            listOf("environment"),
             listOf("terminal"),
             listOf("ask"),
             listOf("schedule"),
@@ -341,6 +350,12 @@ val cliCommandsTest by testSuite {
             listOf("agent", "status", "--agent", "0/1"),
             listOf("agent", "status", "--agent", "1", "--url", "http://127.0.0.1:8000"),
             listOf("session", "status"), listOf("agent", "wait"), listOf("agent", "history"),
+            listOf("session", "spawn", "--env-id", "env-macbook"),
+            listOf("session", "spawn", "--cwd", "/bare/path"),
+            listOf("session", "spawn", "--cwd", ":path"),
+            listOf("session", "spawn", "--cwd", "env:"),
+            listOf("session", "spawn", "--cwd", "   :path"),
+            listOf("session", "spawn", "--cwd", "env:   "),
             listOf("session", "spawn", "--message", "text", "--stdin"),
             listOf("session", "spawn", "--message", ""),
             listOf("agent", "spawn", "--message", "text"),
@@ -348,6 +363,7 @@ val cliCommandsTest by testSuite {
             listOf("agent", "spawn", "--name", " ", "--message", "text"),
             listOf("agent", "spawn", "--name", "child", "--message", "  "),
             listOf("agent", "spawn", "--name", "child", "--message", "text", "--stdin"),
+            listOf("agent", "spawn", "--name", "child", "--message", "text", "--cwd", "/bare/path"),
             listOf("agent", "spawn", "--name", "child", "--message", "text", "--agent", "0"),
             listOf("agent", "submit", "--agent", "0"),
             listOf("agent", "submit", "--agent", "0", "--message", "text", "--stdin"),
@@ -433,6 +449,12 @@ val cliCommandsTest by testSuite {
                 description = "Must never shadow built-in kodex daemon.",
                 inputSchema = ObjectPropertyDefinition(),
             ),
+            McpCatalogTool(
+                serverName = "environment",
+                toolName = "shadow",
+                description = "Must never shadow built-in kodex environment.",
+                inputSchema = ObjectPropertyDefinition(),
+            ),
         )
         val withMcp: suspend (CliBackendTarget?, suspend (List<McpServerDomainCommand>) -> Int) -> Int = { _, block ->
             block(
@@ -441,6 +463,7 @@ val cliCommandsTest by testSuite {
                     McpServerDomainCommand("search", "", listOf(conflictingTools[0])),
                     McpServerDomainCommand("config", "", listOf(conflictingTools[1])),
                     McpServerDomainCommand("daemon", "", listOf(conflictingTools[2])),
+                    McpServerDomainCommand("environment", "", listOf(conflictingTools[3])),
                 ),
             )
         }
@@ -519,6 +542,19 @@ val cliCommandsTest by testSuite {
             assertEquals("/tmp/isolated-daemon.yml", reg.daemon.configPath)
             0
         })
+        assertEquals(0, dispatchCli(
+            listOf("environment", "list"),
+            { _, _ -> fail("Unexpected output") },
+            withMcpDomains = { _, _ -> fail("Built-in environment must NEVER query MCP domains") },
+        ) { leaf ->
+            assertIs<EnvironmentListCommand>(leaf)
+            0
+        })
+        assertNotEquals(0, dispatchCli(
+            listOf("environment", "shadow"),
+            { _, _ -> },
+            withMcpDomains = { _, _ -> fail("Built-in environment domain must NEVER be shadowed by MCP") },
+        ) { fail("Unknown environment subcommand must not execute") })
     }
 
     test("runtime failures propagate rather than becoming parser errors") {

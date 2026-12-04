@@ -3,7 +3,6 @@ package io.github.stream29.kodex.cli.app
 import com.charleskorn.kaml.SingleLineStringStyle
 import com.charleskorn.kaml.Yaml
 import com.charleskorn.kaml.YamlConfiguration
-import io.github.stream29.kodex.cli.rpc.RpcServices
 import io.github.stream29.kodex.clientagent.ClientAgentConfigStore
 import io.github.stream29.kodex.clientagent.ClientAgentDaemonOptions
 import io.github.stream29.kodex.clientagent.CloudDeviceLoginRole
@@ -16,7 +15,7 @@ import io.github.stream29.kodex.env.protocol.BackendInstanceId
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.parseNormalizedBackendEndpoint
 import io.github.stream29.kodex.env.protocol.validateRemoteBackendUrl
-import io.github.stream29.kodex.rpc.client.RestoringRpcClient
+import io.github.stream29.kodex.rpc.client.http.httpOAuthAttemptBusiness
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.CoroutineFileSystem
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSystem
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.writePrivateStringAtomically
@@ -135,8 +134,9 @@ internal suspend fun executeCliConfigCommand(
     defaultHome: () -> Path = { KodexHome },
     fileSystem: CoroutineFileSystem = SystemCoroutineFileSystem,
     verifyConnection: suspend (backendUrl: String, token: String) -> Unit = { backendUrl, token ->
-        withCloudRpcClient(backendUrl, token) { connection ->
-            RpcServices(RestoringRpcClient(connection)).global.getAuthentication()
+        preflightCloudBackendSession(backendUrl, token)
+        withCloudNativeGlobalBusiness(backendUrl, token, ::httpOAuthAttemptBusiness) { global ->
+            global.getAuthentication()
         }
     },
     writeStdout: (String) -> Unit = ::println,

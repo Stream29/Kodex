@@ -29,8 +29,9 @@ To create a session, connect a `kodex daemon` from the intended execution machin
 even if that machine also hosts the backend. See [daemon registration](app/cloud-backend/README.md#4-issuing--revoking-tokens-and-environments).
 
 ```sh
+kodex environment list
 kodex session list --include-archived
-kodex session spawn --env-id workstation --cwd '~/project'
+kodex session spawn --cwd 'workstation:~/project'
 printf '%s\n' 'Run the test suite' | kodex agent submit --agent 12 --stdin
 kodex agent status --agent 12
 kodex agent fork --agent 12
@@ -42,8 +43,9 @@ kodex agent fork --agent 12
 finishes. Inside an Agent shell, `spawn` inherits the calling Session's model
 configuration and, if the execution environment is unchanged, its working directory.
 Outside an Agent shell, `spawn` automatically selects a sole online daemon, or
-requires `--env-id` when more than one is online. Without `--cwd`, a new standalone
-session starts in the selected daemon's home, not the CLI or backend directory.
+requires `--cwd <env_name>:<path>` (using a name from `kodex environment list`) when
+more than one is online. Without `--cwd`, a new standalone session starts in the
+selected daemon's home, not the CLI or backend directory.
 
 `agent fork` copies the explicitly selected root or child Agent's current effective
 history into a new independent Session. The JSON result contains the new

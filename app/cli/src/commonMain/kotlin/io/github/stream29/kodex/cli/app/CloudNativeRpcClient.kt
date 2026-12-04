@@ -2,23 +2,16 @@ package io.github.stream29.kodex.cli.app
 
 import io.github.stream29.kodex.backend.BackendBusinessProtocol
 import io.github.stream29.kodex.env.protocol.HttpUpgradeRejection
-import io.github.stream29.kodex.env.protocol.classifyHttpUpgradeFailure
 import io.github.stream29.kodex.env.protocol.classifyHttpUpgradeStatus
 import io.github.stream29.kodex.env.protocol.parseNormalizedBackendEndpoint
-import io.github.stream29.kodex.rpc.client.RpcWireSerializers
-import io.github.stream29.kodex.rpc.local.ActiveRpcPeer
-import io.github.stream29.kodex.rpc.local.BackendConnectionState
-import io.github.stream29.kodex.rpc.local.FrontendRpcConnection
-import io.github.stream29.kodex.rpc.local.ManagedFrontendRpcConnection
-import io.github.stream29.kodex.rpc.websocket.WebSocketRpcTransport
+import io.github.stream29.kodex.rpc.client.http.BusinessHttpClient
+import io.github.stream29.kodex.rpc.client.http.withBearerBusinessHttpClient
+import io.github.stream29.kodex.utils.ktorclientext.createPlatformHttpClient
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.CoroutineFileSystem
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSystem
 import io.github.stream29.kodex.utils.osenvironment.environmentVariable
 import io.ktor.client.HttpClient
 import io.ktor.client.plugins.HttpTimeout
-import io.ktor.client.plugins.ResponseException
-import io.ktor.client.plugins.websocket.WebSockets
-import io.ktor.client.plugins.websocket.webSocketSession
 import io.ktor.client.request.get
 import io.ktor.client.request.header
 import io.ktor.client.statement.bodyAsText
@@ -27,24 +20,12 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
-import io.ktor.websocket.close
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
-import kotlinx.coroutines.cancelAndJoin
-import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeout
 import kotlinx.io.files.Path
-import kotlinx.rpc.krpc.client.InitializedKrpcClient
-import kotlinx.rpc.krpc.rpcClientConfig
-import kotlinx.rpc.krpc.serialization.json.json
 
 internal data class CloudBackendConfig(
     val backendUrl: String,
@@ -52,8 +33,6 @@ internal data class CloudBackendConfig(
 ) {
     override fun toString(): String = "CloudBackendConfig(backendUrl=$backendUrl, token=<redacted>)"
 }
-
-internal const val CloudRpcEndpointPath: String = "/rpc/v1"
 
 internal class MissingCloudBackendConfigurationException(message: String) : IllegalStateException(message)
 internal class CloudBackendAuthenticationRequiredException(message: String) : IllegalStateException(message)
@@ -129,14 +108,7 @@ internal fun normalizeCloudBackendUrl(value: String): String {
 internal fun cloudBackendDisplayLabel(backendUrl: String): String =
     parseNormalizedBackendEndpoint(backendUrl).authority
 
-internal fun cloudBackendWebSocketUrl(
-    backendUrl: String,
-    protocol: String = BackendBusinessProtocol,
-): String = parseNormalizedBackendEndpoint(normalizeCloudBackendUrl(backendUrl))
-    .wsUrl("$CloudRpcEndpointPath?protocol=$protocol")
-
 private class CloudTerminalRejection(message: String) : IllegalStateException(message)
-private class CloudRecoveryFailed(val failure: Throwable) : IllegalStateException()
 
 internal fun terminalRejectionMessageForStatus(statusCode: Int): String? =
     when (classifyHttpUpgradeStatus(statusCode)) {
@@ -146,18 +118,14 @@ internal fun terminalRejectionMessageForStatus(statusCode: Int): String? =
         null -> null
     }
 
-private fun extractTerminalRejection(failure: Throwable): String? =
-    classifyHttpUpgradeFailure(failure) { (it as? ResponseException)?.response?.status?.value }
-        ?.let { terminalRejectionMessageForStatus(it.statusCode) }
-
-internal fun createCloudRpcHttpClient(): HttpClient = HttpClient {
-    followRedirects = false
-    install(WebSockets)
-    install(HttpTimeout) {
-        connectTimeoutMillis = 10_000
-        requestTimeoutMillis = 30_000
-    }
-}
+/** HTTP foundation entry for the coordinated cutover; no legacy WS preflight or reconnect owner. */
+internal suspend fun <R> withCloudNativeBusinessClient(
+    backendUrl: String,
+    token: String,
+    block: suspend CoroutineScope.(BusinessHttpClient) -> R,
+): R = withBearerBusinessHttpClient(
+    normalizeCloudBackendUrl(backendUrl), validateBackendTokenValue(token), ::createPlatformHttpClient, block,
+)
 
 /**
  * Verifies authentication and the business protocol via `GET <backendUrl>/api/v1/auth/session`.
@@ -210,95 +178,5 @@ internal suspend fun checkCloudBackendSessionResponse(statusCode: Int, readBody:
     val protocol = (root["business_protocol"] as? JsonPrimitive)?.takeIf { it.isString }?.content?.trim()
     check(protocol == BackendBusinessProtocol) {
         "Cloud backend business protocol is missing or incompatible with this client ($BackendBusinessProtocol)."
-    }
-}
-
-internal suspend fun <R> withCloudRpcClient(
-    backendUrl: String,
-    token: String,
-    block: suspend CoroutineScope.(FrontendRpcConnection) -> R,
-): R = coroutineScope {
-    val validatedUrl = normalizeCloudBackendUrl(backendUrl)
-    val validatedToken = validateBackendTokenValue(token)
-    val wsUrl = cloudBackendWebSocketUrl(validatedUrl, BackendBusinessProtocol)
-    val http = createCloudRpcHttpClient()
-    val connection = ManagedFrontendRpcConnection()
-    val initial = CompletableDeferred<Unit>()
-
-    // Always run the upstream WebSocket transport and kRPC client off any caller-owned
-    // runBlocking main-thread EventLoop so native desktop WebViewWindow.run() pumps
-    // (GTK main loop, AppKit NSApp.run, Win32 message loop) never starve RPC traffic.
-    val loop = launch(Dispatchers.Default) connectionLoop@{
-        while (true) {
-            if (connection.state.value == BackendConnectionState.Failed) return@connectionLoop
-            var transport: WebSocketRpcTransport? = null
-            var peer: ActiveRpcPeer? = null
-            try {
-                val socket = withTimeout(10_000) {
-                    http.webSocketSession(wsUrl) {
-                        header(HttpHeaders.Authorization, "Bearer $validatedToken")
-                        header("X-Kodex-Protocol", BackendBusinessProtocol)
-                    }
-                }
-                try {
-                    val opened = WebSocketRpcTransport(socket, currentCoroutineContext()).also {
-                        transport = it
-                    }
-                    val client = object : InitializedKrpcClient(
-                        rpcClientConfig { serialization { json { serializersModule = RpcWireSerializers } } },
-                        opened,
-                    ) {}
-                    val replacement = ActiveRpcPeer(client) { opened.alive }.also { peer = it }
-                    try {
-                        connection.install(replacement)
-                    } catch (failure: Throwable) {
-                        currentCoroutineContext().ensureActive()
-                        if (connection.state.value == BackendConnectionState.Failed) return@connectionLoop
-                        if (opened.alive) throw CloudRecoveryFailed(failure)
-                    }
-                    if (opened.alive) {
-                        initial.complete(Unit)
-                        opened.awaitClosed()
-                    }
-                } finally {
-                    withContext(NonCancellable) { socket.close() }
-                }
-            } catch (recovery: CloudRecoveryFailed) {
-                throw recovery.failure
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (failure: Throwable) {
-                currentCoroutineContext().ensureActive()
-                val terminal = extractTerminalRejection(failure)
-                if (terminal != null) {
-                    connection.fail(terminal)
-                    initial.completeExceptionally(CloudTerminalRejection(terminal))
-                    return@connectionLoop
-                }
-                if (failure is Error) throw failure
-                if (transport?.alive == true) throw failure
-                if (!initial.isCompleted) {
-                    initial.completeExceptionally(
-                        IllegalStateException("Could not connect to cloud backend at $validatedUrl."),
-                    )
-                    return@connectionLoop
-                }
-            } finally {
-                peer?.let(connection::detach)
-                withContext(NonCancellable) { transport?.shutdown() }
-            }
-            if (connection.state.value == BackendConnectionState.Failed) return@connectionLoop
-            delay(500)
-        }
-    }
-
-    try {
-        initial.await()
-        block(connection)
-    } finally {
-        withContext(NonCancellable) {
-            loop.cancelAndJoin()
-            http.close()
-        }
     }
 }

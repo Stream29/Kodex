@@ -1,6 +1,6 @@
 package io.github.stream29.kodex.cli.app
 
-import io.github.stream29.kodex.rpc.contract.GlobalRpc
+import io.github.stream29.kodex.rpc.contract.http.GlobalBusiness
 import io.github.stream29.kodex.rpc.models.BackendSettings
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
@@ -9,7 +9,7 @@ import kotlinx.serialization.json.Json
 
 private val settingsJson = Json { encodeDefaults = true }
 
-internal suspend fun getCliSettings(rpc: GlobalRpc, writeStdout: (String) -> Unit, writeStderr: (String) -> Unit): Int {
+internal suspend fun getCliSettings(rpc: GlobalBusiness, writeStdout: (String) -> Unit, writeStderr: (String) -> Unit): Int {
     val current = readSettings(rpc, writeStderr) ?: return 1
     writeStdout(settingsJson.encodeToString(BackendSettings.serializer(), current))
     return 0
@@ -17,7 +17,7 @@ internal suspend fun getCliSettings(rpc: GlobalRpc, writeStdout: (String) -> Uni
 
 internal suspend fun setCliSettings(
     command: SettingsSetCommand,
-    rpc: GlobalRpc,
+    rpc: GlobalBusiness,
     readStdin: () -> String,
     writeStderr: (String) -> Unit,
 ): Int {
@@ -57,7 +57,7 @@ internal suspend fun setCliSettings(
     return 0
 }
 
-private suspend fun readSettings(rpc: GlobalRpc, writeStderr: (String) -> Unit): BackendSettings? =
+private suspend fun readSettings(rpc: GlobalBusiness, writeStderr: (String) -> Unit): BackendSettings? =
     try {
         rpc.getSettings()
     } catch (failure: Throwable) {

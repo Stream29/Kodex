@@ -20,6 +20,7 @@ import com.github.ajalt.clikt.parameters.options.switch
 import com.github.ajalt.clikt.parameters.types.int
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
+import io.github.stream29.kodex.env.workspace.parseQualifiedCwd
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.ReasoningEffort
 import io.github.stream29.kodex.openai.ReasoningEffortSerializer
@@ -30,6 +31,16 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.decodeFromJsonElement
+
+public class EnvironmentCommand : KodexGroupCommand(
+    "environment", "Inspect execution environments registered on the backend.",
+    EnvironmentListCommand(),
+    isToolGroup = true,
+)
+
+public class EnvironmentListCommand : KodexToolLeafCommand(
+    "list", "List registered execution environments and their status as JSON.",
+)
 
 public class SessionCommand : KodexGroupCommand(
     "session", "List and manage independent Sessions.",
@@ -65,7 +76,11 @@ public class AgentStatusCommand : ExplicitAgentOperation(
 
 public class AgentSpawnCommand : SessionAgentOperation("spawn", "Delegate one task as a new child of the calling Agent.") {
     public val name: String by option("--name", metavar = "NAME", help = "Child name shown in the parent's history.").required()
-    public val cwd: String? by option("--cwd", metavar = "DIR", help = "Initial directory, relative to this CLI process if needed.")
+    public val cwd: String? by option(
+        "--cwd",
+        metavar = "ENV:DIR",
+        help = "Initial workspace <env_name>:<path> on the calling Agent's bound environment. Relative paths resolve from the parent working directory on that daemon.",
+    )
     public val model: OpenAiModelId? by option("--model", metavar = "MODEL", help = "Override the calling Agent's model.")
         .convert { require(it.isNotBlank()) { "Model must not be blank." }; OpenAiModelId(it) }
     public val reasoningEffort: ReasoningEffort? by option("--reasoning-effort", metavar = "EFFORT", help = "Override the calling Agent's reasoning effort.")
@@ -77,9 +92,9 @@ public class AgentSpawnCommand : SessionAgentOperation("spawn", "Delegate one ta
 
     override fun validate() {
         if (name.isBlank() || name.any { it.isISOControl() }) {
-            throw UsageError("Name must be non-blank single-line text.", paramName = "--name")
+            throw UsageError("Name must not be blank single-line text.", paramName = "--name")
         }
-        if (cwd?.isBlank() == true) throw UsageError("Working directory must not be blank.", paramName = "--cwd")
+        cwd?.let { validateQualifiedCwdOption(it) }
         if ((message as? CliPayloadInput.Inline)?.value?.isBlank() == true) {
             throw UsageError("Task text must not be blank.", paramName = "--message")
         }
@@ -91,8 +106,11 @@ public class SessionSpawnCommand : SessionAgentOperation("spawn", "Create an ind
         super.help(context) + "\n\nFor a temporary task, keep the returned `root_agent_id`. " +
             "After accepting the result, archive the Session with `kodex session archive --agent <root_agent_id>`."
 
-    public val cwd: String? by option("--cwd", metavar = "DIR", help = "Initial directory on the selected daemon. Defaults to the inherited directory or daemon home.")
-    public val envId: String? by option("--env-id", metavar = "ENV_ID", help = "Online daemon ID. Defaults to the calling Agent's environment or the only online daemon.")
+    public val cwd: String? by option(
+        "--cwd",
+        metavar = "ENV:DIR",
+        help = "Initial workspace <env_name>:<path> (for example, thinkpad:/repo or 'win11:C:\\repo'). See `kodex environment list`. Omit to inherit or use the only online daemon.",
+    )
     public val model: OpenAiModelId? by option("--model", metavar = "MODEL", help = "Override the initial model.")
         .convert { require(it.isNotBlank()) { "Model must not be blank." }; OpenAiModelId(it) }
     public val reasoningEffort: ReasoningEffort? by option("--reasoning-effort", metavar = "EFFORT", help = "Override the initial reasoning effort.")
@@ -108,8 +126,15 @@ public class SessionSpawnCommand : SessionAgentOperation("spawn", "Create an ind
     public val message: CliPayloadInput<String>? by textOperationInput("--message", "Initial message text.")
 
     override fun validate() {
-        if (cwd?.isBlank() == true) throw UsageError("Working directory must not be blank.", paramName = "--cwd")
-        if (envId?.isBlank() == true) throw UsageError("Environment ID must not be blank.", paramName = "--env-id")
+        cwd?.let { validateQualifiedCwdOption(it) }
+    }
+}
+
+private fun validateQualifiedCwdOption(raw: String) {
+    if (raw.isBlank()) throw UsageError("Working directory must not be blank.", paramName = "--cwd")
+    if ('\u0000' in raw) throw UsageError("Working directory must not contain NUL bytes.", paramName = "--cwd")
+    if (parseQualifiedCwd(raw) == null) {
+        throw UsageError("Working directory must be in the form <env_name>:<path>.", paramName = "--cwd")
     }
 }
 
@@ -188,6 +213,13 @@ public data class CliSessionCatalogRow(
     @SerialName("is_active") public val isActive: Boolean,
     @SerialName("created_at") public val createdAt: String?,
     @SerialName("updated_at") public val updatedAt: String?,
+)
+
+@Serializable
+public data class CliEnvironmentListRow(
+    @SerialName("env_name") public val envName: String?,
+    public val status: String,
+    @SerialName("cwd_unusable_reason") public val cwdUnusableReason: String? = null,
 )
 
 @Serializable

@@ -8,7 +8,9 @@ import io.github.stream29.kodex.clientagent.ClientAgentConfig
 import io.github.stream29.kodex.clientagent.ClientAgentConfigStore
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSystem
-import io.ktor.client.plugins.websocket.WebSocketCapability
+import io.github.stream29.kodex.utils.ktorclientext.createPlatformHttpClient
+import io.ktor.client.plugins.HttpTimeoutCapability
+import io.ktor.client.plugins.sse.SSECapability
 import kotlinx.cinterop.alloc
 import kotlinx.cinterop.memScoped
 import kotlinx.cinterop.ptr
@@ -20,11 +22,12 @@ import kotlin.test.assertEquals
 import kotlin.test.assertTrue
 
 val cloudRpcHttpClientEngineTest by testSuite(compartment = { TestCompartment.RealTime }) {
-    test("linuxX64CloudRpcHttpClientUsesKodexCurlWithWebSocketSupport") {
-        val client = createCloudRpcHttpClient()
+    test("linuxX64PlatformHttpClientUsesKodexCurlWithSseAndTimeoutSupport") {
+        val client = createPlatformHttpClient()
         try {
             assertEquals("KodexCurlClientEngine", client.engine::class.simpleName)
-            assertTrue(WebSocketCapability in client.engine.supportedCapabilities)
+            assertTrue(HttpTimeoutCapability in client.engine.supportedCapabilities)
+            assertTrue(SSECapability in client.engine.supportedCapabilities)
         } finally {
             client.close()
         }

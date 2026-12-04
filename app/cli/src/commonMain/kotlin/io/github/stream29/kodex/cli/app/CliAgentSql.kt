@@ -1,6 +1,9 @@
 package io.github.stream29.kodex.cli.app
 
-import io.github.stream29.kodex.cli.rpc.RpcServices
+import io.github.stream29.kodex.backend.http.BusinessCallException
+import io.github.stream29.kodex.backend.http.BusinessCallFailure
+import io.github.stream29.kodex.backend.http.BusinessErrorCode
+import io.github.stream29.kodex.rpc.contract.http.FrontendBusiness
 import io.github.stream29.kodex.rpc.models.*
 import io.github.stream29.kodex.utils.rpcexception.BackendLocalCredentialRequired
 import kotlinx.coroutines.CancellationException
@@ -8,7 +11,7 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 
 internal suspend fun executeAgentSql(
-    command: AgentSqlCommand, services: RpcServices, readStdin: () -> String, write: (String) -> Unit,
+    command: AgentSqlCommand, services: FrontendBusiness, readStdin: () -> String, write: (String) -> Unit,
 ): Int {
     val sql = if (command.input == AgentSqlInput.Stdin) {
         try {
@@ -34,6 +37,14 @@ internal suspend fun executeAgentSql(
         throw cancelled
     } catch (_: BackendLocalCredentialRequired) {
         return writeAgentSqlError(AgentSqlError.DENIED, "Agent SQL requires the local backend credential.", write)
+    } catch (failure: BusinessCallException) {
+        val reported = (failure.failure as? BusinessCallFailure.Reported)?.error
+        if (reported != null && (reported.code == BusinessErrorCode.FORBIDDEN ||
+                reported.code == BusinessErrorCode.SQL_REQUIRES_OPERATOR_BEARER)
+        ) {
+            return writeAgentSqlError(AgentSqlError.DENIED, "Agent SQL requires the local backend credential.", write)
+        }
+        return writeAgentSqlError(AgentSqlError.UNAVAILABLE, "The selected backend did not return an SQL result.", write)
     } catch (failure: Throwable) {
         if (failure is Error) throw failure
         currentCoroutineContext().ensureActive()

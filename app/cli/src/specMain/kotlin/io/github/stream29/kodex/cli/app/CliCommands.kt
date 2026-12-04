@@ -207,6 +207,7 @@ public class KodexCommand(
     AppCommand(),
     ConfigCommand(),
     DaemonCommand(),
+    EnvironmentCommand(),
     TerminalCommand(),
     AskCommand(),
     ScheduleCommand(),
