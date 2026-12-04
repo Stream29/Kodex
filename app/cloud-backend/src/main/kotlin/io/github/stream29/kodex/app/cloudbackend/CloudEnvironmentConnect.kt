@@ -1,0 +1,629 @@
+@file:OptIn(kotlin.time.ExperimentalTime::class)
+
+package io.github.stream29.kodex.app.cloudbackend
+
+import io.github.stream29.kodex.env.protocol.EnvironmentCliDownloadPrefix
+import io.github.stream29.kodex.env.protocol.EnvironmentConnectUnixScriptPath
+import io.github.stream29.kodex.env.protocol.EnvironmentConnectWindowsScriptPath
+import io.github.stream29.kodex.env.protocol.EnvironmentEnrollmentRedeemPath
+import io.github.stream29.kodex.env.protocol.EnvironmentEnrollmentRedeemRequest
+import io.github.stream29.kodex.env.protocol.EnvironmentEnrollmentRedeemResponse
+import io.github.stream29.kodex.env.protocol.EnvironmentId
+import io.github.stream29.kodex.env.protocol.TokenRole
+import io.github.stream29.kodex.env.protocol.normalizeOptionalEnvironmentDisplayName
+import io.github.stream29.kodex.rpc.models.EnvironmentConnectCommand
+import io.github.stream29.kodex.rpc.models.EnvironmentConnectRequest
+import io.github.stream29.kodex.utils.redis.SharedRedisClient
+import io.github.stream29.kodex.utils.redis.awaitRedisCancellable
+import io.ktor.http.ContentType
+import io.ktor.http.HttpHeaders
+import io.ktor.http.HttpStatusCode
+import io.ktor.server.application.install
+import io.ktor.server.plugins.bodylimit.RequestBodyLimit
+import io.ktor.server.request.receiveNullable
+import io.ktor.server.response.header
+import io.ktor.server.response.respond
+import io.ktor.server.response.respondBytes
+import io.ktor.server.response.respondFile
+import io.ktor.server.response.respondText
+import io.ktor.server.routing.Routing
+import io.ktor.server.routing.get
+import io.ktor.server.routing.post
+import io.ktor.server.routing.route
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.Json
+import java.io.File
+import java.net.URI
+import java.net.http.HttpClient
+import java.net.http.HttpRequest
+import java.net.http.HttpResponse
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
+import java.security.MessageDigest
+import java.time.Duration as JavaDuration
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import kotlin.time.Clock
+import kotlin.time.Duration
+import kotlin.time.Duration.Companion.minutes
+import kotlin.time.Instant
+
+internal object CloudBackendBuildInfo {
+    val version: String by lazy {
+        val fromResource = CloudBackendBuildInfo::class.java.classLoader
+            ?.getResourceAsStream("kodex-cloud-version.txt")
+            ?.bufferedReader()
+            ?.use { it.readText().trim() }
+            ?.takeIf { it.isNotBlank() }
+        val fromPackage = CloudBackendServerConfig::class.java.`package`?.implementationVersion
+            ?.trim()
+            ?.takeIf { it.isNotBlank() }
+        fromResource ?: fromPackage ?: "0.9.1"
+    }
+}
+
+internal fun defaultCliReleaseBaseUrl(): String =
+    "https://github.com/Stream29/Kodex/releases/download/v${CloudBackendBuildInfo.version}"
+
+@Serializable
+private data class StoredEnvironmentEnrollment(
+    val displayName: String? = null,
+    val foreground: Boolean = false,
+    val backendUrl: String,
+    val expiresAtEpochMillis: Long,
+)
+
+internal sealed interface RedeemEnrollmentResult {
+    data class Redeemed(val response: EnvironmentEnrollmentRedeemResponse) : RedeemEnrollmentResult
+    data object InvalidOrExpired : RedeemEnrollmentResult
+    data object RateLimited : RedeemEnrollmentResult
+}
+
+internal class CloudEnvironmentConnectStore(
+    private val sharedRedis: SharedRedisClient?,
+    private val tokenStore: PostgresDeviceTokenStore,
+    namespace: String = "default",
+    private val clock: Clock = Clock.System,
+    private val ttl: Duration = 15.minutes,
+) {
+    private val keyPrefix = "kodex:env-connect:${namespace.trim()}"
+    private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true; explicitNulls = true }
+    private val fallback = ConcurrentHashMap<String, StoredEnvironmentEnrollment>()
+    private val rateLimiter = ConcurrentHashMap<String, ArrayDeque<Long>>()
+
+    suspend fun issueConnectCommand(
+        backendBaseUrl: String,
+        request: EnvironmentConnectRequest,
+    ): EnvironmentConnectCommand {
+        val cleanName = try {
+            normalizeOptionalEnvironmentDisplayName(request.displayName)
+        } catch (invalid: IllegalArgumentException) {
+            throw IllegalArgumentException(invalid.message ?: "Invalid environment display name.", InvalidEnvironmentConnectRequest())
+        }
+        val cleanBaseUrl = backendBaseUrl.trim().trimEnd('/')
+        require(cleanBaseUrl.isNotBlank()) { "Public backend URL is required to issue an environment connect command." }
+
+        val token = "kdex_enr_${randomUrlSafeToken(24)}"
+        val now = clock.now()
+        val expiresAt = now + ttl
+        val stored = StoredEnvironmentEnrollment(
+            displayName = cleanName,
+            foreground = request.foreground,
+            backendUrl = cleanBaseUrl,
+            expiresAtEpochMillis = expiresAt.toEpochMilliseconds(),
+        )
+        val key = "$keyPrefix:${sha256Hex(token)}"
+        if (sharedRedis != null) {
+            val ttlSeconds = ttl.inWholeSeconds.coerceAtLeast(1L)
+            sharedRedis.connectStrings().use { conn ->
+                conn.async().setex(key, ttlSeconds, json.encodeToString(StoredEnvironmentEnrollment.serializer(), stored))
+                    .awaitRedisCancellable()
+            }
+        } else {
+            pruneFallback(now.toEpochMilliseconds())
+            fallback[key] = stored
+        }
+
+        val unixArgs = buildList {
+            add("--token")
+            add(token)
+            if (cleanName != null) {
+                add("--name")
+                add(posixSingleQuote(cleanName))
+            }
+            if (request.foreground) add("--foreground")
+        }.joinToString(" ")
+        val unixCmd = "curl -fsSL ${posixSingleQuote("$cleanBaseUrl$EnvironmentConnectUnixScriptPath")} | sh -s -- $unixArgs"
+
+        val winParams = buildList {
+            add("-Token ${psSingleQuote(token)}")
+            if (cleanName != null) add("-Name ${psSingleQuote(cleanName)}")
+            if (request.foreground) add("-Foreground")
+        }.joinToString(" ")
+        val windowsCmd = "& ([scriptblock]::Create((irm ${psSingleQuote("$cleanBaseUrl$EnvironmentConnectWindowsScriptPath")}))) $winParams"
+
+        return EnvironmentConnectCommand(
+            unixCommand = unixCmd,
+            windowsCommand = windowsCmd,
+            expiresAt = expiresAt,
+            displayName = cleanName,
+            foreground = request.foreground,
+        )
+    }
+
+    suspend fun redeem(
+        clientIp: String,
+        request: EnvironmentEnrollmentRedeemRequest,
+    ): RedeemEnrollmentResult {
+        val nowMillis = clock.now().toEpochMilliseconds()
+        if (!allowIp(clientIp, nowMillis)) return RedeemEnrollmentResult.RateLimited
+
+        val token = request.enrollmentToken.trim()
+        if (token.isBlank() || token.any { it.isWhitespace() || it.isISOControl() }) {
+            return RedeemEnrollmentResult.InvalidOrExpired
+        }
+        val key = "$keyPrefix:${sha256Hex(token)}"
+        val stored = if (sharedRedis != null) {
+            sharedRedis.connectStrings().use { conn ->
+                conn.async().getdel(key).awaitRedisCancellable()
+            }?.let { raw ->
+                runCatching { json.decodeFromString(StoredEnvironmentEnrollment.serializer(), raw) }.getOrNull()
+            }
+        } else {
+            pruneFallback(nowMillis)
+            fallback.remove(key)
+        } ?: return RedeemEnrollmentResult.InvalidOrExpired
+
+        if (stored.expiresAtEpochMillis <= nowMillis) return RedeemEnrollmentResult.InvalidOrExpired
+
+        val candidateTargetName = runCatching {
+            normalizeOptionalEnvironmentDisplayName(request.displayName)
+                ?: normalizeOptionalEnvironmentDisplayName(request.hostname)
+        }.getOrNull()
+        val envId = EnvironmentId(UUID.randomUUID().toString())
+        val displayName = stored.displayName
+            ?: candidateTargetName
+            ?: "env-${envId.value.take(8)}"
+
+        val label = "env-${displayName.take(64)}"
+        val issued = withContext(tokenStore.ioDispatcher) {
+            tokenStore.createToken(
+                label = label,
+                role = TokenRole.EnvironmentAgent,
+                boundEnvironmentId = envId,
+            )
+        }
+        return RedeemEnrollmentResult.Redeemed(
+            EnvironmentEnrollmentRedeemResponse(
+                environmentId = envId,
+                displayName = displayName,
+                agentToken = issued.plaintextToken,
+                backendUrl = stored.backendUrl,
+            ),
+        )
+    }
+
+    private fun allowIp(clientIp: String, nowMillis: Long): Boolean {
+        val key = clientIp.trim().ifEmpty { "unknown" }
+        val deque = rateLimiter.computeIfAbsent(key) { ArrayDeque() }
+        synchronized(deque) {
+            val cutoff = nowMillis - 60_000L
+            while (deque.isNotEmpty() && deque.first() <= cutoff) {
+                deque.removeFirst()
+            }
+            if (deque.size >= 20) return false
+            deque.addLast(nowMillis)
+            return true
+        }
+    }
+
+    private fun pruneFallback(nowMillis: Long) {
+        val iter = fallback.entries.iterator()
+        while (iter.hasNext()) {
+            if (iter.next().value.expiresAtEpochMillis <= nowMillis) iter.remove()
+        }
+    }
+}
+
+internal class InvalidEnvironmentConnectRequest : Exception()
+
+internal sealed interface CliAssetResolution {
+    data class LocalFile(val file: File, val contentType: ContentType) : CliAssetResolution
+    data class Bytes(val bytes: ByteArray, val contentType: ContentType) : CliAssetResolution
+    data class Missing(val assetName: String) : CliAssetResolution
+    data object InvalidName : CliAssetResolution
+}
+
+internal class CloudCliAssetService(
+    private val cliAssetsDir: File?,
+    private val releaseBaseUrl: String?,
+    private val version: String = CloudBackendBuildInfo.version,
+    private val httpClient: HttpClient = HttpClient.newBuilder()
+        .followRedirects(HttpClient.Redirect.NORMAL)
+        .connectTimeout(JavaDuration.ofSeconds(15))
+        .build(),
+) {
+    private val fetchLocks = ConcurrentHashMap<String, Mutex>()
+
+    suspend fun resolveAsset(requestedName: String): CliAssetResolution {
+        val spec = parseAssetSpec(requestedName) ?: return CliAssetResolution.InvalidName
+        val contentType = if (spec.isChecksums) ContentType.Text.Plain else ContentType.Application.OctetStream
+        val candidateNames = listOf(spec.canonicalName, spec.aliasName).distinct()
+
+        cliAssetsDir?.let { dir ->
+            for (name in candidateNames) {
+                val file = File(dir, name)
+                if (file.isFile) return CliAssetResolution.LocalFile(file, contentType)
+            }
+        }
+
+        for (name in candidateNames) {
+            val resourceBytes = CloudCliAssetService::class.java.classLoader
+                ?.getResourceAsStream("static/cli/$name")
+                ?.use { it.readBytes() }
+            if (resourceBytes != null) return CliAssetResolution.Bytes(resourceBytes, contentType)
+        }
+
+        if (spec.isChecksums && cliAssetsDir != null) {
+            val localArchives = listLocalArchiveNames(cliAssetsDir)
+            if (localArchives.isNotEmpty()) {
+                val manifest = withContext(Dispatchers.IO) {
+                    localArchives.joinToString("\n") { archive ->
+                        val digest = sha256File(File(cliAssetsDir, archive))
+                        "$digest  $archive"
+                    } + "\n"
+                }
+                return CliAssetResolution.Bytes(manifest.encodeToByteArray(), ContentType.Text.Plain)
+            }
+        }
+
+        val remoteBase = releaseBaseUrl?.trim()?.trimEnd('/')?.takeIf { it.isNotEmpty() }
+        if (remoteBase != null && cliAssetsDir != null) {
+            val lock = fetchLocks.computeIfAbsent(spec.canonicalName) { Mutex() }
+            lock.withLock {
+                val cached = File(cliAssetsDir, spec.canonicalName)
+                if (cached.isFile) return CliAssetResolution.LocalFile(cached, contentType)
+                val fetched = withContext(Dispatchers.IO) {
+                    downloadAndCache(remoteBase, spec.canonicalName, cliAssetsDir)
+                }
+                if (fetched != null) return CliAssetResolution.LocalFile(fetched, contentType)
+            }
+        }
+
+        return CliAssetResolution.Missing(spec.canonicalName)
+    }
+
+    private fun downloadAndCache(baseUrl: String, fileName: String, targetDir: File): File? = runCatching {
+        if (!targetDir.exists()) targetDir.mkdirs()
+        val request = HttpRequest.newBuilder()
+            .uri(URI.create("$baseUrl/$fileName"))
+            .timeout(JavaDuration.ofSeconds(90))
+            .GET()
+            .build()
+        val tempFile = Files.createTempFile(targetDir.toPath(), ".dl-", ".tmp")
+        try {
+            val response = httpClient.send(request, HttpResponse.BodyHandlers.ofFile(tempFile))
+            if (response.statusCode() !in 200..299) {
+                Files.deleteIfExists(tempFile)
+                return null
+            }
+            val dest = File(targetDir, fileName).toPath()
+            Files.move(tempFile, dest, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
+            dest.toFile()
+        } catch (t: Throwable) {
+            Files.deleteIfExists(tempFile)
+            throw t
+        }
+    }.getOrNull()
+
+    private fun listLocalArchiveNames(dir: File): List<String> =
+        dir.listFiles()?.asSequence()
+            ?.filter { it.isFile && (it.name.endsWith(".tar.gz") || it.name.endsWith(".zip")) }
+            ?.map { it.name }
+            ?.sorted()
+            ?.toList()
+            ?: emptyList()
+
+    private data class AssetSpec(
+        val canonicalName: String,
+        val aliasName: String,
+        val isChecksums: Boolean,
+    )
+
+    private fun parseAssetSpec(raw: String): AssetSpec? {
+        if (raw.contains('/') || raw.contains('\\') || raw.contains("..") || raw.isBlank()) return null
+        val archiveMatch = ArchivePattern.matchEntire(raw)
+        if (archiveMatch != null) {
+            val suffix = archiveMatch.groupValues[2]
+            val ver = archiveMatch.groupValues[1].ifBlank { version }
+            return AssetSpec(
+                canonicalName = "kodex-$ver-$suffix",
+                aliasName = "kodex-$suffix",
+                isChecksums = false,
+            )
+        }
+        val checksumMatch = ChecksumPattern.matchEntire(raw)
+        if (checksumMatch != null) {
+            val ver = checksumMatch.groupValues[1].ifBlank { version }
+            return AssetSpec(
+                canonicalName = "kodex-$ver-SHA256SUMS.txt",
+                aliasName = "SHA256SUMS.txt",
+                isChecksums = true,
+            )
+        }
+        return null
+    }
+
+    private companion object {
+        val ArchivePattern = Regex("^kodex-(?:([0-9A-Za-z._-]+)-)?(linux-x64\\.tar\\.gz|linux-arm64\\.tar\\.gz|macos-arm64\\.tar\\.gz|windows-x64\\.zip)$")
+        val ChecksumPattern = Regex("^(?:kodex-([0-9A-Za-z._-]+)-)?SHA256SUMS\\.txt$")
+    }
+}
+
+internal fun Routing.installCloudEnvironmentConnectRoutes(
+    config: CloudBackendServerConfig,
+    trustedProxies: TrustedProxyAllowlist,
+    connectStore: CloudEnvironmentConnectStore?,
+    cliAssets: CloudCliAssetService,
+) {
+    route(EnvironmentConnectUnixScriptPath) {
+        install(NoStoreHeadersPlugin)
+        get {
+            val baseUrl = resolveEffectiveOrigin(call, config, trustedProxies).effectivePublicBaseUrl
+            val script = renderUnixConnectScript(baseUrl, CloudBackendBuildInfo.version)
+            call.respondText(script, ContentType.Text.Plain.withParameter("charset", "utf-8"))
+        }
+    }
+
+    route(EnvironmentConnectWindowsScriptPath) {
+        install(NoStoreHeadersPlugin)
+        get {
+            val baseUrl = resolveEffectiveOrigin(call, config, trustedProxies).effectivePublicBaseUrl
+            val script = renderWindowsConnectScript(baseUrl, CloudBackendBuildInfo.version)
+            call.respondText(script, ContentType.Text.Plain.withParameter("charset", "utf-8"))
+        }
+    }
+
+    route("$EnvironmentCliDownloadPrefix/{asset}") {
+        install(NoStoreHeadersPlugin)
+        get {
+            val asset = call.parameters["asset"].orEmpty()
+            when (val resolved = cliAssets.resolveAsset(asset)) {
+                CliAssetResolution.InvalidName ->
+                    call.respond(HttpStatusCode.BadRequest, CloudErrorResponse("Unsupported CLI asset name."))
+                is CliAssetResolution.Missing ->
+                    call.respond(
+                        HttpStatusCode.NotFound,
+                        CloudErrorResponse("CLI archive '${resolved.assetName}' is not staged on this backend."),
+                    )
+                is CliAssetResolution.LocalFile -> {
+                    call.response.header(HttpHeaders.ContentDisposition, "attachment; filename=\"${resolved.file.name}\"")
+                    call.respondFile(resolved.file)
+                }
+                is CliAssetResolution.Bytes -> {
+                    call.respondBytes(resolved.bytes, resolved.contentType)
+                }
+            }
+        }
+    }
+
+    if (connectStore != null) {
+        route(EnvironmentEnrollmentRedeemPath) {
+            install(NoStoreHeadersPlugin)
+            install(RequestBodyLimit) {
+                bodyLimit { MaxJsonBodyBytes.toLong() }
+            }
+            post {
+                val request = call.receiveNullable<EnvironmentEnrollmentRedeemRequest>()
+                    ?: return@post call.respond(HttpStatusCode.BadRequest, CloudErrorResponse("Invalid JSON body."))
+                val clientIp = clientIpRateLimitKey(call, trustedProxies)
+                when (val result = connectStore.redeem(clientIp, request)) {
+                    RedeemEnrollmentResult.RateLimited ->
+                        call.respond(HttpStatusCode.TooManyRequests, CloudErrorResponse("Too many enrollment attempts. Retry later."))
+                    RedeemEnrollmentResult.InvalidOrExpired ->
+                        call.respond(HttpStatusCode.Unauthorized, CloudErrorResponse("Enrollment token is invalid, expired, or already used."))
+                    is RedeemEnrollmentResult.Redeemed ->
+                        call.respond(HttpStatusCode.OK, result.response)
+                }
+            }
+        }
+    }
+}
+
+private fun sha256File(file: File): String {
+    val digest = MessageDigest.getInstance("SHA-256")
+    file.inputStream().use { input ->
+        val buf = ByteArray(8192)
+        while (true) {
+            val n = input.read(buf)
+            if (n <= 0) break
+            digest.update(buf, 0, n)
+        }
+    }
+    return digest.digest().joinToString("") { "%02x".format(it) }
+}
+
+private fun posixSingleQuote(value: String): String =
+    "'" + value.replace("'", "'\\''") + "'"
+
+private fun psSingleQuote(value: String): String =
+    "'" + value.replace("'", "''") + "'"
+
+internal fun renderUnixConnectScript(backendUrl: String, cliVersion: String): String {
+    val safeUrl = backendUrl.trimEnd('/')
+    val safeVer = cliVersion.trim()
+    return """
+        #!/usr/bin/env sh
+        set -eu
+
+        BACKEND_URL=${posixSingleQuote(safeUrl)}
+        CLI_VERSION=${posixSingleQuote(safeVer)}
+        TOKEN=""
+        ENV_NAME=""
+        FOREGROUND=0
+
+        while [ "${'$'}#" -gt 0 ]; do
+          case "${'$'}1" in
+            --token) TOKEN="${'$'}{2:-}"; shift 2 ;;
+            --name) ENV_NAME="${'$'}{2:-}"; shift 2 ;;
+            --foreground) FOREGROUND=1; shift 1 ;;
+            --backend-url) BACKEND_URL="${'$'}{2:-}"; shift 2 ;;
+            --version) CLI_VERSION="${'$'}{2:-}"; shift 2 ;;
+            -h|--help)
+              echo "Usage: curl -fsSL ${'$'}BACKEND_URL/connect.sh | sh -s -- --token <TOKEN> [--name <NAME>] [--foreground]"
+              exit 0
+              ;;
+            *)
+              echo "Unknown option: ${'$'}1" >&2
+              exit 1
+              ;;
+          esac
+        done
+
+        if [ -z "${'$'}TOKEN" ]; then
+          echo "Missing required --token <enrollment-token>." >&2
+          exit 1
+        fi
+
+        OS=${'$'}(uname -s)
+        ARCH=${'$'}(uname -m)
+        case "${'$'}OS/${'$'}ARCH" in
+          Linux/x86_64|Linux/amd64) TARGET="linux-x64" ;;
+          Linux/aarch64|Linux/arm64) TARGET="linux-arm64" ;;
+          Darwin/arm64|Darwin/aarch64) TARGET="macos-arm64" ;;
+          *)
+            echo "Unsupported platform: ${'$'}OS/${'$'}ARCH" >&2
+            exit 1
+            ;;
+        esac
+
+        ARCHIVE="kodex-${'$'}{CLI_VERSION}-${'$'}{TARGET}.tar.gz"
+        CHECKSUMS="kodex-${'$'}{CLI_VERSION}-SHA256SUMS.txt"
+        TMP_DIR=${'$'}(mktemp -d)
+        cleanup() { rm -rf "${'$'}TMP_DIR"; }
+        trap cleanup EXIT INT TERM
+
+        echo "Downloading Kodex CLI (${'$'}TARGET) from ${'$'}BACKEND_URL..."
+        curl -fsSL "${'$'}BACKEND_URL$EnvironmentCliDownloadPrefix/${'$'}ARCHIVE" -o "${'$'}TMP_DIR/${'$'}ARCHIVE"
+        curl -fsSL "${'$'}BACKEND_URL$EnvironmentCliDownloadPrefix/${'$'}CHECKSUMS" -o "${'$'}TMP_DIR/SHA256SUMS.txt"
+
+        EXPECTED_HASH=${'$'}(awk -v a="${'$'}ARCHIVE" -v b="kodex-${'$'}{TARGET}.tar.gz" '${'$'}2 == a || ${'$'}2 == b || ${'$'}2 == ("*" a) || ${'$'}2 == ("*" b) { print ${'$'}1; exit }' "${'$'}TMP_DIR/SHA256SUMS.txt")
+        if [ -z "${'$'}EXPECTED_HASH" ]; then
+          echo "Missing SHA-256 entry for ${'$'}ARCHIVE in ${'$'}CHECKSUMS" >&2
+          exit 1
+        fi
+        if command -v sha256sum >/dev/null 2>&1; then
+          ACTUAL_HASH=${'$'}(sha256sum "${'$'}TMP_DIR/${'$'}ARCHIVE" | awk '{print ${'$'}1}')
+        elif command -v shasum >/dev/null 2>&1; then
+          ACTUAL_HASH=${'$'}(shasum -a 256 "${'$'}TMP_DIR/${'$'}ARCHIVE" | awk '{print ${'$'}1}')
+        elif command -v openssl >/dev/null 2>&1; then
+          ACTUAL_HASH=${'$'}(openssl dgst -sha256 "${'$'}TMP_DIR/${'$'}ARCHIVE" | awk '{print ${'$'}NF}')
+        else
+          echo "Cannot verify SHA-256 checksum: missing sha256sum/shasum/openssl." >&2
+          exit 1
+        fi
+        if [ "${'$'}EXPECTED_HASH" != "${'$'}ACTUAL_HASH" ]; then
+          echo "Checksum mismatch for ${'$'}ARCHIVE" >&2
+          exit 1
+        fi
+
+        mkdir -p "${'$'}TMP_DIR/extract" "${'$'}HOME/.local/bin"
+        tar -xzf "${'$'}TMP_DIR/${'$'}ARCHIVE" -C "${'$'}TMP_DIR/extract"
+        BIN_SRC=""
+        if [ -f "${'$'}TMP_DIR/extract/kodex" ]; then
+          BIN_SRC="${'$'}TMP_DIR/extract/kodex"
+        else
+          BIN_SRC=${'$'}(find "${'$'}TMP_DIR/extract" -type f -name kodex | head -n 1 || true)
+        fi
+        if [ -z "${'$'}BIN_SRC" ] || [ ! -f "${'$'}BIN_SRC" ]; then
+          echo "Archive ${'$'}ARCHIVE did not contain kodex executable." >&2
+          exit 1
+        fi
+        cp "${'$'}BIN_SRC" "${'$'}HOME/.local/bin/kodex.tmp"
+        chmod 0755 "${'$'}HOME/.local/bin/kodex.tmp"
+        mv -f "${'$'}HOME/.local/bin/kodex.tmp" "${'$'}HOME/.local/bin/kodex"
+        echo "Installed kodex to ${'$'}HOME/.local/bin/kodex"
+
+        set -- "${'$'}HOME/.local/bin/kodex" daemon enroll --backend-url "${'$'}BACKEND_URL" --token "${'$'}TOKEN" --kodex-bin "${'$'}HOME/.local/bin/kodex"
+        if [ -n "${'$'}ENV_NAME" ]; then
+          set -- "${'$'}@" --name "${'$'}ENV_NAME"
+        fi
+        if [ "${'$'}FOREGROUND" -eq 1 ]; then
+          set -- "${'$'}@" --foreground
+        fi
+        exec "${'$'}@" </dev/null
+    """.trimIndent() + "\n"
+}
+
+internal fun renderWindowsConnectScript(backendUrl: String, cliVersion: String): String {
+    val safeUrl = backendUrl.trimEnd('/')
+    val safeVer = cliVersion.trim()
+    return """
+        param(
+            [Parameter(Mandatory=${'$'}true)][string]${'$'}Token,
+            [switch]${'$'}Foreground,
+            [string]${'$'}Name = "",
+            [string]${'$'}BackendUrl = ${psSingleQuote(safeUrl)},
+            [string]${'$'}Version = ${psSingleQuote(safeVer)}
+        )
+        ${'$'}ErrorActionPreference = "Stop"
+
+        ${'$'}arch = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString().ToLowerInvariant()
+        if (${'$'}arch -ne "x64") {
+            throw "Unsupported Windows architecture: ${'$'}arch (expected x64)."
+        }
+
+        ${'$'}archive = "kodex-${'$'}Version-windows-x64.zip"
+        ${'$'}checksums = "kodex-${'$'}Version-SHA256SUMS.txt"
+        ${'$'}tmp = Join-Path ([System.IO.Path]::GetTempPath()) ("kodex-connect-" + [guid]::NewGuid().ToString("N"))
+        New-Item -ItemType Directory -Force -Path ${'$'}tmp | Out-Null
+        try {
+            ${'$'}archivePath = Join-Path ${'$'}tmp ${'$'}archive
+            ${'$'}sumsPath = Join-Path ${'$'}tmp "SHA256SUMS.txt"
+            Write-Host "Downloading Kodex CLI (windows-x64) from ${'$'}BackendUrl..."
+            Invoke-WebRequest -UseBasicParsing -Uri "${'$'}BackendUrl$EnvironmentCliDownloadPrefix/${'$'}archive" -OutFile ${'$'}archivePath
+            Invoke-WebRequest -UseBasicParsing -Uri "${'$'}BackendUrl$EnvironmentCliDownloadPrefix/${'$'}checksums" -OutFile ${'$'}sumsPath
+
+            ${'$'}expectedLine = Get-Content ${'$'}sumsPath | Where-Object {
+                ${'$'}_ -match ("^([0-9a-fA-F]{64})\s+\*?(" + [regex]::Escape(${'$'}archive) + "|kodex-windows-x64\.zip)${'$'}")
+            } | Select-Object -First 1
+            if (-not ${'$'}expectedLine) {
+                throw "Missing SHA-256 entry for ${'$'}archive in ${'$'}checksums"
+            }
+            ${'$'}expectedHash = (${'$'}expectedLine -split "\s+")[0].ToLowerInvariant()
+            ${'$'}actualHash = (Get-FileHash -Path ${'$'}archivePath -Algorithm SHA256).Hash.ToLowerInvariant()
+            if (${'$'}expectedHash -ne ${'$'}actualHash) {
+                throw "Checksum mismatch for ${'$'}archive"
+            }
+
+            ${'$'}extractDir = Join-Path ${'$'}tmp "extract"
+            Expand-Archive -Path ${'$'}archivePath -DestinationPath ${'$'}extractDir -Force
+            ${'$'}exeSrc = Get-ChildItem -Path ${'$'}extractDir -Filter "kodex.exe" -Recurse | Select-Object -First 1
+            if (-not ${'$'}exeSrc) {
+                throw "Archive ${'$'}archive did not contain kodex.exe."
+            }
+
+            ${'$'}binDir = Join-Path ${'$'}env:LOCALAPPDATA "kodex\bin"
+            New-Item -ItemType Directory -Force -Path ${'$'}binDir | Out-Null
+            ${'$'}exeDst = Join-Path ${'$'}binDir "kodex.exe"
+            Copy-Item -Path ${'$'}exeSrc.FullName -Destination ${'$'}exeDst -Force
+
+            ${'$'}userPath = [Environment]::GetEnvironmentVariable("Path", "User")
+            if (-not ${'$'}userPath -or -not ((${'$'}userPath -split ";") -contains ${'$'}binDir)) {
+                ${'$'}newPath = if (${'$'}userPath) { "${'$'}userPath;${'$'}binDir" } else { ${'$'}binDir }
+                [Environment]::SetEnvironmentVariable("Path", ${'$'}newPath, "User")
+            }
+
+            ${'$'}args = @("daemon", "enroll", "--backend-url", ${'$'}BackendUrl, "--token", ${'$'}Token, "--kodex-bin", ${'$'}exeDst)
+            if (${'$'}Name) { ${'$'}args += @("--name", ${'$'}Name) }
+            if (${'$'}Foreground) { ${'$'}args += "--foreground" }
+            & ${'$'}exeDst @args
+        } finally {
+            Remove-Item -Recurse -Force ${'$'}tmp -ErrorAction SilentlyContinue
+        }
+    """.trimIndent() + "\n"
+}

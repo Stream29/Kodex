@@ -43,6 +43,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import java.io.File
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -80,6 +81,15 @@ public suspend fun <R> withCloudBackendServer(
     val trustedProxies = validateTransportConfig(config)
     val commandAdmission = CloudCommandAdmission(sharedRedis, config.commandAdmissionNamespace)
     val oauthAttemptStore = RedisOAuthAttemptStore(sharedRedis, namespace = config.commandAdmissionNamespace)
+    val environmentConnectStore = CloudEnvironmentConnectStore(
+        sharedRedis = sharedRedis,
+        tokenStore = tokenStore,
+        namespace = config.commandAdmissionNamespace,
+    )
+    val cliAssetService = CloudCliAssetService(
+        cliAssetsDir = config.cliAssetsDir?.let(::File),
+        releaseBaseUrl = config.cliReleaseBaseUrl,
+    )
     val activeTextStore = sharedRedis?.let {
         RedisActiveTextStore(it, keyPrefix = "${config.turnKeyPrefix.trimEnd(':')}:active-text")
     }
@@ -134,6 +144,8 @@ public suspend fun <R> withCloudBackendServer(
     fun cloudAccess(call: ApplicationCall): CloudAccessOperations =
         CloudAccessOperationsImpl(
             tokenStore, passkeyAuth.store, adminStore, passwordAuth,
+            connectStore = environmentConnectStore,
+            backendBaseUrl = resolveEffectiveOrigin(call, config, trustedProxies).effectivePublicBaseUrl,
             rateLimitIp = clientIpRateLimitKey(call, trustedProxies),
             onTokenRevoked = { tokenId ->
                 businessSubscriptions.revokeDevice(tokenId)
@@ -197,6 +209,13 @@ public suspend fun <R> withCloudBackendServer(
                 },
                 checkRedisReady = checkRedisReady,
                 checkTurnWakeupWorkerReady = effectiveCheckTurnWakeupWorkerReady,
+            )
+
+            installCloudEnvironmentConnectRoutes(
+                config = config,
+                trustedProxies = trustedProxies,
+                connectStore = environmentConnectStore,
+                cliAssets = cliAssetService,
             )
 
             installCloudBusinessRoutes(businessAuthentication, businessSubscriptions, commandAdmission, legacy = { call, identity ->

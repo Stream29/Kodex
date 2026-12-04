@@ -19,6 +19,8 @@ import io.github.stream29.kodex.rpc.models.AccessPasskey
 import io.github.stream29.kodex.rpc.models.AccessPasswordChangeResult
 import io.github.stream29.kodex.rpc.models.ChangeAccessPassword
 import io.github.stream29.kodex.rpc.models.CreateAccessDeviceToken
+import io.github.stream29.kodex.rpc.models.EnvironmentConnectCommand
+import io.github.stream29.kodex.rpc.models.EnvironmentConnectRequest
 import io.github.stream29.kodex.rpc.models.IssuedAccessDeviceToken
 import io.github.stream29.kodex.app.settings.contract.CloudOpenAiCredentialSummary
 import io.github.stream29.kodex.app.settings.contract.SettingsAccountUsageState
@@ -319,6 +321,11 @@ public interface GlobalRpc {
      * Renames registered daemon environment [environmentId] to [displayName].
      */
     public suspend fun renameEnvironment(environmentId: EnvironmentId, displayName: String): EnvironmentDescriptor
+
+    /**
+     * Issues a short-lived single-use enrollment command for onboarding a new remote execution environment.
+     */
+    public suspend fun createEnvironmentConnectCommand(request: EnvironmentConnectRequest): EnvironmentConnectCommand
 
     /**
      * Returns the bound daemon ID for [rootAgentId], including when passed a child Agent ID.

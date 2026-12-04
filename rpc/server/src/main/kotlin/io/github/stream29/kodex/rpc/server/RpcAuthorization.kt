@@ -154,6 +154,7 @@ public val GlobalRpcAuthorizationMatrix: Map<String, RpcMethodPolicy> = mapOf(
     "getEnvironmentsFlow" to RpcMethodPolicy.OperatorOnly,
     "revokeEnvironment" to RpcMethodPolicy.OperatorOnly,
     "renameEnvironment" to RpcMethodPolicy.OperatorOnly,
+    "createEnvironmentConnectCommand" to RpcMethodPolicy.OperatorOnly,
     "getSessionEnvironmentId" to RpcMethodPolicy.OperatorOnly,
     "getSessionGroupsNonceFlow" to RpcMethodPolicy.OperatorOnly,
     "listSessionGroups" to RpcMethodPolicy.OperatorOnly,
@@ -246,6 +247,11 @@ internal class AuthorizedGlobalRpc(
         accessFor("createDeviceToken").createDeviceToken(request)
 
     override suspend fun revokeDeviceToken(id: String): Boolean = accessFor("revokeDeviceToken").revokeDeviceToken(id)
+
+    override suspend fun createEnvironmentConnectCommand(
+        request: io.github.stream29.kodex.rpc.models.EnvironmentConnectRequest,
+    ): io.github.stream29.kodex.rpc.models.EnvironmentConnectCommand =
+        accessFor("createEnvironmentConnectCommand").createEnvironmentConnectCommand(request)
 
     override suspend fun listPasskeys(): List<AccessPasskey> = accessFor("listPasskeys").listPasskeys()
 

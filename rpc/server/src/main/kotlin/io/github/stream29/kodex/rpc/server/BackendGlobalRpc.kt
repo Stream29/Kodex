@@ -58,6 +58,9 @@ internal class BackendGlobalRpc(
     override suspend fun listDeviceTokens(): List<AccessDeviceToken> = cloudAccessUnavailable()
     override suspend fun createDeviceToken(request: CreateAccessDeviceToken): IssuedAccessDeviceToken = cloudAccessUnavailable()
     override suspend fun revokeDeviceToken(id: String): Boolean = cloudAccessUnavailable()
+    override suspend fun createEnvironmentConnectCommand(
+        request: io.github.stream29.kodex.rpc.models.EnvironmentConnectRequest,
+    ): io.github.stream29.kodex.rpc.models.EnvironmentConnectCommand = cloudAccessUnavailable()
     override suspend fun listPasskeys(): List<AccessPasskey> = cloudAccessUnavailable()
     override suspend fun deletePasskey(id: String): Boolean = cloudAccessUnavailable()
     override suspend fun changeAccessPassword(request: ChangeAccessPassword): AccessPasswordChangeResult = cloudAccessUnavailable()

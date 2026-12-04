@@ -550,6 +550,9 @@ internal fun isStaticWebPath(path: String): Boolean =
         !path.startsWith("/agent/") &&
         !path.startsWith("/oauth/") &&
         !path.startsWith("/auth/") &&
+        !path.startsWith("/downloads/") &&
+        path != "/connect.sh" &&
+        path != "/connect.ps1" &&
         path != "/healthz" &&
         path != "/readyz"
 

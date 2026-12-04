@@ -7,6 +7,8 @@ import io.github.stream29.kodex.rpc.models.AccessPasskey
 import io.github.stream29.kodex.rpc.models.AccessPasswordChangeResult
 import io.github.stream29.kodex.rpc.models.ChangeAccessPassword
 import io.github.stream29.kodex.rpc.models.CreateAccessDeviceToken
+import io.github.stream29.kodex.rpc.models.EnvironmentConnectCommand
+import io.github.stream29.kodex.rpc.models.EnvironmentConnectRequest
 import io.github.stream29.kodex.rpc.models.IssuedAccessDeviceToken
 import io.github.stream29.kodex.rpc.server.CloudAccessOperations
 import kotlinx.coroutines.withContext
@@ -20,6 +22,8 @@ internal class CloudAccessOperationsImpl(
     private val passwordAuth: CloudPasswordAuth,
     private val rateLimitIp: String,
     private val onTokenRevoked: (String) -> Unit,
+    private val connectStore: CloudEnvironmentConnectStore = CloudEnvironmentConnectStore(null, tokenStore),
+    private val backendBaseUrl: String = "",
 ) : CloudAccessOperations {
     override suspend fun listDeviceTokens(): List<AccessDeviceToken> = withContext(tokenStore.ioDispatcher) {
         tokenStore.listTokens().map { it.accessInfo() }
@@ -47,6 +51,9 @@ internal class CloudAccessOperationsImpl(
         if (revoked) onTokenRevoked(exactId)
         return revoked
     }
+
+    override suspend fun createEnvironmentConnectCommand(request: EnvironmentConnectRequest): EnvironmentConnectCommand =
+        connectStore.issueConnectCommand(backendBaseUrl, request)
 
     override suspend fun listPasskeys(): List<AccessPasskey> = withContext(tokenStore.ioDispatcher) {
         passkeyStore.list().map { AccessPasskey(it.id, it.label, it.createdAt, it.lastUsedAt) }

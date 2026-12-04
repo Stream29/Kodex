@@ -151,6 +151,10 @@ public object GlobalBusinessRoutes {
         g("G61", GlobalBusiness::renameEnvironment, "/environments/rename", Environment,
         errors = arrayOf(INVALID_REQUEST, INVALID_ENVIRONMENT_OR_DIRECTORY))
         .post(BusinessRequests.RenameEnvironment.serializer(), EnvironmentDescriptor.serializer(), W)
+    public val createEnvironmentConnectCommand: BusinessHttpRoute<Unit, EnvironmentConnectRequest, EnvironmentConnectCommand> =
+        g("G62", GlobalBusiness::createEnvironmentConnectCommand, "/environments/connect-command", Environment,
+        errors = arrayOf(INVALID_REQUEST))
+        .post(EnvironmentConnectRequest.serializer(), EnvironmentConnectCommand.serializer(), W)
     public val getSessionEnvironmentId: BusinessHttpRoute<BusinessParameters.Agent, Unit, String> =
         g("G38", GlobalBusiness::getSessionEnvironmentId, "/agents/{agentId}/environment",
         SessionBinding, errors = arrayOf(SESSION_NOT_FOUND))
@@ -250,7 +254,8 @@ public object GlobalBusinessRoutes {
         getModels, getModelsFlow, getAuthentication, getAuthenticationFlow, getAccountUsage, getAccountUsageFlow,
         refreshAccountUsage, consumeUsageReset, startOAuthAttempt, reportFrontendError, cancelOAuthAttempt,
         removeAuthentication, getMcpServers, getMcpServersFlow, setMcpServerEnabled, reconnectMcpServer, logoutMcpServer,
-        getSessionCatalog, getEnvironments, getEnvironmentsFlow, revokeEnvironment, renameEnvironment, getSessionEnvironmentId,
+        getSessionCatalog, getEnvironments, getEnvironmentsFlow, revokeEnvironment, renameEnvironment,
+        createEnvironmentConnectCommand, getSessionEnvironmentId,
         getSessionGroupsNonceFlow, listSessionGroups, getSessionGroupNonceFlow, listSessionsInGroup, isRootAgent,
         createSession, spawnSession, queryAgentSql, getAgentSqlSchema, createSchedule, listSchedules, deleteSchedule,
         listMcpTools, callMcpTool, archiveSession, unarchiveSession, forkAgent, forkAgentHistory, deleteSession,

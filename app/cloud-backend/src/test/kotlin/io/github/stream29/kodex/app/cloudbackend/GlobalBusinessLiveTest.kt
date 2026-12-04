@@ -370,7 +370,7 @@ val globalBusinessLiveTest by testSuite(
                             assertTrue(g.getAgentSqlSchema().relations.isNotEmpty())
 
                             val every = GlobalBusinessRoutes.all.filter { it.id.startsWith('G') && it.id !in setOf("G25", "G27") }
-                            assertEquals(59, every.size)
+                            assertEquals(60, every.size)
                             val cliAllowed = setOf("G17", "G18", "G29", "G30", "G43", "G48", "G49", "G50", "G51", "G52")
                             for (route in every) {
                                 val method = if (route.method == BusinessHttpMethod.GET) HttpMethod.Get else HttpMethod.Post

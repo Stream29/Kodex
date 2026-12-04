@@ -86,6 +86,8 @@ private class HttpGlobalBusiness(
         call(G.revokeEnvironment, B.RevokeEnvironment(environmentId))
     override suspend fun renameEnvironment(environmentId: EnvironmentId, displayName: String) =
         call(G.renameEnvironment, B.RenameEnvironment(environmentId, displayName))
+    override suspend fun createEnvironmentConnectCommand(request: EnvironmentConnectRequest) =
+        call(G.createEnvironmentConnectCommand, request)
     override suspend fun getSessionEnvironmentId(rootAgentId: AgentId) =
         http.unary(G.getSessionEnvironmentId, P.Agent(rootAgentId), Unit)
     override fun getSessionGroupsNonceFlow() = watch(G.getSessionGroupsNonceFlow)

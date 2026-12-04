@@ -260,6 +260,16 @@ internal class ServeCommand : PostgresCliCommand(name = "serve") {
         envvar = "KODEX_STATIC_DIR",
         help = "Optional external directory for Wasm static files (overrides embedded static/web)",
     )
+    private val cliAssetsDir: String? by option(
+        "--cli-assets-dir",
+        envvar = "KODEX_CLI_ASSETS_DIR",
+        help = "Optional local directory storing downloadable kodex CLI archives and SHA256SUMS.txt (defaults to <home>/cli-downloads)",
+    )
+    private val cliReleaseBaseUrl: String by option(
+        "--cli-release-base-url",
+        envvar = "KODEX_CLI_RELEASE_BASE_URL",
+        help = "Upstream release base URL used to fetch and cache CLI archives when absent locally (empty to disable)",
+    ).default(defaultCliReleaseBaseUrl())
     private val homeDir: String by option(
         "--home",
         envvar = "KODEX_HOME",
@@ -345,6 +355,8 @@ internal class ServeCommand : PostgresCliCommand(name = "serve") {
             insecureHttp = insecureHttp,
             publicBaseUrl = publicBaseUrl,
             staticDir = staticDir,
+            cliAssetsDir = cliAssetsDir?.trim()?.takeIf { it.isNotEmpty() } ?: File(homeDir, "cli-downloads").absolutePath,
+            cliReleaseBaseUrl = cliReleaseBaseUrl.trim().takeIf { it.isNotEmpty() },
             sessionTtlSeconds = sessionTtlSeconds,
             turnKeyPrefix = turnKeyPrefix,
             commandAdmissionNamespace = commandAdmissionNamespace,

@@ -79,6 +79,7 @@ internal fun CloudBusinessRoutes.registerGlobalDomains(globalOwner: GlobalRpc) {
     stream(G.getEnvironmentsFlow) { _, _ -> legacy.global.getEnvironmentsFlow() }
     unary(G.revokeEnvironment) { _, b -> legacy.global.revokeEnvironment(b.environmentId) }
     unary(G.renameEnvironment) { _, b -> globalOutcome { legacy.global.renameEnvironment(b.environmentId, b.displayName) } }
+    unary(G.createEnvironmentConnectCommand) { _, b -> globalOutcome { legacy.global.createEnvironmentConnectCommand(b) } }
     unary(G.getSessionEnvironmentId) { p, _ -> globalOutcome { legacy.global.getSessionEnvironmentId(p.agentId) } }
     unary(G.isRootAgent) { p, _ -> legacy.global.isRootAgent(p.agentId) }
     unary(G.createSession) { _, b -> globalOutcome { legacy.global.createSession(b.cwd, b.environmentId) } }
@@ -118,6 +119,7 @@ private suspend inline fun <T> globalOutcome(call: () -> T): T = try {
     when (val classified = original.cause) {
         is InvalidFrontendSettings -> rejectBusiness(BusinessErrorCode.INVALID_SETTINGS)
         is InvalidAccessDeviceTarget -> rejectBusiness(BusinessErrorCode.INVALID_ACCESS_TARGET)
+        is InvalidEnvironmentConnectRequest -> rejectBusiness(BusinessErrorCode.INVALID_REQUEST)
         is InvalidSessionGroupQuery -> rejectBusiness(BusinessErrorCode.INVALID_REQUEST)
         is GlobalOperationRejected -> throw BusinessRejected(classified.code, classified.effect)
         is McpOperationRejected -> rejectBusiness(when (classified.reason) {

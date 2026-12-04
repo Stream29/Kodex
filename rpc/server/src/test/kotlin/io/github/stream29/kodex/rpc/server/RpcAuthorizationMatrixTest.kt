@@ -119,6 +119,11 @@ val rpcAuthorizationMatrixTest by testSuite(compartment = { TestCompartment.Real
             assertFailsWith<RpcAuthorizationDeniedException> { agentGlobal.getEnvironments() }
             assertFailsWith<RpcAuthorizationDeniedException> { agentGlobal.revokeEnvironment(EnvironmentId("remote-1")) }
             assertFailsWith<RpcAuthorizationDeniedException> { agentGlobal.renameEnvironment(EnvironmentId("remote-1"), "renamed") }
+            assertFailsWith<RpcAuthorizationDeniedException> {
+                agentGlobal.createEnvironmentConnectCommand(
+                    io.github.stream29.kodex.rpc.models.EnvironmentConnectRequest("denied"),
+                )
+            }
             assertFailsWith<RpcAuthorizationDeniedException> { agentGlobal.startOAuthLogin(OAuthTarget.OpenAi()).first() }
             assertFailsWith<RpcAuthorizationDeniedException> { agentGlobal.listOpenAiCredentials() }
             assertFailsWith<RpcAuthorizationDeniedException> { agentGlobal.getOpenAiCredentialsFlow().first() }

@@ -58,6 +58,8 @@ public data class CloudBackendServerConfig(
     public val insecureHttp: Boolean = false,
     public val publicBaseUrl: String? = null,
     public val staticDir: String? = null,
+    public val cliAssetsDir: String? = null,
+    public val cliReleaseBaseUrl: String? = null,
     public val sessionTtlSeconds: Long = DefaultBrowserSessionTtlSeconds,
     public val environmentHub: EnvironmentHubConfig = EnvironmentHubConfig(),
     public val turnKeyPrefix: String = DefaultTurnKeyPrefix,
