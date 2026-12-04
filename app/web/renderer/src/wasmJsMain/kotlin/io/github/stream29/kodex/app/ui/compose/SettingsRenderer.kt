@@ -14,6 +14,7 @@ import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import io.github.stream29.kodex.app.ui.LocalInlineUiActions
 import io.github.stream29.kodex.app.ui.SettingsRenderer
 import io.github.stream29.kodex.app.ui.UiAction
 import io.github.stream29.kodex.app.ui.UiActionRole
@@ -130,11 +131,19 @@ private class ComposeSettingsRenderer : SettingsRenderer {
     override fun Item(label: String, supportingText: String?, enabled: Boolean, content: @Composable () -> Unit) {
         Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             BoxWithConstraints(Modifier.fillMaxWidth()) {
-                if (maxWidth < 480.dp) {
+                val availableWidth = maxWidth
+                if (availableWidth < 480.dp) {
                     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         Text(label, style = MaterialTheme.typography.bodyMedium,
                             color = if (enabled) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant)
-                        content()
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            CompositionLocalProvider(LocalInlineUiActions provides true) {
+                                content()
+                            }
+                        }
                     }
                 } else {
                     Row(
@@ -145,7 +154,15 @@ private class ComposeSettingsRenderer : SettingsRenderer {
                             label, modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium,
                             color = if (enabled) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant,
                         )
-                        content()
+                        FlowRow(
+                            Modifier.widthIn(max = availableWidth * 0.6f),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            CompositionLocalProvider(LocalInlineUiActions provides true) {
+                                content()
+                            }
+                        }
                     }
                 }
             }

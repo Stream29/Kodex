@@ -86,25 +86,23 @@ public actual fun AuthenticationSettingsBody(
             supportingText = "Sign in with ChatGPT device code authentication and store credentials in Postgres.",
             enabled = enabled && loginAvailable,
         ) {
-            UiActions {
-                UiAction(
-                    label = if (showNewLabelInput) "Hide label" else "Set label",
-                    enabled = enabled && loginAvailable,
-                    onClick = {
-                        if (showNewLabelInput) newLabelDraft = ""
-                        showNewLabelInput = !showNewLabelInput
-                    },
-                )
-                UiAction(
-                    label = "Add credential",
-                    enabled = enabled && loginAvailable,
-                    role = UiActionRole.Primary,
-                    onClick = {
-                        val label = newLabelDraft.trim().takeIf(String::isNotEmpty)
-                        onAddCredential(label)
-                    },
-                )
-            }
+            UiAction(
+                label = if (showNewLabelInput) "Hide label" else "Set label",
+                enabled = enabled && loginAvailable,
+                onClick = {
+                    if (showNewLabelInput) newLabelDraft = ""
+                    showNewLabelInput = !showNewLabelInput
+                },
+            )
+            UiAction(
+                label = "Add credential",
+                enabled = enabled && loginAvailable,
+                role = UiActionRole.Primary,
+                onClick = {
+                    val label = newLabelDraft.trim().takeIf(String::isNotEmpty)
+                    onAddCredential(label)
+                },
+            )
         }
         if (showNewLabelInput) {
             renderer.TextField(
@@ -143,37 +141,33 @@ public actual fun AuthenticationSettingsBody(
                         enabled = enabled,
                     ) {
                         if (isRenamingThis) {
-                            UiActions {
-                                UiAction("Cancel", enabled = enabled, onClick = { renamingId = null })
-                                UiAction(
-                                    label = "Save",
-                                    enabled = enabled && renameDraft.trim().isNotEmpty(),
-                                    role = UiActionRole.Primary,
-                                    onClick = {
-                                        val trimmed = renameDraft.trim()
-                                        if (trimmed.isNotEmpty()) {
-                                            onRenameCredential(cred.id, trimmed)
-                                            renamingId = null
-                                        }
-                                    },
-                                )
-                            }
+                            UiAction("Cancel", enabled = enabled, onClick = { renamingId = null })
+                            UiAction(
+                                label = "Save",
+                                enabled = enabled && renameDraft.trim().isNotEmpty(),
+                                role = UiActionRole.Primary,
+                                onClick = {
+                                    val trimmed = renameDraft.trim()
+                                    if (trimmed.isNotEmpty()) {
+                                        onRenameCredential(cred.id, trimmed)
+                                        renamingId = null
+                                    }
+                                },
+                            )
                         } else {
-                            UiActions {
-                                if (!isActive) {
-                                    UiAction("Use", enabled = enabled, onClick = { onSelectCredential(cred.id) })
-                                }
-                                UiAction("Rename", enabled = enabled, onClick = {
-                                    renamingId = cred.id
-                                    renameDraft = cred.label
-                                })
-                                UiAction("Re-login", enabled = enabled && loginAvailable, onClick = {
-                                    onRelogin(cred.id)
-                                })
-                                UiAction("Delete", enabled = enabled, role = UiActionRole.Destructive, onClick = {
-                                    onRequestDelete(cred.id, cred.label)
-                                })
+                            if (!isActive) {
+                                UiAction("Use", enabled = enabled, onClick = { onSelectCredential(cred.id) })
                             }
+                            UiAction("Rename", enabled = enabled, onClick = {
+                                renamingId = cred.id
+                                renameDraft = cred.label
+                            })
+                            UiAction("Re-login", enabled = enabled && loginAvailable, onClick = {
+                                onRelogin(cred.id)
+                            })
+                            UiAction("Delete", enabled = enabled, role = UiActionRole.Destructive, onClick = {
+                                onRequestDelete(cred.id, cred.label)
+                            })
                         }
                     }
                 }

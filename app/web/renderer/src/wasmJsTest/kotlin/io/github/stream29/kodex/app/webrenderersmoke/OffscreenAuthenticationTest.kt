@@ -273,6 +273,33 @@ val offscreenAuthenticationTest by testSuite {
             assertEquals(1, ports.removed.size)
         } finally { scene.close() }
     } }
+
+    test("multi-action Add and credential items keep wide single-line labels across widths") { authScene { _, child ->
+        for (width in listOf(960, 620)) {
+            val scene = OffscreenScene.create(width = width, height = 700) {
+                Surface(Modifier.fillMaxSize()) {
+                    Column(Modifier.verticalScroll(rememberScrollState()).padding(12.dp)) {
+                        AuthenticationSettingsPage(child, rememberComposeSettingsRenderer(), loginAvailable = true)
+                    }
+                }
+            }
+            fun textBounds(expected: String) = scene.nodes().first {
+                it.config.getOrNull(SemanticsProperties.Text)?.any { annotated -> annotated.text == expected } == true
+            }.boundsInWindow
+            try {
+                scene.settle {
+                    scene.hasText("Add OpenAI credential") &&
+                        scene.hasText("Primary (Active)") &&
+                        scene.hasText("Secondary")
+                }
+                for (label in listOf("Add OpenAI credential", "Primary (Active)", "Secondary")) {
+                    val bounds = textBounds(label)
+                    assertTrue(bounds.width > 120f, "Expected wide horizontal label for '$label' at width=$width, got $bounds")
+                    assertTrue(bounds.height < 40f, "Expected single-line height for '$label' at width=$width, got $bounds")
+                }
+            } finally { scene.close() }
+        }
+    } }
 }
 
 private fun testWebCredential(id: String, label: String): CloudOpenAiCredentialSummary {
