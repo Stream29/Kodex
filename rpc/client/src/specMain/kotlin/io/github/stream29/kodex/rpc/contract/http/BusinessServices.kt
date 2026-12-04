@@ -13,9 +13,9 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettin
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionCatalogEntry
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupPage
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupSummary
+import io.github.stream29.kodex.app.settings.contract.CloudOpenAiCredentialSummary
 import io.github.stream29.kodex.app.settings.contract.SettingsAccountUsageState
 import io.github.stream29.kodex.app.settings.contract.SettingsAuthenticationState
-import io.github.stream29.kodex.cli.settings.KodexAuthSource
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.mcp.contract.McpCatalogTool
@@ -80,7 +80,10 @@ public interface GlobalBusiness {
     /** Requests cancellation even after callback acceptance; never rolls back proven commits. */
     public suspend fun cancelOAuthAttempt(ref: AttemptRef)
     public suspend fun reportFrontendError(message: String?): FrontendErrorAdmission
-    public suspend fun removeAuthentication(source: KodexAuthSource)
+    public suspend fun removeAuthentication(credentialId: String)
+    public suspend fun listOpenAiCredentials(): List<CloudOpenAiCredentialSummary>
+    public fun getOpenAiCredentialsFlow(): Flow<List<CloudOpenAiCredentialSummary>>
+    public suspend fun renameOpenAiCredential(id: String, label: String): CloudOpenAiCredentialSummary
     public suspend fun getMcpServers(): List<McpManagedServerState>
     public fun getMcpServersFlow(): Flow<List<McpManagedServerState>>
     public suspend fun setMcpServerEnabled(serverName: String, enabled: Boolean): McpManagedServerState

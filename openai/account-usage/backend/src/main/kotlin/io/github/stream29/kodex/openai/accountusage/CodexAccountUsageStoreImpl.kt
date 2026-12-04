@@ -402,9 +402,10 @@ private fun String.toInstantOrNull(): Instant? =
 
 private fun OpenAiSubscriptionAuthState.accountKey(): AccountKey =
     AccountKey(
+        credentialId = credentialId?.takeIf(String::isNotBlank),
         accountId = accountId?.takeIf(String::isNotBlank),
         tokenFallback = accessToken.takeIf {
-            accountId.isNullOrBlank()
+            credentialId.isNullOrBlank() && accountId.isNullOrBlank()
         },
     )
 
@@ -417,6 +418,7 @@ private fun OpenAiAuthState.matches(
         credentials.accessToken == expectedAccount.accessToken
 
 private data class AccountKey(
+    val credentialId: String?,
     val accountId: String?,
     val tokenFallback: String?,
 )

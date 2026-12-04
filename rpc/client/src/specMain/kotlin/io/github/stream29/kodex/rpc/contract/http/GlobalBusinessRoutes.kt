@@ -6,6 +6,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionCatalogEntry
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupPage
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupSummary
+import io.github.stream29.kodex.app.settings.contract.CloudOpenAiCredentialSummary
 import io.github.stream29.kodex.app.settings.contract.SettingsAccountUsageState
 import io.github.stream29.kodex.app.settings.contract.SettingsAuthenticationState
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
@@ -104,7 +105,7 @@ public object GlobalBusinessRoutes {
         .post(BusinessRequests.ConsumeReset.serializer(), CodexRateLimitResetOutcome.serializer(), W)
     public val startOAuthAttempt: BusinessHttpRoute<Unit, BusinessRequests.StartOAuth, OAuthAttemptStarted> =
         g("G25", GlobalBusiness::startOAuthAttempt, "/oauth/attempts", BusinessScope.OAuthTarget,
-        legacy = "startOAuthLogin", errors = arrayOf(OAUTH_BUSY, INVALID_OAUTH_TARGET))
+        legacy = "startOAuthLogin", errors = arrayOf(OAUTH_BUSY, INVALID_OAUTH_TARGET, CREDENTIAL_NOT_FOUND, CREDENTIAL_LABEL_CONFLICT))
         .post(BusinessRequests.StartOAuth.serializer(), OAuthAttemptStarted.serializer(), W, wait = 45.seconds)
     public val reportFrontendError: BusinessHttpRoute<Unit, BusinessRequests.FrontendError, FrontendErrorAdmission> =
         g("G26", GlobalBusiness::reportFrontendError, "/frontend-errors", Global)
@@ -216,6 +217,16 @@ public object GlobalBusinessRoutes {
         g("G57", GlobalBusiness::deleteSession, "/sessions/{rootAgentId}/delete", SessionRoot,
         errors = arrayOf(SESSION_NOT_FOUND, SESSION_HAS_RUNNING_SUBAGENTS))
         .post(rootUrl, Boolean.serializer(), W)
+    public val listOpenAiCredentials: BusinessHttpRoute<Unit, Unit, List<CloudOpenAiCredentialSummary>> =
+        g("G58", GlobalBusiness::listOpenAiCredentials, "/accounts/openai/credentials", Account)
+        .get(ListSerializer(CloudOpenAiCredentialSummary.serializer()), Q)
+    public val getOpenAiCredentialsFlow: BusinessHttpRoute<Unit, Unit, List<CloudOpenAiCredentialSummary>> =
+        g("G59", GlobalBusiness::getOpenAiCredentialsFlow, "/accounts/openai/credentials/changes", Account)
+        .watch(noUrl, ListSerializer(CloudOpenAiCredentialSummary.serializer()))
+    public val renameOpenAiCredential: BusinessHttpRoute<Unit, BusinessRequests.RenameOpenAiCredential, CloudOpenAiCredentialSummary> =
+        g("G60", GlobalBusiness::renameOpenAiCredential, "/accounts/openai/credentials/rename", Account,
+        errors = arrayOf(INVALID_REQUEST, CREDENTIAL_NOT_FOUND, CREDENTIAL_LABEL_CONFLICT))
+        .post(BusinessRequests.RenameOpenAiCredential.serializer(), CloudOpenAiCredentialSummary.serializer(), W)
 
     public val getOAuthAttempt: BusinessHttpRoute<BusinessParameters.Attempt, Unit, OAuthAttemptState> =
         g("OA-GET", GlobalBusiness::getOAuthAttempt, "/oauth/attempts/{ref}", OAuthAttempt,
@@ -239,6 +250,7 @@ public object GlobalBusinessRoutes {
         getSessionGroupsNonceFlow, listSessionGroups, getSessionGroupNonceFlow, listSessionsInGroup, isRootAgent,
         createSession, spawnSession, queryAgentSql, getAgentSqlSchema, createSchedule, listSchedules, deleteSchedule,
         listMcpTools, callMcpTool, archiveSession, unarchiveSession, forkAgent, forkAgentHistory, deleteSession,
+        listOpenAiCredentials, getOpenAiCredentialsFlow, renameOpenAiCredential,
         getOAuthAttempt, observeOAuthAttempt, releasePendingOAuthAttempt,
     )
 }

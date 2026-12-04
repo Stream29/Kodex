@@ -33,7 +33,7 @@ val backendSettingsCasTest by testSuite(
         withSettingsDirectory { directory ->
             val initial = backendDefaults()
             val store = UnifiedSettingsStore.open(directory, initial).backendStore
-            val different = initial.copy(authSource = KodexAuthSource.Kodex)
+            val different = initial.copy(activeCredentialId = "cred-1")
             assertFalse(store.compareAndSet(different, different))
             assertEquals(initial, store.settings.value)
             assertFalse(SystemCoroutineFileSystem.exists(directory))
@@ -61,7 +61,7 @@ val backendSettingsCasTest by testSuite(
             fileSystem.afterWrite = { writes++ }
             val initial = backendDefaults()
             val path = Path(directory, "settings.yml")
-            val text = "backend:\n  auth_source: codex\n  future_option: preserve\n"
+            val text = "backend:\n  active_credential_id: null\n  future_option: preserve\n"
             writeFixture(path, text)
             val store = UnifiedSettingsStore.open(directory, initial, fileSystem).backendStore
             assertTrue(store.compareAndSet(initial.copy(), initial.copy()))
@@ -75,7 +75,7 @@ val backendSettingsCasTest by testSuite(
             val initial = backendDefaults()
             val unified = UnifiedSettingsStore.open(directory, initial)
             val store = unified.backendStore
-            val actual = store.update { it.copy(authSource = KodexAuthSource.Kodex) }
+            val actual = store.update { it.copy(activeCredentialId = "cred-1") }
             val text = SystemCoroutineFileSystem.readString(unified.path)
             val rejected = initial.copy(sessionTitle = initial.sessionTitle.copy(enabled = false))
             assertFalse(store.compareAndSet(initial, rejected))
@@ -89,7 +89,7 @@ val backendSettingsCasTest by testSuite(
             val initial = backendDefaults()
             val store = UnifiedSettingsStore.open(directory, initial).backendStore
             val update = initial.copy(
-                authSource = KodexAuthSource.Kodex,
+                activeCredentialId = "cred-1",
                 sessionTitle = initial.sessionTitle.copy(enabled = false),
                 newSession = initial.newSession.copy(model = OpenAiModelId("selected")),
             )
@@ -106,7 +106,7 @@ val backendSettingsCasTest by testSuite(
             var writes = 0
             fileSystem.afterWrite = { writes++ }
             val store = UnifiedSettingsStore.open(directory, initial, fileSystem).backendStore
-            val proposal = initial.copy(authSource = KodexAuthSource.Kodex)
+            val proposal = initial.copy(activeCredentialId = "cred-1")
             var validations = 0
             val validate: (BackendSettings, BackendSettings) -> Unit =
                 { current, update ->
@@ -131,7 +131,7 @@ val backendSettingsCasTest by testSuite(
             val initial = backendDefaults()
             val unified = UnifiedSettingsStore.open(directory, initial)
             val store = unified.backendStore
-            val actual = initial.copy(authSource = KodexAuthSource.Kodex)
+            val actual = initial.copy(activeCredentialId = "cred-1")
             store.update { actual }
             val original = SystemCoroutineFileSystem.readString(unified.path)
             val failure = IllegalStateException("validation rejected")
@@ -154,7 +154,7 @@ val backendSettingsCasTest by testSuite(
             val fileSystem = FaultingSettingsFileSystem()
             val unified = UnifiedSettingsStore.open(directory, initial, fileSystem)
             val store = unified.backendStore
-            val proposal = initial.copy(authSource = KodexAuthSource.Kodex)
+            val proposal = initial.copy(activeCredentialId = "cred-1")
             val failure = CancellationException("CAS completion lost")
             fileSystem.afterMove = { throw failure }
             assertSame(failure, assertFailsWith<CancellationException> {
@@ -201,7 +201,7 @@ val backendSettingsCasTest by testSuite(
             }
             coroutineScope {
                 val comparison = async {
-                    store.compareAndSet(initial, initial.copy(authSource = KodexAuthSource.Kodex))
+                    store.compareAndSet(initial, initial.copy(activeCredentialId = "cred-1"))
                 }
                 try {
                     withTimeout(10.seconds) { entered.await() }
@@ -216,7 +216,7 @@ val backendSettingsCasTest by testSuite(
                     finish.complete(Unit)
                     assertTrue(comparison.await())
                     val result = update.await()
-                    assertEquals(KodexAuthSource.Kodex, result.authSource)
+                    assertEquals("cred-1", result.activeCredentialId)
                     assertFalse(result.sessionTitle.enabled)
                 } finally {
                     finish.complete(Unit)
@@ -237,7 +237,7 @@ val backendSettingsCasTest by testSuite(
                 if (entered.complete(Unit)) finish.await()
             }
             coroutineScope {
-                val update = async { store.update { it.copy(authSource = KodexAuthSource.Kodex) } }
+                val update = async { store.update { it.copy(activeCredentialId = "cred-1") } }
                 try {
                     withTimeout(10.seconds) { entered.await() }
                     val comparison = async(start = CoroutineStart.UNDISPATCHED) {
@@ -272,7 +272,7 @@ val backendSettingsCasTest by testSuite(
                 entered.complete(Unit)
                 finish.await()
             }
-            val updated = initial.copy(authSource = KodexAuthSource.Kodex)
+            val updated = initial.copy(activeCredentialId = "cred-1")
             coroutineScope {
                 val comparison = async { store.compareAndSet(initial, updated) }
                 try {
@@ -296,12 +296,12 @@ val backendSettingsCasTest by testSuite(
         withSettingsDirectory { directory ->
             val initial = backendDefaults()
             val unified = UnifiedSettingsStore.open(directory, initial)
-            writeFixture(unified.path, "backend:\n  auth_source: invalid\n")
+            writeFixture(unified.path, "backend:\n  active_credential_id: \" \"\n")
             assertFailsWith<IllegalArgumentException> {
                 unified.readCandidate()
             }
             assertEquals(initial, unified.backendSettings.value)
-            assertEquals("backend:\n  auth_source: invalid\n", SystemCoroutineFileSystem.readString(unified.path))
+            assertEquals("backend:\n  active_credential_id: \" \"\n", SystemCoroutineFileSystem.readString(unified.path))
         }
     }
 
@@ -314,7 +314,7 @@ val backendSettingsCasTest by testSuite(
             val failure = IOException("replacement failed")
             fileSystem.beforeMove = { throw failure }
             assertSame(failure, assertFailsWith<IOException> {
-                store.compareAndSet(initial, initial.copy(authSource = KodexAuthSource.Kodex))
+                store.compareAndSet(initial, initial.copy(activeCredentialId = "cred-1"))
             })
             assertEquals(initial, store.settings.value)
             assertFalse(SystemCoroutineFileSystem.exists(unified.path))
@@ -335,7 +335,7 @@ val backendSettingsCasTest by testSuite(
             }
             coroutineScope {
                 val comparison = launch {
-                    store.compareAndSet(initial, initial.copy(authSource = KodexAuthSource.Kodex))
+                    store.compareAndSet(initial, initial.copy(activeCredentialId = "cred-1"))
                 }
                 try {
                     withTimeout(10.seconds) { entered.await() }

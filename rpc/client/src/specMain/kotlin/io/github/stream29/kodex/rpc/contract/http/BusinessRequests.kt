@@ -4,7 +4,6 @@ import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
-import io.github.stream29.kodex.cli.settings.KodexAuthSource
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.SearchCommands
@@ -37,7 +36,8 @@ public object BusinessRequests {
     @Serializable public data class ConsumeReset(public val creditId: String)
     @Serializable public data class StartOAuth(public val target: OAuthTarget)
     @Serializable public data class FrontendError(public val message: String?)
-    @Serializable public data class RemoveAuthentication(public val source: KodexAuthSource)
+    @Serializable public data class RemoveAuthentication(public val credentialId: String)
+    @Serializable public data class RenameOpenAiCredential(public val id: String, public val label: String)
     @Serializable public data class McpServer(public val serverName: String)
     @Serializable public data class McpEnabled(public val serverName: String, public val enabled: Boolean)
     @Serializable public data class RevokeEnvironment(public val environmentId: EnvironmentId)

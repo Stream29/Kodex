@@ -25,15 +25,15 @@ class BusinessRoutesGoldenTest {
     @Test
     fun coversEachNumberedOperationAndOnlyOAuthExtensions() {
         val routes = BusinessRoutes.all
-        assertEquals(96, routes.size)
-        val expectedIds = (1..57).map { "G" + it.toString().padStart(2, '0') } +
+        assertEquals(99, routes.size)
+        val expectedIds = (1..60).map { "G" + it.toString().padStart(2, '0') } +
             (1..36).map { "A" + it.toString().padStart(2, '0') } + listOf("OA-GET", "OA-SSE", "OA-REL")
         assertEquals(expectedIds.toSet(), routes.map { it.id }.toSet())
-        assertEquals(91, routes.mapNotNull { row -> row.legacyMethod?.let { row.family to it } }.toSet().size)
-        assertEquals(96, routes.map { it.family to it.businessMethod }.toSet().size)
-        assertEquals(192, routes.flatMap { listOf(it.positiveTestId, it.negativeTestId) }.toSet().size)
-        assertEquals(96, routes.map { it.method to it.pathTemplate }.toSet().size)
-        assertEquals(17, routes.count { it.response.event != null })
+        assertEquals(94, routes.mapNotNull { row -> row.legacyMethod?.let { row.family to it } }.toSet().size)
+        assertEquals(99, routes.map { it.family to it.businessMethod }.toSet().size)
+        assertEquals(198, routes.flatMap { listOf(it.positiveTestId, it.negativeTestId) }.toSet().size)
+        assertEquals(99, routes.map { it.method to it.pathTemplate }.toSet().size)
+        assertEquals(18, routes.count { it.response.event != null })
         assertEquals(setOf("A14"), routes.filter { it.response == BusinessHttpResponse.Text }.map { it.id }.toSet())
         assertEquals(setOf("G41"), routes.filter { it.response.event != null && it.method == BusinessHttpMethod.POST }.map { it.id }.toSet())
         for (row in routes) {

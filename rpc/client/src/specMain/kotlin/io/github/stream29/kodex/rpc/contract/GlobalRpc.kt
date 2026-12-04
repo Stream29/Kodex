@@ -20,9 +20,9 @@ import io.github.stream29.kodex.rpc.models.AccessPasswordChangeResult
 import io.github.stream29.kodex.rpc.models.ChangeAccessPassword
 import io.github.stream29.kodex.rpc.models.CreateAccessDeviceToken
 import io.github.stream29.kodex.rpc.models.IssuedAccessDeviceToken
+import io.github.stream29.kodex.app.settings.contract.CloudOpenAiCredentialSummary
 import io.github.stream29.kodex.app.settings.contract.SettingsAccountUsageState
 import io.github.stream29.kodex.app.settings.contract.SettingsAuthenticationState
-import io.github.stream29.kodex.cli.settings.KodexAuthSource
 import io.github.stream29.kodex.agentcontext.contract.ContextPathEvaluation
 import io.github.stream29.kodex.mcp.contract.McpCatalogTool
 import io.github.stream29.kodex.mcp.contract.McpManagedServerState
@@ -221,16 +221,20 @@ public interface GlobalRpc {
     public suspend fun cancelOAuthLogin(attemptId: Long): Unit
 
     /**
-     * Removes local credentials belonging to [source], for either Codex or Kodex storage.
-     *
-     * Does not delete the other source, change settings.authSource, or revoke tokens remotely.
-     * Removing absent credentials succeeds. The backend must prevent its in-flight login or
-     * refresh results from restoring removed credentials; this does not stop independent Codex
-     * processes or immediately invalidate their caches.
-     * If [source] is selected, the resulting authentication summary is published by the flow.
-     * A transport failure does not establish whether removal occurred.
+     * Deletes Postgres credential [credentialId] without implicitly modifying [BackendSettings.activeCredentialId].
+     * Cancels in-flight relogin or background refresh for [credentialId] so it cannot be resurrected.
+     * Removing an absent credential succeeds cleanly.
      */
-    public suspend fun removeAuthentication(source: KodexAuthSource): Unit
+    public suspend fun removeAuthentication(credentialId: String): Unit
+
+    /** Lists public metadata summaries for all Postgres-stored OpenAI credentials. Never includes tokens. */
+    public suspend fun listOpenAiCredentials(): List<CloudOpenAiCredentialSummary>
+
+    /** Streams current and subsequent public OpenAI credential summaries. Never includes tokens. */
+    public fun getOpenAiCredentialsFlow(): Flow<List<CloudOpenAiCredentialSummary>>
+
+    /** Renames an existing OpenAI credential while enforcing unique labels. */
+    public suspend fun renameOpenAiCredential(id: String, label: String): CloudOpenAiCredentialSummary
 
     /** Reads the initial MCP manager snapshot, including disabled configured servers. */
     public suspend fun getMcpServers(): List<McpManagedServerState>

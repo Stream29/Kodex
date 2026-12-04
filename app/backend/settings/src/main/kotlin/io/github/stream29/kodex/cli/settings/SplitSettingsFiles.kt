@@ -29,7 +29,7 @@ import kotlinx.serialization.Serializable
  */
 internal fun decodeBackendSettingsFile(root: YamlMap, defaults: BackendSettings): BackendSettings {
     return BackendSettings(
-        authSource = root.value("auth_source", defaults.authSource),
+        activeCredentialId = root.value("active_credential_id", defaults.activeCredentialId),
         shell = root.value("shell", defaults.shell),
         contextSources = root.get<YamlMap>("context_sources")?.let { sources ->
             val base = defaults.contextSources
@@ -81,7 +81,7 @@ internal fun encodeBackendSettingsFile(value: BackendSettings): String =
     SplitSettingsYaml.encodeToString(
         BackendFile.serializer(),
         BackendFile(
-            authSource = value.authSource,
+            activeCredentialId = value.activeCredentialId,
             shell = value.shell,
             contextSources = ContextSourcesFile(
                 agentsHome = value.contextSources.agentsHomeEnabled,
@@ -155,7 +155,7 @@ private fun decodeServiceTier(value: String): ServiceTier = when (value) {
 
 @Serializable
 private data class BackendFile(
-    @SerialName("auth_source") val authSource: KodexAuthSource,
+    @SerialName("active_credential_id") val activeCredentialId: String?,
     val shell: Shell,
     @SerialName("context_sources") val contextSources: ContextSourcesFile,
     @SerialName("new_session") val newSession: NewSessionDefaultsFile,

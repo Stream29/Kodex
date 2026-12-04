@@ -128,7 +128,7 @@ val settingsCompatibilityEvidenceTest by testSuite(compartment = { TestCompartme
 
     test("original snake-case file golden remains distinct from camel-case RPC values") {
         val backendGolden = """
-            auth_source: kodex
+            active_credential_id: cred-1
             new_session:
               model: golden-model
               reasoning_effort: high
@@ -142,7 +142,7 @@ val settingsCompatibilityEvidenceTest by testSuite(compartment = { TestCompartme
         """.trimIndent()
         val defaults = backendDefaults()
         val expected = defaults.copy(
-            authSource = KodexAuthSource.Kodex,
+            activeCredentialId = "cred-1",
             newSession = KodexNewSessionSettings(
                 OpenAiModelId("golden-model"), ReasoningEffort.High, ServiceTier.Flex, RequestUserInputMode.NoQuestion,
             ),
@@ -150,7 +150,7 @@ val settingsCompatibilityEvidenceTest by testSuite(compartment = { TestCompartme
         )
         assertEquals(expected, decodeBackendSettingsFile(yamlMap(backendGolden), defaults))
         val encoded = encodeBackendSettingsFile(expected)
-        assertTrue("auth_source: kodex" in encoded)
+        assertTrue("active_credential_id: cred-1" in encoded)
         assertTrue("request_user_input_mode: no_question" in encoded)
         assertTrue("model: null" in encoded)
         assertEquals(expected, decodeBackendSettingsFile(yamlMap(encoded), defaults))

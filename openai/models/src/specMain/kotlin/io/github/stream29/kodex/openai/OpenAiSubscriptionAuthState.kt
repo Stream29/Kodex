@@ -38,6 +38,7 @@ public data class OpenAiSubscriptionAuthState(
     public val accountId: String? = null,
     public val planType: OpenAiSubscriptionPlan? = null,
     public val email: String? = null,
+    public val credentialId: String? = null,
 )
 
 /**

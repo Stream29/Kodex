@@ -2,7 +2,7 @@ package io.github.stream29.kodex.rpc.client.http
 
 import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.cli.settings.KodexAuthSource
+import io.github.stream29.kodex.app.settings.contract.CloudOpenAiCredentialSummary
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.rpc.contract.http.BusinessHttpRoute
 import io.github.stream29.kodex.rpc.contract.http.BusinessParameters as P
@@ -10,6 +10,7 @@ import io.github.stream29.kodex.rpc.contract.http.BusinessRequests as B
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusiness
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusinessRoutes as G
 import io.github.stream29.kodex.rpc.models.*
+import kotlinx.coroutines.flow.Flow
 import kotlinx.serialization.json.JsonObject
 
 public actual fun httpGlobalBusiness(client: BusinessHttpClient, oauth: OAuthAttemptBusiness): GlobalBusiness =
@@ -58,8 +59,14 @@ private class HttpGlobalBusiness(
     override suspend fun releasePendingOAuthAttempt(ref: AttemptRef) = oauth.releasePendingOAuthAttempt(ref)
     override suspend fun cancelOAuthAttempt(ref: AttemptRef) = oauth.cancelOAuthAttempt(ref)
     override suspend fun reportFrontendError(message: String?) = call(G.reportFrontendError, B.FrontendError(message))
-    override suspend fun removeAuthentication(source: KodexAuthSource) =
-        call(G.removeAuthentication, B.RemoveAuthentication(source))
+    override suspend fun removeAuthentication(credentialId: String) =
+        call(G.removeAuthentication, B.RemoveAuthentication(credentialId))
+    override suspend fun listOpenAiCredentials(): List<CloudOpenAiCredentialSummary> =
+        call(G.listOpenAiCredentials)
+    override fun getOpenAiCredentialsFlow(): Flow<List<CloudOpenAiCredentialSummary>> =
+        watch(G.getOpenAiCredentialsFlow)
+    override suspend fun renameOpenAiCredential(id: String, label: String): CloudOpenAiCredentialSummary =
+        call(G.renameOpenAiCredential, B.RenameOpenAiCredential(id, label))
 
     override suspend fun getMcpServers() = call(G.getMcpServers)
     override fun getMcpServersFlow() = watch(G.getMcpServersFlow)

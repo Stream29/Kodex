@@ -19,6 +19,9 @@ public sealed interface OpenAiAuthState {
         /** The owning store has not completed its first credential load. */
         NotLoaded,
 
+        /** No active credential is currently selected. */
+        NotSelected,
+
         /** The selected credential source contains no credential file. */
         CredentialsNotFound,
 
@@ -31,6 +34,9 @@ public sealed interface OpenAiAuthState {
         /** The selected credential source could not be read. */
         CredentialSourceUnavailable,
 
+        /** Background refresh failed while preserving stored refresh material. */
+        RefreshFailed,
+
         /** Credential loading failed outside the expected failure categories. */
         UnexpectedFailure,
     }
@@ -41,6 +47,7 @@ public fun OpenAiAuthState.Unavailable.unavailableMessage(): String =
     "OpenAI authentication is unavailable: " +
         when (this) {
             OpenAiAuthState.Unavailable.NotLoaded -> "credentials have not been loaded."
+            OpenAiAuthState.Unavailable.NotSelected -> "no active credential is selected."
             OpenAiAuthState.Unavailable.CredentialsNotFound -> "credentials were not found."
             OpenAiAuthState.Unavailable.UnsupportedAuthMode ->
                 "the selected credentials use an unsupported authentication mode."
@@ -48,6 +55,8 @@ public fun OpenAiAuthState.Unavailable.unavailableMessage(): String =
                 "the selected credentials are malformed or incomplete."
             OpenAiAuthState.Unavailable.CredentialSourceUnavailable ->
                 "the credential source could not be read."
+            OpenAiAuthState.Unavailable.RefreshFailed ->
+                "refreshing the selected credentials failed."
             OpenAiAuthState.Unavailable.UnexpectedFailure ->
                 "credential loading failed unexpectedly."
         }

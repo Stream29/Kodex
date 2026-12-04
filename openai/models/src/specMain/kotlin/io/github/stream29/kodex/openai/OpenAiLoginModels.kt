@@ -56,3 +56,51 @@ public data class OpenAiSubscriptionTokenRefresh(
     @SerialName("refresh_token")
     public val refreshToken: String? = null,
 )
+
+/**
+ * Interactive Device Code Flow challenge returned by the OpenAI device authorization endpoint.
+ * Never expose [deviceAuthId] outside backend code.
+ */
+public data class OpenAiDeviceCodeChallenge(
+    public val deviceAuthId: String,
+    public val userCode: String,
+    public val verificationUrl: String,
+    public val callbackRedirectUri: String,
+    public val intervalSeconds: Long,
+) {
+    init {
+        require(deviceAuthId.isNotBlank()) { "deviceAuthId must not be blank." }
+        require(userCode.isNotBlank()) { "userCode must not be blank." }
+        require(verificationUrl.isNotBlank()) { "verificationUrl must not be blank." }
+        require(callbackRedirectUri.isNotBlank()) { "callbackRedirectUri must not be blank." }
+        require(intervalSeconds >= 1L) { "intervalSeconds must be at least 1." }
+    }
+
+    override fun toString(): String =
+        "OpenAiDeviceCodeChallenge(deviceAuthId=<redacted>, userCode=<redacted>, verificationUrl=$verificationUrl, intervalSeconds=$intervalSeconds)"
+}
+
+/** Authorization code and server-issued PKCE material returned when Device Code polling succeeds. */
+public data class OpenAiDeviceCodeAuthorization(
+    public val authorizationCode: String,
+    public val codeChallenge: String,
+    public val codeVerifier: String,
+) {
+    init {
+        require(authorizationCode.isNotBlank()) { "authorizationCode must not be blank." }
+        require(codeChallenge.isNotBlank()) { "codeChallenge must not be blank." }
+        require(codeVerifier.isNotBlank()) { "codeVerifier must not be blank." }
+    }
+
+    override fun toString(): String =
+        "OpenAiDeviceCodeAuthorization(authorizationCode=<redacted>, codeChallenge=<redacted>, codeVerifier=<redacted>)"
+}
+
+/** Result of a single poll against the OpenAI device authorization token endpoint. */
+public sealed interface OpenAiDeviceCodePoll {
+    public data object Pending : OpenAiDeviceCodePoll
+
+    public data class Authorized(
+        public val authorization: OpenAiDeviceCodeAuthorization,
+    ) : OpenAiDeviceCodePoll
+}

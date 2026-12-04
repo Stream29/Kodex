@@ -10,7 +10,6 @@ import io.github.stream29.kodex.backend.http.BusinessJsonContentType
 import io.github.stream29.kodex.backend.http.BusinessSse
 import io.github.stream29.kodex.backend.http.BusinessSseContentType
 import io.github.stream29.kodex.backend.http.BusinessSseEvent
-import io.github.stream29.kodex.cli.settings.KodexAuthSource
 import io.github.stream29.kodex.rpc.contract.http.BusinessHttpMethod
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusinessRoutes
 import io.github.stream29.kodex.rpc.contract.http.encodeValue
@@ -18,7 +17,9 @@ import io.github.stream29.kodex.rpc.models.AttemptRef
 import io.github.stream29.kodex.rpc.models.OAuthAttemptFailureReason
 import io.github.stream29.kodex.rpc.models.OAuthAttemptStarted
 import io.github.stream29.kodex.rpc.models.OAuthAttemptState
+import io.github.stream29.kodex.rpc.models.OAuthChallenge
 import io.github.stream29.kodex.rpc.models.OAuthTarget
+import io.github.stream29.kodex.rpc.models.OpenAiOAuthTarget
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.flow.toList
@@ -33,11 +34,11 @@ import kotlin.test.assertTrue
 
 class HttpOAuthAttemptBusinessTest {
     private val ref = AttemptRef("AAAAAAAAAAAAAAAAAAAAAA")
-    private val target = OAuthTarget.OpenAi(KodexAuthSource.Kodex)
+    private val target = OAuthTarget.OpenAi(OpenAiOAuthTarget.CreateNew())
 
     @Test
     fun startReleaseAndCancelSendCommandNoncesAndNeverReplayOnFailure() = runTest {
-        val started = OAuthAttemptStarted(ref, "https://login.example.invalid/authorize?state=s")
+        val started = OAuthAttemptStarted(ref, OAuthChallenge.DeviceCode("https://auth.openai.com/codex/device", "ABCD-1234"))
         val script = Script { n, req ->
             when (n) {
                 0 -> {

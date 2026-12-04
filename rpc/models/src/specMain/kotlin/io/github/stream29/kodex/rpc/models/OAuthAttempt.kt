@@ -17,10 +17,38 @@ public value class AttemptRef(public val value: String) {
     }
 }
 
-/** Returned only by start after the callback is bound and the state is readable. */
+/** Public interactive challenge shown to the user; never carries secret device_auth_id, PKCE verifier, or tokens. */
 @Serializable
-public data class OAuthAttemptStarted(public val ref: AttemptRef, public val url: String) {
-    override fun toString(): String = "OAuthAttemptStarted(ref=<opaque>, url=<redacted>)"
+public sealed interface OAuthChallenge {
+    @Serializable
+    @SerialName("browser_redirect")
+    public data class BrowserRedirect(public val url: String) : OAuthChallenge {
+        init {
+            require(url.isNotBlank()) { "An OAuth browser redirect URL must not be blank." }
+        }
+
+        override fun toString(): String = "BrowserRedirect(url=<redacted>)"
+    }
+
+    @Serializable
+    @SerialName("device_code")
+    public data class DeviceCode(
+        public val verificationUrl: String,
+        public val userCode: String,
+    ) : OAuthChallenge {
+        init {
+            require(verificationUrl.isNotBlank()) { "A device code verification URL must not be blank." }
+            require(userCode.isNotBlank()) { "A device user code must not be blank." }
+        }
+
+        override fun toString(): String = "DeviceCode(verificationUrl=$verificationUrl, userCode=<redacted>)"
+    }
+}
+
+/** Returned only by start after the callback or device code challenge is bound and readable. */
+@Serializable
+public data class OAuthAttemptStarted(public val ref: AttemptRef, public val challenge: OAuthChallenge) {
+    override fun toString(): String = "OAuthAttemptStarted(ref=<opaque>, challenge=$challenge)"
 }
 
 @Serializable
@@ -63,6 +91,7 @@ public sealed interface OAuthAttemptState {
 
 public const val OAuthAttemptMaxActive: Int = 128
 public val OAuthAttemptPrepareAndWait: Duration = 10.minutes
+public val OAuthAttemptDeviceCodeWait: Duration = 15.minutes
 public val OAuthAttemptProcessing: Duration = 120.seconds
 public val OAuthAttemptExchangeAndPersist: Duration = 105.seconds
 public val OAuthAttemptCleanupReserve: Duration = 15.seconds

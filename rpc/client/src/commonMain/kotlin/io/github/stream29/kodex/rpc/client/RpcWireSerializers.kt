@@ -7,9 +7,10 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.WorkCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupPage
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupSummary
+import io.github.stream29.kodex.app.settings.contract.CloudOpenAiCredentialStatus
+import io.github.stream29.kodex.app.settings.contract.CloudOpenAiCredentialSummary
 import io.github.stream29.kodex.app.settings.contract.SettingsAccountUsageState
 import io.github.stream29.kodex.app.settings.contract.SettingsAuthenticationState
-import io.github.stream29.kodex.cli.settings.KodexAuthSource
 import io.github.stream29.kodex.env.protocol.EnvironmentCapabilities
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
@@ -21,8 +22,10 @@ import io.github.stream29.kodex.rpc.models.AgentStateValue
 import io.github.stream29.kodex.rpc.models.Notification
 import io.github.stream29.kodex.rpc.models.SubagentSpawnResult
 import io.github.stream29.kodex.rpc.models.FrontendErrorAdmission
+import io.github.stream29.kodex.rpc.models.OAuthChallenge
 import io.github.stream29.kodex.rpc.models.OAuthTarget
 import io.github.stream29.kodex.rpc.models.OAuthAuthorization
+import io.github.stream29.kodex.rpc.models.OpenAiOAuthTarget
 import io.github.stream29.kodex.rpc.models.DirectoryQuery
 import io.github.stream29.kodex.rpc.models.DirectoryQueryFailure
 import io.github.stream29.kodex.rpc.models.DirectoryValidationResult
@@ -43,7 +46,11 @@ public actual val RpcWireSerializers: SerializersModule = SerializersModule {
     contextual(SettingsAccountUsageState::class, SettingsAccountUsageState.serializer())
     contextual(Notification::class, Notification.serializer())
     contextual(SubagentSpawnResult::class, SubagentSpawnResult.serializer())
+    contextual(CloudOpenAiCredentialStatus::class, CloudOpenAiCredentialStatus.serializer())
+    contextual(CloudOpenAiCredentialSummary::class, CloudOpenAiCredentialSummary.serializer())
     contextual(OAuthTarget::class, OAuthTarget.serializer())
+    contextual(OpenAiOAuthTarget::class, OpenAiOAuthTarget.serializer())
+    contextual(OAuthChallenge::class, OAuthChallenge.serializer())
     contextual(OAuthAuthorization::class, OAuthAuthorization.serializer())
     contextual(DirectoryQuery::class, DirectoryQuery.serializer())
     contextual(DirectoryQueryFailure::class, DirectoryQueryFailure.serializer())
@@ -64,7 +71,6 @@ public actual val RpcWireSerializers: SerializersModule = SerializersModule {
     contextual(IndexCommit::class, IndexCommit.serializer())
     contextual(WorkCommit::class, WorkCommit.serializer())
     contextual(PendingRecord::class, PendingRecord.serializer())
-    contextual(KodexAuthSource::class, KodexAuthSource.serializer())
     contextual(CodexRateLimitResetOutcome::class, CodexRateLimitResetOutcome.serializer())
     contextual(EnvironmentDescriptor::class, EnvironmentDescriptor.serializer())
     contextual(EnvironmentCapabilities::class, EnvironmentCapabilities.serializer())

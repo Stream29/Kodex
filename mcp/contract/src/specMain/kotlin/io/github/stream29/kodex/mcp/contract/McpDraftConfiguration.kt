@@ -26,6 +26,7 @@ public val ReservedMcpServerNames: Set<String> = setOf(
     "image",
     "mcp",
     "tool",
+    "auth",
     "settings",
 )
 

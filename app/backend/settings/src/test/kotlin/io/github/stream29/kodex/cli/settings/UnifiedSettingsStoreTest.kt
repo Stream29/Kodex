@@ -35,7 +35,7 @@ val unifiedSettingsStoreTest by testSuite(compartment = { TestCompartment.RealTi
             val changed = original.frontend.copy(newLineKey = NewLineKey.Enter)
             assertTrue(store.compareAndSetFrontend(original.frontend, changed))
             assertEquals(original.backend, store.current.backend)
-            store.backendStore.update { it.copy(authSource = KodexAuthSource.Kodex) }
+            store.backendStore.update { it.copy(activeCredentialId = "cred-1") }
             assertEquals(changed, store.current.frontend)
             val reopened = UnifiedSettingsStore.open(directory, backendDefaults())
             assertEquals(store.current, reopened.current)
@@ -45,11 +45,11 @@ val unifiedSettingsStoreTest by testSuite(compartment = { TestCompartment.RealTi
         withSettingsDirectory { directory ->
             val store = UnifiedSettingsStore.open(directory, backendDefaults())
             SystemCoroutineFileSystem.createDirectories(directory)
-            SystemCoroutineFileSystem.writeString(store.path, "backend:\n  auth_source: kodex\n  daemon_ttl_seconds: 9\nfrontend: {}\n")
-            assertEquals(KodexAuthSource.Codex, store.current.backend.authSource)
-            assertEquals(KodexAuthSource.Kodex, store.readCandidate().backend.authSource)
+            SystemCoroutineFileSystem.writeString(store.path, "backend:\n  active_credential_id: cred-1\n  daemon_ttl_seconds: 9\nfrontend: {}\n")
+            assertEquals(null, store.current.backend.activeCredentialId)
+            assertEquals("cred-1", store.readCandidate().backend.activeCredentialId)
             store.backendStore.update { it.copy(sessionTitle = SessionTitleSettings(enabled = !it.sessionTitle.enabled)) }
-            assertEquals(KodexAuthSource.Codex, store.readCandidate().backend.authSource)
+            assertEquals(null, store.readCandidate().backend.activeCredentialId)
             assertFalse(store.readCandidate().backend.sessionTitle.enabled)
         }
     }
@@ -57,7 +57,7 @@ val unifiedSettingsStoreTest by testSuite(compartment = { TestCompartment.RealTi
         withSettingsDirectory { directory ->
             val store = UnifiedSettingsStore.open(directory, backendDefaults())
             SystemCoroutineFileSystem.createDirectories(directory)
-            SystemCoroutineFileSystem.writeString(store.path, "backend:\n  auth_source: kodex\nfrontend:\n  new_line_key: enter\n")
+            SystemCoroutineFileSystem.writeString(store.path, "backend:\n  active_credential_id: cred-1\nfrontend:\n  new_line_key: enter\n")
             val expected = store.current
             val candidate = store.readCandidate()
             assertFailsWith<IllegalArgumentException> {
@@ -68,7 +68,7 @@ val unifiedSettingsStoreTest by testSuite(compartment = { TestCompartment.RealTi
             assertFalse(store.acceptReload(expected, candidate) { _, _ -> })
             val latest = store.current
             assertTrue(store.acceptReload(latest, candidate) { _, _ -> })
-            assertEquals(KodexAuthSource.Kodex, store.current.backend.authSource)
+            assertEquals("cred-1", store.current.backend.activeCredentialId)
             assertEquals(NewLineKey.Enter, store.current.frontend.newLineKey)
         }
     }
@@ -118,7 +118,7 @@ internal class FaultingSettingsFileSystem : CoroutineFileSystem by SystemCorouti
 }
 
 internal fun backendDefaults(): BackendSettings = BackendSettings(
-    authSource = KodexAuthSource.Codex,
+    activeCredentialId = null,
     shell = Shell(ShellType.Sh, Path("/bin/sh")),
     contextSources = AgentContextSourceSettings(),
     newSession = KodexNewSessionSettings(),

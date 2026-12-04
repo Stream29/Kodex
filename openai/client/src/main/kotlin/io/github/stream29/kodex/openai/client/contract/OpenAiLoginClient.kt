@@ -1,6 +1,8 @@
 package io.github.stream29.kodex.openai.client.contract
 
 import io.github.stream29.kodex.openai.OpenAiAuthorizationCodeExchange
+import io.github.stream29.kodex.openai.OpenAiDeviceCodeChallenge
+import io.github.stream29.kodex.openai.OpenAiDeviceCodePoll
 import io.github.stream29.kodex.openai.OpenAiLoginAuthorization
 import io.github.stream29.kodex.openai.OpenAiLoginResult
 import io.github.stream29.kodex.openai.OpenAiSubscriptionTokenRefresh
@@ -13,6 +15,20 @@ import kotlinx.serialization.SerializationException
 public interface OpenAiLoginClient : AutoCloseable {
     /** Builds the browser authorization URL for a locally managed PKCE flow. */
     public fun authorizationUrl(request: OpenAiLoginAuthorization): String
+
+    /** Requests a fresh OAuth 2.0 Device Code challenge from OpenAI's deviceauth endpoint. */
+    public suspend fun requestDeviceCode(): OpenAiLoginResult<OpenAiDeviceCodeChallenge> =
+        throw UnsupportedOperationException("Device code login is not implemented.")
+
+    /**
+     * Polls OpenAI's deviceauth token endpoint once for user completion.
+     * HTTP 403/404 maps to [OpenAiDeviceCodePoll.Pending]; HTTP 2xx decodes the issued
+     * authorization code and PKCE verifier for [exchangeAuthorizationCode].
+     */
+    public suspend fun pollDeviceCodeAuthorization(
+        challenge: OpenAiDeviceCodeChallenge,
+    ): OpenAiLoginResult<OpenAiDeviceCodePoll> =
+        throw UnsupportedOperationException("Device code polling is not implemented.")
 
     /**
      * Exchanges an authorization code and its PKCE verifier for complete

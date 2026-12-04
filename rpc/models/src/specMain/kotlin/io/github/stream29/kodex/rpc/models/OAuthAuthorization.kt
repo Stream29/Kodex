@@ -12,14 +12,13 @@ import kotlinx.serialization.SerialName
 @Serializable
 public data class OAuthAuthorization(
     public val attemptId: Long,
-    public val url: String,
+    public val challenge: OAuthChallenge,
 ) {
     init {
         require(attemptId > 0) { "An OAuth attempt id must be positive." }
-        require(url.isNotBlank()) { "An OAuth authorization URL must not be blank." }
     }
 
-    override fun toString(): String = "OAuthAuthorization(attemptId=$attemptId, url=<redacted>)"
+    override fun toString(): String = "OAuthAuthorization(attemptId=$attemptId, challenge=$challenge)"
 }
 
 /** Events from a single OAuth operation: authorization first, then committed credentials. */

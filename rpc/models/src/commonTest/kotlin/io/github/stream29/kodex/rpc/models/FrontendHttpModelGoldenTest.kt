@@ -45,11 +45,21 @@ class FrontendHttpModelGoldenTest {
     }
 
     @Test
-    fun oauthExactStateAndOnlyStartHasUrl() {
-        val start = OAuthAttemptStarted(AttemptRef("AAAAAAAAAAAAAAAAAAAAAA"), "https://example.invalid/?state=x")
-        val startJson = """{"ref":"AAAAAAAAAAAAAAAAAAAAAA","url":"https://example.invalid/?state=x"}"""
+    fun oauthExactStateAndOnlyStartHasChallenge() {
+        val start = OAuthAttemptStarted(
+            AttemptRef("AAAAAAAAAAAAAAAAAAAAAA"),
+            OAuthChallenge.BrowserRedirect("https://example.invalid/?state=x"),
+        )
+        val startJson = """{"ref":"AAAAAAAAAAAAAAAAAAAAAA","challenge":{"type":"browser_redirect","url":"https://example.invalid/?state=x"}}"""
         assertEquals(startJson, BusinessJson.encode(OAuthAttemptStarted.serializer(), start))
         assertEquals(start, BusinessJson.decode(OAuthAttemptStarted.serializer(), startJson))
+        val deviceStart = OAuthAttemptStarted(
+            AttemptRef("AAAAAAAAAAAAAAAAAAAAAA"),
+            OAuthChallenge.DeviceCode("https://auth.openai.com/codex/device", "ABCD-1234"),
+        )
+        val deviceStartJson = """{"ref":"AAAAAAAAAAAAAAAAAAAAAA","challenge":{"type":"device_code","verificationUrl":"https://auth.openai.com/codex/device","userCode":"ABCD-1234"}}"""
+        assertEquals(deviceStartJson, BusinessJson.encode(OAuthAttemptStarted.serializer(), deviceStart))
+        assertEquals(deviceStart, BusinessJson.decode(OAuthAttemptStarted.serializer(), deviceStartJson))
         val ser = OAuthAttemptState.serializer()
         val done = OAuthAttemptState.Failed(OAuthAttemptFailureReason.PersistenceFailed)
         val wire = """{"type":"failed","reason":"persistence_failed"}"""

@@ -8,9 +8,10 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.WorkCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupPage
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupSummary
+import io.github.stream29.kodex.app.settings.contract.CloudOpenAiCredentialStatus
+import io.github.stream29.kodex.app.settings.contract.CloudOpenAiCredentialSummary
 import io.github.stream29.kodex.app.settings.contract.SettingsAccountUsageState
 import io.github.stream29.kodex.app.settings.contract.SettingsAuthenticationState
-import io.github.stream29.kodex.cli.settings.KodexAuthSource
 import io.github.stream29.kodex.env.protocol.EnvironmentCapabilities
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
@@ -21,8 +22,10 @@ import io.github.stream29.kodex.openai.ResponsesStreamEvent
 import io.github.stream29.kodex.openai.accountusage.CodexRateLimitResetOutcome
 import io.github.stream29.kodex.rpc.models.AgentStateValue
 import io.github.stream29.kodex.rpc.models.Notification
+import io.github.stream29.kodex.rpc.models.OAuthChallenge
 import io.github.stream29.kodex.rpc.models.OAuthTarget
 import io.github.stream29.kodex.rpc.models.OAuthAuthorization
+import io.github.stream29.kodex.rpc.models.OpenAiOAuthTarget
 import io.github.stream29.kodex.rpc.models.FrontendErrorAdmission
 import io.github.stream29.kodex.rpc.models.DirectoryQuery
 import io.github.stream29.kodex.rpc.models.DirectoryQueryFailure
@@ -51,8 +54,12 @@ val rpcWireSerializersTest by testSuite {
     test("runtime lookup retains every interface and enum transport root") {
         checkLookup<SettingsAuthenticationState>(SettingsAuthenticationState.serializer())
         checkLookup<SettingsAccountUsageState>(SettingsAccountUsageState.serializer())
+        checkLookup<CloudOpenAiCredentialStatus>(CloudOpenAiCredentialStatus.serializer())
+        checkLookup<CloudOpenAiCredentialSummary>(CloudOpenAiCredentialSummary.serializer())
         checkLookup<Notification>(Notification.serializer())
         checkLookup<OAuthTarget>(OAuthTarget.serializer())
+        checkLookup<OpenAiOAuthTarget>(OpenAiOAuthTarget.serializer())
+        checkLookup<OAuthChallenge>(OAuthChallenge.serializer())
         checkLookup<OAuthAuthorization>(OAuthAuthorization.serializer())
         checkLookup<FrontendErrorAdmission>(FrontendErrorAdmission.serializer())
         checkLookup<DirectoryQuery>(DirectoryQuery.serializer())
@@ -72,7 +79,6 @@ val rpcWireSerializersTest by testSuite {
         checkLookup<IndexCommit>(IndexCommit.serializer())
         checkLookup<WorkCommit>(WorkCommit.serializer())
         checkLookup<PendingRecord>(PendingRecord.serializer())
-        checkLookup<KodexAuthSource>(KodexAuthSource.serializer())
         checkLookup<CodexRateLimitResetOutcome>(CodexRateLimitResetOutcome.serializer())
         checkLookup<EnvironmentDescriptor>(EnvironmentDescriptor.serializer())
         checkLookup<EnvironmentCapabilities>(EnvironmentCapabilities.serializer())

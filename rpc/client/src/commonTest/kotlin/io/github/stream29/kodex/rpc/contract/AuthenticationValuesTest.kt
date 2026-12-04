@@ -1,8 +1,11 @@
+@file:OptIn(kotlin.time.ExperimentalTime::class)
+
 package io.github.stream29.kodex.rpc.contract
 
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.app.settings.contract.CloudOpenAiCredentialStatus
+import io.github.stream29.kodex.app.settings.contract.CloudOpenAiCredentialSummary
 import io.github.stream29.kodex.app.settings.contract.SettingsAuthenticationState
-import io.github.stream29.kodex.cli.settings.KodexAuthSource
 import io.github.stream29.kodex.openai.OpenAiAuthState
 import io.github.stream29.kodex.openai.OpenAiSubscriptionPlan
 import kotlinx.serialization.json.Json
@@ -10,6 +13,7 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonObject
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.time.Instant
 
 val authenticationValuesTest by testSuite {
     val json = Json { encodeDefaults = true }
@@ -56,12 +60,25 @@ val authenticationValuesTest by testSuite {
         assertEquals(state, json.decodeFromJsonElement(SettingsAuthenticationState.serializer(), encoded))
     }
 
-    test("both authentication sources retain their existing wire names") {
-        for ((source, name) in listOf(KodexAuthSource.Codex to "codex", KodexAuthSource.Kodex to "kodex")) {
-            val encoded = json.encodeToString(KodexAuthSource.serializer(), source)
-            assertEquals("\"$name\"", encoded)
-            assertEquals(source, json.decodeFromString(KodexAuthSource.serializer(), encoded))
-        }
+    test("cloud credential summary round trips public metadata without token fields") {
+        val summary = CloudOpenAiCredentialSummary(
+            id = "cred-1",
+            label = "work",
+            authMode = "chatgpt",
+            accountId = "acct-1",
+            email = "user@example.invalid",
+            planType = OpenAiSubscriptionPlan.Plus,
+            status = CloudOpenAiCredentialStatus.Active,
+            lastError = null,
+            lastRefreshAt = Instant.parse("2026-12-04T00:00:00Z"),
+            updatedAt = Instant.parse("2026-12-04T00:00:00Z"),
+        )
+        val encoded = json.encodeToJsonElement(CloudOpenAiCredentialSummary.serializer(), summary).jsonObject
+        assertEquals(
+            setOf("id", "label", "authMode", "accountId", "email", "planType", "status", "lastError", "lastRefreshAt", "updatedAt"),
+            encoded.keys,
+        )
+        assertEquals(summary, json.decodeFromJsonElement(CloudOpenAiCredentialSummary.serializer(), encoded))
     }
 
     test("existing value validation remains active when decoding") {
