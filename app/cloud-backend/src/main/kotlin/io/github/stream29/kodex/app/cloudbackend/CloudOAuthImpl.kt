@@ -15,21 +15,20 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
 internal const val CloudMcpOAuthCallbackPath: String = "/oauth/mcp/callback"
-internal const val CloudOpenAiOAuthCallbackPath: String = "/oauth/openai/callback"
 
 /**
  * Internal callback target key for [CloudOAuthCallbackHub], decoupled from any external
  * reverse-proxy path prefix so `--public-base-url https://host/prefix` matches internal
- * `/oauth/{mcp,openai}/callback` route dispatch while preserving the exact external `redirect_uri`.
+ * `/oauth/mcp/callback` route dispatch while preserving the exact external `redirect_uri`.
  */
 public enum class CloudOAuthCallbackTarget {
     Mcp,
-    OpenAi,
 }
 
 /**
- * Coordinates cloud HTTPS OAuth callbacks (`/oauth/mcp/callback` and `/oauth/openai/callback`)
+ * Coordinates cloud HTTPS OAuth callbacks (`/oauth/mcp/callback`)
  * through the [OAuthLoopbackListener] contract with atomic single-use state admission.
+ * OpenAI OAuth uses Device Code Flow and does not allocate HTTP callback listeners.
  */
 public class CloudOAuthCallbackHub() {
     private val registryMutex = Mutex()
@@ -42,7 +41,7 @@ public class CloudOAuthCallbackHub() {
         }
         return when (target) {
             is OAuthTarget.Mcp -> listOf("$base$CloudMcpOAuthCallbackPath")
-            is OAuthTarget.OpenAi -> listOf("$base$CloudOpenAiOAuthCallbackPath")
+            is OAuthTarget.OpenAi -> emptyList()
         }
     }
 
@@ -69,7 +68,9 @@ public class CloudOAuthCallbackHub() {
         }
         val callbackTarget = when (target) {
             is OAuthTarget.Mcp -> CloudOAuthCallbackTarget.Mcp
-            is OAuthTarget.OpenAi -> CloudOAuthCallbackTarget.OpenAi
+            is OAuthTarget.OpenAi -> throw IllegalArgumentException(
+                "OpenAI OAuth uses Device Code Flow and does not open a callback listener.",
+            )
         }
         return HubOAuthListener(
             hub = this,
@@ -104,7 +105,6 @@ public class CloudOAuthCallbackHub() {
     ): Boolean {
         val target = when {
             path == CloudMcpOAuthCallbackPath || path.endsWith(CloudMcpOAuthCallbackPath) -> CloudOAuthCallbackTarget.Mcp
-            path == CloudOpenAiOAuthCallbackPath || path.endsWith(CloudOpenAiOAuthCallbackPath) -> CloudOAuthCallbackTarget.OpenAi
             else -> return false
         }
         return handleCallback(target = target, query = query, rawQuery = rawQuery)

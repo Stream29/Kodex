@@ -7,6 +7,7 @@ import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.postgres.PostgresSslMode
 import io.github.stream29.kodex.backend.BackendBusinessProtocol
 import io.github.stream29.kodex.rpc.models.OAuthTarget
+import io.github.stream29.kodex.rpc.models.OpenAiOAuthTarget
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.cio.CIO
 import io.ktor.client.engine.mock.MockEngine
@@ -248,9 +249,9 @@ val cloudBackendUnitTest by testSuite(compartment = { TestCompartment.RealTime }
                 assertEquals(listOf("https://kodex.example.com/oauth/mcp/callback"), mcpCandidates)
                 val openAiCandidates = hub.candidateRedirectUris(
                     "https://kodex.example.com",
-                    OAuthTarget.OpenAi(io.github.stream29.kodex.cli.settings.KodexAuthSource.Kodex),
+                    OAuthTarget.OpenAi(OpenAiOAuthTarget.CreateNew()),
                 )
-                assertEquals(listOf("https://kodex.example.com/oauth/openai/callback"), openAiCandidates)
+                assertEquals(emptyList(), openAiCandidates)
 
                 val listener = hub.openListener(this, OAuthTarget.Mcp("linear"), mcpCandidates)
                 try {
@@ -376,21 +377,21 @@ val cloudBackendUnitTest by testSuite(compartment = { TestCompartment.RealTime }
     test("CloudOAuthCallbackHub matches reverse-proxy path-prefixed redirect URIs by internal callback target") {
         withTimeout(10.seconds) {
             val hub = CloudOAuthCallbackHub()
-            val candidates = hub.candidateRedirectUris("https://proxy.example.com/kodex", OAuthTarget.OpenAi(io.github.stream29.kodex.cli.settings.KodexAuthSource.Kodex))
-            assertEquals(listOf("https://proxy.example.com/kodex/oauth/openai/callback"), candidates)
+            val candidates = hub.candidateRedirectUris("https://proxy.example.com/kodex", OAuthTarget.Mcp("linear"))
+            assertEquals(listOf("https://proxy.example.com/kodex/oauth/mcp/callback"), candidates)
 
-            val listener = hub.openListener(this, OAuthTarget.OpenAi(io.github.stream29.kodex.cli.settings.KodexAuthSource.Kodex), candidates)
+            val listener = hub.openListener(this, OAuthTarget.Mcp("linear"), candidates)
             try {
                 listener.armStateWithAdmission("prefixed-state") { true }
                 val accepted = hub.handleCallback(
-                    target = CloudOAuthCallbackTarget.OpenAi,
+                    target = CloudOAuthCallbackTarget.Mcp,
                     query = mapOf("state" to listOf("prefixed-state"), "code" to listOf("auth-code-123")),
                     rawQuery = "state=prefixed-state&code=auth-code-123",
                 )
                 assertTrue(accepted)
                 val callbackUrl = listener.awaitCallback()
                 assertEquals(
-                    "https://proxy.example.com/kodex/oauth/openai/callback?state=prefixed-state&code=auth-code-123",
+                    "https://proxy.example.com/kodex/oauth/mcp/callback?state=prefixed-state&code=auth-code-123",
                     callbackUrl,
                 )
             } finally {

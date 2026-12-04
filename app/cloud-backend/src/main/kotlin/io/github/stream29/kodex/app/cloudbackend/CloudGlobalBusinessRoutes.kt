@@ -59,7 +59,12 @@ internal fun CloudBusinessRoutes.registerGlobalDomains(globalOwner: GlobalRpc) {
     unary(G.reportFrontendError) { _, b -> legacy.global.reportFrontendError(b.message) }
     // G28/G33 share the existing provider owner with the FHP-06 attempt routes. Do not add
     // a second attempt registry or cancel-by-target here.
-    unary(G.removeAuthentication) { _, b -> legacy.global.removeAuthentication(b.source) }
+    unary(G.removeAuthentication) { _, b -> legacy.global.removeAuthentication(b.credentialId) }
+    unary(G.listOpenAiCredentials) { _, _ -> legacy.global.listOpenAiCredentials() }
+    stream(G.getOpenAiCredentialsFlow) { _, _ -> legacy.global.getOpenAiCredentialsFlow() }
+    unary(G.renameOpenAiCredential) { _, b ->
+        globalOutcome { legacy.global.renameOpenAiCredential(b.id, b.label) }
+    }
 
     unary(G.getMcpServers) { _, _ -> legacy.global.getMcpServers() }
     stream(G.getMcpServersFlow) { _, _ -> legacy.global.getMcpServersFlow() }

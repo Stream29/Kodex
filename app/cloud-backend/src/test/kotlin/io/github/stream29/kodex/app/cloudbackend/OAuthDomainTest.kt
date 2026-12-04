@@ -7,17 +7,21 @@ import de.infix.testBalloon.framework.core.TestConfig
 import de.infix.testBalloon.framework.core.disable
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentturn.inmemory.InMemoryTurnStore
+import io.github.stream29.kodex.app.settings.contract.SettingsAuthenticationState
 import io.github.stream29.kodex.backend.http.BusinessCallException
 import io.github.stream29.kodex.backend.http.BusinessCallFailure
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
-import io.github.stream29.kodex.cli.settings.KodexAuthSource
 import io.github.stream29.kodex.cli.settings.SessionTitleSettings
 import io.github.stream29.kodex.mcp.contract.McpOAuthClient
 import io.github.stream29.kodex.mcp.contract.McpOAuthConfiguration
 import io.github.stream29.kodex.mcp.contract.McpServerConfiguration
 import io.github.stream29.kodex.openai.ModelsResponse
 import io.github.stream29.kodex.openai.OpenAiAuthorizationCodeExchange
+import io.github.stream29.kodex.openai.OpenAiDeviceCodeAuthorization
+import io.github.stream29.kodex.openai.OpenAiDeviceCodeChallenge
+import io.github.stream29.kodex.openai.OpenAiDeviceCodePoll
 import io.github.stream29.kodex.openai.OpenAiLoginAuthorization
+import io.github.stream29.kodex.openai.OpenAiLoginError
 import io.github.stream29.kodex.openai.OpenAiLoginResult
 import io.github.stream29.kodex.openai.OpenAiResult
 import io.github.stream29.kodex.openai.OpenAiSubscriptionTokenRefresh
@@ -29,12 +33,14 @@ import io.github.stream29.kodex.rpc.client.http.httpOAuthAttemptBusiness
 import io.github.stream29.kodex.rpc.client.http.withBearerBusinessHttpClient
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusiness
 import io.github.stream29.kodex.rpc.models.AttemptRef
+import io.github.stream29.kodex.rpc.models.OAuthAttemptDeviceCodeWait
 import io.github.stream29.kodex.rpc.models.OAuthAttemptFailureReason
-import io.github.stream29.kodex.rpc.models.OAuthAttemptPrepareAndWait
 import io.github.stream29.kodex.rpc.models.OAuthAttemptStarted
 import io.github.stream29.kodex.rpc.models.OAuthAttemptState
 import io.github.stream29.kodex.rpc.models.OAuthAttemptTerminalRetention
+import io.github.stream29.kodex.rpc.models.OAuthChallenge
 import io.github.stream29.kodex.rpc.models.OAuthTarget
+import io.github.stream29.kodex.rpc.models.OpenAiOAuthTarget
 import io.github.stream29.kodex.rpc.server.BackendServices
 import io.github.stream29.kodex.rpc.server.OAuthAttemptProjection
 import io.github.stream29.kodex.rpc.server.OAuthAttemptTiming
@@ -44,11 +50,7 @@ import io.github.stream29.kodex.rpc.server.withBackendServicesWithPersistence
 import io.github.stream29.kodex.utils.redis.awaitRedisCancellable
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.okhttp.OkHttp
-import io.ktor.client.request.get
 import io.ktor.http.ContentType
-import io.ktor.http.HttpStatusCode
-import io.ktor.http.URLBuilder
-import io.ktor.http.Url
 import io.ktor.server.engine.connector
 import io.ktor.server.engine.embeddedServer
 import io.ktor.server.engine.sslConnector
@@ -62,12 +64,10 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
-import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.flow.take
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
@@ -75,15 +75,16 @@ import kotlinx.io.files.Path
 import java.io.IOException
 import java.nio.file.Files
 import java.util.UUID
-import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
+import kotlin.io.encoding.Base64
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.time.Clock
 import kotlin.time.Duration
@@ -96,24 +97,32 @@ val oauthDomainTest by testSuite(
     compartment = { TestCompartment.RealTime },
     testConfig = if (System.getenv("KODEX_TEST_CLOUD_PG_HOST") == null) TestConfig.disable() else TestConfig,
 ) {
-    test("callback before observe, multiple observers, no secrets in Redis, and operator-only enforcement") {
+    test("device code commit before observe, multiple observers, zero secrets in Redis, CreateNew preserves null activeCredentialId, and operator-only enforcement") {
         withTimeout(60.seconds) {
             withOAuthDomainFixture { fix ->
-                val target = OAuthTarget.OpenAi(KodexAuthSource.Kodex)
+                val target = OAuthTarget.OpenAi(OpenAiOAuthTarget.CreateNew("work"))
+                var createdId = ""
                 fix.business { g ->
-                    // Start attempt -> URL issued once and Redis WaitingForCallback already readable.
                     val started = g.startOAuthAttempt(target)
-                    val parsedAuth = Url(started.url)
-                    val state = assertNotNull(parsedAuth.parameters["state"])
-                    val code = "secret-auth-code-${UUID.randomUUID()}"
+                    val challenge = assertIs<OAuthChallenge.DeviceCode>(started.challenge)
+                    assertEquals("https://auth.openai.com/codex/device", challenge.verificationUrl)
 
-                    // Deliver callback BEFORE any get/observe call!
-                    fix.deliverOpenAiCallback(state = state, code = code)
+                    val authCode = "secret-auth-code-${UUID.randomUUID()}"
+                    fix.login.sendNextPoll(
+                        OpenAiResult.Success(
+                            OpenAiDeviceCodePoll.Authorized(
+                                OpenAiDeviceCodeAuthorization(authCode, "secret-chal", "secret-verif"),
+                            ),
+                        ),
+                    )
                     withTimeout(10.seconds) {
-                        while (!Files.exists(fix.kodexAuthFile)) delay(20)
+                        while (g.listOpenAiCredentials().isEmpty()) delay(20)
                     }
-                    // Completing login must not change selected authSource.
-                    assertEquals(KodexAuthSource.Codex, g.getSettings().authSource)
+                    // Completing CreateNew must NOT mutate BackendSettings.activeCredentialId.
+                    assertNull(g.getSettings().activeCredentialId)
+                    val created = g.listOpenAiCredentials().single()
+                    createdId = created.id
+                    assertEquals("work", created.label)
 
                     // Multiple independent observers read the same non-consumed Committed state.
                     val firstRead = g.getOAuthAttempt(started.ref)
@@ -127,17 +136,19 @@ val oauthDomainTest by testSuite(
                     assertEquals(listOf<OAuthAttemptState>(OAuthAttemptState.Committed), observedByTwo.first)
                     assertEquals(listOf<OAuthAttemptState>(OAuthAttemptState.Committed), observedByTwo.second)
 
-                    // Inspect Redis directly: terminal TTL <= 5m, not extended on read, and ZERO secrets stored.
+                    // Inspect Redis directly: terminal TTL <= 5m and ZERO secrets or device_code challenge details stored.
                     fix.assertNoSecretsInRedis(
                         forbiddenFragments = listOf(
-                            started.url,
-                            state,
-                            code,
+                            challenge.verificationUrl,
+                            challenge.userCode,
+                            "secret-device-auth-id",
+                            "secret-chal",
+                            "secret-verif",
+                            authCode,
                             "secret-access-token",
                             "secret-refresh-token",
                             "secret-id-token",
                             "secret-account-id",
-                            "login.example.invalid",
                         ),
                     )
                     val pttl = fix.keyPttlMs(started.ref)
@@ -147,19 +158,29 @@ val oauthDomainTest by testSuite(
                     val missingRef = AttemptRef("BBBBBBBBBBBBBBBBBBBBBA")
                     fix.assertReported(BusinessErrorCode.OAUTH_RESULT_UNAVAILABLE) { g.getOAuthAttempt(missingRef) }
                     fix.assertReported(BusinessErrorCode.OAUTH_RESULT_UNAVAILABLE) { g.observeOAuthAttempt(missingRef).first() }
+
+                    // Relogin updates existing credential orthogonally.
+                    val reloginStarted = g.startOAuthAttempt(OAuthTarget.OpenAi(OpenAiOAuthTarget.Relogin(createdId)))
+                    assertIs<OAuthChallenge.DeviceCode>(reloginStarted.challenge)
+                    val observed = async { g.observeOAuthAttempt(reloginStarted.ref).toList() }
+                    fix.login.sendNextPoll(
+                        OpenAiResult.Success(
+                            OpenAiDeviceCodePoll.Authorized(
+                                OpenAiDeviceCodeAuthorization("code-relogin", "chal-r", "verif-r"),
+                            ),
+                        ),
+                    )
+                    assertEquals(OAuthAttemptState.Committed, observed.await().last())
+                    val renamed = g.renameOpenAiCredential(createdId, "work-primary")
+                    assertEquals(createdId, renamed.id)
+                    assertEquals("work-primary", renamed.label)
+
+                    val currentSettings = g.getSettings()
+                    assertTrue(g.compareAndSetSettings(currentSettings, currentSettings.copy(activeCredentialId = createdId)))
+                    g.getAuthenticationFlow().first { it is SettingsAuthenticationState.Authenticated }
                 }
 
-                // End-to-end SSE observation -> Committed for Codex target as well.
-                fix.business { g ->
-                    val started = g.startOAuthAttempt(OAuthTarget.OpenAi(KodexAuthSource.Codex))
-                    val state = assertNotNull(Url(started.url).parameters["state"])
-                    val observed = async { g.observeOAuthAttempt(started.ref).toList() }
-                    fix.deliverOpenAiCallback(state = state, code = "code-for-codex")
-                    val states = observed.await()
-                    assertEquals(OAuthAttemptState.Committed, states.last())
-                }
-
-                // Restricted AgentCLI cannot access any OAuth route (OperatorOnly).
+                // Restricted AgentCLI cannot access any OAuth or credential route (OperatorOnly).
                 fix.business(fix.fixture.cli.plaintextToken) { restricted ->
                     fix.assertUnconfirmed { restricted.startOAuthAttempt(target) }
                     fix.assertReported(BusinessErrorCode.FORBIDDEN) {
@@ -174,6 +195,9 @@ val oauthDomainTest by testSuite(
                     fix.assertUnconfirmed {
                         restricted.cancelOAuthAttempt(AttemptRef("AAAAAAAAAAAAAAAAAAAAAA"))
                     }
+                    fix.assertReported(BusinessErrorCode.FORBIDDEN) { restricted.listOpenAiCredentials() }
+                    fix.assertUnconfirmed { restricted.renameOpenAiCredential(createdId, "hack") }
+                    fix.assertUnconfirmed { restricted.removeAuthentication(createdId) }
                 }
             }
         }
@@ -201,11 +225,10 @@ val oauthDomainTest by testSuite(
                     if (failReads.get()) throw IOException("simulated redis outage on read")
                 },
             ) { fix ->
-                val target = OAuthTarget.OpenAi(KodexAuthSource.Kodex)
+                val target = OAuthTarget.OpenAi(OpenAiOAuthTarget.CreateNew("receipt"))
                 fix.login.exchangeGate = CompletableDeferred()
                 fix.business { g ->
                     val started = g.startOAuthAttempt(target)
-                    val state = assertNotNull(Url(started.url).parameters["state"])
                     val firstObserved = CompletableDeferred<Unit>()
                     val states = mutableListOf<OAuthAttemptState>()
                     val observer = async {
@@ -218,14 +241,20 @@ val oauthDomainTest by testSuite(
 
                     // Drop Processing receipt AND simulate Redis outage when Committed is published.
                     failCommittedWrite.set(true)
-                    fix.deliverOpenAiCallback(state = state, code = "code-receipt-loss")
+                    fix.login.sendNextPoll(
+                        OpenAiResult.Success(
+                            OpenAiDeviceCodePoll.Authorized(
+                                OpenAiDeviceCodeAuthorization("code-receipt-loss", "chal", "verif"),
+                            ),
+                        ),
+                    )
                     fix.login.exchangeEntered.await()
                     assertEquals(1, fix.login.exchangeCalls.get())
                     fix.login.exchangeGate!!.complete(Unit)
 
-                    // Wait until credentials are committed on disk despite Redis outage on Committed publish.
+                    // Wait until credential is committed in Postgres despite Redis outage on Committed publish.
                     withTimeout(10.seconds) {
-                        while (!Files.exists(fix.kodexAuthFile)) delay(20)
+                        while (g.listOpenAiCredentials().isEmpty()) delay(20)
                     }
                     assertEquals(1, fix.login.exchangeCalls.get())
 
@@ -255,26 +284,27 @@ val oauthDomainTest by testSuite(
                 withOAuthServerOnFixture(f, namespace = namespace, clock = sharedClock, login = loginA) { serverA ->
                     loginA.exchangeGate = CompletableDeferred()
                     serverA.business { g ->
-                        val started = g.startOAuthAttempt(OAuthTarget.OpenAi(KodexAuthSource.Kodex))
+                        val started = g.startOAuthAttempt(OAuthTarget.OpenAi(OpenAiOAuthTarget.CreateNew("owner-stop")))
                         capturedRef = started.ref
-                        val state = assertNotNull(Url(started.url).parameters["state"])
-                        serverA.deliverOpenAiCallback(state = state, code = "code-before-stop")
+                        loginA.sendNextPoll(
+                            OpenAiResult.Success(
+                                OpenAiDeviceCodePoll.Authorized(
+                                    OpenAiDeviceCodeAuthorization("code-before-stop", "chal", "verif"),
+                                ),
+                            ),
+                        )
                         loginA.exchangeEntered.await()
                         withTimeout(5.seconds) {
                             while (g.getOAuthAttempt(started.ref) != OAuthAttemptState.Processing) delay(15)
                         }
                     }
                 }
-                // serverA/ownerA has now stopped cleanly without committing.
-                // Mount a new ownerB with a different ownerEpoch against the same Redis namespace!
                 val ref = assertNotNull(capturedRef)
                 withOAuthServerOnFixture(f, namespace = namespace, clock = sharedClock) { serverB ->
                     serverB.business { g ->
-                        // Within phaseDeadline + terminalRetention, ownerB MUST NOT report Processing or Cancelled!
                         assertEquals(OAuthAttemptState.OutcomeUnknown, g.getOAuthAttempt(ref))
                         assertEquals(listOf<OAuthAttemptState>(OAuthAttemptState.OutcomeUnknown), g.observeOAuthAttempt(ref).toList())
 
-                        // Advance clock past Processing deadline (120s) + TerminalRetention (5m) -> 410.
                         sharedClock.advanceBy(8.minutes)
                         serverB.assertReported(BusinessErrorCode.OAUTH_RESULT_UNAVAILABLE) { g.getOAuthAttempt(ref) }
                     }
@@ -283,46 +313,72 @@ val oauthDomainTest by testSuite(
         }
     }
 
-    test("target retry while cleanup in flight returns OAUTH_BUSY, and target removal rejects late credential write") {
+    test("target retry while cleanup in flight returns OAUTH_BUSY, and target delete rejects late relogin commit without resurrecting row") {
         withTimeout(60.seconds) {
             withOAuthDomainFixture { fix ->
-                val target = OAuthTarget.OpenAi(KodexAuthSource.Kodex)
-                val cleanupGate = CompletableDeferred<Unit>()
-                fix.login.exchangeGate = CompletableDeferred()
-                fix.login.ignoreCancellationAndCleanupGate = cleanupGate
                 fix.business { g ->
-                    val started = g.startOAuthAttempt(target)
-                    val state = assertNotNull(Url(started.url).parameters["state"])
-                    fix.deliverOpenAiCallback(state = state, code = "code-late-write")
+                    val createStart = g.startOAuthAttempt(OAuthTarget.OpenAi(OpenAiOAuthTarget.CreateNew("delete-race")))
+                    fix.login.sendNextPoll(
+                        OpenAiResult.Success(
+                            OpenAiDeviceCodePoll.Authorized(
+                                OpenAiDeviceCodeAuthorization("code-seed", "chal-s", "verif-s"),
+                            ),
+                        ),
+                    )
+                    withTimeout(10.seconds) {
+                        while (g.getOAuthAttempt(createStart.ref) != OAuthAttemptState.Committed) delay(15)
+                    }
+                    val targetCred = g.listOpenAiCredentials().single()
+                    val reloginTarget = OAuthTarget.OpenAi(OpenAiOAuthTarget.Relogin(targetCred.id))
+
+                    fix.login.reset()
+                    val cleanupGate = CompletableDeferred<Unit>()
+                    fix.login.exchangeGate = CompletableDeferred()
+                    fix.login.ignoreCancellationAndCleanupGate = cleanupGate
+
+                    val reloginStart = g.startOAuthAttempt(reloginTarget)
+                    fix.login.sendNextPoll(
+                        OpenAiResult.Success(
+                            OpenAiDeviceCodePoll.Authorized(
+                                OpenAiDeviceCodeAuthorization("code-late-write", "chal-l", "verif-l"),
+                            ),
+                        ),
+                    )
                     fix.login.exchangeEntered.await()
 
-                    // Remove authentication (G28) while exchange is still running and ignoring cancellation!
-                    val removal = async { g.removeAuthentication(KodexAuthSource.Kodex) }
+                    // Delete the credential (G28) while relogin exchange is still running and ignoring cancellation!
+                    val removal = async { g.removeAuthentication(targetCred.id) }
                     fix.login.exchangeGate!!.complete(Unit)
 
-                    // While cleanup is blocked in finally, retrying the same target MUST get OAUTH_BUSY (409).
-                    fix.assertReported(BusinessErrorCode.OAUTH_BUSY) { g.startOAuthAttempt(target) }
+                    // While cleanup is blocked in finally, retrying the same relogin target MUST get OAUTH_BUSY (409).
+                    fix.assertReported(BusinessErrorCode.OAUTH_BUSY) { g.startOAuthAttempt(reloginTarget) }
 
-                    // Release cleanup gate: late commitLogin is rejected by generation mismatch!
+                    // Release cleanup gate: late commitRelogin finds zero rows and MUST NOT resurrect deleted credential!
                     cleanupGate.complete(Unit)
                     removal.await()
-                    assertFalse(Files.exists(fix.kodexAuthFile))
+                    assertTrue(g.listOpenAiCredentials().isEmpty())
 
-                    // Wait for retire to complete, then a fresh attempt for the same target succeeds.
-                    var restartedAttempt: OAuthAttemptStarted? = null
+                    // Wait for target slot retirement -> relogin to deleted ID now fails with CREDENTIAL_NOT_FOUND.
                     withTimeout(5.seconds) {
-                        while (restartedAttempt == null) {
+                        while (true) {
                             try {
-                                restartedAttempt = g.startOAuthAttempt(target)
+                                g.startOAuthAttempt(reloginTarget)
+                                delay(20)
                             } catch (e: BusinessCallException) {
                                 val reported = (e.failure as? BusinessCallFailure.Reported)?.error?.code
-                                if (reported == BusinessErrorCode.OAUTH_BUSY) delay(20) else throw e
+                                when (reported) {
+                                    BusinessErrorCode.OAUTH_BUSY -> delay(20)
+                                    BusinessErrorCode.CREDENTIAL_NOT_FOUND -> break
+                                    else -> throw e
+                                }
                             }
                         }
                     }
-                    val restarted = checkNotNull(restartedAttempt)
-                    // Old ref's cancel must not affect the new attempt.
-                    g.cancelOAuthAttempt(started.ref)
+
+                    // Fresh CreateNew attempt succeeds cleanly and old ref cancel does not affect it.
+                    fix.login.reset()
+                    val restarted = g.startOAuthAttempt(OAuthTarget.OpenAi(OpenAiOAuthTarget.CreateNew("fresh-after-delete")))
+                    g.cancelOAuthAttempt(reloginStart.ref)
                     assertEquals(OAuthAttemptState.WaitingForCallback, g.getOAuthAttempt(restarted.ref))
                     g.cancelOAuthAttempt(restarted.ref)
                 }
@@ -353,10 +409,8 @@ val oauthDomainTest by testSuite(
 
                         val target = OAuthTarget.Mcp("mcp-one")
                         val started = g.startOAuthAttempt(target)
-                        // Active MCP login rejects logoutMcpServer with OAUTH_BUSY (409).
                         fix.assertReported(BusinessErrorCode.OAUTH_BUSY) { g.logoutMcpServer("mcp-one") }
 
-                        // Removing MCP server via G16 cancels the active MCP OAuth attempt and rejects late write.
                         val afterAdd = g.getSettings()
                         assertTrue(g.compareAndSetSettings(afterAdd, afterAdd.copy(mcpServers = emptyMap())))
                         withTimeout(5.seconds) {
@@ -368,78 +422,101 @@ val oauthDomainTest by testSuite(
         }
     }
 
-    test("deadlines (10m wait, 105s+15s processing, 5m terminal), releasePending race, and explicit cancel") {
+    test("deadlines (15m device code wait, 105s+15s processing, 5m terminal), releasePending race, and explicit cancel stop polling") {
         withTimeout(60.seconds) {
             val clock = MutableClock(Instant.fromEpochMilliseconds(1_700_000_000_000L))
             val deadlines = DeadlineGate()
             withOAuthDomainFixture(
                 clock = clock,
-                timing = OAuthAttemptTiming(awaitDeadline = deadlines::await),
+                timing = OAuthAttemptTiming(
+                    deviceCodePollWait = { _ -> awaitCancellation() },
+                    awaitDeadline = deadlines::await,
+                ),
             ) { fix ->
-                val target = OAuthTarget.OpenAi(KodexAuthSource.Kodex)
+                val target = OAuthTarget.OpenAi(OpenAiOAuthTarget.CreateNew("deadlines"))
                 fix.business { g ->
-                    // 1. Pending 10m expiry -> Expired, late callback rejected, 5m retention -> 410.
+                    // 1. Device Code 15m wait expiry -> Expired, stops polling, 5m retention -> 410.
                     val expStart = g.startOAuthAttempt(target)
-                    val expState = assertNotNull(Url(expStart.url).parameters["state"])
                     val waitGate = deadlines.take(OAuthDeadlineStage.PrepareAndWait)
                     val initialPttl = fix.keyPttlMs(expStart.ref)
                     assertTrue(initialPttl > 10.minutes.inWholeMilliseconds)
 
-                    clock.advanceBy(OAuthAttemptPrepareAndWait + 1.seconds)
+                    clock.advanceBy(OAuthAttemptDeviceCodeWait + 1.seconds)
                     waitGate.complete(Unit)
                     withTimeout(5.seconds) {
                         while (g.getOAuthAttempt(expStart.ref) != OAuthAttemptState.Expired) delay(15)
                     }
+                    fix.login.pollCancelled.await()
+                    val pollsAtExpiry = fix.login.pollCalls.get()
+                    delay(50)
+                    assertEquals(pollsAtExpiry, fix.login.pollCalls.get())
                     val termPttl = fix.keyPttlMs(expStart.ref)
                     assertTrue(termPttl in 1L..OAuthAttemptTerminalRetention.inWholeMilliseconds)
-                    assertEquals(HttpStatusCode.BadRequest, fix.rawOpenAiCallback(expState, "late-code").status)
 
                     clock.advanceBy(OAuthAttemptTerminalRetention + 1.seconds)
                     fix.assertReported(BusinessErrorCode.OAUTH_RESULT_UNAVAILABLE) { g.getOAuthAttempt(expStart.ref) }
 
-                    // 2. releasePending wins before callback -> Cancelled, late callback rejected.
+                    // 2. releasePending wins during polling -> Cancelled, polling stops without exchange.
+                    fix.login.reset()
                     val relStart = g.startOAuthAttempt(target)
-                    val relState = assertNotNull(Url(relStart.url).parameters["state"])
+                    fix.login.pollEntered.await()
                     g.releasePendingOAuthAttempt(relStart.ref)
                     assertEquals(OAuthAttemptState.Cancelled, g.getOAuthAttempt(relStart.ref))
-                    assertEquals(HttpStatusCode.BadRequest, fix.rawOpenAiCallback(relState, "after-release").status)
+                    fix.login.pollCancelled.await()
+                    assertEquals(0, fix.login.exchangeCalls.get())
 
-                    // 3. Callback wins before releasePending -> releasePending is no-op, commits once.
+                    // 3. Poll authorizes before releasePending -> releasePending is no-op, commits once.
+                    fix.login.reset()
                     fix.login.exchangeGate = CompletableDeferred()
                     val raceStart = g.startOAuthAttempt(target)
-                    val raceState = assertNotNull(Url(raceStart.url).parameters["state"])
-                    fix.deliverOpenAiCallback(state = raceState, code = "code-race-win")
+                    fix.login.sendNextPoll(
+                        OpenAiResult.Success(
+                            OpenAiDeviceCodePoll.Authorized(
+                                OpenAiDeviceCodeAuthorization("code-race-win", "chal-w", "verif-w"),
+                            ),
+                        ),
+                    )
                     fix.login.exchangeEntered.await()
-                    g.releasePendingOAuthAttempt(raceStart.ref) // no-op on Accepted
+                    g.releasePendingOAuthAttempt(raceStart.ref)
                     fix.login.exchangeGate!!.complete(Unit)
                     withTimeout(5.seconds) {
                         while (g.getOAuthAttempt(raceStart.ref) != OAuthAttemptState.Committed) delay(15)
                     }
-                    assertTrue(Files.exists(fix.kodexAuthFile))
+                    assertEquals(1, g.listOpenAiCredentials().size)
 
                     // 4. Explicit cancel during Processing before persistence -> Cancelled.
                     fix.login.reset()
                     fix.login.exchangeGate = CompletableDeferred()
-                    val cancelStart = g.startOAuthAttempt(target)
-                    val cancelState = assertNotNull(Url(cancelStart.url).parameters["state"])
-                    fix.deliverOpenAiCallback(state = cancelState, code = "code-cancel-processing")
+                    val cancelStart = g.startOAuthAttempt(OAuthTarget.OpenAi(OpenAiOAuthTarget.CreateNew("cancel-proc")))
+                    fix.login.sendNextPoll(
+                        OpenAiResult.Success(
+                            OpenAiDeviceCodePoll.Authorized(
+                                OpenAiDeviceCodeAuthorization("code-cancel-processing", "chal-c", "verif-c"),
+                            ),
+                        ),
+                    )
                     fix.login.exchangeEntered.await()
                     g.cancelOAuthAttempt(cancelStart.ref)
                     withTimeout(5.seconds) {
                         while (g.getOAuthAttempt(cancelStart.ref) != OAuthAttemptState.Cancelled) delay(15)
                     }
 
-                    // 5. Processing 105s timeout + 15s cleanup reserve -> OutcomeUnknown at 120s,
-                    // target stays OAUTH_BUSY until actual cleanup completes.
+                    // 5. Processing 105s timeout + 15s cleanup reserve -> OutcomeUnknown at 120s, target stays OAUTH_BUSY until cleanup ends.
                     fix.login.reset()
                     val stuckGate = CompletableDeferred<Unit>()
                     val stuckCleanup = CompletableDeferred<Unit>()
                     try {
                         fix.login.exchangeGate = stuckGate
                         fix.login.ignoreCancellationAndCleanupGate = stuckCleanup
-                        val timeoutStart = g.startOAuthAttempt(target)
-                        val timeoutState = assertNotNull(Url(timeoutStart.url).parameters["state"])
-                        fix.deliverOpenAiCallback(state = timeoutState, code = "code-105s-timeout")
+                        val busyTarget = OAuthTarget.OpenAi(OpenAiOAuthTarget.CreateNew("timeout-proc"))
+                        val timeoutStart = g.startOAuthAttempt(busyTarget)
+                        fix.login.sendNextPoll(
+                            OpenAiResult.Success(
+                                OpenAiDeviceCodePoll.Authorized(
+                                    OpenAiDeviceCodeAuthorization("code-105s-timeout", "chal-t", "verif-t"),
+                                ),
+                            ),
+                        )
                         fix.login.exchangeEntered.await()
 
                         val exchangeGate = deadlines.take(OAuthDeadlineStage.ExchangeAndPersist)
@@ -452,8 +529,7 @@ val oauthDomainTest by testSuite(
                         withTimeout(5.seconds) {
                             while (g.getOAuthAttempt(timeoutStart.ref) != OAuthAttemptState.OutcomeUnknown) delay(15)
                         }
-                        // Cleanup is still stuck -> target remains busy (OAUTH_BUSY)!
-                        fix.assertReported(BusinessErrorCode.OAUTH_BUSY) { g.startOAuthAttempt(target) }
+                        fix.assertReported(BusinessErrorCode.OAUTH_BUSY) { g.startOAuthAttempt(busyTarget) }
                     } finally {
                         stuckGate.complete(Unit)
                         stuckCleanup.complete(Unit)
@@ -463,7 +539,7 @@ val oauthDomainTest by testSuite(
         }
     }
 
-    test("real Redis TTL auto-eviction, provider_denied callback, and invalid MCP target") {
+    test("real Redis TTL auto-eviction, device code provider_denied, and invalid MCP target") {
         withTimeout(60.seconds) {
             withOAuthDomainFixture(
                 timing = OAuthAttemptTiming(terminalRetention = 300.milliseconds),
@@ -477,9 +553,8 @@ val oauthDomainTest by testSuite(
                         OAuthTarget.Mcp("   ")
                     }
 
-                    val deniedStart = g.startOAuthAttempt(OAuthTarget.OpenAi(KodexAuthSource.Kodex))
-                    val deniedState = assertNotNull(Url(deniedStart.url).parameters["state"])
-                    assertEquals(HttpStatusCode.OK, fix.rawOpenAiCallbackError(deniedState, "access_denied").status)
+                    val deniedStart = g.startOAuthAttempt(OAuthTarget.OpenAi(OpenAiOAuthTarget.CreateNew("denied")))
+                    fix.login.sendNextPoll(OpenAiResult.Failure(OpenAiLoginError(401, "access_denied")))
                     withTimeout(5.seconds) {
                         while (g.getOAuthAttempt(deniedStart.ref) !is OAuthAttemptState.Failed) delay(15)
                     }
@@ -489,7 +564,6 @@ val oauthDomainTest by testSuite(
                     )
                     assertEquals(0, fix.login.exchangeCalls.get())
 
-                    // Real Redis PTTL evicts the key without advancing any fake clock!
                     withTimeout(5.seconds) {
                         while (true) {
                             try {
@@ -604,6 +678,7 @@ private suspend fun withOAuthServerOnFixture(
             oauthCandidates = { target -> oauthHub.candidateRedirectUris(liveBaseUrl, target) },
             openOAuthListener = { scope, target, candidates -> oauthHub.openListener(scope, target, candidates) },
             oauthTiming = timing,
+            credentialRepository = PostgresOpenAiCredentialRepository(fixture.database),
             createPersistence = { owner, deps, adm ->
                 createPostgresBackendPersistence(owner, fixture.database, deps, adm, environmentBridge = bridge)
             },
@@ -673,9 +748,7 @@ private suspend fun withOAuthServerOnFixture(
                             subscriptions = subscriptions,
                             store = store,
                             login = login,
-                            http = http,
                             baseUrl = liveBaseUrl,
-                            kodexAuthFile = tempRoot.resolve("home/auth.yml"),
                             namespace = namespace,
                             sslContext = sslContext,
                             trustManager = trustManager,
@@ -703,9 +776,7 @@ private class OAuthDomainFixture(
     val subscriptions: CloudBusinessSubscriptions,
     val store: RedisOAuthAttemptStore,
     val login: ControlledOpenAiLogin,
-    val http: HttpClient,
     val baseUrl: String,
-    val kodexAuthFile: java.nio.file.Path,
     private val namespace: String,
     private val sslContext: javax.net.ssl.SSLContext,
     private val trustManager: javax.net.ssl.X509TrustManager,
@@ -725,27 +796,6 @@ private class OAuthDomainFixture(
     ) { client ->
         block(httpGlobalBusiness(client, httpOAuthAttemptBusiness(client)))
     }
-
-    suspend fun deliverOpenAiCallback(state: String, code: String) {
-        val response = rawOpenAiCallback(state, code)
-        assertEquals(HttpStatusCode.OK, response.status)
-    }
-
-    suspend fun rawOpenAiCallback(state: String, code: String) =
-        http.get(
-            URLBuilder("$baseUrl$CloudOpenAiOAuthCallbackPath").apply {
-                parameters.append("state", state)
-                parameters.append("code", code)
-            }.buildString(),
-        )
-
-    suspend fun rawOpenAiCallbackError(state: String, error: String) =
-        http.get(
-            URLBuilder("$baseUrl$CloudOpenAiOAuthCallbackPath").apply {
-                parameters.append("state", state)
-                parameters.append("error", error)
-            }.buildString(),
-        )
 
     suspend fun keyPttlMs(ref: AttemptRef): Long {
         fixture.redis.connectStrings().use { conn ->
@@ -784,21 +834,54 @@ private class OAuthDomainFixture(
 
 private class ControlledOpenAiLogin : OpenAiLoginClient {
     val exchangeCalls = AtomicInteger(0)
+    val pollCalls = AtomicInteger(0)
+    private val userCodeCounter = AtomicInteger(0)
     @Volatile var exchangeEntered = CompletableDeferred<Unit>()
     @Volatile var exchangeGate: CompletableDeferred<Unit>? = null
     @Volatile var ignoreCancellationAndCleanupGate: CompletableDeferred<Unit>? = null
+    @Volatile var pollEntered = CompletableDeferred<Unit>()
+    @Volatile var pollCancelled = CompletableDeferred<Unit>()
+    @Volatile private var pollQueue = Channel<OpenAiLoginResult<OpenAiDeviceCodePoll>>(Channel.UNLIMITED)
 
     fun reset() {
         exchangeEntered = CompletableDeferred()
         exchangeGate = null
         ignoreCancellationAndCleanupGate = null
+        pollEntered = CompletableDeferred()
+        pollCancelled = CompletableDeferred()
+        pollQueue = Channel(Channel.UNLIMITED)
+    }
+
+    fun sendNextPoll(result: OpenAiLoginResult<OpenAiDeviceCodePoll>) {
+        pollQueue.trySend(result)
     }
 
     override fun authorizationUrl(request: OpenAiLoginAuthorization): String =
-        URLBuilder("https://login.example.invalid/authorize").apply {
-            parameters.append("state", request.state)
-            parameters.append("redirect_uri", request.redirectUri)
-        }.buildString()
+        error("OpenAI uses Device Code Flow.")
+
+    override suspend fun requestDeviceCode(): OpenAiLoginResult<OpenAiDeviceCodeChallenge> =
+        OpenAiResult.Success(
+            OpenAiDeviceCodeChallenge(
+                deviceAuthId = "secret-device-auth-id",
+                userCode = "DEV-${userCodeCounter.incrementAndGet()}",
+                verificationUrl = "https://auth.openai.com/codex/device",
+                callbackRedirectUri = "https://auth.openai.com/deviceauth/callback",
+                intervalSeconds = 1L,
+            ),
+        )
+
+    override suspend fun pollDeviceCodeAuthorization(
+        challenge: OpenAiDeviceCodeChallenge,
+    ): OpenAiLoginResult<OpenAiDeviceCodePoll> {
+        pollCalls.incrementAndGet()
+        pollEntered.complete(Unit)
+        try {
+            return pollQueue.receive()
+        } catch (cancelled: CancellationException) {
+            pollCancelled.complete(Unit)
+            throw cancelled
+        }
+    }
 
     override suspend fun exchangeAuthorizationCode(
         request: OpenAiAuthorizationCodeExchange,
@@ -815,9 +898,10 @@ private class ControlledOpenAiLogin : OpenAiLoginClient {
         } else {
             gate?.await()
         }
+        val payload = Base64.UrlSafe.encode("""{"email":"secret@example.com","https://api.openai.com/auth":{"chatgpt_account_id":"secret-account-id","chatgpt_plan_type":"plus"}}""".encodeToByteArray()).trimEnd('=')
         return OpenAiResult.Success(
             OpenAiSubscriptionTokens(
-                idToken = "secret-id-token",
+                idToken = "e30.$payload.secret-id-token",
                 accessToken = "secret-access-token",
                 refreshToken = "secret-refresh-token",
                 accountId = "secret-account-id",

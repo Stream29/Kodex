@@ -13,7 +13,6 @@ import io.github.stream29.kodex.backend.http.BusinessCommandNonceHeader
 import io.github.stream29.kodex.backend.http.BusinessError
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.BusinessJson
-import io.github.stream29.kodex.cli.settings.KodexAuthSource
 import io.github.stream29.kodex.cli.settings.NewLineKey
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
@@ -316,7 +315,12 @@ val globalBusinessLiveTest by testSuite(
                     assertEquals(FrontendErrorAdmission.Admitted, g.reportFrontendError(null))
                     assertError(BusinessErrorCode.REQUEST_TOO_LARGE, request("/api/frontend-errors", HttpMethod.Post,
                         bearer = operator, body = """{"message":"${"中".repeat(2731)}"}""", nonce = nonce()))
-                    g.removeAuthentication(KodexAuthSource.entries.first())
+                    assertEquals(emptyList(), g.listOpenAiCredentials())
+                    assertEquals(emptyList(), g.getOpenAiCredentialsFlow().first())
+                    reported(BusinessErrorCode.CREDENTIAL_NOT_FOUND) {
+                        g.renameOpenAiCredential("missing-credential-id", "Updated")
+                    }
+                    g.removeAuthentication("missing-credential-id")
                     assertEquals(g.getAuthentication(), g.getAuthenticationFlow().first())
                 }
             }
@@ -366,7 +370,7 @@ val globalBusinessLiveTest by testSuite(
                             assertTrue(g.getAgentSqlSchema().relations.isNotEmpty())
 
                             val every = GlobalBusinessRoutes.all.filter { it.id.startsWith('G') && it.id !in setOf("G25", "G27") }
-                            assertEquals(55, every.size)
+                            assertEquals(58, every.size)
                             val cliAllowed = setOf("G17", "G18", "G29", "G30", "G43", "G48", "G49", "G50", "G51", "G52")
                             for (route in every) {
                                 val method = if (route.method == BusinessHttpMethod.GET) HttpMethod.Get else HttpMethod.Post

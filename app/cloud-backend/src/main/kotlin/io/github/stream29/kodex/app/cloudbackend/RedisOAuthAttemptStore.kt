@@ -8,6 +8,7 @@ import io.github.stream29.kodex.rpc.models.AttemptRef
 import io.github.stream29.kodex.rpc.models.OAuthAttemptState
 import io.github.stream29.kodex.rpc.models.OAuthAttemptTerminalRetention
 import io.github.stream29.kodex.rpc.models.OAuthTarget
+import io.github.stream29.kodex.rpc.models.OpenAiOAuthTarget
 import io.github.stream29.kodex.rpc.server.OAuthAttemptOwner
 import io.github.stream29.kodex.rpc.server.OAuthAttemptProjection
 import io.github.stream29.kodex.rpc.server.OAuthAttemptProjectionSink
@@ -326,7 +327,10 @@ internal class RedisOAuthAttemptStore(
 
 internal fun oauthTargetKindAndDigest(target: OAuthTarget): Pair<String, String> {
     val (kind, raw) = when (target) {
-        is OAuthTarget.OpenAi -> "openai" to "openai:${target.source.name}"
+        is OAuthTarget.OpenAi -> when (val inner = target.target) {
+            is OpenAiOAuthTarget.CreateNew -> "openai" to "openai:create:${inner.label ?: ""}"
+            is OpenAiOAuthTarget.Relogin -> "openai" to "openai:relogin:${inner.credentialId}"
+        }
         is OAuthTarget.Mcp -> "mcp" to "mcp:${target.serverName}"
     }
     val digest = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(raw.encodeToByteArray()))

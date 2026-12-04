@@ -413,6 +413,7 @@ internal class ServeCommand : PostgresCliCommand(name = "serve") {
                                     agentsHome = Path(agentsHomeDir),
                                     turnStore = turnStore,
                                     mcpRuntime = environmentBridge.cloudMcpRuntime(tokenStore),
+                                    credentialRepository = PostgresOpenAiCredentialRepository(database),
                                     oauthCandidates = { target -> oauthHub.candidateRedirectUris(effectiveBase, target) },
                                     openOAuthListener = { scope, target, candidates ->
                                         oauthHub.openListener(scope, target, candidates)

@@ -2358,7 +2358,9 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                     val bgPlaintext = withTimeout(10.seconds) { observedBgInjectedToken.await() }
                     assertNotNull(cliRegistry.verify(bgPlaintext))
 
-                    val exitedDeferred = async { handle.environmentHub.terminalExitedEvents.first { it.sessionId == 77 } }
+                    val exitedDeferred = async(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
+                        handle.environmentHub.terminalExitedEvents.first { it.sessionId == 77 }
+                    }
                     daemonWs.sendControlFrame(
                         EnvironmentControlFrame.TerminalExitedPush(
                             generation = ConnectionGeneration(1L),

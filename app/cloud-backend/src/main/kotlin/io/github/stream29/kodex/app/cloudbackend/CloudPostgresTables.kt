@@ -84,6 +84,27 @@ internal object CloudWebAuthnCredentialsTable : Table("cloud_webauthn_credential
     override val primaryKey = PrimaryKey(credentialId)
 }
 
+internal object CloudOpenAiCredentialsTable : Table("cloud_openai_credentials") {
+    val id = text("id")
+    val label = text("label").uniqueIndex("uq_cloud_openai_credentials_label")
+    val authMode = text("auth_mode")
+    val accountId = text("account_id").nullable()
+    val email = text("email").nullable()
+    val subscriptionPlan = text("subscription_plan").nullable()
+    val accessToken = text("access_token")
+    val refreshToken = text("refresh_token")
+    val idToken = text("id_token").nullable()
+    val expiresAt = instantWithTimeZone("expires_at").nullable()
+    val lastRefreshAt = instantWithTimeZone("last_refresh_at")
+    val status = text("status")
+    val lastError = text("last_error").nullable()
+    val generation = long("generation").default(0L)
+    val createdAt = instantWithTimeZone("created_at")
+    val updatedAt = instantWithTimeZone("updated_at")
+
+    override val primaryKey = PrimaryKey(id)
+}
+
 internal val CloudAuthTables: List<Table> = listOf(
     CloudBackendMetadataTable,
     CloudEnvironmentsTable,
@@ -91,4 +112,5 @@ internal val CloudAuthTables: List<Table> = listOf(
     CloudBrowserSessionsTable,
     CloudAdminUserTable,
     CloudWebAuthnCredentialsTable,
+    CloudOpenAiCredentialsTable,
 )

@@ -199,7 +199,6 @@ internal fun Routing.installCloudHttpRoutes(
 
     for ((callbackPath, target) in listOf(
         CloudMcpOAuthCallbackPath to CloudOAuthCallbackTarget.Mcp,
-        CloudOpenAiOAuthCallbackPath to CloudOAuthCallbackTarget.OpenAi,
     )) {
         route(callbackPath) {
             install(NoStoreHeadersPlugin)
