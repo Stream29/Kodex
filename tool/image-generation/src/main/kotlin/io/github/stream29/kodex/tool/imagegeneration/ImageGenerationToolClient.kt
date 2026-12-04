@@ -25,9 +25,12 @@ import kotlin.io.encoding.Base64
 import kotlin.uuid.ExperimentalUuidApi
 import kotlin.uuid.Uuid
 
-public class ImageGenerationToolException(
+public open class ImageGenerationToolException(
     message: String,
 ) : IllegalArgumentException(message)
+
+public class ImagePayloadInputRejected(message: String) : ImageGenerationToolException(message)
+public class ImagePayloadProviderFailed(message: String) : ImageGenerationToolException(message)
 
 /**
  * Backend image-generation client used by `AgentRuntimeRpc.generateImage` and `kodex image`.
@@ -47,7 +50,7 @@ public class ImageGenerationToolClient(
         arguments: ImageGenToolArguments,
     ): GeneratedImagePayload {
         if (!arguments.referencedImagePaths.isNullOrEmpty()) {
-            throw ImageGenerationToolException(
+            throw ImagePayloadInputRejected(
                 "Backend image generation does not read host filesystem paths; supply inline `referenced_images` from the CLI host.",
             )
         }
@@ -58,14 +61,14 @@ public class ImageGenerationToolClient(
         val b64Json = try {
             response.getOrThrow()
         } catch (failure: OpenAiResponseResultException) {
-            throw ImageGenerationToolException(
+            throw ImagePayloadProviderFailed(
                 "image generation failed: ${failure.error.messageText ?: failure.error}",
             )
         }.data.firstOrNull()?.b64Json?.trim()
-            ?: throw ImageGenerationToolException("image generation returned no image data")
+            ?: throw ImagePayloadProviderFailed("image generation returned no image data")
 
         if (b64Json.length > MaxMediaPayloadBytes) {
-            throw ImageGenerationToolException(
+            throw ImagePayloadProviderFailed(
                 "generated image encoded payload (${b64Json.length} bytes) exceeds 10 MiB limit ($MaxMediaPayloadBytes bytes)",
             )
         }
@@ -79,11 +82,11 @@ public class ImageGenerationToolClient(
         arguments: ImageGenToolArguments,
     ): ImageToolRequest {
         if (arguments.prompt.isBlank()) {
-            throw ImageGenerationToolException("`prompt` must not be blank")
+            throw ImagePayloadInputRejected("`prompt` must not be blank")
         }
         val refs = arguments.referencedImages
         if (refs.size > ImageGenMaxEditImages) {
-            throw ImageGenerationToolException("`referenced_images` must contain at most $ImageGenMaxEditImages images")
+            throw ImagePayloadInputRejected("`referenced_images` must contain at most $ImageGenMaxEditImages images")
         }
         return when {
             refs.isEmpty() && arguments.numLastImagesToInclude == null -> {
@@ -103,11 +106,11 @@ public class ImageGenerationToolClient(
                 val imageUrls = refs.map { ref ->
                     val cleaned = ref.base64.trim()
                     if (cleaned.isEmpty()) {
-                        throw ImageGenerationToolException("`referenced_images` must not contain blank image data")
+                        throw ImagePayloadInputRejected("`referenced_images` must not contain blank image data")
                     }
                     totalEncodedBytes += cleaned.length.toLong()
                     if (totalEncodedBytes > MaxMediaPayloadBytes.toLong()) {
-                        throw ImageGenerationToolException(
+                        throw ImagePayloadInputRejected(
                             "referenced images encoded payload ($totalEncodedBytes bytes) exceeds 10 MiB limit ($MaxMediaPayloadBytes bytes)",
                         )
                     }
@@ -128,11 +131,11 @@ public class ImageGenerationToolClient(
             }
             refs.isEmpty() && arguments.numLastImagesToInclude != null -> {
                 val conversationImageCount = requireNotNull(arguments.numLastImagesToInclude)
-                validateConversationImageCount(conversationImageCount)
-                throw ImageGenerationToolException("`num_last_images_to_include` requires conversation history from the agent loop")
+                validateConversationImageCount(conversationImageCount, ::ImagePayloadInputRejected)
+                throw ImagePayloadInputRejected("`num_last_images_to_include` requires conversation history from the agent loop")
             }
             else -> {
-                throw ImageGenerationToolException(
+                throw ImagePayloadInputRejected(
                     "provide only one of `referenced_images` or `num_last_images_to_include`",
                 )
             }
@@ -219,9 +222,12 @@ public class ImageGenerationToolClient(
         }
     }
 
-    private fun validateConversationImageCount(count: Long) {
+    private fun validateConversationImageCount(
+        count: Long,
+        invalid: (String) -> ImageGenerationToolException = ::ImageGenerationToolException,
+    ) {
         if (count !in 1L..ImageGenMaxEditImages.toLong()) {
-            throw ImageGenerationToolException("`num_last_images_to_include` must be between 1 and $ImageGenMaxEditImages")
+            throw invalid("`num_last_images_to_include` must be between 1 and $ImageGenMaxEditImages")
         }
     }
 

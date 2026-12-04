@@ -454,7 +454,7 @@ public class OpenAiClient(
         val account = when (val state = authStore.state.value) {
             is OpenAiAuthState.Authenticated -> state.credentials
             is OpenAiAuthState.Unavailable -> {
-                throw IllegalStateException(state.unavailableMessage())
+                throw OpenAiAuthenticationUnavailable(state.unavailableMessage())
             }
         }
         check(expectedAccount == null || account == expectedAccount) {
@@ -466,6 +466,9 @@ public class OpenAiClient(
             ?.let { accountId -> headers[HttpHeaders.ChatGptAccountId] = accountId }
     }
 }
+
+/** Authentication was unavailable before a request could be sent to the provider. */
+public class OpenAiAuthenticationUnavailable(message: String) : IllegalStateException(message)
 
 private const val RemoteCompactionV2Feature: String = "remote_compaction_v2"
 /** Request-local routing from the exact body snapshot, never from live settings. */

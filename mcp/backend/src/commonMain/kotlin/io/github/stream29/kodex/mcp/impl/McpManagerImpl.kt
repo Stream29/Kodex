@@ -9,6 +9,7 @@ import io.github.stream29.kodex.mcp.contract.McpManagedServerState
 import io.github.stream29.kodex.mcp.contract.McpManager
 import io.github.stream29.kodex.mcp.contract.McpOAuthConfiguration
 import io.github.stream29.kodex.mcp.contract.McpOAuthSummary
+import io.github.stream29.kodex.mcp.contract.McpOperationRejected
 import io.github.stream29.kodex.mcp.contract.McpSecret
 import io.github.stream29.kodex.mcp.contract.McpServerConfiguration
 import io.github.stream29.kodex.mcp.contract.McpService
@@ -202,28 +203,35 @@ public actual class McpManagerImpl internal constructor(
      */
     actual override suspend fun logout(serverName: String) {
         command {
-            require(serverName !in activeLoginJobs) {
-                "MCP server '$serverName' is currently authorizing."
-            }
+            if (serverName in activeLoginJobs) throw IllegalArgumentException(
+                "MCP server '$serverName' is currently authorizing.", McpOperationRejected(McpOperationRejected.Reason.OAuthBusy),
+            )
             store.update { current ->
                 val latest = current[serverName]
-                    as? McpServerConfiguration.StreamableHttp
+                val http = latest as? McpServerConfiguration.StreamableHttp
                     ?: throw IllegalArgumentException(
                         "MCP server '$serverName' does not support OAuth.",
+                        if (latest == null) McpOperationRejected(McpOperationRejected.Reason.MissingServer) else null,
                     )
-                val oauth = latest.oauth
+                val oauth = http.oauth
                     ?: throw IllegalArgumentException(
                         "MCP server '$serverName' has no OAuth configuration.",
                     )
-                current + (serverName to latest.copy(oauth = oauth.toUninitialized()))
+                current + (serverName to http.copy(oauth = oauth.toUninitialized()))
             }
             authenticationOverrides.value -= serverName
         }
     }
 
     actual override suspend fun reconnect(serverName: String) {
-        val client = service.clients.value[serverName]
-            ?: throw IllegalArgumentException("MCP server '$serverName' is not connected.")
+        val client = service.clients.value[serverName] ?: run {
+            val reason = when (store.configurations.value[serverName]?.enabled) {
+                null -> McpOperationRejected.Reason.MissingServer
+                false -> McpOperationRejected.Reason.DisabledServer
+                true -> McpOperationRejected.Reason.ClientUnavailable
+            }
+            throw IllegalArgumentException("MCP server '$serverName' is not connected.", McpOperationRejected(reason))
+        }
         client.reconnect()
     }
 

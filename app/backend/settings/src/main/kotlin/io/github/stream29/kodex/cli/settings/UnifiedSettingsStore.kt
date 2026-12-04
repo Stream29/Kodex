@@ -141,7 +141,9 @@ private suspend fun readUnified(
 }
 
 private fun validateFrontend(value: CliFrontendSettings) {
-    require(value.hooks.all { it.types == setOf(NotificationHookType.StopUnhandledError) }) {
-        "Frontend Hooks may only select local errors."
+    if (value.hooks.any { it.types != setOf(NotificationHookType.StopUnhandledError) }) {
+        throw IllegalArgumentException("Frontend Hooks may only select local errors.", InvalidFrontendSettings())
     }
 }
+
+public class InvalidFrontendSettings internal constructor() : Exception()
