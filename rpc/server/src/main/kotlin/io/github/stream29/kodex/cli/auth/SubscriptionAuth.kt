@@ -16,18 +16,21 @@ internal data class ActiveSubscriptionAuth(
     val tokens: OpenAiSubscriptionTokens,
     val lastRefresh: Instant,
 ) {
+    fun publicState(credentialId: String? = null): OpenAiSubscriptionAuthState {
+        val claims = tokens.idToken.subscriptionJwtClaims()
+        return OpenAiSubscriptionAuthState(
+            accessToken = tokens.accessToken,
+            accountId = tokens.accountId
+                ?.takeIf(String::isNotBlank)
+                ?: claims.accountId,
+            planType = claims.planType,
+            email = claims.email,
+            credentialId = credentialId,
+        )
+    }
+
     val publicState: OpenAiSubscriptionAuthState
-        get() {
-            val claims = tokens.idToken.subscriptionJwtClaims()
-            return OpenAiSubscriptionAuthState(
-                accessToken = tokens.accessToken,
-                accountId = tokens.accountId
-                    ?.takeIf(String::isNotBlank)
-                    ?: claims.accountId,
-                planType = claims.planType,
-                email = claims.email,
-            )
-        }
+        get() = publicState(credentialId = null)
 
     fun refreshed(
         response: OpenAiSubscriptionTokenRefresh,
@@ -66,20 +69,6 @@ internal fun CodexAuthJson.toAuthLoadResult(): AuthLoadResult {
         ActiveSubscriptionAuth(
             tokens = tokenData,
             lastRefresh = lastRefresh ?: Clock.System.now(),
-        ),
-    )
-}
-
-internal fun KodexAuthFile.toAuthLoadResult(): AuthLoadResult {
-    if (authMode != CodexAuthMode.Chatgpt) {
-        return AuthLoadResult.Unavailable(
-            OpenAiAuthState.Unavailable.UnsupportedAuthMode,
-        )
-    }
-    return AuthLoadResult.Loaded(
-        ActiveSubscriptionAuth(
-            tokens = tokens,
-            lastRefresh = lastRefresh,
         ),
     )
 }

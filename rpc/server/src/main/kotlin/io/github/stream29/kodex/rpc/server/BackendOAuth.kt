@@ -1,16 +1,22 @@
 package io.github.stream29.kodex.rpc.server
 
-import io.github.stream29.kodex.cli.auth.BackendFileSystemAuthStore
-import io.github.stream29.kodex.cli.auth.prepareOpenAiLogin
-import io.github.stream29.kodex.cli.settings.KodexAuthSource
+import io.github.stream29.kodex.cli.auth.BackendOpenAiCredentialStore
 import io.github.stream29.kodex.mcp.impl.McpManagerImpl
+import io.github.stream29.kodex.openai.OpenAiAuthorizationCodeExchange
+import io.github.stream29.kodex.openai.OpenAiDeviceCodeAuthorization
+import io.github.stream29.kodex.openai.OpenAiDeviceCodeChallenge
+import io.github.stream29.kodex.openai.OpenAiDeviceCodePoll
+import io.github.stream29.kodex.openai.OpenAiLoginResult
 import io.github.stream29.kodex.openai.OpenAiResult
 import io.github.stream29.kodex.openai.client.contract.OpenAiLoginClient
 import io.github.stream29.kodex.rpc.models.OAuthAuthorization
+import io.github.stream29.kodex.rpc.models.OAuthChallenge
 import io.github.stream29.kodex.rpc.models.OAuthTarget
+import io.github.stream29.kodex.rpc.models.OpenAiOAuthTarget
 import io.github.stream29.kodex.utils.coroutines.cancelAndJoin
 import io.github.stream29.kodex.utils.coroutines.supervisorChildScope
 import io.ktor.http.Url
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -35,7 +41,7 @@ import kotlin.time.Duration.Companion.minutes
  */
 internal class BackendOAuth internal constructor(
     scope: CoroutineScope,
-    private val credentials: BackendFileSystemAuthStore,
+    private val credentials: BackendOpenAiCredentialStore,
     private val openAi: OpenAiLoginClient,
     private val mcp: McpManagerImpl,
     private val allowCustomRedirect: Boolean = false,
@@ -63,36 +69,25 @@ internal class BackendOAuth internal constructor(
     ): BackendOAuthPreparation {
         currentCoroutineContext().ensureActive()
         owner.ensureActive()
-        validateRedirect(target, redirectUri, allowCustomRedirect)
+        val mcpTarget = target as? OAuthTarget.Mcp
+            ?: throw IllegalArgumentException("OpenAI OAuth uses Device Code Flow.")
+        validateRedirect(mcpTarget, redirectUri, allowCustomRedirect)
         val attempt = mutex.withLock {
-            require(attempts.values.none { it.target == target }) { "This target is already authorizing." }
+            require(attempts.values.none { it.target == mcpTarget }) { "This target is already authorizing." }
             check(nextId < Long.MAX_VALUE) { "OAuth attempt identities are exhausted." }
-            Attempt(nextId++, target, redirectUri).also { entry ->
+            Attempt(nextId++, mcpTarget, redirectUri).also { entry ->
                 attempts[entry.id] = entry
                 onAllocated(entry.id)
                 // Enter the try/finally before cancellation can observe this
                 // entry; even cancellation during preparation releases its slot.
                 entry.work = owner.async(start = CoroutineStart.UNDISPATCHED) {
                     try {
-                        when (target) {
-                            is OAuthTarget.OpenAi -> {
-                                val generation = credentials.beginLogin(target.source)
-                                val prepared = prepareOpenAiLogin(openAi, redirectUri)
-                                ready(entry, prepared.state, prepared.authorizationUrl)
-                                when (val result = prepared.exchangeCode(entry.code.await())) {
-                                    is OpenAiResult.Success ->
-                                        credentials.commitLogin(target.source, generation, result.value)
-                                    is OpenAiResult.Failure ->
-                                        error("OpenAI login failed: ${result.error.message}")
-                                }
+                        mcp.loginWithPreparedCallback(mcpTarget.serverName, redirectUri) { prepared ->
+                            require(prepared.preparedConfiguration.client.redirectUri == redirectUri) {
+                                "The callback address does not match the MCP configuration."
                             }
-                            is OAuthTarget.Mcp -> mcp.loginWithPreparedCallback(target.serverName, redirectUri) { prepared ->
-                                require(prepared.preparedConfiguration.client.redirectUri == redirectUri) {
-                                    "The callback address does not match the MCP configuration."
-                                }
-                                ready(entry, prepared.state, prepared.authorizationUrl)
-                                entry.code.await()
-                            }
+                            ready(entry, prepared.state, prepared.authorizationUrl)
+                            entry.code.await()
                         }
                     } catch (failure: Throwable) {
                         entry.authorization.completeExceptionally(failure)
@@ -168,15 +163,52 @@ internal class BackendOAuth internal constructor(
         }
     }
 
-    suspend fun removeAuthentication(source: KodexAuthSource): Unit = accepted {
-        mutex.withLock {
-            attempts.values.filter { it.target == OAuthTarget.OpenAi(source) }.forEach {
-                it.phase = AttemptPhase.Released
-                it.expiry?.cancel()
-                it.work.cancel()
+    internal suspend fun prepareOpenAiDeviceCode(target: OAuthTarget.OpenAi): OpenAiDeviceCodeChallenge = accepted {
+        credentials.validateLoginTarget(target.target)
+        when (val result = openAi.requestDeviceCode()) {
+            is OpenAiResult.Success -> result.value
+            is OpenAiResult.Failure -> error("OpenAI device code request failed: ${result.error.message}")
+        }
+    }
+
+    internal suspend fun pollOpenAiDeviceCode(
+        challenge: OpenAiDeviceCodeChallenge,
+    ): OpenAiLoginResult<OpenAiDeviceCodePoll> = accepted {
+        openAi.pollDeviceCodeAuthorization(challenge)
+    }
+
+    internal suspend fun completeOpenAiDeviceCode(
+        target: OAuthTarget.OpenAi,
+        challenge: OpenAiDeviceCodeChallenge,
+        authorization: OpenAiDeviceCodeAuthorization,
+    ): Unit = accepted {
+        when (
+            val result = openAi.exchangeAuthorizationCode(
+                OpenAiAuthorizationCodeExchange(
+                    authorizationCode = authorization.authorizationCode,
+                    redirectUri = challenge.callbackRedirectUri,
+                    codeVerifier = authorization.codeVerifier,
+                ),
+            )
+        ) {
+            is OpenAiResult.Success -> credentials.commitLogin(target.target, result.value)
+            is OpenAiResult.Failure -> error("OpenAI login failed: ${result.error.message}")
+        }
+    }
+
+    suspend fun removeAuthentication(credentialId: String): Unit = accepted {
+        if (credentialId.isNotBlank()) {
+            mutex.withLock {
+                attempts.values.filter {
+                    it.target == OAuthTarget.OpenAi(OpenAiOAuthTarget.Relogin(credentialId))
+                }.forEach {
+                    it.phase = AttemptPhase.Released
+                    it.expiry?.cancel()
+                    it.work.cancel()
+                }
             }
         }
-        credentials.remove(source)
+        credentials.remove(credentialId)
     }
 
     suspend fun logoutMcpServer(name: String): Unit = accepted { mcp.logout(name) }
@@ -201,14 +233,23 @@ internal class BackendOAuth internal constructor(
                     }
                 }
             }
-            attempt.authorization.complete(OAuthAuthorization(attempt.id, url))
+            attempt.authorization.complete(OAuthAuthorization(attempt.id, OAuthChallenge.BrowserRedirect(url)))
         }
     }
 
     private suspend fun <R> accepted(block: suspend () -> R): R {
         currentCoroutineContext().ensureActive()
         owner.ensureActive()
-        return owner.async { block() }.await()
+        val work = owner.async { block() }
+        return try {
+            work.await()
+        } catch (cancelled: CancellationException) {
+            withContext(NonCancellable) {
+                work.cancel(cancelled)
+                work.join()
+            }
+            throw cancelled
+        }
     }
 
     override fun close() { owner.cancel() }

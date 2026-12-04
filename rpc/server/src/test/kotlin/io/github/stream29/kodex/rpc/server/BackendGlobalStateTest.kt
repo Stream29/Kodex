@@ -5,7 +5,6 @@ import de.infix.testBalloon.framework.core.TestConfig
 import de.infix.testBalloon.framework.core.testScope
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentcontext.contract.AgentContextSourceSettings
-import io.github.stream29.kodex.cli.settings.KodexAuthSource
 import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
 import io.github.stream29.kodex.cli.settings.SessionTitleSettings
 import io.github.stream29.kodex.cli.settings.UnifiedSettingsStore
@@ -96,11 +95,11 @@ val backendGlobalStateTest by testSuite(testConfig = TestConfig.testScope(isEnab
                 val oauth = config.oauth as McpOAuthConfiguration.Initialized
                 current + ("alpha" to config.copy(oauth = oauth.copy(accessToken = McpSecret("new-token"))))
             }
-            assertFalse(global.compareAndSetSettings(old, old.copy(authSource = KodexAuthSource.Kodex)))
+            assertFalse(global.compareAndSetSettings(old, old.copy(activeCredentialId = "cred-1")))
             assertEquals(1, fs.moves)
-            assertEquals(KodexAuthSource.Codex, global.settings.value.authSource)
+            assertEquals(null, global.settings.value.activeCredentialId)
             val current = global.settings.value
-            assertTrue(global.compareAndSetSettings(current, current.copy(authSource = KodexAuthSource.Kodex)))
+            assertTrue(global.compareAndSetSettings(current, current.copy(activeCredentialId = "cred-1")))
             val saved = UnifiedSettingsStore.open(
                 Path(global.unified.path.parent!!.toString()), old,
             ).current.backend
@@ -150,11 +149,11 @@ val backendGlobalStateTest by testSuite(testConfig = TestConfig.testScope(isEnab
             val initial = global.settings.value
             fs.fail = true
             assertFailsWith<IllegalStateException> {
-                global.compareAndSetSettings(initial, initial.copy(authSource = KodexAuthSource.Kodex))
+                global.compareAndSetSettings(initial, initial.copy(activeCredentialId = "cred-1"))
             }
             assertEquals(initial, global.settings.value)
             fs.fail = false
-            assertTrue(global.compareAndSetSettings(initial, initial.copy(authSource = KodexAuthSource.Kodex)))
+            assertTrue(global.compareAndSetSettings(initial, initial.copy(activeCredentialId = "cred-1")))
         }
     }
     test("CAS publication and a queued token write share the actual store lock") {
@@ -165,7 +164,7 @@ val backendGlobalStateTest by testSuite(testConfig = TestConfig.testScope(isEnab
                 val release = CompletableDeferred<Unit>()
                 fs.beforeMove = { entered.complete(Unit); release.await() }
                 val cas = async {
-                    global.compareAndSetSettings(initial, initial.copy(authSource = KodexAuthSource.Kodex))
+                    global.compareAndSetSettings(initial, initial.copy(activeCredentialId = "cred-1"))
                 }
                 entered.await()
                 val refresh = async(start = CoroutineStart.UNDISPATCHED) {
@@ -176,7 +175,7 @@ val backendGlobalStateTest by testSuite(testConfig = TestConfig.testScope(isEnab
                 release.complete(Unit)
                 assertTrue(cas.await())
                 refresh.await()
-                assertEquals(KodexAuthSource.Kodex, global.settings.value.authSource)
+                assertEquals("cred-1", global.settings.value.activeCredentialId)
                 assertEquals(emptyMap(), global.settings.value.mcpServers)
                 assertEquals(2, fs.moves)
             }
@@ -306,7 +305,7 @@ private class GlobalTestFileSystem : CoroutineFileSystem by SystemCoroutineFileS
 }
 
 private fun globalDefaults(): BackendSettings = BackendSettings(
-    authSource = KodexAuthSource.Codex,
+    activeCredentialId = null,
     shell = Shell(ShellType.Sh, Path("/bin/sh")),
     contextSources = AgentContextSourceSettings(),
     newSession = KodexNewSessionSettings(),

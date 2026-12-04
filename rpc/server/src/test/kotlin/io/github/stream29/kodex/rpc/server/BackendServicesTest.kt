@@ -11,7 +11,6 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentcontext.contract.ContextPathEvaluation
-import io.github.stream29.kodex.cli.settings.KodexAuthSource
 import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
 import io.github.stream29.kodex.cli.settings.NewLineKey
 import io.github.stream29.kodex.cli.settings.SessionTitleSettings
@@ -60,7 +59,7 @@ val backendServicesTest by testSuite(compartment = { TestCompartment.RealTime })
             services.global.getFrontendSettingsFlow().first { it == nextFrontend }
 
             val disk = UnifiedSettingsStore.open(home, old)
-            val reloaded = disk.backendStore.update { it.copy(authSource = KodexAuthSource.Kodex) }
+            val reloaded = disk.backendStore.update { it.copy(activeCredentialId = "cred-reloaded") }
             assertTrue(disk.compareAndSetFrontend(nextFrontend, frontend))
             services.settings.reloadSettings()
             services.global.getSettingsFlow().first { it == reloaded }
@@ -277,7 +276,7 @@ val backendServicesTest by testSuite(compartment = { TestCompartment.RealTime })
                 assertTrue(runCatching { global.validateDirectory(DirectoryQuery(".", ".")) }.isFailure)
                 assertTrue(runCatching { global.listDirectories(DirectoryQuery(".", ".")) }.isFailure)
                 assertTrue(runCatching { global.evaluateContextPaths(ContextPathQuery("/", emptyList(), ".")) }.isFailure)
-                assertTrue(runCatching { global.startOAuthLogin(OAuthTarget.OpenAi(KodexAuthSource.Kodex)).first() }.isFailure)
+                assertTrue(runCatching { global.startOAuthLogin(OAuthTarget.OpenAi()).first() }.isFailure)
                 assertEquals(8, rejected)
                 assertEquals(before, services.settings.unified.current.backend)
                 assertEquals(front, services.settings.unified.current.frontend)
@@ -334,10 +333,10 @@ val backendServicesTest by testSuite(compartment = { TestCompartment.RealTime })
                 val global = client.withService<GlobalRpc>()
                 val runtime = client.withService<AgentRuntimeRpc>()
                 val before = global.getSettings()
-                val updatedSettings = before.copy(authSource = KodexAuthSource.Kodex)
+                val updatedSettings = before.copy(activeCredentialId = "cred-updated")
                 assertTrue(global.compareAndSetSettings(before, updatedSettings))
                 val settingsFile = Path(home, "settings.yml")
-                assertTrue(fs.readString(settingsFile).contains("kodex"))
+                assertTrue(fs.readString(settingsFile).contains("cred-updated"))
                 val agentId = global.createSession(".", FixtureDaemonId)
                 runtime.submit(agentId, listOf(ContentItem.InputText("Persistence mutation")))
                 runtime.getRunningTurnFlow(agentId).first { !it }
@@ -353,8 +352,8 @@ val backendServicesTest by testSuite(compartment = { TestCompartment.RealTime })
                 assertTrue(global.deleteSession(agentId))
                 assertTrue(global.getSessionCatalog(true).isEmpty())
                 assertNull(fs.metadataOrNull(Path(home, "sessions")))
-                assertEquals(KodexAuthSource.Kodex, global.getSettings().authSource)
-                assertTrue(fs.readString(settingsFile).contains("kodex"))
+                assertEquals("cred-updated", global.getSettings().activeCredentialId)
+                assertTrue(fs.readString(settingsFile).contains("cred-updated"))
             }
         }
     }
@@ -617,11 +616,36 @@ internal suspend fun withServices(
 internal class ServicesTestLogin : OpenAiLoginClient {
     var exchanges = 0
     var closed = false
+    var devicePollGate: (suspend () -> Unit)? = null
     override fun authorizationUrl(request: OpenAiLoginAuthorization): String =
         URLBuilder("https://auth.example.test/authorize").apply {
             parameters.append("state", request.state)
             parameters.append("redirect_uri", request.redirectUri)
         }.buildString()
+    override suspend fun requestDeviceCode(): OpenAiLoginResult<OpenAiDeviceCodeChallenge> =
+        OpenAiResult.Success(
+            OpenAiDeviceCodeChallenge(
+                deviceAuthId = "dev-fixture",
+                userCode = "ABCD-1234",
+                verificationUrl = "https://auth.openai.com/codex/device",
+                callbackRedirectUri = "https://auth.openai.com/deviceauth/callback",
+                intervalSeconds = 1L,
+            ),
+        )
+    override suspend fun pollDeviceCodeAuthorization(
+        challenge: OpenAiDeviceCodeChallenge,
+    ): OpenAiLoginResult<OpenAiDeviceCodePoll> {
+        devicePollGate?.invoke()
+        return OpenAiResult.Success(
+            OpenAiDeviceCodePoll.Authorized(
+                OpenAiDeviceCodeAuthorization(
+                    authorizationCode = "device-code",
+                    codeChallenge = "challenge",
+                    codeVerifier = "verifier",
+                ),
+            ),
+        )
+    }
     override suspend fun exchangeAuthorizationCode(
         request: OpenAiAuthorizationCodeExchange,
     ): OpenAiLoginResult<OpenAiSubscriptionTokens> {

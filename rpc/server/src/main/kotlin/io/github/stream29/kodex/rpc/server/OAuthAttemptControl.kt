@@ -13,6 +13,7 @@ import io.github.stream29.kodex.rpc.models.OAuthTarget
 import kotlinx.coroutines.delay
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.time.Duration
+import kotlin.time.Duration.Companion.seconds
 
 /** Sanitized Redis-facing projection of an OAuth attempt. Never carries URLs, codes, verifiers, or tokens. */
 public data class OAuthAttemptProjection(
@@ -44,6 +45,7 @@ public data class OAuthAttemptTiming(
     public val cleanupReserve: Duration = OAuthAttemptCleanupReserve,
     public val terminalRetention: Duration = OAuthAttemptTerminalRetention,
     public val awaitDeadline: suspend (OAuthDeadlineStage, Duration) -> Unit = { _, duration -> delay(duration) },
+    public val deviceCodePollWait: suspend (Long) -> Unit = { intervalSeconds -> delay(intervalSeconds.seconds) },
 ) {
     init {
         require(prepareAndWait.isPositive() && prepareAndWait.isFinite()) { "prepareAndWait must be positive and finite." }

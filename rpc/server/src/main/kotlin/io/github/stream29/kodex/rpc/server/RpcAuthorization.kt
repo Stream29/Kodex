@@ -18,7 +18,6 @@ import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupPage
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupSummary
 import io.github.stream29.kodex.app.settings.contract.SettingsAccountUsageState
 import io.github.stream29.kodex.app.settings.contract.SettingsAuthenticationState
-import io.github.stream29.kodex.cli.settings.KodexAuthSource
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.mcp.contract.McpAuthenticationState
@@ -142,6 +141,9 @@ public val GlobalRpcAuthorizationMatrix: Map<String, RpcMethodPolicy> = mapOf(
     "reportFrontendError" to RpcMethodPolicy.OperatorOnly,
     "cancelOAuthLogin" to RpcMethodPolicy.OperatorOnly,
     "removeAuthentication" to RpcMethodPolicy.OperatorOnly,
+    "listOpenAiCredentials" to RpcMethodPolicy.OperatorOnly,
+    "getOpenAiCredentialsFlow" to RpcMethodPolicy.OperatorOnly,
+    "renameOpenAiCredential" to RpcMethodPolicy.OperatorOnly,
     "getMcpServers" to RpcMethodPolicy.AgentCliAllowedMcp,
     "getMcpServersFlow" to RpcMethodPolicy.AgentCliAllowedMcp,
     "setMcpServerEnabled" to RpcMethodPolicy.OperatorOnly,
@@ -362,9 +364,25 @@ internal class AuthorizedGlobalRpc(
         delegate.cancelOAuthLogin(attemptId)
     }
 
-    override suspend fun removeAuthentication(source: KodexAuthSource) {
+    override suspend fun removeAuthentication(credentialId: String) {
         requireOperator("removeAuthentication")
-        delegate.removeAuthentication(source)
+        delegate.removeAuthentication(credentialId)
+    }
+
+    override suspend fun listOpenAiCredentials(): List<io.github.stream29.kodex.app.settings.contract.CloudOpenAiCredentialSummary> {
+        requireOperator("listOpenAiCredentials")
+        return delegate.listOpenAiCredentials()
+    }
+
+    override fun getOpenAiCredentialsFlow(): Flow<List<io.github.stream29.kodex.app.settings.contract.CloudOpenAiCredentialSummary>> =
+        if (caller is RpcCallerIdentity.Operator) delegate.getOpenAiCredentialsFlow() else deniedFlow("GlobalRpc.getOpenAiCredentialsFlow")
+
+    override suspend fun renameOpenAiCredential(
+        id: String,
+        label: String,
+    ): io.github.stream29.kodex.app.settings.contract.CloudOpenAiCredentialSummary {
+        requireOperator("renameOpenAiCredential")
+        return delegate.renameOpenAiCredential(id, label)
     }
 
     override suspend fun getMcpServers(): List<McpManagedServerState> {

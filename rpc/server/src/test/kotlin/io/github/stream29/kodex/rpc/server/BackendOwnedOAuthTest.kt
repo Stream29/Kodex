@@ -6,6 +6,7 @@ import de.infix.testBalloon.framework.core.TestConfig
 import de.infix.testBalloon.framework.core.testScope
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.rpc.models.OAuthAuthorization
+import io.github.stream29.kodex.rpc.models.OAuthChallenge
 import io.github.stream29.kodex.rpc.models.OAuthLoginEvent
 import io.github.stream29.kodex.rpc.models.OAuthTarget
 import io.ktor.http.URLBuilder
@@ -242,7 +243,7 @@ private class OwnedOAuthFixture(
                 parameters.append("state", if (invalidBinding) "fixture-secret" else "fixture-state")
                 parameters.append("redirect_uri", if (invalidBinding) "http://localhost:1/wrong" else redirect)
             }.buildString()
-            BackendOAuthPreparation(41L, CompletableDeferred(OAuthAuthorization(41L, url)))
+            BackendOAuthPreparation(41L, CompletableDeferred(OAuthAuthorization(41L, OAuthChallenge.BrowserRedirect(url))))
         },
         waitingState = { "fixture-state" },
         holdPendingDeadline = { true },

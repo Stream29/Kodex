@@ -11,11 +11,11 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionCatalogEntry
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupPage
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupSummary
+import io.github.stream29.kodex.app.settings.contract.CloudOpenAiCredentialSummary
 import io.github.stream29.kodex.app.settings.contract.SettingsAccountUsageState
 import io.github.stream29.kodex.app.settings.contract.SettingsAuthenticationState
 import io.github.stream29.kodex.backend.http.BusinessEffect
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
-import io.github.stream29.kodex.cli.settings.KodexAuthSource
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.mcp.contract.McpCatalogTool
@@ -152,8 +152,17 @@ internal class BackendGlobalRpc(
     override suspend fun cancelOAuthLogin(attemptId: Long): Unit =
         inBackend { effects.cancelOAuth(attemptId) }
 
-    override suspend fun removeAuthentication(source: KodexAuthSource): Unit =
-        inBackend { effects.removeAuthentication(source) }
+    override suspend fun removeAuthentication(credentialId: String): Unit =
+        inBackend { effects.removeAuthentication(credentialId) }
+
+    override suspend fun listOpenAiCredentials(): List<CloudOpenAiCredentialSummary> =
+        observation { account.openAiCredentials.value }
+
+    override fun getOpenAiCredentialsFlow(): Flow<List<CloudOpenAiCredentialSummary>> =
+        observation { account.openAiCredentials }
+
+    override suspend fun renameOpenAiCredential(id: String, label: String): CloudOpenAiCredentialSummary =
+        inBackend { account.renameOpenAiCredential(id, label) }
 
     override suspend fun getMcpServers(): List<McpManagedServerState> = observation { settings.projectedMcpServers() }
     override fun getMcpServersFlow(): Flow<List<McpManagedServerState>> = observation { settings.projectedMcpServersFlow }

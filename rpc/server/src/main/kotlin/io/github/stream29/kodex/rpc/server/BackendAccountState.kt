@@ -1,14 +1,15 @@
 package io.github.stream29.kodex.rpc.server
 
+import io.github.stream29.kodex.app.settings.contract.CloudOpenAiCredentialSummary
 import io.github.stream29.kodex.app.settings.contract.SettingsAccountUsageState
 import io.github.stream29.kodex.app.settings.contract.SettingsAuthenticationState
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
+import io.github.stream29.kodex.cli.auth.BackendOpenAiCredentialStore
 import io.github.stream29.kodex.openai.OpenAiAuthState
 import io.github.stream29.kodex.openai.accountusage.CodexAccountUsageState
 import io.github.stream29.kodex.openai.accountusage.CodexAccountUsageStore
 import io.github.stream29.kodex.openai.accountusage.CodexRateLimitResetOutcome
 import io.github.stream29.kodex.openai.accountusage.ownedCodexAccountUsageStore
-import io.github.stream29.kodex.openai.client.contract.OpenAiAuthStore
 import io.github.stream29.kodex.openai.client.contract.OpenAiClient
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.cancel
@@ -23,18 +24,22 @@ import kotlinx.coroutines.sync.withLock
 
 internal class BackendAccountState(
     scope: CoroutineScope,
-    authStore: OpenAiAuthStore,
+    private val credentialStore: BackendOpenAiCredentialStore,
     client: OpenAiClient,
 ) : AutoCloseable {
     private val owner = scope.supervisorChildScope()
-    private val usage: CodexAccountUsageStore = owner.ownedCodexAccountUsageStore(client, authStore)
+    private val usage: CodexAccountUsageStore = owner.ownedCodexAccountUsageStore(client, credentialStore)
     private val reset = Mutex()
     val authentication: StateFlow<SettingsAuthenticationState> =
-        authStore.state.map { it.toSummary() }.stateIn(
-            owner, SharingStarted.Eagerly, authStore.state.value.toSummary(),
+        credentialStore.state.map { it.toSummary() }.stateIn(
+            owner, SharingStarted.Eagerly, credentialStore.state.value.toSummary(),
         )
+    val openAiCredentials: StateFlow<List<CloudOpenAiCredentialSummary>> = credentialStore.credentials
     val accountUsage: StateFlow<SettingsAccountUsageState> =
         usage.state.map { it.toSummary() }.stateIn(owner, SharingStarted.Eagerly, usage.state.value.toSummary())
+
+    suspend fun renameOpenAiCredential(id: String, label: String): CloudOpenAiCredentialSummary =
+        credentialStore.rename(id, label)
 
     suspend fun refreshAccountUsage(): Unit = usage.refresh()
 

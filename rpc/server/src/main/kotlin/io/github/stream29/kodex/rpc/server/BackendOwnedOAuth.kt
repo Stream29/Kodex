@@ -3,11 +3,19 @@
 package io.github.stream29.kodex.rpc.server
 
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
+import io.github.stream29.kodex.openai.OpenAiDeviceCodeAuthorization
+import io.github.stream29.kodex.openai.OpenAiDeviceCodeChallenge
+import io.github.stream29.kodex.openai.OpenAiDeviceCodePoll
+import io.github.stream29.kodex.openai.OpenAiLoginResult
+import io.github.stream29.kodex.openai.OpenAiResult
 import io.github.stream29.kodex.rpc.models.AttemptRef
+import io.github.stream29.kodex.rpc.models.OAuthAttemptDeviceCodeWait
 import io.github.stream29.kodex.rpc.models.OAuthAttemptFailureReason
+import io.github.stream29.kodex.rpc.models.OAuthAttemptPrepareAndWait
 import io.github.stream29.kodex.rpc.models.OAuthAttemptStarted
 import io.github.stream29.kodex.rpc.models.OAuthAttemptState
 import io.github.stream29.kodex.rpc.models.OAuthAuthorization
+import io.github.stream29.kodex.rpc.models.OAuthChallenge
 import io.github.stream29.kodex.rpc.models.OAuthLoginEvent
 import io.github.stream29.kodex.rpc.models.OAuthTarget
 import io.ktor.http.Url
@@ -57,6 +65,9 @@ internal class BackendOwnedOAuth(
         error("OAuth callback listener is not configured.")
     },
     private val openTargetListener: (suspend (CoroutineScope, OAuthTarget, List<String>) -> OAuthLoopbackListener)? = null,
+    private val prepareOpenAiDeviceCode: (suspend (OAuthTarget.OpenAi) -> OpenAiDeviceCodeChallenge)? = null,
+    private val pollOpenAiDeviceCode: (suspend (OpenAiDeviceCodeChallenge) -> OpenAiLoginResult<OpenAiDeviceCodePoll>)? = null,
+    private val completeOpenAiDeviceCode: (suspend (OAuthTarget.OpenAi, OpenAiDeviceCodeChallenge, OpenAiDeviceCodeAuthorization) -> Unit)? = null,
     private val callbackDeadline: Duration = 10.minutes,
     private val capacity: Int = 128,
     private val timeSource: TimeSource = TimeSource.Monotonic,
@@ -123,13 +134,23 @@ internal class BackendOwnedOAuth(
         }
     }
 
+    private fun prepareWaitBudget(target: OAuthTarget, hasRef: Boolean): Duration {
+        val base = if (hasRef) timing.prepareAndWait else callbackDeadline
+        return if (target is OAuthTarget.OpenAi && base == OAuthAttemptPrepareAndWait) {
+            OAuthAttemptDeviceCodeWait
+        } else {
+            base
+        }
+    }
+
     override suspend fun start(target: OAuthTarget, sink: OAuthAttemptProjectionSink): OAuthAttemptStarted {
         currentCoroutineContext().ensureActive()
         if (!isActive) throw globalRejection(BusinessErrorCode.UNAVAILABLE, "OAuth backend is stopped.")
         val reservedWallMs = clock.now().toEpochMilliseconds()
         val reservedAt = timeSource.markNow()
+        val waitBudget = prepareWaitBudget(target, hasRef = true)
         val slot = try {
-            attempts.reserveWithRef(target, reservedWallMs + timing.prepareAndWait.inWholeMilliseconds)
+            attempts.reserveWithRef(target, reservedWallMs + waitBudget.inWholeMilliseconds)
         } catch (rejected: OAuthReserveRejected) {
             throw globalRejection(rejected.code, rejected.message ?: "OAuth target is busy.")
         }
@@ -267,7 +288,7 @@ internal class BackendOwnedOAuth(
         var exchangeSucceeded = false
         var exchangeError: Throwable? = null
         try {
-            val waitBudget = if (slot.ref != null) timing.prepareAndWait else callbackDeadline
+            val waitBudget = prepareWaitBudget(slot.target, hasRef = slot.ref != null)
             val remaining = waitBudget - elapsedBeforeStart
             if (!remaining.isPositive()) {
                 if (attempts.finish(slot, OAuthAttemptOutcome.TimedOut) && slot.ref != null) {
@@ -287,6 +308,149 @@ internal class BackendOwnedOAuth(
                     attemptJob.cancel(CancellationException("Authorization deadline elapsed."))
                 }
             }
+            if (slot.target is OAuthTarget.OpenAi) {
+                val prepare = prepareOpenAiDeviceCode
+                    ?: throw OAuthPreparationRejection(BusinessErrorCode.UNAVAILABLE, "OpenAI device code login is not configured.")
+                val pollOnce = pollOpenAiDeviceCode
+                    ?: throw OAuthPreparationRejection(BusinessErrorCode.UNAVAILABLE, "OpenAI device code polling is not configured.")
+                val completeDeviceCode = completeOpenAiDeviceCode
+                    ?: throw OAuthPreparationRejection(BusinessErrorCode.UNAVAILABLE, "OpenAI device code completion is not configured.")
+                val deviceChallenge = try {
+                    prepare(slot.target)
+                } catch (failure: IllegalArgumentException) {
+                    throw classifyPreparationArgumentFailure(failure)
+                }
+                val challenge = OAuthChallenge.DeviceCode(
+                    verificationUrl = deviceChallenge.verificationUrl,
+                    userCode = deviceChallenge.userCode,
+                )
+                check(attempts.waiting(slot)) { "OAuth attempt is no longer pending." }
+                val activeSink = sink ?: attachedSink
+                if (slot.ref != null && activeSink != null) {
+                    val rev = attempts.nextRevision(slot)
+                    val waitProjection = OAuthAttemptProjection(
+                        ref = slot.ref,
+                        ownerEpoch = ownerEpoch,
+                        revision = rev,
+                        target = slot.target,
+                        state = OAuthAttemptState.WaitingForCallback,
+                        phaseDeadlineMs = slot.phaseDeadlineMs,
+                        terminalDeadlineMs = null,
+                    )
+                    if (!activeSink.publish(waitProjection)) {
+                        throw OAuthPreparationRejection(BusinessErrorCode.UNAVAILABLE, "OAuth handoff store is unavailable.")
+                    }
+                    publishedWaiting = true
+                }
+                withContext(NonCancellable) {
+                    legacyReady?.complete(OAuthAuthorization(slot.id, challenge))
+                    if (slot.ref != null) {
+                        readyDelivered?.set(true)
+                        refReady?.complete(OAuthAttemptStarted(slot.ref, challenge))
+                    }
+                }
+                var deviceAuth: OpenAiDeviceCodeAuthorization? = null
+                while (deviceAuth == null) {
+                    currentCoroutineContext().ensureActive()
+                    val pollSnap = attempts.snapshotState(slot)
+                    if (pollSnap.cancelRequested || pollSnap.phase == BackendOAuthAttemptRegistry.Phase.Cleaning) {
+                        if (slot.ref != null) {
+                            val settled = settleAndPublishTerminal(slot, OAuthAttemptOutcome.Cancelled, OAuthAttemptState.Cancelled, sink)
+                            if (settled != null && !settled.second && owner.isActive) scheduleTerminalRetry(settled.first, sink)
+                        } else {
+                            attempts.finish(slot, OAuthAttemptOutcome.Cancelled)
+                        }
+                        return
+                    }
+                    when (val pollResult = pollOnce(deviceChallenge)) {
+                        is OpenAiResult.Success -> when (val poll = pollResult.value) {
+                            OpenAiDeviceCodePoll.Pending -> timing.deviceCodePollWait(deviceChallenge.intervalSeconds)
+                            is OpenAiDeviceCodePoll.Authorized -> deviceAuth = poll.authorization
+                        }
+                        is OpenAiResult.Failure -> {
+                            watchdog.cancel()
+                            if (slot.ref != null) {
+                                val settled = settleAndPublishTerminal(
+                                    slot = slot,
+                                    outcome = OAuthAttemptOutcome.Failed,
+                                    terminalState = OAuthAttemptState.Failed(OAuthAttemptFailureReason.ProviderDenied),
+                                    sink = sink,
+                                )
+                                if (settled != null && !settled.second && owner.isActive) scheduleTerminalRetry(settled.first, sink)
+                            } else {
+                                attempts.finish(slot, OAuthAttemptOutcome.Failed)
+                            }
+                            return
+                        }
+                    }
+                }
+                val nowMs = clock.now().toEpochMilliseconds()
+                val processingDeadlineMs = nowMs + (timing.exchangeAndPersist + timing.cleanupReserve).inWholeMilliseconds
+                if (!attempts.accept(slot, processingDeadlineMs)) {
+                    return
+                }
+                watchdog.cancel()
+
+                val preSnap = attempts.snapshotState(slot)
+                if (preSnap.cancelRequested) {
+                    if (slot.ref != null) {
+                        val settled = settleAndPublishTerminal(slot, OAuthAttemptOutcome.Cancelled, OAuthAttemptState.Cancelled, sink)
+                        if (settled != null && !settled.second && owner.isActive) scheduleTerminalRetry(settled.first, sink)
+                    } else {
+                        attempts.finish(slot, OAuthAttemptOutcome.Cancelled)
+                    }
+                    return
+                }
+
+                trackedCode = deviceAuth.authorizationCode.also { persistenceTracker?.beginTracking(it) }
+                if (slot.ref != null && activeSink != null) {
+                    val rev = attempts.nextRevision(slot)
+                    val processingProjection = OAuthAttemptProjection(
+                        ref = slot.ref,
+                        ownerEpoch = ownerEpoch,
+                        revision = rev,
+                        target = slot.target,
+                        state = OAuthAttemptState.Processing,
+                        phaseDeadlineMs = preSnap.phaseDeadlineMs,
+                        terminalDeadlineMs = null,
+                    )
+                    processingPublishJob = owner.launch { activeSink.publish(processingProjection) }
+                }
+
+                val activeExchange = owner.async(start = CoroutineStart.UNDISPATCHED) {
+                    try {
+                        completeDeviceCode(slot.target, deviceChallenge, deviceAuth)
+                        exchangeSucceeded = true
+                    } catch (failure: Throwable) {
+                        exchangeError = failure
+                        throw failure
+                    }
+                }
+                exchangeJob = activeExchange
+                exchangeWatchdog = owner.launch(start = CoroutineStart.UNDISPATCHED) {
+                    timing.awaitDeadline(OAuthDeadlineStage.ExchangeAndPersist, timing.exchangeAndPersist)
+                    if (attempts.markProcessingTimedOut(slot)) {
+                        attemptJob.cancel(CancellationException("OAuth processing deadline elapsed."))
+                    }
+                }
+                activeExchange.await()
+                exchangeWatchdog.cancel()
+                processingPublishJob?.cancel()
+
+                if (slot.ref != null) {
+                    val settled = settleAndPublishTerminal(
+                        slot = slot,
+                        outcome = OAuthAttemptOutcome.Committed,
+                        terminalState = OAuthAttemptState.Committed,
+                        sink = sink,
+                    )
+                    if (settled != null && !settled.second && owner.isActive) scheduleTerminalRetry(settled.first, sink)
+                } else {
+                    attempts.finish(slot, OAuthAttemptOutcome.Committed)
+                }
+                return
+            }
+
             val callback = run {
                 val targetCandidates = try {
                     candidates(slot.target)
@@ -307,9 +471,11 @@ internal class BackendOwnedOAuth(
                 } catch (failure: IllegalArgumentException) {
                     throw classifyPreparationArgumentFailure(failure)
                 }
+                val browserUrl = (authorization.challenge as? OAuthChallenge.BrowserRedirect)?.url
+                    ?: error("Callback flow requires browser redirect challenge.")
                 check(authorization.attemptId == prepared.id) { "OAuth preparation identity mismatch." }
                 val state = try {
-                    authorizationState(authorization.url, opened.redirectUri)
+                    authorizationState(browserUrl, opened.redirectUri)
                 } catch (failure: IllegalArgumentException) {
                     throw OAuthPreparationRejection(BusinessErrorCode.INVALID_OAUTH_TARGET, "Invalid authorization binding.")
                 }
@@ -339,10 +505,10 @@ internal class BackendOwnedOAuth(
                             nowMs + (timing.exchangeAndPersist + timing.cleanupReserve).inWholeMilliseconds
                         holdPendingDeadline(prepared.id) && attempts.accept(slot, processingDeadlineMs)
                     }
-                    legacyReady?.complete(OAuthAuthorization(slot.id, authorization.url))
+                    legacyReady?.complete(OAuthAuthorization(slot.id, OAuthChallenge.BrowserRedirect(browserUrl)))
                     if (slot.ref != null) {
                         readyDelivered?.set(true)
-                        refReady?.complete(OAuthAttemptStarted(slot.ref, authorization.url))
+                        refReady?.complete(OAuthAttemptStarted(slot.ref, OAuthChallenge.BrowserRedirect(browserUrl)))
                     }
                 }
                 opened.awaitCallback()
@@ -698,6 +864,10 @@ private class OAuthPreparationRejection(
 ) : IllegalStateException(message)
 
 private fun classifyPreparationArgumentFailure(failure: IllegalArgumentException): OAuthPreparationRejection {
+    val root = generateSequence<Throwable>(failure) { it.cause }.lastOrNull { it is GlobalOperationRejected }
+    if (root is GlobalOperationRejected) {
+        return OAuthPreparationRejection(root.code, failure.message ?: "OAuth target is rejected.")
+    }
     val msg = failure.message.orEmpty()
     return if ("already authorizing" in msg) {
         OAuthPreparationRejection(BusinessErrorCode.OAUTH_BUSY, "This target is already authorizing.")
@@ -709,6 +879,7 @@ private fun classifyPreparationArgumentFailure(failure: IllegalArgumentException
 private fun isPreWritePersistenceRejection(failure: Throwable): Boolean =
     failure is IllegalStateException && (
         failure.message == "The credential login is no longer current." ||
+            failure.message == "The target credential no longer exists." ||
             failure.message?.contains("changed during authorization") == true
         )
 

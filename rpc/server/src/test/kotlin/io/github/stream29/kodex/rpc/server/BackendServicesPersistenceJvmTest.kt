@@ -4,11 +4,13 @@ package io.github.stream29.kodex.rpc.server
 
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
-import io.github.stream29.kodex.cli.settings.KodexAuthSource
 import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
 import io.github.stream29.kodex.cli.settings.SessionTitleSettings
 import io.github.stream29.kodex.openai.ModelsResponse
 import io.github.stream29.kodex.openai.OpenAiAuthorizationCodeExchange
+import io.github.stream29.kodex.openai.OpenAiDeviceCodeAuthorization
+import io.github.stream29.kodex.openai.OpenAiDeviceCodeChallenge
+import io.github.stream29.kodex.openai.OpenAiDeviceCodePoll
 import io.github.stream29.kodex.openai.OpenAiLoginAuthorization
 import io.github.stream29.kodex.openai.OpenAiLoginResult
 import io.github.stream29.kodex.openai.OpenAiModelId
@@ -21,10 +23,11 @@ import io.github.stream29.kodex.rpc.client.RestoringRpcClient
 import io.github.stream29.kodex.rpc.contract.AgentRuntimeRpc
 import io.github.stream29.kodex.rpc.contract.GlobalRpc
 import io.github.stream29.kodex.rpc.inmemory.withInMemoryRpc
+import io.github.stream29.kodex.rpc.models.OAuthChallenge
 import io.github.stream29.kodex.rpc.models.OAuthLoginEvent
 import io.github.stream29.kodex.rpc.models.OAuthTarget
+import io.github.stream29.kodex.rpc.models.OpenAiOAuthTarget
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSystem
-import io.ktor.http.URLBuilder
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.withContext
@@ -93,29 +96,42 @@ val backendServicesPersistenceJvmTest by testSuite(compartment = { TestCompartme
         }
     }
 
-    test("withBackendServicesWithPersistence delegates OAuth callback listener and candidates seam") {
+    test("withBackendServicesWithPersistence completes OpenAI Device Code Flow and persists via repository") {
         withTimeout(30.seconds) {
             val root = Path(SystemTemporaryDirectory, "kodex-rpc-server-jvm-oauth-${Random.nextLong()}")
-            val cloudCallback = "https://kodex.example.test/oauth/openai/callback"
-            var observedTarget: OAuthTarget? = null
-            var observedCandidates: List<String>? = null
             val loginClient = object : OpenAiLoginClient {
-                override fun authorizationUrl(request: OpenAiLoginAuthorization): String =
-                    URLBuilder("https://auth.example.test/authorize").apply {
-                        parameters.append("redirect_uri", request.redirectUri)
-                        parameters.append("state", request.state)
-                    }.buildString()
-
+                override fun authorizationUrl(request: OpenAiLoginAuthorization): String = error("Unused")
+                override suspend fun requestDeviceCode(): OpenAiLoginResult<OpenAiDeviceCodeChallenge> =
+                    OpenAiResult.Success(
+                        OpenAiDeviceCodeChallenge(
+                            deviceAuthId = "dev-jvm",
+                            userCode = "JVM-9999",
+                            verificationUrl = "https://auth.openai.com/codex/device",
+                            callbackRedirectUri = "https://auth.openai.com/deviceauth/callback",
+                            intervalSeconds = 1L,
+                        ),
+                    )
+                override suspend fun pollDeviceCodeAuthorization(
+                    challenge: OpenAiDeviceCodeChallenge,
+                ): OpenAiLoginResult<OpenAiDeviceCodePoll> =
+                    OpenAiResult.Success(
+                        OpenAiDeviceCodePoll.Authorized(
+                            OpenAiDeviceCodeAuthorization("jvm-cloud-auth-code", "chal", "ver"),
+                        ),
+                    )
                 override suspend fun exchangeAuthorizationCode(
                     request: OpenAiAuthorizationCodeExchange,
-                ): OpenAiLoginResult<OpenAiSubscriptionTokens> = OpenAiResult.Success(
-                    OpenAiSubscriptionTokens(
-                        idToken = "id-token",
-                        accessToken = "access-token",
-                        refreshToken = "refresh-token",
-                        accountId = "acct-jvm",
-                    ),
-                )
+                ): OpenAiLoginResult<OpenAiSubscriptionTokens> {
+                    assertEquals("https://auth.openai.com/deviceauth/callback", request.redirectUri)
+                    return OpenAiResult.Success(
+                        OpenAiSubscriptionTokens(
+                            idToken = "id-token",
+                            accessToken = "access-token",
+                            refreshToken = "refresh-token",
+                            accountId = "acct-jvm",
+                        ),
+                    )
+                }
 
                 override suspend fun refreshSubscriptionTokens(
                     refreshToken: String,
@@ -133,47 +149,20 @@ val backendServicesPersistenceJvmTest by testSuite(compartment = { TestCompartme
                             listModels { OpenAiResult.Success(ModelsResponse(emptyList())) }
                         }
                     },
-                    oauthCandidates = { listOf(cloudCallback) },
-                    openOAuthListener = { _, target, candidates ->
-                        observedTarget = target
-                        observedCandidates = candidates
-                        object : OAuthLoopbackListener {
-                            override val redirectUri: String = candidates.single()
-                            private var armedState: String? = null
-                            private var onAdmit: (suspend () -> Boolean)? = null
-
-                            override suspend fun armStateWithAdmission(
-                                state: String,
-                                admit: suspend () -> Boolean,
-                            ) {
-                                armedState = state
-                                onAdmit = admit
-                            }
-
-                            override suspend fun awaitCallback(): String {
-                                val admitted = checkNotNull(onAdmit).invoke()
-                                check(admitted) { "Callback admission rejected." }
-                                return URLBuilder(redirectUri).apply {
-                                    parameters.append("code", "jvm-cloud-auth-code")
-                                    parameters.append("state", checkNotNull(armedState))
-                                }.buildString()
-                            }
-
-                            override suspend fun closeAndJoin() {}
-                        }
-                    },
+                    openOAuthListener = { _, _, _ -> error("Device code flow does not open HTTP callback listeners") },
                     createPersistence = { owner, dependencies, checkAdmission ->
                         InMemoryBackendPersistence(owner, dependencies, checkAdmission)
                     },
                 ) { services ->
-                    val target = OAuthTarget.OpenAi(KodexAuthSource.Kodex)
+                    val target = OAuthTarget.OpenAi(OpenAiOAuthTarget.CreateNew("jvm-label"))
                     val events = services.global.startOAuthLogin(target).toList()
-                    assertEquals(target, observedTarget)
-                    assertEquals(listOf(cloudCallback), observedCandidates)
                     assertEquals(2, events.size)
                     val authEvent = assertIs<OAuthLoginEvent.Authorization>(events[0])
-                    assertTrue(authEvent.authorization.url.contains("https%3A%2F%2Fkodex.example.test%2Foauth%2Fopenai%2Fcallback"))
+                    val challenge = assertIs<OAuthChallenge.DeviceCode>(authEvent.authorization.challenge)
+                    assertEquals("https://auth.openai.com/codex/device", challenge.verificationUrl)
+                    assertEquals("JVM-9999", challenge.userCode)
                     assertEquals(OAuthLoginEvent.Committed, events[1])
+                    assertEquals("jvm-label", services.global.listOpenAiCredentials().single().label)
                 }
             } finally {
                 withContext(NonCancellable) { removeJvmTestTree(root) }

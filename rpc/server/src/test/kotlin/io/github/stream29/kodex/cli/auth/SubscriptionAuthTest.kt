@@ -29,16 +29,12 @@ val subscriptionAuthTest by testSuite {
         val lastRefresh = Instant.parse("2030-01-01T00:00:00Z")
         assertEquals(lastRefresh + 8.days, subscriptionRefreshAt(authHelperTokens(), lastRefresh))
     }
-    test("ID token account plan and email survive both format conversions") {
+    test("ID token account plan and email survive JWT claim extraction") {
         val refreshedAt = Instant.parse("2030-01-01T00:00:00Z")
         val tokens = authHelperTokens().copy(idToken = authHelperJwt(refreshedAt + 1.days), accountId = null)
         val codex = assertIs<AuthLoadResult.Loaded>(
             CodexAuthJson(authMode = CodexAuthMode.Chatgpt, tokens = tokens, lastRefresh = refreshedAt).toAuthLoadResult(),
         )
-        val kodex = assertIs<AuthLoadResult.Loaded>(
-            KodexAuthFile(CodexAuthMode.Chatgpt, tokens, refreshedAt).toAuthLoadResult(),
-        )
-        assertEquals(codex.auth, kodex.auth)
         assertEquals("jwt-account", codex.auth.publicState.accountId)
         assertEquals(OpenAiSubscriptionPlan.Plus, codex.auth.publicState.planType)
         assertEquals("jwt@example.com", codex.auth.publicState.email)
@@ -51,6 +47,7 @@ val subscriptionAuthTest by testSuite {
             "jwt-account",
             codex.auth.copy(tokens = tokens.copy(accountId = " ")).publicState.accountId,
         )
+        assertEquals("cred-9", codex.auth.publicState(credentialId = "cred-9").credentialId)
     }
     test("Codex subscription modes are accepted while unsupported or missing credentials stay unavailable") {
         val refreshedAt = Instant.parse("2030-01-01T00:00:00Z")
@@ -65,28 +62,22 @@ val subscriptionAuthTest by testSuite {
         assertEquals(OpenAiAuthState.Unavailable.InvalidCredentials, assertIs<AuthLoadResult.Unavailable>(
             CodexAuthJson(authMode = CodexAuthMode.Chatgpt).toAuthLoadResult(),
         ).reason)
-        assertEquals(OpenAiAuthState.Unavailable.UnsupportedAuthMode, assertIs<AuthLoadResult.Unavailable>(
-            KodexAuthFile(CodexAuthMode.ApiKey, authHelperTokens(), refreshedAt).toAuthLoadResult(),
-        ).reason)
     }
     for ((raw, expected) in listOf(
         "promax" to OpenAiSubscriptionPlan.ProMax,
         "PROMAX" to OpenAiSubscriptionPlan.ProMax,
         "future-plan" to null,
     )) {
-        test("JWT plan $raw preserves authentication through both credential sources and refresh") {
+        test("JWT plan $raw preserves authentication across refresh") {
             val refreshedAt = Instant.parse("2030-01-01T00:00:00Z")
             val tokens = authHelperTokens().copy(
                 idToken = authHelperJwt(refreshedAt + 1.days, raw), accountId = null,
             )
-            val codex = assertIs<AuthLoadResult.Loaded>(
+            val auth = assertIs<AuthLoadResult.Loaded>(
                 CodexAuthJson(authMode = CodexAuthMode.Chatgpt, tokens = tokens,
                     lastRefresh = refreshedAt).toAuthLoadResult(),
             ).auth
-            val kodex = assertIs<AuthLoadResult.Loaded>(
-                KodexAuthFile(CodexAuthMode.Chatgpt, tokens, refreshedAt).toAuthLoadResult(),
-            ).auth
-            for (auth in listOf(codex, kodex)) {
+            run {
                 assertEquals(expected, auth.publicState.planType)
                 assertEquals("jwt-account", auth.publicState.accountId)
                 assertEquals("jwt@example.com", auth.publicState.email)

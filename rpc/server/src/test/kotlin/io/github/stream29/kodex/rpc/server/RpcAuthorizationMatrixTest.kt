@@ -7,7 +7,6 @@ import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
-import io.github.stream29.kodex.cli.settings.KodexAuthSource
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.mcp.contract.McpAuthenticationState
 import io.github.stream29.kodex.mcp.contract.McpClientFailureReason
@@ -119,7 +118,11 @@ val rpcAuthorizationMatrixTest by testSuite(compartment = { TestCompartment.Real
             assertFailsWith<RpcAuthorizationDeniedException> { agentGlobal.reportFrontendError("boom") }
             assertFailsWith<RpcAuthorizationDeniedException> { agentGlobal.getEnvironments() }
             assertFailsWith<RpcAuthorizationDeniedException> { agentGlobal.revokeEnvironment(EnvironmentId("remote-1")) }
-            assertFailsWith<RpcAuthorizationDeniedException> { agentGlobal.startOAuthLogin(OAuthTarget.OpenAi(KodexAuthSource.Kodex)).first() }
+            assertFailsWith<RpcAuthorizationDeniedException> { agentGlobal.startOAuthLogin(OAuthTarget.OpenAi()).first() }
+            assertFailsWith<RpcAuthorizationDeniedException> { agentGlobal.listOpenAiCredentials() }
+            assertFailsWith<RpcAuthorizationDeniedException> { agentGlobal.getOpenAiCredentialsFlow().first() }
+            assertFailsWith<RpcAuthorizationDeniedException> { agentGlobal.renameOpenAiCredential("cred-1", "work") }
+            assertFailsWith<RpcAuthorizationDeniedException> { agentGlobal.removeAuthentication("cred-1") }
             assertFailsWith<RpcAuthorizationDeniedException> { agentGlobal.deleteSession(AgentId(10)) }
             assertFailsWith<RpcAuthorizationDeniedException> { agentGlobal.archiveSession(AgentId(10)) }
             assertFailsWith<RpcAuthorizationDeniedException> { agentGlobal.forkAgent(AgentId(10)) }

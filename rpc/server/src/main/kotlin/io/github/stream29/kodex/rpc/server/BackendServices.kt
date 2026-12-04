@@ -12,11 +12,12 @@ import io.github.stream29.kodex.agentsession.contract.KodexAgentDependencies
 import io.github.stream29.kodex.agentsession.contract.KodexSessionRepository
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentturn.contract.TurnStore
-import io.github.stream29.kodex.cli.auth.BackendFileSystemAuthStore
+import io.github.stream29.kodex.cli.auth.BackendOpenAiCredentialStore
+import io.github.stream29.kodex.cli.auth.InMemoryOpenAiCredentialRepository
+import io.github.stream29.kodex.cli.auth.OpenAiCredentialRepository
 import io.github.stream29.kodex.cli.notification.notifyUnhandledErrorHooks
 import io.github.stream29.kodex.cli.sessiontitle.OpenAiSessionTitleGenerator
 import io.github.stream29.kodex.cli.sessiontitle.SessionTitleGenerator
-import io.github.stream29.kodex.cli.settings.KodexAuthSource
 import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
 import io.github.stream29.kodex.cli.settings.SessionTitleSettings
 import io.github.stream29.kodex.cli.settings.UnifiedSettingsStore
@@ -103,6 +104,7 @@ public suspend fun <R> withBackendServicesWithPersistence(
     oauthCandidates: ((OAuthTarget) -> List<String>)? = null,
     mcpRuntime: BackendMcpRuntime? = null,
     oauthTiming: OAuthAttemptTiming = OAuthAttemptTiming(),
+    credentialRepository: OpenAiCredentialRepository? = null,
     createPersistence: suspend (
         owner: CoroutineScope,
         dependencies: KodexAgentDependencies,
@@ -124,6 +126,7 @@ public suspend fun <R> withBackendServicesWithPersistence(
     oauthCandidates = oauthCandidates,
     mcpRuntime = mcpRuntime,
     oauthTiming = oauthTiming,
+    credentialRepository = credentialRepository,
     createPersistence = createPersistence,
     block = block,
 )
@@ -143,6 +146,7 @@ internal suspend fun <R> withBackendServicesCore(
     oauthCandidates: ((OAuthTarget) -> List<String>)? = null,
     mcpRuntime: BackendMcpRuntime? = null,
     oauthTiming: OAuthAttemptTiming = OAuthAttemptTiming(),
+    credentialRepository: OpenAiCredentialRepository? = null,
     createPersistence: suspend (
         owner: CoroutineScope,
         dependencies: KodexAgentDependencies,
@@ -152,15 +156,15 @@ internal suspend fun <R> withBackendServicesCore(
 ): R = coroutineScope {
     val owner = supervisorChildScope()
     var login: LoginClient? = null
-    var credentials: BackendFileSystemAuthStore? = null
+    var credentials: BackendOpenAiCredentialStore? = null
     var client: Client? = null
     var failure: Throwable? = null
     try {
         val unified = UnifiedSettingsStore.open(home, defaults)
         val store = unified.backendStore
-        val source = store.settings
-            .map { it.authSource }
-            .stateIn(owner, SharingStarted.Eagerly, store.settings.value.authSource)
+        val selectedCredentialId = store.settings
+            .map { it.activeCredentialId }
+            .stateIn(owner, SharingStarted.Eagerly, store.settings.value.activeCredentialId)
         val persistenceTracker = OAuthPersistenceTracker()
         val rawLoginClient = createLoginClient().also { login = it }
         val loginClient = object : LoginClient by rawLoginClient {
@@ -174,7 +178,17 @@ internal suspend fun <R> withBackendServicesCore(
                 return result
             }
         }
-        val auth = owner.BackendFileSystemAuthStore(home, codexHome, source, loginClient).also { credentials = it }
+        val activeRepository = credentialRepository ?: InMemoryOpenAiCredentialRepository()
+        val auth = BackendOpenAiCredentialStore(
+            owner = owner,
+            repository = activeRepository,
+            selectedCredentialId = selectedCredentialId,
+            loginClient = loginClient,
+            clock = clock,
+        ).also {
+            credentials = it
+            it.start()
+        }
         val api = createClient(auth).also { client = it }
         val mcpOAuth = owner.DefaultMcpOAuthClient()
         val trackingMcpPreparer = McpOAuthLoginPreparer { config ->
@@ -210,10 +224,7 @@ internal suspend fun <R> withBackendServicesCore(
             )
             val defaultCandidates: (OAuthTarget) -> List<String> = { target ->
                 when (target) {
-                    is OAuthTarget.OpenAi -> listOf(
-                        "http://localhost:1455/auth/callback",
-                        "http://localhost:1457/auth/callback",
-                    )
+                    is OAuthTarget.OpenAi -> emptyList()
 
                     is OAuthTarget.Mcp -> {
                         val server = store.settings.value.mcpServers[target.serverName]
@@ -232,6 +243,9 @@ internal suspend fun <R> withBackendServicesCore(
                 cancelInner = oauth::cancel,
                 releaseInner = oauth::abandonPending,
                 openTargetListener = openOAuthListener,
+                prepareOpenAiDeviceCode = oauth::prepareOpenAiDeviceCode,
+                pollOpenAiDeviceCode = oauth::pollOpenAiDeviceCode,
+                completeOpenAiDeviceCode = oauth::completeOpenAiDeviceCode,
                 callbackDeadline = oauthTiming.prepareAndWait,
                 reportCleanupFailure = { BackendLogger.warn { "OAuth resource cleanup failed." } },
                 clock = clock,
@@ -452,7 +466,7 @@ internal fun Flow<IndexedAgentStopEvent>.toNotifications(): Flow<Notification> =
 
 /** Same baseline values as the original settings, without its frontend or control-Hook fields. */
 public fun defaultBackendSettings(): BackendSettings = BackendSettings(
-    authSource = KodexAuthSource.Codex,
+    activeCredentialId = null,
     shell = Shell.default,
     contextSources = AgentContextSourceSettings(),
     newSession = KodexNewSessionSettings(),
