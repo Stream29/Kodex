@@ -31,9 +31,9 @@ public actual fun ApplicationPopupContent(
             is ApplicationPopupState.Settings -> renderer.Settings(
                 popup.viewModel,
                 onClose = { viewModel.dismissPopup(popup) },
-                onLogin = {
+                onLogin = { target ->
                     scope.launch {
-                        try { viewModel.openLoginPopup(popup) }
+                        try { viewModel.openLoginPopup(popup, target) }
                         catch (cancelled: CancellationException) { throw cancelled }
                         catch (failure: Throwable) { report(failure) }
                     }

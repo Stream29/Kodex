@@ -5,6 +5,7 @@ import io.github.stream29.kodex.app.settings.contract.OpenAiLoginDependencies
 import io.github.stream29.kodex.app.settings.contract.OpenAiLoginState
 import io.github.stream29.kodex.app.settings.contract.OpenAiLoginViewModel
 import io.github.stream29.kodex.cli.auth.KodexAuthLoginAttempt
+import io.github.stream29.kodex.rpc.models.OAuthChallenge
 import io.github.stream29.kodex.utils.coroutines.supervisorChildScope
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -54,13 +55,24 @@ internal class OpenAiLoginViewModelImpl(
                     attempt = attempt,
                 )
                 activeLogin = active
-                mutableState.value = OpenAiLoginState.WaitingForAuthorization(attemptId)
-                effectChannel.send(
-                    OpenAiLoginEffect.OpenExternalUrl(
-                        attemptId = attemptId,
-                        url = attempt.authorizationUrl,
-                    ),
-                )
+                when (val challenge = attempt.challenge) {
+                    is OAuthChallenge.BrowserRedirect -> {
+                        mutableState.value = OpenAiLoginState.WaitingForAuthorization(attemptId)
+                        effectChannel.send(
+                            OpenAiLoginEffect.OpenExternalUrl(
+                                attemptId = attemptId,
+                                url = challenge.url,
+                            ),
+                        )
+                    }
+                    is OAuthChallenge.DeviceCode -> {
+                        mutableState.value = OpenAiLoginState.WaitingForDeviceCode(
+                            attemptId = attemptId,
+                            verificationUrl = challenge.verificationUrl,
+                            userCode = challenge.userCode,
+                        )
+                    }
+                }
                 attempt.awaitCompletion()
                 if (
                     !closed &&
@@ -89,6 +101,7 @@ internal class OpenAiLoginViewModelImpl(
     override fun retryBrowser(attemptId: Long) {
         if (closed) return
         val active = activeLogin?.takeIf { candidate -> candidate.id == attemptId } ?: return
+        val redirectUrl = (active.attempt.challenge as? OAuthChallenge.BrowserRedirect)?.url ?: return
         val failed = mutableState.value as? OpenAiLoginState.BrowserOpenFailed ?: return
         if (failed.attemptId != attemptId) return
         mutableState.value = OpenAiLoginState.WaitingForAuthorization(attemptId)
@@ -96,7 +109,7 @@ internal class OpenAiLoginViewModelImpl(
             effectChannel.send(
                 OpenAiLoginEffect.OpenExternalUrl(
                     attemptId = attemptId,
-                    url = active.attempt.authorizationUrl,
+                    url = redirectUrl,
                 ),
             )
         }
@@ -136,7 +149,8 @@ internal class OpenAiLoginViewModelImpl(
 
     override fun manualAuthorizationUrl(attemptId: Long): String? {
         if (closed || (mutableState.value as? OpenAiLoginState.BrowserOpenFailed)?.attemptId != attemptId) return null
-        return activeLogin?.takeIf { it.id == attemptId }?.attempt?.authorizationUrl
+        val challenge = activeLogin?.takeIf { it.id == attemptId }?.attempt?.challenge
+        return (challenge as? OAuthChallenge.BrowserRedirect)?.url
     }
 
     override fun close() {

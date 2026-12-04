@@ -10,6 +10,7 @@ import com.jakewharton.mosaic.ui.BoxScope
 import com.jakewharton.mosaic.ui.Column
 import com.jakewharton.mosaic.ui.Text
 import io.github.stream29.kodex.app.settings.contract.OpenAiLoginViewModel
+import io.github.stream29.kodex.cli.app.terminalClipboardControlSequence
 import io.github.stream29.kodex.cli.components.TuiDialog
 import io.github.stream29.kodex.cli.components.TuiTheme
 import io.github.stream29.kodex.utils.externalurl.OpenExternalUrlResult
@@ -23,7 +24,13 @@ internal fun BoxScope.OpenAiLoginPopup(
 ) {
     val width = (LocalTerminalState.current.size.columns - 4).coerceIn(1, 72)
     OpenAiLoginContent(
-        viewModel, onDismissRequest, openBrowser = { openUrl(it) == OpenExternalUrlResult.Started },
+        viewModel = viewModel,
+        onDismissRequest = onDismissRequest,
+        openBrowser = { openUrl(it) == OpenExternalUrlResult.Started },
+        copyText = { text ->
+            print(terminalClipboardControlSequence(text))
+            true
+        },
     ) { title, dismiss, content ->
         TuiDialog(
             onDismissRequest = dismiss,

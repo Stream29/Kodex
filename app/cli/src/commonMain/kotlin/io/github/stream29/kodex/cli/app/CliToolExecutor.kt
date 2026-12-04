@@ -592,6 +592,11 @@ internal suspend fun executeCliToolCommand(
             )
             writeStdout(CliToolJson.encodeToString(CallToolResult.serializer(), materialized))
         }
+        is AuthListCommand -> return executeAuthList(services.global, writeStdout)
+        is AuthLoginCommand -> return executeAuthLogin(command, services.global, writeStdout, writeStderr)
+        is AuthUseCommand -> return executeAuthUse(command, services.global, writeStdout, writeStderr)
+        is AuthRenameCommand -> return executeAuthRename(command, services.global, writeStdout)
+        is AuthDeleteCommand -> return executeAuthDelete(command, services.global, writeStdout)
         is SettingsGetCommand -> return getCliSettings(services.global, writeStdout, writeStderr)
         is SettingsSetCommand -> return setCliSettings(command, services.global, readStdin, writeStderr)
         is EnvironmentListCommand -> {

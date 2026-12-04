@@ -286,8 +286,10 @@ val offscreenMcpSettingsTest by testSuite {
             McpSettingsDialogHost(child, rememberComposeMcpDialogRenderer(), ports.environments)
         }
         try {
-            scene.awaitMcp { scene.hasText("docs · Initializing / syncing · Search docs") }
-            scene.click("docs · Initializing / syncing · Search docs")
+            scene.awaitMcp {
+                scene.hasText("docs") && scene.hasText("Initializing / syncing") && scene.hasText("Search docs")
+            }
+            scene.click("docs")
             scene.awaitMcp { scene.hasText("Description: Search docs") && scene.hasText("Status: Initializing / syncing") }
             assertTrue(scene.hasText("Target environment: windows-dev"))
             for ((reason, label) in listOf(
@@ -348,6 +350,34 @@ val offscreenMcpSettingsTest by testSuite {
             assertEquals(0, ports.logins.single().releases)
             ports.logins.single().completion.complete(Unit)
             scene.awaitMcp { ports.logins.single().releases == 1 && !scene.hasText("https://example.invalid/authorize") }
+        } finally { scene.close() }
+    } }
+
+    test("MCP list separates name, status badge, and description across lines and opens details on click") { offscreenTest {
+        var opened: String? = null
+        val server = mcpServer().copy(
+            serverName = "docs-mcp",
+            status = McpServerSettingsStatus.Healthy(toolCount = 3),
+            description = "Search project docs\nSecond line should stay hidden",
+        )
+        val scene = OffscreenScene.create(width = 640, height = 360) {
+            McpSettingsContent(
+                servers = listOf(server),
+                renderer = rememberComposeSettingsRenderer(),
+                onAdd = {},
+                onOpenDetails = { opened = it.serverName },
+            )
+        }
+        try {
+            scene.awaitMcp { scene.hasText("docs-mcp") }
+            val nameBounds = scene.text("docs-mcp").boundsInWindow
+            val statusBounds = scene.text("Healthy (3 tools)").boundsInWindow
+            val descriptionBounds = scene.text("Search project docs").boundsInWindow
+            assertFalse(scene.hasText("Second line should stay hidden"))
+            assertTrue(nameBounds.right <= statusBounds.left, "Name and status should sit side-by-side without overlapping")
+            assertTrue(descriptionBounds.top >= nameBounds.bottom, "Description should sit below the name/status line")
+            scene.click("docs-mcp")
+            assertEquals("docs-mcp", opened)
         } finally { scene.close() }
     } }
 }

@@ -6,6 +6,7 @@ import io.github.stream29.kodex.app.settings.contract.SettingsPage
 import io.github.stream29.kodex.app.settings.contract.SettingsViewModel
 import io.github.stream29.kodex.app.ui.SettingsRenderer
 import io.github.stream29.kodex.app.workingdirectory.contract.WorkingDirectoryViewModel
+import io.github.stream29.kodex.rpc.models.OpenAiOAuthTarget
 
 public data class SettingsPageFields(
     public val preferences: SettingsRenderer,
@@ -67,6 +68,6 @@ public expect fun SettingsPage.settingsLabel(): String
 @Composable
 public expect fun SettingsContent(
     viewModel: SettingsViewModel, renderer: SettingsRootRenderer,
-    onDismissRequest: () -> Unit, onOpenLogin: () -> Unit,
+    onDismissRequest: () -> Unit, onOpenLogin: (OpenAiOAuthTarget) -> Unit,
     capabilities: SettingsHostCapabilities = SettingsHostCapabilities(),
 )

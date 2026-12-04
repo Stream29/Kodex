@@ -25,6 +25,7 @@ import io.github.stream29.kodex.app.session.contract.PersistedSessionViewModel
 import io.github.stream29.kodex.app.session.contract.PersistedSessionViewModelRegistry
 import io.github.stream29.kodex.app.sessioncatalog.contract.defaultSessionCatalogEnvironmentsState
 import io.github.stream29.kodex.app.sessiontitlesettings.SessionTitleSettingsViewModel
+import io.github.stream29.kodex.app.settings.contract.CloudOpenAiCredentialSummary
 import io.github.stream29.kodex.app.settings.contract.GlobalSettingsEffect
 import io.github.stream29.kodex.app.settings.contract.GlobalSettingsViewModel
 import io.github.stream29.kodex.app.settings.contract.NewSessionSettingsViewModel
@@ -69,6 +70,7 @@ public expect class RpcServices(client: RpcClient) {
 public expect class RpcGlobalSettings : AutoCloseable {
     public val settings: SuspendMutableStateFlow<BackendSettings>
     public val models: StateFlow<List<ModelInfo>>
+    public val credentials: StateFlow<List<CloudOpenAiCredentialSummary>>
     public val authentication: StateFlow<SettingsAuthenticationState>
     public val usage: StateFlow<SettingsAccountUsageState>
     public val mcp: StateFlow<List<McpManagedServerState>>

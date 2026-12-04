@@ -23,7 +23,10 @@ import kotlin.test.fail
 import kotlinx.io.files.Path
 import kotlinx.io.files.SystemTemporaryDirectory
 import kotlinx.rpc.registerService
+import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
+
+private val cliSettingsPayloadJson = Json { encodeDefaults = true }
 
 val cliSettingsTest by testSuite(compartment = { TestCompartment.RealTime }) {
     test("settings get prints the full snapshot; set accepts inline JSON and stdin") {
@@ -40,7 +43,7 @@ val cliSettingsTest by testSuite(compartment = { TestCompartment.RealTime }) {
             val inlineUpdate = initial.copy(
                 mcpServers = mapOf("fixture" to stdio.copy(command = "cd 'new dir' && TOKEN='new fixture token' fixture --stdio")),
             )
-            val inline = services.runSettings("set", "--json", CliToolJson.encodeToString(inlineUpdate))
+            val inline = services.runSettings("set", "--json", cliSettingsPayloadJson.encodeToString(inlineUpdate))
             inline.assertSuccess()
             assertTrue(inline.stdout.isEmpty())
             assertEquals(inlineUpdate, backend.current)
@@ -76,7 +79,7 @@ val cliSettingsTest by testSuite(compartment = { TestCompartment.RealTime }) {
             val proposed = initial.copy(newSession = initial.newSession.copy(model = OpenAiModelId("proposed-model")))
             backend.beforeCas = { backend.current = competing }
 
-            val result = services.runSettings("set", "--json", CliToolJson.encodeToString(proposed))
+            val result = services.runSettings("set", "--json", cliSettingsPayloadJson.encodeToString(proposed))
             val error = result.assertFailure()
             assertContains(error, "Settings conflict")
             assertContains(error, "kodex settings get")
@@ -105,7 +108,7 @@ val cliSettingsTest by testSuite(compartment = { TestCompartment.RealTime }) {
             assertTrue(backend.writes.isEmpty())
 
             backend.beforeCas = { throw IllegalArgumentException("Invalid configuration: fixture-rejected-secret") }
-            val reply = services.runSettings("set", "--json", CliToolJson.encodeToString(initial))
+            val reply = services.runSettings("set", "--json", cliSettingsPayloadJson.encodeToString(initial))
             val error = reply.assertFailure()
             assertContains(error, "backend validation")
             assertFalse("fixture-rejected-secret" in error)

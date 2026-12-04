@@ -5,6 +5,7 @@ package io.github.stream29.kodex.app.settings
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.app.settings.contract.*
 import io.github.stream29.kodex.cli.auth.KodexAuthLoginAttempt
+import io.github.stream29.kodex.rpc.models.OAuthChallenge
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.CoroutineScope
@@ -242,7 +243,8 @@ val openAiLoginDependencyTest by testSuite {
             val oldCompletion = CompletableDeferred<Unit>()
             var cancelled = 0
             val oldAttempt = object : KodexAuthLoginAttempt {
-                override val authorizationUrl = "https://login.example.invalid/old"
+                override val challenge: OAuthChallenge =
+                    OAuthChallenge.BrowserRedirect("https://login.example.invalid/old")
                 override suspend fun awaitCompletion(): Unit =
                     withContext(NonCancellable) { oldCompletion.await() }
                 override fun cancel() { cancelled++ }
@@ -276,7 +278,8 @@ val openAiLoginDependencyTest by testSuite {
 }
 
 private class ControlledLoginAttempt : KodexAuthLoginAttempt {
-    override val authorizationUrl = "https://login.example.invalid/authorize?state=transient-secret"
+    override val challenge: OAuthChallenge =
+        OAuthChallenge.BrowserRedirect("https://login.example.invalid/authorize?state=transient-secret")
     val completion = CompletableDeferred<Unit>()
     var cancels = 0
     var releases = 0

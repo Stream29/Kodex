@@ -2,16 +2,21 @@ package io.github.stream29.kodex.app.settings.contract
 
 /** One account-management command owned by Settings > OpenAI. */
 public enum class SettingsAuthenticationOperation {
-    /** Remove only the selected source's local credentials; no remote revoke. */
+    /** Delete the selected credential from cloud storage; no remote revoke. */
     Logout,
+
+    /** Rename a cloud OpenAI credential label. */
+    Rename,
 }
 
 /** Frontend-safe lifecycle, independent of the shared authentication projection. */
 public sealed interface SettingsAuthenticationOperationState {
-    /** Render normal source, login and logout actions. */
+    /** Render normal credential list, add/switch/rename/relogin/delete actions. */
     public data object Idle : SettingsAuthenticationOperationState
-    /** Disable renderer actions and show progress; programmatic source writes remain admitted. */
+    /** Disable mutating actions and show progress during credential deletion. */
     public data object SigningOut : SettingsAuthenticationOperationState
+    /** Disable mutating actions and show progress during credential rename. */
+    public data object Renaming : SettingsAuthenticationOperationState
 
     /**
      * Render a safe acknowledgement/retry-via-confirmation prompt. An unknown failure does not

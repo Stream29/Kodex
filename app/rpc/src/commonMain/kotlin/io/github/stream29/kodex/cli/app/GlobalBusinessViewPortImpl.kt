@@ -6,7 +6,6 @@ import io.github.stream29.kodex.backend.http.BusinessCallException
 import io.github.stream29.kodex.backend.http.BusinessCallFailure
 import io.github.stream29.kodex.backend.http.BusinessEffect
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
-import io.github.stream29.kodex.cli.settings.KodexAuthSource
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.rpc.contract.GlobalRpc
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusiness
@@ -53,7 +52,10 @@ private class GlobalBusinessViewPort(private val g: GlobalBusiness) : GlobalRpc 
     override suspend fun cancelOAuthLogin(attemptId: Long): Unit =
         error("Legacy OAuth attempt IDs cannot address HTTP OAuth.")
     override suspend fun reportFrontendError(message: String?) = g.reportFrontendError(message)
-    override suspend fun removeAuthentication(source: KodexAuthSource) = g.removeAuthentication(source)
+    override suspend fun removeAuthentication(credentialId: String) = g.removeAuthentication(credentialId)
+    override suspend fun listOpenAiCredentials() = g.listOpenAiCredentials()
+    override fun getOpenAiCredentialsFlow() = g.getOpenAiCredentialsFlow()
+    override suspend fun renameOpenAiCredential(id: String, label: String) = g.renameOpenAiCredential(id, label)
     override suspend fun getMcpServers() = g.getMcpServers()
     override fun getMcpServersFlow() = g.getMcpServersFlow()
     override suspend fun setMcpServerEnabled(serverName: String, enabled: Boolean) = g.setMcpServerEnabled(serverName, enabled)

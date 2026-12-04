@@ -22,10 +22,11 @@ import io.github.stream29.kodex.cli.workingdirectory.WorkingDirectoryPopup
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.rpc.models.NotificationHook
 import io.github.stream29.kodex.rpc.models.NotificationHookType
+import io.github.stream29.kodex.rpc.models.OpenAiOAuthTarget
 
 @Composable
 internal fun BoxScope.SettingsPopup(
-    viewModel: SettingsViewModel, onDismissRequest: () -> Unit, onOpenLogin: () -> Unit,
+    viewModel: SettingsViewModel, onDismissRequest: () -> Unit, onOpenLogin: (OpenAiOAuthTarget) -> Unit,
 ) {
     val session = rememberFourChoiceDropdowns(
         SessionChoiceField.Model.name,
@@ -97,7 +98,7 @@ private class MosaicSettingsRoot(
     private val tokenRole: TuiDropdownState,
 ) : SettingsRootRenderer {
     private val authFields = MosaicSettingsRenderer(
-        mapOf("AuthenticationSource" to authentication), inlineTriggerKeys = setOf("AuthenticationSource"),
+        mapOf("ActiveOpenAiCredential" to authentication), inlineTriggerKeys = setOf("ActiveOpenAiCredential"),
     )
     override val fields = SettingsPageFields(
         preferences.renderer, title.renderer, defaults.renderer, session.renderer, authFields,

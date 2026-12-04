@@ -207,6 +207,8 @@ public interface ApplicationViewModel : AutoCloseable {
      */
     public suspend fun openLoginPopup(
         returnTo: ApplicationPopupState.Settings,
+        target: io.github.stream29.kodex.rpc.models.OpenAiOAuthTarget =
+            io.github.stream29.kodex.rpc.models.OpenAiOAuthTarget.CreateNew(),
     ): ApplicationPopupState.Login
 
     /**

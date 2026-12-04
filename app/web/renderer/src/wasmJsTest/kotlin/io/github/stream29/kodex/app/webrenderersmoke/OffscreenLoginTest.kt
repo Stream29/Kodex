@@ -11,7 +11,7 @@ import kotlin.test.*
 
 val offscreenLoginTest by testSuite {
     val cases = listOf(
-        OpenAiLoginState.Ready to "Open browser",
+        OpenAiLoginState.Ready to "Start sign-in",
         OpenAiLoginState.Preparing to "Preparing secure sign-in…",
         OpenAiLoginState.WaitingForAuthorization(7) to "Waiting for browser sign-in…",
         OpenAiLoginState.BrowserOpenFailed(7) to "Retry browser",
@@ -33,7 +33,7 @@ val offscreenLoginTest by testSuite {
                 assertEquals(0, dismissals)
                 assertEquals(state != OpenAiLoginState.Completed, scene.hasText("Cancel"))
                 when (state) {
-                    OpenAiLoginState.Ready -> { scene.click("Open browser"); assertEquals(1, child.starts) }
+                    OpenAiLoginState.Ready -> { scene.click("Start sign-in"); assertEquals(1, child.starts) }
                     is OpenAiLoginState.BrowserOpenFailed -> {
                         scene.click("Retry browser")
                         assertEquals(listOf(7L), child.retries)
@@ -77,6 +77,44 @@ val offscreenLoginTest by testSuite {
             assertTrue(child.closed)
         } }
     }
+
+    test("device code waiting state displays verification url, user code, open, copy, and cancel") { offscreenTest {
+        val child = LoginRenderChild(
+            OpenAiLoginState.WaitingForDeviceCode(
+                attemptId = 7,
+                verificationUrl = "https://auth.openai.com/codex/device",
+                userCode = "WEB-9988",
+            ),
+        )
+        val launched = mutableListOf<String>()
+        val copied = mutableListOf<String>()
+        var dismissals = 0
+        val scene = OffscreenScene.create {
+            OpenAiLoginContent(
+                viewModel = child,
+                onDismissRequest = { dismissals++ },
+                openBrowser = { launched += it; true },
+                copyText = { copied += it; true },
+            ) { title, _, content ->
+                UiText(title)
+                content()
+            }
+        }
+        try {
+            scene.settle { scene.hasText("WEB-9988") && scene.hasText("Copy code") }
+            assertTrue(scene.hasText("https://auth.openai.com/codex/device"))
+            scene.click("Open link")
+            scene.settle { launched == listOf("https://auth.openai.com/codex/device") }
+            scene.click("Copy link")
+            scene.settle { copied == listOf("https://auth.openai.com/codex/device") }
+            scene.click("Copy code")
+            scene.settle { copied == listOf("https://auth.openai.com/codex/device", "WEB-9988") && scene.hasText("Code copied.") }
+            scene.click("Cancel")
+            assertEquals(1, child.cancellations)
+            assertEquals(1, dismissals)
+        } finally { scene.close() }
+        assertTrue(child.closed)
+    } }
 }
 
 internal class LoginRenderChild(initial: OpenAiLoginState) : OpenAiLoginViewModel {

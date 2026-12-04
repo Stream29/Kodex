@@ -15,11 +15,11 @@ import io.github.stream29.kodex.app.settings.contract.*
 import io.github.stream29.kodex.app.usagereset.contract.*
 import io.github.stream29.kodex.app.usagereset.createUsageResetViewModel
 import io.github.stream29.kodex.cli.auth.KodexAuthLoginAttempt
-import io.github.stream29.kodex.cli.settings.KodexAuthSource
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.openai.accountusage.CodexRateLimitResetOutcome
 import io.github.stream29.kodex.rpc.contract.GlobalRpc
 import io.github.stream29.kodex.rpc.models.OAuthTarget
+import io.github.stream29.kodex.rpc.models.OpenAiOAuthTarget
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.*
@@ -89,20 +89,23 @@ public actual class RpcGlobalEditor internal constructor(
     )
     actual override val authenticationSettings: AuthenticationSettingsViewModel = createAuthenticationSettingsViewModel(
         object : AuthenticationSettingsDependencies {
-            override val selectedSource = global.settings.projectState { it.authSource }
+            override val activeCredentialId = global.settings.projectState { it.activeCredentialId }
+            override val credentials = global.credentials
             override val authentication = global.authentication
             override val operationFailure = global.operationFailure
-            override fun updateSource(source: KodexAuthSource): Boolean {
+            override fun selectCredential(credentialId: String?): Boolean {
                 usageReset.dismiss()
-                return writes.edit(global.settings.value.authSource, { it.authSource }) {
-                    it.copy(authSource = source)
+                return writes.edit(global.settings.value.activeCredentialId, { it.activeCredentialId }) {
+                    it.copy(activeCredentialId = credentialId)
                 }
             }
-            override suspend fun remove(source: KodexAuthSource) { rpc.removeAuthentication(source) }
-            override fun openLogin() {
+            override suspend fun renameCredential(id: String, label: String): CloudOpenAiCredentialSummary =
+                rpc.renameOpenAiCredential(id, label)
+            override suspend fun remove(credentialId: String) { rpc.removeAuthentication(credentialId) }
+            override fun openLogin(target: OpenAiOAuthTarget) {
                 if (!owner.isActive) return
                 // Preserve the old buffered intent. The host captures target when it creates Login.
-                scope.launch { effectsChannel.send(GlobalSettingsEffect.OpenLogin) }
+                scope.launch { effectsChannel.send(GlobalSettingsEffect.OpenLogin(target)) }
             }
             override fun reportFailure(failure: Throwable) { global.reportOperationFailure(failure) }
             override fun dismissFailure() { global.dismissOperationFailure() }

@@ -63,9 +63,8 @@ public actual suspend fun FrontendApplicationContext.openFrontendGlobalDomains(
         },
         editSettings = { RpcGlobalEditor(settings, port, scope, workingDirectory, startLogin) },
         editAccess = { createAccessSettingsViewModel(RpcAccessSettingsDataSource { port }, scope, accessBackendUrl) },
-        login = OpenAiLoginViewModelFactory {
-            val target = OAuthTarget.OpenAi(settings.settings.value.authSource)
-            createOpenAiLoginViewModel(OpenAiLoginDependencies { startLogin(target, scope) }, scope)
+        login = OpenAiLoginViewModelFactory { target ->
+            createOpenAiLoginViewModel(OpenAiLoginDependencies { startLogin(OAuthTarget.OpenAi(target), scope) }, scope)
         },
         newLineKey = settings.frontend.settings.projectState { it.newLineKey },
         sidebarSettings = createSidebarSettingsViewModel(settings, scope, applicationWidth != null),

@@ -404,7 +404,7 @@ val settingsLoginLifetimeTest by testSuite(compartment = { TestCompartment.RealT
                         withTimeout(2_000) { ports.preparing.await() }
                         if (phase == "opener") withTimeout(2_000) { opened.await() }
                         root.owner.viewModel.selectPage(SettingsPage.OpenAi)
-                        clickText(awaitRootText("[Sign in]"), "[Sign in]")
+                        clickText(awaitRootText("[Add credential]"), "[Add credential]")
                         awaitRootText("Sign in to OpenAI")
                         assertSame(root.owner, assertIs<ApplicationPopupState.Login>(root.popup.value).returnTo)
                         assertFalse(mcp.state.value.closed)
@@ -416,7 +416,7 @@ val settingsLoginLifetimeTest by testSuite(compartment = { TestCompartment.RealT
                         assertEquals(0, ports.logins.single().cancellations)
                         opening.complete(Unit)
                         sendKeyEvent(KeyboardEvent(codepoint = 27))
-                        awaitRootText("[Sign in]")
+                        awaitRootText("[Add credential]")
                         assertSame(root.owner, root.popup.value)
                         assertSame(root.original, app.viewModel.popup.value)
                         assertEquals(0, ports.logins.single().cancellations)
@@ -458,12 +458,12 @@ val settingsLoginLifetimeTest by testSuite(compartment = { TestCompartment.RealT
                     clickText(awaitRootText("[Log in]"), "[Log in]")
                     withTimeout(2_000) { opened.await() }
                     root.owner.viewModel.selectPage(SettingsPage.OpenAi)
-                    clickText(awaitRootText("[Sign in]"), "[Sign in]")
+                    clickText(awaitRootText("[Add credential]"), "[Add credential]")
                     awaitRootText("Sign in to OpenAI")
                     ports.logins.first().completion.complete(Unit)
                     withTimeout(2_000) { ports.logins.first().released.await() }
                     sendKeyEvent(KeyboardEvent(codepoint = 27))
-                    awaitRootText("[Sign in]")
+                    awaitRootText("[Add credential]")
                     root.owner.viewModel.selectPage(SettingsPage.Mcp)
                     mcp.details("server")
                     clickText(awaitRootText("[Log in]"), "[Log in]")
@@ -513,7 +513,7 @@ val settingsLoginLifetimeTest by testSuite(compartment = { TestCompartment.RealT
                     clickText(awaitRootText("[Log in]"), "[Log in]")
                     withTimeout(2_000) { ports.secondPrepared.await() }
                     root.owner.viewModel.selectPage(SettingsPage.OpenAi)
-                    clickText(awaitRootText("[Sign in]"), "[Sign in]")
+                    clickText(awaitRootText("[Add credential]"), "[Add credential]")
                     awaitRootText("Sign in to OpenAI")
                     assertSame(root.owner, assertIs<ApplicationPopupState.Login>(root.popup.value).returnTo)
                     assertTrue(root.closeTab(requireNotNull(root.owner.target)))
@@ -555,9 +555,12 @@ private class BoundSettingsRoot(
     override val popup = MutableStateFlow<ApplicationPopupState>(owner)
     private var originalLogin: ApplicationPopupState.Login? = null
     private var displayedLogin: ApplicationPopupState.Login? = null
-    override suspend fun openLoginPopup(returnTo: ApplicationPopupState.Settings): ApplicationPopupState.Login {
+    override suspend fun openLoginPopup(
+        returnTo: ApplicationPopupState.Settings,
+        target: io.github.stream29.kodex.rpc.models.OpenAiOAuthTarget,
+    ): ApplicationPopupState.Login {
         assertSame(owner, returnTo)
-        val actual = application.openLoginPopup(original)
+        val actual = application.openLoginPopup(original, target)
         return ApplicationPopupState.Login(actual.viewModel, owner).also {
             originalLogin = actual
             displayedLogin = it

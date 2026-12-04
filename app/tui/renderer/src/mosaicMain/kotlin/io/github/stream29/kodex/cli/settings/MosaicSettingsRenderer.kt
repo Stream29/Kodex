@@ -8,6 +8,7 @@ import com.jakewharton.mosaic.layout.fillMaxWidth
 import com.jakewharton.mosaic.modifier.Modifier
 import com.jakewharton.mosaic.ui.Arrangement
 import com.jakewharton.mosaic.ui.BoxScope
+import com.jakewharton.mosaic.ui.Column
 import com.jakewharton.mosaic.ui.Row
 import com.jakewharton.mosaic.ui.SubcomposeLayout
 import com.jakewharton.mosaic.ui.Text
@@ -57,6 +58,39 @@ internal class MosaicSettingsRenderer(
     @Composable
     override fun Entry(label: String, enabled: Boolean, onClick: () -> Unit) {
         SettingsContentButton(label = label, modifier = Modifier.fillMaxWidth(), enabled = enabled, onClick = onClick)
+    }
+
+    @Composable
+    override fun Entry(
+        label: String,
+        supportingText: String?,
+        trailingText: String?,
+        enabled: Boolean,
+        onClick: () -> Unit,
+    ) {
+        Column(modifier = Modifier.fillMaxWidth().background(SettingsFieldBackground)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(1),
+            ) {
+                SettingsContentButton(label = label, enabled = enabled, onClick = onClick)
+                trailingText?.let { status ->
+                    Text(
+                        value = status,
+                        color = SettingsSupportingForeground,
+                        textStyle = TuiTheme.typography.supporting,
+                    )
+                }
+            }
+            supportingText?.let { text ->
+                Text(
+                    value = text,
+                    modifier = Modifier.fillMaxWidth(),
+                    color = SettingsSupportingForeground,
+                    textStyle = TuiTheme.typography.supporting,
+                )
+            }
+        }
     }
 
     @Composable

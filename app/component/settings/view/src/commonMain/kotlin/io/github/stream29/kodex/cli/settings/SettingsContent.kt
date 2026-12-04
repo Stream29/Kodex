@@ -10,11 +10,12 @@ import io.github.stream29.kodex.cli.newsessiondefaults.NewSessionDefaultsContent
 import io.github.stream29.kodex.cli.sessionsettings.SessionSettingsChildren
 import io.github.stream29.kodex.cli.sessionsettings.SessionSettingsContent
 import io.github.stream29.kodex.cli.usagereset.UsageResetContent
+import io.github.stream29.kodex.rpc.models.OpenAiOAuthTarget
 
 @Composable
 public actual fun SettingsContent(
     viewModel: SettingsViewModel, renderer: SettingsRootRenderer,
-    onDismissRequest: () -> Unit, onOpenLogin: () -> Unit,
+    onDismissRequest: () -> Unit, onOpenLogin: (OpenAiOAuthTarget) -> Unit,
     capabilities: SettingsHostCapabilities,
 ) {
     key(viewModel) {
@@ -24,7 +25,9 @@ public actual fun SettingsContent(
         val loginAvailable by rememberUpdatedState(capabilities.providerLogin)
         LaunchedEffect(viewModel.global) {
             viewModel.global.effects.collect { effect ->
-                when (effect) { GlobalSettingsEffect.OpenLogin -> if (loginAvailable) currentOpenLogin() }
+                when (effect) {
+                    is GlobalSettingsEffect.OpenLogin -> if (loginAvailable) currentOpenLogin(effect.target)
+                }
             }
         }
         renderer.PreparePage(selectedPage)

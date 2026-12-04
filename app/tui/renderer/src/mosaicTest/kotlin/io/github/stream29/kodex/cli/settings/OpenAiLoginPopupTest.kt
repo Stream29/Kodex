@@ -11,9 +11,11 @@ import io.github.stream29.kodex.app.settings.createOpenAiLoginViewModel
 import io.github.stream29.kodex.app.ui.WithMosaicComponentRenderers
 import io.github.stream29.kodex.cli.auth.KodexAuthLoginAttempt
 import io.github.stream29.kodex.cli.components.TuiPopupHost
+import io.github.stream29.kodex.rpc.models.OAuthChallenge
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancel
 import kotlin.test.assertTrue
 
@@ -23,8 +25,9 @@ val openAiLoginPopupTest by testSuite {
         val viewModel = createOpenAiLoginViewModel(
             dependencies = OpenAiLoginDependencies {
                 object : KodexAuthLoginAttempt {
-                    override val authorizationUrl: String = "https://login.example.invalid"
-                    override suspend fun awaitCompletion(): Unit = kotlinx.coroutines.awaitCancellation()
+                    override val challenge: OAuthChallenge =
+                        OAuthChallenge.BrowserRedirect("https://login.example.invalid")
+                    override suspend fun awaitCompletion(): Unit = awaitCancellation()
                     override fun cancel(): Unit = Unit
                     override fun release(): Unit = Unit
                 }
@@ -48,7 +51,51 @@ val openAiLoginPopupTest by testSuite {
 
                 val snapshot = awaitSnapshot()
                 assertTrue("Sign in to OpenAI" in snapshot, snapshot)
-                assertTrue("Open browser" in snapshot, snapshot)
+                assertTrue("Start sign-in" in snapshot, snapshot)
+            }
+        } finally {
+            viewModel.close()
+            scope.cancel()
+        }
+    }
+
+    test("renders a device code sign-in popup with verification link and user code") {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val viewModel = createOpenAiLoginViewModel(
+            dependencies = OpenAiLoginDependencies {
+                object : KodexAuthLoginAttempt {
+                    override val challenge: OAuthChallenge = OAuthChallenge.DeviceCode(
+                        verificationUrl = "https://auth.openai.com/codex/device",
+                        userCode = "TUI-4321",
+                    )
+                    override suspend fun awaitCompletion(): Unit = awaitCancellation()
+                    override fun cancel(): Unit = Unit
+                    override fun release(): Unit = Unit
+                }
+            },
+            ownerScope = scope,
+        )
+        viewModel.start()
+        try {
+            runMosaicTest {
+                setContentAndSnapshot {
+                    WithMosaicComponentRenderers {
+                        Box {
+                            TuiPopupHost(modifier = Modifier.width(100).height(28)) {
+                                OpenAiLoginPopup(
+                                    viewModel = viewModel,
+                                    onDismissRequest = {},
+                                )
+                            }
+                        }
+                    }
+                }
+
+                val snapshot = awaitSnapshot()
+                assertTrue("https://auth.openai.com/codex/device" in snapshot, snapshot)
+                assertTrue("TUI-4321" in snapshot, snapshot)
+                assertTrue("Open link" in snapshot, snapshot)
+                assertTrue("Copy code" in snapshot, snapshot)
             }
         } finally {
             viewModel.close()

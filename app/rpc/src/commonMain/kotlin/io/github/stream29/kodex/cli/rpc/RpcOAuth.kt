@@ -3,6 +3,7 @@ package io.github.stream29.kodex.cli.rpc
 import io.github.stream29.kodex.cli.auth.KodexAuthLoginAttempt
 import io.github.stream29.kodex.rpc.contract.GlobalRpc
 import io.github.stream29.kodex.rpc.models.OAuthAuthorization
+import io.github.stream29.kodex.rpc.models.OAuthChallenge
 import io.github.stream29.kodex.rpc.models.OAuthLoginEvent
 import io.github.stream29.kodex.rpc.models.OAuthTarget
 import kotlinx.coroutines.CancellationException
@@ -67,7 +68,7 @@ internal suspend fun startRpcOAuth(
     }
     val cancelSent = AtomicBoolean(false)
     return object : KodexAuthLoginAttempt {
-        override val authorizationUrl: String = prepared.url
+        override val challenge: OAuthChallenge = prepared.challenge
         override suspend fun awaitCompletion() {
             try {
                 completion.await()

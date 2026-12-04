@@ -504,6 +504,7 @@ internal class ApplicationViewModelImpl(
 
     override suspend fun openLoginPopup(
         returnTo: ApplicationPopupState.Settings,
+        target: io.github.stream29.kodex.rpc.models.OpenAiOAuthTarget,
     ): ApplicationPopupState.Login =
         commandMutex.withLock {
             ensureOpen()
@@ -511,7 +512,7 @@ internal class ApplicationViewModelImpl(
                 "OpenAI Login can only return to the current Settings popup."
             }
             val created = ApplicationPopupState.Login(
-                viewModel = loginFactory.create(),
+                viewModel = loginFactory.create(target),
                 returnTo = returnTo,
             )
             mutablePopup.value = created

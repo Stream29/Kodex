@@ -1,3 +1,5 @@
+@file:OptIn(kotlin.js.ExperimentalWasmJsInterop::class)
+
 package io.github.stream29.kodex.app.ui.compose
 
 import androidx.compose.foundation.layout.*
@@ -26,6 +28,9 @@ import io.github.stream29.kodex.cli.settings.OpenAiLoginContent
 import io.github.stream29.kodex.cli.settings.SettingsContent
 import io.github.stream29.kodex.cli.settings.SettingsRootRenderer
 import io.github.stream29.kodex.cli.workingdirectory.WorkingDirectoryContent
+import io.github.stream29.kodex.rpc.models.OpenAiOAuthTarget
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlin.coroutines.resume
 
 @Composable
 internal fun rememberComposeApplicationPopupRenderer(
@@ -43,7 +48,7 @@ private class ComposeApplicationPopups(
     private val directory: DirectoryPickerRenderer,
 ) : ApplicationPopupRenderer {
     @Composable
-    override fun Settings(viewModel: SettingsViewModel, onClose: () -> Unit, onLogin: () -> Unit) {
+    override fun Settings(viewModel: SettingsViewModel, onClose: () -> Unit, onLogin: (OpenAiOAuthTarget) -> Unit) {
         SettingsContent(viewModel, settings, onClose, onLogin, LocalGraphicalHostCapabilities.current)
     }
     @Composable
@@ -63,7 +68,12 @@ private class ComposeApplicationPopups(
             }
             return
         }
-        OpenAiLoginContent(viewModel, onClose, { open.value(it) }) { title, dismiss, content ->
+        OpenAiLoginContent(
+            viewModel = viewModel,
+            onDismissRequest = onClose,
+            openBrowser = { open.value(it) },
+            copyText = { value -> copyWebLoginText(value) },
+        ) { title, dismiss, content ->
             ApplicationDialog(title, dismiss, content)
         }
     }
@@ -72,6 +82,22 @@ private class ComposeApplicationPopups(
         WorkingDirectoryContent(viewModel, directory, onClose, onSelected = onClose)
     }
 }
+
+private suspend fun copyWebLoginText(value: String): Boolean =
+    suspendCancellableCoroutine { continuation ->
+        copyWebClipboard(value) { ok -> if (continuation.isActive) continuation.resume(ok) }
+    }
+
+@JsFun(
+    """(value, done) => {
+        try {
+            if (navigator.clipboard && navigator.clipboard.writeText) {
+                navigator.clipboard.writeText(value).then(() => done(true), () => done(false));
+            } else { done(false); }
+        } catch (_) { done(false); }
+    }""",
+)
+private external fun copyWebClipboard(value: String, done: (Boolean) -> Unit)
 
 @Composable
 private fun ApplicationDialog(title: String, onClose: () -> Unit, content: @Composable () -> Unit) {

@@ -1,17 +1,18 @@
 package io.github.stream29.kodex.cli.auth
 
+import io.github.stream29.kodex.rpc.models.OAuthChallenge
 import kotlinx.coroutines.CancellationException
 
 /**
- * One frontend-local browser login attempt with a destination fixed at creation.
+ * One frontend-local login attempt with a destination fixed at creation.
  *
  * The OpenAI Login child receives this capability from its declared dependency.
  * Listener and backend protocol details remain in the dependency implementation;
  * no credentials or backend-owned objects are exposed to the child.
  */
 public interface KodexAuthLoginAttempt {
-    /** One-time browser authorization URL; never persist it or include it in diagnostics. */
-    public val authorizationUrl: String
+    /** Public interactive challenge; never persist it or include it in diagnostics. */
+    public val challenge: OAuthChallenge
 
     /**
      * Waits for authorization and credential commit, not merely browser launch.

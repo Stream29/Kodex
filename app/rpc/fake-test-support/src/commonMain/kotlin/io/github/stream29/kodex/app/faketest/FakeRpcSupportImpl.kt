@@ -33,6 +33,7 @@ import io.github.stream29.kodex.app.session.contract.PersistedSessionViewModelRe
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionCatalogEntry
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupPage
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupSummary
+import io.github.stream29.kodex.app.settings.contract.CloudOpenAiCredentialSummary
 import io.github.stream29.kodex.app.settings.contract.SettingsAccountUsageState
 import io.github.stream29.kodex.app.settings.contract.SettingsAuthenticationState
 import io.github.stream29.kodex.cli.app.KodexApplication
@@ -41,7 +42,6 @@ import io.github.stream29.kodex.cli.newsession.DefaultNewSessionViewModelFactory
 import io.github.stream29.kodex.cli.rpc.RpcGlobalSettings
 import io.github.stream29.kodex.cli.rpc.RpcServices
 import io.github.stream29.kodex.cli.rpc.RpcSessionViews
-import io.github.stream29.kodex.cli.settings.KodexAuthSource
 import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
 import io.github.stream29.kodex.cli.settings.SessionTitleSettings
 import io.github.stream29.kodex.env.protocol.ConnectionGeneration
@@ -153,7 +153,7 @@ import kotlin.time.Clock
 import kotlin.time.Instant
 
 public actual fun fakeDefaultBackendSettings(model: OpenAiModelId): BackendSettings = BackendSettings(
-    authSource = KodexAuthSource.Kodex,
+    activeCredentialId = null,
     shell = Shell(ShellType.Bash, Path("/bin/bash")),
     contextSources = AgentContextSourceSettings(),
     newSession = KodexNewSessionSettings(model = model),
@@ -228,6 +228,7 @@ public actual class FakeBackendServices internal constructor(
     private val backendSettings = MutableStateFlow(defaults)
     private val frontendSettings = MutableStateFlow(CliFrontendSettings())
     private val modelsFlow = MutableStateFlow(models)
+    private val credentialsFlow = MutableStateFlow<List<CloudOpenAiCredentialSummary>>(emptyList())
     private val authFlow = MutableStateFlow<SettingsAuthenticationState>(
         SettingsAuthenticationState.Unavailable(OpenAiAuthState.Unavailable.CredentialsNotFound),
     )
@@ -467,7 +468,11 @@ public actual class FakeBackendServices internal constructor(
         override suspend fun reportFrontendError(message: String?): FrontendErrorAdmission =
             FrontendErrorAdmission.Admitted
         override suspend fun cancelOAuthLogin(attemptId: Long) = Unit
-        override suspend fun removeAuthentication(source: KodexAuthSource) = Unit
+        override suspend fun removeAuthentication(credentialId: String) = Unit
+        override suspend fun listOpenAiCredentials(): List<CloudOpenAiCredentialSummary> = credentialsFlow.value
+        override fun getOpenAiCredentialsFlow(): Flow<List<CloudOpenAiCredentialSummary>> = credentialsFlow.asStateFlow()
+        override suspend fun renameOpenAiCredential(id: String, label: String): CloudOpenAiCredentialSummary =
+            error("FakeBackendServices does not support renaming credentials.")
         override suspend fun getMcpServers(): List<McpManagedServerState> = mcpFlow.value
         override fun getMcpServersFlow(): Flow<List<McpManagedServerState>> = mcpFlow.asStateFlow()
         override suspend fun reconnectMcpServer(serverName: String) = Unit

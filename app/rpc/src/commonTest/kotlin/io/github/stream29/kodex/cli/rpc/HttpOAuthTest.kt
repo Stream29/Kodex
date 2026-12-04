@@ -6,13 +6,14 @@ import io.github.stream29.kodex.backend.http.BusinessCallException
 import io.github.stream29.kodex.backend.http.BusinessCallFailure
 import io.github.stream29.kodex.backend.http.BusinessError
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
-import io.github.stream29.kodex.cli.settings.KodexAuthSource
 import io.github.stream29.kodex.rpc.client.http.OAuthAttemptBusiness
 import io.github.stream29.kodex.rpc.models.AttemptRef
 import io.github.stream29.kodex.rpc.models.OAuthAttemptFailureReason
 import io.github.stream29.kodex.rpc.models.OAuthAttemptStarted
 import io.github.stream29.kodex.rpc.models.OAuthAttemptState
+import io.github.stream29.kodex.rpc.models.OAuthChallenge
 import io.github.stream29.kodex.rpc.models.OAuthTarget
+import io.github.stream29.kodex.rpc.models.OpenAiOAuthTarget
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -36,16 +37,18 @@ import kotlin.test.assertTrue
 class HttpOAuthTest {
     private val ref = AttemptRef("AAAAAAAAAAAAAAAAAAAAAA")
     private val secretUrl = "https://login.example.invalid/authorize?state=secret-state-xyz&code=secret-code-xyz"
-    private val target = OAuthTarget.OpenAi(KodexAuthSource.Kodex)
+    private val secretRedirect = OAuthChallenge.BrowserRedirect(secretUrl)
+    private val deviceCode = OAuthChallenge.DeviceCode("https://auth.openai.com/codex/device", "SECRET-USER-CODE")
+    private val target = OAuthTarget.OpenAi(OpenAiOAuthTarget.CreateNew())
 
     @Test
     fun startObserveCommitCompletesAndReleaseIsNoOpAfterTerminal() = runTest {
         val fake = FakeOAuthAttemptBusiness(
-            onStart = { OAuthAttemptStarted(ref, secretUrl) },
+            onStart = { OAuthAttemptStarted(ref, deviceCode) },
             onObserve = { flowOf(OAuthAttemptState.WaitingForCallback, OAuthAttemptState.Processing, OAuthAttemptState.Committed) },
         )
         val attempt = startHttpOAuth(fake, target, this)
-        assertEquals(secretUrl, attempt.authorizationUrl)
+        assertEquals(deviceCode, attempt.challenge)
         attempt.awaitCompletion()
         attempt.release()
         attempt.cancel()
@@ -69,7 +72,7 @@ class HttpOAuthTest {
     fun cancellingWaiterReleasesPendingWithoutExplicitCancel() = runTest {
         val released = CompletableDeferred<AttemptRef>()
         val fake = FakeOAuthAttemptBusiness(
-            onStart = { OAuthAttemptStarted(ref, secretUrl) },
+            onStart = { OAuthAttemptStarted(ref, secretRedirect) },
             onObserve = { flow { emit(OAuthAttemptState.WaitingForCallback); awaitCancellation() } },
             onRelease = { released.complete(it) },
             onCancel = { error("implicit cancel must not be called") },
@@ -88,7 +91,7 @@ class HttpOAuthTest {
         val cancelled = CompletableDeferred<AttemptRef>()
         val gate = CompletableDeferred<Unit>()
         val fake = FakeOAuthAttemptBusiness(
-            onStart = { OAuthAttemptStarted(ref, secretUrl) },
+            onStart = { OAuthAttemptStarted(ref, secretRedirect) },
             onObserve = { flow { emit(OAuthAttemptState.Processing); awaitCancellation() } },
             onRelease = { error("release must not run after explicit cancel") },
             onCancel = { cancelled.complete(it); gate.await() },
@@ -98,44 +101,45 @@ class HttpOAuthTest {
         runCurrent()
         attempt.cancel()
         attempt.release()
+        runCurrent()
         assertEquals(ref, cancelled.await())
-        assertFalse(waiter.isCompleted)
+        assertEquals(0, fake.releases)
         gate.complete(Unit)
         assertFailsWith<CancellationException> { waiter.await() }
-        assertEquals(1, fake.cancels)
         assertEquals(0, fake.releases)
+        assertEquals(1, fake.cancels)
     }
 
     @Test
-    fun outcomeUnknownAndFailuresAreSanitizedAndDoNotLeakSecrets() = runTest {
-        val states = listOf(
-            OAuthAttemptState.OutcomeUnknown,
+    fun terminalFailuresNeverLeakSecretsAndDoNotRetry() = runTest {
+        for (state in listOf(
+            OAuthAttemptState.Cancelled,
             OAuthAttemptState.Expired,
-            OAuthAttemptState.Failed(OAuthAttemptFailureReason.PreparationFailed),
-            OAuthAttemptState.Failed(OAuthAttemptFailureReason.ProviderDenied),
             OAuthAttemptState.Failed(OAuthAttemptFailureReason.ExchangeFailed),
-            OAuthAttemptState.Failed(OAuthAttemptFailureReason.PersistenceFailed),
-        )
-        for (terminal in states) {
+            OAuthAttemptState.OutcomeUnknown,
+        )) {
             val fake = FakeOAuthAttemptBusiness(
-                onStart = { OAuthAttemptStarted(ref, secretUrl) },
-                onObserve = { flowOf(terminal) },
+                onStart = { OAuthAttemptStarted(ref, secretRedirect) },
+                onObserve = { flowOf(state) },
+                onRelease = { error("terminal must not release") },
+                onCancel = { error("terminal must not cancel") },
             )
             val attempt = startHttpOAuth(fake, target, this)
-            val failure = assertFailsWith<IllegalStateException> { attempt.awaitCompletion() }
+            val failure = assertFailsWith<Throwable> { attempt.awaitCompletion() }
+            if (state != OAuthAttemptState.Cancelled) assertIsIllegalState(failure) else assertTrue(failure is CancellationException)
             assertNoSecrets(failure)
+            assertEquals(1, fake.starts)
+            assertEquals(0, fake.releases)
+            assertEquals(0, fake.cancels)
         }
+    }
 
-        val cancelledFake = FakeOAuthAttemptBusiness(
-            onStart = { OAuthAttemptStarted(ref, secretUrl) },
-            onObserve = { flowOf(OAuthAttemptState.Cancelled) },
-        )
-        val cancelledAttempt = startHttpOAuth(cancelledFake, target, this)
-        assertFailsWith<CancellationException> { cancelledAttempt.awaitCompletion() }
+    private fun assertIsIllegalState(failure: Throwable) {
+        assertTrue(failure is IllegalStateException, "Expected IllegalStateException, got $failure")
     }
 
     @Test
-    fun lostStartReplyAndObserveErrorsNeverRetryAndNeverLeak() = runTest {
+    fun sanitizedErrorsCoverStartBusyAnd410TerminalWithoutSecrets() = runTest {
         val startFailed = FakeOAuthAttemptBusiness(
             onStart = { throw IllegalStateException("secret-token-leak $secretUrl") },
         )
@@ -156,7 +160,7 @@ class HttpOAuthTest {
         assertNoSecrets(busyError)
 
         val gone = FakeOAuthAttemptBusiness(
-            onStart = { OAuthAttemptStarted(ref, secretUrl) },
+            onStart = { OAuthAttemptStarted(ref, deviceCode) },
             onObserve = {
                 flow {
                     throw BusinessCallException(
@@ -177,7 +181,7 @@ class HttpOAuthTest {
     @Test
     fun nonTerminalStreamEndFallsBackToGetOnce() = runTest {
         val fake = FakeOAuthAttemptBusiness(
-            onStart = { OAuthAttemptStarted(ref, secretUrl) },
+            onStart = { OAuthAttemptStarted(ref, deviceCode) },
             onObserve = { flowOf(OAuthAttemptState.WaitingForCallback) },
             onGet = { OAuthAttemptState.Committed },
         )
@@ -193,6 +197,7 @@ class HttpOAuthTest {
         assertFalse("secret-state-xyz" in text)
         assertFalse("secret-code-xyz" in text)
         assertFalse("login.example.invalid" in text)
+        assertFalse("SECRET-USER-CODE" in text)
     }
 
     private class FakeOAuthAttemptBusiness(

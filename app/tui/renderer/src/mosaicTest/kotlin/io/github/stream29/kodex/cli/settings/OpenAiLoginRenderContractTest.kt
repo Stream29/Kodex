@@ -23,7 +23,7 @@ import kotlin.test.assertTrue
 
 val openAiLoginRenderContractTest by testSuite {
     val renderCases = listOf(
-        RenderCase("ready", OpenAiLoginState.Ready, "Open browser", "[Cancel]"),
+        RenderCase("ready", OpenAiLoginState.Ready, "Start sign-in", "[Cancel]"),
         RenderCase("preparing", OpenAiLoginState.Preparing, "Preparing secure sign-in", "[Cancel]"),
         RenderCase("waiting", OpenAiLoginState.WaitingForAuthorization(7), "Waiting for browser sign-in", "[Cancel]"),
         RenderCase("browser failure", OpenAiLoginState.BrowserOpenFailed(7), "Retry browser", "[Cancel]"),

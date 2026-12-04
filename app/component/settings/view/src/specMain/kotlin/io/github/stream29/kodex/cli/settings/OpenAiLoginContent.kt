@@ -13,5 +13,6 @@ public expect fun OpenAiLoginContent(
     viewModel: OpenAiLoginViewModel,
     onDismissRequest: () -> Unit,
     openBrowser: suspend (String) -> Boolean,
+    copyText: (suspend (String) -> Boolean)? = null,
     frame: @Composable (title: String, onDismiss: () -> Unit, content: @Composable () -> Unit) -> Unit,
 ): Unit

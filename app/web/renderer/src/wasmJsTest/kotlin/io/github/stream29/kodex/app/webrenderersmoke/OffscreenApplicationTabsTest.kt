@@ -206,7 +206,10 @@ internal open class NavigationApplication(tabs: List<AgentTabViewModel>) : Appli
     override suspend fun openRenameSessionPopup(target: PersistedSessionViewModel): ApplicationPopupState.RenameSession = unused()
     override suspend fun openDeleteSessionPopup(rootAgentId: AgentId): ApplicationPopupState.DeleteSession = unused()
     override suspend fun openDeleteSessionPopup(target: PersistedSessionViewModel): ApplicationPopupState.DeleteSession? = unused()
-    override suspend fun openLoginPopup(returnTo: ApplicationPopupState.Settings): ApplicationPopupState.Login = unused()
+    override suspend fun openLoginPopup(
+        returnTo: ApplicationPopupState.Settings,
+        target: io.github.stream29.kodex.rpc.models.OpenAiOAuthTarget,
+    ): ApplicationPopupState.Login = unused()
     override suspend fun openWorkingDirectoryPopup(target: AgentSettingsViewModel): ApplicationPopupState.WorkingDirectory = unused()
     override fun dismissPopup(expected: ApplicationPopupState.Open): Boolean = unused()
     override suspend fun shutdown(): Unit = unused()

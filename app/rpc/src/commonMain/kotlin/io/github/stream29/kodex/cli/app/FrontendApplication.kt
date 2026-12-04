@@ -237,11 +237,10 @@ private fun legacyFrontendServices(connection: FrontendRpcConnection): FrontendA
                 editSettings = { RpcGlobalEditor(settings, services.global, frontendScope, cwd, boundGlobalRpc) },
                 editAccess = { createAccessSettingsViewModel(RpcAccessSettingsDataSource(boundGlobalRpc), frontendScope, accessBackendUrl) },
             ),
-            login = OpenAiLoginViewModelFactory {
-                val target = OAuthTarget.OpenAi(settings.settings.value.authSource)
+            login = OpenAiLoginViewModelFactory { target ->
                 createOpenAiLoginViewModel(
                     dependencies = OpenAiLoginDependencies {
-                        startRpcOAuth(boundGlobalRpc(), target, frontendScope)
+                        startRpcOAuth(boundGlobalRpc(), OAuthTarget.OpenAi(target), frontendScope)
                     },
                     ownerScope = frontendScope,
                 )

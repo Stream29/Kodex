@@ -25,6 +25,16 @@ public interface SettingsRenderer {
     @Composable
     public fun Entry(label: String, enabled: Boolean, onClick: () -> Unit): Unit
 
+    /** Structured selectable row with primary label, optional supporting line, and optional trailing metadata. */
+    @Composable
+    public fun Entry(
+        label: String,
+        supportingText: String?,
+        trailingText: String?,
+        enabled: Boolean,
+        onClick: () -> Unit,
+    ): Unit
+
     @Composable
     public fun Action(
         label: String,

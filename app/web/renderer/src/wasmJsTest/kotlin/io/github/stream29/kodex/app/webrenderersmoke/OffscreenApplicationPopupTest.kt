@@ -7,6 +7,7 @@ import io.github.stream29.kodex.app.mcpsettings.McpSettingsDialog
 import io.github.stream29.kodex.app.settings.contract.*
 import io.github.stream29.kodex.app.ui.compose.rememberComposeApplicationPopupRenderer
 import io.github.stream29.kodex.cli.app.*
+import io.github.stream29.kodex.rpc.models.OpenAiOAuthTarget
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.delay
@@ -41,7 +42,7 @@ val offscreenApplicationPopupTest by testSuite {
                 val token = (fixture.global.mcpSettings.state.value.dialog as McpSettingsDialog.Details).token
                 fixture.global.mcpSettings.login(token)
                 scene.settle { opens == 1 }
-                fixture.global.intents.send(GlobalSettingsEffect.OpenLogin)
+                fixture.global.intents.send(GlobalSettingsEffect.OpenLogin())
                 scene.settle { scene.hasText("Sign in to OpenAI") }
                 assertSame(settings, app.openedFrom.single())
                 assertSame(settings, assertIs<ApplicationPopupState.Login>(app.popup.value).returnTo)
@@ -78,7 +79,7 @@ val offscreenApplicationPopupTest by testSuite {
         val second = ApplicationPopupState.Settings(null, fixture.root)
         val app = PopupApplication(first)
         val closes = mutableListOf<() -> Unit>()
-        val logins = mutableListOf<() -> Unit>()
+        val logins = mutableListOf<(OpenAiOAuthTarget) -> Unit>()
         val seen = mutableListOf<ApplicationPopupState>()
         val failures = mutableListOf<Throwable>()
         val scene = OffscreenScene.create {
@@ -86,7 +87,7 @@ val offscreenApplicationPopupTest by testSuite {
             val graphical = rememberComposeApplicationPopupRenderer { false }
             val renderer = object : ApplicationPopupRenderer by graphical {
                 @Composable
-                override fun Settings(viewModel: SettingsViewModel, onClose: () -> Unit, onLogin: () -> Unit) {
+                override fun Settings(viewModel: SettingsViewModel, onClose: () -> Unit, onLogin: (OpenAiOAuthTarget) -> Unit) {
                     if (seen.none { it === popup }) { seen += popup; closes += onClose; logins += onLogin }
                     graphical.Settings(viewModel, onClose, onLogin)
                 }
@@ -100,22 +101,22 @@ val offscreenApplicationPopupTest by testSuite {
             closes.first()()
             assertSame(first, app.dismissed.single())
             assertSame(second, app.popup.value)
-            logins.first()()
+            logins.first()(OpenAiOAuthTarget.CreateNew())
             scene.settle { failures.size == 1 }
             assertSame(second, app.popup.value)
             app.openingFailure = CancellationException("wait cancelled")
-            logins.last()()
+            logins.last()(OpenAiOAuthTarget.CreateNew())
             scene.settle { app.openedFrom.size == 2 }
             scene.advance()
             assertEquals(1, failures.size)
             val failure = IllegalStateException("explicit login opening failure")
             app.openingFailure = failure
-            logins.last()()
+            logins.last()(OpenAiOAuthTarget.CreateNew())
             scene.settle { failures.size == 2 }
             assertSame(failure, failures.last())
             assertSame(second, app.popup.value)
             app.openingFailure = null
-            logins.last()()
+            logins.last()(OpenAiOAuthTarget.CreateNew())
             scene.settle { scene.hasText("Sign in to OpenAI") }
             assertSame(second, app.openedFrom.last())
             scene.frame()
@@ -131,7 +132,10 @@ private class PopupApplication(initial: ApplicationPopupState) : ApplicationView
     val dismissed = mutableListOf<ApplicationPopupState.Open>()
     val logins = mutableListOf<LoginRenderChild>()
     var openingFailure: Throwable? = null
-    override suspend fun openLoginPopup(returnTo: ApplicationPopupState.Settings): ApplicationPopupState.Login {
+    override suspend fun openLoginPopup(
+        returnTo: ApplicationPopupState.Settings,
+        target: OpenAiOAuthTarget,
+    ): ApplicationPopupState.Login {
         openedFrom += returnTo
         openingFailure?.let { throw it }
         check(popup.value === returnTo) { "Settings opening is no longer current" }

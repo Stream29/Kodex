@@ -510,10 +510,10 @@ val offscreenSettingsRootTest by testSuite {
             scene.settle { scene.hasText("Context source path editing is unavailable in this host.") }
             assertFalse(scene.hasText("Add source"))
             scene.selectSettingsPage(SettingsPage.OpenAi)
-            scene.settle { scene.hasText("Sign in again") }
-            scene.click("Sign in again")
+            scene.settle { scene.hasText("Add credential") }
+            scene.click("Add credential")
             scene.frame()
-            assertEquals(0, fixture.global.authPorts.logins)
+            assertTrue(fixture.global.authPorts.loginTargets.isEmpty())
             assertEquals(0, logins)
             assertTrue(scene.hasText("Provider sign-in is unavailable in this host. Sign in using the Native client."))
             scene.selectSettingsPage(SettingsPage.Hooks)
@@ -709,7 +709,7 @@ val offscreenSettingsRootTest by testSuite {
             scene.settle { opens == 1 }
             latest.value = true
             scene.settle { scene.hasText("Input") }
-            fixture.global.intents.send(GlobalSettingsEffect.OpenLogin)
+            fixture.global.intents.send(GlobalSettingsEffect.OpenLogin())
             scene.settle { scene.hasText("Login host") }
             assertEquals(0, oldCalls)
             assertEquals(1, currentCalls)

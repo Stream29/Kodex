@@ -224,7 +224,7 @@ val rpcSettingsTest by testSuite(compartment = { TestCompartment.RealTime }) {
                 assertTrue(global.models.value.isNotEmpty())
             } finally { global.close(); global.join() }
             assertFailsWith<CancellationException> {
-                global.settings.editField(global.settings.value.authSource, { it.authSource }, { it }, global::ensureActive)
+                global.settings.editField(global.settings.value.activeCredentialId, { it.activeCredentialId }, { it }, global::ensureActive)
             }
         }
     }

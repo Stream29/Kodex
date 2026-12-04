@@ -4,7 +4,6 @@ import androidx.compose.runtime.Composable
 import io.github.stream29.kodex.app.authenticationsettings.AuthenticationSettingsState
 import io.github.stream29.kodex.app.authenticationsettings.AuthenticationSettingsViewModel
 import io.github.stream29.kodex.app.ui.SettingsRenderer
-import io.github.stream29.kodex.cli.settings.KodexAuthSource
 
 /** Panel only; the host places confirmation overlays outside its scrolling content. */
 @Composable
@@ -14,18 +13,22 @@ public expect fun AuthenticationSettingsPage(
     loginAvailable: Boolean = true,
 ): Unit
 
-/** Source menu geometry belongs to the host, not the authentication child or shared content. */
+/** Multi-credential management body with optional active selector geometry supplied by [activeSelector]. */
 @Composable
 public expect fun AuthenticationSettingsBody(
     state: AuthenticationSettingsState,
-    onOpenLogin: () -> Unit,
-    onRequestLogout: () -> Unit,
+    renderer: SettingsRenderer,
+    onAddCredential: (label: String?) -> Unit,
+    onRelogin: (credentialId: String) -> Unit,
+    onRenameCredential: (id: String, label: String) -> Unit,
+    onSelectCredential: (credentialId: String) -> Unit,
+    onRequestDelete: (credentialId: String, label: String) -> Unit,
     onDismissFailure: () -> Unit,
     loginAvailable: Boolean = true,
-    sourceSelector: @Composable (enabled: Boolean) -> Unit,
+    activeSelector: @Composable (enabled: Boolean) -> Unit,
 ): Unit
 
-/** Captures the exact confirmation object; live source wording does not retarget an admitted remove. */
+/** Captures the exact confirmation object; delayed callbacks never retarget a deletion. */
 @Composable
 public expect fun AuthenticationLogoutHost(
     viewModel: AuthenticationSettingsViewModel,
@@ -35,7 +38,7 @@ public expect fun AuthenticationLogoutHost(
 /** Confirmation body; its host renders the heading and modal geometry. */
 @Composable
 public expect fun AuthenticationLogoutContent(
-    source: KodexAuthSource,
+    label: String,
     onDismiss: () -> Unit,
     onConfirm: () -> Unit,
 ): Unit

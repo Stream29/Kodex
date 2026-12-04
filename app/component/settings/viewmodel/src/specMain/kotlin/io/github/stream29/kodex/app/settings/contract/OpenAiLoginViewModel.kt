@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.app.settings.contract
 
+import io.github.stream29.kodex.rpc.models.OpenAiOAuthTarget
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
 
@@ -31,6 +32,25 @@ public sealed interface OpenAiLoginState {
         init {
             require(attemptId > 0) { "An OpenAI login attempt id must be positive." }
         }
+    }
+
+    /**
+     * A Device Code Flow attempt is waiting for user confirmation with [verificationUrl] and [userCode].
+     * @throws IllegalArgumentException if attemptId is not positive or URL/code is blank.
+     */
+    public data class WaitingForDeviceCode(
+        public val attemptId: Long,
+        public val verificationUrl: String,
+        public val userCode: String,
+    ) : OpenAiLoginState {
+        init {
+            require(attemptId > 0) { "An OpenAI login attempt id must be positive." }
+            require(verificationUrl.isNotBlank()) { "A device code verification URL must not be blank." }
+            require(userCode.isNotBlank()) { "A device user code must not be blank." }
+        }
+
+        override fun toString(): String =
+            "WaitingForDeviceCode(attemptId=$attemptId, verificationUrl=$verificationUrl, userCode=<redacted>)"
     }
 
     /**
@@ -171,5 +191,8 @@ public interface OpenAiLoginViewModel : AutoCloseable {
  * must not initiate login until the returned child's start command.
  */
 public fun interface OpenAiLoginViewModelFactory {
-    public fun create(): OpenAiLoginViewModel
+    public fun create(target: OpenAiOAuthTarget): OpenAiLoginViewModel
 }
+
+public fun OpenAiLoginViewModelFactory.create(): OpenAiLoginViewModel =
+    create(OpenAiOAuthTarget.CreateNew())

@@ -8,10 +8,11 @@ import io.github.stream29.kodex.app.sessionrename.contract.SessionRenameViewMode
 import io.github.stream29.kodex.app.settings.contract.OpenAiLoginViewModel
 import io.github.stream29.kodex.app.settings.contract.SettingsViewModel
 import io.github.stream29.kodex.app.workingdirectory.contract.WorkingDirectoryViewModel
+import io.github.stream29.kodex.rpc.models.OpenAiOAuthTarget
 
 /** Component mounting and modal geometry only; exact open-handle wiring belongs to common content. */
 public interface ApplicationPopupRenderer {
-    @Composable public fun Settings(viewModel: SettingsViewModel, onClose: () -> Unit, onLogin: () -> Unit)
+    @Composable public fun Settings(viewModel: SettingsViewModel, onClose: () -> Unit, onLogin: (OpenAiOAuthTarget) -> Unit)
     @Composable public fun Rename(viewModel: SessionRenameViewModel, onClose: () -> Unit)
     @Composable public fun Delete(viewModel: SessionDeleteViewModel, onClose: () -> Unit)
     @Composable public fun Login(viewModel: OpenAiLoginViewModel, onClose: () -> Unit)

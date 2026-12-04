@@ -33,14 +33,13 @@ public actual fun McpSettingsContent(
         if (servers.isEmpty()) UiText("None configured", UiTextRole.Supporting)
         servers.forEach { server ->
             key(server.serverName) {
-                val summary = buildString {
-                    append("${server.serverName} · ${server.status.settingsLabel()}")
-                    server.description.lineSequence().firstOrNull { it.isNotBlank() }?.let {
-                        append(" · ")
-                        append(it.trim())
-                    }
-                }
-                renderer.Entry(summary, enabled = true) {
+                val description = server.description.lineSequence().firstOrNull { it.isNotBlank() }?.trim()
+                renderer.Entry(
+                    label = server.serverName,
+                    supportingText = description,
+                    trailingText = server.status.settingsLabel(),
+                    enabled = true,
+                ) {
                     onOpenDetails(server)
                 }
             }

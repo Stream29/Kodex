@@ -10,6 +10,7 @@ import io.github.stream29.kodex.rpc.models.AttemptRef
 import io.github.stream29.kodex.rpc.models.OAuthAttemptFailureReason
 import io.github.stream29.kodex.rpc.models.OAuthAttemptStarted
 import io.github.stream29.kodex.rpc.models.OAuthAttemptState
+import io.github.stream29.kodex.rpc.models.OAuthChallenge
 import io.github.stream29.kodex.rpc.models.OAuthTarget
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -104,7 +105,7 @@ private suspend fun startHttpOAuth(
     }
 
     return object : KodexAuthLoginAttempt {
-        override val authorizationUrl: String = started.url
+        override val challenge: OAuthChallenge = started.challenge
 
         override suspend fun awaitCompletion() {
             settledTerminal.load()?.let { terminal ->

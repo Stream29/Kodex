@@ -135,7 +135,7 @@ val settingsViewModelTest by testSuite {
                 assertIs<io.github.stream29.kodex.app.contextsourcesettings.ContextSourceSettingsDialog.Hidden>(
                     sources.state.value.dialog,
                 )
-                authentication.requestLogout()
+                authentication.requestLogout("cred-1", "Primary")
                 assertNotNull(authentication.state.value.confirmation)
                 reset.show()
                 vm.selectPage(SettingsPage.OpenAi) // same page is not re-entry.

@@ -178,15 +178,16 @@ private class DefaultMcpSettingsViewModel(
                     return@launch
                 }
                 if (!active) return@launch
+                val redirectUrl = attempt.authorizationUrl
                 effectChannel.send(McpSettingsEffect.OpenAuthorizationUrl(
-                    name, attempt.authorizationUrl,
+                    name, redirectUrl,
                     // Host effect disposal/failure is release, not an explicit user cancel.
                     cancel = { login.work.cancel() },
                     isActive = { active && logins[name] === login && login.work.isActive },
                     onLaunchFailed = {
                         if (active && logins[name] === login && login.work.isActive) {
                             login.manual = McpManualAuthorization(
-                                name, attempt.authorizationUrl,
+                                name, redirectUrl,
                                 isActive = { active && logins[name] === login && login.work.isActive },
                                 cancel = {
                                     if (active && logins[name] === login && login.work.isActive) {

@@ -9,13 +9,16 @@ import io.github.stream29.kodex.app.hooksettings.HookSettingsViewModel
 import io.github.stream29.kodex.app.mcpsettings.McpSettingsViewModel
 import io.github.stream29.kodex.app.sessiontitlesettings.SessionTitleSettingsViewModel
 import io.github.stream29.kodex.app.usagereset.contract.UsageResetViewModel
+import io.github.stream29.kodex.rpc.models.OpenAiOAuthTarget
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
 
-/** Host overlay intent, not an OAuth URL or a source-bound authentication command. */
+/** Host overlay intent, not an OAuth URL or credential secret. */
 public sealed interface GlobalSettingsEffect {
-    /** The host creates the existing Login child and captures its source at creation time. */
-    public data object OpenLogin : GlobalSettingsEffect
+    /** The host creates the Login child for [target]. */
+    public data class OpenLogin(
+        public val target: OpenAiOAuthTarget = OpenAiOAuthTarget.CreateNew(),
+    ) : GlobalSettingsEffect
 }
 
 /**

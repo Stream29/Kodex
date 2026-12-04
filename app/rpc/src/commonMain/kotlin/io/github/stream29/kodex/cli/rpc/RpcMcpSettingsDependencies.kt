@@ -5,6 +5,7 @@ import io.github.stream29.kodex.app.settings.contract.McpServerSettingsState
 import io.github.stream29.kodex.app.settings.contract.SettingsWriteAdmission
 import io.github.stream29.kodex.cli.auth.KodexAuthLoginAttempt
 import io.github.stream29.kodex.mcp.contract.*
+import io.github.stream29.kodex.rpc.models.OAuthChallenge
 import io.github.stream29.kodex.rpc.models.OAuthTarget
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.StateFlow
@@ -68,9 +69,11 @@ internal class RpcMcpSettingsDependencies(
             ?: return null
         if (configuration.oauth == null) return null
         val attempt = startAttempt(OAuthTarget.Mcp(serverName), interactionScope)
+        val browserRedirect = attempt.challenge as? OAuthChallenge.BrowserRedirect
+            ?: error("Expected BrowserRedirect challenge for MCP OAuth server '$serverName', got ${attempt.challenge}")
         return object : McpSettingsLogin {
             override val serverName: String = serverName
-            override val authorizationUrl: String = attempt.authorizationUrl
+            override val authorizationUrl: String = browserRedirect.url
             override suspend fun awaitCompletion() { attempt.awaitCompletion() }
             override fun release() { attempt.release() }
             override fun cancel() { attempt.cancel() }

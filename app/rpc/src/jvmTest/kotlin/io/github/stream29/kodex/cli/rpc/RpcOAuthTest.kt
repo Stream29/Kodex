@@ -2,31 +2,24 @@ package io.github.stream29.kodex.cli.rpc
 
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
-import io.github.stream29.kodex.app.settings.createOpenAiLoginViewModel
-import io.github.stream29.kodex.app.settings.contract.OpenAiLoginEffect
+import io.github.stream29.kodex.app.settings.contract.OpenAiLoginState
 import io.github.stream29.kodex.app.settings.contract.SettingsAuthenticationState
-import io.github.stream29.kodex.cli.settings.KodexAuthSource
+import io.github.stream29.kodex.app.settings.createOpenAiLoginViewModel
 import io.github.stream29.kodex.openai.*
 import io.github.stream29.kodex.openai.client.contract.OpenAiLoginClient
 import io.github.stream29.kodex.rpc.contract.GlobalRpc
 import io.github.stream29.kodex.rpc.local.ActiveRpcPeer
 import io.github.stream29.kodex.rpc.local.ManagedFrontendRpcConnection
 import io.github.stream29.kodex.rpc.models.OAuthAuthorization
+import io.github.stream29.kodex.rpc.models.OAuthChallenge
 import io.github.stream29.kodex.rpc.models.OAuthLoginEvent
 import io.github.stream29.kodex.rpc.models.OAuthTarget
-import io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSystem
-import io.ktor.client.HttpClient
-import io.ktor.client.engine.cio.CIO
-import io.ktor.client.request.get
-import io.ktor.http.HttpStatusCode
-import io.ktor.http.URLBuilder
-import io.ktor.http.Url
+import io.github.stream29.kodex.rpc.models.OpenAiOAuthTarget
 import kotlinx.coroutines.*
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.onCompletion
-import kotlinx.io.files.Path
 import kotlinx.rpc.RpcCall
 import kotlinx.rpc.RpcClient
 import kotlin.test.*
@@ -45,7 +38,7 @@ val rpcOAuthTest by testSuite(compartment = { TestCompartment.RealTime }) {
                 override suspend fun cancelOAuthLogin(attemptId: Long): Unit = error("not an explicit cancel")
             }
             val attempt = startRpcOAuth(rpc, Target, this)
-            assertEquals(Prepared.url, attempt.authorizationUrl)
+            assertEquals(Prepared.challenge, attempt.challenge)
             attempt.awaitCompletion()
             assertEquals(1, collections)
         }
@@ -184,17 +177,16 @@ val rpcOAuthTest by testSuite(compartment = { TestCompartment.RealTime }) {
         }
     }
 
-    for (source in KodexAuthSource.entries) {
-        test("closing frontend after actual callback preserves backend commit for $source") {
-            acceptedFrontendLifetime(source, explicitCancel = false)
-        }
+    test("closing frontend after accepted device code authorization preserves backend commit without selecting") {
+        acceptedFrontendLifetime(explicitCancel = false)
     }
-    test("explicit frontend cancel still cancels an accepted exchange") {
-        acceptedFrontendLifetime(KodexAuthSource.Kodex, explicitCancel = true)
+
+    test("explicit frontend cancel stops device code exchange cleanly") {
+        acceptedFrontendLifetime(explicitCancel = true)
     }
 }
 
-private suspend fun acceptedFrontendLifetime(source: KodexAuthSource, explicitCancel: Boolean) {
+private suspend fun acceptedFrontendLifetime(explicitCancel: Boolean) {
     val login = GatedBackendLogin()
     frontend(login = login) {
         val released = CompletableDeferred<Unit>()
@@ -204,36 +196,32 @@ private suspend fun acceptedFrontendLifetime(source: KodexAuthSource, explicitCa
         }
         val vm = createOpenAiLoginViewModel(
             dependencies = io.github.stream29.kodex.app.settings.contract.OpenAiLoginDependencies {
-                startRpcOAuth(rpc, OAuthTarget.OpenAi(source), this)
+                startRpcOAuth(rpc, OAuthTarget.OpenAi(OpenAiOAuthTarget.CreateNew("work")), this)
             },
             ownerScope = this,
         )
-        val path = if (source == KodexAuthSource.Codex) Path(home, "codex", "auth.json") else Path(home, "auth.yml")
         try {
             vm.start()
-            val effect = assertIs<OpenAiLoginEffect.OpenExternalUrl>(vm.effects.first())
-            val url = Url(effect.url)
-            val callback = URLBuilder(requireNotNull(url.parameters["redirect_uri"])).apply {
-                parameters.append("state", requireNotNull(url.parameters["state"]))
-                parameters.append("code", "fixture-code")
-            }.buildString()
-            HttpClient(CIO).use { client -> assertEquals(HttpStatusCode.OK, client.get(callback).status) }
+            val waiting = vm.state.first { it is OpenAiLoginState.WaitingForDeviceCode }
+            assertIs<OpenAiLoginState.WaitingForDeviceCode>(waiting)
+            assertEquals("https://auth.openai.com/codex/device", waiting.verificationUrl)
+            assertEquals("DEV-CODE-99", waiting.userCode)
             login.entered.await()
-            assertNull(SystemCoroutineFileSystem.metadataOrNull(path))
+            assertTrue(services.global.listOpenAiCredentials().isEmpty())
             if (explicitCancel) vm.cancel() else vm.close()
             released.await()
             if (explicitCancel) {
                 login.cancelled.await()
-                assertNull(SystemCoroutineFileSystem.metadataOrNull(path))
+                assertTrue(services.global.listOpenAiCredentials().isEmpty())
             } else {
                 assertFalse(login.cancelled.isCompleted)
                 login.proceed.complete(Unit)
-                val selected = services.global.getSettings()
-                if (selected.authSource != source) {
-                    assertTrue(services.global.compareAndSetSettings(selected, selected.copy(authSource = source)))
-                }
+                val created = services.global.getOpenAiCredentialsFlow().first { it.isNotEmpty() }.single()
+                assertEquals("work", created.label)
+                assertNull(services.global.getSettings().activeCredentialId)
+                val current = services.global.getSettings()
+                assertTrue(services.global.compareAndSetSettings(current, current.copy(activeCredentialId = created.id)))
                 services.global.getAuthenticationFlow().first { it is SettingsAuthenticationState.Authenticated }
-                assertNotNull(SystemCoroutineFileSystem.metadataOrNull(path))
             }
             assertEquals(1, login.exchanges)
         } finally {
@@ -243,28 +231,55 @@ private suspend fun acceptedFrontendLifetime(source: KodexAuthSource, explicitCa
     }
 }
 
-private val Prepared = OAuthAuthorization(9, "https://login.example.invalid/authorize?state=fixture")
-private val Target = OAuthTarget.OpenAi(KodexAuthSource.Kodex)
+private val Prepared = OAuthAuthorization(
+    9,
+    OAuthChallenge.DeviceCode("https://auth.openai.com/codex/device", "DEV-CODE-99"),
+)
+private val Target = OAuthTarget.OpenAi(OpenAiOAuthTarget.CreateNew())
 
 private class GatedBackendLogin : OpenAiLoginClient {
     val entered = CompletableDeferred<Unit>()
     val proceed = CompletableDeferred<Unit>()
     val cancelled = CompletableDeferred<Unit>()
     var exchanges = 0
+
     override fun authorizationUrl(request: OpenAiLoginAuthorization): String =
-        URLBuilder("https://login.example.invalid/authorize").apply {
-            parameters.append("state", request.state)
-            parameters.append("redirect_uri", request.redirectUri)
-        }.buildString()
+        error("OpenAI uses Device Code Flow.")
+
+    override suspend fun requestDeviceCode(): OpenAiLoginResult<OpenAiDeviceCodeChallenge> =
+        OpenAiResult.Success(
+            OpenAiDeviceCodeChallenge(
+                deviceAuthId = "dev-auth-1",
+                userCode = "DEV-CODE-99",
+                verificationUrl = "https://auth.openai.com/codex/device",
+                callbackRedirectUri = "https://auth.openai.com/deviceauth/callback",
+                intervalSeconds = 1L,
+            ),
+        )
+
+    override suspend fun pollDeviceCodeAuthorization(
+        challenge: OpenAiDeviceCodeChallenge,
+    ): OpenAiLoginResult<OpenAiDeviceCodePoll> =
+        OpenAiResult.Success(
+            OpenAiDeviceCodePoll.Authorized(
+                OpenAiDeviceCodeAuthorization("auth-code", "chal", "verif"),
+            ),
+        )
+
     override suspend fun exchangeAuthorizationCode(
         request: OpenAiAuthorizationCodeExchange,
     ): OpenAiLoginResult<OpenAiSubscriptionTokens> {
         exchanges++
         entered.complete(Unit)
-        try { proceed.await() }
-        catch (failure: CancellationException) { cancelled.complete(Unit); throw failure }
+        try {
+            proceed.await()
+        } catch (failure: CancellationException) {
+            cancelled.complete(Unit)
+            throw failure
+        }
         return OpenAiResult.Success(OpenAiSubscriptionTokens("fake-id", "fake-access", "fake-refresh", "fake-account"))
     }
+
     override suspend fun refreshSubscriptionTokens(
         refreshToken: String,
     ): OpenAiLoginResult<OpenAiSubscriptionTokenRefresh> = error("Fresh fixture credentials must not refresh.")

@@ -13,6 +13,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettin
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionCatalogEntry
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupPage
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupSummary
+import io.github.stream29.kodex.app.settings.contract.CloudOpenAiCredentialSummary
 import io.github.stream29.kodex.app.settings.contract.SettingsAccountUsageState
 import io.github.stream29.kodex.app.settings.contract.SettingsAuthenticationState
 import io.github.stream29.kodex.backend.http.BusinessCallException
@@ -21,7 +22,6 @@ import io.github.stream29.kodex.backend.http.BusinessEffect
 import io.github.stream29.kodex.backend.http.BusinessError
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.cli.rpc.RpcServices
-import io.github.stream29.kodex.cli.settings.KodexAuthSource
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.mcp.contract.McpCatalogTool
@@ -104,7 +104,11 @@ private fun GlobalRpc.asGlobalBusiness(): GlobalBusiness {
         override suspend fun cancelOAuthAttempt(ref: AttemptRef): Unit =
             error("OAuth attempts are not supported by legacy RpcServices test adapter.")
         override suspend fun reportFrontendError(message: String?): FrontendErrorAdmission = mapLegacy { rpc.reportFrontendError(message) }
-        override suspend fun removeAuthentication(source: KodexAuthSource): Unit = mapLegacy { rpc.removeAuthentication(source) }
+        override suspend fun removeAuthentication(credentialId: String): Unit = mapLegacy { rpc.removeAuthentication(credentialId) }
+        override suspend fun listOpenAiCredentials(): List<CloudOpenAiCredentialSummary> = mapLegacy { rpc.listOpenAiCredentials() }
+        override fun getOpenAiCredentialsFlow(): Flow<List<CloudOpenAiCredentialSummary>> = rpc.getOpenAiCredentialsFlow().mapLegacyFlow()
+        override suspend fun renameOpenAiCredential(id: String, label: String): CloudOpenAiCredentialSummary =
+            mapLegacy { rpc.renameOpenAiCredential(id, label) }
         override suspend fun getMcpServers(): List<McpManagedServerState> = mapLegacy { rpc.getMcpServers() }
         override fun getMcpServersFlow(): Flow<List<McpManagedServerState>> = rpc.getMcpServersFlow().mapLegacyFlow()
         override suspend fun setMcpServerEnabled(serverName: String, enabled: Boolean): McpManagedServerState =
