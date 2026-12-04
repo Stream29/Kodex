@@ -2,14 +2,10 @@ package io.github.stream29.kodex.cli.app
 
 import io.github.stream29.kodex.backend.BackendBusinessProtocol
 import io.github.stream29.kodex.env.protocol.HttpUpgradeRejection
-import io.github.stream29.kodex.env.protocol.classifyHttpUpgradeFailure
 import io.github.stream29.kodex.env.protocol.classifyHttpUpgradeStatus
 import io.github.stream29.kodex.env.protocol.parseNormalizedBackendEndpoint
 import io.ktor.client.HttpClient
 import io.ktor.client.plugins.HttpTimeout
-import io.ktor.client.plugins.ResponseException
-import io.ktor.client.plugins.websocket.WebSockets as ClientWebSockets
-import io.ktor.client.plugins.websocket.webSocketSession
 import io.ktor.client.request.header as clientHeader
 import io.ktor.client.request.request as clientRequest
 import io.ktor.client.statement.bodyAsText
@@ -19,9 +15,7 @@ import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpMethod
 import io.ktor.http.HttpStatusCode
 import io.ktor.server.application.ApplicationCall
-import io.ktor.server.application.ApplicationCallPipeline
 import io.ktor.server.application.call
-import io.ktor.server.application.install
 import io.ktor.server.cio.CIO
 import io.ktor.server.engine.embeddedServer
 import io.ktor.server.request.path
@@ -32,50 +26,31 @@ import io.ktor.server.response.respondText
 import io.ktor.server.routing.RoutingHandler
 import io.ktor.server.routing.get
 import io.ktor.server.routing.post
+import io.ktor.server.routing.route
 import io.ktor.server.routing.routing
-import io.ktor.server.websocket.DefaultWebSocketServerSession
-import io.ktor.server.websocket.WebSockets as ServerWebSockets
-import io.ktor.server.websocket.webSocket
-import io.ktor.websocket.CloseReason
-import io.ktor.websocket.DefaultWebSocketSession
-import io.ktor.websocket.Frame
-import io.ktor.websocket.close
-import io.ktor.websocket.readBytes
-import io.ktor.websocket.readReason
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
-import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitAll
-import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.getAndUpdate
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.job
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeout
-import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.io.Source
 import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
-import kotlin.time.Duration.Companion.seconds
 
 internal const val DesktopSessionCookieName: String = "kodex_desktop_session"
-private const val RelayMaxFrameBytes: Long = 16L * 1024L * 1024L
 private const val MaxSessionBodyBytes: Int = 65_536
 internal val SecretHexPattern = Regex("[0-9a-f]{64}")
 private val AssetSegmentPattern = Regex("[A-Za-z0-9_@.-]+")
@@ -83,11 +58,6 @@ private val AssetSegmentPattern = Regex("[A-Za-z0-9_@.-]+")
 private data class RelayTerminalRejection(
     val status: HttpStatusCode,
     val message: String,
-)
-
-private data class ActiveRelaySession(
-    val localSocket: DefaultWebSocketServerSession,
-    val upstreamSocket: MutableStateFlow<DefaultWebSocketSession?> = MutableStateFlow(null),
 )
 
 private class RelayBackend(backendUrl: String, token: String, backendLabel: String?) {
@@ -99,7 +69,6 @@ private class RelayBackend(backendUrl: String, token: String, backendLabel: Stri
     }
     val label: String? = backendLabel?.trim()?.takeIf { it.isNotEmpty() && '\u0000' !in it }
     val sessionUrl = "${endpoint.httpBaseUrl}/api/v1/auth/session"
-    val wsUrl = endpoint.wsUrl("/rpc/v1?protocol=$BackendBusinessProtocol")
 }
 
 internal fun frontendAssetPath(path: String): Boolean =
@@ -120,16 +89,6 @@ internal fun constantTimeEquals(a: String, b: String): Boolean {
         diff = diff or (ab xor bb)
     }
     return diff == 0
-}
-
-private fun truncateCloseReason(reason: String): String {
-    val bytes = reason.encodeToByteArray()
-    if (bytes.size <= 120) return reason
-    var end = reason.length
-    while (end > 0 && reason.substring(0, end).encodeToByteArray().size > 120) {
-        end--
-    }
-    return reason.substring(0, end)
 }
 
 private fun desktopErrorJson(message: String): String =
@@ -211,27 +170,6 @@ private fun mergeHostManagedSessionJson(
     put("backend_url", publicBackendUrl)
 }.toString()
 
-private suspend fun closeSocketBounded(socket: DefaultWebSocketSession, reason: CloseReason) {
-    withTimeoutOrNull(1.seconds) {
-        runCatching { socket.close(reason) }
-    }
-}
-
-private suspend fun pumpFrames(
-    source: DefaultWebSocketSession,
-    destination: DefaultWebSocketSession,
-): CloseReason? {
-    for (frame in source.incoming) {
-        when (frame) {
-            is Frame.Text -> destination.send(Frame.Text(frame.fin, frame.readBytes()))
-            is Frame.Binary -> destination.send(Frame.Binary(frame.fin, frame.readBytes()))
-            is Frame.Close -> return frame.readReason()
-            else -> Unit
-        }
-    }
-    return source.closeReason.await()
-}
-
 public actual suspend fun <R> withCloudDesktopFrontendHost(
     backendUrl: String,
     token: String,
@@ -275,7 +213,7 @@ private suspend fun <R> withDesktopRelay(
         }
     }
 
-    // Isolate short HTTP session probes from long-lived WebSocket sessions (safe for Linux KodexCurl).
+    // Short-lived HTTP client for session probes.
     val probeHttp = HttpClient {
         followRedirects = false
         install(HttpTimeout) {
@@ -283,16 +221,7 @@ private suspend fun <R> withDesktopRelay(
             requestTimeoutMillis = 15_000
         }
     }
-    val wsHttp = HttpClient {
-        followRedirects = false
-        install(ClientWebSockets) {
-            maxFrameSize = RelayMaxFrameBytes
-        }
-        install(HttpTimeout) {
-            connectTimeoutMillis = 10_000
-            requestTimeoutMillis = 30_000
-        }
-    }
+    val businessHttp = newDesktopBusinessHttpClient()
 
     val connectJob = connectOptions?.let { Job(coroutineContext.job) }
     val connect = if (connectOptions != null) {
@@ -317,78 +246,34 @@ private suspend fun <R> withDesktopRelay(
 
     val ticketMutex = Mutex()
     var ticketConsumed = false
-    val sessionsMutex = Mutex()
-    val activeSessions = mutableSetOf<ActiveRelaySession>()
-    var stopping = false
-    val wsTerminalRejection = MutableStateFlow<RelayTerminalRejection?>(null)
-
-    suspend fun closeActiveSessions(reason: CloseReason) {
-        val snapshot = sessionsMutex.withLock {
-            val copy = activeSessions.toList()
-            activeSessions.clear()
-            copy
-        }
-        if (snapshot.isEmpty()) return
-        coroutineScope {
-            snapshot.map { session ->
-                async(Dispatchers.Default) {
-                    withContext(NonCancellable) {
-                        session.upstreamSocket.value?.let { closeSocketBounded(it, reason) }
-                        closeSocketBounded(session.localSocket, reason)
-                    }
-                }
-            }.awaitAll()
-        }
-    }
 
     var resolvedPort = 0
     fun ApplicationCall.effectivePort(): Int = resolvedPort.takeIf { it > 0 } ?: request.local.localPort
 
     val engine = embeddedServer(CIO, host = "127.0.0.1", port = 0) {
-        install(ServerWebSockets) {
-            maxFrameSize = RelayMaxFrameBytes
-        }
-
-        intercept(ApplicationCallPipeline.Plugins) {
-            if (call.request.path() != "/rpc/v1") return@intercept
-            val port = call.effectivePort()
-            call.desktopSecurityHeaders(port)
-            if (!call.acceptsLoopbackRequest(port, originRequired = true)) {
-                call.respondDesktopJson(
-                    HttpStatusCode.Forbidden,
-                    desktopErrorJson("Cross-origin WebSocket upgrade rejected."),
-                )
-                finish()
-                return@intercept
-            }
-            if (relayBackend.value == null || !call.hasValidDesktopSession(sessionSecret)) {
-                call.respondDesktopJson(
-                    HttpStatusCode.Unauthorized,
-                    desktopErrorJson("Desktop host session required."),
-                )
-                finish()
-                return@intercept
-            }
-            val queryValues = call.request.queryParameters.getAll("protocol").orEmpty()
-            val headerValues = call.request.headers.getAll("X-Kodex-Protocol").orEmpty()
-            val queryProtocol = queryValues.singleOrNull()
-            val headerProtocol = headerValues.singleOrNull()
-            val protocolValid = queryValues.size == 1 &&
-                queryProtocol == BackendBusinessProtocol &&
-                headerValues.size <= 1 &&
-                (headerProtocol == null || headerProtocol == BackendBusinessProtocol)
-            if (!protocolValid) {
-                call.respondDesktopJson(
-                    HttpStatusCode.UpgradeRequired,
-                    desktopErrorJson("Incompatible business protocol. Expected $BackendBusinessProtocol."),
-                )
-                finish()
-                return@intercept
-            }
-        }
-
         routing {
             connect?.installRoutes(this) { effectivePort() }
+            installDesktopBusinessRoutes(businessHttp, ::newDesktopBusinessHttpClient) {
+                val port = effectivePort()
+                desktopSecurityHeaders(port)
+                val post = request.local.method == HttpMethod.Post
+                if (!acceptsLoopbackRequest(port, originRequired = post) ||
+                    (!post && request.headers[HttpHeaders.Origin] == null &&
+                        request.headers.getAll("Sec-Fetch-Site")?.singleOrNull() != "same-origin") ||
+                    (post && request.headers.getAll("X-Kodex-Protocol")?.singleOrNull() != BackendBusinessProtocol)
+                ) {
+                    respondDesktopJson(HttpStatusCode.Forbidden, desktopErrorJson("Loopback request rejected."))
+                    null
+                } else {
+                    val backend = relayBackend.value
+                    if (backend == null || !hasValidDesktopSession(sessionSecret)) {
+                        respondDesktopJson(HttpStatusCode.Unauthorized, desktopErrorJson("Desktop host session required."))
+                        null
+                    } else {
+                        DesktopBusinessUpstream(backend.endpoint.httpBaseUrl, backend.token)
+                    }
+                }
+            }
 
             val relayLaunch: RoutingHandler = launch@{
                 val port = call.effectivePort()
@@ -449,10 +334,6 @@ private suspend fun <R> withDesktopRelay(
                         HttpStatusCode.Unauthorized,
                         desktopErrorJson("Desktop host session required."),
                     )
-                    return@get
-                }
-                wsTerminalRejection.getAndUpdate { null }?.let { wsFailure ->
-                    call.respondDesktopJson(wsFailure.status, desktopErrorJson(wsFailure.message))
                     return@get
                 }
                 val upstreamResponse = try {
@@ -533,88 +414,23 @@ private suspend fun <R> withDesktopRelay(
                     desktopErrorJson("Authentication is managed by the Kodex desktop host."),
                 )
             }
+            // Never serve frontend assets or a SPA fallback for an unregistered API target.
+            route("/api/{unregistered...}") {
+                handle {
+                    call.desktopSecurityHeaders(call.effectivePort())
+                    call.respondText("Not found.", status = HttpStatusCode.NotFound)
+                }
+            }
 
-            webSocket("/rpc/v1") {
-                val backend = checkNotNull(relayBackend.value)
-                val active = ActiveRelaySession(localSocket = this)
-                val admitted = sessionsMutex.withLock {
-                    if (stopping) false else activeSessions.add(active)
-                }
-                if (!admitted) {
-                    closeSocketBounded(this, CloseReason(CloseReason.Codes.GOING_AWAY, "Desktop host shutting down."))
-                    return@webSocket
-                }
-                try {
-                    val upstream = try {
-                        withContext(Dispatchers.Default) {
-                            withTimeout(10.seconds) {
-                                wsHttp.webSocketSession(backend.wsUrl) {
-                                    clientHeader(HttpHeaders.Authorization, "Bearer ${backend.token}")
-                                    clientHeader("X-Kodex-Protocol", BackendBusinessProtocol)
-                                }
-                            }
-                        }
-                    } catch (cancelled: CancellationException) {
-                        throw cancelled
-                    } catch (failure: Throwable) {
-                        val rejection = classifyHttpUpgradeFailure(failure) {
-                            (it as? ResponseException)?.response?.status?.value
-                        }
-                        if (rejection != null) {
-                            val sanitized = sanitizeUpstreamRejection(rejection)
-                            wsTerminalRejection.value = sanitized
-                            closeSocketBounded(
-                                this,
-                                CloseReason(
-                                    CloseReason.Codes.VIOLATED_POLICY,
-                                    truncateCloseReason(sanitized.message),
-                                ),
-                            )
-                        } else {
-                            closeSocketBounded(
-                                this,
-                                CloseReason(CloseReason.Codes.TRY_AGAIN_LATER, "Cloud backend temporarily unreachable."),
-                            )
-                        }
-                        return@webSocket
-                    }
-                    wsTerminalRejection.value = null
-                    active.upstreamSocket.value = upstream
-                    var localCloseReason: CloseReason? = null
-                    var upstreamCloseReason: CloseReason? = null
-                    try {
-                        coroutineScope {
-                            val localToUpstream = async(Dispatchers.Default) {
-                                runCatching { pumpFrames(this@webSocket, upstream) }.getOrNull()
-                            }
-                            val upstreamToLocal = async(Dispatchers.Default) {
-                                runCatching { pumpFrames(upstream, this@webSocket) }.getOrNull()
-                            }
-                            select<Unit> {
-                                localToUpstream.onAwait { reason ->
-                                    localCloseReason = reason
-                                    upstreamToLocal.cancel()
-                                }
-                                upstreamToLocal.onAwait { reason ->
-                                    upstreamCloseReason = reason
-                                    localToUpstream.cancel()
-                                }
-                            }
-                        }
-                    } finally {
-                        withContext(NonCancellable) {
-                            val toUpstream = localCloseReason
-                                ?: CloseReason(CloseReason.Codes.NORMAL, "Local desktop WebSocket closed.")
-                            val toLocal = upstreamCloseReason
-                                ?: CloseReason(CloseReason.Codes.NORMAL, "Upstream cloud WebSocket closed.")
-                            closeSocketBounded(upstream, toUpstream)
-                            closeSocketBounded(this@webSocket, toLocal)
-                        }
-                    }
-                } finally {
-                    withContext(NonCancellable) {
-                        sessionsMutex.withLock { activeSessions.remove(active) }
-                    }
+            route("/rpc/v1") {
+                handle {
+                    call.desktopSecurityHeaders(call.effectivePort())
+                    call.respondDesktopJson(
+                        HttpStatusCode.UpgradeRequired,
+                        desktopErrorJson(
+                            "Desktop frontend business protocol upgraded; /rpc/v1 is retired ($BackendBusinessProtocol).",
+                        ),
+                    )
                 }
             }
 
@@ -636,6 +452,11 @@ private suspend fun <R> withDesktopRelay(
                     return@get
                 }
                 val assetPath = call.parameters.getAll("path")?.joinToString("/").orEmpty().ifEmpty { "index.html" }
+                if (assetPath.substringBefore('/') == "api") {
+                    call.desktopSecurityHeaders(port)
+                    call.respondText("Not found.", status = HttpStatusCode.NotFound)
+                    return@get
+                }
                 call.serveEmbeddedAsset(port, assetPath, openResource)
             }
         }
@@ -662,11 +483,9 @@ private suspend fun <R> withDesktopRelay(
                 }
             }
             cleanup { connectJob?.cancelAndJoin() }
-            sessionsMutex.withLock { stopping = true }
-            cleanup { closeActiveSessions(CloseReason(CloseReason.Codes.GOING_AWAY, "Desktop host stopping.")) }
             cleanup { engine.stopSuspend() }
+            cleanup { businessHttp.close() }
             cleanup { probeHttp.close() }
-            cleanup { wsHttp.close() }
         }
         if (primary != null && currentCoroutineContext().isActive) throw requireNotNull(primary)
     }

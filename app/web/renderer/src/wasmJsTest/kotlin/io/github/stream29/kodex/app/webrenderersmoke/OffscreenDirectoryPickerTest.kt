@@ -242,6 +242,8 @@ val offscreenDirectoryPickerTest by testSuite {
             assertTrue(selectBounds.left > pathBounds.right, "Select button should be to the right of path box")
             assertTrue(selectBounds.bottom <= parentRowBounds.top, "Top bar should be above directory list")
             assertTrue(cancelBounds.top >= parentRowBounds.bottom, "Cancel button should be below directory list")
+            assertTrue(cancelBounds.left > pathBounds.center.x, "Cancel should be right-aligned")
+            assertFalse(scene.hasText("Enter: open / confirm · Esc: clear / close"))
 
             // Type 'c', 'h' -> filters to checklist/ and moves focus to first matching directory
             scene.key(Key.C)
@@ -315,6 +317,64 @@ val offscreenDirectoryPickerTest by testSuite {
                     scene.hasDescription("Target environment: MacBook Pro") &&
                     scene.hasText("Kodex/")
             }
+            val badge = scene.nodes().single {
+                it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains("Target environment: MacBook Pro") == true
+            }
+            assertNull(badge.config.getOrNull(SemanticsActions.OnClick))
+        } finally { scene.close() }
+    } }
+
+    test("title badge switches the browsing environment without confirming or dismissing the picker") { offscreenTest {
+        val environment = MutableStateFlow("local")
+        val choices = mutableListOf<String>()
+        var confirmations = 0
+        var escapes = 0
+        var dismissals = 0
+        val scene = OffscreenScene.create(width = 480, height = 420) {
+            val local = environment.collectAsState().value == "local"
+            rememberComposeDirectoryPickerRenderer().Dialog(
+                DirectoryPickerPresentation(
+                    title = "Select directory", directory = if (local) "~/workspace" else "D:\\Work",
+                    listingIdentity = environment.value, filter = "", rows = emptyList(),
+                    selectLabel = "Select", cancelLabel = "Cancel",
+                    environmentId = environment.value, environmentLabel = if (local) "Local" else "Remote",
+                    environmentChoices = listOf(
+                        DirectoryPickerEnvironmentOption("local", "Local", local, true),
+                        DirectoryPickerEnvironmentOption("remote", "Remote", !local, true),
+                        DirectoryPickerEnvironmentOption("offline", "Offline", false, false),
+                    ),
+                    onChooseEnvironment = { choices += it; environment.value = it },
+                    selectionEnabled = !local,
+                ),
+                onDismiss = { dismissals++ }, onEscape = { escapes++ }, onConfirm = { confirmations++ },
+                onNavigateUp = {}, onFilter = {}, onFilterLetter = {}, onBackspace = { false },
+            )
+        }
+        try {
+            scene.settle { scene.hasDescription("Target environment: Local") }
+            assertFalse(scene.hasText("Remote"))
+            scene.click("Select")
+            assertEquals(0, confirmations)
+
+            scene.clickDescription("Target environment: Local")
+            scene.settle { scene.hasText("Offline") }
+            scene.click("Offline")
+            assertTrue(choices.isEmpty())
+            scene.escape()
+            scene.settle { !scene.hasText("Offline") }
+            assertEquals(0, escapes)
+
+            scene.clickDescription("Target environment: Local")
+            scene.settle { scene.hasText("Remote") }
+            scene.click("Remote")
+            scene.settle {
+                scene.hasDescription("Target environment: Remote") && scene.hasText("D:\\Work") && !scene.hasText("Offline")
+            }
+            assertEquals(listOf("remote"), choices)
+            assertEquals(0, confirmations)
+            assertEquals(0, dismissals)
+            scene.click("Select")
+            assertEquals(1, confirmations)
         } finally { scene.close() }
     } }
 }

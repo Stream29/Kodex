@@ -14,21 +14,33 @@ import io.github.stream29.kodex.app.settings.SettingsUpdateQueue
 import io.github.stream29.kodex.app.settings.contract.*
 import io.github.stream29.kodex.app.usagereset.contract.*
 import io.github.stream29.kodex.app.usagereset.createUsageResetViewModel
+import io.github.stream29.kodex.cli.auth.KodexAuthLoginAttempt
 import io.github.stream29.kodex.cli.settings.KodexAuthSource
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.openai.accountusage.CodexRateLimitResetOutcome
 import io.github.stream29.kodex.rpc.contract.GlobalRpc
+import io.github.stream29.kodex.rpc.models.OAuthTarget
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.*
 
-public actual class RpcGlobalEditor actual constructor(
+public actual class RpcGlobalEditor internal constructor(
     private val global: RpcGlobalSettings,
     private val rpc: GlobalRpc,
     applicationScope: CoroutineScope,
     launchBaseDirectory: String,
-    oauthRpc: () -> GlobalRpc,
+    startLogin: suspend (OAuthTarget, CoroutineScope) -> KodexAuthLoginAttempt,
 ) : GlobalSettingsViewModel {
+    public actual constructor(
+        global: RpcGlobalSettings,
+        rpc: GlobalRpc,
+        applicationScope: CoroutineScope,
+        launchBaseDirectory: String,
+        oauthRpc: () -> GlobalRpc,
+    ) : this(global, rpc, applicationScope, launchBaseDirectory, { target, scope ->
+        startRpcOAuth(oauthRpc(), target, scope)
+    })
+
     private val owner = Job(applicationScope.coroutineContext[Job])
     private val scope: CoroutineScope = CoroutineScope(applicationScope.coroutineContext + owner)
     private val updates = SettingsUpdateQueue(applicationScope, defaultReportError = global::reportOperationFailure)
@@ -107,7 +119,7 @@ public actual class RpcGlobalEditor actual constructor(
         }, scope,
     )
     actual override val mcpSettings: McpSettingsViewModel = createMcpSettingsViewModel(
-        RpcMcpSettingsDependencies(global, oauthRpc, mcp, ::acceptWrite), scope,
+        RpcMcpSettingsDependencies(global, startLogin, mcp, ::acceptWrite), scope,
     )
     actual override val hookSettings: HookSettingsViewModel = createHookSettingsViewModel(
         RpcHookSettingsDependencies(global, global.settings.projectState { it.hooks }, backend = true, accept = ::acceptWrite), scope,

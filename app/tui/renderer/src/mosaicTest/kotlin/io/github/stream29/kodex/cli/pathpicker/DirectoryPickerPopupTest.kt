@@ -3,6 +3,7 @@ package io.github.stream29.kodex.cli.pathpicker
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import com.jakewharton.mosaic.layout.background
 import com.jakewharton.mosaic.layout.height
 import com.jakewharton.mosaic.layout.width
 import com.jakewharton.mosaic.modifier.Modifier
@@ -24,6 +25,7 @@ import io.github.stream29.kodex.app.pathpicker.contract.DirectoryPickerValidatio
 import io.github.stream29.kodex.app.pathpicker.contract.DirectoryPickerViewModel
 import io.github.stream29.kodex.app.pathpicker.createDirectoryPickerViewModel
 import io.github.stream29.kodex.cli.components.TuiPopupHost
+import io.github.stream29.kodex.cli.components.TuiTheme
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -331,6 +333,65 @@ val directoryPickerPopupTest by testSuite {
             assertTrue("/Users/stream/ACodeSpace" in snapshot, snapshot)
         }
     }
+
+    test("title badge opens a clickable environment menu above the modal") {
+        var environment by mutableStateOf("local")
+        val choices = mutableListOf<String>()
+        var confirmations = 0
+        var dismissals = 0
+        runMosaicTest {
+            setContentAndSnapshot {
+                io.github.stream29.kodex.app.ui.WithMosaicComponentRenderers {
+                    Box {
+                        TuiPopupHost(Modifier.width(80).height(24).background(TuiTheme.colorScheme.background)) {
+                            val local = environment == "local"
+                            MosaicDirectoryPickerRenderer(this).Dialog(
+                                DirectoryPickerPresentation(
+                                    title = "Select directory",
+                                    directory = if (local) "~/workspace" else "D:\\Work",
+                                    listingIdentity = environment,
+                                    filter = "",
+                                    rows = emptyList(),
+                                    selectLabel = "Select",
+                                    cancelLabel = "Cancel",
+                                    environmentId = environment,
+                                    environmentLabel = if (local) "Local" else "Remote",
+                                    environmentChoices = listOf(
+                                        DirectoryPickerEnvironmentOption("local", "Local", local, true),
+                                        DirectoryPickerEnvironmentOption("remote", "Remote", !local, true),
+                                    ),
+                                    onChooseEnvironment = { choices += it; environment = it },
+                                    selectionEnabled = !local,
+                                ),
+                                onDismiss = { dismissals++ }, onEscape = { dismissals++ },
+                                onConfirm = { confirmations++ }, onNavigateUp = {}, onFilter = {},
+                                onFilterLetter = {}, onBackspace = { false },
+                            )
+                        }
+                    }
+                }
+            }
+            val initial = awaitSnapshotContaining("Select directory [Local ▾]")
+            assertEquals(
+                initial.lineSequence().first { "[Select]" in it }.indexOf("[Select]"),
+                initial.lineSequence().first { "[Cancel]" in it }.indexOf("[Cancel]"),
+                initial,
+            )
+            clickPickerText(initial, "[Select]")
+            clickPickerText(initial, "[Local ▾]")
+            val open = awaitSnapshotContaining("[Remote]")
+            assertEquals(0, confirmations)
+            clickPickerText(open, "[Remote]")
+            val switched = awaitSnapshotContaining("Select directory [Remote ▾]")
+            assertTrue("D:\\Work" in switched, switched)
+            assertEquals(listOf("remote"), choices)
+            assertEquals(0, dismissals)
+
+            clickPickerText(switched, "[Select]")
+            awaitSnapshotUntil { confirmations != 0 }
+            assertEquals(1, confirmations)
+        }
+    }
 }
 
 private class DirectoryPickerViewModels {
@@ -434,4 +495,13 @@ private suspend fun TestMosaic<String>.awaitSnapshotUntil(predicate: () -> Boole
     }
     assertTrue(predicate(), latest)
     return latest
+}
+
+private fun TestMosaic<String>.clickPickerText(snapshot: String, text: String) {
+    val lines = snapshot.lines()
+    val row = lines.indexOfFirst { text in it }
+    assertTrue(row >= 0, snapshot)
+    val column = lines[row].indexOf(text) + 1
+    sendMouseEvent(MouseEvent(column, row, MouseEvent.Type.Press, MouseEvent.Button.Left))
+    sendMouseEvent(MouseEvent(column, row, MouseEvent.Type.Release))
 }

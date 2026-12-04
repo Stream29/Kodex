@@ -41,8 +41,7 @@ val offscreenDraftStatusTest by testSuite {
         assertFalse(child.state.value.closed)
     } }
 
-    test("draft starts without a selection and only offers online daemons") { runtimeScene { _, child, _ ->
-        val settings = KodexAgentSettings(OpenAiModelId("test-model"), cwd = "/Users/stream/proj")
+    test("draft uses one chooser entry before and after a location is committed") { runtimeScene { _, child, _ ->
         val remoteMac = EnvironmentDescriptor(
             environmentId = EnvironmentId("macbook"),
             displayName = "MacBook Pro",
@@ -51,49 +50,31 @@ val offscreenDraftStatusTest by testSuite {
             capabilities = EnvironmentCapabilities(),
             status = EnvironmentStatus.Online,
         )
-        val remoteOffline = EnvironmentDescriptor(
-            environmentId = EnvironmentId("xiaoxin"),
-            displayName = "Xiaoxin Ubuntu",
-            osPlatform = OsPlatform.Linux,
-            hostname = "xiaoxin.lan",
-            capabilities = EnvironmentCapabilities(),
-            status = EnvironmentStatus.Offline,
-        )
-        val revoked = remoteOffline.copy(environmentId = EnvironmentId("retired"), displayName = "Retired daemon", status = EnvironmentStatus.Revoked)
         var selectedEnvId by mutableStateOf("")
-        val selectedCalls = mutableListOf<String>()
+        var openedPicker = 0
         val scene = OffscreenScene.create(width = 960, height = 360) {
             ApplicationDraftStatusContent(
-                settings = settings,
+                settings = KodexAgentSettings(
+                    OpenAiModelId("test-model"), cwd = if (selectedEnvId.isEmpty()) "" else "/Users/stream/proj",
+                ),
                 runtimeConfiguration = child,
                 renderer = rememberComposeAgentStatusRenderer(),
-                onBrowseWorkingDirectory = {},
+                onBrowseWorkingDirectory = { openedPicker++ },
                 onOpenSettings = {},
                 selectedEnvironmentId = selectedEnvId,
-                environments = listOf(remoteMac, remoteOffline, revoked),
-                onSelectEnvironment = { envId ->
-                    selectedCalls += envId
-                    selectedEnvId = envId
-                },
+                environments = listOf(remoteMac),
             )
         }
         try {
-            scene.settle {
-                scene.hasText("No daemon selected") && scene.hasDescription("No daemon selected")
-            }
-            scene.clickDescription("No daemon selected")
-            scene.settle {
-                scene.hasText("MacBook Pro") &&
-                    scene.hasText("macOS · macbook.local · Online")
-            }
-            assertFalse(scene.hasText("Xiaoxin Ubuntu"))
-            assertFalse(scene.hasText("Retired daemon"))
-            scene.click("MacBook Pro")
-            scene.settle {
-                selectedCalls == listOf("macbook") &&
-                    scene.hasText("MacBook Pro · Online") &&
-                    !scene.hasText("macOS · macbook.local · Online")
-            }
+            scene.settle { scene.hasDescription("Working directory: Select directory") }
+            scene.clickDescription("Working directory: Select directory")
+            assertEquals(1, openedPicker)
+            selectedEnvId = "macbook"
+            scene.settle { scene.hasDescription("Working directory: MacBook Pro:/Users/stream/proj") }
+            assertFalse(scene.hasText("MacBook Pro · Online"))
+            assertFalse(scene.hasText("/Users/stream/proj"))
+            scene.clickDescription("Working directory: MacBook Pro:/Users/stream/proj")
+            assertEquals(2, openedPicker)
         } finally { scene.close() }
     } }
 

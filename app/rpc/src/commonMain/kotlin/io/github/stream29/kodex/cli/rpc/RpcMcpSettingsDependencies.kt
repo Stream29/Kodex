@@ -3,8 +3,8 @@ package io.github.stream29.kodex.cli.rpc
 import io.github.stream29.kodex.app.mcpsettings.*
 import io.github.stream29.kodex.app.settings.contract.McpServerSettingsState
 import io.github.stream29.kodex.app.settings.contract.SettingsWriteAdmission
+import io.github.stream29.kodex.cli.auth.KodexAuthLoginAttempt
 import io.github.stream29.kodex.mcp.contract.*
-import io.github.stream29.kodex.rpc.contract.GlobalRpc
 import io.github.stream29.kodex.rpc.models.OAuthTarget
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.StateFlow
@@ -12,7 +12,7 @@ import kotlinx.coroutines.flow.StateFlow
 /** Full settings baselines are private to this adapter. Only the Operator editor sees the stdio command. */
 internal class RpcMcpSettingsDependencies(
     private val global: RpcGlobalSettings,
-    private val oauthRpc: () -> GlobalRpc,
+    private val startAttempt: suspend (OAuthTarget, CoroutineScope) -> KodexAuthLoginAttempt,
     private val mcp: RpcMcpSettings,
     private val accept: (suspend () -> Unit) -> Boolean,
 ) : McpSettingsDependencies {
@@ -67,7 +67,7 @@ internal class RpcMcpSettingsDependencies(
         val configuration = global.settings.value.mcpServers[serverName] as? McpServerConfiguration.StreamableHttp
             ?: return null
         if (configuration.oauth == null) return null
-        val attempt = startRpcOAuth(oauthRpc(), OAuthTarget.Mcp(serverName), interactionScope)
+        val attempt = startAttempt(OAuthTarget.Mcp(serverName), interactionScope)
         return object : McpSettingsLogin {
             override val serverName: String = serverName
             override val authorizationUrl: String = attempt.authorizationUrl

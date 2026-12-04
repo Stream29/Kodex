@@ -24,6 +24,23 @@ public data class DirectoryPickerPresentation(
     public val cancelLabel: String,
     public val environmentId: String = "",
     public val environmentLabel: String? = null,
+    public val environmentChoices: List<DirectoryPickerEnvironmentOption> = emptyList(),
+    public val onChooseEnvironment: ((String) -> Unit)? = null,
+    public val selectionEnabled: Boolean = true,
+)
+
+public data class DirectoryPickerEnvironmentOption(
+    public val id: String,
+    public val label: String,
+    public val selected: Boolean,
+    public val enabled: Boolean,
+)
+
+public data class DirectoryPickerWorkspacePresentation(
+    public val choices: List<DirectoryPickerEnvironmentOption>,
+    public val onChooseEnvironment: ((String) -> Unit)?,
+    public val selectionEnabled: Boolean,
+    public val error: String?,
 )
 
 /** Owns list geometry, selection/focus, filter input and modal mounting, not the browser capability. */
@@ -45,4 +62,5 @@ public expect fun DirectoryPickerContent(
     onDirectorySelected: (String) -> Unit,
     closeOnDispose: Boolean = true,
     environmentLabel: String? = viewModel.environmentLabel,
+    workspace: DirectoryPickerWorkspacePresentation? = null,
 ): Unit

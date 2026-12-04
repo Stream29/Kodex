@@ -6,6 +6,7 @@ import io.github.stream29.kodex.app.agent.contract.AgentViewModel
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationViewModel
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
+import io.github.stream29.kodex.env.protocol.formatWorkspaceDirectory
 import io.github.stream29.kodex.rpc.models.AgentStateValue
 import kotlinx.io.files.Path
 import kotlin.time.Duration
@@ -30,6 +31,11 @@ public interface AgentStatusRenderer {
         onSelectEnvironment: (String) -> Unit,
     )
     @Composable public fun Directory(directory: String, onBrowse: () -> Unit)
+    @Composable public fun Workspace(
+        environmentName: String?, directory: String, status: EnvironmentStatus?, onBrowse: () -> Unit,
+    ) {
+        Directory(formatWorkspaceDirectory(environmentName, directory).ifBlank { "Select directory" }, onBrowse)
+    }
     @Composable public fun Settings(onOpen: () -> Unit)
 }
 

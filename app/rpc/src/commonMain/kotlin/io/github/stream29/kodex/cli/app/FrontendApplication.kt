@@ -3,8 +3,13 @@
 package io.github.stream29.kodex.cli.app
 
 import io.github.oshai.kotlinlogging.KotlinLogging
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
+import io.github.stream29.kodex.app.agent.contract.AgentViewModel
 import io.github.stream29.kodex.app.application.contract.*
 import io.github.stream29.kodex.app.pathpicker.contract.DirectoryPickerDependencies
+import io.github.stream29.kodex.app.pathpicker.contract.DirectoryPickerViewModel
 import io.github.stream29.kodex.app.pathpicker.createDirectoryPickerViewModel
 import io.github.stream29.kodex.app.session.contract.NewSessionViewModelArguments
 import io.github.stream29.kodex.app.settings.contract.*
@@ -17,6 +22,14 @@ import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.env.protocol.parseNormalizedBackendEndpoint
 import io.github.stream29.kodex.env.protocol.validateRemoteBackendUrl
 import io.github.stream29.kodex.rpc.client.RestoringRpcClient
+import io.github.stream29.kodex.rpc.client.http.BusinessHttpClient
+import io.github.stream29.kodex.rpc.client.http.httpAgentBusiness
+import io.github.stream29.kodex.rpc.client.http.httpAgentPreview
+import io.github.stream29.kodex.rpc.client.http.httpGlobalBusiness
+import io.github.stream29.kodex.rpc.client.http.httpOAuthAttemptBusiness
+import io.github.stream29.kodex.rpc.contract.http.AgentBusiness
+import io.github.stream29.kodex.rpc.contract.http.GlobalBusiness
+import io.github.stream29.kodex.rpc.local.BackendConnectionState
 import io.github.stream29.kodex.rpc.local.FrontendRpcConnection
 import io.github.stream29.kodex.rpc.models.FrontendErrorAdmission
 import io.github.stream29.kodex.rpc.models.OAuthTarget
@@ -30,15 +43,144 @@ public actual suspend fun <R> withFrontendApplication(
     applicationWidth: Int?,
     backendUrl: String?,
     render: suspend CoroutineScope.(KodexApplication) -> R,
-): R = coroutineScope {
-    val cwd = workingDirectory
-    val owner = Job(coroutineContext[Job])
-    val frontendScope = CoroutineScope(coroutineContext + owner)
-    var application: ApplicationViewModel? = null
-    var views: RpcSessionViews? = null
-    var global: RpcGlobalSettings? = null
-    var failure: Throwable? = null
-    try {
+): R = assembleFrontendApplication(
+    legacyFrontendServices(connection), workingDirectory, applicationWidth, backendUrl,
+    connection.state, connection.failureReason, render,
+)
+
+public actual suspend fun <R> withFrontendApplication(
+    services: FrontendApplicationServices,
+    workingDirectory: String,
+    applicationWidth: Int?,
+    backendUrl: String?,
+    render: suspend CoroutineScope.(KodexApplication) -> R,
+): R = assembleFrontendApplication(
+    // Presentation-only compatibility with the old renderer signature, not an HTTP readiness
+    // signal and never available to injected domain adapters. Removed with the legacy UI in 09.
+    services, workingDirectory, applicationWidth, backendUrl, MutableStateFlow(BackendConnectionState.Connected),
+    MutableStateFlow(null), render,
+)
+
+public actual fun httpFrontendServices(client: BusinessHttpClient): FrontendApplicationServices =
+    FrontendApplicationServices { context ->
+        val frontendScope = context.scope
+        val oauth = httpOAuthAttemptBusiness(client)
+        val global = httpGlobalBusiness(client, oauth)
+        val agent = httpAgentBusiness(client, httpAgentPreview(client))
+        val domains = context.openFrontendGlobalDomains(global) { target, scope ->
+            startHttpOAuth(oauth, target, scope)
+        }
+        val views = openHttpSessionViews(
+            scope = frontendScope,
+            global = global,
+            agent = agent,
+            models = domains.settings.models,
+            reportUnhandledError = context.reportUnhandledError,
+            environments = domains.settings.environments,
+        )
+        context.onClose { views.close() }
+        val draftFactory = DefaultNewSessionViewModelFactory(views, views, domains.settings, frontendScope)
+        FrontendApplicationBinding(
+            sessions = views,
+            sessionGroups = domains.sessionGroups(
+                open = { entry -> views.open(entry.rootAgentId) },
+                rename = { entry, name -> renameHttpRootSession(global, agent, entry.rootAgentId, name) },
+            ),
+            newSession = draftFactory,
+            settings = frontendSettingsFactory(
+                settings = domains.settings,
+                frontendScope = frontendScope,
+                directoryPicker = domains.directoryPicker,
+                editSettings = domains.editSettings,
+                editAccess = domains.editAccess,
+            ),
+            login = domains.login,
+            directoryPicker = domains.directoryPicker,
+            newLineKey = domains.newLineKey,
+            sidebarSettings = domains.sidebarSettings,
+            recentEnvironment = domains.recentEnvironment,
+            reportFrontendError = global::reportFrontendError,
+        )
+    }
+
+private suspend fun renameHttpRootSession(
+    global: GlobalBusiness,
+    agent: AgentBusiness,
+    rootAgentId: AgentId,
+    name: String,
+) {
+    check(global.isRootAgent(rootAgentId)) { "The original Session no longer exists." }
+    agent.keepAgentAlive(rootAgentId)
+    val nonce = agent.getCacheNonce(rootAgentId)
+    val settings = agent.getLastCommitsIn(
+        rootAgentId, nonce, 0, Int.MAX_VALUE, setOf(AgentCommitType.SettingsSnapshot), 1,
+    ).single().commit as KodexAgentSettings
+    check(agent.compareAndSetSettings(rootAgentId, settings, settings.copy(name = name))) {
+        "Session settings changed while renaming. Try again."
+    }
+}
+
+private fun frontendSettingsFactory(
+    settings: RpcGlobalSettings,
+    frontendScope: CoroutineScope,
+    directoryPicker: (path: String, environmentId: String) -> DirectoryPickerViewModel,
+    editSettings: () -> GlobalSettingsViewModel,
+    editAccess: () -> AccessSettingsViewModel,
+): (root: () -> ApplicationViewModel) -> SettingsViewModelFactory = { root ->
+    SettingsViewModelFactory { arguments ->
+        val source = if (arguments.agent != null) {
+            val selected = arguments.agent as? RpcAgentViewModel ?: error("Unknown frontend Agent view.")
+            RpcSessionSettingsSource(
+                selected, frontendScope, arguments.isAgentPageCurrent,
+                canRenameSession = arguments.target?.rootAgent?.value === selected,
+            )
+        } else when (val target = arguments.target) {
+            is RpcSessionView -> RpcSessionSettingsSource(target, frontendScope)
+            null -> UnavailableSessionSettingsDataSource
+            else -> error("Unknown frontend Session view.")
+        }
+        val targetEnvId = arguments.agent?.environmentId?.value?.trim()
+            ?.takeIf(String::isNotEmpty)
+            ?: arguments.target?.environmentId?.value?.trim()
+                ?.takeIf(String::isNotEmpty)
+            ?: resolveAncestorEnvironmentId(root(), arguments.agent)
+        createSettingsViewModel(
+            arguments.initialPage,
+            editSettings(),
+            createSessionSettingsViewModel(
+                SessionSettingsDependencies(
+                    source,
+                    settings.models,
+                    createDirectoryPicker = { path -> directoryPicker(path, targetEnvId) },
+                ),
+                frontendScope,
+            ),
+            RpcNewSessionSettings(settings, frontendScope),
+            editAccess(),
+        )
+    }
+}
+
+private fun resolveAncestorEnvironmentId(root: ApplicationViewModel, agent: AgentViewModel?): String {
+    val nav = root.navigation.value
+    val tab = nav.tabs.firstOrNull { it.agent.value === agent }
+    var ancestor = tab?.let { nav.parentAgentIds[it.agentId] }
+    val visited = mutableSetOf<AgentId>()
+    var found: String? = null
+    while (ancestor != null && visited.add(ancestor) && found == null) {
+        found = nav.tabs.firstOrNull { it.agentId == ancestor }
+            ?.environmentId?.value?.trim()
+            ?.takeIf(String::isNotEmpty)
+        ancestor = nav.parentAgentIds[ancestor]
+    }
+    return found.orEmpty()
+}
+
+private fun legacyFrontendServices(connection: FrontendRpcConnection): FrontendApplicationServices =
+    FrontendApplicationServices { context ->
+        val (cwd, applicationWidth, backendUrl) = Triple(context.workingDirectory, context.applicationWidth, context.backendUrl)
+        val frontendScope = context.scope
+        val reportUnhandledError = context.reportUnhandledError
         val services = RpcServices(RestoringRpcClient(connection))
         val boundGlobalRpc = { RpcServices(RestoringRpcClient(connection.bindOperation())).global }
         val accessBackendUrl = backendUrl?.let { url ->
@@ -49,24 +191,14 @@ public actual suspend fun <R> withFrontendApplication(
                 null
             }
         }
-        val unhandledErrors = MutableSharedFlow<String?>(
-            extraBufferCapacity = 64,
-            onBufferOverflow = BufferOverflow.DROP_OLDEST,
-        )
-        val reportUnhandledError: (Throwable) -> Unit = { error ->
-            if (error !is CancellationException) {
-                ApplicationLogger.error(error) { "Application operation failed." }
-                unhandledErrors.tryEmit(error.message)
-            }
-        }
         val settings = RpcGlobalSettings.open(services.global, frontendScope, applicationWidth ?: 0)
-            .also { global = it }
-        lateinit var root: ApplicationViewModel
+        context.onClose { settings.close() }
         val sessionViews = RpcSessionViews(
             frontendScope, services, settings.models, reportUnhandledError,
             connectionAvailable = { connection.available },
             environments = settings.environments,
-        ).also { views = it }
+        )
+        context.onClose { sessionViews.close() }
         connection.onReconnection { client, isConnected ->
             sessionViews.reactivate(RpcServices(RestoringRpcClient(client)), isConnected)
         }
@@ -94,56 +226,18 @@ public actual suspend fun <R> withFrontendApplication(
             ApplicationLogger.debug(failure) { "Couldn't read recent session environment; using online inventory." }
             null
         }
-        root = createApplicationViewModel(
-            sessionViews, draftFactory,
-            SettingsViewModelFactory { arguments ->
-                val source = if (arguments.agent != null) {
-                    val selected = arguments.agent as? RpcAgentViewModel ?: error("Unknown frontend Agent view.")
-                    RpcSessionSettingsSource(
-                        selected, frontendScope, arguments.isAgentPageCurrent,
-                        canRenameSession = arguments.target?.rootAgent?.value === selected,
-                    )
-                } else when (val target = arguments.target) {
-                    is RpcSessionView -> RpcSessionSettingsSource(target, frontendScope)
-                    null -> UnavailableSessionSettingsDataSource
-                    else -> error("Unknown frontend Session view.")
-                }
-                val targetEnvId = arguments.agent?.environmentId?.value?.trim()
-                    ?.takeIf(String::isNotEmpty)
-                    ?: arguments.target?.environmentId?.value?.trim()
-                        ?.takeIf(String::isNotEmpty)
-                    ?: run {
-                        val nav = root.navigation.value
-                        val tab = nav.tabs.firstOrNull { it.agent.value === arguments.agent }
-                        var ancestor = tab?.let { nav.parentAgentIds[it.agentId] }
-                        val visited = mutableSetOf<io.github.stream29.kodex.agentstorage.cleanmodels.AgentId>()
-                        var found: String? = null
-                        while (ancestor != null && visited.add(ancestor) && found == null) {
-                            found = nav.tabs.firstOrNull { it.agentId == ancestor }
-                                ?.environmentId?.value?.trim()
-                                ?.takeIf(String::isNotEmpty)
-                            ancestor = nav.parentAgentIds[ancestor]
-                        }
-                        found.orEmpty()
-                    }
-                createSettingsViewModel(
-                    arguments.initialPage,
-                    RpcGlobalEditor(settings, services.global, frontendScope, cwd, boundGlobalRpc),
-                    createSessionSettingsViewModel(
-                        SessionSettingsDependencies(
-                            source,
-                            settings.models,
-                            createDirectoryPicker = { path -> directoryPicker(path, targetEnvId) },
-                        ),
-                        frontendScope,
-                    ),
-                    RpcNewSessionSettings(settings, frontendScope),
-                    createAccessSettingsViewModel(
-                        RpcAccessSettingsDataSource(boundGlobalRpc), frontendScope, accessBackendUrl,
-                    ),
-                )
-            },
-            OpenAiLoginViewModelFactory {
+        FrontendApplicationBinding(
+            sessions = sessionViews,
+            sessionGroups = RpcApplicationSessionCatalog(services, sessionViews, settings.environments),
+            newSession = draftFactory,
+            settings = frontendSettingsFactory(
+                settings = settings,
+                frontendScope = frontendScope,
+                directoryPicker = directoryPicker,
+                editSettings = { RpcGlobalEditor(settings, services.global, frontendScope, cwd, boundGlobalRpc) },
+                editAccess = { createAccessSettingsViewModel(RpcAccessSettingsDataSource(boundGlobalRpc), frontendScope, accessBackendUrl) },
+            ),
+            login = OpenAiLoginViewModelFactory {
                 val target = OAuthTarget.OpenAi(settings.settings.value.authSource)
                 createOpenAiLoginViewModel(
                     dependencies = OpenAiLoginDependencies {
@@ -152,19 +246,52 @@ public actual suspend fun <R> withFrontendApplication(
                     ownerScope = frontendScope,
                 )
             },
-            directoryPicker,
-            NewSessionViewModelArguments(cwd, recentEnvironment.orEmpty(), backendUrl),
-            CoroutineScope(frontendScope.coroutineContext + CoroutineExceptionHandler { _, error ->
-                reportUnhandledError(error)
-            }),
-            sessionGroups = RpcApplicationSessionCatalog(services, sessionViews, settings.environments),
+            directoryPicker = directoryPicker,
+            newLineKey = settings.frontend.settings.projectState { it.newLineKey },
+            sidebarSettings = createSidebarSettingsViewModel(settings, frontendScope, applicationWidth != null),
+            recentEnvironment = recentEnvironment.orEmpty(),
+            reportFrontendError = services.global::reportFrontendError,
+        )
+    }
+
+private suspend fun <R> assembleFrontendApplication(
+    services: FrontendApplicationServices,
+    cwd: String,
+    applicationWidth: Int?,
+    backendUrl: String?,
+    connectionState: StateFlow<BackendConnectionState>,
+    connectionFailureReason: StateFlow<String?>,
+    render: suspend CoroutineScope.(KodexApplication) -> R,
+): R = coroutineScope {
+    val owner = Job(coroutineContext[Job])
+    val frontendScope = CoroutineScope(coroutineContext + owner)
+    val cleanupActions = mutableListOf<suspend () -> Unit>()
+    var application: ApplicationViewModel? = null
+    var failure: Throwable? = null
+    val unhandledErrors = MutableSharedFlow<String?>(extraBufferCapacity = 64, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+    val reportUnhandledError: (Throwable) -> Unit = { error ->
+        if (error !is CancellationException) {
+            ApplicationLogger.error(error) { "Application operation failed." }
+            unhandledErrors.tryEmit(error.message)
+        }
+    }
+    try {
+        val binding = services.open(FrontendApplicationContext(
+            frontendScope, cwd, applicationWidth, backendUrl, reportUnhandledError, { cleanupActions.add(it) },
+        ))
+        lateinit var root: ApplicationViewModel
+        root = createApplicationViewModel(
+            binding.sessions, binding.newSession, binding.settings { root }, binding.login, binding.directoryPicker,
+            NewSessionViewModelArguments(cwd, binding.recentEnvironment, backendUrl),
+            CoroutineScope(frontendScope.coroutineContext + CoroutineExceptionHandler { _, error -> reportUnhandledError(error) }),
+            sessionGroups = binding.sessionGroups,
         )
         application = root
         frontendScope.launch(start = CoroutineStart.UNDISPATCHED) {
             try {
                 unhandledErrors.collect { message ->
                     try {
-                        if (services.global.reportFrontendError(message) == FrontendErrorAdmission.RejectedOverload) {
+                        if (binding.reportFrontendError(message) == FrontendErrorAdmission.RejectedOverload) {
                             ApplicationLogger.warn { "Frontend error observation was rejected by the backend queue." }
                         }
                     } catch (cancelled: CancellationException) {
@@ -179,11 +306,11 @@ public actual suspend fun <R> withFrontendApplication(
         }
         val result = KodexApplication(
             root,
-            settings.frontend.settings.projectState { it.newLineKey },
-            createSidebarSettingsViewModel(settings, frontendScope, applicationWidth != null),
+            binding.newLineKey,
+            binding.sidebarSettings,
             reportUnhandledError,
-            connection.state,
-            connection.failureReason,
+            connectionState,
+            connectionFailureReason,
         )
         render(result)
     } catch (error: Throwable) {
@@ -198,8 +325,7 @@ public actual suspend fun <R> withFrontendApplication(
                 }
             }
             cleanup { application?.close() }
-            cleanup { views?.close() }
-            cleanup { global?.close() }
+            cleanupActions.asReversed().forEach { cleanup(it) }
             cleanup { owner.cancelAndJoin() }
             cleanup { application?.shutdown() }
             if (original == null) failure?.let { throw it }

@@ -39,6 +39,7 @@ private class RpcNewSessionViewModel(
     private val draft: NewSessionDraftPort = createDraft(arguments, local)
     override val settings: StateFlow<KodexAgentSettings> = draft.settings
     override val environmentId: StateFlow<String> = draft.environmentId
+    override val workspace: StateFlow<NewSessionWorkspace>? = draft.workspace
     override val environments: StateFlow<List<EnvironmentDescriptor>> = draft.environments
     override val daemonRegistrationCommand: String = daemonRegistrationCommand(arguments.backendUrl)
     override val runtimeConfiguration: RuntimeConfigurationViewModel =

@@ -33,6 +33,7 @@ import io.github.stream29.kodex.cli.runtimeconfiguration.RuntimeConfigurationMen
 import io.github.stream29.kodex.cli.runtimeconfiguration.RuntimeMenuEntry
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
+import io.github.stream29.kodex.env.protocol.formatWorkspaceDirectory
 import io.github.stream29.kodex.env.protocol.OsPlatform
 import kotlinx.coroutines.launch
 import kotlinx.io.files.Path
@@ -254,6 +255,26 @@ private class ComposeAgentStatusRenderer : AgentStatusRenderer {
             onClick = onBrowse, enabled = LocalGraphicalHostCapabilities.current.directoryBrowsing,
             modifier = Modifier.semantics { contentDescription = "Working directory: $directory" }) {
             MaterialText(directory, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+    }
+
+    @Composable
+    override fun Workspace(
+        environmentName: String?, directory: String, status: EnvironmentStatus?, onBrowse: () -> Unit,
+    ) {
+        val label = formatWorkspaceDirectory(environmentName, directory).ifBlank { "Select directory" }
+        val warning = status == EnvironmentStatus.Offline || status == EnvironmentStatus.Revoked
+        CompactTextButton(
+            onClick = onBrowse, enabled = LocalGraphicalHostCapabilities.current.directoryBrowsing,
+            modifier = Modifier.semantics {
+                contentDescription = "Working directory: $label"
+                if (status != null) stateDescription = status.statusLabel()
+            },
+        ) {
+            MaterialText(
+                label, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                color = if (warning) MaterialTheme.colorScheme.error else Color.Unspecified,
+            )
         }
     }
 

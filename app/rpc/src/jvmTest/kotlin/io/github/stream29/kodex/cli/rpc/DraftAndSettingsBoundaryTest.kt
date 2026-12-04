@@ -504,6 +504,18 @@ val draftAndSettingsBoundaryTest by testSuite(compartment = { TestCompartment.Re
                     assertEquals("remote-mac", vm.environmentId.value)
                     assertEquals(listOf(DirectoryQuery("~", "", "remote-mac")), validateQueries)
 
+                    val other = remoteMac.copy(environmentId = EnvironmentId("other-mac"), displayName = "Other Mac")
+                    envsFlow.value = listOf(remoteOffline, remoteMac, other)
+                    vm.environments.first { other in it }
+                    val workspace = assertNotNull(vm.workspace)
+                    vm.updateEnvironmentAndDirectory("other-mac", "/Users/alice")
+                    assertEquals("other-mac", workspace.value.environmentId)
+                    assertEquals("/Users/alice", workspace.value.directory)
+                    vm.updateEnvironmentAndDirectory("remote-mac", "/Users/alice")
+                    assertEquals("remote-mac", workspace.value.environmentId)
+                    assertEquals("/Users/alice", workspace.value.directory)
+                    assertEquals(listOf(DirectoryQuery("~", "", "remote-mac")), validateQueries)
+
                     val session = assertNotNull(vm.submit(rev))
                     assertEquals("/Users/alice" to "remote-mac", createdEnvs[session.rootAgentId])
                     assertEquals("remote-mac", session.environmentId.value)
@@ -513,6 +525,8 @@ val draftAndSettingsBoundaryTest by testSuite(compartment = { TestCompartment.Re
 
                     editor.environmentSettings.revokeEnvironment(EnvironmentId("remote-mac"))
                     agent.environment.first { it?.status == EnvironmentStatus.Revoked }
+                    vm.environmentId.first { it == "other-mac" }
+                    editor.environmentSettings.revokeEnvironment(other.environmentId)
                     vm.environmentId.first { it.isEmpty() }
 
                     // A tool can move the session to the same path on a different daemon.

@@ -11,6 +11,7 @@ import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationVie
 import io.github.stream29.kodex.app.session.contract.NewSessionViewModel
 import io.github.stream29.kodex.app.session.contract.NewSessionViewModelArguments
 import io.github.stream29.kodex.app.session.contract.NewSessionViewModelFactory
+import io.github.stream29.kodex.app.session.contract.NewSessionWorkspace
 import io.github.stream29.kodex.app.session.contract.PersistedSessionViewModelRegistry
 import io.github.stream29.kodex.app.sessioncatalog.contract.defaultSessionCatalogEnvironmentsState
 import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
@@ -38,6 +39,8 @@ public interface NewSessionDraftPort : AutoCloseable {
     public val composer: ComposerViewModel
     public val environmentId: StateFlow<String>
         get() = defaultAgentEnvironmentIdState()
+    public val workspace: StateFlow<NewSessionWorkspace>?
+        get() = null
     public val environments: StateFlow<List<EnvironmentDescriptor>>
         get() = defaultSessionCatalogEnvironmentsState()
     public suspend fun <F> editDefaults(

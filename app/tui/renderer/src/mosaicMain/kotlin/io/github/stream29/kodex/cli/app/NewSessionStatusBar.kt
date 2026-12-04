@@ -15,7 +15,6 @@ import io.github.stream29.kodex.cli.components.buttonWidth
 import io.github.stream29.kodex.cli.components.ellipsizeToTerminalWidth
 import io.github.stream29.kodex.cli.components.statusBarLayoutPlan
 import io.github.stream29.kodex.cli.components.statusBarWidth
-import io.github.stream29.kodex.cli.components.workingDirectoryStatusLabel
 import io.github.stream29.kodex.cli.settings.PopupMenuBackground
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
@@ -55,9 +54,9 @@ public actual fun newSessionStatusBarRows(
         tier = settings.serviceTier,
         requestUserInputMode = settings.requestUserInputMode,
     )
+    val environmentName = environments.firstOrNull { it.environmentId.value == selectedEnvironmentId }?.displayName
     val widths = runtimeConfigurationButtonWidths(configuration) +
-        buttonWidth(newSessionEnvironmentStatusLabel(selectedEnvironmentId, environments, columns)) +
-        buttonWidth(workingDirectoryStatusLabel(settings.cwd, columns))
+        buttonWidth(workspaceButtonLabel(environmentName, settings.cwd, columns))
     return statusBarLayoutPlan(
         width = statusBarWidth(columns),
         itemWidths = widths,

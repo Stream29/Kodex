@@ -24,6 +24,7 @@ kotlin {
         }
         commonMain.dependencies {
             implementation(project(":app-rpc-protocol"))
+            implementation(project(":rpc-client"))
             implementation(project(":env-control-protocol"))
             implementation(project(":utils-kauri"))
             implementation(project(":utils-external-url"))
@@ -33,10 +34,8 @@ kotlin {
             implementation(project(":utils-os-environment"))
             implementation(libs.kotlinx.serialization.json)
             implementation(libs.ktor.client.core)
-            implementation(libs.ktor.client.websockets)
             implementation(libs.ktor.server.core)
             implementation(libs.ktor.server.cio)
-            implementation(libs.ktor.server.websockets)
         }
         commonTest.dependencies {
             implementation(libs.kotlinx.coroutines.test)
@@ -45,6 +44,12 @@ kotlin {
             implementation(libs.ktor.client.core)
             implementation(libs.ktor.client.cio)
             implementation(libs.ktor.client.websockets)
+        }
+        if (providers.gradleProperty("fhpDesktopSmoke").isPresent) {
+            named("linuxX64Test") {
+                kotlin.srcDir("src/fhpDesktopSmoke/kotlin")
+                dependencies { implementation(project(":app-client-agent")) }
+            }
         }
     }
 }

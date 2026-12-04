@@ -131,16 +131,9 @@ val agentRuntimeStatusBarTest by testSuite {
                             snapshot.lines().size,
                             "Row count parity failed for columns=$columns status=$status:\n$snapshot",
                         )
-                        val expectedLabel = if (columns < 72) "env: macbook" else "env: MacBook Pro"
-                        assertTrue(expectedLabel in snapshot, snapshot)
-                        when (status) {
-                            EnvironmentStatus.Online -> {
-                                assertFalse("(offline)" in snapshot, snapshot)
-                                assertFalse("(revoked)" in snapshot, snapshot)
-                            }
-                            EnvironmentStatus.Offline -> assertTrue("(offline)" in snapshot, snapshot)
-                            EnvironmentStatus.Revoked -> assertTrue("(revoked)" in snapshot, snapshot)
-                        }
+                        val expectedLabel = workspaceButtonLabel("MacBook Pro", settings.cwd, columns)
+                        assertTrue("[$expectedLabel]" in snapshot, snapshot)
+                        assertFalse("env:" in snapshot, snapshot)
                     }
                 }
             }

@@ -115,31 +115,13 @@ private class ComposeDirectoryPicker : DirectoryPickerRenderer {
                     Modifier.widthIn(min = 360.dp, max = 400.dp).heightIn(max = 640.dp).padding(12.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    val envBadge = presentation.environmentLabel?.takeIf(String::isNotBlank)
-                        ?: presentation.environmentId.takeIf(String::isNotBlank)
                     Row(
                         Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         UiText("Select directory", UiTextRole.Title)
-                        if (envBadge != null) {
-                            Surface(
-                                shape = RoundedCornerShape(4.dp),
-                                color = MaterialTheme.colorScheme.secondaryContainer,
-                            ) {
-                                Text(
-                                    text = envBadge,
-                                    modifier = Modifier
-                                        .padding(horizontal = 6.dp, vertical = 2.dp)
-                                        .semantics { contentDescription = "Target environment: $envBadge" },
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSecondaryContainer,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
-                        }
+                        DirectoryEnvironmentBadge(presentation)
                     }
                     // Top Bar: Current Path Box + Right-aligned Select button (Plan B)
                     Row(
@@ -161,6 +143,7 @@ private class ComposeDirectoryPicker : DirectoryPickerRenderer {
                             UiAction(
                                 presentation.selectLabel,
                                 onClick = { latestConfirm() },
+                                enabled = presentation.selectionEnabled,
                                 autoFocus = true,
                                 role = UiActionRole.Primary,
                             )
@@ -263,20 +246,7 @@ private class ComposeDirectoryPicker : DirectoryPickerRenderer {
                         }
                     }
 
-                    // Bottom Bar
-                    Row(
-                        Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Text(
-                            text = "Enter: open / confirm · Esc: clear / close",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f),
-                        )
+                    Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.CenterEnd) {
                         UiAction(presentation.cancelLabel, onClick = onDismiss)
                     }
                 }
@@ -284,6 +254,61 @@ private class ComposeDirectoryPicker : DirectoryPickerRenderer {
             NavigationBackHandler(
                 state = rememberNavigationEventState(NavigationEventInfo.None), onBackCompleted = onEscape,
             )
+        }
+    }
+}
+
+@Composable
+private fun DirectoryEnvironmentBadge(presentation: DirectoryPickerPresentation) {
+    val choices = presentation.environmentChoices
+    val chooseEnvironment = presentation.onChooseEnvironment?.takeIf { choices.isNotEmpty() }
+    val label = presentation.environmentLabel?.takeIf(String::isNotBlank)
+        ?: presentation.environmentId.takeIf(String::isNotBlank)
+        ?: if (chooseEnvironment != null) choices.firstOrNull { it.selected }?.label ?: "Environment" else return
+    var expanded by remember(chooseEnvironment != null) { mutableStateOf(false) }
+    Box {
+        Surface(
+            shape = RoundedCornerShape(4.dp),
+            color = MaterialTheme.colorScheme.secondaryContainer,
+        ) {
+            Row(
+                Modifier
+                    .then(if (chooseEnvironment != null) Modifier.clickable(role = Role.Button) { expanded = true } else Modifier)
+                    .semantics { contentDescription = "Target environment: $label" }
+                    .padding(horizontal = 6.dp, vertical = 2.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = label,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSecondaryContainer,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (chooseEnvironment != null) {
+                    Text("▾", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSecondaryContainer)
+                }
+            }
+        }
+        if (chooseEnvironment != null) {
+            val initialFocus = choices.firstOrNull { it.selected && it.enabled } ?: choices.firstOrNull { it.enabled }
+            EditorDropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+                for (option in choices) key(option.id) {
+                    CompactChoiceMenuItem(
+                        label = option.label,
+                        selected = option.selected,
+                        enabled = expanded && option.enabled,
+                        autoFocus = option.id == initialFocus?.id,
+                        onClick = {
+                            if (expanded) {
+                                expanded = false
+                                chooseEnvironment(option.id)
+                            }
+                        },
+                    )
+                }
+            }
         }
     }
 }

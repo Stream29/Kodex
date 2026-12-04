@@ -24,10 +24,11 @@ import io.github.stream29.kodex.cli.components.buttonWidth
 import io.github.stream29.kodex.cli.components.ellipsizeToTerminalWidth
 import io.github.stream29.kodex.cli.components.statusBarLayoutPlan
 import io.github.stream29.kodex.cli.components.statusBarWidth
-import io.github.stream29.kodex.cli.components.workingDirectoryStatusLabel
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
+import io.github.stream29.kodex.env.protocol.formatWorkspaceDirectory
+import io.github.stream29.kodex.utils.terminaltext.takeLastFittingTerminalWidth
 import io.github.stream29.kodex.utils.terminaltext.terminalCellWidth
 
 internal class MosaicAgentStatusRenderer(
@@ -94,6 +95,20 @@ internal class MosaicAgentStatusRenderer(
     }
 
     @Composable
+    override fun Workspace(
+        environmentName: String?, directory: String, status: EnvironmentStatus?, onBrowse: () -> Unit,
+    ) {
+        val warning = status == EnvironmentStatus.Offline || status == EnvironmentStatus.Revoked
+        val colors = TuiTheme.colorScheme
+        TuiButton(
+            label = workspaceButtonLabel(environmentName, directory, columns),
+            modifier = Modifier.background(if (warning) colors.error else SessionButtonBackground),
+            color = if (warning) colors.onError else SessionButtonForeground,
+            onClick = onBrowse,
+        )
+    }
+
+    @Composable
     override fun Settings(onOpen: () -> Unit) { SettingsStatusButton(onOpen) }
 }
 
@@ -126,12 +141,6 @@ internal fun agentRuntimeStatusBarRows(
 ): Int {
     val resolvedEnvironmentId = environmentId.trim()
     val descriptor = environment?.takeIf { it.environmentId.value == resolvedEnvironmentId }
-    val environmentStatus = AgentEnvironmentStatus(
-        environmentId = resolvedEnvironmentId,
-        displayName = descriptor?.displayName?.takeIf(String::isNotBlank) ?: resolvedEnvironmentId,
-        status = descriptor?.status,
-    )
-    val badgeWidth = " ${agentEnvironmentBadgeText(environmentStatus, columns)} ".terminalCellWidth()
     val configuration = RuntimeConfiguration(
         model = settings.model,
         reasoning = settings.reasoning.effort,
@@ -143,12 +152,21 @@ internal fun agentRuntimeStatusBarRows(
         add(buttonWidth(state.runtimeControl(running).label()))
         if (compactVisible(running)) add(buttonWidth("Compact"))
         addAll(runtimeConfigurationButtonWidths(configuration))
-        if (resolvedEnvironmentId.isNotEmpty()) add(badgeWidth)
-        add(buttonWidth(workingDirectoryStatusLabel(settings.cwd, columns)))
+        add(buttonWidth(workspaceButtonLabel(descriptor?.displayName, settings.cwd, columns)))
     }
     return statusBarLayoutPlan(
         width = statusBarWidth(columns),
         itemWidths = widths,
         settingsWidth = buttonWidth(SettingsLabel),
     ).rowCount
+}
+
+internal fun workspaceButtonLabel(environmentName: String?, directory: String, columns: Int): String {
+    val workspace = formatWorkspaceDirectory(environmentName, directory)
+    val maximum = (statusBarWidth(columns) - buttonWidth("")).coerceAtLeast(1)
+    if (workspace.isBlank() || maximum <= 4) return "cwd".ellipsizeToTerminalWidth(maximum)
+    if (workspace.terminalCellWidth() <= maximum) return workspace
+    val name = environmentName?.takeIf(String::isNotBlank).orEmpty()
+    val prefix = if (name.isEmpty()) "" else name.ellipsizeToTerminalWidth((maximum / 2).coerceAtLeast(1)) + ":"
+    return prefix + "…" + directory.takeLastFittingTerminalWidth(maximum - prefix.terminalCellWidth() - 1)
 }

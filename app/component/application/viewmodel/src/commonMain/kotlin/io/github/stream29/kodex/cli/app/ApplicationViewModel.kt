@@ -18,6 +18,7 @@ import io.github.stream29.kodex.app.sessionrename.contract.SessionRenameViewMode
 import io.github.stream29.kodex.app.application.contract.RenameSessionPopupViewModel
 import io.github.stream29.kodex.app.pathpicker.contract.DirectoryPickerViewModel
 import io.github.stream29.kodex.app.workingdirectory.createWorkingDirectoryViewModel
+import io.github.stream29.kodex.app.workingdirectory.createWorkspaceDirectoryViewModel
 import io.github.stream29.kodex.app.workingdirectory.contract.WorkingDirectoryDependencies
 import io.github.stream29.kodex.app.session.contract.NewSessionViewModel
 import io.github.stream29.kodex.app.session.contract.NewSessionViewModelArguments
@@ -421,13 +422,35 @@ internal class ApplicationViewModelImpl(
             ensureOpen()
             if (!isCurrentPage(target)) return@withLock null
             val agent = target.agent
-            val envId = resolveEnvironmentId(target.tab, agent)
-            val created = ApplicationPopupState.WorkingDirectory(createWorkingDirectoryViewModel(
-                picker = createDirectoryPicker(agent.settings.value.cwd, envId),
-                dependencies = WorkingDirectoryDependencies { cwd ->
-                    if (isCurrentPage(target)) agent.updateWorkingDirectory(cwd)
-                },
-            ))
+            val initialSnapshot = agent.workspace.value
+            val envId = initialSnapshot?.environmentId ?: resolveEnvironmentId(target.tab, agent)
+            val initialCwd = initialSnapshot?.workingDirectory ?: agent.settings.value.cwd
+            val isRootAgent = target.tab is PersistedSessionViewModel &&
+                target.tab.rootAgent.value === agent &&
+                mutableNavigation.value.parentAgentIds[target.tab.agentId] == null
+            val canChangeEnv = isRootAgent && newSession.environments.value.isNotEmpty()
+            val created = ApplicationPopupState.WorkingDirectory(createWorkspaceDirectoryViewModel(
+                initialEnvironmentId = envId,
+                initialDirectory = initialCwd,
+                environments = newSession.environments,
+                canChangeEnvironment = canChangeEnv,
+                createPicker = createDirectoryPicker,
+            ) { chosenEnvId, cwd ->
+                check(isCurrentPage(target)) { "The working directory changed. Open the picker again." }
+                if (chosenEnvId == envId && agent.workspace.value == null) {
+                    check(resolveEnvironmentId(target.tab, agent) == envId && agent.settings.value.cwd == initialCwd) {
+                        "The working directory changed. Open the picker again."
+                    }
+                    agent.updateWorkingDirectory(cwd)
+                } else {
+                    agent.updateWorkspace(
+                        expectedEnvironmentId = envId,
+                        expectedWorkingDirectory = initialCwd,
+                        targetEnvironmentId = chosenEnvId.ifEmpty { envId },
+                        targetWorkingDirectory = cwd,
+                    )
+                }
+            })
             workingDirectoryOwner = created to target.tab
             installPopup(created)
         }
@@ -500,19 +523,41 @@ internal class ApplicationViewModelImpl(
     ): ApplicationPopupState.WorkingDirectory = commandMutex.withLock {
         ensureOpen()
         val sessionOwner = requireOwned(target)
+        val draftWorkspace = if (target === newSession) newSession.workspace?.value else null
         val envId = when {
-            target === newSession -> newSession.environmentId.value
+            target === newSession -> draftWorkspace?.environmentId ?: newSession.environmentId.value
             sessionOwner != null -> resolveEnvironmentId(sessionOwner, target as? AgentViewModel)
             target is AgentViewModel -> target.environmentId.value
             target is AgentTabViewModel -> target.environmentId.value
             else -> ""
         }
-        val created = ApplicationPopupState.WorkingDirectory(
+        val initialCwd = draftWorkspace?.directory ?: target.settings.value.cwd
+        val selection = if (target === newSession) {
+            createWorkspaceDirectoryViewModel(
+                initialEnvironmentId = envId,
+                initialDirectory = initialCwd,
+                environments = newSession.environments,
+                canChangeEnvironment = true,
+                createPicker = createDirectoryPicker,
+            ) { environmentId, cwd ->
+                // In-memory/test callers can be unbound. Cloud changes are always paired.
+                if (environmentId.isEmpty()) newSession.updateWorkingDirectory(cwd)
+                else {
+                    newSession.updateEnvironmentAndDirectory(environmentId, cwd)
+                    newSession.workspace?.value?.let { committed ->
+                        check(committed.environmentId == environmentId && committed.directory == cwd) {
+                            "The selected workspace is no longer available."
+                        }
+                    }
+                }
+            }
+        } else {
             createWorkingDirectoryViewModel(
-                picker = createDirectoryPicker(target.settings.value.cwd, envId),
+                picker = createDirectoryPicker(initialCwd, envId),
                 dependencies = WorkingDirectoryDependencies(target::updateWorkingDirectory),
-            ),
-        )
+            )
+        }
+        val created = ApplicationPopupState.WorkingDirectory(selection)
         workingDirectoryOwner = sessionOwner?.let { created to it }
         installPopup(created)
     }

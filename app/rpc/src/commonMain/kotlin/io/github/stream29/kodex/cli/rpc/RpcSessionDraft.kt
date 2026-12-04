@@ -13,6 +13,7 @@ import io.github.stream29.kodex.app.agent.contract.ComposerRequestInputPresentat
 import io.github.stream29.kodex.app.agent.contract.ComposerRuntimePort
 import io.github.stream29.kodex.app.agent.contract.ComposerSubmitPort
 import io.github.stream29.kodex.app.agent.contract.ComposerViewModel
+import io.github.stream29.kodex.app.session.contract.NewSessionWorkspace
 import io.github.stream29.kodex.cli.agent.createComposerViewModel
 import io.github.stream29.kodex.cli.newsession.NewSessionDraftPort
 import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
@@ -65,6 +66,9 @@ public actual class RpcSessionDraft actual constructor(
     })
     private val composerScope = CoroutineScope(ownerScope.coroutineContext + owner)
     actual override val environmentId: StateFlow<String> = location.projectState { it.environmentId }
+    actual override val workspace: StateFlow<NewSessionWorkspace> = location.projectState {
+        NewSessionWorkspace(it.environmentId, it.path)
+    }
     actual override val environments: StateFlow<List<EnvironmentDescriptor>> = global.environments
     actual override val settings: StateFlow<KodexAgentSettings> =
         combine(global.settings.projectState { it.newSession }, location) { defaults, loc -> project(defaults, loc.path) }
@@ -172,7 +176,7 @@ public actual class RpcSessionDraft actual constructor(
     private suspend fun resolveHome(expected: DraftLocation) {
         if (expected.environmentId.isBlank() || expected.path != "~") return
         val validated = try {
-            views.services.global.validateDirectory(
+            views.validateDirectory(
                 DirectoryQuery(path = "~", launchBaseDirectory = "", environmentId = expected.environmentId),
             )
         } catch (cancelled: CancellationException) {
@@ -205,7 +209,7 @@ public actual class RpcSessionDraft actual constructor(
             if (capturedLocation.environmentId !in environments.value.onlineIds() || capturedLocation.path.isBlank()) {
                 return null
             }
-            val index = views.services.global.createSession(capturedLocation.path, capturedLocation.environmentId)
+            val index = views.createSession(capturedLocation.path, capturedLocation.environmentId)
             checkOpen()
             val persisted = open(index)
             checkOpen()

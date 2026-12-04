@@ -7,6 +7,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettin
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 
 @Composable
+@Suppress("UNUSED_PARAMETER")
 public actual fun ApplicationDraftStatusContent(
     settings: KodexAgentSettings, runtimeConfiguration: RuntimeConfigurationViewModel,
     renderer: AgentStatusRenderer, onBrowseWorkingDirectory: () -> Unit, onOpenSettings: () -> Unit,
@@ -17,8 +18,8 @@ public actual fun ApplicationDraftStatusContent(
     renderer.Frame(
         regular = {
             renderer.Configuration(runtimeConfiguration)
-            renderer.EnvironmentSelector(selectedEnvironmentId, environments, onSelectEnvironment)
-            renderer.Directory(settings.cwd, onBrowseWorkingDirectory)
+            val environment = environments.firstOrNull { it.environmentId.value == selectedEnvironmentId }
+            renderer.Workspace(environment?.displayName, settings.cwd, environment?.status, onBrowseWorkingDirectory)
         },
         settings = { renderer.Settings(onOpenSettings) },
     )

@@ -339,7 +339,7 @@ val newSessionStatusBarTest by testSuite {
         }
     }
 
-    test("environment selector only offers online daemons and preserves row measurement parity") {
+    test("one workspace button uses the environment name and preserves row measurement parity") {
         val linuxDaemon = EnvironmentDescriptor(
             EnvironmentId("workstation"), "Workstation", OsPlatform.Linux, "workstation.lan",
             EnvironmentCapabilities(), EnvironmentStatus.Online,
@@ -362,9 +362,6 @@ val newSessionStatusBarTest by testSuite {
         )
         val revoked = remoteOffline.copy(environmentId = EnvironmentId("retired"), displayName = "Retired daemon", status = EnvironmentStatus.Revoked)
         val environments = listOf(linuxDaemon, remoteMac, remoteOffline, revoked)
-        var selectedEnvId by mutableStateOf("workstation")
-        val selectedCalls = mutableListOf<String>()
-
         runMosaicTest {
             val settings = testSettings(Path("/workspace"))
             val initial = setContentAndSnapshot {
@@ -378,45 +375,16 @@ val newSessionStatusBarTest by testSuite {
                             dropdowns = dropdowns,
                             onBrowseWorkingDirectory = {},
                             onOpenSettings = {},
-                            selectedEnvironmentId = selectedEnvId,
+                            selectedEnvironmentId = "workstation",
                             environments = environments,
-                            onSelectEnvironment = { envId ->
-                                selectedCalls += envId
-                                selectedEnvId = envId
-                            },
-                        )
-                        NewSessionEnvironmentMenu(
-                            selectedEnvironmentId = selectedEnvId,
-                            environments = environments,
-                            dropdowns = dropdowns,
-                            onSelectEnvironment = { envId ->
-                                selectedCalls += envId
-                                selectedEnvId = envId
-                            },
                         )
                     }
                 }
             }
-            val triggerText = "[env: Workstation]"
-            assertTrue(triggerText in initial, initial)
-            val triggerRow = initial.lines().indexOfFirst { triggerText in it }
-            assertTrue(triggerRow >= 0, initial)
-            val triggerCol = initial.lines()[triggerRow].indexOf(triggerText) + 1
-
-            sendMouseEvent(MouseEvent(triggerCol, triggerRow, MouseEvent.Type.Press, MouseEvent.Button.Left))
-            awaitSnapshot()
-            sendMouseEvent(MouseEvent(triggerCol, triggerRow, MouseEvent.Type.Release))
-            val menu = awaitSnapshotContaining("MacBook Pro · macOS · mac.local · Online")
-            assertFalse("Xiaoxin Ubuntu" in menu, menu)
-            assertFalse("Retired daemon" in menu, menu)
-
-            sendKeyEvent(KeyboardEvent(KeyboardEvent.Down))
-            sendKeyEvent(KeyboardEvent(codepoint = 13))
-            awaitSnapshotContaining("[env: MacBook Pro]")
+            assertTrue("[Workstation:/workspace]" in initial, initial)
+            assertFalse("[env:" in initial, initial)
+            assertFalse("[/workspace]" in initial, initial)
         }
-
-        assertEquals(listOf("macbook"), selectedCalls)
-        assertEquals("macbook", selectedEnvId)
 
         // Verify newSessionStatusBarRows measurement parity across narrow and wide viewports & statuses
         for (envId in listOf("", "workstation", "macbook", "xiaoxin", "retired")) {

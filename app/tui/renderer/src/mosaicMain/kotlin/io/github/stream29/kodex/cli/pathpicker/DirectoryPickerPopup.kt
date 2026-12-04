@@ -37,6 +37,21 @@ private fun BoxScope.DirectoryDialog(
     }
     val width = (terminal.size.columns - 4).coerceIn(1, 84)
     val listRows = (terminal.size.rows - 9).coerceIn(1, 16)
+    val choices = presentation.environmentChoices
+    val chooseEnvironment = presentation.onChooseEnvironment?.takeIf { choices.isNotEmpty() }
+    val environmentDropdown = if (chooseEnvironment != null) rememberTuiDropdownState() else null
+    val selectFocus = remember { FocusRequester() }
+    val envBadge = presentation.environmentLabel?.takeIf(String::isNotBlank)
+        ?: presentation.environmentId.takeIf(String::isNotBlank)
+    LaunchedEffect(environmentDropdown?.expanded, presentation.selectionEnabled) {
+        if (environmentDropdown?.expanded == false && presentation.selectionEnabled) {
+            repeat(3) {
+                withFrameNanos { }
+                if (selectFocus.requestFocus()) return@LaunchedEffect
+            }
+        }
+    }
+
     TuiDialog(
         onDismissRequest = onDismiss, onEscapeRequest = onEscape,
         modifier = Modifier.width(width).background(DirectoryBackground)
@@ -56,21 +71,40 @@ private fun BoxScope.DirectoryDialog(
             },
     ) {
         Column(Modifier.fillMaxWidth().background(DirectoryBackground)) {
-            val envBadge = presentation.environmentLabel?.takeIf(String::isNotBlank)
-                ?: presentation.environmentId.takeIf(String::isNotBlank)
-            val headerTitle = if (envBadge != null) "Select directory [$envBadge]" else presentation.title
-            Text(
-                headerTitle.ellipsizeToTerminalWidth(width),
-                Modifier.fillMaxWidth().background(TuiTheme.colorScheme.primary),
-                color = TuiTheme.colorScheme.onPrimary, textStyle = TuiTheme.typography.headline,
-            )
+            val headerBackground = TuiTheme.colorScheme.primary
+            val headerForeground = TuiTheme.colorScheme.onPrimary
+            if (environmentDropdown != null) {
+                val label = envBadge ?: choices.firstOrNull { it.selected }?.label ?: "Environment"
+                Row(Modifier.fillMaxWidth().background(headerBackground)) {
+                    val title = "Select directory ".ellipsizeToTerminalWidth((width - 6).coerceAtLeast(1))
+                    val badgeWidth = (width - title.length - 4).coerceAtLeast(1)
+                    Text(
+                        title,
+                        color = headerForeground, textStyle = TuiTheme.typography.headline,
+                    )
+                    TuiDropdownTrigger(
+                        environmentDropdown, "${label.ellipsizeToTerminalWidth(badgeWidth)} ▾",
+                        color = headerForeground,
+                    )
+                }
+            } else {
+                val headerTitle = if (envBadge != null) "Select directory [$envBadge]" else presentation.title
+                Text(
+                    headerTitle.ellipsizeToTerminalWidth(width),
+                    Modifier.fillMaxWidth().background(headerBackground),
+                    color = headerForeground, textStyle = TuiTheme.typography.headline,
+                )
+            }
             Text(presentation.directory.ellipsizeToTerminalWidth(width), Modifier.fillMaxWidth().background(DirectoryBackground), color = DirectoryForeground)
             Text(
                 "Filter: ${presentation.filter.ifEmpty { "type letters" }}".ellipsizeToTerminalWidth(width),
                 Modifier.fillMaxWidth().background(DirectoryBackground), color = DirectoryForeground,
             )
             Row(Modifier.fillMaxWidth().background(TuiTheme.colorScheme.primary)) {
-                TuiButton(presentation.selectLabel, color = TuiTheme.colorScheme.onPrimary, autoFocus = true, onClick = onConfirm)
+                TuiButton(
+                    presentation.selectLabel, color = TuiTheme.colorScheme.onPrimary,
+                    enabled = presentation.selectionEnabled, focusRequester = selectFocus, autoFocus = true, onClick = onConfirm,
+                )
             }
             Box(Modifier.fillMaxWidth().height(listRows).background(DirectoryBackground)) {
                 LazyColumn(state = list, modifier = Modifier.fillMaxWidth().height(listRows)) {
@@ -91,6 +125,21 @@ private fun BoxScope.DirectoryDialog(
             }
             Row(Modifier.fillMaxWidth().background(TuiTheme.colorScheme.primary)) {
                 TuiButton(presentation.cancelLabel, color = TuiTheme.colorScheme.onPrimary, onClick = onDismiss)
+            }
+        }
+    }
+
+    // A sibling above the modal is needed for the menu to receive clicks before the dialog barrier.
+    if (environmentDropdown != null && chooseEnvironment != null) {
+        TuiDropdownMenu(environmentDropdown) {
+            for (option in choices) {
+                TuiPopupMenuItem(
+                    key = option.id, selected = option.selected, enabled = option.enabled,
+                    onClick = {
+                        environmentDropdown.dismiss()
+                        chooseEnvironment(option.id)
+                    },
+                ) { Text(option.label) }
             }
         }
     }

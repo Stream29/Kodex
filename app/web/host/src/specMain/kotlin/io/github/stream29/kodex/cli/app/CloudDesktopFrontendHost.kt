@@ -13,8 +13,8 @@ import kotlinx.io.Source
  * exchanges a single-use launch ticket for an `HttpOnly; SameSite=Strict` session cookie, enforces
  * strict `Host`/`Origin` and CSP (`connect-src 'self' ws://127.0.0.1:<port>`), proxies
  * `GET /api/v1/auth/session` with `hostManagedAuth = true` and the public backend URL for onboarding,
- * and relays `/rpc/v1` WebSocket frames
- * 1:1 to the canonical upstream Cloud Backend without deserializing kRPC.
+ * and forwards the registered `/api` business HTTP/SSE operations with the host credential.
+ * The legacy `/rpc/v1` WebSocket relay remains connected pending the coordinated cutover.
  */
 public expect suspend fun <R> withCloudDesktopFrontendHost(
     backendUrl: String,

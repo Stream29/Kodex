@@ -212,7 +212,7 @@ val offscreenAgentStatusTest by testSuite {
     }
 
     for (dark in listOf(false, true)) {
-        test("active Agent renders bound environment status pill across Online Offline and Revoked dark=$dark") { runtimeScene { _, child, _ ->
+        test("active Agent renders one workspace button with an accessible environment status dark=$dark") { runtimeScene { _, child, _ ->
             val agent = StatusTestAgent(child)
             var status by mutableStateOf(EnvironmentStatus.Online)
             val scene = OffscreenScene.create(width = 900, height = 160) {
@@ -239,23 +239,24 @@ val offscreenAgentStatusTest by testSuite {
                 }
             }
             try {
-                scene.settle {
-                    scene.hasText("env: MacBook Pro") &&
-                        scene.hasDescription("Environment: MacBook Pro (Online)")
+                val workspace = "MacBook Pro:/workspace/app"
+                suspend fun settleStatus(label: String) {
+                    scene.settle {
+                        scene.hasText(workspace) && scene.nodes().any { node ->
+                            node.config.getOrNull(SemanticsProperties.ContentDescription)
+                                ?.contains("Working directory: $workspace") == true &&
+                                node.config.getOrNull(SemanticsProperties.StateDescription) == label
+                        }
+                    }
                 }
+                settleStatus("Online")
                 val onlineRaster = scene.frame()
                 status = EnvironmentStatus.Offline
-                scene.settle {
-                    scene.hasText("env: MacBook Pro · Offline") &&
-                        scene.hasDescription("Environment: MacBook Pro (Offline)")
-                }
+                settleStatus("Offline")
                 val offlineRaster = scene.frame()
-                assertFalse(onlineRaster.contentEquals(offlineRaster), "Offline environment badge must change visible rendering")
+                assertFalse(onlineRaster.contentEquals(offlineRaster), "Offline workspace must change visible rendering")
                 status = EnvironmentStatus.Revoked
-                scene.settle {
-                    scene.hasText("env: MacBook Pro · Revoked") &&
-                        scene.hasDescription("Environment: MacBook Pro (Revoked)")
-                }
+                settleStatus("Revoked")
             } finally { scene.close() }
         } }
     }

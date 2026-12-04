@@ -19,18 +19,25 @@ public actual fun AgentPageContent(
         val pendingSteer = viewModel.pendingSteer.collectAsState().value
         val pendingRequest = viewModel.requestUserInput.state.collectAsState().value as? RequestUserInputState.Pending
         val settings = viewModel.settings.collectAsState().value
+        val workspaceSnapshot = viewModel.workspace.collectAsState().value
         val tokenCount = viewModel.tokenCount.collectAsState().value
         val composer = viewModel.composer.state.collectAsState().value
         val duration = viewModel.history.activeTurnDuration.collectAsState().value
         val followsLatest = viewModel.history.followsLatest.collectAsState().value
-        val environmentId = viewModel.environmentId.collectAsState().value
+        val rawEnvironmentId = viewModel.environmentId.collectAsState().value
+        val environmentId = (workspaceSnapshot?.environmentId ?: rawEnvironmentId).trim()
+        val effectiveSettings = if (workspaceSnapshot != null && workspaceSnapshot.workingDirectory != settings.cwd) {
+            settings.copy(cwd = workspaceSnapshot.workingDirectory)
+        } else {
+            settings
+        }
         val environment = viewModel.environment.collectAsState().value
         val inputs = AgentPageMeasureInputs(
             composer = composer,
             pendingSteer = pendingSteer,
             state = state,
             running = running,
-            settings = settings,
+            settings = effectiveSettings,
             tokenCount = tokenCount,
             pendingToolPanelCount = if (pendingRequest != null) 1 else 0,
             environmentId = environmentId,
@@ -43,7 +50,7 @@ public actual fun AgentPageContent(
             AgentHistorySeparatorContent(duration, !followsLatest, viewModel.history::requestScrollToLatest, renderer.separator)
             slots.Composer(viewModel.composer, newLineKey, autoFocus = pendingRequest == null)
             AgentRuntimeStatusContent(
-                viewModel, state, running, settings, tokenCount, renderer.status,
+                viewModel, state, running, effectiveSettings, tokenCount, renderer.status,
                 onBrowseWorkingDirectory, onOpenSettings,
                 environmentId = environmentId,
                 environment = environment,

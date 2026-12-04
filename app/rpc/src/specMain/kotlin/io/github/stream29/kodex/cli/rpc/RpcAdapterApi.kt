@@ -19,6 +19,7 @@ import io.github.stream29.kodex.app.environmentsettings.EnvironmentSettingsViewM
 import io.github.stream29.kodex.app.hooksettings.HookSettingsViewModel
 import io.github.stream29.kodex.app.mcpsettings.McpSettingsViewModel
 import io.github.stream29.kodex.app.session.contract.AgentTabViewModel
+import io.github.stream29.kodex.app.session.contract.NewSessionWorkspace
 import io.github.stream29.kodex.app.session.contract.PersistedSessionLifecycleState
 import io.github.stream29.kodex.app.session.contract.PersistedSessionViewModel
 import io.github.stream29.kodex.app.session.contract.PersistedSessionViewModelRegistry
@@ -247,6 +248,7 @@ public expect class RpcSessionDraft(
     override val settings: StateFlow<KodexAgentSettings>
     override val composer: ComposerViewModel
     override val environmentId: StateFlow<String>
+    override val workspace: StateFlow<NewSessionWorkspace>
     override val environments: StateFlow<List<EnvironmentDescriptor>>
 
     /** Freeze only this intent's target fields, preserving unrelated fields on CAS retry. */

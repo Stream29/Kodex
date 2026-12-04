@@ -47,7 +47,6 @@ import io.github.stream29.kodex.cli.settings.NewLineKey
 import io.github.stream29.kodex.cli.settings.SidebarContent
 import io.github.stream29.kodex.cli.settings.ToolWindowId
 import io.github.stream29.kodex.cli.settings.ToolWindowSide
-import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
@@ -338,8 +337,10 @@ public actual fun SessionTreeCliScreen(
                             ApplicationPageContent(
                                 viewModel, navigation, onOperationFailure,
                                 newSession = { draft, submit ->
-                                    val draftSettings by draft.settings.collectAsState()
-                                    val selectedEnvId by draft.environmentId.collectAsState()
+                                    val settings by draft.settings.collectAsState()
+                                    val workspace = draft.workspace?.collectAsState()?.value
+                                    val draftSettings = if (workspace == null) settings else settings.copy(cwd = workspace.directory)
+                                    val selectedEnvId = workspace?.environmentId ?: draft.environmentId.collectAsState().value
                                     val availableEnvironments by draft.environments.collectAsState()
                                     NewSessionScreen(
                                         viewModel = draft,
@@ -363,10 +364,7 @@ public actual fun SessionTreeCliScreen(
                                                 runtimeConfiguration = draft.runtimeConfiguration,
                                                 dropdowns = runtimeDropdowns,
                                                 onBrowseWorkingDirectory = {
-                                                    val id = draft.environmentId.value
-                                                    if (draft.environments.value.any {
-                                                        it.status == EnvironmentStatus.Online && it.environmentId.value == id
-                                                    }) rootActions.browseWorkingDirectory(draft)
+                                                    rootActions.browseWorkingDirectory(draft)
                                                 },
                                                 onOpenSettings = {
                                                     rootActions.openSettings(null)
@@ -531,22 +529,6 @@ public actual fun SessionTreeCliScreen(
                     dropdowns = runtimeDropdowns,
                 )
             }
-            if (navigation.selection == ApplicationTabSelection.NewSession) {
-                val draft = viewModel.newSession
-                val selectedEnvId by draft.environmentId.collectAsState()
-                val availableEnvironments by draft.environments.collectAsState()
-                NewSessionEnvironmentMenu(
-                    selectedEnvironmentId = selectedEnvId,
-                    environments = availableEnvironments,
-                    dropdowns = runtimeDropdowns,
-                    onSelectEnvironment = { envId ->
-                        if (draft.environments.value.any {
-                            it.status == EnvironmentStatus.Online && it.environmentId.value == envId
-                        }) runWindowCommand { draft.selectEnvironment(envId) }
-                    },
-                )
-            }
-
             ApplicationPopupContent(
                 viewModel, popup, rememberMosaicApplicationPopupRenderer(), onOperationFailure, openMcpUrl,
             )

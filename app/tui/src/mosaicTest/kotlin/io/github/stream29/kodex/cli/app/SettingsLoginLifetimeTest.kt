@@ -185,8 +185,12 @@ val settingsLoginLifetimeTest by testSuite(compartment = { TestCompartment.RealT
                     SessionTreeCliScreen(app.viewModel, app.newLineKey, app.sidebarSettings)
                 }
                 }
-                val cwdLabel = io.github.stream29.kodex.cli.components.workingDirectoryStatusLabel(
-                    singleton.settings.value.cwd, 80,
+                val environmentName = singleton.environments.value.firstOrNull {
+                    it.environmentId.value == singleton.environmentId.value
+                }?.displayName
+                val cwdLabel = io.github.stream29.kodex.env.protocol.formatWorkspaceDirectory(
+                    environmentName,
+                    singleton.settings.value.cwd,
                 )
                 val cwdButton = "[$cwdLabel]"
                 val draftSnapshot = awaitRootText(cwdButton)

@@ -9,6 +9,12 @@ import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.daemonRegistrationCommand
 import kotlinx.coroutines.flow.StateFlow
 
+/** Paired location from one committed New Session draft revision. */
+public data class NewSessionWorkspace(
+    public val environmentId: String,
+    public val directory: String,
+)
+
 /**
  * Application-owned, reusable New Session surface, independent of persisted tabs.
  *
@@ -25,6 +31,8 @@ public interface NewSessionViewModel : AgentSettingsViewModel, AutoCloseable {
     /** Currently selected daemon identifier, or empty when none is available. */
     public val environmentId: StateFlow<String>
         get() = defaultAgentEnvironmentIdState()
+    public val workspace: StateFlow<NewSessionWorkspace>?
+        get() = null
     /** Live inventory of execution environments from the connected Backend. */
     public val environments: StateFlow<List<EnvironmentDescriptor>>
         get() = defaultSessionCatalogEnvironmentsState()

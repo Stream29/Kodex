@@ -4,6 +4,12 @@ import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.app.pathpicker.contract.*
 import io.github.stream29.kodex.app.workingdirectory.contract.WorkingDirectoryDependencies
 import io.github.stream29.kodex.app.workingdirectory.contract.WorkingDirectoryViewModel
+import io.github.stream29.kodex.env.protocol.EnvironmentCapabilities
+import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
+import io.github.stream29.kodex.env.protocol.EnvironmentId
+import io.github.stream29.kodex.env.protocol.EnvironmentStatus
+import io.github.stream29.kodex.env.protocol.OsPlatform
+import io.github.stream29.kodex.env.protocol.formatWorkspaceDirectory
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -110,7 +116,52 @@ val workingDirectoryViewModelTest by testSuite {
             assertEquals(1, browser.closes)
         }
     }
+    test("workspace switches the browser not the cwd and rejects results from an old browser") {
+        val inventory = MutableStateFlow(listOf(environment("a"), environment("b"), environment("offline", EnvironmentStatus.Offline)))
+        val opened = mutableListOf<Pair<String, String>>()
+        val selected = mutableListOf<Pair<String, String>>()
+        val vm = createWorkspaceDirectoryViewModel("a", "/repo", inventory, true, { path, id ->
+            opened += id to path
+            CountingBrowser()
+        }) { id, path -> selected += id to path }
+        val previous = vm.picker as CountingBrowser
+        vm.chooseEnvironment("offline")
+        assertSame(previous, vm.picker)
+        vm.chooseEnvironment("b")
+        val current = vm.picker as CountingBrowser
+        assertEquals(1, previous.closes)
+        assertEquals(listOf("a" to "/repo", "b" to "~"), opened)
+        assertFalse(vm.select(previous, "/repo"))
+        assertTrue(selected.isEmpty())
+        assertTrue(vm.select(current, "/repo"))
+        assertEquals(listOf("b" to "/repo"), selected)
+        assertEquals(1, current.closes)
+    }
+    test("locked environment cannot change and closing a second draft never writes") {
+        val inventory = MutableStateFlow(listOf(environment("a"), environment("b")))
+        val selected = mutableListOf<Pair<String, String>>()
+        val locked = createWorkspaceDirectoryViewModel("a", "/repo", inventory, false, { _, _ -> CountingBrowser() }) {
+            id, path -> selected += id to path
+        }
+        locked.chooseEnvironment("b")
+        assertEquals("a", locked.draft.value.environmentId)
+        assertTrue(locked.select(locked.picker, "/other"))
+        val draft = createWorkspaceDirectoryViewModel("a", "/repo", inventory, true, { _, _ -> CountingBrowser() }) {
+            id, path -> selected += id to path
+        }
+        draft.chooseEnvironment("b")
+        draft.close()
+        assertFalse(draft.select(draft.picker, "/repo"))
+        assertEquals(listOf("a" to "/other"), selected)
+    }
+    test("public cwd formatting does not parse drive letters or spaces") {
+        assertEquals("Build VM:C:\\Work tree", formatWorkspaceDirectory("Build VM", "C:\\Work tree"))
+        assertEquals("/repo", formatWorkspaceDirectory(null, "/repo"))
+    }
 }
+
+private fun environment(id: String, status: EnvironmentStatus = EnvironmentStatus.Online) =
+    EnvironmentDescriptor(EnvironmentId(id), "Public $id", OsPlatform.Linux, "test", EnvironmentCapabilities(), status)
 
 private class CountingBrowser : DirectoryPickerViewModel {
     override val state = MutableStateFlow(DirectoryPickerState(loadState = DirectoryPickerLoadState.Loading(1, "/start")))

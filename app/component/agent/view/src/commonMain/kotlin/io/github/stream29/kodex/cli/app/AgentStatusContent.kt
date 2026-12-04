@@ -43,14 +43,7 @@ public actual fun AgentRuntimeStatusContent(
                 renderer.Action("Compact", state.canCompact(running), viewModel::forceCompact)
             }
             renderer.Configuration(viewModel.runtimeConfiguration)
-            if (resolvedEnvironmentId.isNotEmpty()) {
-                renderer.Environment(AgentEnvironmentStatus(
-                    environmentId = resolvedEnvironmentId,
-                    displayName = descriptor?.displayName?.takeIf(String::isNotBlank) ?: resolvedEnvironmentId,
-                    status = descriptor?.status,
-                ))
-            }
-            renderer.Directory(settings.cwd, onBrowseWorkingDirectory)
+            renderer.Workspace(descriptor?.displayName, settings.cwd, descriptor?.status, onBrowseWorkingDirectory)
         },
         settings = { renderer.Settings(onOpenSettings) },
     )

@@ -40,7 +40,8 @@ internal fun ComposeNewSessionScreen(
             if (environments.none { it.status == EnvironmentStatus.Online }) {
                 ComposeDaemonOnboarding(viewModel.daemonRegistrationCommand, onOpenSettings)
             } else {
-                val selectedId = viewModel.environmentId.collectAsState().value
+                val workspace = viewModel.workspace?.collectAsState()?.value
+                val selectedId = workspace?.environmentId ?: viewModel.environmentId.collectAsState().value
                 val settings by viewModel.settings.collectAsState()
                 val selectedOnline = environments.any {
                     it.status == EnvironmentStatus.Online && it.environmentId.value == selectedId
@@ -64,8 +65,9 @@ internal fun ComposeNewSessionScreen(
                             }
                         }
                         ApplicationDraftStatusContent(
-                            settings, viewModel.runtimeConfiguration, rememberComposeAgentStatusRenderer(),
-                            { if (selectedOnline) onBrowseWorkingDirectory() }, onOpenSettings,
+                            if (workspace == null) settings else settings.copy(cwd = workspace.directory),
+                            viewModel.runtimeConfiguration, rememberComposeAgentStatusRenderer(),
+                            onBrowseWorkingDirectory, onOpenSettings,
                             selectedEnvironmentId = selectedId,
                             environments = environments,
                             onSelectEnvironment = { id ->

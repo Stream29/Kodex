@@ -17,7 +17,12 @@ import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.ReasoningEffort
 import io.github.stream29.kodex.openai.RequestUserInputMode
 import io.github.stream29.kodex.openai.ServiceTier
+import io.github.stream29.kodex.rpc.contract.http.AgentBusiness
+import io.github.stream29.kodex.rpc.contract.http.GlobalBusiness
 import io.github.stream29.kodex.rpc.local.BackendConnectionLost
+import io.github.stream29.kodex.rpc.models.DirectoryQuery
+import io.github.stream29.kodex.rpc.models.DirectoryValidationResult
+import io.github.stream29.kodex.utils.rpcexception.CacheNonceMismatch
 import io.github.stream29.kodex.utils.rpcexception.SessionNotActive
 import io.github.stream29.kodex.utils.rpcexception.SessionNotFound
 import io.github.stream29.kodex.utils.rpcexception.AgentNotActive
@@ -41,9 +46,12 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.merge
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -51,14 +59,109 @@ import kotlinx.coroutines.withContext
 import kotlinx.io.files.Path
 import kotlin.time.Instant
 
-public actual class RpcSessionViews actual constructor(
+internal interface SessionViewsBackend {
+    suspend fun unarchiveSession(rootAgentId: AgentId)
+    suspend fun isRootAgent(agentId: AgentId): Boolean
+    suspend fun archiveSession(rootAgentId: AgentId)
+    suspend fun deleteSession(rootAgentId: AgentId): Boolean
+    suspend fun getSessionEnvironmentId(agentId: AgentId): String
+    fun getSessionGroupsNonceFlow(): Flow<Long>
+    suspend fun validateDirectory(query: DirectoryQuery): DirectoryValidationResult
+    suspend fun createSession(cwd: String, environmentId: String): AgentId
+    suspend fun openBinding(
+        agentId: AgentId,
+        scope: CoroutineScope,
+        connectionAvailable: () -> Boolean,
+        afterActivation: suspend () -> Unit,
+        invalidate: (Throwable) -> Unit,
+    ): RpcSessionBinding
+}
+
+internal fun openHttpSessionViews(
     scope: CoroutineScope,
-    public actual val services: RpcServices,
+    global: GlobalBusiness,
+    agent: AgentBusiness,
+    models: StateFlow<List<ModelInfo>>,
+    reportUnhandledError: (Throwable) -> Unit,
+    environments: StateFlow<List<EnvironmentDescriptor>>,
+): RpcSessionViews = RpcSessionViews.createHttp(scope, global, agent, models, reportUnhandledError, environments)
+
+public actual class RpcSessionViews private constructor(
+    scope: CoroutineScope,
+    private val backend: SessionViewsBackend,
+    private val legacyServices: RpcServices?,
     private val models: StateFlow<List<ModelInfo>>,
     private val reportUnhandledError: (Throwable) -> Unit,
     private val connectionAvailable: () -> Boolean,
     public actual val environments: StateFlow<List<EnvironmentDescriptor>>,
 ) : PersistedSessionViewModelRegistry, AutoCloseable {
+    public actual constructor(
+        scope: CoroutineScope,
+        services: RpcServices,
+        models: StateFlow<List<ModelInfo>>,
+        reportUnhandledError: (Throwable) -> Unit,
+        connectionAvailable: () -> Boolean,
+        environments: StateFlow<List<EnvironmentDescriptor>>,
+    ) : this(
+        scope = scope,
+        backend = legacySessionViewsBackend(services),
+        legacyServices = services,
+        models = models,
+        reportUnhandledError = reportUnhandledError,
+        connectionAvailable = connectionAvailable,
+        environments = environments,
+    )
+
+    public actual val services: RpcServices
+        get() = requireNotNull(legacyServices) { "HTTP session views do not expose legacy RpcServices." }
+
+    internal suspend fun validateDirectory(query: DirectoryQuery): DirectoryValidationResult =
+        backend.validateDirectory(query)
+
+    internal suspend fun createSession(cwd: String, environmentId: String): AgentId =
+        backend.createSession(cwd, environmentId)
+
+    internal companion object {
+        fun createHttp(
+            scope: CoroutineScope,
+            global: GlobalBusiness,
+            agent: AgentBusiness,
+            models: StateFlow<List<ModelInfo>>,
+            reportUnhandledError: (Throwable) -> Unit,
+            environments: StateFlow<List<EnvironmentDescriptor>>,
+        ): RpcSessionViews = RpcSessionViews(
+            scope = scope,
+            backend = object : SessionViewsBackend {
+                override suspend fun unarchiveSession(rootAgentId: AgentId) = global.unarchiveSession(rootAgentId)
+                override suspend fun isRootAgent(agentId: AgentId): Boolean = global.isRootAgent(agentId)
+                override suspend fun archiveSession(rootAgentId: AgentId) = global.archiveSession(rootAgentId)
+                override suspend fun deleteSession(rootAgentId: AgentId): Boolean = global.deleteSession(rootAgentId)
+                override suspend fun getSessionEnvironmentId(agentId: AgentId): String =
+                    global.getSessionEnvironmentId(agentId)
+                override fun getSessionGroupsNonceFlow(): Flow<Long> = global.getSessionGroupsNonceFlow()
+                override suspend fun validateDirectory(query: DirectoryQuery): DirectoryValidationResult =
+                    global.validateDirectory(query)
+                override suspend fun createSession(cwd: String, environmentId: String): AgentId =
+                    global.createSession(cwd, environmentId)
+                override suspend fun openBinding(
+                    agentId: AgentId,
+                    scope: CoroutineScope,
+                    connectionAvailable: () -> Boolean,
+                    afterActivation: suspend () -> Unit,
+                    invalidate: (Throwable) -> Unit,
+                ): RpcSessionBinding {
+                    agent.keepAgentAlive(agentId)
+                    afterActivation()
+                    return RpcSessionBinding.createFromHttp(global, agent, scope, agentId, invalidate)
+                }
+            },
+            legacyServices = null,
+            models = models,
+            reportUnhandledError = reportUnhandledError,
+            connectionAvailable = { true },
+            environments = environments,
+        )
+    }
     private val owner = SupervisorJob(scope.coroutineContext[Job])
     private val localScope = CoroutineScope(scope.coroutineContext + owner)
     private val mutex = Mutex()
@@ -102,7 +205,7 @@ public actual class RpcSessionViews actual constructor(
             throw error
         }
         // A direct Agent open may have created a root handle without unarchiving it.
-        if (unarchive && (alreadyReady || !view.tab.unarchivesOnFirstOpen)) services.global.unarchiveSession(rootAgentId)
+        if (unarchive && (alreadyReady || !view.tab.unarchivesOnFirstOpen)) backend.unarchiveSession(rootAgentId)
         return view
     }
 
@@ -113,7 +216,7 @@ public actual class RpcSessionViews actual constructor(
             views[agentId]
         }?.let { it.awaitReady(); return it }
         // O(1) root check without pulling the full session catalog or activating runtimes.
-        if (services.global.isRootAgent(agentId)) return openRoot(agentId, unarchive = false)
+        if (backend.isRootAgent(agentId)) return openRoot(agentId, unarchive = false)
         val tab = mutex.withLock {
             check(!closed)
             owner.ensureActive()
@@ -131,7 +234,7 @@ public actual class RpcSessionViews actual constructor(
     }
 
     private fun newTab(isRoot: Boolean, agentId: AgentId, unarchive: Boolean) =
-        RpcAgentTab(isRoot, agentId, unarchive, services, localScope, models, environments, reportUnhandledError, connectionAvailable)
+        RpcAgentTab(isRoot, agentId, unarchive, backend, localScope, models, environments, reportUnhandledError, connectionAvailable)
 
     actual override suspend fun releaseAgent(target: AgentTabViewModel) {
         when (target) {
@@ -161,10 +264,10 @@ public actual class RpcSessionViews actual constructor(
         view?.join()
     }
 
-    actual override suspend fun archive(rootAgentId: AgentId): Unit = services.global.archiveSession(rootAgentId)
-    actual override suspend fun unarchive(rootAgentId: AgentId): Unit = services.global.unarchiveSession(rootAgentId)
+    actual override suspend fun archive(rootAgentId: AgentId): Unit = backend.archiveSession(rootAgentId)
+    actual override suspend fun unarchive(rootAgentId: AgentId): Unit = backend.unarchiveSession(rootAgentId)
     actual override suspend fun delete(rootAgentId: AgentId): Boolean =
-        services.global.deleteSession(rootAgentId).also { if (it) release(rootAgentId) }
+        backend.deleteSession(rootAgentId).also { if (it) release(rootAgentId) }
 
     actual override suspend fun shutdown(): Unit {
         currentCoroutineContext().ensureActive()
@@ -212,7 +315,7 @@ internal class RpcAgentTab(
     private val isRoot: Boolean,
     override val agentId: AgentId,
     val unarchivesOnFirstOpen: Boolean,
-    private val services: RpcServices,
+    private val backend: SessionViewsBackend,
     scope: CoroutineScope,
     private val models: StateFlow<List<ModelInfo>>,
     private val environments: StateFlow<List<EnvironmentDescriptor>>,
@@ -281,14 +384,15 @@ internal class RpcAgentTab(
                 val next = withContext(bindingScope.coroutineContext) {
                     openBinding(agentId, bindingScope, failed) {
                         if (isRoot && unarchivesOnFirstOpen && !initial.isCompleted) {
-                            services.global.unarchiveSession(agentId)
+                            backend.unarchiveSession(agentId)
                         }
                     }
                 }
                 owner.ensureActive()
                 bindingJob.ensureActive()
-                val resolvedEnv = try {
-                    services.global.getSessionEnvironmentId(agentId).trim()
+                val initialWorkspace = if (next.hasWorkspaceApi) next.getWorkspace() else null
+                val resolvedEnv = initialWorkspace?.environmentId?.trim() ?: try {
+                    backend.getSessionEnvironmentId(agentId).trim()
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (_: Exception) {
@@ -299,13 +403,6 @@ internal class RpcAgentTab(
                 bindingScope.launch(start = CoroutineStart.UNDISPATCHED) {
                     next.settings.collect { mutableSettings.value = it }
                 }
-                bindingScope.launch {
-                    // Directory settings and the root binding are stored separately. In particular,
-                    // a move to the same path on another daemon need not change the settings value.
-                    services.global.getSessionGroupsNonceFlow().collect {
-                        mutableEnvironmentId.value = services.global.getSessionEnvironmentId(agentId).trim()
-                    }
-                }
                 mutableBinding.value = next
                 val nextAgent = createRpcAgentViewModel(
                     next,
@@ -314,7 +411,28 @@ internal class RpcAgentTab(
                     reportUnhandledError,
                     mutableEnvironmentId,
                     environments,
+                    initialWorkspace = initialWorkspace,
+                    onWorkspaceUpdated = { updated -> mutableEnvironmentId.value = updated.environmentId.trim() },
                 )
+                if (next.hasWorkspaceApi) {
+                    bindingScope.launch {
+                        merge(
+                            backend.getSessionGroupsNonceFlow().map { },
+                            next.latestIndex.drop(1).map { },
+                        ).collect {
+                            val refreshed = next.getWorkspace()
+                            nextAgent.applyWorkspaceSnapshot(refreshed)
+                        }
+                    }
+                } else {
+                    bindingScope.launch {
+                        // Directory settings and the root binding are stored separately. In particular,
+                        // a move to the same path on another daemon need not change the settings value.
+                        backend.getSessionGroupsNonceFlow().collect {
+                            mutableEnvironmentId.value = backend.getSessionEnvironmentId(agentId).trim()
+                        }
+                    }
+                }
                 owner.ensureActive()
                 mutableAgent.value = nextAgent
                 mutableStatus.value = SessionViewStatus.Ready
@@ -355,23 +473,7 @@ internal class RpcAgentTab(
     private suspend fun openBinding(
         agentId: AgentId, scope: CoroutineScope, failed: CompletableDeferred<Throwable>,
         afterActivation: suspend () -> Unit = {},
-    ): RpcSessionBinding {
-        services.runtime.keepAgentAlive(agentId)
-        afterActivation()
-        scope.launch {
-            while (true) {
-                delay(20_000)
-                if (connectionAvailable()) {
-                    try { services.runtime.keepAgentAlive(agentId) }
-                    catch (failure: Throwable) {
-                        currentCoroutineContext().ensureActive()
-                        if (connectionAvailable()) throw failure
-                    }
-                }
-            }
-        }
-        return RpcSessionBinding.create(services, scope, agentId = agentId) { failed.complete(it) }
-    }
+    ): RpcSessionBinding = backend.openBinding(agentId, scope, connectionAvailable, afterActivation) { failed.complete(it) }
 
     fun isOpenBinding(target: RpcSessionBinding): Boolean = owner.isActive && binding.value === target
 
@@ -485,5 +587,42 @@ private fun Throwable.remoteReason(): Throwable {
     while (value is CancellationException && value.cause != null && value.cause !== value) {
         value = requireNotNull(value.cause)
     }
-    return value
+    return value.toKnownSessionRejectionOrNull() ?: value
+}
+
+private fun legacySessionViewsBackend(services: RpcServices): SessionViewsBackend = object : SessionViewsBackend {
+    override suspend fun unarchiveSession(rootAgentId: AgentId) = services.global.unarchiveSession(rootAgentId)
+    override suspend fun isRootAgent(agentId: AgentId): Boolean = services.global.isRootAgent(agentId)
+    override suspend fun archiveSession(rootAgentId: AgentId) = services.global.archiveSession(rootAgentId)
+    override suspend fun deleteSession(rootAgentId: AgentId): Boolean = services.global.deleteSession(rootAgentId)
+    override suspend fun getSessionEnvironmentId(agentId: AgentId): String =
+        services.global.getSessionEnvironmentId(agentId)
+    override fun getSessionGroupsNonceFlow(): Flow<Long> = services.global.getSessionGroupsNonceFlow()
+    override suspend fun validateDirectory(query: DirectoryQuery): DirectoryValidationResult =
+        services.global.validateDirectory(query)
+    override suspend fun createSession(cwd: String, environmentId: String): AgentId =
+        services.global.createSession(cwd, environmentId)
+    override suspend fun openBinding(
+        agentId: AgentId,
+        scope: CoroutineScope,
+        connectionAvailable: () -> Boolean,
+        afterActivation: suspend () -> Unit,
+        invalidate: (Throwable) -> Unit,
+    ): RpcSessionBinding {
+        services.runtime.keepAgentAlive(agentId)
+        afterActivation()
+        scope.launch {
+            while (true) {
+                delay(20_000)
+                if (connectionAvailable()) {
+                    try { services.runtime.keepAgentAlive(agentId) }
+                    catch (failure: Throwable) {
+                        currentCoroutineContext().ensureActive()
+                        if (connectionAvailable()) throw failure
+                    }
+                }
+            }
+        }
+        return RpcSessionBinding.create(services, scope, agentId = agentId, invalidate = invalidate)
+    }
 }

@@ -18,17 +18,16 @@ import io.github.stream29.kodex.app.ui.*
 import io.github.stream29.kodex.app.ui.compose.ComposeApplicationScreen
 import io.github.stream29.kodex.backend.BackendBusinessProtocol
 import io.github.stream29.kodex.cli.app.KodexApplication
+import io.github.stream29.kodex.cli.app.httpFrontendServices
 import io.github.stream29.kodex.cli.app.withFrontendApplication
 import io.github.stream29.kodex.rpc.browser.CloudSessionException
 import io.github.stream29.kodex.rpc.browser.fetchCloudSession
-import io.github.stream29.kodex.rpc.browser.withCloudBrowserClient
+import io.github.stream29.kodex.rpc.browser.withCloudBrowserBusinessClient
 import io.github.stream29.kodex.rpc.local.BackendConnectionState
-import io.github.stream29.kodex.rpc.local.FrontendRpcConnection
 import kotlinx.browser.document
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.await
 import kotlinx.coroutines.awaitCancellation
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import org.w3c.dom.HTMLElement
 import kotlin.js.Promise
@@ -55,7 +54,6 @@ private fun CloudBrowserApplication() {
     var hostManagedAuth by remember { mutableStateOf(isBrowserHostManaged()) }
     var signingOut by remember { mutableStateOf(false) }
     var application by remember { mutableStateOf<KodexApplication?>(null) }
-    var connection by remember { mutableStateOf<FrontendRpcConnection?>(null) }
     var message by remember { mutableStateOf<String?>(null) }
 
     LaunchedEffect(retry) {
@@ -85,14 +83,10 @@ private fun CloudBrowserApplication() {
                 tokenLabel = status.tokenLabel
                 phase = CloudAuthPhase.Authenticated
                 val connectionFailure = try {
-                    withCloudBrowserClient(baseUrl) { backendUrl, connected ->
-                        connection = connected
-                        withFrontendApplication(connected, backendUrl = backendUrl) { app ->
+                    withCloudBrowserBusinessClient { http ->
+                        withFrontendApplication(httpFrontendServices(http), backendUrl = status.backendUrl) { app ->
                             application = app
-                            // The host owns authentication and preserves its existing manual reconnect path.
-                            if (hostManagedAuth) awaitCancellation()
-                            connected.state.first { it == BackendConnectionState.Failed }
-                            connected.failureReason.value
+                            awaitCancellation()
                         }
                     }
                 } catch (cancelled: CancellationException) {
@@ -103,7 +97,6 @@ private fun CloudBrowserApplication() {
                     }
                     failure.message
                 } finally {
-                    connection = null
                     application = null
                     tokenLabel = null
                 }
@@ -149,9 +142,9 @@ private fun CloudBrowserApplication() {
 
     if (phase == CloudAuthPhase.BrowserSignIn) return
 
-    val activeConnection = connection.takeIf { phase == CloudAuthPhase.Authenticated }
-    val connectionState = activeConnection?.state?.collectAsState()?.value
-    val connectionFailure = activeConnection?.failureReason?.collectAsState()?.value
+    val app = application.takeIf { phase == CloudAuthPhase.Authenticated }
+    val connectionState = app?.connectionState?.collectAsState()?.value
+    val connectionFailure = app?.connectionFailureReason?.collectAsState()?.value
     val bannerMessage = message ?: connectionFailure?.takeIf { connectionState == BackendConnectionState.Failed }
 
     BoxWithConstraints(Modifier.fillMaxSize()) {
@@ -202,13 +195,14 @@ private fun CloudBrowserApplication() {
                     }
                 }
             }
-            val app = application.takeIf { phase == CloudAuthPhase.Authenticated }
+            val authenticatedApp = app
             when {
-                app != null -> {
-                    val backendState by app.connectionState.collectAsState()
+                authenticatedApp != null -> {
+                    val backendState by authenticatedApp.connectionState.collectAsState()
                     Box(Modifier.weight(1f).fillMaxWidth()) {
                         ComposeApplicationScreen(
-                            app.viewModel, app.newLineKey, app.sidebarSettings, app.reportUnhandledError,
+                            authenticatedApp.viewModel, authenticatedApp.newLineKey, authenticatedApp.sidebarSettings,
+                            authenticatedApp.reportUnhandledError,
                             // OAuth already belongs to the backend; the dialog presents the exact URL.
                             openExternalUrl = { false },
                             capabilities = backendState.settingsCapabilities(),

@@ -2,8 +2,14 @@ package io.github.stream29.kodex.cli.app
 
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.backend.BackendBusinessProtocol
+import io.github.stream29.kodex.backend.http.BusinessCommandNonceHeader
+import io.github.stream29.kodex.env.protocol.HttpUpgradeRejection
+import io.github.stream29.kodex.env.protocol.classifyHttpUpgradeFailure
+import io.github.stream29.kodex.rpc.contract.http.AgentBusinessRoutes
+import io.github.stream29.kodex.rpc.contract.http.GlobalBusinessRoutes
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.cio.CIO as ClientCIO
+import io.ktor.client.plugins.ResponseException
 import io.ktor.client.plugins.websocket.WebSockets as ClientWebSockets
 import io.ktor.client.plugins.websocket.webSocketSession
 import io.ktor.client.request.get
@@ -16,23 +22,15 @@ import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
 import io.ktor.http.contentType
-import io.ktor.server.application.ApplicationCallPipeline
 import io.ktor.server.application.call
-import io.ktor.server.application.install
 import io.ktor.server.cio.CIO as ServerCIO
 import io.ktor.server.engine.embeddedServer
-import io.ktor.server.request.path
+import io.ktor.server.request.receiveText
 import io.ktor.server.response.header
 import io.ktor.server.response.respondText
 import io.ktor.server.routing.get
+import io.ktor.server.routing.post as postRoute
 import io.ktor.server.routing.routing
-import io.ktor.server.websocket.WebSockets as ServerWebSockets
-import io.ktor.server.websocket.webSocket
-import io.ktor.websocket.CloseReason
-import io.ktor.websocket.Frame
-import io.ktor.websocket.close
-import io.ktor.websocket.readBytes
-import io.ktor.websocket.readText
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
@@ -50,7 +48,6 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
-import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
@@ -77,18 +74,168 @@ private fun extractSessionCookie(setCookieHeader: String?): String {
     return setCookieHeader.substringBefore(';')
 }
 
+val desktopBusinessRelayBoundaryTest by testSuite {
+    test("canonical routes, bounded bodies, strict headers and upstream redirect refusal") {
+        withContext(Dispatchers.Default) {
+            val redirect = MutableStateFlow(false)
+            val overBudget = MutableStateFlow(false)
+            val attempts = MutableStateFlow(0)
+            val reads = MutableStateFlow(0)
+            val redirectDestinations = MutableStateFlow(0)
+            val token = newDesktopSecret()
+            val nonce = "1700000000000.81ffeeb4-bbd5-44c5-a962-98d2f425f765"
+            val requestId = "390e5b44-414a-4f33-b53a-5f1b712153a1"
+            val upstream = embeddedServer(ServerCIO, host = "127.0.0.1", port = 0) {
+                routing {
+                    get("/vendor/api/v1/auth/session") {
+                        call.respondText("""{"authenticated":true,"business_protocol":"$BackendBusinessProtocol"}""",
+                            ContentType.Application.Json)
+                    }
+                    get("/vendor/api/agents/{agentId}/state") {
+                        reads.value++
+                        val headers = call.request.headers
+                        check(headers[HttpHeaders.Authorization] == "Bearer $token")
+                        check(headers[HttpHeaders.Cookie] == null && headers[HttpHeaders.Origin] == null)
+                        check(headers["X-Forwarded-Host"] == null && headers["X-Unapproved"] == null)
+                        check(headers[BusinessCommandNonceHeader] == null)
+                        check(headers[HttpHeaders.Accept] == "application/json")
+                        check(call.request.local.version == "HTTP/1.1")
+                        if (redirect.value) {
+                            call.response.header(HttpHeaders.Location, "/outside")
+                            call.respondText(token, status = HttpStatusCode.Found)
+                        } else {
+                            call.response.header(HttpHeaders.XRequestId, requestId)
+                            call.response.header(HttpHeaders.SetCookie, "do_not_copy=$token")
+                            call.response.header(HttpHeaders.Authorization, "Bearer $token")
+                            call.response.header(BusinessCommandNonceHeader, nonce)
+                            call.response.header("X-Unapproved", token)
+                            call.respondText(if (overBudget.value)
+                                "\"${"x".repeat(AgentBusinessRoutes.getState.budget.responseBytes)}\"" else "\"ok\"",
+                                ContentType.Application.Json)
+                        }
+                    }
+                    postRoute("/vendor/api/agents/{agentId}/messages") {
+                        attempts.value++
+                        check(call.request.headers.getAll(BusinessCommandNonceHeader) == listOf(nonce))
+                        check(call.request.headers.getAll(HttpHeaders.XRequestId) == listOf(requestId))
+                        check(call.receiveText().length > 16 * 1024)
+                        call.response.header(HttpHeaders.XRequestId, requestId)
+                        call.respondText("""{"code":"COMMAND_ATTEMPT_UNCONFIRMED","requestId":"$requestId","effect":"unknown"}""",
+                            ContentType.Application.Json, HttpStatusCode.Conflict)
+                    }
+                    get("/outside") {
+                        redirectDestinations.value++
+                        call.respondText("Should not be contacted")
+                    }
+                }
+            }
+            upstream.startSuspend()
+            try {
+                val port = upstream.engine.resolvedConnectors().single().port
+                val http = HttpClient(ClientCIO) { followRedirects = false }
+                try {
+                    withCloudDesktopFrontendHost(
+                        "http://127.0.0.1:$port/vendor", token, "test", ::openFixtureResource, ::newDesktopSecret,
+                    ) { launch ->
+                        val origin = launch.substringBefore("/launch")
+                        val cookie = extractSessionCookie(http.get(launch).headers[HttpHeaders.SetCookie])
+                        assertEquals(HttpStatusCode.Forbidden, http.get(launch).status)
+                        val state = "$origin/api/agents/37/state"
+                        val command = "$origin/api/agents/37/messages"
+                        fun io.ktor.client.request.HttpRequestBuilder.browser(originOverride: String = origin) {
+                            header(HttpHeaders.Cookie, cookie)
+                            header(HttpHeaders.Origin, originOverride)
+                            header(HttpHeaders.Accept, "application/json")
+                        }
+                        assertEquals(HttpStatusCode.Unauthorized, http.get(state) { header(HttpHeaders.Origin, origin) }.status)
+                        assertEquals(HttpStatusCode.Forbidden, http.get(state) { browser("https://else.invalid") }.status)
+                        assertEquals(HttpStatusCode.Forbidden, http.get(state) {
+                            browser(); header(HttpHeaders.Host, "else.invalid")
+                        }.status)
+                        for (route in listOf("/api/agents/37/state/extra", "/api/agents/037/state", "/api/agents/37/state/",
+                            "/api/agents/37/state?agentId=37", "/api/agents/37/%73tate", "/api/v1/unknown", "/__fixture/status")) {
+                            assertTrue(http.get(origin + route) { browser() }.status.value in 400..499)
+                        }
+                        assertTrue(http.post(state) { browser() }.status.value in 400..499)
+                        assertEquals(0, reads.value)
+                        val read = http.get(state) {
+                            browser()
+                            header(HttpHeaders.Authorization, "Bearer browser-header-not-used")
+                            header("X-Forwarded-Host", "else.invalid")
+                            header("X-Unapproved", "never-forward")
+                            header(BusinessCommandNonceHeader, nonce)
+                        }
+                        assertEquals(HttpStatusCode.OK, read.status)
+                        assertEquals("\"ok\"", read.bodyAsText())
+                        assertEquals(requestId, read.headers[HttpHeaders.XRequestId])
+                        assertEquals("no-store", read.headers[HttpHeaders.CacheControl])
+                        for (name in listOf(HttpHeaders.SetCookie, HttpHeaders.Authorization, BusinessCommandNonceHeader, "X-Unapproved")) {
+                            assertNull(read.headers[name])
+                        }
+                        assertEquals(HttpStatusCode.Forbidden, http.post(command) { browser() }.status)
+                        assertEquals(HttpStatusCode.BadRequest, http.post(command) {
+                            browser()
+                            header("X-Kodex-Protocol", BackendBusinessProtocol)
+                            header(BusinessCommandNonceHeader, nonce)
+                            header(BusinessCommandNonceHeader, nonce)
+                        }.status)
+                        assertEquals(0, attempts.value)
+                        val conflict = http.post(command) {
+                            browser()
+                            header("X-Kodex-Protocol", BackendBusinessProtocol)
+                            header(BusinessCommandNonceHeader, nonce)
+                            header(HttpHeaders.XRequestId, requestId)
+                            contentType(ContentType.Application.Json)
+                            setBody("""{"content":[{"type":"input_text","text":"${"a".repeat(20 * 1024)}"}]}""")
+                        }
+                        assertEquals(HttpStatusCode.Conflict, conflict.status)
+                        assertEquals(requestId, conflict.headers[HttpHeaders.XRequestId])
+                        assertTrue("\"unknown\"" in conflict.bodyAsText())
+                        assertEquals(1, attempts.value)
+                        assertEquals(HttpStatusCode.PayloadTooLarge, http.post("$origin/api/directories/validate") {
+                            browser()
+                            header("X-Kodex-Protocol", BackendBusinessProtocol)
+                            contentType(ContentType.Application.Json)
+                            setBody("x".repeat(256 * 1024 + 1))
+                        }.status)
+                        overBudget.value = true
+                        assertEquals(HttpStatusCode.BadGateway, http.get(state) { browser() }.status, "response budget")
+                        redirect.value = true
+                        val refused = http.get(state) { browser() }
+                        assertEquals(HttpStatusCode.BadGateway, refused.status)
+                        assertNull(refused.headers[HttpHeaders.Location])
+                        assertFalse(refused.bodyAsText().contains(token))
+                        assertEquals(0, redirectDestinations.value)
+                    }
+                } finally {
+                    http.close()
+                }
+            } finally {
+                withContext(NonCancellable) { upstream.stopSuspend() }
+            }
+        }
+    }
+    test("canonical parameter parser preserves scope and rejects aliases and duplicate query") {
+        val route = AgentBusinessRoutes.followText
+        val path = "/api/agents/37/outputs/9007199254740997/parts/AAAAAAAAAAAAAAAAAAAAAA"
+        assertEquals("$path?offset=8", route.canonicalTarget("$path?offset=8"))
+        for (suffix in listOf("?offset=08", "?offset=8&offset=8", "?offset=8&", "?offset=8&unknown=1", "?offset=+8",
+            "?offset=%38", "?offset=4294967296", "?offset=8#foo")) assertNull(route.canonicalTarget(path + suffix))
+        assertNull(route.canonicalTarget(path.replace("/37/", "/%33%37/") + "?offset=8"))
+        assertNull(GlobalBusinessRoutes.getAgentSqlSchema.canonicalTarget("/api/agent-sql/schema?"))
+    }
+}
+
 private data class UpstreamBehavior(
     val sessionStatus: MutableStateFlow<HttpStatusCode> = MutableStateFlow(HttpStatusCode.OK),
     val sessionProtocol: MutableStateFlow<String> = MutableStateFlow(BackendBusinessProtocol),
     val sessionAuthenticated: MutableStateFlow<Boolean> = MutableStateFlow(true),
-    val wsRejectStatus: MutableStateFlow<HttpStatusCode?> = MutableStateFlow(null),
     val lastSessionAuthHeader: MutableStateFlow<String?> = MutableStateFlow(null),
     val lastSessionCookieHeader: MutableStateFlow<String?> = MutableStateFlow(null),
     val lastSessionOriginHeader: MutableStateFlow<String?> = MutableStateFlow(null),
-    val lastWsAuthHeader: MutableStateFlow<String?> = MutableStateFlow(null),
-    val lastWsProtocolHeader: MutableStateFlow<String?> = MutableStateFlow(null),
-    val lastWsCookieHeader: MutableStateFlow<String?> = MutableStateFlow(null),
-    val upstreamCloseObserved: CompletableDeferred<CloseReason?> = CompletableDeferred(),
+    val lastBusinessAuthHeader: MutableStateFlow<String?> = MutableStateFlow(null),
+    val lastBusinessCookieHeader: MutableStateFlow<String?> = MutableStateFlow(null),
+    val lastBusinessOriginHeader: MutableStateFlow<String?> = MutableStateFlow(null),
 )
 
 private suspend fun <R> withFakeUpstreamCloudBackend(
@@ -97,23 +244,6 @@ private suspend fun <R> withFakeUpstreamCloudBackend(
     block: suspend (baseUrl: String) -> R,
 ): R {
     val server = embeddedServer(ServerCIO, host = "127.0.0.1", port = 0) {
-        install(ServerWebSockets) {
-            maxFrameSize = 16L * 1024L * 1024L
-        }
-        intercept(ApplicationCallPipeline.Plugins) {
-            if (call.request.path() == "$basePath/rpc/v1") {
-                val reject = behavior.wsRejectStatus.value
-                if (reject != null) {
-                    call.respondText(
-                        buildJsonObject { put("error", "WS rejected ${reject.value}") }.toString(),
-                        ContentType.Application.Json,
-                        reject,
-                    )
-                    finish()
-                    return@intercept
-                }
-            }
-        }
         routing {
             get("$basePath/api/v1/auth/session") {
                 behavior.lastSessionAuthHeader.value = call.request.headers[HttpHeaders.Authorization]
@@ -140,31 +270,20 @@ private suspend fun <R> withFakeUpstreamCloudBackend(
                     HttpStatusCode.OK,
                 )
             }
-            webSocket("$basePath/rpc/v1") {
-                behavior.lastWsAuthHeader.value = call.request.headers[HttpHeaders.Authorization]
-                behavior.lastWsProtocolHeader.value = call.request.headers["X-Kodex-Protocol"]
-                behavior.lastWsCookieHeader.value = call.request.headers[HttpHeaders.Cookie]
-                try {
-                    for (frame in incoming) {
-                        when (frame) {
-                            is Frame.Text -> {
-                                val text = frame.readText()
-                                if (text == "CLOSE_FROM_UPSTREAM") {
-                                    close(CloseReason(CloseReason.Codes.NORMAL, "upstream-bye"))
-                                    return@webSocket
-                                }
-                                send(Frame.Text("echo:$text"))
-                            }
-                            is Frame.Binary -> {
-                                val bytes = frame.readBytes()
-                                send(Frame.Binary(true, bytes.reversedArray()))
-                            }
-                            else -> Unit
-                        }
-                    }
-                } finally {
-                    behavior.upstreamCloseObserved.complete(closeReason.await())
-                }
+            get("$basePath/api/settings/backend") {
+                behavior.lastBusinessAuthHeader.value = call.request.headers[HttpHeaders.Authorization]
+                behavior.lastBusinessCookieHeader.value = call.request.headers[HttpHeaders.Cookie]
+                behavior.lastBusinessOriginHeader.value = call.request.headers[HttpHeaders.Origin]
+                call.respondText("""{"model":"gpt-5"}""", ContentType.Application.Json)
+            }
+            get("$basePath/api/settings/backend/changes") {
+                behavior.lastBusinessAuthHeader.value = call.request.headers[HttpHeaders.Authorization]
+                behavior.lastBusinessCookieHeader.value = call.request.headers[HttpHeaders.Cookie]
+                behavior.lastBusinessOriginHeader.value = call.request.headers[HttpHeaders.Origin]
+                call.respondText(
+                    "event: snapshot\ndata: {\"model\":\"gpt-5\"}\n\n",
+                    ContentType.Text.EventStream,
+                )
             }
         }
     }
@@ -178,7 +297,7 @@ private suspend fun <R> withFakeUpstreamCloudBackend(
 }
 
 val cloudDesktopFrontendHostTest by testSuite {
-    test("loopback security, session proxy, raw WS relay, concurrent probes, and close propagation") {
+    test("loopback security, session proxy, retired /rpc/v1 426, and HTTP/SSE business relay") {
         withContext(Dispatchers.Default) {
         val behavior = UpstreamBehavior()
         withFakeUpstreamCloudBackend(behavior, basePath = "/kodex") { upstreamUrl ->
@@ -244,46 +363,32 @@ val cloudDesktopFrontendHostTest by testSuite {
                     assertNull(behavior.lastSessionCookieHeader.value)
                     assertNull(behavior.lastSessionOriginHeader.value)
 
-                    // /rpc/v1 rejects cross-origin, missing origin, missing cookie, missing/wrong/duplicate protocol.
-                    assertEquals(
-                        HttpStatusCode.Forbidden,
-                        http.get("$origin/rpc/v1?protocol=$BackendBusinessProtocol") {
-                            header(HttpHeaders.Cookie, cookie)
-                            header(HttpHeaders.Origin, "https://evil.example")
-                        }.status,
-                    )
-                    assertEquals(
-                        HttpStatusCode.Forbidden,
-                        http.get("$origin/rpc/v1?protocol=$BackendBusinessProtocol") {
-                            header(HttpHeaders.Cookie, cookie)
-                        }.status,
-                    )
-                    assertEquals(
-                        HttpStatusCode.Unauthorized,
-                        http.get("$origin/rpc/v1?protocol=$BackendBusinessProtocol") {
-                            header(HttpHeaders.Origin, origin)
-                        }.status,
-                    )
-                    assertEquals(
-                        HttpStatusCode.UpgradeRequired,
-                        http.get("$origin/rpc/v1") {
+                    // Retired /rpc/v1 responds with 426 Upgrade Required on GET and WebSocket upgrade attempts.
+                    for (url in listOf("$origin/rpc/v1", "$origin/rpc/v1?protocol=$BackendBusinessProtocol")) {
+                        val retiredGet = http.get(url) {
                             header(HttpHeaders.Cookie, cookie)
                             header(HttpHeaders.Origin, origin)
-                        }.status,
-                    )
-                    assertEquals(
-                        HttpStatusCode.UpgradeRequired,
-                        http.get("$origin/rpc/v1?protocol=0.0.1") {
+                        }
+                        assertEquals(HttpStatusCode.UpgradeRequired, retiredGet.status)
+                        assertEquals("no-store", retiredGet.headers[HttpHeaders.CacheControl])
+                        val retiredJson = parseJsonObject(retiredGet.bodyAsText())
+                        assertEquals(true, retiredJson["hostManagedAuth"]?.jsonPrimitive?.booleanOrNull)
+                        val retiredError = retiredJson["error"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                        assertTrue("retired" in retiredError && BackendBusinessProtocol in retiredError)
+                    }
+                    assertEquals(HttpStatusCode.UpgradeRequired, http.get("$origin/rpc/v1").status)
+                    val wsUpgradeFailure = assertFailsWith<Throwable> {
+                        http.webSocketSession("ws://127.0.0.1:$port/rpc/v1?protocol=$BackendBusinessProtocol") {
                             header(HttpHeaders.Cookie, cookie)
                             header(HttpHeaders.Origin, origin)
-                        }.status,
-                    )
+                        }
+                    }
                     assertEquals(
-                        HttpStatusCode.UpgradeRequired,
-                        http.get("$origin/rpc/v1?protocol=$BackendBusinessProtocol&protocol=$BackendBusinessProtocol") {
-                            header(HttpHeaders.Cookie, cookie)
-                            header(HttpHeaders.Origin, origin)
-                        }.status,
+                        HttpUpgradeRejection.UpgradeRequired,
+                        classifyHttpUpgradeFailure(wsUpgradeFailure) {
+                            (it as? ResponseException)?.response?.status?.value
+                        },
+                        "Unexpected WS failure: ${wsUpgradeFailure::class.simpleName}: ${wsUpgradeFailure.message}",
                     )
 
                     // Embedded asset serving + path traversal rejection.
@@ -292,28 +397,28 @@ val cloudDesktopFrontendHostTest by testSuite {
                     assertTrue("Kodex Desktop" in index.bodyAsText())
                     assertEquals(HttpStatusCode.NotFound, http.get("$origin/../secret.txt").status)
 
-                    // Real 1:1 raw WebSocket frame relay (Text + Binary) + concurrent HTTP session probe.
-                    val ws = http.webSocketSession("ws://127.0.0.1:$port/rpc/v1?protocol=$BackendBusinessProtocol") {
+                    // HTTP and SSE business relay via installDesktopBusinessRoutes.
+                    val settings = http.get("$origin/api/settings/backend") {
                         header(HttpHeaders.Cookie, cookie)
                         header(HttpHeaders.Origin, origin)
+                        header(HttpHeaders.Accept, "application/json")
                     }
-                    ws.send(Frame.Text("hello-relay"))
-                    val textReply = withTimeout(5.seconds) { ws.incoming.receive() as Frame.Text }
-                    assertEquals("echo:hello-relay", textReply.readText())
+                    assertEquals(HttpStatusCode.OK, settings.status)
+                    assertEquals("""{"model":"gpt-5"}""", settings.bodyAsText())
+                    assertEquals("Bearer host-bearer-secret-token", behavior.lastBusinessAuthHeader.value)
+                    assertNull(behavior.lastBusinessCookieHeader.value)
+                    assertNull(behavior.lastBusinessOriginHeader.value)
 
-                    ws.send(Frame.Binary(true, byteArrayOf(1, 2, 3, 4)))
-                    val binaryReply = withTimeout(5.seconds) { ws.incoming.receive() as Frame.Binary }
-                    assertContentEquals(byteArrayOf(4, 3, 2, 1), binaryReply.readBytes())
-
-                    assertEquals("Bearer host-bearer-secret-token", behavior.lastWsAuthHeader.value)
-                    assertEquals(BackendBusinessProtocol, behavior.lastWsProtocolHeader.value)
-                    assertNull(behavior.lastWsCookieHeader.value)
-
-                    // Concurrent HTTP session probe while WS is active.
-                    val concurrentProbe = http.get("$origin/api/v1/auth/session") {
+                    val settingsSse = http.get("$origin/api/settings/backend/changes") {
                         header(HttpHeaders.Cookie, cookie)
+                        header(HttpHeaders.Origin, origin)
+                        header(HttpHeaders.Accept, "text/event-stream")
                     }
-                    assertEquals(HttpStatusCode.OK, concurrentProbe.status)
+                    assertEquals(HttpStatusCode.OK, settingsSse.status)
+                    assertEquals(ContentType.Text.EventStream, settingsSse.contentType()?.withoutParameters())
+                    val sseBody = settingsSse.bodyAsText()
+                    assertTrue("event: snapshot" in sseBody)
+                    assertTrue(""""model":"gpt-5"""" in sseBody)
 
                     // Upstream transient 503 maps to 503 with hostManagedAuth=true.
                     behavior.sessionStatus.value = HttpStatusCode.ServiceUnavailable
@@ -332,26 +437,6 @@ val cloudDesktopFrontendHostTest by testSuite {
                     assertEquals(HttpStatusCode.Forbidden, forbiddenReply.status)
                     assertEquals(true, parseJsonObject(forbiddenReply.bodyAsText())["hostManagedAuth"]?.jsonPrimitive?.booleanOrNull)
                     behavior.sessionStatus.value = HttpStatusCode.OK
-
-                    // Close propagation from local -> upstream.
-                    ws.close(CloseReason(CloseReason.Codes.NORMAL, "local-done"))
-                    val observed = withTimeout(5.seconds) { behavior.upstreamCloseObserved.await() }
-                    assertNotNull(observed)
-
-                    // Upstream WS 403 rejection closes local socket and reflects into next /api/v1/auth/session probe.
-                    behavior.wsRejectStatus.value = HttpStatusCode.Forbidden
-                    val rejectedWs = http.webSocketSession("ws://127.0.0.1:$port/rpc/v1?protocol=$BackendBusinessProtocol") {
-                        header(HttpHeaders.Cookie, cookie)
-                        header(HttpHeaders.Origin, origin)
-                    }
-                    val rejectedClose = withTimeout(5.seconds) { rejectedWs.closeReason.await() }
-                    assertEquals(CloseReason.Codes.VIOLATED_POLICY.code, rejectedClose?.code)
-                    val reflectedSession = http.get("$origin/api/v1/auth/session") {
-                        header(HttpHeaders.Cookie, cookie)
-                    }
-                    assertEquals(HttpStatusCode.Forbidden, reflectedSession.status)
-                    assertEquals(true, parseJsonObject(reflectedSession.bodyAsText())["hostManagedAuth"]?.jsonPrimitive?.booleanOrNull)
-                    behavior.wsRejectStatus.value = null
                 } finally {
                     http.close()
                 }

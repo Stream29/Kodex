@@ -13,6 +13,7 @@ import io.github.stream29.kodex.openai.ReasoningEffort
 import io.github.stream29.kodex.openai.RequestUserInputMode
 import io.github.stream29.kodex.openai.ServiceTier
 import io.github.stream29.kodex.rpc.models.AgentStateValue
+import io.github.stream29.kodex.rpc.models.AgentWorkspaceSnapshot
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.CancellationException
 import io.github.stream29.kodex.utils.rpcexception.CacheNonceMismatch
@@ -148,6 +149,26 @@ public interface AgentViewModel :
     /** Live status snapshot for [environmentId] when present in the Backend's environment inventory. */
     public val environment: StateFlow<EnvironmentDescriptor?>
         get() = defaultAgentEnvironmentDescriptorState()
+    /** Atomic `(environmentId, workingDirectory)` snapshot when backed by a workspace-aware store. */
+    public val workspace: StateFlow<AgentWorkspaceSnapshot?>
+        get() = defaultAgentWorkspaceState()
+
+    /**
+     * Atomically updates workspace environment and directory when supported by the backend, or delegates
+     * same-environment path updates to [updateWorkingDirectory].
+     */
+    public suspend fun updateWorkspace(
+        expectedEnvironmentId: String,
+        expectedWorkingDirectory: String,
+        targetEnvironmentId: String,
+        targetWorkingDirectory: String,
+    ): AgentWorkspaceSnapshot {
+        require(targetEnvironmentId == expectedEnvironmentId) {
+            "Cross-environment workspace updates are not supported by this Agent view."
+        }
+        updateWorkingDirectory(targetWorkingDirectory)
+        return AgentWorkspaceSnapshot(targetEnvironmentId, targetWorkingDirectory)
+    }
 
     /**
      * Submits content to this exact Agent address; accepted append is not replayed on recovery.
