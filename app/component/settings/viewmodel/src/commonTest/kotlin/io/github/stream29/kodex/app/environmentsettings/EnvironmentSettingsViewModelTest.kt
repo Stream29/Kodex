@@ -18,10 +18,11 @@ import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertIs
 import kotlin.test.assertTrue
 
 val environmentSettingsViewModelTest by testSuite {
-    test("lists registered daemons in deterministic ID order") {
+    test("hides revoked environments and sorts visible entries by displayName") {
         runTest {
             val remoteOnline = EnvironmentDescriptor(
                 environmentId = EnvironmentId("env-mac"),
@@ -31,6 +32,14 @@ val environmentSettingsViewModelTest by testSuite {
                 capabilities = EnvironmentCapabilities(),
                 status = EnvironmentStatus.Online,
             )
+            val remoteOffline = EnvironmentDescriptor(
+                environmentId = EnvironmentId("env-alpha"),
+                displayName = "Alpha Box",
+                osPlatform = OsPlatform.Linux,
+                hostname = "alpha.local",
+                capabilities = EnvironmentCapabilities(),
+                status = EnvironmentStatus.Offline,
+            )
             val remoteRevoked = EnvironmentDescriptor(
                 environmentId = EnvironmentId("env-old"),
                 displayName = "Old Laptop",
@@ -39,39 +48,79 @@ val environmentSettingsViewModelTest by testSuite {
                 capabilities = EnvironmentCapabilities(),
                 status = EnvironmentStatus.Revoked,
             )
-            val ports = FakeEnvironmentPorts(listOf(remoteRevoked, remoteOnline))
+            val ports = FakeEnvironmentPorts(listOf(remoteRevoked, remoteOnline, remoteOffline))
             val vm = createEnvironmentSettingsViewModel(ports, backgroundScope)
 
-            val entries = vm.environments.value
             assertEquals(
-                listOf(EnvironmentId("env-mac"), EnvironmentId("env-old")),
-                entries.map { it.environmentId },
+                listOf(EnvironmentId("env-alpha"), EnvironmentId("env-mac")),
+                vm.environments.value.map { it.environmentId },
+            )
+            assertEquals(
+                listOf(EnvironmentId("env-alpha"), EnvironmentId("env-mac")),
+                vm.state.value.environments.map { it.environmentId },
             )
             assertTrue(vm.revokingEnvironmentIds.value.isEmpty())
             vm.close()
         }
     }
 
-    test("revoking a daemon tracks in-flight requests and ignores unknown and revoked entries") {
+    test("details -> edit -> save validates displayName and renames environment") {
         runTest {
+            val targetId = EnvironmentId("env-mac")
             val remote = EnvironmentDescriptor(
-                environmentId = EnvironmentId("env-remote"),
+                environmentId = targetId,
+                displayName = "Mac Studio",
+                osPlatform = OsPlatform.Macos,
+                hostname = "studio.local",
+                capabilities = EnvironmentCapabilities(mcpStdio = true),
+                status = EnvironmentStatus.Online,
+            )
+            val ports = FakeEnvironmentPorts(listOf(remote))
+            val vm = createEnvironmentSettingsViewModel(ports, backgroundScope)
+
+            vm.details(targetId)
+            runCurrent()
+            val details = assertIs<EnvironmentSettingsDialog.Details>(vm.state.value.dialog)
+            assertEquals(targetId, details.environment.environmentId)
+
+            vm.edit(details.token)
+            runCurrent()
+            val editing = assertIs<EnvironmentSettingsDialog.Editing>(vm.state.value.dialog)
+            assertEquals("Mac Studio", editing.displayName)
+
+            // Blank name fails validation without calling backend
+            vm.updateDisplayName(editing.token, "   ")
+            vm.save(editing.token)
+            runCurrent()
+            val invalid = assertIs<EnvironmentSettingsDialog.Editing>(vm.state.value.dialog)
+            assertEquals("Display name cannot be blank.", invalid.error)
+            assertTrue(ports.renamed.isEmpty())
+
+            // Valid name calls rename and closes dialog
+            vm.updateDisplayName(invalid.token, "  Work Mac  ")
+            vm.save(invalid.token)
+            runCurrent()
+            assertEquals(listOf(targetId to "Work Mac"), ports.renamed)
+            assertEquals("Work Mac", vm.environments.value.single().displayName)
+            assertEquals(EnvironmentSettingsDialog.Hidden, vm.state.value.dialog)
+            assertEquals(1, ports.dismissals)
+            vm.close()
+        }
+    }
+
+    test("details -> requestDelete -> confirmDelete revokes and removes from visible list") {
+        runTest {
+            val targetId = EnvironmentId("env-remote")
+            val remote = EnvironmentDescriptor(
+                environmentId = targetId,
                 displayName = "Remote Worker",
                 osPlatform = OsPlatform.Linux,
                 hostname = "worker-1",
                 capabilities = EnvironmentCapabilities(),
                 status = EnvironmentStatus.Online,
             )
-            val alreadyRevoked = EnvironmentDescriptor(
-                environmentId = EnvironmentId("env-revoked"),
-                displayName = "Revoked Worker",
-                osPlatform = OsPlatform.Windows,
-                hostname = "win-old",
-                capabilities = EnvironmentCapabilities(),
-                status = EnvironmentStatus.Revoked,
-            )
             val gate = CompletableDeferred<Boolean>()
-            val ports = FakeEnvironmentPorts(listOf(remote, alreadyRevoked)).apply {
+            val ports = FakeEnvironmentPorts(listOf(remote)).apply {
                 revokeBody = { id ->
                     val outcome = gate.await()
                     if (outcome) {
@@ -84,30 +133,29 @@ val environmentSettingsViewModelTest by testSuite {
             }
             val vm = createEnvironmentSettingsViewModel(ports, backgroundScope)
 
-            vm.revokeEnvironment(EnvironmentId("env-revoked"))
-            vm.revokeEnvironment(EnvironmentId("unknown"))
+            vm.details(targetId)
             runCurrent()
-            assertTrue(ports.revokedIds.isEmpty())
+            val details = assertIs<EnvironmentSettingsDialog.Details>(vm.state.value.dialog)
+            vm.requestDelete(details.token)
+            runCurrent()
+            val deleting = assertIs<EnvironmentSettingsDialog.Deleting>(vm.state.value.dialog)
 
-            // Revoke active remote environment; duplicate click while in-flight is ignored.
-            val targetId = EnvironmentId("env-remote")
-            vm.revokeEnvironment(targetId)
-            vm.revokeEnvironment(targetId)
+            vm.confirmDelete(deleting.token)
+            vm.confirmDelete(deleting.token)
             runCurrent()
-            assertEquals(setOf(targetId), vm.revokingEnvironmentIds.value)
             assertEquals(listOf(targetId), ports.revokedIds)
+            assertTrue(assertIs<EnvironmentSettingsDialog.Deleting>(vm.state.value.dialog).deleting)
 
             gate.complete(true)
             runCurrent()
-            assertTrue(vm.revokingEnvironmentIds.value.isEmpty())
-            val updated = vm.environments.value.single { it.environmentId == targetId }
-            assertEquals(EnvironmentStatus.Revoked, updated.status)
+            assertTrue(vm.environments.value.isEmpty())
+            assertEquals(EnvironmentSettingsDialog.Hidden, vm.state.value.dialog)
             assertEquals(1, ports.dismissals)
             vm.close()
         }
     }
 
-    test("revoke RPC errors surface via operationFailure while cancellation and close remain clean") {
+    test("revoking via revokeEnvironment tracks in-flight requests and handles errors cleanly") {
         runTest {
             val targetId = EnvironmentId("env-fail")
             val remote = EnvironmentDescriptor(
@@ -125,6 +173,7 @@ val environmentSettingsViewModelTest by testSuite {
             val parent = Job()
             val vm = createEnvironmentSettingsViewModel(ports, CoroutineScope(coroutineContext + parent))
 
+            vm.revokeEnvironment(EnvironmentId("unknown"))
             vm.revokeEnvironment(targetId)
             runCurrent()
             assertEquals(listOf<Throwable>(expectedError), ports.failures)
@@ -154,6 +203,7 @@ private class FakeEnvironmentPorts(
     override val environments = MutableStateFlow(initial)
     override val operationFailure = MutableStateFlow(false)
     val revokedIds = mutableListOf<EnvironmentId>()
+    val renamed = mutableListOf<Pair<EnvironmentId, String>>()
     val failures = mutableListOf<Throwable>()
     var dismissals = 0
     var revokeBody: suspend (EnvironmentId) -> Boolean = { true }
@@ -161,6 +211,17 @@ private class FakeEnvironmentPorts(
     override suspend fun revoke(environmentId: EnvironmentId): Boolean {
         revokedIds += environmentId
         return revokeBody(environmentId)
+    }
+
+    override suspend fun rename(environmentId: EnvironmentId, displayName: String): EnvironmentDescriptor {
+        renamed += environmentId to displayName
+        var updated: EnvironmentDescriptor? = null
+        environments.update { list ->
+            list.map { desc ->
+                if (desc.environmentId == environmentId) desc.copy(displayName = displayName).also { updated = it } else desc
+            }
+        }
+        return updated ?: error("Unknown environment: $environmentId")
     }
 
     override fun reportFailure(failure: Throwable) {

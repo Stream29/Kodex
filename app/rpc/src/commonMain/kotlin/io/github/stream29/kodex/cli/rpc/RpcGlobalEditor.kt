@@ -15,6 +15,7 @@ import io.github.stream29.kodex.app.settings.contract.*
 import io.github.stream29.kodex.app.usagereset.contract.*
 import io.github.stream29.kodex.app.usagereset.createUsageResetViewModel
 import io.github.stream29.kodex.cli.auth.KodexAuthLoginAttempt
+import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.openai.accountusage.CodexRateLimitResetOutcome
 import io.github.stream29.kodex.rpc.contract.GlobalRpc
@@ -58,6 +59,8 @@ public actual class RpcGlobalEditor internal constructor(
             override val operationFailure = global.operationFailure
             override suspend fun revoke(environmentId: EnvironmentId): Boolean =
                 rpc.revokeEnvironment(environmentId)
+            override suspend fun rename(environmentId: EnvironmentId, displayName: String): EnvironmentDescriptor =
+                rpc.renameEnvironment(environmentId, displayName)
             override fun reportFailure(failure: Throwable) { global.reportOperationFailure(failure) }
             override fun dismissFailure() { global.dismissOperationFailure() }
         },

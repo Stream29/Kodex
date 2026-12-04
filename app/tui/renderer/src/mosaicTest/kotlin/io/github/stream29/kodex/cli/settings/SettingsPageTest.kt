@@ -7,6 +7,7 @@ import com.jakewharton.mosaic.terminal.AnsiLevel
 import com.jakewharton.mosaic.terminal.MouseEvent
 import com.jakewharton.mosaic.terminal.Terminal
 import com.jakewharton.mosaic.testing.runMosaicTest
+import com.jakewharton.mosaic.ui.Box
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.app.environmentsettings.EnvironmentSettingsDependencies
 import io.github.stream29.kodex.app.environmentsettings.createEnvironmentSettingsViewModel
@@ -43,18 +44,18 @@ val settingsPageTest by testSuite {
         )
     }
 
-    test("EnvironmentSettingsPage retains offline and revoked inventory and can revoke a daemon named local") {
+    test("EnvironmentSettingsPage lists only name and status, hides ID, and supports details, edit, and remove") {
         runMosaicTest {
             state.size.value = Terminal.Size(100, 28)
             val scope = CoroutineScope(currentCoroutineContext())
             val environments = MutableStateFlow(
                 listOf(
                     EnvironmentDescriptor(
-                        EnvironmentId("local"), "Workshop", OsPlatform.Linux, "workshop-box",
-                        EnvironmentCapabilities(), EnvironmentStatus.Offline,
+                        EnvironmentId("env-uuid-1"), "Workshop", OsPlatform.Linux, "workshop-box",
+                        EnvironmentCapabilities(mcpStdio = true), EnvironmentStatus.Offline,
                     ),
                     EnvironmentDescriptor(
-                        environmentId = EnvironmentId("macbook"),
+                        environmentId = EnvironmentId("env-uuid-2"),
                         displayName = "MacBook Pro",
                         osPlatform = OsPlatform.Macos,
                         hostname = "mac.local",
@@ -66,6 +67,7 @@ val settingsPageTest by testSuite {
             )
             val failure = MutableStateFlow(false)
             val revokedIds = mutableListOf<EnvironmentId>()
+            val renamed = mutableListOf<Pair<EnvironmentId, String>>()
             val viewModel = createEnvironmentSettingsViewModel(
                 object : EnvironmentSettingsDependencies {
                     override val environments = environments
@@ -77,6 +79,14 @@ val settingsPageTest by testSuite {
                         }
                         return true
                     }
+                    override suspend fun rename(environmentId: EnvironmentId, displayName: String): EnvironmentDescriptor {
+                        renamed += environmentId to displayName
+                        lateinit var updated: EnvironmentDescriptor
+                        environments.value = environments.value.map {
+                            if (it.environmentId == environmentId) it.copy(displayName = displayName).also { d -> updated = d } else it
+                        }
+                        return updated
+                    }
                     override fun reportFailure(failure: Throwable) { throw AssertionError(failure) }
                     override fun dismissFailure() { failure.value = false }
                 },
@@ -86,32 +96,70 @@ val settingsPageTest by testSuite {
                 var snapshot = setContentAndSnapshot {
                     io.github.stream29.kodex.app.ui.WithMosaicComponentRenderers {
                         TuiPopupHost(Modifier.width(100).height(24)) {
-                            EnvironmentSettingsPage(viewModel, MosaicSettingsRenderer())
+                            Box(Modifier.width(100).height(24)) {
+                                EnvironmentSettingsPage(viewModel, MosaicSettingsRenderer())
+                                EnvironmentSettingsDialogHost(viewModel, MosaicEnvironmentDialogs(this))
+                            }
                         }
                     }
                 }
                 assertTrue("Execution environments" in snapshot, snapshot)
-                assertTrue("Workshop (local) · Offline" in snapshot, snapshot)
-                assertTrue("MacBook Pro (macbook) · Revoked" in snapshot, snapshot)
-                assertTrue("macOS · mac.local · Heartbeat: 1970-01-01T00:00:10Z" in snapshot, snapshot)
-                assertEquals(1, Regex("""\[Revoke]""").findAll(snapshot).count(), snapshot)
+                assertTrue("Workshop" in snapshot, snapshot)
+                assertTrue("Offline" in snapshot, snapshot)
+                assertFalse("env-uuid-1" in snapshot, snapshot)
+                assertFalse("workshop-box" in snapshot, snapshot)
+                assertFalse("MacBook Pro" in snapshot, snapshot)
 
+                // Open details dialog by clicking the Workshop entry
                 val lines = snapshot.lines()
-                val revokeRow = lines.indexOfFirst { "[Revoke]" in it }
-                assertTrue(revokeRow >= 0, snapshot)
-                val revokeCol = lines[revokeRow].indexOf("[Revoke]") + 1
-                sendMouseEvent(MouseEvent(revokeCol, revokeRow, MouseEvent.Type.Press, MouseEvent.Button.Left))
+                val entryRow = lines.indexOfFirst { "Workshop" in it }
+                assertTrue(entryRow >= 0, snapshot)
+                val entryCol = lines[entryRow].indexOf("Workshop") + 1
+                sendMouseEvent(MouseEvent(entryCol, entryRow, MouseEvent.Type.Press, MouseEvent.Button.Left))
                 try { awaitSnapshot() } catch (_: TimeoutCancellationException) { }
-                sendMouseEvent(MouseEvent(revokeCol, revokeRow, MouseEvent.Type.Release))
+                sendMouseEvent(MouseEvent(entryCol, entryRow, MouseEvent.Type.Release))
                 repeat(5) {
                     snapshot = try { awaitSnapshot() } catch (_: TimeoutCancellationException) {
                         draw().render(AnsiLevel.NONE, supportsKittyUnderlines = false)
                     }
-                    if ("Workshop (local) · Revoked" in snapshot) return@repeat
+                    if ("Hostname: workshop-box" in snapshot) return@repeat
                 }
-                assertEquals(listOf(EnvironmentId("local")), revokedIds)
-                assertTrue("Workshop (local) · Revoked" in snapshot, snapshot)
-                assertFalse("[Revoke]" in snapshot, snapshot)
+                assertTrue("Hostname: workshop-box" in snapshot, snapshot)
+                assertTrue("MCP stdio: Supported" in snapshot, snapshot)
+                assertFalse("env-uuid-1" in snapshot, snapshot)
+                assertTrue("[Remove]" in snapshot, snapshot)
+
+                // Click [Remove] -> opens confirmation dialog -> click [Remove] to confirm
+                val detailLines = snapshot.lines()
+                val removeRow = detailLines.indexOfFirst { "[Remove]" in it }
+                assertTrue(removeRow >= 0, snapshot)
+                val removeCol = detailLines[removeRow].indexOf("[Remove]") + 1
+                sendMouseEvent(MouseEvent(removeCol, removeRow, MouseEvent.Type.Press, MouseEvent.Button.Left))
+                try { awaitSnapshot() } catch (_: TimeoutCancellationException) { }
+                sendMouseEvent(MouseEvent(removeCol, removeRow, MouseEvent.Type.Release))
+                repeat(5) {
+                    snapshot = try { awaitSnapshot() } catch (_: TimeoutCancellationException) {
+                        draw().render(AnsiLevel.NONE, supportsKittyUnderlines = false)
+                    }
+                    if ("Remove 'Workshop'?" in snapshot) return@repeat
+                }
+                assertTrue("Remove 'Workshop'?" in snapshot, snapshot)
+
+                val confirmLines = snapshot.lines()
+                val confirmRow = confirmLines.indexOfFirst { "[Remove]" in it }
+                assertTrue(confirmRow >= 0, snapshot)
+                val confirmCol = confirmLines[confirmRow].indexOf("[Remove]") + 1
+                sendMouseEvent(MouseEvent(confirmCol, confirmRow, MouseEvent.Type.Press, MouseEvent.Button.Left))
+                try { awaitSnapshot() } catch (_: TimeoutCancellationException) { }
+                sendMouseEvent(MouseEvent(confirmCol, confirmRow, MouseEvent.Type.Release))
+                repeat(5) {
+                    snapshot = try { awaitSnapshot() } catch (_: TimeoutCancellationException) {
+                        draw().render(AnsiLevel.NONE, supportsKittyUnderlines = false)
+                    }
+                    if ("No execution environments available" in snapshot) return@repeat
+                }
+                assertEquals(listOf(EnvironmentId("env-uuid-1")), revokedIds)
+                assertTrue("No execution environments available" in snapshot, snapshot)
             } finally {
                 viewModel.close()
             }

@@ -105,6 +105,7 @@ private class MosaicSettingsRoot(
     )
     override val hooks: HookDialogRenderer = MosaicHookDialogs(box)
     override val mcp: McpDialogRenderer = MosaicMcpDialogs(box)
+    override val environments: EnvironmentDialogRenderer = MosaicEnvironmentDialogs(box)
     private val accessFields = MosaicSettingsRenderer(mapOf("DeviceTokenRole" to tokenRole))
     override val access: AccessSettingsRenderer = MosaicAccessSettingsRenderer(accessFields)
     override val frontendErrorHooksLabel: String = "TUI local errors"
@@ -238,6 +239,49 @@ internal fun BoxScope.HookDeleteConfirmationDialog(
 ) {
     HookDeleteContent(hook, error, onDismiss, onConfirm) { title, dismiss, content ->
         SettingsModalDialogFrame(title, 56, dismiss, content)
+    }
+}
+
+internal class MosaicEnvironmentDialogs(private val box: BoxScope) : EnvironmentDialogRenderer {
+    @Composable override fun Details(
+        environment: EnvironmentDescriptor,
+        onDismiss: () -> Unit,
+        onEdit: () -> Unit,
+        onDelete: () -> Unit,
+    ) {
+        with(box) {
+            EnvironmentDetailsContent(environment, onDismiss, onEdit, onDelete) { title, dismiss, content ->
+                SettingsModalDialogFrame(title, 64, dismiss, content)
+            }
+        }
+    }
+
+    @Composable override fun Editor(
+        editor: io.github.stream29.kodex.app.environmentsettings.EnvironmentSettingsDialog.Editing,
+        onDisplayNameChange: (String) -> Unit,
+        onDismiss: () -> Unit,
+        onSave: () -> Unit,
+    ) {
+        with(box) {
+            val renderer = MosaicSettingsRenderer(emptyMap())
+            EnvironmentEditorContent(editor, renderer, onDisplayNameChange, onDismiss, onSave) { title, dismiss, content ->
+                SettingsModalDialogFrame(title, 64, dismiss, content)
+            }
+        }
+    }
+
+    @Composable override fun Deleting(
+        environment: EnvironmentDescriptor,
+        deleting: Boolean,
+        error: String?,
+        onDismiss: () -> Unit,
+        onConfirm: () -> Unit,
+    ) {
+        with(box) {
+            EnvironmentDeleteContent(environment, deleting, error, onDismiss, onConfirm) { title, dismiss, content ->
+                SettingsModalDialogFrame(title, 56, dismiss, content)
+            }
+        }
     }
 }
 

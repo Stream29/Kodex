@@ -103,6 +103,7 @@ public actual fun SettingsContent(
             }
             SettingsPage.Mcp, SettingsPage.Hooks, SettingsPage.Environments -> Unit
         }
+        EnvironmentSettingsDialogHost(viewModel.global.environmentSettings, renderer.environments)
         McpSettingsDialogHost(viewModel.global.mcpSettings, renderer.mcp, viewModel.global.environmentSettings.environments)
         HookSettingsDialogHost(viewModel.global.hookSettings, renderer.hooks)
         if (capabilities.frontendErrorHooks) HookSettingsDialogHost(viewModel.global.frontendErrorHooks, renderer.hooks)

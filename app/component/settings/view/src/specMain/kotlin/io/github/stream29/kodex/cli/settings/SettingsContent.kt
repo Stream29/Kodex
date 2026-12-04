@@ -33,6 +33,7 @@ public interface SettingsRootRenderer {
     public val fields: SettingsPageFields
     public val hooks: HookDialogRenderer
     public val mcp: McpDialogRenderer
+    public val environments: EnvironmentDialogRenderer
     public val access: AccessSettingsRenderer
     public val frontendErrorHooksLabel: String
 

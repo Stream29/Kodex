@@ -42,15 +42,19 @@ internal fun rememberComposeSettingsRootRenderer(): SettingsRootRenderer {
     )
     val hooks = rememberComposeHookDialogRenderer()
     val mcp = rememberComposeMcpDialogRenderer()
+    val environments = rememberComposeEnvironmentDialogRenderer()
     val directory = rememberComposeDirectoryPickerRenderer()
     val access = rememberComposeAccessSettingsRenderer()
-    return remember(fields, hooks, mcp, directory, access) { ComposeSettingsRoot(fields, hooks, mcp, directory, access) }
+    return remember(fields, hooks, mcp, environments, directory, access) {
+        ComposeSettingsRoot(fields, hooks, mcp, environments, directory, access)
+    }
 }
 
 private class ComposeSettingsRoot(
     override val fields: SettingsPageFields,
     override val hooks: HookDialogRenderer,
     override val mcp: McpDialogRenderer,
+    override val environments: EnvironmentDialogRenderer,
     private val directory: DirectoryPickerRenderer,
     override val access: AccessSettingsRenderer,
 ) : SettingsRootRenderer {

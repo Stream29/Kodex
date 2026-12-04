@@ -726,7 +726,7 @@ val offscreenSettingsRootTest by testSuite {
         } finally { scene.close() }
     } }
 
-    test("SettingsPage.Environments lists offline and revoked daemons and allows revoking a daemon named local") { settingsRootScene { fixture ->
+    test("SettingsPage.Environments hides revoked daemons and allows renaming and removing local daemon") { settingsRootScene { fixture ->
         val scene = OffscreenScene.create(width = 960, height = 640) {
             SettingsContent(fixture.root, rememberComposeSettingsRootRenderer(), { fixture.dismissals++ }, {})
         }
@@ -735,17 +735,39 @@ val offscreenSettingsRootTest by testSuite {
             scene.selectSettingsPage(SettingsPage.Environments)
             scene.settle {
                 scene.hasText("Execution environments") &&
-                    scene.hasText("Workshop (local) · Offline") &&
-                    scene.hasText("Remote Mac (remote-mac) · Revoked") &&
-                    scene.hasText("macOS · mac.local · Heartbeat: 1970-01-01T00:00:05Z") &&
-                    scene.hasText("Revoke")
+                    scene.hasText("Workshop") &&
+                    scene.hasText("Offline")
             }
-            assertEquals(1, scene.textCount("Revoke"))
-            scene.click("Revoke")
+            assertFalse(scene.hasText("Remote Mac"))
+            assertFalse(scene.hasText("local"))
+            assertFalse(scene.hasText("remote-mac"))
+
+            scene.click("Workshop")
+            scene.settle {
+                scene.hasText("Platform: Linux") &&
+                    scene.hasText("Hostname: workshop-box") &&
+                    scene.hasText("Edit") &&
+                    scene.hasText("Remove")
+            }
+
+            scene.click("Edit")
+            scene.settle { scene.hasText("Edit environment") && scene.hasText("Save") }
+            val editAction = assertNotNull(
+                scene.nodes().mapNotNull { it.config.getOrNull(SemanticsActions.SetText)?.action }.singleOrNull(),
+            )
+            assertTrue(editAction(androidx.compose.ui.text.AnnotatedString("Workshop renamed")))
+            scene.click("Save")
+            scene.settle { scene.hasText("Workshop renamed") && !scene.hasText("Edit environment") }
+
+            scene.click("Workshop renamed")
+            scene.settle { scene.hasText("Platform: Linux") && scene.hasText("Remove") }
+            scene.click("Remove")
+            scene.settle { scene.hasText("Remove environment") && scene.hasText("Remove 'Workshop renamed'?") }
+            scene.click("Remove")
             scene.settle {
                 fixture.global.revokedEnvironmentIds == listOf(EnvironmentId("local")) &&
-                    scene.hasText("Workshop (local) · Revoked") &&
-                    !scene.hasText("Revoke")
+                    scene.hasText("No execution environments available") &&
+                    !scene.hasText("Workshop renamed")
             }
         } finally { scene.close() }
     } }
@@ -829,6 +851,13 @@ internal class RootGlobalFixture(owner: CoroutineScope) : GlobalSettingsViewMode
                 if (it.environmentId == environmentId) it.copy(status = EnvironmentStatus.Revoked) else it
             }
             return true
+        }
+        override suspend fun rename(environmentId: EnvironmentId, displayName: String): EnvironmentDescriptor {
+            lateinit var updated: EnvironmentDescriptor
+            environmentsState.value = environmentsState.value.map {
+                if (it.environmentId == environmentId) it.copy(displayName = displayName).also { d -> updated = d } else it
+            }
+            return updated
         }
         override fun reportFailure(failure: Throwable) { operationFailure.value = true }
         override fun dismissFailure() { operationFailure.value = false }

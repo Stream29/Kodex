@@ -495,6 +495,22 @@ public actual class FakeBackendServices internal constructor(
             return changed
         }
 
+        override suspend fun renameEnvironment(environmentId: EnvironmentId, displayName: String): EnvironmentDescriptor {
+            val trimmed = displayName.trim()
+            require(trimmed.isNotEmpty() && trimmed.length <= 128) { "Environment displayName must be 1..128 characters." }
+            var updated: EnvironmentDescriptor? = null
+            environmentsFlow.update { current ->
+                current.map { desc ->
+                    if (desc.environmentId == environmentId && desc.status != EnvironmentStatus.Revoked) {
+                        desc.copy(displayName = trimmed).also { updated = it }
+                    } else {
+                        desc
+                    }
+                }
+            }
+            return updated ?: error("Environment '${environmentId.value}' does not exist or has been revoked.")
+        }
+
         override suspend fun getSessionEnvironmentId(rootAgentId: AgentId): String =
             requireAgent(rootAgentId).environmentId
 
