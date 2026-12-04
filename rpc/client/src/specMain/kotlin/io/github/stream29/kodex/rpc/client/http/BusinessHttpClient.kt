@@ -1,0 +1,79 @@
+package io.github.stream29.kodex.rpc.client.http
+
+import io.github.stream29.kodex.rpc.contract.http.BusinessHttpMethod
+import io.github.stream29.kodex.rpc.contract.http.BusinessHttpRoute
+import io.github.stream29.kodex.rpc.contract.http.BusinessParameters
+import io.github.stream29.kodex.rpc.models.AttemptRef
+import io.github.stream29.kodex.rpc.models.OAuthAttemptState
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.flow.Flow
+
+/** Borrowed by domain adapters. Each collection/call owns its own wait; there is no connection state. */
+public interface BusinessHttpClient {
+    /**
+     * Throws BusinessCallException on wire failure. Cancellation stops waiting, not accepted work.
+     * Use the caller's object lifetime for this coroutine. [mayRetry] additionally gates the single
+     * retry allowed by the descriptor; A29 also requires the original registration nonce.
+     */
+    public suspend fun <P, B, R> unary(
+        route: BusinessHttpRoute<P, B, R>, parameters: P, body: B, mayRetry: () -> Boolean = { true },
+    ): R
+
+    /**
+     * Cold, per-object, bounded re-subscription. Each connection starts with a current value, even
+     * when equal to the previous value. On exhaustion/terminal rejection the flow throws; an
+     * explicit recollection by the still-current owner resumes. Not for OAuth or active text.
+     */
+    public fun <P, B, R> snapshots(route: BusinessHttpRoute<P, B, R>, parameters: P, body: B): Flow<R>
+
+    /** Reads the same ref before re-subscribing after interruption. Stops on an actual terminal value. */
+    public fun oauthAttemptStates(ref: AttemptRef): Flow<OAuthAttemptState>
+
+    /**
+     * Follow exactly [start]'s field. [apply] synchronously appends at the given byte position;
+     * the reader advances only after it returns. Check [isCurrent] and apply on the same serialized
+     * owner as preview replacement. Also cancel this coroutine on detach/close (including history
+     * handoff), to interrupt any in-flight wait. Returns only if the owner no longer wants this
+     * reader; EOF is not completion. Rejection/lost retention is not a cursor reset.
+     */
+    public suspend fun followText(
+        start: BusinessParameters.Output, isCurrent: () -> Boolean, apply: (offset: UInt, text: String) -> Unit,
+    )
+}
+
+/** Engine integration only. Must not redirect, perform auth challenges, or retry an ambiguous send. */
+public interface BusinessHttpTransport {
+    /** Opens headers only; canceling this wait must abort the request. [owner] outlives the body read. */
+    public suspend fun open(owner: CoroutineScope, request: BusinessHttpRequest): BusinessHttpReply
+}
+
+public class BusinessHttpRequest internal constructor(
+    public val method: BusinessHttpMethod,
+    /** Encoded absolute path + optional query, same configured endpoint. */
+    public val target: String,
+    public val body: String?,
+    public val accept: String,
+    public val protocol: String,
+    public val requestId: String,
+    /** Never log. A transport-level resend must carry this exact value, not generate another. */
+    public val commandNonce: String?,
+) {
+    /** Do not reuse an engine connection for a non-replayable write where the engine permits this. */
+    public val nonReplayable: Boolean get() = commandNonce != null
+    override fun toString(): String = "BusinessHttpRequest(redacted)"
+}
+
+public interface BusinessHttpReply : AutoCloseable {
+    public val status: Int
+    public val contentType: String?
+    public val requestId: String?
+    /** Positive byte count, or -1 at EOF. No unbounded buffering. */
+    public suspend fun read(destination: ByteArray, offset: Int, length: Int): Int
+    /** Aborts the response/read only; must not affect other requests. */
+    override fun close()
+}
+
+/** Sent status is unknown; don't attach engine causes (they may contain wire data). */
+public class BusinessTransportUnavailable : Exception("Business HTTP transport unavailable")
+
+public expect fun businessHttpClient(transport: BusinessHttpTransport): BusinessHttpClient

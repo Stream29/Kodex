@@ -1,0 +1,235 @@
+package io.github.stream29.kodex.app.cloudbackend
+
+import io.github.stream29.kodex.backend.BackendBusinessProtocol
+import io.github.stream29.kodex.backend.http.BusinessCommandNonceHeader
+import io.github.stream29.kodex.backend.http.BusinessJsonContentType
+import io.github.stream29.kodex.cli.app.globalBusinessViewPort
+import io.github.stream29.kodex.env.protocol.HttpUpgradeRejection
+import io.github.stream29.kodex.env.protocol.classifyHttpUpgradeFailure
+import io.github.stream29.kodex.env.protocol.parseNormalizedBackendEndpoint
+import io.github.stream29.kodex.rpc.client.http.BusinessHttpClient
+import io.github.stream29.kodex.rpc.client.http.BusinessHttpReply
+import io.github.stream29.kodex.rpc.client.http.BusinessHttpRequest
+import io.github.stream29.kodex.rpc.client.http.BusinessHttpTransport
+import io.github.stream29.kodex.rpc.client.http.BusinessTransportUnavailable
+import io.github.stream29.kodex.rpc.client.http.OAuthAttemptBusiness
+import io.github.stream29.kodex.rpc.client.http.businessHttpClient
+import io.github.stream29.kodex.rpc.client.http.httpAgentBusiness
+import io.github.stream29.kodex.rpc.client.http.httpAgentPreview
+import io.github.stream29.kodex.rpc.client.http.httpGlobalBusiness
+import io.github.stream29.kodex.rpc.client.http.httpOAuthAttemptBusiness
+import io.github.stream29.kodex.rpc.client.http.withBearerBusinessHttpClient
+import io.github.stream29.kodex.rpc.contract.GlobalRpc
+import io.github.stream29.kodex.rpc.contract.http.AgentBusiness
+import io.github.stream29.kodex.rpc.contract.http.BusinessHttpMethod
+import io.github.stream29.kodex.rpc.contract.http.GlobalBusiness
+import io.ktor.client.HttpClient
+import io.ktor.client.HttpClientConfig
+import io.ktor.client.engine.cio.CIO
+import io.ktor.client.engine.okhttp.OkHttp
+import io.ktor.client.plugins.HttpSend
+import io.ktor.client.plugins.HttpTimeout
+import io.ktor.client.plugins.websocket.webSocketSession
+import io.ktor.client.request.HttpRequestBuilder
+import io.ktor.client.request.get
+import io.ktor.client.request.header
+import io.ktor.client.request.prepareRequest
+import io.ktor.client.request.setBody
+import io.ktor.client.statement.bodyAsChannel
+import io.ktor.http.ContentType
+import io.ktor.http.HttpHeaders
+import io.ktor.http.HttpMethod
+import io.ktor.http.HttpStatusCode
+import io.ktor.http.contentType
+import io.ktor.utils.io.ByteReadChannel
+import io.ktor.utils.io.readAvailable
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.job
+import kotlinx.coroutines.launch
+import java.io.ByteArrayInputStream
+import java.io.File
+import java.security.KeyStore
+import java.security.SecureRandom
+import java.security.cert.CertificateFactory
+import javax.net.ssl.SSLContext
+import javax.net.ssl.TrustManagerFactory
+import javax.net.ssl.X509TrustManager
+import kotlin.test.assertEquals
+import kotlin.test.fail
+
+internal class TestBusinessPorts(val http: BusinessHttpClient) {
+    val oauth: OAuthAttemptBusiness = httpOAuthAttemptBusiness(http)
+    val global: GlobalBusiness = httpGlobalBusiness(http, oauth)
+    val agent: AgentBusiness = httpAgentBusiness(http, httpAgentPreview(http))
+    val globalRpc: GlobalRpc = globalBusinessViewPort(global)
+}
+
+internal fun createTestBusinessHttpClient(
+    trustCertFile: File? = null,
+    configure: HttpClientConfig<*>.() -> Unit,
+): HttpClient {
+    if (trustCertFile == null) {
+        return HttpClient(CIO, configure)
+    }
+    val cert = ByteArrayInputStream(trustCertFile.readBytes()).use { stream ->
+        CertificateFactory.getInstance("X.509").generateCertificate(stream)
+    }
+    val trustStore = KeyStore.getInstance(KeyStore.getDefaultType()).apply {
+        load(null, null)
+        setCertificateEntry("test-server", cert)
+    }
+    val tmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm()).apply {
+        init(trustStore)
+    }
+    val trustManager = tmf.trustManagers.filterIsInstance<X509TrustManager>().first()
+    val sslContext = SSLContext.getInstance("TLS").apply {
+        init(null, arrayOf(trustManager), SecureRandom())
+    }
+    return HttpClient(OkHttp) {
+        engine {
+            preconfigured = okhttp3.OkHttpClient.Builder()
+                .sslSocketFactory(sslContext.socketFactory, trustManager)
+                .build()
+        }
+        configure()
+    }
+}
+
+internal suspend fun <R> withTestBearerBusiness(
+    origin: String,
+    token: String,
+    trustCertFile: File? = null,
+    block: suspend CoroutineScope.(TestBusinessPorts) -> R,
+): R = withBearerBusinessHttpClient(
+    baseUrl = origin,
+    token = token,
+    createClient = { cfg -> createTestBusinessHttpClient(trustCertFile, cfg) },
+) { client ->
+    block(TestBusinessPorts(client))
+}
+
+internal suspend fun <R> withTestCookieBusiness(
+    origin: String,
+    cookieHeader: String,
+    trustCertFile: File? = null,
+    block: suspend CoroutineScope.(TestBusinessPorts) -> R,
+): R {
+    val endpoint = parseNormalizedBackendEndpoint(origin).httpBaseUrl
+    val newClient: () -> HttpClient = {
+        createTestBusinessHttpClient(trustCertFile) {
+            followRedirects = false
+            install(HttpSend) { maxSendCount = 1 }
+            install(HttpTimeout) { connectTimeoutMillis = 10_000 }
+        }
+    }
+    val shared = newClient()
+    return try {
+        coroutineScope {
+            val client = businessHttpClient(
+                object : BusinessHttpTransport {
+                    override suspend fun open(owner: CoroutineScope, request: BusinessHttpRequest): BusinessHttpReply {
+                        val headers = CompletableDeferred<BusinessHttpReply>()
+                        val reader = owner.launch {
+                            val engineClient = if (request.nonReplayable) newClient() else shared
+                            try {
+                                engineClient.prepareRequest(endpoint + request.target) {
+                                    method = when (request.method) {
+                                        BusinessHttpMethod.GET -> HttpMethod.Get
+                                        BusinessHttpMethod.POST -> HttpMethod.Post
+                                    }
+                                    header(HttpHeaders.Accept, request.accept)
+                                    header(HttpHeaders.Cookie, cookieHeader)
+                                    header(HttpHeaders.Origin, origin)
+                                    header(HttpHeaders.XRequestId, request.requestId)
+                                    header("X-Kodex-Protocol", request.protocol)
+                                    request.commandNonce?.let { header(BusinessCommandNonceHeader, it) }
+                                    request.body?.let {
+                                        contentType(ContentType.parse(BusinessJsonContentType))
+                                        setBody(it)
+                                    }
+                                }.execute { response ->
+                                    headers.complete(
+                                        TestCookieReply(
+                                            response.status.value,
+                                            response.headers.getAll(HttpHeaders.ContentType)?.singleOrNull(),
+                                            response.headers.getAll(HttpHeaders.XRequestId)?.singleOrNull(),
+                                            response.bodyAsChannel(),
+                                            coroutineContext.job,
+                                        ),
+                                    )
+                                    awaitCancellation()
+                                }
+                            } catch (failure: Exception) {
+                                headers.completeExceptionally(BusinessTransportUnavailable())
+                                currentCoroutineContext().ensureActive()
+                                if (failure is CancellationException) throw failure
+                            } finally {
+                                if (request.nonReplayable) engineClient.close()
+                            }
+                        }
+                        return try {
+                            headers.await()
+                        } catch (failure: Throwable) {
+                            reader.cancel()
+                            throw failure
+                        }
+                    }
+                },
+            )
+            block(TestBusinessPorts(client))
+        }
+    } finally {
+        shared.close()
+    }
+}
+
+private class TestCookieReply(
+    override val status: Int,
+    override val contentType: String?,
+    override val requestId: String?,
+    private val body: ByteReadChannel,
+    private val reader: Job,
+) : BusinessHttpReply {
+    override suspend fun read(destination: ByteArray, offset: Int, length: Int): Int = try {
+        var count: Int
+        do { count = body.readAvailable(destination, offset, length) } while (count == 0)
+        count
+    } catch (_: Exception) {
+        currentCoroutineContext().ensureActive()
+        throw BusinessTransportUnavailable()
+    }
+
+    override fun close() {
+        reader.cancel()
+    }
+}
+
+internal suspend fun assertRpcV1Retired426(
+    httpClient: HttpClient,
+    baseHttpUrl: String,
+    baseWsUrl: String? = null,
+    headers: HttpRequestBuilder.() -> Unit = {},
+) {
+    val getReply = httpClient.get("$baseHttpUrl/rpc/v1?protocol=$BackendBusinessProtocol") {
+        headers()
+    }
+    assertEquals(HttpStatusCode.UpgradeRequired, getReply.status)
+    if (baseWsUrl != null) {
+        val wsRejection = try {
+            httpClient.webSocketSession("$baseWsUrl/rpc/v1?protocol=$BackendBusinessProtocol") {
+                headers()
+            }
+            fail("Expected WebSocket upgrade to /rpc/v1 to be rejected with HTTP 426.")
+        } catch (failure: Throwable) {
+            classifyHttpUpgradeFailure(failure) { null }
+        }
+        assertEquals(HttpUpgradeRejection.UpgradeRequired, wsRejection)
+    }
+}

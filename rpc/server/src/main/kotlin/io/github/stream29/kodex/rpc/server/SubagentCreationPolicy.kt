@@ -70,12 +70,13 @@ internal suspend fun requireValidatedDirectory(
     environmentId: String,
     path: String,
     base: String = "",
+    invalid: (String) -> IllegalArgumentException = ::IllegalArgumentException,
     validate: suspend (DirectoryQuery) -> DirectoryValidationResult?,
 ): String = when (val result = validate(DirectoryQuery(path, base, environmentId))) {
     is DirectoryValidationResult.Directory -> result.path
     else -> {
         val reason = (result as? DirectoryValidationResult.Failure)?.reason ?: DirectoryQueryFailure.EnvironmentOffline
-        throw IllegalArgumentException("Cannot use working directory '$path' on environment '$environmentId': $reason.")
+        throw invalid("Cannot use working directory '$path' on environment '$environmentId': $reason.")
     }
 }
 

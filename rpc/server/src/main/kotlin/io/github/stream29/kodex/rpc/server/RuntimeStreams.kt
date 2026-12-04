@@ -2,7 +2,9 @@ package io.github.stream29.kodex.rpc.server
 
 import io.github.stream29.kodex.agentsession.contract.KodexAgentSession
 import io.github.stream29.kodex.agentstate.contract.KodexAgentStateValue
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.openai.ResponsesStreamEvent
+import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
 import io.github.stream29.kodex.rpc.models.AgentStateValue
 import io.github.stream29.kodex.rpc.models.ShellSessionState
 import io.github.stream29.kodex.tool.unifiedexec.UnifiedExecProcessSession
@@ -30,14 +32,22 @@ import kotlin.random.Random
 internal class RuntimeStreams(
     private val session: KodexAgentSession,
     private val scope: CoroutineScope,
+    private val agentId: AgentId = session.storage.agentId ?: AgentId(0),
+    private val activeTextSinkProvider: () -> ActiveTextSink? = { null },
 ) {
     private val stateLock = Mutex()
     private val shellsLock = Mutex()
+    private val snapshotLock = Any()
     private val stateValue = MutableStateFlow<AgentStateValue?>(null)
+    private val snapshotValue = MutableStateFlow<AgentStateSnapshot?>(null)
     private val shellsValue = MutableStateFlow<Map<Int, ShellSessionState>?>(null)
     private var activeOutput: Output? = null
+    private var activeProjector: ActiveTextOutputProjector? = null
     private var retainedOutput: Output? = null
     private var lastNonce: Long? = null
+    private var snapshotGeneration = 0L
+    private val ownerEpoch: Long = Random.nextLong()
+    private val usedNonces = HashSet<Long>()
     private val sessionJob get() = session.coroutineContext.job
 
     suspend fun observeRuntime(): Unit = coroutineScope {
@@ -61,6 +71,16 @@ internal class RuntimeStreams(
     fun stateFlow(): Flow<AgentStateValue> = flow {
         whileActive(stateLock) { publishState() }
         emitAll(stateValue.filterNotNull())
+    }.distinctUntilChanged()
+
+    suspend fun getStateSnapshot(): AgentStateSnapshot = whileActive(stateLock) {
+        publishState()
+        checkNotNull(snapshotValue.value)
+    }
+
+    fun stateSnapshotFlow(): Flow<AgentStateSnapshot> = flow {
+        whileActive(stateLock) { publishState() }
+        emitAll(snapshotValue.filterNotNull())
     }.distinctUntilChanged()
 
     suspend fun getShells(): Map<Int, ShellSessionState> = whileActive(shellsLock) {
@@ -103,19 +123,53 @@ internal class RuntimeStreams(
         val source = value.outputEvents()
         withContext(NonCancellable) {
             if (source == null) {
+                activeProjector?.close()
+                activeProjector = null
                 activeOutput?.let { current ->
                     current.finish()
                     // Keep the completed buffer for readers already draining it.
                     retainedOutput = current
                 }
                 activeOutput = null
+                synchronized(snapshotLock) {
+                    snapshotGeneration++
+                    val nonOutput = value.toNonOutputSnapshot()
+                    if (snapshotValue.value != nonOutput) {
+                        snapshotValue.value = nonOutput
+                    }
+                }
             } else if (activeOutput?.source !== source) {
+                activeProjector?.close()
+                activeProjector = null
                 activeOutput?.finish()
                 retainedOutput?.closeSubscribers()
                 retainedOutput = null
-                val nonce = generateSequence { Random.nextLong() }.first { it != lastNonce }
+                val nonce = generateSequence { Random.nextLong() }.first { it != lastNonce && it !in usedNonces }
                 lastNonce = nonce
+                if (usedNonces.size >= 4096) usedNonces.clear()
+                usedNonces.add(nonce)
                 activeOutput = Output(nonce, source, scope)
+                val gen: Long
+                synchronized(snapshotLock) {
+                    snapshotGeneration++
+                    gen = snapshotGeneration
+                    snapshotValue.value = value.initialActiveSnapshot(nonce)
+                }
+                activeProjector = ActiveTextOutputProjector(
+                    agentId = agentId,
+                    nonce = nonce,
+                    ownerEpoch = ownerEpoch,
+                    kindState = value,
+                    source = source,
+                    sinkProvider = activeTextSinkProvider,
+                    scope = scope,
+                ) { updated ->
+                    synchronized(snapshotLock) {
+                        if (snapshotGeneration == gen && snapshotValue.value != updated) {
+                            snapshotValue.value = updated
+                        }
+                    }
+                }
             }
             val next = activeOutput?.let { value.toOutputRpcState(it.nonce) } ?: value.toNonOutputRpcState()
             if (stateValue.value != next) {
@@ -142,6 +196,9 @@ internal class RuntimeStreams(
 
     suspend fun close() {
         stateLock.withLock {
+            activeProjector?.close()
+            activeProjector = null
+            synchronized(snapshotLock) { snapshotGeneration++ }
             activeOutput?.stopWriterAndClose()
             activeOutput = null
             retainedOutput?.closeSubscribers()

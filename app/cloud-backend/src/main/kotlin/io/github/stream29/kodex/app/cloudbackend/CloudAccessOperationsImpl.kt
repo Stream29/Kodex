@@ -27,11 +27,12 @@ internal class CloudAccessOperationsImpl(
 
     override suspend fun createDeviceToken(request: CreateAccessDeviceToken): IssuedAccessDeviceToken {
         val wireRole = if (request.role == AccessDeviceRole.Frontend) "frontend" else "agent"
-        val target = requireNotNull(DeviceTokenTarget.parse(wireRole, request.label, request.environmentId)) {
-            "Use a device label and role frontend, or role agent with an environment ID."
-        }
+        val target = DeviceTokenTarget.parse(wireRole, request.label, request.environmentId)
+            ?: throw IllegalArgumentException(
+                "Use a device label and role frontend, or role agent with an environment ID.", InvalidAccessDeviceTarget(),
+            )
         val expiresAt = request.expiresInDays?.let {
-            require(it in 1..3650) { "Device token lifetime must be 1–3650 days." }
+            if (it !in 1..3650) throw IllegalArgumentException("Device token lifetime must be 1–3650 days.", InvalidAccessDeviceTarget())
             Clock.System.now() + it.days
         }
         return withContext(tokenStore.ioDispatcher) {
@@ -69,6 +70,8 @@ internal class CloudAccessOperationsImpl(
         withContext(tokenStore.ioDispatcher) { adminStore.revokeBrowserSessions() }
     }
 }
+
+internal class InvalidAccessDeviceTarget : Exception()
 
 private fun DeviceTokenRecord.accessInfo(): AccessDeviceToken = AccessDeviceToken(
     id = tokenId,

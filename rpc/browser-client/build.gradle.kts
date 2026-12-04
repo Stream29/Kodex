@@ -10,19 +10,19 @@ kotlin {
         named("specMain").dependencies {
             api(project(":app-rpc-protocol"))
             api(project(":rpc-connection"))
+            api(project(":rpc-client"))
         }
         commonMain.dependencies {
-            implementation(project(":rpc-websocket"))
-            implementation(project(":rpc-client"))
-            implementation(libs.kotlinx.rpc.krpc.client)
-            implementation(libs.kotlinx.rpc.krpc.serialization.json)
             implementation(libs.ktor.client.js)
-            implementation(libs.ktor.client.websockets)
             implementation(libs.kotlinx.serialization.json)
         }
         commonTest.dependencies {
             implementation(libs.kotlinx.coroutines.test)
-            implementation(project(":app-rpc"))
+        }
+        if (providers.gradleProperty("fhpFixtureSmoke").isPresent) {
+            wasmJsTest {
+                kotlin.srcDirs("../client/src/fhpSmokeTest/kotlin", "src/fhpSmokeTest/kotlin")
+            }
         }
     }
 }

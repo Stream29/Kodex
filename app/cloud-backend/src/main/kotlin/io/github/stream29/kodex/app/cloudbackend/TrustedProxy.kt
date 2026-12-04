@@ -168,6 +168,17 @@ internal fun resolveEffectiveOrigin(
             viaTrustedProxy = trusted,
         )
     }
+    return resolveObservedOrigin(call, config, trustedProxies)
+}
+
+/** Incoming authority, before a configured public origin replaces it. */
+internal fun resolveObservedOrigin(
+    call: ApplicationCall,
+    config: CloudBackendServerConfig,
+    trustedProxies: TrustedProxyAllowlist,
+    http2Authority: String? = null,
+): EffectiveRequestOrigin {
+    val trusted = trustedProxies.isTrustedPeer(call.request.local)
     val originPoint = call.request.origin
     val scheme = when {
         config.tls != null -> "https"
@@ -177,7 +188,7 @@ internal fun resolveEffectiveOrigin(
     val host = if (trusted && originPoint !== call.request.local) {
         formatHostPort(originPoint.serverHost, originPoint.serverPort, scheme)
     } else {
-        call.request.headers[HttpHeaders.Host]?.trim()?.takeIf(::isValidAuthority)
+        (http2Authority ?: call.request.headers[HttpHeaders.Host])?.trim()?.takeIf(::isValidAuthority)
             ?: formatHostPort(call.request.local.localHost, call.request.local.localPort, scheme)
     }
     val origin = "$scheme://$host"
@@ -254,7 +265,7 @@ private fun parseNormalizedOrigin(value: String): NormalizedOrigin? {
     }
 }
 
-private fun isValidAuthority(authority: String): Boolean {
+internal fun isValidAuthority(authority: String): Boolean {
     if (authority.isEmpty()) return false
     if (authority.any { it <= ' ' || it == '/' || it == '?' || it == '#' || it == '@' || it == '\\' }) {
         return false

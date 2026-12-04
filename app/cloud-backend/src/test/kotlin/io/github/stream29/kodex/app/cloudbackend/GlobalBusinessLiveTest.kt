@@ -1,0 +1,629 @@
+package io.github.stream29.kodex.app.cloudbackend
+
+import de.infix.testBalloon.framework.core.TestCompartment
+import de.infix.testBalloon.framework.core.TestConfig
+import de.infix.testBalloon.framework.core.disable
+import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.backend.BackendBusinessProtocol
+import io.github.stream29.kodex.backend.http.BusinessCallException
+import io.github.stream29.kodex.backend.http.BusinessCallFailure
+import io.github.stream29.kodex.backend.http.BusinessCommandNonceHeader
+import io.github.stream29.kodex.backend.http.BusinessError
+import io.github.stream29.kodex.backend.http.BusinessErrorCode
+import io.github.stream29.kodex.backend.http.BusinessJson
+import io.github.stream29.kodex.cli.settings.KodexAuthSource
+import io.github.stream29.kodex.cli.settings.NewLineKey
+import io.github.stream29.kodex.env.protocol.EnvironmentId
+import io.github.stream29.kodex.env.protocol.EnvironmentStatus
+import io.github.stream29.kodex.env.protocol.TokenRole
+import io.github.stream29.kodex.mcp.contract.McpClientState
+import io.github.stream29.kodex.mcp.contract.McpOAuthClient
+import io.github.stream29.kodex.mcp.contract.McpOAuthConfiguration
+import io.github.stream29.kodex.mcp.contract.McpSecret
+import io.github.stream29.kodex.mcp.contract.McpServerConfiguration
+import io.github.stream29.kodex.rpc.contract.http.BusinessHttpMethod
+import io.github.stream29.kodex.rpc.contract.http.GlobalBusinessRoutes
+import io.github.stream29.kodex.rpc.models.*
+import io.ktor.client.request.header
+import io.ktor.client.request.request
+import io.ktor.client.request.setBody
+import io.ktor.client.statement.HttpResponse
+import io.ktor.client.statement.bodyAsText
+import io.ktor.http.ContentType
+import io.ktor.http.HttpHeaders
+import io.ktor.http.HttpMethod
+import io.ktor.http.contentType
+import kotlinx.coroutines.async
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.take
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.boolean
+import kotlinx.serialization.json.int
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import java.io.File
+import java.nio.file.Files
+import java.util.UUID
+import kotlin.math.ceil
+import kotlin.test.*
+import kotlin.time.Clock
+import kotlin.time.Duration.Companion.seconds
+import kotlin.time.TimeSource
+
+private val A = EnvironmentId("fhp04-a")
+private val B = EnvironmentId("fhp04-b")
+private val missing = AgentId(600_000)
+private const val shared = "/work/shared"
+private const val sql = "select cast(9007199254740997 as bigint) as exact_number"
+
+val globalBusinessLiveTest by testSuite(
+    compartment = { TestCompartment.RealTime },
+    testConfig = if (System.getenv("KODEX_TEST_CLOUD_PG_HOST") == null) TestConfig.disable() else TestConfig,
+) {
+    test("G08-G10 and G34-G45 G53-G57: old and new domain paths, independent Select, same-cwd groups, real ACK loss") {
+        withTimeout(90.seconds) {
+            withGlobalBusinessLiveFixture {
+                business { g ->
+                    assertEquals(emptyList(), g.getEnvironments())
+                    assertEquals(emptyList(), g.getEnvironmentsFlow().first())
+                    val q = DirectoryQuery("shared", "/work", A.value)
+                    assertEquals(DirectoryListResult.Failure(DirectoryQueryFailure.UnknownEnvironment), g.listDirectories(q))
+                    assertEquals(
+                        DirectoryValidationResult.Failure(DirectoryQueryFailure.EnvironmentRequired),
+                        g.validateDirectory(q.copy(environmentId = null)),
+                    )
+                    val contextQuery = ContextPathQuery("custom/relative", listOf("custom/relative", "./legacy"), "/unused")
+                    assertEquals(g.evaluateContextPaths(contextQuery), g.evaluateContextPaths(contextQuery.copy(launchBaseDirectory = "/other")))
+                    assertFalse(g.revokeEnvironment(EnvironmentId("unused")))
+                    reported(BusinessErrorCode.INVALID_ENVIRONMENT_OR_DIRECTORY) { g.createSession(shared, A.value) }
+                    assertIs<SessionSpawnResult.Rejected>(g.spawnSession(SessionSpawnRequest(shared)))
+                    daemon(A, "目录-A") { a ->
+                        daemon(B, "目录-B") { b ->
+                            val reqA = q.copy(environmentId = " ${A.value} ")
+                            val reqB = q.copy(environmentId = B.value)
+                            val listedA = assertIs<DirectoryListResult.Directories>(g.listDirectories(reqA))
+                            val listedB = assertIs<DirectoryListResult.Directories>(g.listDirectories(reqB))
+                            assertEquals(listOf("目录-A"), listedA.children.map { it.name })
+                            assertEquals(listOf("目录-B"), listedB.children.map { it.name })
+                            assertEquals("/work", listedA.parentDirectory)
+                            assertEquals(shared, listedB.directory)
+                            assertEquals(
+                                DirectoryValidationResult.Failure(DirectoryQueryFailure.NotDirectory, shared),
+                                g.validateDirectory(q.copy(path = "$shared/missing/tail")),
+                            )
+                            val rootA = g.createSession(shared, A.value)
+                            val rootB = assertIs<SessionSpawnResult.Created>(
+                                g.spawnSession(SessionSpawnRequest(shared, workingDirectory = shared, environmentId = B.value)),
+                            ).rootAgentId
+                            assertTrue(g.isRootAgent(rootA))
+                            assertFalse(g.isRootAgent(missing))
+                            assertEquals(A.value, g.getSessionEnvironmentId(rootA))
+                            assertEquals(B.value, g.getSessionEnvironmentId(rootB))
+                            reported(BusinessErrorCode.SESSION_NOT_FOUND) { g.getSessionEnvironmentId(missing) }
+                            assertEquals(setOf(A.value, B.value), g.listSessionGroups().filter { it.cwd == shared }.map { it.environmentId }.toSet())
+                            assertEquals(listOf(rootB), g.listSessionsInGroup(shared, false, 1, " ${B.value} ").entries.map { it.rootAgentId })
+                            reported(BusinessErrorCode.INVALID_REQUEST) { g.listSessionsInGroup("", true, environmentId = A.value) }
+                            assertEquals(emptyList(), g.listSessionsInGroup(null, true, environmentId = A.value).entries)
+                            assertNull(g.listSessionsInGroup(null, true, environmentId = A.value).cwd)
+                            assertEquals(setOf(rootA, rootB), g.getSessionCatalog(false).map { it.rootAgentId }.toSet())
+                            val before = services.sessionRepository.openSessions.value.getValue(rootA)
+                            g.archiveSession(rootA)
+                            assertEquals(listOf(rootB), g.getSessionCatalog(false).map { it.rootAgentId })
+                            assertEquals(2, g.getSessionCatalog(true).size)
+                            g.unarchiveSession(rootA)
+                            assertSame(before, services.sessionRepository.openSessions.value[rootA])
+                            reported(BusinessErrorCode.SESSION_NOT_FOUND) { g.archiveSession(missing) }
+                            reported(BusinessErrorCode.SESSION_NOT_FOUND) { g.unarchiveSession(missing) }
+
+                            // The same value after EOF is still an invalidation; each frame rereads its own resource.
+                            eofGroup.set(true)
+                            val markers = mutableListOf<Long>()
+                            g.getSessionGroupNonceFlow(shared, reqB.environmentId!!).take(2).collect { token ->
+                                markers += token
+                                assertEquals(listOf(rootB), g.listSessionsInGroup(shared, true, environmentId = B.value).entries.map { it.rootAgentId })
+                            }
+                            assertEquals(2, markers.size)
+                            assertEquals(markers.first(), markers.last())
+                            eofGroups.set(true)
+                            val allMarkers = mutableListOf<Long>()
+                            g.getSessionGroupsNonceFlow().take(2).collect { token ->
+                                allMarkers += token
+                                assertEquals(2, g.listSessionGroups().size)
+                            }
+                            assertEquals(2, allMarkers.size)
+                            assertEquals(allMarkers.first(), allMarkers.last())
+
+                            // Legacy /rpc/v1 is retired (426 Upgrade Required) on the cutover backend; HTTP/SSE serves the PG/daemon graph.
+                            assertRpcV1Retired426(http, oldHttp) {
+                                header(HttpHeaders.Authorization, "Bearer $operator")
+                            }
+                            suspend fun probe(load: String) {
+                                for ((op, readOp) in listOf<Pair<String, suspend () -> Any>>(
+                                    "G08" to suspend { g.validateDirectory(reqA) },
+                                    "G09" to suspend { g.listDirectories(reqA) },
+                                    "G40" to suspend { g.listSessionGroups() },
+                                    "G42" to suspend { g.listSessionsInGroup(shared, true, 3, A.value) },
+                                )) {
+                                    val newElapsed = mutableListOf<Long>()
+                                    val newDaemon = mutableListOf<Pair<String, Long>>()
+                                    fun drainIo(to: MutableList<Pair<String, Long>>) {
+                                        while (true) to += a.io.poll() ?: return
+                                    }
+                                    a.io.clear()
+                                    repeat(12) {
+                                        val t = TimeSource.Monotonic.markNow()
+                                        readOp()
+                                        newElapsed += t.elapsedNow().inWholeMicroseconds
+                                        drainIo(newDaemon)
+                                    }
+                                    val daemonCount = when (op) { "G08" -> 12; "G09" -> 24; else -> 0 }
+                                    assertEquals(daemonCount, newDaemon.size)
+                                    println("FHP04 sample load=$load op=$op transport=http_us ${percentiles(newElapsed)}")
+                                    for (kind in listOf("list", "validate")) {
+                                        val newIo = newDaemon.filter { it.first == kind }.map { it.second }
+                                        if (newIo.isNotEmpty()) {
+                                            println("FHP04 sample load=$load op=$op daemon=$kind http_fs_us ${percentiles(newIo)}")
+                                        }
+                                    }
+                                    for (stage in listOf(BusinessStage.Auth, BusinessStage.Handler, BusinessStage.Daemon)) {
+                                        val samples = observations.filter { it.operation == op && it.stage == stage }.takeLast(12)
+                                        if (samples.size == 12) println("FHP04 sample load=$load op=$op stage=$stage http_ms ${percentiles(samples.map { it.elapsedMs })}")
+                                    }
+                                }
+                            }
+                            probe("idle")
+                            coroutineScope {
+                                val churn = launch {
+                                    while (true) {
+                                        g.getSessionGroupsNonceFlow().first()
+                                        g.getSessionGroupNonceFlow(shared, A.value).first()
+                                    }
+                                }
+                                try { probe("sse_churn") } finally { churn.cancelAndJoin() }
+                            }
+                            val credentialSamples = (1..12).map {
+                                val t = TimeSource.Monotonic.markNow()
+                                withContext(db.ioDispatcher) { assertNotNull(tokens.verifyTokenContext(operator)) }
+                                t.elapsedNow().inWholeMicroseconds
+                            }
+                            println("FHP04 sample original_pg_credential_us ${percentiles(credentialSamples)}")
+
+                            coroutineScope {
+                                a.blockNextList.set(true)
+                                val listing = async { g.listDirectories(reqA) }
+                                a.listEntered.await()
+                                assertEquals(DirectoryValidationResult.Directory(shared), withTimeout(3.seconds) { g.validateDirectory(reqA) })
+                                assertFalse(listing.isCompleted)
+                                listing.cancelAndJoin()
+                                withTimeout(5.seconds) { a.listCancelled.await() }
+                            }
+                            assertTrue(g.revokeEnvironment(B))
+                            assertEquals(DirectoryListResult.Failure(DirectoryQueryFailure.EnvironmentRevoked), g.listDirectories(reqB))
+                            assertTrue(g.getEnvironments().any { it.environmentId == B && it.status == EnvironmentStatus.Revoked })
+
+                            val beforeCreate = g.getSessionCatalog(true).size
+                            dropCreate.set(true)
+                            assertEquals(BusinessCallFailure.Unconfirmed,
+                                assertFailsWith<BusinessCallException> { g.createSession(shared, A.value) }.failure)
+                            assertEquals(beforeCreate + 1, g.getSessionCatalog(true).size)
+                            assertEquals(1, observations.count { it.operation == "G44" && it.stage == BusinessStage.End && it.outcome == BusinessOutcome.Cancelled })
+
+                            val forked = g.forkAgent(rootA)
+                            val forkedHistory = g.forkAgentHistory(rootA, 1, before.storage.cacheNonce.value)
+                            assertTrue(g.isRootAgent(forked))
+                            assertTrue(g.isRootAgent(forkedHistory))
+                            reported(BusinessErrorCode.AGENT_NOT_FOUND) { g.forkAgent(missing) }
+                            reported(BusinessErrorCode.CACHE_NONCE_MISMATCH) { g.forkAgentHistory(rootA, 1, before.storage.cacheNonce.value + 1) }
+                            reported(BusinessErrorCode.INVALID_HISTORY_BOUNDARY) { g.forkAgentHistory(rootA, Int.MAX_VALUE, before.storage.cacheNonce.value) }
+                            assertTrue(g.deleteSession(forked))
+                            assertFalse(g.deleteSession(forked))
+                            assertNotNull(b.credential)
+                        }
+                        assertEquals(DirectoryValidationResult.Failure(DirectoryQueryFailure.EnvironmentRevoked),
+                            g.validateDirectory(q.copy(environmentId = B.value)))
+                    }
+                    assertEquals(DirectoryValidationResult.Failure(DirectoryQueryFailure.EnvironmentOffline), g.validateDirectory(q))
+                }
+            }
+        }
+    }
+
+    test("G01-G07 and G11-G28: settings CAS, snapshots, real Access, and current account owner") {
+        withTimeout(65.seconds) {
+            withGlobalBusinessLiveFixture {
+                business { g ->
+                    val device = g.createDeviceToken(CreateAccessDeviceToken("new frontend", AccessDeviceRole.Frontend, expiresInDays = 1))
+                    val daemonDevice = g.createDeviceToken(CreateAccessDeviceToken("new daemon", AccessDeviceRole.Agent, A.value))
+                    val tokens = g.listDeviceTokens()
+                    assertEquals(AccessDeviceRole.Frontend, tokens.single { it.id == device.metadata.id }.role)
+                    assertEquals(A.value, tokens.single { it.id == daemonDevice.metadata.id }.environmentId)
+                    val raw = request("/api/access/device-tokens", bearer = operator).bodyAsText()
+                    assertFalse(raw.contains(device.token))
+                    assertFalse(raw.contains(daemonDevice.token))
+                    assertFalse(raw.contains("hash", ignoreCase = true))
+                    reported(BusinessErrorCode.INVALID_ACCESS_TARGET) { g.createDeviceToken(CreateAccessDeviceToken("bad", AccessDeviceRole.Agent)) }
+                    assertTrue(g.revokeDeviceToken(" ${device.metadata.id} "))
+                    assertFalse(g.revokeDeviceToken(device.metadata.id))
+                    val passkeyId = "fixture-existing"
+                    val store = CloudPasskeyStore(db)
+                    db.transaction {
+                        assertNotNull(store.insert(
+                            this, passkeyId, "fixture browser key", byteArrayOf(1, 2, 3), 0L, listOf("internal"), null,
+                        ))
+                    }
+                    assertEquals(passkeyId, g.listPasskeys().single().id)
+                    val passkeyJson = request("/api/access/passkeys", bearer = operator).bodyAsText()
+                    assertFalse("cose" in passkeyJson.lowercase())
+                    assertFalse("publickey" in passkeyJson.lowercase())
+                    assertTrue(g.deletePasskey(passkeyId))
+                    assertFalse(g.deletePasskey("missing"))
+                    val password = GlobalTestPassword
+                    val nextPassword = "$password changed"
+                    assertEquals(AccessPasswordChangeResult.WrongPassword, g.changeAccessPassword(ChangeAccessPassword("wrong", nextPassword)))
+                    val cookie = cookie()
+                    assertEquals(200, request("/api/settings/frontend", cookie = cookie).status.value)
+                    assertEquals(AccessPasswordChangeResult.Changed, g.changeAccessPassword(ChangeAccessPassword(password, nextPassword)))
+                    assertError(BusinessErrorCode.UNAUTHENTICATED, request("/api/settings/frontend", cookie = cookie))
+                    val nextCookie = cookie()
+                    g.logoutAllBrowserSessions()
+                    assertError(BusinessErrorCode.UNAUTHENTICATED, request("/api/settings/backend", cookie = nextCookie))
+                    assertEquals(200, request("/api/settings/backend", bearer = operator).status.value)
+
+                    val beforeFrontend = g.getFrontendSettings()
+                    val beforeBackend = g.getSettings()
+                    assertEquals(beforeFrontend, g.getFrontendSettingsFlow().first())
+                    assertEquals(beforeBackend, g.getSettingsFlow().first())
+                    val changedFrontend = beforeFrontend.copy(newLineKey = NewLineKey.entries.first { it != beforeFrontend.newLineKey })
+                    assertTrue(g.compareAndSetFrontendSettings(beforeFrontend, changedFrontend))
+                    assertEquals(changedFrontend, g.getFrontendSettingsFlow().first())
+                    assertEquals(beforeBackend, g.getSettings())
+                    assertFalse(g.compareAndSetFrontendSettings(beforeFrontend, changedFrontend))
+                    reported(BusinessErrorCode.INVALID_SETTINGS) {
+                        g.compareAndSetFrontendSettings(changedFrontend, changedFrontend.copy(hooks = listOf(
+                            NotificationHook("invalid frontend type", setOf(NotificationHookType.AskUserCreated), "true"),
+                        )))
+                    }
+                    val changedBackend = beforeBackend.copy(sessionTitle = beforeBackend.sessionTitle.copy(enabled = !beforeBackend.sessionTitle.enabled))
+                    assertTrue(g.compareAndSetSettings(beforeBackend, changedBackend))
+                    assertTrue(g.compareAndSetSettings(changedBackend, changedBackend))
+                    assertEquals(changedBackend, g.getSettingsFlow().first())
+                    assertEquals(changedFrontend, g.getFrontendSettings())
+                    assertFalse(g.compareAndSetSettings(beforeBackend, changedBackend))
+                    reported(BusinessErrorCode.INVALID_SETTINGS) {
+                        g.compareAndSetSettings(changedBackend,
+                            changedBackend.copy(mcpServers = mapOf(
+                                "settings" to McpServerConfiguration.StreamableHttp("http://127.0.0.1:1/mcp", enabled = false),
+                            )))
+                    }
+                    assertEquals(changedBackend, g.getSettings())
+                    assertEquals(g.getModels(), g.getModelsFlow().first())
+                    assertEquals(g.getAuthentication(), g.getAuthenticationFlow().first())
+                    assertEquals(g.getAccountUsage(), g.getAccountUsageFlow().first())
+                    g.refreshAccountUsage()
+                    assertEquals(g.getAccountUsage(), g.getAccountUsageFlow().first())
+                    val blank = request("/api/accounts/usage/consume-reset", HttpMethod.Post, bearer = operator, body = """{"creditId":" "}""", nonce = nonce())
+                    assertError(BusinessErrorCode.INVALID_REQUEST, blank)
+                    assertEquals(FrontendErrorAdmission.Admitted, g.reportFrontendError(null))
+                    assertError(BusinessErrorCode.REQUEST_TOO_LARGE, request("/api/frontend-errors", HttpMethod.Post,
+                        bearer = operator, body = """{"message":"${"中".repeat(2731)}"}""", nonce = nonce()))
+                    g.removeAuthentication(KodexAuthSource.entries.first())
+                    assertEquals(g.getAuthentication(), g.getAuthenticationFlow().first())
+                }
+            }
+        }
+    }
+
+    test("G29-G33 G43 G46-G52: exact role matrix, SQL, stored schedule owner, MCP projection and individual cancellation") {
+        withTimeout(75.seconds) {
+            withGlobalBusinessLiveFixture {
+                withGlobalMcpTestPeer { peer ->
+                    daemon(A, "auth-probe") { a ->
+                        business { g ->
+                            val owner = g.createSession(shared, A.value)
+                            val other = g.createSession(shared, A.value)
+                            val cli = restricted(owner, A)
+                            val current = g.getSettings()
+                            val configured = mapOf(
+                                "fixture-http" to McpServerConfiguration.StreamableHttp(
+                                    peer.url, headers = mapOf("Fixture-Header" to McpSecret("only-test-data"))),
+                                "fixture-stdio" to McpServerConfiguration.Stdio(command = "fixture-stdio-not-spawned", environmentId = A.value, enabled = false),
+                                "fixture-logout" to McpServerConfiguration.StreamableHttp(peer.url, enabled = false,
+                                    oauth = McpOAuthConfiguration.Uninitialized(McpOAuthClient(clientId = "fixture"))),
+                            )
+                            assertTrue(g.compareAndSetSettings(current, current.copy(mcpServers = configured)))
+                            val servers = withTimeout(10.seconds) {
+                                g.getMcpServersFlow().first { states ->
+                                    states.any { it.serverName == "fixture-http" && it.connection == McpClientState.Healthy && it.toolCount == 1 }
+                                }
+                            }
+                            assertEquals(servers, g.getMcpServers())
+                            assertEquals(listOf("Fixture-Header"), servers.single { it.serverName == "fixture-http" }.headerNames)
+                            g.logoutMcpServer("fixture-logout")
+                            assertEquals(configured.getValue("fixture-logout"), g.getSettings().mcpServers.getValue("fixture-logout"))
+                            reported(BusinessErrorCode.MCP_SERVER_NOT_FOUND) { g.logoutMcpServer("missing") }
+                            reported(BusinessErrorCode.MCP_SERVER_NOT_FOUND) { g.setMcpServerEnabled("missing", true) }
+
+                            val cookie = cookie()
+                            assertError(BusinessErrorCode.SQL_REQUIRES_OPERATOR_BEARER,
+                                request("/api/agent-sql/query", HttpMethod.Post, cookie = cookie,
+                                    body = BusinessJson.encode(io.github.stream29.kodex.rpc.contract.http.BusinessRequests.QuerySql.serializer(),
+                                        io.github.stream29.kodex.rpc.contract.http.BusinessRequests.QuerySql(sql))))
+                            assertError(BusinessErrorCode.SQL_REQUIRES_OPERATOR_BEARER, request("/api/agent-sql/schema", cookie = cookie))
+                            val answer = g.queryAgentSql(sql)
+                            assertNull(answer.error)
+                            assertEquals("9007199254740997", answer.rows!!.single().single().jsonObject.getValue("value").jsonPrimitive.content)
+                            assertNotNull(g.queryAgentSql("delete from agent_commits").error)
+                            assertTrue(g.getAgentSqlSchema().relations.isNotEmpty())
+
+                            val every = GlobalBusinessRoutes.all.filter { it.id.startsWith('G') && it.id !in setOf("G25", "G27") }
+                            assertEquals(55, every.size)
+                            val cliAllowed = setOf("G17", "G18", "G29", "G30", "G43", "G48", "G49", "G50", "G51", "G52")
+                            for (route in every) {
+                                val method = if (route.method == BusinessHttpMethod.GET) HttpMethod.Get else HttpMethod.Post
+                                val path = route.pathTemplate.replace(Regex("\\{[^}]+}"), owner.value.toString())
+                                assertError(BusinessErrorCode.UNAUTHENTICATED, request(path, method))
+                                assertError(BusinessErrorCode.FORBIDDEN, request(path, method, bearer = a.credential))
+                                if (route.id !in cliAllowed) assertError(BusinessErrorCode.FORBIDDEN, request(path, method, bearer = cli.plaintextToken))
+                            }
+                            assertEquals(404, request("/api/oauth/attempts", HttpMethod.Post, bearer = operator).status.value)
+
+                            business(cli.plaintextToken) { restricted ->
+                                assertEquals(g.getModels(), restricted.getModels())
+                                assertEquals(restricted.getModels(), restricted.getModelsFlow().first())
+                                val one = restricted.getMcpServers()
+                                assertEquals(one, restricted.getMcpServersFlow().first())
+                                assertEquals("fixture-stdio-not-spawned", one.single { it.serverName == "fixture-stdio" }.stdioCommand)
+                                val remote = one.single { it.serverName == "fixture-http" }
+                                assertNull(remote.streamableHttpUrl)
+                                assertTrue(remote.headerNames.isEmpty())
+                                assertTrue(restricted.isRootAgent(owner))
+                                reported(BusinessErrorCode.FORBIDDEN) { restricted.isRootAgent(other) }
+                                val created = restricted.createSchedule(owner, ScheduleTriggerSpec.DelaySeconds(600), "fixture own")
+                                val foreign = g.createSchedule(other, ScheduleTriggerSpec.DelaySeconds(600), "fixture other")
+                                val ownRecord = restricted.listSchedules(owner).single()
+                                assertEquals(created.scheduleId, ownRecord.scheduleId)
+                                assertEquals(created.description, ownRecord.description)
+                                assertEquals(owner, ownRecord.agentId)
+                                // PostgreSQL timestamptz rounds to microseconds; the original create receipt uses Clock.
+                                assertTrue(kotlin.math.abs((created.triggerAt - ownRecord.triggerAt).inWholeNanoseconds) <= 1_000)
+                                assertEquals(foreign.scheduleId, g.listSchedules(other).single().scheduleId)
+                                reported(BusinessErrorCode.FORBIDDEN) { restricted.listSchedules(other) }
+                                val authorizedNonce = nonce()
+                                assertError(BusinessErrorCode.FORBIDDEN,
+                                    request("/api/schedules/delete", HttpMethod.Post, bearer = cli.plaintextToken,
+                                        body = """{"scheduleId":"${foreign.scheduleId}"}""", nonce = authorizedNonce))
+                                val ownedDelete = request("/api/schedules/delete", HttpMethod.Post, bearer = cli.plaintextToken,
+                                    body = """{"scheduleId":"${created.scheduleId}"}""", nonce = authorizedNonce)
+                                assertEquals(200, ownedDelete.status.value)
+                                assertEquals("true", ownedDelete.bodyAsText())
+                                assertFalse(g.deleteSchedule(created.scheduleId)) // Typed client path too, known missing.
+                                assertError(BusinessErrorCode.FORBIDDEN,
+                                    request("/api/schedules/delete", HttpMethod.Post, bearer = cli.plaintextToken,
+                                        body = """{"scheduleId":"${created.scheduleId}"}""", nonce = nonce()))
+                                assertEquals(foreign.scheduleId, g.listSchedules(other).single().scheduleId)
+                                reported(BusinessErrorCode.INVALID_SCHEDULE) { g.createSchedule(owner, ScheduleTriggerSpec.Cron("invalid"), "") }
+                                reported(BusinessErrorCode.AGENT_NOT_FOUND) { g.createSchedule(missing, ScheduleTriggerSpec.DelaySeconds(600), "") }
+
+                                val tools = restricted.listMcpTools()
+                                assertEquals(listOf("probe"), tools.filter { it.serverName == "fixture-http" }.map { it.toolName })
+                                assertEquals("fixture-ok", restricted.callMcpTool("fixture-http", "probe")
+                                    .content.single().jsonObject.getValue("text").jsonPrimitive.content)
+                                reported(BusinessErrorCode.MCP_TOOL_NOT_FOUND) { restricted.callMcpTool("fixture-http", "missing") }
+                                reported(BusinessErrorCode.MCP_SERVER_DISABLED) { restricted.callMcpTool("fixture-stdio", "probe") }
+                                coroutineScope {
+                                    val tool = async { restricted.callMcpTool("fixture-http", "probe", peer.slowArgument) }
+                                    peer.entered.await()
+                                    tool.cancelAndJoin()
+                                    val cancelledCallId = withTimeout(8.seconds) { peer.cancelled.await() }
+                                    assertEquals(peer.entered.await(), cancelledCallId)
+                                }
+                                assertEquals("fixture-ok", restricted.callMcpTool("fixture-http", "probe")
+                                    .content.single().jsonObject.getValue("text").jsonPrimitive.content)
+                            }
+                            g.reconnectMcpServer("fixture-http")
+                            assertFalse(g.setMcpServerEnabled("fixture-http", false).enabled)
+                            withTimeout(8.seconds) {
+                                // The configuration receipt is separate from the async runtime inventory.
+                                while (g.listMcpTools().any { it.serverName == "fixture-http" }) kotlinx.coroutines.delay(25)
+                            }
+                            reported(BusinessErrorCode.MCP_SERVER_DISABLED) { g.reconnectMcpServer("fixture-http") }
+                            assertTrue(g.getSettings().mcpServers.containsKey("fixture-http"))
+                            assertFalse(g.listMcpTools().any { it.serverName == "fixture-http" })
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    test("native kodex CLI exercises environment list, session spawn --cwd, and restricted agent spawn end-to-end") {
+        val cliBinary = System.getenv("KODEX_TEST_CLOUD_CLI")?.takeIf(String::isNotBlank) ?: return@test
+        val executable = File(cliBinary).canonicalFile
+        check(executable.canExecute()) { "KODEX_TEST_CLOUD_CLI must point to a built native kodex executable" }
+        withTimeout(90.seconds) {
+            withGlobalBusinessLiveFixture {
+                val homeDir = Files.createTempDirectory("kodex-cli-live-home-").toFile()
+                try {
+                    suspend fun execCli(
+                        args: List<String>,
+                        token: String = operator,
+                        extraEnv: Map<String, String> = emptyMap(),
+                        stdinText: String = "",
+                    ): Triple<Int, String, String> = withContext(Dispatchers.IO) {
+                        val pb = ProcessBuilder(listOf(executable.absolutePath) + args)
+                        pb.environment().apply {
+                            put("HOME", homeDir.absolutePath)
+                            put("KODEX_BACKEND_URL", oldHttp)
+                            put("KODEX_BACKEND_TOKEN", token)
+                            remove("KODEX_CLIENT_CONFIG")
+                            remove("KODEX_AGENT_ID")
+                            remove("KODEX_INVOCATION_ID")
+                            putAll(extraEnv)
+                        }
+                        val process = pb.start()
+                        process.outputStream.bufferedWriter().use { it.write(stdinText) }
+                        val stdout = process.inputStream.bufferedReader().readText()
+                        val stderr = process.errorStream.bufferedReader().readText()
+                        val exit = process.waitFor()
+                        Triple(exit, stdout, stderr)
+                    }
+
+                    business { g ->
+                        // Register an offline daemon (connected briefly then cleanly shut down) + a revoked tombstone.
+                        daemon(B, "offline-host") {}
+                        val tombstoneId = EnvironmentId("tombstone-id")
+                        tokens.createToken("revoked-tombstone", TokenRole.EnvironmentAgent, tombstoneId)
+                        assertTrue(g.revokeEnvironment(tombstoneId))
+
+                        daemon(A, "host-a") {
+                            // 1. Operator `kodex environment list`: Online + Offline + Tombstone, no raw environment IDs leaked.
+                            val (listExit, listOut, listErr) = execCli(listOf("environment", "list"))
+                            assertEquals(0, listExit, "stderr=$listErr stdout=$listOut")
+                            assertFalse(A.value in listOut)
+                            assertFalse(B.value in listOut)
+                            assertFalse(tombstoneId.value in listOut)
+                            val rows = Json.parseToJsonElement(listOut).jsonArray.map { it.jsonObject }
+                            val hostARow = rows.single { it["env_name"]?.jsonPrimitive?.content == "host-a" }
+                            assertEquals("online", hostARow["status"]?.jsonPrimitive?.content)
+                            assertEquals(null, hostARow["cwd_unusable_reason"]?.let { el -> if (el.jsonPrimitive.isString) el.jsonPrimitive.content else null })
+                            val offlineRow = rows.single { it["env_name"]?.jsonPrimitive?.content == "offline-host" }
+                            assertEquals("offline", offlineRow["status"]?.jsonPrimitive?.content)
+                            val tombstoneRow = rows.single { it["status"]?.jsonPrimitive?.content == "revoked" }
+                            assertTrue(tombstoneRow["env_name"]?.jsonPrimitive?.isString != true)
+                            assertEquals("name_unavailable", tombstoneRow["cwd_unusable_reason"]?.jsonPrimitive?.content)
+
+                            // 2. Operator `kodex session spawn --cwd <env_name>:<path>` & negative validations.
+                            val (badFlagExit, _, badFlagErr) = execCli(listOf("session", "spawn", "--env-id", A.value))
+                            assertNotEquals(0, badFlagExit)
+                            assertTrue(badFlagErr.isNotBlank())
+
+                            val (tombSpawnExit, tombSpawnOut, _) = execCli(
+                                listOf("session", "spawn", "--cwd", "${tombstoneId.value}:/work/shared/host-a"),
+                            )
+                            assertNotEquals(0, tombSpawnExit)
+                            assertEquals(
+                                "unknown_environment",
+                                Json.parseToJsonElement(tombSpawnOut).jsonObject.getValue("error").jsonObject.getValue("code").jsonPrimitive.content,
+                            )
+
+                            val (rawIdExit, rawIdOut, _) = execCli(
+                                listOf("session", "spawn", "--cwd", "${A.value}:/work/shared/host-a"),
+                            )
+                            assertNotEquals(0, rawIdExit)
+                            assertEquals(
+                                "unknown_environment",
+                                Json.parseToJsonElement(rawIdOut).jsonObject.getValue("error").jsonObject.getValue("code").jsonPrimitive.content,
+                            )
+
+                            val (spawnExit, spawnOut, spawnErr) = execCli(
+                                listOf("session", "spawn", "--cwd", "host-a:/work/shared/host-a"),
+                            )
+                            assertEquals(0, spawnExit, "stderr=$spawnErr stdout=$spawnOut")
+                            val spawnEnvelope = Json.parseToJsonElement(spawnOut).jsonObject
+                            assertTrue(spawnEnvelope.getValue("ok").jsonPrimitive.boolean)
+                            val rootAgentId = AgentId(spawnEnvelope.getValue("result").jsonObject.getValue("root_agent_id").jsonPrimitive.int)
+                            assertEquals(A.value, g.getSessionEnvironmentId(rootAgentId))
+                            assertEquals(
+                                rootAgentId,
+                                g.listSessionsInGroup("/work/shared/host-a", true, environmentId = A.value).entries.single().rootAgentId,
+                            )
+
+                            // 3. Restricted AgentCli: `environment list` fails 403 with no `[]` stdout; `agent spawn` honors parent binding.
+                            val cli = restricted(rootAgentId, A)
+                            val callerInvocation = services.sessionRepository.openSessions.value.getValue(rootAgentId).runtime.invocationId
+                            val cliEnv = mapOf(
+                                "KODEX_AGENT_ID" to rootAgentId.value.toString(),
+                                "KODEX_INVOCATION_ID" to callerInvocation,
+                            )
+                            val (cliEnvExit, cliEnvOut, cliEnvErr) = execCli(listOf("environment", "list"), token = cli.plaintextToken, extraEnv = cliEnv)
+                            assertNotEquals(0, cliEnvExit)
+                            assertEquals("", cliEnvOut.trim())
+                            assertTrue(cliEnvErr.isNotBlank())
+
+                            val (childOkExit, childOkOut, childOkErr) = execCli(
+                                args = listOf("agent", "spawn", "--name", "cli-child", "--cwd", "host-a:/work/shared/host-a", "--stdin"),
+                                token = cli.plaintextToken,
+                                extraEnv = cliEnv,
+                                stdinText = "hello from native cli",
+                            )
+                            assertEquals(0, childOkExit, "stderr=$childOkErr stdout=$childOkOut")
+                            val childEnvelope = Json.parseToJsonElement(childOkOut).jsonObject
+                            assertTrue(childEnvelope.getValue("ok").jsonPrimitive.boolean)
+                            val childAgentId = AgentId(childEnvelope.getValue("result").jsonObject.getValue("agent_id").jsonPrimitive.int)
+                            val childWsResp = http.request("$oldHttp/api/agents/${childAgentId.value}/workspace") {
+                                header(HttpHeaders.Authorization, "Bearer $operator")
+                            }
+                            assertEquals(200, childWsResp.status.value)
+                            assertEquals(
+                                AgentWorkspaceSnapshot(A.value, "/work/shared/host-a"),
+                                BusinessJson.decode(AgentWorkspaceSnapshot.serializer(), childWsResp.bodyAsText().encodeToByteArray()),
+                            )
+
+                            val (childBadExit, childBadOut, _) = execCli(
+                                args = listOf("agent", "spawn", "--name", "cli-child-wrong", "--cwd", "offline-host:/work/shared/host-a", "--stdin"),
+                                token = cli.plaintextToken,
+                                extraEnv = cliEnv,
+                                stdinText = "should reject",
+                            )
+                            assertNotEquals(0, childBadExit)
+                            val childErr = Json.parseToJsonElement(childBadOut).jsonObject.getValue("error").jsonObject
+                            assertEquals("environment_name_mismatch", childErr.getValue("code").jsonPrimitive.content)
+                            assertEquals("rejected", childErr.getValue("outcome").jsonPrimitive.content)
+                            assertFalse("host-a" in childBadOut)
+                            assertFalse(A.value in childBadOut)
+                        }
+                    }
+                } finally {
+                    homeDir.deleteRecursively()
+                }
+            }
+        }
+    }
+}
+
+private suspend inline fun reported(code: BusinessErrorCode, call: () -> Unit) {
+    val failure = assertFailsWith<BusinessCallException> { call() }
+    assertEquals(code, assertIs<BusinessCallFailure.Reported>(failure.failure).error.code)
+}
+
+private suspend fun assertError(code: BusinessErrorCode, response: HttpResponse) {
+    assertEquals(code.status, response.status.value)
+    assertEquals(code, BusinessJson.decode(BusinessError.serializer(), response.bodyAsText().encodeToByteArray()).code)
+}
+
+private suspend fun GlobalLiveFixture.request(
+    path: String,
+    method: HttpMethod = HttpMethod.Get,
+    bearer: String? = null,
+    cookie: String? = null,
+    body: String? = null,
+    nonce: String? = null,
+): HttpResponse = http.request(origin + path) {
+    this.method = method
+    bearer?.let { header(HttpHeaders.Authorization, "Bearer $it") }
+    cookie?.let {
+        header(HttpHeaders.Cookie, it)
+        header(HttpHeaders.Origin, origin)
+        header("X-Kodex-Protocol", BackendBusinessProtocol)
+    }
+    nonce?.let { header(BusinessCommandNonceHeader, it) }
+    body?.let { contentType(ContentType.Application.Json); setBody(it) }
+}
+
+private fun nonce(): String = "${Clock.System.now().toEpochMilliseconds()}.${UUID.randomUUID()}"
+
+private fun percentiles(values: List<Long>): String {
+    val sorted = values.sorted()
+    fun nth(p: Double) = sorted[(ceil(sorted.size * p).toInt() - 1).coerceIn(sorted.indices)]
+    return "n=${values.size} p50=${nth(.50)} p95=${nth(.95)} p99=${nth(.99)}"
+}

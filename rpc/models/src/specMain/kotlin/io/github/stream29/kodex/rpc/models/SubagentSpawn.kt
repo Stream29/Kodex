@@ -14,6 +14,7 @@ public data class SubagentSpawnRequest(
     public val model: OpenAiModelId? = null,
     public val reasoningEffort: ReasoningEffort? = null,
     public val workingDirectory: String? = null,
+    public val expectedEnvironmentName: String? = null,
 )
 
 @Serializable
@@ -46,6 +47,7 @@ public enum class SubagentSpawnRejection {
     InvalidDirectory,
     InvalidConfiguration,
     InvalidMessage,
+    EnvironmentNameMismatch,
     UnknownEnvironment,
     EnvironmentOffline,
     EnvironmentRevoked,

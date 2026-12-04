@@ -1,8 +1,5 @@
 package io.github.stream29.kodex.rpc.browser
 
-import io.github.stream29.kodex.rpc.local.FrontendRpcConnection
-import kotlinx.coroutines.CoroutineScope
-
 /** Session state reported by the same-origin cloud backend or desktop host. */
 public data class CloudSessionStatus(
     public val authenticated: Boolean,
@@ -44,17 +41,3 @@ public expect suspend fun loginCloudSession(origin: String, token: String): Clou
  * @throws IllegalStateException if sign-out fails or the cloud backend is unreachable.
  */
 public expect suspend fun logoutCloudSession(origin: String): Unit
-
-/**
- * Connects to the same-origin cloud backend kRPC WebSocket (`/rpc/v1?protocol=...`) using the
- * browser's session cookie. On disconnect, re-probes `/api/v1/auth/session` and transitions to
- * terminal failure if the session is unauthenticated or protocol-incompatible rather than
- * retrying indefinitely. The block also receives the public backend URL for onboarding, when known.
- *
- * @throws IllegalArgumentException if [origin] is invalid or the backend business protocol is incompatible.
- * @throws IllegalStateException if the session is unauthenticated or the initial connection cannot be established.
- */
-public expect suspend fun <R> withCloudBrowserClient(
-    origin: String,
-    block: suspend CoroutineScope.(backendUrl: String?, FrontendRpcConnection) -> R,
-): R

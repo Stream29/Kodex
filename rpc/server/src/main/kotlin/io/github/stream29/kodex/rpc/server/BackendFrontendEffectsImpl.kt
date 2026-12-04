@@ -1,6 +1,7 @@
 package io.github.stream29.kodex.rpc.server
 
 import io.github.stream29.kodex.cli.settings.KodexAuthSource
+import io.github.stream29.kodex.mcp.contract.McpOperationRejected
 import io.github.stream29.kodex.rpc.models.FrontendErrorAdmission
 import io.github.stream29.kodex.rpc.models.OAuthLoginEvent
 import io.github.stream29.kodex.rpc.models.OAuthTarget
@@ -28,7 +29,15 @@ internal class BackendFrontendEffectsImpl(
         oauth.removeAuthentication(source)
     }
 
-    override suspend fun logoutMcp(serverName: String) = oauth.logoutMcpServer(serverName)
+    override suspend fun logoutMcp(serverName: String) {
+        if (owned.isTargetBusy(OAuthTarget.Mcp(serverName))) {
+            throw IllegalArgumentException(
+                "MCP server '$serverName' is currently authorizing.",
+                McpOperationRejected.oauthBusy(),
+            )
+        }
+        oauth.logoutMcpServer(serverName)
+    }
 
     override fun reportFrontendError(message: String?): FrontendErrorAdmission = when (errors.admit(message)) {
         FrontendErrorQueue.Admission.ADMITTED -> FrontendErrorAdmission.Admitted

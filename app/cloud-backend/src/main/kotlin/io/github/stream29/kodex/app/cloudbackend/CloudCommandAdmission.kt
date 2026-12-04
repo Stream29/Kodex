@@ -1,0 +1,77 @@
+package io.github.stream29.kodex.app.cloudbackend
+
+import io.github.stream29.kodex.backend.http.BusinessEffect
+import io.github.stream29.kodex.backend.http.BusinessErrorCode
+import io.github.stream29.kodex.utils.redis.RedisLuaScript
+import io.github.stream29.kodex.utils.redis.SharedRedisClient
+import io.github.stream29.kodex.utils.redis.evalLuaScript
+import io.lettuce.core.ScriptOutputType
+import io.lettuce.core.api.StatefulRedisConnection
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
+import java.security.MessageDigest
+import java.util.HexFormat
+import kotlin.time.Duration.Companion.seconds
+
+internal const val CommandAdmissionRedisRoot = "kodex:frontend-command-admission:v1"
+
+private val noncePattern = Regex("(0|[1-9][0-9]{0,18})\\.[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")
+
+private val reserveNonce = RedisLuaScript(
+    """
+    local t = redis.call('TIME')
+    local now = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
+    local issued = tonumber(ARGV[1])
+    local latest = issued + 120000
+    if now > latest or issued > now + 15000 then return 0 end
+    -- The last admissible millisecond is inclusive. Expire no earlier than its successor.
+    if redis.call('SET', KEYS[1], '1', 'NX', 'PXAT', string.format('%.0f', latest + 1)) then return 1 end
+    return 0
+    """.trimIndent()
+)
+
+/** Shared client owns the dedicated, lazily connected Lettuce connection and its reconnect lifecycle. */
+internal class CloudCommandAdmission(
+    private val redis: SharedRedisClient?,
+    private val namespace: String,
+    // Fixture may prevent the HTTP waiter from learning a real Lua result. Never passed wire data.
+    private val awaitReceipt: suspend (Long?) -> Long? = { it },
+) {
+    private val connectionLock = Mutex()
+    @Volatile private var connection: StatefulRedisConnection<String, String>? = null
+
+    private suspend fun connect(): StatefulRedisConnection<String, String> =
+        connection ?: connectionLock.withLock {
+            connection ?: checkNotNull(redis).connectStrings().also { connection = it }
+        }
+
+    suspend fun requireFirst(header: List<String>?) {
+        val nonce = header?.singleOrNull() ?: rejectBusiness(BusinessErrorCode.INVALID_REQUEST)
+        val issued = noncePattern.matchEntire(nonce)?.groupValues?.get(1)?.toLongOrNull()
+            ?: rejectBusiness(BusinessErrorCode.INVALID_REQUEST)
+        val result = try {
+            withTimeoutOrNull(2.seconds) {
+                val receipt = connect().evalLuaScript<String, String, Long>(
+                    reserveNonce, ScriptOutputType.INTEGER, arrayOf(commandAdmissionKey(namespace, nonce)), arrayOf(issued.toString()),
+                )
+                awaitReceipt(receipt)
+            }
+        } catch (failure: CancellationException) {
+            throw failure
+        } catch (_: Exception) {
+            null // Unknown even if Redis ran the script. No retry here and no local fallback.
+        }
+        when (result) {
+            1L -> Unit
+            0L -> throw BusinessRejected(BusinessErrorCode.COMMAND_ATTEMPT_UNCONFIRMED, BusinessEffect.Unknown)
+            else -> throw BusinessRejected(BusinessErrorCode.UNAVAILABLE, BusinessEffect.Unknown)
+        }
+    }
+}
+
+internal fun commandAdmissionKey(namespace: String, nonce: String): String {
+    val digest = MessageDigest.getInstance("SHA-256").digest(nonce.encodeToByteArray())
+    return "$CommandAdmissionRedisRoot:$namespace:${HexFormat.of().formatHex(digest)}"
+}

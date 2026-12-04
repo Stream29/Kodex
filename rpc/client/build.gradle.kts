@@ -26,10 +26,21 @@ kotlin {
             api(libs.kotlinx.rpc.core)
             api(libs.kotlinx.serialization.core)
             api(libs.kotlinx.serialization.json)
+            api(libs.ktor.client.core)
         }
         commonMain.dependencies {
             api(project(":utils-rpc-exception"))
             implementation(libs.cache4k)
+            implementation(libs.kotlinx.io.core)
+        }
+        nativeTest.dependencies {
+            implementation(project(":utils-ktor-client-ext"))
+            implementation(project(":utils-os-environment"))
+        }
+        if (providers.gradleProperty("fhpFixtureSmoke").isPresent) {
+            linuxX64Test {
+                kotlin.srcDirs("src/fhpSmokeTest/kotlin", "src/fhpLinuxX64Test/kotlin")
+            }
         }
         commonTest.dependencies {
             implementation(project(":rpc-in-memory"))

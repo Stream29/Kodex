@@ -97,9 +97,9 @@ val rpcAuthorizationMatrixTest by testSuite(compartment = { TestCompartment.Real
                 boundInvocationId = "inv-10",
                 boundEnvironmentId = FixtureDaemonId,
             )
-            val agentGlobal = AuthorizedGlobalRpc(services.global, caller, services.schedules)
-            val agentRuntime = AuthorizedAgentRuntimeRpc(services.runtime, caller)
-            val cookieGlobal = AuthorizedGlobalRpc(services.global, RpcCallerIdentity.Operator(allowAgentSql = false), services.schedules)
+            val agentGlobal = services.authorizedGlobal(caller)
+            val agentRuntime = services.authorizedRuntime(caller)
+            val cookieGlobal = services.authorizedGlobal(RpcCallerIdentity.Operator(allowAgentSql = false))
 
             // Operator-only GlobalRpc methods denied for AgentCli
             assertFailsWith<RpcAuthorizationDeniedException> { agentGlobal.listDeviceTokens() }
@@ -150,6 +150,13 @@ val rpcAuthorizationMatrixTest by testSuite(compartment = { TestCompartment.Real
                 agentGlobal.createSchedule(AgentId(99), ScheduleTriggerSpec.At(Instant.parse("2031-01-01T00:00:00Z")), "x")
             }
             assertFailsWith<RpcAuthorizationDeniedException> { agentGlobal.listSchedules(AgentId(99)) }
+            val trigger = Instant.parse("2100-01-01T00:00:00Z")
+            val own = services.schedules.create(AgentId(10), trigger, description = "own")
+            val other = services.schedules.create(AgentId(99), trigger, description = "other")
+            assertFailsWith<RpcAuthorizationDeniedException> { agentGlobal.deleteSchedule(other.scheduleId) }
+            assertTrue(agentGlobal.deleteSchedule(own.scheduleId))
+            assertFailsWith<RpcAuthorizationDeniedException> { agentGlobal.deleteSchedule(own.scheduleId) }
+            assertEquals(listOf(other), services.schedules.list(AgentId(99)))
             assertFailsWith<RpcAuthorizationDeniedException> { agentRuntime.getState(AgentId(99)) }
             assertFailsWith<RpcAuthorizationDeniedException> { agentRuntime.getShellSessions(AgentId(99)) }
             assertFailsWith<RpcAuthorizationDeniedException> {

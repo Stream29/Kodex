@@ -1,0 +1,105 @@
+package io.github.stream29.kodex.backend.http
+
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.SerializationException
+import kotlinx.serialization.builtins.serializer
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
+
+class BusinessWireGoldenTest {
+    @Serializable
+    private data class WireValue(
+        val min: Long,
+        val nonce: Long,
+        val count: ULong,
+        val limit: UInt = UInt.MAX_VALUE,
+        val required: String?,
+        val optional: String? = null,
+        val bytes: ByteArray,
+        val opaque: JsonObject,
+    )
+
+    @Test
+    fun exactNumbersNullsBase64AndUnmodifiedOpaqueNumberTokens() {
+        val serializer = WireValue.serializer()
+        val document = """{"min":"-9223372036854775808","nonce":"9007199254740993","count":"18446744073709551615","required":null,"bytes":"AP8=","opaque":{"nonce":9007199254740993,"q":[-0,1e1000]}}"""
+        val value = BusinessJson.decode(serializer, document)
+        assertEquals(Long.MIN_VALUE, value.min)
+        assertEquals(9_007_199_254_740_993L, value.nonce)
+        assertEquals(ULong.MAX_VALUE, value.count)
+        assertEquals(UInt.MAX_VALUE, value.limit)
+        assertEquals(listOf<Byte>(0, -1), value.bytes.toList())
+        assertNull(value.required)
+        assertEquals(
+            """{"min":"-9223372036854775808","nonce":"9007199254740993","count":"18446744073709551615","limit":4294967295,"required":null,"optional":null,"bytes":"AP8=","opaque":{"nonce":9007199254740993,"q":[-0,1e1000]}}""",
+            BusinessJson.encode(serializer, value),
+        )
+        assertEquals("\"9223372036854775807\"", BusinessJson.encode(Long.serializer(), Long.MAX_VALUE))
+        assertEquals("9223372036854775807", Json.encodeToString(Long.serializer(), Long.MAX_VALUE))
+        for (malformed in listOf(
+            document.replace(""""9007199254740993"""", "9007199254740993"),
+            document.replace("18446744073709551615", "18446744073709551616"),
+            document.replace("-9223372036854775808", "-0"),
+            document.replace(""""required":null,""", ""),
+            document.replace(""""required":null""", """"extra":true,"required":null"""),
+            document.replace("AP8=", "AP8"),
+            document.replace("AP8=", "AP9="),
+            document.replace(""""nonce":9007199254740993""", """"nonce":0,"non\u0063e":1"""),
+        )) assertFailsWith<SerializationException>(malformed) { BusinessJson.decode(serializer, malformed) }
+    }
+
+    @Test
+    fun utf8OffsetAndCompleteSseFrame() {
+        val text = "a中🙂\r\n"
+        val utf8 = text.encodeToByteArray()
+        assertEquals(10u, BusinessUtf8.byteCount(text))
+        assertEquals(listOf(0, 1, 4, 8, 9, 10), (0..11).filter { BusinessUtf8.isBoundary(utf8, it.toUInt()) })
+        assertEquals(10u, BusinessUtf8.advance(4u, "🙂\r\n"))
+        assertFailsWith<IllegalArgumentException> { BusinessUtf8.advance(UInt.MAX_VALUE, "a") }
+        assertFailsWith<IllegalArgumentException> { BusinessUtf8.byteCount("\uD800") }
+        val ser = String.serializer()
+        val frame = "event: text\ndata: \"a中🙂\\r\\n\"\n\n"
+        assertEquals(frame, BusinessSse.frame(BusinessSseEvent.Text, ser, text))
+        assertEquals(BusinessSseFrame.Value(text), BusinessSse.decodeFrame(frame.encodeToByteArray(), BusinessSseEvent.Text, ser))
+        assertNull(BusinessSse.decodeFrame(BusinessSseKeepalive.encodeToByteArray(), BusinessSseEvent.Text, ser))
+        assertFailsWith<SerializationException> {
+            BusinessSse.decodeFrame(frame.dropLast(1).encodeToByteArray(), BusinessSseEvent.Text, ser)
+        }
+        val error = BusinessError(BusinessErrorCode.OUTPUT_NOT_RETAINED, "req-1")
+        val terminal = BusinessSse.frame(BusinessSseEvent.Error, BusinessError.serializer(), error)
+        assertEquals(
+            "event: error\ndata: {\"code\":\"OUTPUT_NOT_RETAINED\",\"requestId\":\"req-1\",\"effect\":null,\"details\":null}\n\n",
+            terminal,
+        )
+        assertEquals(BusinessSseFrame.Error(error), BusinessSse.decodeFrame(terminal.encodeToByteArray(), BusinessSseEvent.Text, ser))
+        assertFailsWith<SerializationException> { BusinessJson.decode(ser, "\"\\uD800\"") }
+        assertFailsWith<SerializationException> { BusinessJson.encode(ser, "\uDC00") }
+        assertFailsWith<SerializationException> { BusinessJson.decode(ser, byteArrayOf(34, -64, -128, 34)) }
+    }
+
+    @Test
+    fun referenceAndScalarGrammar() {
+        assertTrue(isBusinessOpaqueReference("AAAAAAAAAAAAAAAAAAAAAA"))
+        assertTrue(isBusinessOpaqueReference("_".repeat(21) + "w"))
+        for (s in listOf("A".repeat(21), "A".repeat(22) + "=", "A".repeat(21) + "B", "A".repeat(20) + "/A")) {
+            assertFalse(isBusinessOpaqueReference(s))
+        }
+        for (s in listOf("+0", "-0", "00", "-01", "１", "1e1", " 1", "١", "9223372036854775808")) {
+            assertNull(BusinessDecimal.longOrNull(s), s)
+        }
+    }
+
+    @Test
+    fun deepOpaqueArraysKeepTheirNumbersWithoutUsingTheCallStack() {
+        val wire = "[".repeat(5000) + "123456789012345678901234567890e2000" + "]".repeat(5000)
+        val serializer = JsonElement.serializer()
+        assertEquals(wire, BusinessJson.encode(serializer, BusinessJson.decode(serializer, wire)))
+    }
+}

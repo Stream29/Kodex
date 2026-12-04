@@ -312,17 +312,19 @@ private suspend fun withMcpFixture(
                 val connected = assertIs<ClientAgentSessionState.Connected>(
                     daemon.state.first { it is ClientAgentSessionState.Connected },
                 )
+                val callerAgentId = services.sessionRepository.create(environmentId = EnvironmentA.value)
+                val callerOwner = checkNotNull(services.sessionRepository.openAgent(callerAgentId))
                 val registry = checkNotNull(handle.agentCliRegistry)
-                val key = AgentCliHostKey(Caller, "mcp-e2e", EnvironmentA, connected.generation)
+                val key = AgentCliHostKey(callerAgentId, callerOwner.runtime.invocationId, EnvironmentA, connected.generation)
                 val bearer = registry.issue(key)
-                val rpc = openBearerRpcSession(httpClient, baseWs, bearer.plaintextToken)
-                try {
+                withTestBearerBusiness(baseHttp, bearer.plaintextToken) { ports ->
                     val gateway = RemoteEnvironmentExecutionGateway(
-                        hub = handle.environmentHub, environmentId = EnvironmentA, agentId = Caller,
+                        hub = handle.environmentHub,
+                        environmentId = EnvironmentA,
+                        agentId = callerAgentId,
+                        invocationId = callerOwner.runtime.invocationId,
                     )
-                    block(McpFixture(handle, gateway, rpc.global, aHome, bHome, bToken.plaintextToken, httpClient, baseWs))
-                } finally {
-                    rpc.closeCleanly()
+                    block(McpFixture(handle, gateway, ports.globalRpc, aHome, bHome, bToken.plaintextToken, httpClient, baseWs))
                 }
             } finally {
                 // Disconnecting A also revokes the bearer scoped to this generation.

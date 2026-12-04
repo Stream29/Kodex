@@ -25,6 +25,12 @@ import io.github.stream29.kodex.mcp.contract.McpOAuthTokenRefresher
 import io.github.stream29.kodex.mcp.contract.McpServerConfiguration
 import io.github.stream29.kodex.mcp.contract.McpService
 import io.github.stream29.kodex.mcp.impl.DefaultMcpOAuthClient
+import io.github.stream29.kodex.mcp.impl.McpOAuthLoginPreparer
+import io.github.stream29.kodex.mcp.impl.PreparedMcpOAuthLogin
+import io.github.stream29.kodex.openai.OpenAiAuthorizationCodeExchange
+import io.github.stream29.kodex.openai.OpenAiLoginResult
+import io.github.stream29.kodex.openai.OpenAiResult
+import io.github.stream29.kodex.openai.OpenAiSubscriptionTokens
 import io.github.stream29.kodex.openai.client.OpenAiClient
 import io.github.stream29.kodex.openai.client.OpenAiLoginClient
 import io.github.stream29.kodex.openai.client.contract.OpenAiAuthStore
@@ -96,6 +102,7 @@ public suspend fun <R> withBackendServicesWithPersistence(
     openOAuthListener: suspend (CoroutineScope, OAuthTarget, List<String>) -> OAuthLoopbackListener,
     oauthCandidates: ((OAuthTarget) -> List<String>)? = null,
     mcpRuntime: BackendMcpRuntime? = null,
+    oauthTiming: OAuthAttemptTiming = OAuthAttemptTiming(),
     createPersistence: suspend (
         owner: CoroutineScope,
         dependencies: KodexAgentDependencies,
@@ -116,6 +123,7 @@ public suspend fun <R> withBackendServicesWithPersistence(
     openOAuthListener = openOAuthListener,
     oauthCandidates = oauthCandidates,
     mcpRuntime = mcpRuntime,
+    oauthTiming = oauthTiming,
     createPersistence = createPersistence,
     block = block,
 )
@@ -134,6 +142,7 @@ internal suspend fun <R> withBackendServicesCore(
     openOAuthListener: suspend (CoroutineScope, OAuthTarget, List<String>) -> OAuthLoopbackListener,
     oauthCandidates: ((OAuthTarget) -> List<String>)? = null,
     mcpRuntime: BackendMcpRuntime? = null,
+    oauthTiming: OAuthAttemptTiming = OAuthAttemptTiming(),
     createPersistence: suspend (
         owner: CoroutineScope,
         dependencies: KodexAgentDependencies,
@@ -152,10 +161,34 @@ internal suspend fun <R> withBackendServicesCore(
         val source = store.settings
             .map { it.authSource }
             .stateIn(owner, SharingStarted.Eagerly, store.settings.value.authSource)
-        val loginClient = createLoginClient().also { login = it }
+        val persistenceTracker = OAuthPersistenceTracker()
+        val rawLoginClient = createLoginClient().also { login = it }
+        val loginClient = object : LoginClient by rawLoginClient {
+            override suspend fun exchangeAuthorizationCode(
+                request: OpenAiAuthorizationCodeExchange,
+            ): OpenAiLoginResult<OpenAiSubscriptionTokens> {
+                val result = rawLoginClient.exchangeAuthorizationCode(request)
+                if (result is OpenAiResult.Success) {
+                    persistenceTracker.markPersistenceStarted(request.authorizationCode)
+                }
+                return result
+            }
+        }
         val auth = owner.BackendFileSystemAuthStore(home, codexHome, source, loginClient).also { credentials = it }
         val api = createClient(auth).also { client = it }
         val mcpOAuth = owner.DefaultMcpOAuthClient()
+        val trackingMcpPreparer = McpOAuthLoginPreparer { config ->
+            val prepared = mcpOAuth.prepare(config)
+            PreparedMcpOAuthLogin(
+                preparedConfiguration = prepared.preparedConfiguration,
+                state = prepared.state,
+                authorizationUrl = prepared.authorizationUrl,
+            ) { code ->
+                val initialized = prepared.exchangeCode(code)
+                persistenceTracker.markPersistenceStarted(code)
+                initialized
+            }
+        }
         withBackendGlobalState(
             unified,
             agentsHome,
@@ -164,7 +197,7 @@ internal suspend fun <R> withBackendServicesCore(
             api,
             auth,
             mcpOAuth,
-            mcpOAuth,
+            trackingMcpPreparer,
             mcpRuntime,
         ) { global ->
             val account = BackendAccountState(owner, auth, api)
@@ -199,8 +232,27 @@ internal suspend fun <R> withBackendServicesCore(
                 cancelInner = oauth::cancel,
                 releaseInner = oauth::abandonPending,
                 openTargetListener = openOAuthListener,
+                callbackDeadline = oauthTiming.prepareAndWait,
                 reportCleanupFailure = { BackendLogger.warn { "OAuth resource cleanup failed." } },
+                clock = clock,
+                timing = oauthTiming,
+                persistenceTracker = persistenceTracker,
             )
+            owner.launch(start = CoroutineStart.UNDISPATCHED) {
+                var previousMcp = store.settings.value.mcpServers
+                store.settings.collect { next ->
+                    val currentMcp = next.mcpServers
+                    for ((name, oldConfig) in previousMcp) {
+                        val oldHttp = oldConfig as? McpServerConfiguration.StreamableHttp ?: continue
+                        if (oldHttp.oauth == null) continue
+                        val newHttp = currentMcp[name] as? McpServerConfiguration.StreamableHttp
+                        if (newHttp == null || newHttp.oauth == null || newHttp.url != oldHttp.url) {
+                            owned.cancelTarget(OAuthTarget.Mcp(name))
+                        }
+                    }
+                    previousMcp = currentMcp
+                }
+            }
             val errors = FrontendErrorQueue(owner, { unified.current.frontend.hooks }) { hooks, message ->
                 notifyUnhandledErrorHooks(message, hooks, home)
             }
@@ -257,6 +309,9 @@ internal suspend fun <R> withBackendServicesCore(
                         record = eventBus::recordSubagentCreation,
                         submit = eventBus::submitUserMessage,
                         validateEnvironmentDirectory = activePersistence::validateEnvironmentDirectory,
+                        getEnvironmentDescriptor = { envId ->
+                            activePersistence.getEnvironments().firstOrNull { it.environmentId.value == envId }
+                        },
                     ),
                     archiveSession = management::archiveSession,
                     markChildCompleted = activePersistence::markChildCompleted,
@@ -282,6 +337,7 @@ internal suspend fun <R> withBackendServicesCore(
                     settings = global,
                     notificationBus = notificationBus,
                     persistence = activePersistence,
+                    oauthAttempts = owned,
                 )
                 coroutineScope {
                     // Throw in the graph's scope rather than the independent persistence scope.
@@ -338,6 +394,7 @@ public class BackendServices internal constructor(
     public val settings: BackendGlobalState,
     private val notificationBus: MutableSharedFlow<Notification>,
     private val persistence: BackendPersistence,
+    public val oauthAttempts: OAuthAttemptOwner,
 ) {
     private val subscriptions = MutableStateFlow(0)
     internal val notificationSubscriptionCount: StateFlow<Int> = subscriptions.asStateFlow()
@@ -369,19 +426,19 @@ public class BackendServices internal constructor(
      * default-deny policy for [caller].
      */
     public fun register(server: RpcServer, caller: RpcCallerIdentity, cloudAccess: CloudAccessOperations? = null) {
-        val authorizedGlobal: GlobalRpc = AuthorizedGlobalRpc(
-            delegate = global,
-            caller = caller,
-            schedules = schedules,
-            cloudAccess = cloudAccess,
-        )
-        val authorizedRuntime: AgentRuntimeRpc = AuthorizedAgentRuntimeRpc(
-            delegate = runtime,
-            caller = caller,
-        )
+        val authorizedGlobal = authorizedGlobal(caller, cloudAccess)
+        val authorizedRuntime = authorizedRuntime(caller)
         server.registerService(GlobalRpc::class) { authorizedGlobal }
         server.registerService(AgentRuntimeRpc::class) { authorizedRuntime }
     }
+
+    /** Non-owning authorization adapter, shared by explicit HTTP handlers and the old RPC registration. */
+    public fun authorizedGlobal(caller: RpcCallerIdentity, cloudAccess: CloudAccessOperations? = null): GlobalRpc =
+        AuthorizedGlobalRpc(global, caller, schedules, cloudAccess)
+
+    /** Non-owning authorization adapter; callers must already authenticate the supplied identity. */
+    public fun authorizedRuntime(caller: RpcCallerIdentity): AgentRuntimeRpc =
+        AuthorizedAgentRuntimeRpc(runtime, caller)
 }
 
 /** Projects [IndexedAgentStopEvent]s emitted by a Session repository into RPC [Notification]s. */

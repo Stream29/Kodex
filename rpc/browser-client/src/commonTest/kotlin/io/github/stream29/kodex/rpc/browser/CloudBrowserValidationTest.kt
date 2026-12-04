@@ -80,26 +80,12 @@ internal val cloudBrowserValidationTest by testSuite {
         }
     }
 
-    test("cloudWebSocketUrl converts https to wss and http to ws with protocol query") {
-        assertEquals(
-            "wss://kodex.example.com/rpc/v1?protocol=$BackendBusinessProtocol",
-            cloudWebSocketUrl("https://kodex.example.com", BackendBusinessProtocol),
-        )
-        assertEquals(
-            "wss://kodex.example.com:8443/rpc/v1?protocol=$BackendBusinessProtocol",
-            cloudWebSocketUrl("https://kodex.example.com:8443", BackendBusinessProtocol),
-        )
-        assertEquals(
-            "ws://127.0.0.1:8080/rpc/v1?protocol=$BackendBusinessProtocol",
-            cloudWebSocketUrl("http://127.0.0.1:8080", BackendBusinessProtocol),
-        )
-        assertEquals(
-            "ws://[::1]:8080/rpc/v1?protocol=$BackendBusinessProtocol",
-            cloudWebSocketUrl("http://[::1]:8080", BackendBusinessProtocol),
-        )
-    }
+    test("canonicalCloudOrigin validates valid origins and rejects invalid schemes or malformed origins") {
+        assertEquals("https://kodex.example.com", canonicalCloudOrigin("https://kodex.example.com"))
+        assertEquals("https://kodex.example.com:8443", canonicalCloudOrigin("https://kodex.example.com:8443"))
+        assertEquals("http://127.0.0.1:8080", canonicalCloudOrigin("http://127.0.0.1:8080"))
+        assertEquals("http://[::1]:8080", canonicalCloudOrigin("http://[::1]:8080"))
 
-    test("cloudWebSocketUrl rejects invalid schemes, malformed origins, and protocol mismatch") {
         for (invalidOrigin in listOf(
             "",
             "null",
@@ -119,13 +105,14 @@ internal val cloudBrowserValidationTest by testSuite {
             "https://kodex.example.com:abc",
         )) {
             assertFailsWith<IllegalArgumentException> {
-                cloudWebSocketUrl(invalidOrigin, BackendBusinessProtocol)
+                canonicalCloudOrigin(invalidOrigin)
             }
         }
 
+        validateCloudBusinessProtocol(BackendBusinessProtocol)
         for (wrongProtocol in listOf("", "0.7.9", "0.10.0", "1.0.0")) {
             assertFailsWith<IllegalArgumentException> {
-                cloudWebSocketUrl("https://kodex.example.com", wrongProtocol)
+                validateCloudBusinessProtocol(wrongProtocol)
             }
         }
     }

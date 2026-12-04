@@ -48,6 +48,36 @@ internal suspend fun CoroutineScope.rpcCachedAgentStorage(
     rpc: AgentRuntimeRpc,
     valueCacheSize: Int,
     timeSource: TimeSource,
+): ObservableKodexAgentStorage = cachedAgentStorage(
+    agentId,
+    AgentHistoryReads(
+        { rpc.getCacheNonce(agentId) },
+        { rpc.getCacheNonceFlow(agentId) },
+        { rpc.getLatestIndex(agentId) },
+        { rpc.getLatestIndexFlow(agentId) },
+        { nonce, from, to, types -> rpc.countCommitsIn(agentId, nonce, from, to, types) },
+        { nonce, from, to, types, limit -> rpc.getFirstCommitsIn(agentId, nonce, from, to, types, limit) },
+        { nonce, from, to, types, limit -> rpc.getLastCommitsIn(agentId, nonce, from, to, types, limit) },
+    ),
+    valueCacheSize,
+    timeSource,
+)
+
+internal class AgentHistoryReads(
+    val getCacheNonce: suspend () -> Long,
+    val getCacheNonceFlow: () -> Flow<Long>,
+    val getLatestIndex: suspend () -> Int,
+    val getLatestIndexFlow: () -> Flow<Int>,
+    val countCommitsIn: suspend (Long, Int, Int, Set<AgentCommitType>) -> Int,
+    val getFirstCommitsIn: suspend (Long, Int, Int, Set<AgentCommitType>, Int) -> List<IndexedAgentCommit>,
+    val getLastCommitsIn: suspend (Long, Int, Int, Set<AgentCommitType>, Int) -> List<IndexedAgentCommit>,
+)
+
+internal suspend fun CoroutineScope.cachedAgentStorage(
+    agentId: AgentId,
+    reads: AgentHistoryReads,
+    valueCacheSize: Int = 1_024,
+    timeSource: TimeSource = TimeSource.Monotonic,
 ): ObservableKodexAgentStorage {
     require(valueCacheSize >= 0)
     val owner = requireNotNull(coroutineContext[Job]) { "A storage binding requires an owner Job." }
@@ -56,18 +86,18 @@ internal suspend fun CoroutineScope.rpcCachedAgentStorage(
     val scope = CoroutineScope(coroutineContext + binding)
     try {
         val nonce = scope.rpcStateIn(
-            get = { binding.read { rpc.getCacheNonce(agentId) } },
-            getFlow = { rpc.getCacheNonceFlow(agentId).untilBindingEnds(binding) },
+            get = { binding.read(reads.getCacheNonce) },
+            getFlow = { reads.getCacheNonceFlow().untilBindingEnds(binding) },
         )
         val latest = scope.rpcStateIn(
-            get = { binding.read { rpc.getLatestIndex(agentId) } },
-            getFlow = { rpc.getLatestIndexFlow(agentId).untilBindingEnds(binding) },
+            get = { binding.read(reads.getLatestIndex) },
+            getFlow = { reads.getLatestIndexFlow().untilBindingEnds(binding) },
         )
         currentCoroutineContext().ensureActive()
         binding.ensureActive()
         return RpcCachedAgentStorage(
             agentId = agentId,
-            rpc = rpc,
+            reads = reads,
             binding = binding,
             cacheNonce = nonce,
             latestIndexFlow = latest,
@@ -124,7 +154,7 @@ private val SingleCommitCategorySets: Set<Set<AgentCommitType>> = setOf(
 
 private class RpcCachedAgentStorage(
     override val agentId: AgentId,
-    private val rpc: AgentRuntimeRpc,
+    private val reads: AgentHistoryReads,
     private val binding: Job,
     override val cacheNonce: StateFlow<Long>,
     override val latestIndexFlow: StateFlow<Int>,
@@ -164,7 +194,7 @@ private class RpcCachedAgentStorage(
     ): Int {
         val nonce = cached { it }
         val result = remote {
-            rpc.countCommitsIn(agentId, nonce, range.first, range.last, types)
+            reads.countCommitsIn(nonce, range.first, range.last, types)
         }
         return cached(nonce) { result }
     }
@@ -178,7 +208,7 @@ private class RpcCachedAgentStorage(
         val (nonce, hit) = cached { it to exactKey?.let(values::get) }
         if (hit != null) return hit.take(limit)
         val result = remote {
-            rpc.getFirstCommitsIn(agentId, nonce, range.first, range.last, types, limit)
+            reads.getFirstCommitsIn(nonce, range.first, range.last, types, limit)
         }
         return cached(nonce) {
             cacheResult(result, types, limit)
@@ -195,7 +225,7 @@ private class RpcCachedAgentStorage(
         val (nonce, hit) = cached { it to exactKey?.let(values::get) }
         if (hit != null) return hit.takeLast(limit)
         val result = remote {
-            rpc.getLastCommitsIn(agentId, nonce, range.first, range.last, types, limit)
+            reads.getLastCommitsIn(nonce, range.first, range.last, types, limit)
         }
         return cached(nonce) {
             cacheResult(result, types, limit)

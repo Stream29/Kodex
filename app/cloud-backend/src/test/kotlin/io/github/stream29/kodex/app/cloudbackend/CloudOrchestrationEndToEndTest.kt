@@ -11,7 +11,9 @@ import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.agentstorage.postgres.PostgresSslMode
 import io.github.stream29.kodex.agentstorage.postgres.grantReadOnlySqlRole
 import io.github.stream29.kodex.agentturn.inmemory.InMemoryTurnStore
-import io.github.stream29.kodex.backend.BackendBusinessProtocol
+import io.github.stream29.kodex.backend.http.BusinessCallException
+import io.github.stream29.kodex.backend.http.BusinessCallFailure
+import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
 import io.github.stream29.kodex.cli.settings.SessionTitleSettings
 import io.github.stream29.kodex.clientagent.ClientAgentConfig
@@ -39,22 +41,14 @@ import io.github.stream29.kodex.openai.OpenAiSubscriptionTokenRefresh
 import io.github.stream29.kodex.openai.OpenAiSubscriptionTokens
 import io.github.stream29.kodex.openai.client.contract.OpenAiLoginClient
 import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
-import io.github.stream29.kodex.rpc.client.RestoringRpcClient
-import io.github.stream29.kodex.rpc.client.RpcWireSerializers
-import io.github.stream29.kodex.rpc.contract.AgentRuntimeRpc
-import io.github.stream29.kodex.rpc.contract.GlobalRpc
 import io.github.stream29.kodex.rpc.server.BackendServices
 import io.github.stream29.kodex.rpc.server.defaultBackendSettings
 import io.github.stream29.kodex.rpc.server.withBackendServicesWithPersistence
-import io.github.stream29.kodex.rpc.websocket.WebSocketRpcTransport
 import io.github.stream29.kodex.utils.redis.RedisConnectionConfig
 import io.github.stream29.kodex.utils.redis.SharedRedisClient
-import io.github.stream29.kodex.utils.rpcexception.BackendLocalCredentialRequired
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.cio.CIO
-import io.ktor.client.plugins.websocket.DefaultClientWebSocketSession
 import io.ktor.client.plugins.websocket.WebSockets
-import io.ktor.client.plugins.websocket.webSocketSession
 import io.ktor.client.request.get
 import io.ktor.client.request.header
 import io.ktor.client.request.post
@@ -64,24 +58,18 @@ import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
 import io.ktor.http.contentType
-import io.ktor.websocket.close
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancelAndJoin
-import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.withContext
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeout
 import kotlinx.io.files.Path
-import kotlinx.rpc.krpc.client.InitializedKrpcClient
-import kotlinx.rpc.krpc.rpcClientConfig
-import kotlinx.rpc.krpc.serialization.json.json
-import kotlinx.rpc.withService
-import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.boolean
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -144,27 +132,6 @@ private object OrchestrationStubLoginClient : OpenAiLoginClient {
     ): OpenAiLoginResult<OpenAiSubscriptionTokenRefresh> = error("Unused in orchestration test")
 }
 
-internal class OrchestrationRpcSession(
-    val socket: DefaultClientWebSocketSession,
-    val transport: WebSocketRpcTransport,
-    val global: GlobalRpc,
-    val runtime: AgentRuntimeRpc,
-) {
-    suspend fun closeCleanly() {
-        withContext(NonCancellable) {
-            runCatching { transport.shutdown() }
-            runCatching { socket.close() }
-        }
-    }
-
-    suspend fun disconnectAbruptly() {
-        withContext(NonCancellable) {
-            runCatching { socket.close() }
-            runCatching { transport.shutdown() }
-        }
-    }
-}
-
 private data class LiveTlsCloudContext(
     val tempRoot: File,
     val certFile: File,
@@ -174,7 +141,6 @@ private data class LiveTlsCloudContext(
     val handle: CloudBackendHandle,
     val httpClient: HttpClient,
     val baseHttps: String,
-    val baseWss: String,
 )
 
 private suspend fun withLiveTlsCloudBackend(
@@ -261,10 +227,10 @@ private suspend fun withLiveTlsCloudBackend(
                         checkRedisReady = { sharedRedis.ping() },
                         checkTurnWakeupWorkerReady = { true },
                         environmentBridge = environmentBridge,
+                        sharedRedis = sharedRedis,
                     ) { handle ->
                         assertTrue(handle.isTls, "Expected Direct TLS HTTPS/WSS server")
                         val baseHttps = "https://127.0.0.1:${handle.boundPort}"
-                        val baseWss = "wss://127.0.0.1:${handle.boundPort}"
                         val httpClient = newOrchestrationTrustingClient(certFile)
                         try {
                             block(
@@ -277,7 +243,6 @@ private suspend fun withLiveTlsCloudBackend(
                                     handle = handle,
                                     httpClient = httpClient,
                                     baseHttps = baseHttps,
-                                    baseWss = baseWss,
                                 ),
                             )
                         } finally {
@@ -299,29 +264,6 @@ private suspend fun withLiveTlsCloudBackend(
     }
 }
 
-internal suspend fun openBearerRpcSession(
-    httpClient: HttpClient,
-    baseWss: String,
-    bearerToken: String,
-): OrchestrationRpcSession {
-    val socket = httpClient.webSocketSession(
-        urlString = "$baseWss/rpc/v1?protocol=$BackendBusinessProtocol",
-        block = { header(HttpHeaders.Authorization, "Bearer $bearerToken") },
-    )
-    val transport = WebSocketRpcTransport(socket, currentCoroutineContext())
-    val rawClient = object : InitializedKrpcClient(
-        rpcClientConfig { serialization { json { serializersModule = RpcWireSerializers } } },
-        transport,
-    ) {}
-    val rpcClient = RestoringRpcClient(rawClient)
-    return OrchestrationRpcSession(
-        socket = socket,
-        transport = transport,
-        global = rpcClient.withService<GlobalRpc>(),
-        runtime = rpcClient.withService<AgentRuntimeRpc>(),
-    )
-}
-
 private suspend fun loginForBrowserCookie(
     httpClient: HttpClient,
     baseHttps: String,
@@ -340,45 +282,12 @@ private suspend fun loginForBrowserCookie(
     return setCookie.substringBefore(';')
 }
 
-private suspend fun openCookieRpcSession(
-    httpClient: HttpClient,
-    baseHttps: String,
-    baseWss: String,
-    cookiePair: String,
-): OrchestrationRpcSession {
-    val socket = httpClient.webSocketSession(
-        urlString = "$baseWss/rpc/v1?protocol=$BackendBusinessProtocol",
-        block = {
-            header(HttpHeaders.Cookie, cookiePair)
-            header(HttpHeaders.Origin, baseHttps)
-        },
-    )
-    val transport = WebSocketRpcTransport(socket, currentCoroutineContext())
-    val rawClient = object : InitializedKrpcClient(
-        rpcClientConfig { serialization { json { serializersModule = RpcWireSerializers } } },
-        transport,
-    ) {}
-    val rpcClient = RestoringRpcClient(rawClient)
-    return OrchestrationRpcSession(
-        socket = socket,
-        transport = transport,
-        global = rpcClient.withService<GlobalRpc>(),
-        runtime = rpcClient.withService<AgentRuntimeRpc>(),
-    )
-}
-
 private suspend fun fetchEnvironmentsApi(
-    httpClient: HttpClient,
     baseHttps: String,
     bearerToken: String,
-): List<EnvironmentDescriptor> {
-    val baseWss = baseHttps.replaceFirst("https://", "wss://").replaceFirst("http://", "ws://")
-    val rpc = openBearerRpcSession(httpClient, baseWss, bearerToken)
-    return try {
-        rpc.global.getEnvironments()
-    } finally {
-        rpc.closeCleanly()
-    }
+    certFile: File,
+): List<EnvironmentDescriptor> = withTestBearerBusiness(baseHttps, bearerToken, certFile) { ports ->
+    ports.global.getEnvironments()
 }
 
 private fun generateOrchestrationLoopbackCert(certFile: File, keyFile: File) {
@@ -573,8 +482,8 @@ val cloudOrchestrationEndToEndTest by testSuite(compartment = { TestCompartment.
                         betaConnected,
                     )
 
-                    // 1. GET /api/v1/environments reports BOTH environments Online with generation 1, hostnames, and full capabilities.
-                    val envs = fetchEnvironmentsApi(ctx.httpClient, ctx.baseHttps, frontend1Token.plaintextToken)
+                    // 1. GlobalBusiness.getEnvironments reports BOTH environments Online with generation 1, hostnames, and full capabilities.
+                    val envs = fetchEnvironmentsApi(ctx.baseHttps, frontend1Token.plaintextToken, ctx.certFile)
                     val envAlphaDesc = envs.single { it.environmentId == envAlphaId }
                     val envBetaDesc = envs.single { it.environmentId == envBetaId }
                     assertEquals(EnvironmentStatus.Online, envAlphaDesc.status)
@@ -586,21 +495,19 @@ val cloudOrchestrationEndToEndTest by testSuite(compartment = { TestCompartment.
                     assertEquals("beta-host.local", envBetaDesc.hostname)
 
                     // Create a real persisted Session in PG via frontend-1 so `agents` table has a row.
-                    val sessionId = run {
-                        val fe1 = openBearerRpcSession(ctx.httpClient, ctx.baseWss, frontend1Token.plaintextToken)
-                        try {
-                            fe1.global.createSession(alphaWork.absolutePath, envAlphaId.value).also {
-                                assertEquals(envAlphaId.value, fe1.global.getSessionEnvironmentId(it))
-                            }
-                        } finally {
-                            fe1.closeCleanly()
+                    val sessionId = withTestBearerBusiness(ctx.baseHttps, frontend1Token.plaintextToken, ctx.certFile) { fe1 ->
+                        fe1.global.createSession(alphaWork.absolutePath, envAlphaId.value).also {
+                            assertEquals(envAlphaId.value, fe1.global.getSessionEnvironmentId(it))
+                            fe1.agent.keepAgentAlive(it)
                         }
                     }
+                    val sessionOwner = checkNotNull(ctx.services.sessionRepository.openSessions.value[sessionId])
 
                     val gatewayAlpha = RemoteEnvironmentExecutionGateway(
                         hub = ctx.handle.environmentHub,
                         environmentId = envAlphaId,
                         agentId = sessionId,
+                        invocationId = sessionOwner.runtime.invocationId,
                     )
                     val gatewayBeta = RemoteEnvironmentExecutionGateway(
                         hub = ctx.handle.environmentHub,
@@ -762,19 +669,16 @@ val cloudOrchestrationEndToEndTest by testSuite(compartment = { TestCompartment.
                         injectedCliToken = assertNotNull(envMap["TOKEN"])
                         assertTrue(injectedCliToken.startsWith("kdx_cli_"), "Expected injected in-memory AgentCli token, got: $injectedCliToken")
 
-                        // Open a REAL /rpc/v1 WebSocket using that EXACT injected AgentCli token while ExecCommand is in-flight:
+                        // Open a real HTTP/SSE BusinessHttpClient using that EXACT injected AgentCli token while ExecCommand is in-flight:
                         // own-agent calls succeed while operator-only calls (queryAgentSql, getSettings) are default-denied!
-                        val cliRpc = openBearerRpcSession(ctx.httpClient, ctx.baseWss, injectedCliToken)
-                        try {
-                            assertTrue(cliRpc.global.listSchedules(sessionId).isEmpty())
-                            assertFailsWith<Throwable> {
-                                cliRpc.global.queryAgentSql("SELECT agent_id, root_agent_id FROM agents")
+                        withTestBearerBusiness(ctx.baseHttps, injectedCliToken, ctx.certFile) { cliPorts ->
+                            assertTrue(cliPorts.global.listSchedules(sessionId).isEmpty())
+                            assertFailsWith<BusinessCallException> {
+                                cliPorts.global.queryAgentSql("SELECT agent_id, root_agent_id FROM agents")
                             }
-                            assertFailsWith<Throwable> {
-                                cliRpc.global.getSettings()
+                            assertFailsWith<BusinessCallException> {
+                                cliPorts.global.getSettings()
                             }
-                        } finally {
-                            cliRpc.closeCleanly()
                         }
                     } finally {
                         cliDoneFile.writeText("done")
@@ -802,22 +706,23 @@ val cloudOrchestrationEndToEndTest by testSuite(compartment = { TestCompartment.
                     assertEquals(0, betaExec.exitCode)
                     assertEquals(betaWork.canonicalPath, betaExec.output.trim())
 
-                    // Same-origin Browser Cookie (kodex_session) rejects queryAgentSql with BackendLocalCredentialRequired,
+                    // Same-origin Browser Cookie (kodex_session) rejects queryAgentSql with SQL_REQUIRES_OPERATOR_BEARER,
                     // while createSession / getSessionCatalog / isRootAgent succeed!
                     val cookiePair = loginForBrowserCookie(ctx.httpClient, ctx.baseHttps, frontend2Token.plaintextToken)
-                    val browserRpc = openCookieRpcSession(ctx.httpClient, ctx.baseHttps, ctx.baseWss, cookiePair)
-                    try {
-                        assertFailsWith<BackendLocalCredentialRequired> {
-                            browserRpc.global.queryAgentSql("SELECT agent_id, root_agent_id FROM agents")
+                    withTestCookieBusiness(ctx.baseHttps, cookiePair, ctx.certFile) { browserPorts ->
+                        val sqlFailure = assertFailsWith<BusinessCallException> {
+                            browserPorts.global.queryAgentSql("SELECT agent_id, root_agent_id FROM agents")
                         }
-                        val cookieSessionId = browserRpc.global.createSession(betaWork.absolutePath, envBetaId.value)
-                        assertTrue(browserRpc.global.isRootAgent(cookieSessionId))
-                        assertEquals(envBetaId.value, browserRpc.global.getSessionEnvironmentId(cookieSessionId))
-                        val catalog = browserRpc.global.getSessionCatalog(includeArchived = false)
+                        assertEquals(
+                            BusinessErrorCode.SQL_REQUIRES_OPERATOR_BEARER,
+                            assertIs<BusinessCallFailure.Reported>(sqlFailure.failure).error.code,
+                        )
+                        val cookieSessionId = browserPorts.global.createSession(betaWork.absolutePath, envBetaId.value)
+                        assertTrue(browserPorts.global.isRootAgent(cookieSessionId))
+                        assertEquals(envBetaId.value, browserPorts.global.getSessionEnvironmentId(cookieSessionId))
+                        val catalog = browserPorts.global.getSessionCatalog(includeArchived = false)
                         assertTrue(catalog.any { it.rootAgentId == sessionId })
                         assertTrue(catalog.any { it.rootAgentId == cookieSessionId })
-                    } finally {
-                        browserRpc.closeCleanly()
                     }
 
                     // 7. InvokeEnvironmentHook isolation on both environments.
@@ -913,82 +818,111 @@ val cloudOrchestrationEndToEndTest by testSuite(compartment = { TestCompartment.
                         daemonBeta.state.first { it is ClientAgentSessionState.Connected }
                     }
 
-                    // 1. frontend-1 connects via Bearer /rpc/v1, creates a Session, keeps alive, and mutates persisted settings.
-                    val fe1 = openBearerRpcSession(ctx.httpClient, ctx.baseWss, fe1Token.plaintextToken)
-                    val sessionId = fe1.global.createSession(alphaWork.absolutePath, envAlphaId.value)
-                    fe1.runtime.keepAgentAlive(sessionId)
-                    val nonce1 = fe1.runtime.getCacheNonce(sessionId)
-                    val latestIdx1 = fe1.runtime.getLatestIndex(sessionId)
-                    assertTrue(latestIdx1 >= 0)
-                    val initialState = fe1.runtime.getState(sessionId)
-                    assertNotNull(initialState)
-                    val initialCommits = fe1.runtime.getFirstCommitsIn(
-                        agentId = sessionId,
-                        cacheNonce = nonce1,
-                        fromInclusive = 0,
-                        toInclusive = latestIdx1,
-                    )
-                    assertTrue(initialCommits.isNotEmpty())
-
-                    // 2. frontend-2 connects independently via same-origin Browser Cookie /rpc/v1 to the SAME Cloud Backend.
-                    val fe2Client = newOrchestrationTrustingClient(ctx.certFile)
-                    try {
-                        val fe2Cookie = loginForBrowserCookie(fe2Client, ctx.baseHttps, fe2Token.plaintextToken)
-                        val fe2 = openCookieRpcSession(fe2Client, ctx.baseHttps, ctx.baseWss, fe2Cookie)
+                    // 1. frontend-1 connects via Bearer HTTP/SSE, creates a Session, keeps alive, and opens live SSE observation.
+                    val fe1Ready = CompletableDeferred<Pair<AgentId, Int>>()
+                    val fe1Job = launch {
                         try {
-                            val fe2Catalog = fe2.global.getSessionCatalog(includeArchived = false)
-                            val matchingEntry = fe2Catalog.singleOrNull { it.rootAgentId == sessionId }
-                            assertNotNull(matchingEntry, "frontend-2 must see session $sessionId persisted by frontend-1")
-                            assertTrue(fe2.global.isRootAgent(sessionId))
-                            fe2.runtime.keepAgentAlive(sessionId)
-                            assertEquals(latestIdx1, fe2.runtime.getLatestIndex(sessionId))
+                            withTestBearerBusiness(ctx.baseHttps, fe1Token.plaintextToken, ctx.certFile) { fe1 ->
+                                val sessionId = fe1.global.createSession(alphaWork.absolutePath, envAlphaId.value)
+                                fe1.agent.keepAgentAlive(sessionId)
+                                val nonce1 = fe1.agent.getCacheNonce(sessionId)
+                                val latestIdx1 = fe1.agent.getLatestIndex(sessionId)
+                                assertTrue(latestIdx1 >= 0)
+                                val initialState = fe1.agent.getState(sessionId)
+                                assertNotNull(initialState)
+                                val initialCommits = fe1.agent.getFirstCommitsIn(
+                                    agentId = sessionId,
+                                    cacheNonce = nonce1,
+                                    fromInclusive = 0,
+                                    toInclusive = latestIdx1,
+                                )
+                                assertTrue(initialCommits.isNotEmpty())
+                                val sseJob = launch { fe1.global.getEnvironmentsFlow().collect {} }
+                                fe1Ready.complete(sessionId to latestIdx1)
+                                try {
+                                    awaitCancellation()
+                                } finally {
+                                    sseJob.cancel()
+                                }
+                            }
+                        } catch (t: Throwable) {
+                            fe1Ready.completeExceptionally(t)
+                            if (t is CancellationException) throw t
+                        }
+                    }
 
-                            // 3. frontend-1 disconnects abruptly!
-                            fe1.disconnectAbruptly()
-                            delay(150L)
+                    try {
+                        val (sessionId, latestIdx1) = fe1Ready.await()
 
-                            // 4. frontend-2 remains 100% operational and sees persisted session state!
-                            assertTrue(fe2.global.isRootAgent(sessionId))
-                            val fe2CatalogAfterDrop = fe2.global.getSessionCatalog(includeArchived = false)
-                            assertTrue(fe2CatalogAfterDrop.any { it.rootAgentId == sessionId })
-                            fe2.global.archiveSession(sessionId)
-                            assertTrue(fe2.global.getSessionCatalog(includeArchived = false).none { it.rootAgentId == sessionId })
-                            assertTrue(fe2.global.getSessionCatalog(includeArchived = true).any { it.rootAgentId == sessionId })
-                            fe2.global.unarchiveSession(sessionId)
-                            assertTrue(fe2.global.getSessionCatalog(includeArchived = false).any { it.rootAgentId == sessionId })
+                        // 2. frontend-2 connects independently via same-origin Browser Cookie HTTP/SSE to the SAME Cloud Backend.
+                        val fe2Client = newOrchestrationTrustingClient(ctx.certFile)
+                        try {
+                            val fe2Cookie = loginForBrowserCookie(fe2Client, ctx.baseHttps, fe2Token.plaintextToken)
+                            withTestCookieBusiness(ctx.baseHttps, fe2Cookie, ctx.certFile) { fe2 ->
+                                val fe2Catalog = fe2.global.getSessionCatalog(includeArchived = false)
+                                val matchingEntry = fe2Catalog.singleOrNull { it.rootAgentId == sessionId }
+                                assertNotNull(matchingEntry, "frontend-2 must see session $sessionId persisted by frontend-1")
+                                assertTrue(fe2.global.isRootAgent(sessionId))
+                                fe2.agent.keepAgentAlive(sessionId)
+                                assertEquals(latestIdx1, fe2.agent.getLatestIndex(sessionId))
+                                assertEquals(
+                                    latestIdx1,
+                                    withTimeout(5.seconds) { fe2.agent.getLatestIndexFlow(sessionId).first { it == latestIdx1 } },
+                                )
+                                withTimeout(5.seconds) {
+                                    fe2.global.getEnvironmentsFlow().first { envs ->
+                                        envs.any { it.environmentId == envAlphaId && it.status == EnvironmentStatus.Online } &&
+                                            envs.any { it.environmentId == envBetaId && it.status == EnvironmentStatus.Online }
+                                    }
+                                }
 
-                            // 5. BOTH ClientAgentDaemons remain 100% Online and execute commands cleanly!
-                            val liveEnvs = fetchEnvironmentsApi(fe2Client, ctx.baseHttps, fe2Token.plaintextToken)
-                            assertEquals(EnvironmentStatus.Online, liveEnvs.single { it.environmentId == envAlphaId }.status)
-                            assertEquals(EnvironmentStatus.Online, liveEnvs.single { it.environmentId == envBetaId }.status)
+                                // 3. frontend-1 disconnects abruptly!
+                                fe1Job.cancelAndJoin()
+                                delay(150L)
 
-                            val gwAlpha = RemoteEnvironmentExecutionGateway(ctx.handle.environmentHub, envAlphaId, sessionId)
-                            val gwBeta = RemoteEnvironmentExecutionGateway(ctx.handle.environmentHub, envBetaId, sessionId)
-                            val outAlpha = assertIs<RemoteExecutionResult.Success<*>>(
-                                gwAlpha.execCommand(
-                                    EnvironmentOperation.ExecCommand(
-                                        command = "echo ALPHA_STILL_ALIVE",
-                                        workingDirectory = alphaWork.absolutePath,
-                                        tty = false,
+                                // 4. frontend-2 remains 100% operational and sees persisted session state!
+                                assertTrue(fe2.global.isRootAgent(sessionId))
+                                val fe2CatalogAfterDrop = fe2.global.getSessionCatalog(includeArchived = false)
+                                assertTrue(fe2CatalogAfterDrop.any { it.rootAgentId == sessionId })
+                                fe2.global.archiveSession(sessionId)
+                                assertTrue(fe2.global.getSessionCatalog(includeArchived = false).none { it.rootAgentId == sessionId })
+                                assertTrue(fe2.global.getSessionCatalog(includeArchived = true).any { it.rootAgentId == sessionId })
+                                fe2.global.unarchiveSession(sessionId)
+                                assertTrue(fe2.global.getSessionCatalog(includeArchived = false).any { it.rootAgentId == sessionId })
+
+                                // 5. BOTH ClientAgentDaemons remain 100% Online and execute commands cleanly!
+                                val liveEnvs = fetchEnvironmentsApi(ctx.baseHttps, fe2Token.plaintextToken, ctx.certFile)
+                                assertEquals(EnvironmentStatus.Online, liveEnvs.single { it.environmentId == envAlphaId }.status)
+                                assertEquals(EnvironmentStatus.Online, liveEnvs.single { it.environmentId == envBetaId }.status)
+
+                                val gwAlpha = RemoteEnvironmentExecutionGateway(ctx.handle.environmentHub, envAlphaId, sessionId)
+                                val gwBeta = RemoteEnvironmentExecutionGateway(ctx.handle.environmentHub, envBetaId, sessionId)
+                                val outAlpha = assertIs<RemoteExecutionResult.Success<*>>(
+                                    gwAlpha.execCommand(
+                                        EnvironmentOperation.ExecCommand(
+                                            command = "echo ALPHA_STILL_ALIVE",
+                                            workingDirectory = alphaWork.absolutePath,
+                                            tty = false,
+                                        ),
                                     ),
-                                ),
-                            ).value as io.github.stream29.kodex.env.protocol.EnvironmentOperationResult.ShellOutput
-                            val outBeta = assertIs<RemoteExecutionResult.Success<*>>(
-                                gwBeta.execCommand(
-                                    EnvironmentOperation.ExecCommand(
-                                        command = "echo BETA_STILL_ALIVE",
-                                        workingDirectory = betaWork.absolutePath,
-                                        tty = false,
+                                ).value as io.github.stream29.kodex.env.protocol.EnvironmentOperationResult.ShellOutput
+                                val outBeta = assertIs<RemoteExecutionResult.Success<*>>(
+                                    gwBeta.execCommand(
+                                        EnvironmentOperation.ExecCommand(
+                                            command = "echo BETA_STILL_ALIVE",
+                                            workingDirectory = betaWork.absolutePath,
+                                            tty = false,
+                                        ),
                                     ),
-                                ),
-                            ).value as io.github.stream29.kodex.env.protocol.EnvironmentOperationResult.ShellOutput
-                            assertEquals("ALPHA_STILL_ALIVE", outAlpha.output.trim())
-                            assertEquals("BETA_STILL_ALIVE", outBeta.output.trim())
+                                ).value as io.github.stream29.kodex.env.protocol.EnvironmentOperationResult.ShellOutput
+                                assertEquals("ALPHA_STILL_ALIVE", outAlpha.output.trim())
+                                assertEquals("BETA_STILL_ALIVE", outBeta.output.trim())
+                            }
                         } finally {
-                            fe2.closeCleanly()
+                            fe2Client.close()
                         }
                     } finally {
-                        fe2Client.close()
+                        fe1Job.cancelAndJoin()
                     }
                 } finally {
                     daemonAlpha.shutdown("test-complete")
@@ -1193,13 +1127,10 @@ val cloudOrchestrationEndToEndTest by testSuite(compartment = { TestCompartment.
                     ).value as io.github.stream29.kodex.env.protocol.EnvironmentOperationResult.ShellOutput
                     assertEquals("ALPHA_GEN2_OK", gen2Check.output.trim())
 
-                    // C. Revoke env-beta via GlobalRpc.revokeEnvironment ->
+                    // C. Revoke env-beta via GlobalBusiness.revokeEnvironment ->
                     //    env-beta immediately disconnects & fails to reconnect (Rejected), while env-alpha remains unaffected!
-                    val revokeRpc = openBearerRpcSession(ctx.httpClient, ctx.baseWss, frontendToken.plaintextToken)
-                    try {
-                        assertTrue(revokeRpc.global.revokeEnvironment(envBetaId))
-                    } finally {
-                        revokeRpc.closeCleanly()
+                    withTestBearerBusiness(ctx.baseHttps, frontendToken.plaintextToken, ctx.certFile) { ports ->
+                        assertTrue(ports.global.revokeEnvironment(envBetaId))
                     }
 
                     // daemonBeta immediately disconnects and enters terminal Rejected state upon reconnect attempt!
@@ -1208,8 +1139,8 @@ val cloudOrchestrationEndToEndTest by testSuite(compartment = { TestCompartment.
                     }
                     assertIs<ClientAgentSessionState.Rejected>(rejectedState)
 
-                    // GET /api/v1/environments shows env-beta Revoked and env-alpha Online (gen 2).
-                    val postRevokeEnvs = fetchEnvironmentsApi(ctx.httpClient, ctx.baseHttps, frontendToken.plaintextToken)
+                    // GlobalBusiness.getEnvironments shows env-beta Revoked and env-alpha Online (gen 2).
+                    val postRevokeEnvs = fetchEnvironmentsApi(ctx.baseHttps, frontendToken.plaintextToken, ctx.certFile)
                     val betaPost = postRevokeEnvs.single { it.environmentId == envBetaId }
                     val alphaPost = postRevokeEnvs.single { it.environmentId == envAlphaId }
                     assertEquals(EnvironmentStatus.Revoked, betaPost.status)

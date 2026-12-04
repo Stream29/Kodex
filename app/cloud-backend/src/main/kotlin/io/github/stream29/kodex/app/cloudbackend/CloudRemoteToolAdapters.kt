@@ -34,6 +34,8 @@ import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.env.protocol.NotDispatchedReason
 import io.github.stream29.kodex.env.protocol.OsPlatform
 import io.github.stream29.kodex.env.protocol.RemoteCallState
+import io.github.stream29.kodex.env.workspace.QualifiedCwd
+import io.github.stream29.kodex.env.workspace.isCwdEnvironmentName
 import io.github.stream29.kodex.openai.ToolSpec
 import io.github.stream29.kodex.rpc.models.BackendChildDirectory
 import io.github.stream29.kodex.rpc.models.BackendSettings
@@ -68,7 +70,11 @@ import io.github.stream29.kodex.utils.images.PromptImageMode
 import io.github.stream29.kodex.utils.images.PromptImages
 import io.github.stream29.kodex.utils.images.codec.HostPromptImageTransformer
 import io.github.stream29.kodex.utils.images.toPromptImage
+import io.github.stream29.kodex.utils.redis.SharedRedisClient
+import io.github.stream29.kodex.utils.redis.awaitRedisCancellable
 import io.github.stream29.kodex.utils.shellclient.StdoutSlice
+import io.lettuce.core.SetArgs
+import io.lettuce.core.api.StatefulRedisConnection
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
@@ -90,6 +96,8 @@ import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.io.files.Path
@@ -113,7 +121,11 @@ private const val CloseShellSessionTimeoutMillis: Long = 1_000L
 public class CloudEnvironmentRuntimeBridge(
     private val dispatcher: CoroutineDispatcher = Dispatchers.IO,
     initialHub: EnvironmentConnectionHub? = null,
+    sharedRedis: SharedRedisClient? = null,
+    private val shellBufferRetentionMillis: Long = UnifiedExecCompletedSessionRetentionMillis,
 ) {
+    private val shellBufferStore: RedisShellBufferStore? =
+        sharedRedis?.let { RedisShellBufferStore(it, shellBufferRetentionMillis) }
     private val hubState: MutableStateFlow<EnvironmentConnectionHub?> = MutableStateFlow(initialHub)
     internal val hubs: StateFlow<EnvironmentConnectionHub?> get() = hubState
     private val stdioSettingsLock = Any()
@@ -179,6 +191,9 @@ public class CloudEnvironmentRuntimeBridge(
             base.remoteContextProvider?.invoke(agentId, boundEnvironmentId, cwd, sources)
                 ?: provideRemoteContext(agentId, boundEnvironmentId, cwd, sources)
         },
+        registeredEnvironmentNames = {
+            currentHub()?.listEnvironments().orEmpty().associate { it.environmentId.value to it.displayName }
+        },
     )
 
     internal fun createRemoteToolSet(
@@ -209,11 +224,12 @@ public class CloudEnvironmentRuntimeBridge(
         val execClient = RemoteUnifiedExecClient(
             parentScope = state,
             targetProvider = targetProvider,
+            shellBufferStore = shellBufferStore,
         )
         val tools = listOf(
             RemoteApplyPatchTool(targetProvider),
             createRemoteReadMediaTool(targetProvider),
-            createSetCwdTool(state, workspaceStorage, clock, execClient),
+            createSetCwdTool(state, clock, execClient),
             state.updatePlanTool(),
             UnifiedExecTools.createTool(execClient),
         )
@@ -230,7 +246,7 @@ public class CloudEnvironmentRuntimeBridge(
         require(sessionEnvId.isNotEmpty()) { "Missing environment binding for agent $agentId." }
 
         val targetEnvId = EnvironmentId(sessionEnvId)
-        val hub = hubState.value ?: return offlineContext(targetEnvId)
+        val hub = hubState.value ?: return RemoteContextScan.Offline(null, emptyList())
         val gateway = RemoteEnvironmentExecutionGateway(
             hub = hub,
             environmentId = targetEnvId,
@@ -251,9 +267,9 @@ public class CloudEnvironmentRuntimeBridge(
                     kind = file.kind,
                     content = file.content,
                 )
-            })
+            }, hub.listEnvironments().namedWorkspace(targetEnvId, cwd))
             is RemoteExecutionResult.Failure -> if (result.state.canDegradeContextScan()) {
-                offlineContext(targetEnvId)
+                offlineContext(targetEnvId, cwd)
             } else {
                 throw IllegalStateException(
                     "Failed to scan remote context on environment '${targetEnvId.value}': ${result.agentFacingMessage}",
@@ -262,21 +278,31 @@ public class CloudEnvironmentRuntimeBridge(
         }
     }
 
-    private fun offlineContext(boundId: EnvironmentId): RemoteContextScan.Offline {
+    private fun offlineContext(boundId: EnvironmentId, cwd: String): RemoteContextScan.Offline {
         val hub = hubState.value
-        val online = hub?.listEnvironments().orEmpty()
-            .filter { it.status == EnvironmentStatus.Online && hub?.activeGeneration(it.environmentId) == it.connectionGeneration }
-            .map { it.environmentId.value }
+        val environments = hub?.listEnvironments().orEmpty()
+        val online = environments.groupBy(EnvironmentDescriptor::displayName).values
+            .mapNotNull { it.singleOrNull() }
+            .filter {
+                isCwdEnvironmentName(it.displayName) && it.status == EnvironmentStatus.Online &&
+                    it.connectionGeneration != null && hub?.activeGeneration(it.environmentId) == it.connectionGeneration
+            }
+            .map(EnvironmentDescriptor::displayName)
             .sorted()
-        return RemoteContextScan.Offline(boundId.value, online)
+        return RemoteContextScan.Offline(environments.namedWorkspace(boundId, cwd), online)
     }
+
+    private fun List<EnvironmentDescriptor>.namedWorkspace(id: EnvironmentId, cwd: String): QualifiedCwd? =
+        firstOrNull { it.environmentId == id }?.displayName
+            ?.takeIf(::isCwdEnvironmentName)?.let { QualifiedCwd(it, cwd) }
 
     public suspend fun validateEnvironmentDirectory(
         environmentId: String,
         query: DirectoryQuery,
-    ): DirectoryValidationResult = validateDirectory(environmentId, query, requireAbsoluteOrHome = false)
+    ): DirectoryValidationResult = validateDirectory(currentHub(), environmentId, query, requireAbsoluteOrHome = false)
 
     internal suspend fun validateDirectory(
+        hub: EnvironmentConnectionHub?,
         environmentId: String,
         query: DirectoryQuery,
         requireAbsoluteOrHome: Boolean,
@@ -284,7 +310,7 @@ public class CloudEnvironmentRuntimeBridge(
         if (query.path.isBlank() || '\u0000' in query.path) {
             return DirectoryValidationResult.Failure(DirectoryQueryFailure.InvalidPath)
         }
-        val hub = hubState.value ?: return DirectoryValidationResult.Failure(DirectoryQueryFailure.EnvironmentOffline)
+        if (hub == null) return DirectoryValidationResult.Failure(DirectoryQueryFailure.EnvironmentOffline)
         val id = EnvironmentId(environmentId)
         val descriptor = hub.listEnvironments().firstOrNull { it.environmentId == id }
         descriptor.directoryAvailabilityFailure()?.let { return DirectoryValidationResult.Failure(it) }
@@ -358,6 +384,7 @@ internal data class RemoteWorkspaceTarget(
 internal class RemoteUnifiedExecClient(
     parentScope: CoroutineScope,
     private val targetProvider: suspend () -> RemoteWorkspaceTarget,
+    private val shellBufferStore: RedisShellBufferStore? = null,
 ) : UnifiedExecClient {
     private val clientScope: CoroutineScope = parentScope.supervisorChildScope()
     private val inFlightStarts: AtomicInt = AtomicInt(0)
@@ -433,6 +460,7 @@ internal class RemoteUnifiedExecClient(
                             cwd = Path(effectiveWorkdir),
                             arguments = arguments,
                             gateway = gateway,
+                            shellBufferStore = shellBufferStore,
                             onEvict = ::evictIfSame,
                         )
                         val registeredLive = synchronized(gateway.hub.stateLock) {
@@ -523,6 +551,7 @@ internal class RemoteUnifiedExecProcessSession(
     override val cwd: Path,
     override val arguments: ExecCommandArguments,
     private val gateway: RemoteEnvironmentExecutionGateway,
+    private val shellBufferStore: RedisShellBufferStore? = null,
     private val onEvict: (RemoteUnifiedExecProcessSession) -> Unit,
 ) : UnifiedExecProcessSession, RemoteTerminalHandle {
     private val mutableExitCode: MutableStateFlow<Int?> = MutableStateFlow(null)
@@ -581,8 +610,10 @@ internal class RemoteUnifiedExecProcessSession(
     }
 
     override suspend fun readOutput(offset: ULong, limit: UInt): StdoutSlice {
-        unavailableReason?.let { reason ->
-            throw UnifiedExecToolException(reason)
+        val blockedReason = unavailableReason
+        if (blockedReason != null) {
+            return shellBufferStore?.read(environmentId, remoteSessionId, registrationNonce, offset, limit)
+                ?: throw UnifiedExecToolException(blockedReason)
         }
         val result = gateway.readShellOutputOnSession(
             session = ownerSession,
@@ -594,7 +625,9 @@ internal class RemoteUnifiedExecProcessSession(
             ),
         )
         return when (result) {
-            is RemoteExecutionResult.Failure -> throw UnifiedExecToolException(result.agentFacingMessage)
+            is RemoteExecutionResult.Failure ->
+                shellBufferStore?.read(environmentId, remoteSessionId, registrationNonce, offset, limit)
+                    ?: throw UnifiedExecToolException(result.agentFacingMessage)
             is RemoteExecutionResult.Success -> {
                 val out = result.value
                 if (!out.running && out.exitCode != null) {
@@ -644,11 +677,35 @@ internal class RemoteUnifiedExecProcessSession(
     internal suspend fun closeBoundedOnOwnerSession() {
         if (!isAlive) return
         val exit = requestRemoteClose()
+        snapshotRetainedBufferToRedis()
         if (exit != null) {
             onRemoteExited(exit)
         } else {
             onConnectionLost(DisconnectReason.SocketClosed)
         }
+    }
+
+    private suspend fun snapshotRetainedBufferToRedis() {
+        val store = shellBufferStore ?: return
+        val snapshot = withTimeoutOrNull(CloseShellSessionTimeoutMillis) {
+            runCatching {
+                gateway.readShellOutputOnSession(
+                    session = ownerSession,
+                    operation = EnvironmentOperation.ReadShellOutput(
+                        sessionId = remoteSessionId,
+                        offset = 0uL,
+                        limit = UInt.MAX_VALUE,
+                        registrationNonce = registrationNonce,
+                    ),
+                )
+            }.getOrNull()
+        } as? RemoteExecutionResult.Success ?: return
+        store.retain(
+            environmentId = environmentId,
+            sessionId = remoteSessionId,
+            registrationNonce = registrationNonce,
+            bytes = snapshot.value.output.encodeToByteArray(),
+        )
     }
 
     private suspend fun requestRemoteClose(): Int? {
@@ -891,4 +948,67 @@ private fun isRemoteAbsoluteOrHome(path: String): Boolean =
 
 private fun nextRemoteChunkId(): String = buildString(6) {
     repeat(6) { append(Random.nextInt(16).toString(16)) }
+}
+
+internal class RedisShellBufferStore(
+    private val redis: SharedRedisClient,
+    private val retentionMillis: Long = UnifiedExecCompletedSessionRetentionMillis,
+) {
+    private val connMutex = Mutex()
+    @Volatile
+    private var connection: StatefulRedisConnection<ByteArray, ByteArray>? = null
+
+    private suspend fun conn(): StatefulRedisConnection<ByteArray, ByteArray> {
+        connection?.takeIf { it.isOpen }?.let { return it }
+        return connMutex.withLock {
+            connection?.takeIf { it.isOpen }?.let { return@withLock it }
+            redis.connectBytes().also { connection = it }
+        }
+    }
+
+    internal fun key(environmentId: EnvironmentId, sessionId: Int, registrationNonce: String): ByteArray =
+        "kodex:shell-buffer:${environmentId.value}:$sessionId:$registrationNonce".encodeToByteArray()
+
+    suspend fun retain(
+        environmentId: EnvironmentId,
+        sessionId: Int,
+        registrationNonce: String,
+        bytes: ByteArray,
+    ) {
+        if (retentionMillis <= 0L || redis.isClosed) return
+        runCatching {
+            conn().async().set(
+                key(environmentId, sessionId, registrationNonce),
+                bytes,
+                SetArgs.Builder.px(retentionMillis),
+            ).awaitRedisCancellable()
+        }
+    }
+
+    suspend fun read(
+        environmentId: EnvironmentId,
+        sessionId: Int,
+        registrationNonce: String,
+        offset: ULong,
+        limit: UInt,
+    ): StdoutSlice? {
+        if (redis.isClosed) return null
+        val bytes = runCatching {
+            conn().async().get(key(environmentId, sessionId, registrationNonce)).awaitRedisCancellable()
+        }.getOrNull() ?: return null
+        val total = bytes.size.toULong()
+        val effectiveOffset = minOf(offset, total)
+        val startInt = effectiveOffset.toInt()
+        val endULong = minOf(total, effectiveOffset + limit.toULong())
+        val endInt = endULong.toInt()
+        val head = if (endInt > startInt) bytes.copyOfRange(startInt, endInt) else byteArrayOf()
+        return StdoutSlice(
+            head = head,
+            tail = byteArrayOf(),
+            omittedByteCount = 0uL,
+            offset = effectiveOffset,
+            nextOffset = endULong,
+            totalByteCount = total,
+        )
+    }
 }

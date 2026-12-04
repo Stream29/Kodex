@@ -1,6 +1,8 @@
 package io.github.stream29.kodex.rpc.server
 
 import io.github.stream29.kodex.agentcontext.contract.AgentContextSettings
+import io.github.stream29.kodex.backend.http.BusinessEffect
+import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.cli.settings.BackendSettingsStore
 import io.github.stream29.kodex.cli.settings.UnifiedSettingsStore
 import io.github.stream29.kodex.mcp.contract.McpAuthenticationState
@@ -153,30 +155,49 @@ public class BackendGlobalState internal constructor(
         while (true) {
             val current = settings.value
             val existing = current.mcpServers[serverName]
-                ?: throw IllegalArgumentException("MCP server '$serverName' is not configured.")
+                ?: throw globalRejection(
+                    BusinessErrorCode.MCP_SERVER_NOT_FOUND, "MCP server '$serverName' is not configured.",
+                )
             if (existing.enabled != enabled) {
                 val updatedConfig = when (existing) {
                     is McpServerConfiguration.StreamableHttp -> existing.copy(enabled = enabled)
                     is McpServerConfiguration.Stdio -> existing.copy(enabled = enabled)
                 }
                 val updated = current.copy(mcpServers = current.mcpServers + (serverName to updatedConfig))
-                if (!compareAndSetSettings(current, updated)) {
+                if (!compareAndSetSettings(current, updated, stdioRejection = BusinessErrorCode.INVALID_ENVIRONMENT_OR_DIRECTORY)) {
                     delay(25)
                     continue
                 }
             }
             return projectedMcpServers().firstOrNull { it.serverName == serverName }
-                ?: throw IllegalArgumentException("MCP server '$serverName' is not configured.")
+                ?: throw globalRejection(
+                    BusinessErrorCode.MCP_SERVER_NOT_FOUND, "MCP server '$serverName' is not configured.",
+                    BusinessEffect.Unknown,
+                )
         }
     }
 
-    internal suspend fun compareAndSetSettings(expect: BackendSettings, update: BackendSettings): Boolean =
+    internal suspend fun compareAndSetSettings(
+        expect: BackendSettings,
+        update: BackendSettings,
+        stdioRejection: BusinessErrorCode = BusinessErrorCode.INVALID_SETTINGS,
+    ): Boolean =
         mcpManager.commitConfigurationChange(expect.mcpServers, update.mcpServers) {
             if (settings.value != expect) return@commitConfigurationChange false
             val unavailable = unavailableStdioEnvironments(expect, update)
             store.compareAndSet(expect, update) { current, proposed ->
-                validateMcpConfigurationUpdate(current.mcpServers, proposed.mcpServers) { id ->
-                    requireStdioEnvironmentAvailable(id, unavailable)
+                try {
+                    validateMcpConfigurationUpdate(current.mcpServers, proposed.mcpServers) { id ->
+                        if (id in unavailable) throw globalRejection(
+                            stdioRejection, "MCP stdio environment '$id' does not exist or is revoked.",
+                        )
+                    }
+                } catch (failure: IllegalArgumentException) {
+                    if (failure.cause is GlobalOperationRejected) throw failure
+                    // This block is only the pure validator, not a store write or MCP reconnect.
+                    throw globalRejection(
+                        BusinessErrorCode.INVALID_SETTINGS, failure.message ?: "Invalid backend settings.",
+                    )
                 }
             }
         }

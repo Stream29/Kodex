@@ -166,9 +166,6 @@ dependencies {
     implementation(libs.webauthn4j.core)
     implementation(libs.clikt.core)
     implementation(libs.kotlin.logging)
-    implementation(libs.kotlinx.rpc.krpc.ktor.server)
-    implementation(libs.kotlinx.rpc.krpc.server)
-    implementation(libs.kotlinx.rpc.krpc.serialization.json)
     implementation(libs.kotlinx.schema.json)
     implementation(libs.ktor.http)
     implementation(libs.ktor.serialization.kotlinx.json)
@@ -193,15 +190,15 @@ dependencies {
     testImplementation(project(":agent-session-test"))
     testImplementation(project(":agent-turn-in-memory"))
     testImplementation(project(":app-client-agent"))
+    testImplementation(project(":app-rpc"))
     testImplementation(project(":openai-client-test"))
     testImplementation(project(":rpc-in-memory"))
-    testImplementation(project(":rpc-websocket"))
     testImplementation(libs.kotlinx.coroutines.test)
     testImplementation(libs.ktor.client.cio)
+    testImplementation(libs.ktor.client.okhttp)
     testImplementation(libs.ktor.client.mock)
     testImplementation(libs.ktor.client.websockets)
     testImplementation(libs.ktor.server.test.host)
-    testImplementation(libs.kotlinx.rpc.krpc.client)
 }
 
 val cloudE2eEnvNames = listOf(
@@ -229,6 +226,14 @@ tasks.withType<org.gradle.api.tasks.testing.Test>().configureEach {
             environment(envName, value)
         }
     }
+}
+
+tasks.register<JavaExec>("frontendHttpFixture") {
+    group = "verification"
+    description = "Runs the isolated, test-only FHP wire fixture on a loopback Netty listener."
+    classpath = sourceSets.test.get().runtimeClasspath
+    mainClass.set("io.github.stream29.kodex.app.cloudbackend.FrontendHttpFixtureMain")
+    javaLauncher.set(javaToolchains.launcherFor { languageVersion.set(JavaLanguageVersion.of(25)) })
 }
 
 tasks.shadowJar {

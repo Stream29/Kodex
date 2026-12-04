@@ -10,6 +10,8 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCreatedEvent
 import io.github.stream29.kodex.agentstorage.contract.ext.initialize
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAtOrNull
+import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
+import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.ModelInfo
 import io.github.stream29.kodex.rpc.models.DirectoryQuery
@@ -32,7 +34,27 @@ internal class BackendSubagentSpawner(
     private val record: suspend (KodexAgentSession, StableSubagentCreatedEvent) -> Unit,
     private val submit: suspend (KodexAgentSession, List<ContentItem>) -> Unit,
     private val validateEnvironmentDirectory: suspend (String, DirectoryQuery) -> DirectoryValidationResult? = { _, _ -> null },
+    private val getEnvironmentDescriptor: suspend (String) -> EnvironmentDescriptor? = { null },
 ) {
+    private class ParentEnvironmentMovedException(val rejection: SubagentSpawnRejection) : IllegalStateException()
+
+    private suspend fun verifyExpectedEnvironmentName(
+        sessionEnvId: String,
+        expectedEnvironmentName: String?,
+    ): SubagentSpawnRejection? {
+        if (expectedEnvironmentName == null) return null
+        if (expectedEnvironmentName.isBlank() || ':' in expectedEnvironmentName) {
+            return SubagentSpawnRejection.EnvironmentNameMismatch
+        }
+        val descriptor = getEnvironmentDescriptor(sessionEnvId)
+            ?: return SubagentSpawnRejection.EnvironmentNameMismatch
+        val isTombstone = descriptor.status == EnvironmentStatus.Revoked &&
+            descriptor.displayName == descriptor.environmentId.value
+        val publicName = descriptor.displayName.takeUnless { isTombstone || it.isBlank() || ':' in it }
+            ?: return SubagentSpawnRejection.EnvironmentNameMismatch
+        return if (publicName == expectedEnvironmentName) null else SubagentSpawnRejection.EnvironmentNameMismatch
+    }
+
     suspend fun spawn(parent: KodexAgentSession, request: SubagentSpawnRequest): SubagentSpawnResult {
         val parentId = request.source.agentId
         if (parent.runtime.agentId != parentId || parent.runtime.invocationId != request.source.invocationId ||
@@ -44,6 +66,15 @@ internal class BackendSubagentSpawner(
         if (request.name.isBlank() || request.name.any { it.isISOControl() }) {
             return SubagentSpawnResult.Rejected(SubagentSpawnRejection.InvalidConfiguration)
         }
+        val expectedEnvName = request.expectedEnvironmentName
+        if (expectedEnvName != null) {
+            if (expectedEnvName.isBlank() || ':' in expectedEnvName) {
+                return SubagentSpawnResult.Rejected(SubagentSpawnRejection.EnvironmentNameMismatch)
+            }
+            if (request.workingDirectory.isNullOrBlank()) {
+                return SubagentSpawnResult.Rejected(SubagentSpawnRejection.InvalidDirectory)
+            }
+        }
         val name = request.name.trim()
         val parentSettings = parent.storage.getSettingsAtOrNull(Int.MAX_VALUE)
             ?: return SubagentSpawnResult.Rejected(SubagentSpawnRejection.InvalidSource)
@@ -51,6 +82,9 @@ internal class BackendSubagentSpawner(
             ?.trim()
             ?.takeIf(String::isNotEmpty)
             ?: return SubagentSpawnResult.Rejected(SubagentSpawnRejection.InvalidSource)
+        verifyExpectedEnvironmentName(sessionEnvId, expectedEnvName)?.let { rejection ->
+            return SubagentSpawnResult.Rejected(rejection)
+        }
         var directoryFailure: DirectoryQueryFailure? = null
         val settings = when (val decision = decideSubagentCreation(
             parent = parentSettings,
@@ -91,14 +125,35 @@ internal class BackendSubagentSpawner(
         }
 
         var allocated: StoredAgent? = null
-        val childOwner: KodexAgentSession
-        val child: StoredAgent
+        lateinit var childOwner: KodexAgentSession
+        lateinit var child: StoredAgent
         try {
-            // Remember the allocation inside the closure even if the caller cancels on handoff.
-            child = withContext(NonCancellable) { allocate(parentId, parent).also { allocated = it } }
-            val instructions = subagentHierarchyInstructions(ancestry(child).map { it.value })
-            childOwner = checkNotNull(repository.openAgent(child.agentId))
-            childOwner.runtime.modify { it.initialize(settings.copy(instructions = instructions, name = name)) }
+            parent.runtime.modify {
+                if (parent.runtime.agentId != parentId || parent.runtime.invocationId != request.source.invocationId ||
+                    !parent.coroutineContext.job.isActive
+                ) {
+                    throw ParentEnvironmentMovedException(SubagentSpawnRejection.InvalidSource)
+                }
+                val currentEnvId = repository.getSessionEnvironmentId(parentId)
+                    ?.trim()
+                    ?.takeIf(String::isNotEmpty)
+                    ?: throw ParentEnvironmentMovedException(SubagentSpawnRejection.InvalidSource)
+                if (currentEnvId != sessionEnvId) {
+                    throw ParentEnvironmentMovedException(
+                        if (expectedEnvName != null) SubagentSpawnRejection.EnvironmentNameMismatch else SubagentSpawnRejection.InvalidDirectory,
+                    )
+                }
+                verifyExpectedEnvironmentName(currentEnvId, expectedEnvName)?.let { rejection ->
+                    throw ParentEnvironmentMovedException(rejection)
+                }
+                // Remember the allocation inside the closure even if the caller cancels on handoff.
+                child = withContext(NonCancellable) { allocate(parentId, parent).also { allocated = it } }
+                val instructions = subagentHierarchyInstructions(ancestry(child).map { it.value })
+                childOwner = checkNotNull(repository.openAgent(child.agentId))
+                childOwner.runtime.modify { state -> state.initialize(settings.copy(instructions = instructions, name = name)) }
+            }
+        } catch (moved: ParentEnvironmentMovedException) {
+            return SubagentSpawnResult.Rejected(moved.rejection)
         } catch (_: AgentResumeNotAdmittedException) {
             check(allocated == null) { "Unexpected owner rejection after allocation." }
             return SubagentSpawnResult.Rejected(SubagentSpawnRejection.InvalidSource)

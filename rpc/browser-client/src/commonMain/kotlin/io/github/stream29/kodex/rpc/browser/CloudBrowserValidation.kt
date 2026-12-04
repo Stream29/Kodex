@@ -12,7 +12,6 @@ import kotlinx.serialization.json.put
 internal const val CloudSessionPath: String = "/api/v1/auth/session"
 internal const val CloudLoginPath: String = "/api/v1/auth/login"
 internal const val CloudLogoutPath: String = "/api/v1/auth/logout"
-internal const val CloudRpcPath: String = "/rpc/v1"
 internal const val CloudResponseMaxBytes: Int = 65_536
 
 internal const val CloudSessionRejectedMessage: String =
@@ -60,17 +59,6 @@ internal fun canonicalCloudOrigin(origin: String): String {
 
 internal fun validateCloudBusinessProtocol(protocol: String) {
     require(protocol == BackendBusinessProtocol) { CloudProtocolMismatchMessage }
-}
-
-internal fun cloudWebSocketUrl(origin: String, protocol: String = BackendBusinessProtocol): String {
-    val validatedOrigin = canonicalCloudOrigin(origin)
-    validateCloudBusinessProtocol(protocol)
-    val wsOrigin = when {
-        validatedOrigin.startsWith("https://") -> "wss://" + validatedOrigin.removePrefix("https://")
-        validatedOrigin.startsWith("http://") -> "ws://" + validatedOrigin.removePrefix("http://")
-        else -> throw IllegalArgumentException("Cloud origin must use http:// or https://.")
-    }
-    return "$wsOrigin$CloudRpcPath?protocol=$protocol"
 }
 
 internal fun cloudBackendUrlForOnboarding(origin: String, session: CloudSessionStatus): String? =

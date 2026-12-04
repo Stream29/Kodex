@@ -92,17 +92,12 @@ internal val cloudBrowserTransportTest by testSuite {
         }
     }
 
-    test("withCloudBrowserClient rejects unauthenticated and protocol mismatch before opening WebSocket") {
-        withCloudFetch("session-unauth-200") { state ->
-            assertFailsWith<IllegalStateException> {
-                withCloudBrowserClient(CloudTestOrigin) { _, _ -> fail("Should not enter block") }
-            }
-            assertEquals(1, cloudFetchCalls(state))
-        }
-
+    test("fetchCloudSession decodes protocol mismatch and rejects invalid session payloads") {
         withCloudFetch("session-protocol-mismatch") { state ->
+            val status = fetchCloudSession(CloudTestOrigin)
+            assertTrue(status.authenticated)
             assertFailsWith<IllegalArgumentException> {
-                withCloudBrowserClient(CloudTestOrigin) { _, _ -> fail("Should not enter block") }
+                validateCloudBusinessProtocol(status.businessProtocol)
             }
             assertEquals(1, cloudFetchCalls(state))
         }
@@ -112,7 +107,7 @@ internal val cloudBrowserTransportTest by testSuite {
         for (code in listOf(401, 426)) {
             withCloudFetch("host-$code") { state ->
                 val failure = assertFailsWith<CloudSessionException> {
-                    withCloudBrowserClient(CloudTestOrigin) { _, _ -> fail("Should not enter block") }
+                    fetchCloudSession(CloudTestOrigin)
                 }
                 assertTrue(failure.hostManagedAuth)
                 assertEquals("Desktop relay rejected the session (HTTP $code).", failure.message)

@@ -1,0 +1,923 @@
+package io.github.stream29.kodex.app.cloudbackend
+
+import de.infix.testBalloon.framework.core.TestCompartment
+import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCompletedEvent
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
+import io.github.stream29.kodex.agentstate.contract.KodexAgentStateValue
+import io.github.stream29.kodex.agentstorage.contract.ext.initialize
+import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
+import io.github.stream29.kodex.agentturn.contract.TurnControl
+import io.github.stream29.kodex.agentturn.contract.TurnLease
+import io.github.stream29.kodex.agentturn.contract.TurnStore
+import io.github.stream29.kodex.agentturn.redis.RedisTurnStore
+import io.github.stream29.kodex.backend.http.BusinessCallException
+import io.github.stream29.kodex.backend.http.BusinessCallFailure
+import io.github.stream29.kodex.backend.http.BusinessCommandNonceHeader
+import io.github.stream29.kodex.backend.http.BusinessEffect
+import io.github.stream29.kodex.backend.http.BusinessError
+import io.github.stream29.kodex.backend.http.BusinessErrorCode
+import io.github.stream29.kodex.backend.http.BusinessErrorCode.*
+import io.github.stream29.kodex.backend.http.BusinessJson
+import io.github.stream29.kodex.cli.settings.SessionTitleSettings
+import io.github.stream29.kodex.clientagent.ClientAgentConfig
+import io.github.stream29.kodex.clientagent.ClientAgentDaemon
+import io.github.stream29.kodex.clientagent.ClientAgentExecutor
+import io.github.stream29.kodex.clientagent.ClientAgentSessionState
+import io.github.stream29.kodex.clientagent.DefaultClientAgentExecutor
+import io.github.stream29.kodex.env.protocol.ConnectionGeneration
+import io.github.stream29.kodex.env.protocol.EnvironmentId
+import io.github.stream29.kodex.env.protocol.EnvironmentOperation
+import io.github.stream29.kodex.env.protocol.EnvironmentStatus
+import io.github.stream29.kodex.env.protocol.ExecutionCallId
+import io.github.stream29.kodex.utils.redis.awaitRedisCancellable
+import io.github.stream29.kodex.openai.ContentItem
+import io.github.stream29.kodex.openai.FailedResponse
+import io.github.stream29.kodex.openai.ImageData
+import io.github.stream29.kodex.openai.ImageResponse
+import io.github.stream29.kodex.openai.MessageRole
+import io.github.stream29.kodex.openai.ModelsResponse
+import io.github.stream29.kodex.openai.OpenAiModelId
+import io.github.stream29.kodex.openai.OpenAiResult
+import io.github.stream29.kodex.openai.OpenAiErrorResponse
+import io.github.stream29.kodex.openai.RemoteCompactionV2Response
+import io.github.stream29.kodex.openai.RequestUserInputMode
+import io.github.stream29.kodex.openai.Response
+import io.github.stream29.kodex.openai.ResponseError
+import io.github.stream29.kodex.openai.ResponseItem
+import io.github.stream29.kodex.openai.ResponseItemId
+import io.github.stream29.kodex.openai.ResponsesStreamEvent
+import io.github.stream29.kodex.openai.SearchCommands
+import io.github.stream29.kodex.openai.SearchResponse
+import io.github.stream29.kodex.openai.client.contract.OpenAiClient
+import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
+import io.github.stream29.kodex.rpc.client.http.HttpAgentPreview
+import io.github.stream29.kodex.rpc.client.http.httpAgentBusiness
+import io.github.stream29.kodex.rpc.client.http.withBearerBusinessHttpClient
+import io.github.stream29.kodex.rpc.contract.http.AgentBusiness
+import io.github.stream29.kodex.rpc.contract.http.AgentBusinessRoutes
+import io.github.stream29.kodex.rpc.contract.http.BusinessHttpMethod
+import io.github.stream29.kodex.rpc.contract.http.BusinessPolicy
+import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
+import io.github.stream29.kodex.rpc.models.AgentWorkspaceRejection
+import io.github.stream29.kodex.rpc.models.AgentWorkspaceSnapshot
+import io.github.stream29.kodex.rpc.models.AgentWorkspaceUpdateResult
+import io.github.stream29.kodex.rpc.models.ImageGenToolArguments
+import io.github.stream29.kodex.rpc.models.Notification
+import io.github.stream29.kodex.rpc.models.SessionSpawnSource
+import io.github.stream29.kodex.rpc.models.SubagentSpawnRequest
+import io.github.stream29.kodex.rpc.models.SubagentSpawnResult
+import io.github.stream29.kodex.rpc.models.TextKey
+import io.github.stream29.kodex.rpc.server.BackendServices
+import io.github.stream29.kodex.rpc.server.defaultBackendSettings
+import io.github.stream29.kodex.rpc.server.withBackendServicesWithPersistence
+import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputAnswer
+import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
+import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputQuestion
+import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
+import io.github.stream29.kodex.tool.unifiedexec.ExecCommandArguments
+import io.github.stream29.kodex.tool.unifiedexec.UnifiedExecToolException
+import io.ktor.client.HttpClient
+import io.ktor.client.engine.cio.CIO
+import io.ktor.client.request.bearerAuth
+import io.ktor.client.request.header
+import io.ktor.client.request.request
+import io.ktor.client.request.setBody
+import io.ktor.client.statement.bodyAsText
+import io.ktor.http.ContentType
+import io.ktor.http.HttpHeaders
+import io.ktor.http.HttpMethod
+import io.ktor.http.HttpStatusCode
+import io.ktor.http.content.OutgoingContent
+import io.ktor.server.response.ApplicationSendPipeline
+import io.ktor.server.engine.embeddedServer
+import io.ktor.server.netty.Netty
+import io.ktor.server.netty.NettyApplicationCall
+import io.ktor.server.request.path
+import io.ktor.server.routing.RoutingPipelineCall
+import io.ktor.server.routing.routing
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
+import kotlinx.io.files.Path
+import java.nio.file.Files
+import java.util.UUID
+import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
+import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
+import kotlin.test.assertIs
+import kotlin.test.assertNotEquals
+import kotlin.test.assertNotNull
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
+import kotlin.time.Duration.Companion.seconds
+
+private val testEnvironment = EnvironmentId("fixture")
+private val fixtureModel = OpenAiModelId("fhp-05-model")
+private val answer = RequestUserInputResponse(mapOf("choice" to RequestUserInputAnswer(listOf("yes"))))
+private val questions = RequestUserInputArgs(listOf(
+    RequestUserInputQuestion(id = "choice", header = "Pick", question = "Confirm?", options = null),
+))
+
+private object NoAgentPreview : HttpAgentPreview {
+    override suspend fun getState(agentId: AgentId): AgentStateSnapshot = error("Not in FHP-05")
+    override fun getStateFlow(agentId: AgentId): Flow<AgentStateSnapshot> = error("Not in FHP-05")
+    override fun followText(agentId: AgentId, nonce: Long, textKey: TextKey, offset: UInt): Flow<String> = error("Not in FHP-05")
+}
+
+private class ControlledTurnStore(val actual: TurnStore) : TurnStore by actual {
+    @Volatile var onSignal: suspend (AgentId, String?) -> Unit = { _, _ -> }
+    @Volatile var onStart: (AgentId) -> Unit = {}
+    @Volatile var onEnqueue: (AgentId, TurnControl) -> Unit = { _, _ -> }
+    override suspend fun signalCancel(agentId: AgentId, expectedTurnId: String?): Boolean {
+        onSignal(agentId, expectedTurnId)
+        return actual.signalCancel(agentId, expectedTurnId)
+    }
+    override suspend fun startTurn(agentId: AgentId, turnId: String): TurnLease {
+        onStart(agentId)
+        return actual.startTurn(agentId, turnId)
+    }
+    override suspend fun enqueueControl(agentId: AgentId, control: TurnControl): String {
+        onEnqueue(agentId, control)
+        return actual.enqueueControl(agentId, control)
+    }
+}
+
+private class AgentHttpFixture(
+    val url: String,
+    val services: BackendServices,
+    val turns: ControlledTurnStore,
+    val fixture: FrontendHttpFixture,
+    val hub: EnvironmentConnectionHub,
+    val registry: AgentCliCredentialRegistry,
+    val dropReply: AtomicReference<String?>,
+    val observations: ConcurrentLinkedQueue<BusinessObservationEvent>,
+    val daemon: ClientAgentDaemon,
+) {
+    val repo get() = services.sessionRepository
+    val operator get() = fixture.operator.plaintextToken
+    suspend fun root(active: Boolean = true, askMode: RequestUserInputMode = RequestUserInputMode.AskUser): AgentId {
+        val id = repo.create(testEnvironment.value)
+        repo.open(id).runtime.modify {
+            it.initialize(KodexAgentSettings(model = fixtureModel, cwd = fixture.root.toString(), requestUserInputMode = askMode))
+        }
+        if (!active) repo.closeSession(id)
+        return id
+    }
+    suspend fun cli(id: AgentId, invocation: String? = null, generation: ConnectionGeneration? = null): String =
+        registry.issue(AgentCliHostKey(
+            id, invocation ?: repo.openSessions.value.getValue(id).runtime.invocationId, testEnvironment,
+            generation ?: checkNotNull(hub.activeGeneration(testEnvironment)),
+        )).plaintextToken
+    suspend fun <R> business(token: String = operator, block: suspend CoroutineScope.(AgentBusiness) -> R): R =
+        withBearerBusinessHttpClient(url, token, { config -> HttpClient(CIO) { config(this) } }) {
+            block(httpAgentBusiness(it, NoAgentPreview))
+        }
+}
+
+private suspend fun withRealAgentHttp(
+    createClient: () -> OpenAiClient = { mockOpenAiClient { listModels { OpenAiResult.Success(ModelsResponse(emptyList())) } } },
+    run: suspend CoroutineScope.(AgentHttpFixture) -> Unit,
+) = withTimeout(75.seconds) {
+    // Reuse the upstream test-only isolated PG schema / Redis lifecycle, not its synthetic handlers.
+    withFrontendHttpFixture(listen = false) { f ->
+        val prefix = "fhp-05:${UUID.randomUUID()}"
+        RedisTurnStore(client = f.redis, keyPrefix = prefix, wakeupStreamKey = "$prefix:wakeups").use { redisTurns ->
+            val turns = ControlledTurnStore(redisTurns)
+            val cfg = CloudBackendServerConfig(host = "127.0.0.1", port = 0, insecureHttp = true)
+            val bridge = CloudEnvironmentRuntimeBridge(dispatcher = f.database.ioDispatcher, sharedRedis = f.redis)
+            val registry = AgentCliCredentialRegistry()
+            val oauth = CloudOAuthCallbackHub()
+            withBackendServicesWithPersistence(
+                home = Path(f.root.toString(), "home"),
+                codexHome = Path(f.root.toString(), "codex"),
+                agentsHome = Path(f.root.toString(), "agents"),
+                defaults = defaultBackendSettings().copy(sessionTitle = SessionTitleSettings(enabled = false)),
+                createClient = { createClient() },
+                turnStore = turns,
+                openOAuthListener = { _, _, _ -> error("OAuth not used in fixture") },
+                createPersistence = { owner, dependencies, admission ->
+                    createPostgresBackendPersistence(owner, f.database, dependencies, admission, environmentBridge = bridge)
+                },
+            ) { services ->
+                // The existing daemon listener remains unchanged; the new HTTP test routes live in
+                // a separate loopback Netty listener over the *same* service graph and real daemon.
+                withCloudBackendServer(
+                    cfg, f.database, f.tokens, services, oauth, { true },
+                    environmentBridge = bridge, agentCliRegistry = registry,
+                    enableTurnWakeupWorker = false, enableTurnWatchdog = false,
+                ) { cloud ->
+                    val processExecutor = DefaultClientAgentExecutor(defaultWorkingDirectory = Path(f.root.toString()))
+                    val executor = object : ClientAgentExecutor by processExecutor {
+                        override suspend fun execute(callId: ExecutionCallId, agentId: AgentId?, operation: EnvironmentOperation,
+                            injectedEnv: Map<String, String>) =
+                            processExecutor.execute(callId, agentId,
+                                if (operation is EnvironmentOperation.ExecCommand) operation.copy(tty = false) else operation,
+                                injectedEnv)
+                    }
+                    val daemon = ClientAgentDaemon(
+                        ClientAgentConfig(
+                            backendUrl = "http://127.0.0.1:${cloud.boundPort}", environmentId = testEnvironment,
+                            token = f.environment.plaintextToken, displayName = "FHP-05 fixture",
+                            expectedBackendInstanceId = cloud.backendInstanceId, allowInsecureLoopback = true,
+                        ), executor,
+                    )
+                    val observations = ConcurrentLinkedQueue<BusinessObservationEvent>()
+                    val drop = AtomicReference<String?>()
+                    val subscriptions = CloudBusinessSubscriptions(this)
+                    val hub = cloud.environmentHub
+                    val auth = CloudBusinessAuthentication(cfg, validateTransportConfig(cfg), f.database, f.tokens, registry) { host ->
+                        val owner = services.sessionRepository.openSessions.value[host.agentId]
+                        owner != null && owner.isActive && owner.runtime.invocationId == host.invocationId &&
+                            hub.activeGeneration(host.environmentId) == host.connectionGeneration &&
+                            services.sessionRepository.getSessionEnvironmentId(host.agentId) == host.environmentId.value &&
+                            services.sessionRepository.openSessions.value[host.agentId] === owner && owner.isActive
+                    }
+                    val http = embeddedServer(Netty, host = "127.0.0.1", port = 0) {
+                        installCloudCallObservabilityAndCompression()
+                        installCloudSecurityAndAuthPlugins(cfg, validateTransportConfig(cfg), f.database, f.tokens, registry)
+                        sendPipeline.intercept(ApplicationSendPipeline.After) {
+                            val path = context.request.path()
+                            val content = subject as? OutgoingContent ?: return@intercept
+                            val selected = drop.get()
+                            if (selected != null && path == selected &&
+                                (content.status ?: context.response.status()).let {
+                                    it == HttpStatusCode.NoContent || it == HttpStatusCode.OK
+                                } &&
+                                drop.compareAndSet(selected, null)) {
+                                ((context as RoutingPipelineCall).engineCall as NettyApplicationCall).context.close()
+                                finish()
+                                throw CancellationException("FHP-05 discarded the actual receipt")
+                            }
+                        }
+                        routing {
+                            installCloudBusinessRoutes(
+                                auth, subscriptions, CloudCommandAdmission(f.redis, prefix),
+                                legacy = { _, identity -> identity.rpcCaller().let {
+                                    BusinessLegacyServices(services.authorizedGlobal(it), services.authorizedRuntime(it))
+                                } },
+                                observe = {
+                                    logBusinessObservation(it)
+                                    observations.add(it)
+                                },
+                            ) { registerAgentDomains(CloudAgentWorkspaceService(services, bridge, f.database)) }
+                        }
+                    }
+                    try {
+                        daemon.start()
+                        withTimeout(15.seconds) {
+                            daemon.state.first { it is ClientAgentSessionState.Connected }
+                            hub.environments.first { items -> items.any { it.environmentId == testEnvironment } }
+                        }
+                        http.startSuspend(wait = false)
+                        val url = "http://127.0.0.1:${http.engine.resolvedConnectors().single().port}"
+                        run(AgentHttpFixture(url, services, turns, f, hub, registry, drop, observations, daemon))
+                    } finally {
+                        withContext(NonCancellable) {
+                            subscriptions.stop()
+                            http.stopSuspend(gracePeriodMillis = 0, timeoutMillis = 2_000)
+                            daemon.shutdown()
+                            executor.close()
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+private suspend fun rejected(code: BusinessErrorCode, effect: BusinessEffect? = null, request: suspend () -> Any?) {
+    val error = assertIs<BusinessCallFailure.Reported>(assertFailsWith<BusinessCallException> { request() }.failure).error
+    assertEquals(code, error.code)
+    if (effect != null) assertEquals(effect, error.effect)
+}
+
+private suspend fun unconfirmed(request: suspend () -> Any?) {
+    assertEquals(BusinessCallFailure.Unconfirmed, assertFailsWith<BusinessCallException> { request() }.failure)
+}
+
+private fun finalResponse(text: String): Flow<ResponsesStreamEvent> = flow {
+    val item = ResponseItem.Message(id = ResponseItemId("msg-$text"), role = MessageRole.Assistant, content = emptyList())
+    emit(ResponsesStreamEvent.OutputItemAdded(0, item))
+    emit(ResponsesStreamEvent.OutputItemDone(0, item.copy(content = listOf(ContentItem.OutputText(text)))))
+    emit(ResponsesStreamEvent.Completed(Response(id = "resp-$text", endTurn = true)))
+}
+
+val agentBusinessDomainTest by testSuite(compartment = { TestCompartment.RealTime }) {
+    test("31 canonical registrations deny unauthenticated, EnvironmentAgent and wrong Agent CLI; A12-A14 absent") {
+        withRealAgentHttp { f ->
+            val own = f.root()
+            val peer = f.root()
+            val cli = f.cli(own)
+            val shipped = AgentBusinessRoutes.all.filterNot { it.id in setOf("A12", "A13", "A14") }
+            val ops = mutableSetOf<String>()
+            val validBodies = mapOf(
+                "A01" to """{"source":{"agentId":${peer.value},"invocationId":""},"message":"test","name":"test"}""",
+                "A02" to "{}",
+                "A08" to """{"cacheNonce":"0","fromInclusive":0,"toInclusive":0}""",
+                "A09" to """{"cacheNonce":"0","fromInclusive":0,"toInclusive":0}""",
+                "A10" to """{"cacheNonce":"0","fromInclusive":0,"toInclusive":0}""",
+                "A19" to """{"arguments":{"questions":[]}}""",
+                "A20" to """{"commands":{}}""",
+                "A21" to """{"arguments":{"prompt":"test"}}""",
+                "A29" to "{}",
+                "A30" to """{"chars":"x"}""",
+                "A31" to "{}",
+            )
+            HttpClient(CIO).use { client ->
+                for (route in AgentBusinessRoutes.all) {
+                    val path = route.pathTemplate.replace("{agentId}", peer.value.toString()).replace("{shellSessionId}", "1")
+                        .replace("{askId}", "1").replace("{nonce}", "1").replace("{textKey}", "AAAAAAAAAAAAAAAAAAAAAA")
+                    suspend fun status(bearer: String?, body: String? = null) = client.request(f.url + path) {
+                        method = if (route.method == BusinessHttpMethod.GET) HttpMethod.Get else HttpMethod.Post
+                        bearer?.let { bearerAuth(it) }
+                        body?.let {
+                            header(HttpHeaders.ContentType, ContentType.Application.Json)
+                            setBody(it)
+                        }
+                    }.status
+                    if (route !in shipped) {
+                        assertEquals(HttpStatusCode.NotFound, status(f.operator), route.id)
+                    } else {
+                        assertEquals(HttpStatusCode.Unauthorized, status(null), route.id)
+                        assertEquals(HttpStatusCode.Forbidden, status(f.fixture.environment.plaintextToken), route.id)
+                        val cliBody = if (route.policy == BusinessPolicy.AgentCliOwnAgentScoped && route.requestSerializer != null) {
+                            validBodies.getValue(route.id)
+                        } else null
+                        assertEquals(HttpStatusCode.Forbidden, status(cli, cliBody), "${route.id}: wrong agent / operator-only")
+                        ops += route.id
+                    }
+                }
+            }
+            assertEquals(33, ops.size)
+            assertEquals(ops, f.observations.map { it.operation }.toSet())
+            assertTrue(f.observations.none { it.stage == BusinessStage.Handler || it.stage == BusinessStage.Admission })
+        }
+    }
+
+    test("A15 receipt lost after real Redis admission; stable nonce rejects resend, FIFO exact, A23 accepts and owner completes") {
+        val entered = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        val calls = AtomicInteger()
+        withRealAgentHttp(createClient = {
+            mockOpenAiClient {
+                listModels { OpenAiResult.Success(ModelsResponse(emptyList())) }
+                createResponse {
+                    flow {
+                        calls.incrementAndGet()
+                        entered.complete(Unit)
+                        release.await()
+                        finalResponse("confirmed").collect { emit(it) }
+                    }
+                }
+            }
+        }) { f ->
+            val id = f.root(active = false)
+            f.business { a ->
+                val target = "/api/agents/${id.value}/messages"
+                val sameNonce = "${System.currentTimeMillis()}.${UUID.randomUUID()}"
+                f.dropReply.set(target)
+                HttpClient(CIO).use { raw ->
+                    suspend fun submit() = raw.request(f.url + target) {
+                        method = HttpMethod.Post
+                        bearerAuth(f.operator)
+                        header(HttpHeaders.ContentType, ContentType.Application.Json)
+                        header(BusinessCommandNonceHeader, sameNonce)
+                        setBody("""{"content":[{"type":"input_text","text":"first"}]}""")
+                    }
+                    assertFailsWith<Exception> { submit() }
+                    assertNull(f.dropReply.get(), "receipt fault must have been reached")
+                    val duplicate = submit()
+                    assertEquals(HttpStatusCode.Conflict, duplicate.status)
+                    assertEquals(COMMAND_ATTEMPT_UNCONFIRMED,
+                        BusinessJson.decode(BusinessError.serializer(), duplicate.bodyAsText().encodeToByteArray()).code)
+                }
+                rejected(AGENT_NOT_ACTIVE, BusinessEffect.NotApplied) {
+                    a.submit(id, listOf(ContentItem.InputText("stale")), "old-invocation")
+                }
+                f.dropReply.set(target)
+                unconfirmed { a.submit(id, listOf(ContentItem.InputText("second"))) }
+                assertNull(f.repo.openSessions.value[id], "queries and shared submit must not open the Agent")
+                val fifo = a.getPendingSteerFlow(id).first().filterIsInstance<StableUserMessage>()
+                assertEquals(listOf("first", "second"), fifo.flatMap { it.content }.filterIsInstance<ContentItem.InputText>().map { it.text })
+                assertEquals(fifo, a.getPendingSteer(id))
+                assertTrue(a.requestResume(id))
+                entered.await()
+                assertTrue(a.getRunningTurn(id))
+                assertFalse(a.requestResume(id), "busy is a Boolean result, not a transport failure")
+                rejected(TURN_BUSY, BusinessEffect.NotApplied) { a.resume(id) }
+                release.complete(Unit)
+                a.getRunningTurnFlow(id).first { !it }
+                assertEquals(1, calls.get())
+                assertTrue(a.getPendingSteer(id).isEmpty())
+                assertEquals(2, f.observations.count { it.operation == "A15" && it.stage == BusinessStage.Handler && it.outcome == BusinessOutcome.Ok })
+                // The original active path accepts no content before checking the invocation.
+                a.submit(id, emptyList(), expectedInvocationId = "old-but-empty")
+                assertEquals(1, calls.get())
+                assertTrue(a.getPendingSteer(id).isEmpty())
+            }
+        }
+    }
+
+    test("A34 compares captured old lease against real Redis after replacement; stops only present slot") {
+        withRealAgentHttp { f ->
+            val id = f.root(active = false)
+            val captured = CompletableDeferred<String?>()
+            val release = CompletableDeferred<Unit>()
+            f.turns.actual.startTurn(id, "old")
+            f.turns.onSignal = { _, turnId -> captured.complete(turnId); release.await() }
+            f.business { a ->
+                assertTrue(a.getRunningTurnFlow(id).first())
+                f.dropReply.set("/api/agents/${id.value}/turn/stop")
+                val stop = async { unconfirmed { a.cancelRunningTurn(id) } }
+                assertEquals("old", captured.await())
+                f.turns.actual.finishTurn(id, "old", force = true)
+                f.turns.actual.startTurn(id, "replacement")
+                release.complete(Unit)
+                stop.await()
+                val current = assertNotNull(f.turns.actual.getTurnState(id))
+                assertEquals("replacement", current.turnId)
+                assertFalse(current.cancelling)
+                a.cancelRunningTurn(id)
+                assertTrue(assertNotNull(f.turns.actual.getTurnState(id)).cancelling)
+                f.turns.actual.finishTurn(id, "replacement", force = true)
+                a.cancelRunningTurn(id)
+                assertFalse(a.getRunningTurn(id))
+                rejected(AGENT_NOT_FOUND, BusinessEffect.NotApplied) { a.cancelRunningTurn(AgentId(Int.MAX_VALUE)) }
+            }
+        }
+    }
+
+    test("A22 waits for owner work independent of its HTTP wait and A33 cancellation; explicit A34 stops local execution") {
+        val entered = CompletableDeferred<Unit>()
+        val stopped = CompletableDeferred<Unit>()
+        withRealAgentHttp(createClient = {
+            mockOpenAiClient {
+                listModels { OpenAiResult.Success(ModelsResponse(emptyList())) }
+                createResponse {
+                    flow {
+                        entered.complete(Unit)
+                        try { awaitCancellation() } finally { stopped.complete(Unit) }
+                    }
+                }
+            }
+        }) { f ->
+            val id = f.root(active = false)
+            f.business { a ->
+                a.submit(id, listOf(ContentItem.InputText("wake on resume")))
+                a.keepAgentAlive(id)
+                val resume = async { a.resume(id) }
+                entered.await()
+                assertFalse(resume.isCompleted)
+                // Establish independently pooled real sockets. This JVM fixture uses CIO, not
+                // the Linux/Wasm product engines; test the server/owner boundary, not CIO reuse.
+                f.business { reader ->
+                    val observing = CompletableDeferred<Unit>()
+                    val sse = launch { reader.getRunningTurnFlow(id).collect { if (it) observing.complete(Unit) } }
+                    observing.await()
+                    try { assertTrue(a.getRunningTurn(id)) } finally { sse.cancelAndJoin() }
+                }
+                resume.cancelAndJoin()
+                assertTrue(a.getRunningTurn(id))
+                assertFalse(stopped.isCompleted)
+                val old = assertNotNull(f.turns.actual.getTurnState(id)).turnId
+                assertEquals(old, f.repo.openSessions.value.getValue(id).runtime.let {
+                    it.acquiredTurnId(assertNotNull(it.runningTurn.value))
+                })
+                f.turns.actual.finishTurn(id, old, force = true)
+                f.turns.actual.startTurn(id, "replacement-while-old-job-still-running")
+                a.cancelRunningTurn(id)
+                stopped.await()
+                val replacement = assertNotNull(f.turns.actual.getTurnState(id))
+                assertEquals("replacement-while-old-job-still-running", replacement.turnId)
+                assertFalse(replacement.cancelling)
+                f.turns.actual.finishTurn(id, replacement.turnId, force = true)
+                a.getRunningTurnFlow(id).first { !it }
+            }
+        }
+    }
+
+    test("history nonce and window, settings false, AskId rejection, inactive owner and scoped CLI") {
+        withRealAgentHttp { f ->
+            val id = f.root()
+            val other = f.root(askMode = RequestUserInputMode.NoQuestion)
+            val cli = f.cli(id)
+            val staleCli = f.cli(id, "stale")
+            val wrongGeneration = f.cli(id, generation = ConnectionGeneration(999))
+            f.business { a ->
+                val nonce = a.getCacheNonce(id)
+                val before = a.getLatestIndexFlow(id).first()
+                assertEquals(nonce, a.getCacheNonceFlow(id).first())
+                assertEquals(before, a.getLatestIndex(id))
+                val settings = f.repo.openSessions.value.getValue(id).storage.getSettingsAt(before)
+                assertTrue(a.compareAndSetSettings(id, settings, settings.copy(name = "new name")))
+                assertFalse(a.compareAndSetSettings(id, settings, settings.copy(name = "stale name")))
+                val afterSettings = a.getLatestIndex(id)
+                assertTrue(afterSettings > before)
+                val types = AgentCommitType.SettingsTypes
+                assertEquals(2, a.countCommitsIn(id, nonce, before, afterSettings, types))
+                assertEquals(listOf(before), a.getFirstCommitsIn(id, nonce, before, afterSettings, types, 1).map { it.index })
+                assertEquals(listOf(afterSettings), a.getLastCommitsIn(id, nonce, before, afterSettings, types, 1).map { it.index })
+                assertEquals(0, a.countCommitsIn(id, nonce, afterSettings, before, types))
+                rejected(INVALID_HISTORY_BOUNDARY, BusinessEffect.NotApplied) { a.revertHistory(id, 0, nonce) }
+                a.revertHistory(id, afterSettings, nonce)
+                assertEquals(before, a.getLatestIndexFlow(id).first())
+                assertNotEquals(nonce, a.getCacheNonce(id))
+                rejected(CACHE_NONCE_MISMATCH, BusinessEffect.NotApplied) { a.revertHistory(id, afterSettings, nonce) }
+                rejected(CACHE_NONCE_MISMATCH) { a.countCommitsIn(id, nonce, 0, before, types) }
+                val subdir = Files.createDirectory(f.fixture.root.resolve("subdir"))
+                assertTrue(a.compareAndSetSettings(id, settings, settings.copy(cwd = "subdir")))
+                val currentSettings = f.repo.openSessions.value.getValue(id).storage.getSettingsAt(a.getLatestIndex(id))
+                assertEquals(subdir.toRealPath().toString(), currentSettings.cwd)
+                rejected(INVALID_ENVIRONMENT_OR_DIRECTORY, BusinessEffect.NotApplied) {
+                    a.compareAndSetSettings(id, currentSettings, currentSettings.copy(cwd = "no-such-directory"))
+                }
+                rejected(ASK_DISABLED, BusinessEffect.NotApplied) { a.createAskUser(other, questions) }
+                rejected(ASK_NOT_FOUND, BusinessEffect.NotApplied) { a.submitAskUserAnswer(id, AskId(0), answer) }
+                val askCreated = async(start = CoroutineStart.UNDISPATCHED) {
+                    f.services.notifications.first { it is Notification.AskUserCreated }
+                }
+                f.business(cli) { own ->
+                    assertEquals(a.getCacheNonce(id), own.getCacheNonce(id))
+                    rejected(FORBIDDEN) { own.getCacheNonce(other) }
+                    unconfirmed { own.submit(id, listOf(ContentItem.InputText("not operator"))) }
+                    val entry = own.createAskUser(id, questions)
+                    assertEquals(entry.askId, assertIs<Notification.AskUserCreated>(askCreated.await()).entry.askId)
+                    a.submitAskUserAnswer(id, entry.askId, answer)
+                    rejected(ASK_ALREADY_ANSWERED, BusinessEffect.NotApplied) { a.submitAskUserAnswer(id, entry.askId, answer) }
+                }
+                for (invalid in listOf(staleCli, wrongGeneration)) {
+                    f.business(invalid) { rejected(UNAUTHENTICATED) { it.getCacheNonce(id) } }
+                }
+                val started = CompletableDeferred<Unit>()
+                val closed = async {
+                    assertFailsWith<BusinessCallException> {
+                        a.getCacheNonceFlow(other).collect { started.complete(Unit) }
+                    }
+                }
+                started.await()
+                f.repo.closeSession(other)
+                assertEquals(AGENT_NOT_ACTIVE, assertIs<BusinessCallFailure.Reported>(closed.await().failure).error.code)
+                rejected(AGENT_NOT_ACTIVE) { a.getCacheNonce(other) }
+                a.keepAgentAlive(other)
+                a.getCacheNonce(other)
+            }
+        }
+    }
+
+    test("Shell uses real daemon registration, flush and EOF; preserves the old active-close read limitation") {
+        withRealAgentHttp { f ->
+            val id = f.root()
+            val runtime = f.repo.openSessions.value.getValue(id).runtime
+            f.business(f.cli(id)) { a ->
+                val exec = runtime.unifiedExecToolClient.execCommand(
+                    ExecCommandArguments("cat", "Echo isolated input", yieldTimeMillis = 10),
+                )
+                val sid = assertNotNull(exec.sessionId)
+                val first = a.getShellSessionsFlow(id).first().getValue(sid)
+                assertNull(first.exitCode)
+                assertEquals(first, a.getShellSessions(id).getValue(sid))
+                rejected(SHELL_NOT_REGISTERED) { a.readShellSessionOutput(id, sid, expectedRegistrationNonce = "old") }
+                rejected(SHELL_NOT_REGISTERED, BusinessEffect.NotApplied) { a.closeShellSession(id, sid, "old") }
+                assertNull(a.getShellSessions(id).getValue(sid).exitCode)
+                a.writeShellSessionStdin(id, sid, "once\n", closeInput = true)
+                val completed = a.getShellSessionsFlow(id).first { it[sid]?.exitCode != null }.getValue(sid)
+                assertEquals(first.registrationNonce, completed.registrationNonce)
+                val out = a.readShellSessionOutput(id, sid, expectedRegistrationNonce = first.registrationNonce)
+                assertEquals("once\n", out.head.decodeToString())
+                val again = a.readShellSessionOutput(id, sid, expectedRegistrationNonce = first.registrationNonce)
+                assertTrue(out.head.contentEquals(again.head))
+                assertEquals(out.nextOffset, again.nextOffset)
+                assertTrue(a.readShellSessionOutput(id, sid, offset = out.nextOffset, limit = 0u,
+                    expectedRegistrationNonce = first.registrationNonce).head.isEmpty())
+                rejected(SHELL_STDIN_CLOSED, BusinessEffect.NotApplied) { a.writeShellSessionStdin(id, sid, "late\n") }
+                a.closeShellSession(id, sid, first.registrationNonce)
+                assertEquals("once\n", a.readShellSessionOutput(id, sid, expectedRegistrationNonce = first.registrationNonce).head.decodeToString())
+                rejected(SHELL_NOT_REGISTERED, BusinessEffect.NotApplied) { a.writeShellSessionStdin(id, Int.MAX_VALUE, "absent") }
+
+                val second = assertNotNull(runtime.unifiedExecToolClient.execCommand(
+                    ExecCommandArguments("cat", "Echo second isolated input", yieldTimeMillis = 10),
+                ).sessionId)
+                f.dropReply.set("/api/agents/${id.value}/shell-sessions/$second/stdin")
+                unconfirmed { a.writeShellSessionStdin(id, second, "flushed\u0004\n", closeInput = true) }
+                val secondDone = a.getShellSessionsFlow(id).first { it[second]?.exitCode != null }.getValue(second)
+                val bytes = a.readShellSessionOutput(id, second, expectedRegistrationNonce = secondDone.registrationNonce)
+                assertEquals("flushed\u0004\n", bytes.head.decodeToString())
+                assertEquals(2, f.observations.count { it.operation == "A30" && it.stage == BusinessStage.Handler && it.outcome == BusinessOutcome.Ok })
+
+                val third = assertNotNull(runtime.unifiedExecToolClient.execCommand(
+                    ExecCommandArguments("printf 'retained\\n'; cat", "Keep final isolated output", yieldTimeMillis = 15),
+                ).sessionId)
+                val thirdRegistration = a.getShellSessions(id).getValue(third).registrationNonce
+                withTimeout(5.seconds) {
+                    while (a.readShellSessionOutput(id, third, expectedRegistrationNonce = thirdRegistration).head.isEmpty()) delay(15)
+                }
+                a.closeShellSession(id, third, thirdRegistration)
+                a.getShellSessionsFlow(id).first { it[third]?.exitCode != null }
+                assertEquals("retained\n", f.services.runtime.readShellSessionOutput(id, third, expectedRegistrationNonce = thirdRegistration).head.decodeToString())
+                assertEquals("retained\n", a.readShellSessionOutput(id, third, expectedRegistrationNonce = thirdRegistration).head.decodeToString())
+                rejected(SHELL_STDIN_CLOSED, BusinessEffect.NotApplied) { a.writeShellSessionStdin(id, third, "late\n") }
+
+                // Verify active close retains the buffer in Redis with natural TTL (never deleted on close)
+                // and remains readable via Operator even after the daemon disconnects.
+                f.daemon.shutdown("post-close-disconnect")
+                f.hub.environments.first { list -> list.none { it.environmentId == testEnvironment && it.status == EnvironmentStatus.Online } }
+                f.business { op ->
+                    assertEquals("retained\n", op.readShellSessionOutput(id, third, expectedRegistrationNonce = thirdRegistration).head.decodeToString())
+                }
+                f.fixture.redis.connectStrings().use { conn ->
+                    val keys = conn.async().keys("kodex:shell-buffer:${testEnvironment.value}:*:$thirdRegistration").awaitRedisCancellable()
+                    assertEquals(1, keys.size)
+                    assertTrue(conn.async().pttl(keys.single()).awaitRedisCancellable() > 0L)
+                }
+            }
+        }
+    }
+
+    test("A01 injects real CLI source; A02 persists completion despite parent notice failure") {
+        val entered = CompletableDeferred<Unit>()
+        val stopped = CompletableDeferred<Unit>()
+        withRealAgentHttp(createClient = {
+            mockOpenAiClient {
+                listModels { OpenAiResult.Success(ModelsResponse(emptyList())) }
+                createResponse {
+                    flow {
+                        entered.complete(Unit)
+                        try { awaitCancellation() } finally { stopped.complete(Unit) }
+                    }
+                }
+            }
+        }) { f ->
+            val parent = f.root()
+            val request = SubagentSpawnRequest(SessionSpawnSource(parent, ""), "delegate", "child")
+            val child = f.business(f.cli(parent)) { a ->
+                unconfirmed { a.spawnSubagent(request.copy(source = request.source.copy(invocationId = "forged"))) }
+                assertTrue(f.observations.any { it.operation == "A01" && it.code == FORBIDDEN })
+                assertIs<SubagentSpawnResult.Created>(a.spawnSubagent(request)).agentId
+            }
+            f.business { op ->
+                // Spawn accepts first input; whether a Turn is already running is a separate fact.
+                if (!op.getRunningTurn(child)) op.requestResume(child)
+                entered.await()
+                // Leave the parent non-resident so its notice uses the exact distributed enqueue.
+                f.repo.closeSession(parent)
+                f.turns.onEnqueue = { target, control ->
+                    if (target == parent && control is TurnControl.Steer &&
+                        control.events.any { it is StableSubagentCompletedEvent }) error("isolated notice failure")
+                }
+                f.business(f.cli(child)) { own ->
+                    unconfirmed { own.completeAgent(child, "forged") }
+                    assertTrue(f.observations.any { it.operation == "A02" && it.code == FORBIDDEN })
+                    rejected(SUBAGENT_NOTICE_FAILED, BusinessEffect.Partial) { own.completeAgent(child) }
+                }
+                assertTrue(assertNotNull(f.repo.getAgentRecord(child)).completed)
+                assertFalse(stopped.isCompleted)
+                rejected(AGENT_COMPLETED, BusinessEffect.NotApplied) { op.submit(child, listOf(ContentItem.InputText("too late"))) }
+                op.cancelRunningTurn(child)
+                stopped.await()
+                op.getRunningTurnFlow(child).first { !it }
+                op.keepAgentAlive(parent)
+                op.completeAgent(parent)
+                assertTrue(f.repo.getEntry(parent).archived)
+            }
+        }
+    }
+
+    test("A24 waits for committed checkpoint, keeps steer, and A25 reports the real storage index") {
+        val entered = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        withRealAgentHttp(createClient = {
+            mockOpenAiClient {
+                listModels { OpenAiResult.Success(ModelsResponse(emptyList())) }
+                createRemoteCompactionV2Response {
+                    entered.complete(Unit)
+                    release.await()
+                    RemoteCompactionV2Response(ResponseItem.Compaction(encryptedContent = "test"), null)
+                }
+            }
+        }) { f ->
+            val id = f.root()
+            f.repo.openSessions.value.getValue(id).runtime.apply {
+                steer(listOf(StableUserMessage(listOf(ContentItem.InputText("compact")))))
+                consumeSteer()
+            }
+            f.business { a ->
+                val before = a.getLatestIndex(id)
+                val result = async { a.forcedCompact(id) }
+                entered.await()
+                assertFalse(result.isCompleted)
+                rejected(TURN_BUSY, BusinessEffect.NotApplied) { a.clearPending(id) }
+                a.submit(id, listOf(ContentItem.InputText("queued during compaction")))
+                release.complete(Unit)
+                val checkpoint = result.await()
+                assertTrue(checkpoint > before)
+                assertEquals(checkpoint, a.getLatestIndex(id))
+                assertTrue(a.getPendingSteer(id).isNotEmpty())
+                assertEquals(checkpoint, a.clearPending(id))
+                assertTrue(a.getPendingSteer(id).isNotEmpty())
+            }
+        }
+    }
+
+    test("A20 and A21 keep exact provider result/owner, never expose encrypted search state or error text") {
+        val entered = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        val finished = CompletableDeferred<Unit>()
+        val calls = AtomicInteger()
+        val providerModel = AtomicReference<OpenAiModelId>()
+        val secret = "provider-detail-must-not-cross-http"
+        withRealAgentHttp(createClient = {
+            mockOpenAiClient {
+                listModels { OpenAiResult.Success(ModelsResponse(emptyList())) }
+                search { request ->
+                    providerModel.set(request.model)
+                    when (calls.incrementAndGet()) {
+                        1 -> {
+                            entered.complete(Unit)
+                            release.await()
+                            finished.complete(Unit)
+                            OpenAiResult.Success(SearchResponse(secret, "isolated search"))
+                        }
+                        2 -> OpenAiResult.Success(SearchResponse(secret, "isolated search"))
+                        else -> OpenAiResult.Failure(OpenAiErrorResponse(message = secret))
+                    }
+                }
+                generateImage { OpenAiResult.Success(ImageResponse(1, listOf(ImageData("AA==")))) }
+            }
+        }) { f ->
+            val id = f.root()
+            f.business(f.cli(id)) { a ->
+                val wait = async { a.runWebSearch(id, SearchCommands()) }
+                entered.await()
+                wait.cancelAndJoin()
+                assertFalse(finished.isCompleted)
+                release.complete(Unit)
+                finished.await()
+                assertEquals(1, calls.get())
+                assertEquals(fixtureModel, providerModel.get())
+                val result = a.runWebSearch(id, SearchCommands())
+                assertEquals("isolated search", result.output)
+                assertNull(result.encryptedOutput)
+                rejected(PROVIDER_FAILED) { a.runWebSearch(id, SearchCommands()) }
+                val image = a.generateImage(id, ImageGenToolArguments(prompt = "isolated", referencedImagePaths = emptyList()))
+                assertEquals("AA==", image.base64)
+                assertEquals("image/png", image.mimeType)
+                rejected(UNSUPPORTED_IMAGE_INPUT, BusinessEffect.NotApplied) {
+                    a.generateImage(id, ImageGenToolArguments(prompt = "isolated", referencedImagePaths = listOf("/never-read")))
+                }
+                unconfirmed { a.runWebSearch(AgentId(Int.MAX_VALUE), SearchCommands()) }
+            }
+        }
+    }
+
+    test("A22 reports accepted only after the original owner publishes failure; opaque pre-turn failures are unknown") {
+        val calls = AtomicInteger()
+        withRealAgentHttp(createClient = {
+            mockOpenAiClient {
+                listModels { OpenAiResult.Success(ModelsResponse(emptyList())) }
+                createResponse {
+                    if (calls.incrementAndGet() == 1) finalResponse("normal")
+                    else flowOf(ResponsesStreamEvent.Failed(FailedResponse(
+                        ResponseError(code = "content_policy_violation", message = "opaque test provider body"),
+                    )))
+                }
+            }
+        }) { f ->
+            val id = f.root()
+            val failed = f.root()
+            val runtime = f.repo.openSessions.value.getValue(id).runtime
+            runtime.steer(listOf(StableUserMessage(listOf(ContentItem.InputText("run")))))
+            runtime.consumeSteer()
+            f.business { a ->
+                f.turns.onStart = { if (it == id) error("opaque fixture lease fault") }
+                unconfirmed { a.resume(id) }
+                assertEquals(0, calls.get())
+                f.turns.onStart = {}
+                a.resume(id)
+                assertFalse(a.getRunningTurn(id))
+                assertEquals(1, calls.get())
+
+                val notification = async(start = CoroutineStart.UNDISPATCHED) {
+                    f.services.notifications.first { it is Notification.Stop.UnhandledError }
+                }
+                f.repo.openSessions.value.getValue(failed).runtime.apply {
+                    steer(listOf(StableUserMessage(listOf(ContentItem.InputText("fail")))))
+                    consumeSteer()
+                }
+                rejected(AGENT_RUN_FAILURE_REPORTED, BusinessEffect.Accepted) { a.resume(failed) }
+                assertEquals(failed, assertIs<Notification.Stop.UnhandledError>(notification.await()).agentId)
+                assertEquals(2, calls.get())
+            }
+        }
+    }
+
+    test("A25 proves partial progress only after PG commits an interruption; preserves pending steer") {
+        withRealAgentHttp(createClient = {
+            mockOpenAiClient {
+                listModels { OpenAiResult.Success(ModelsResponse(emptyList())) }
+                createResponse {
+                    flowOf(
+                        ResponsesStreamEvent.OutputItemDone(0, ResponseItem.FunctionCall(name = "f1", arguments = "{}", callId = "c1")),
+                        ResponsesStreamEvent.OutputItemDone(1, ResponseItem.FunctionCall(name = "f2", arguments = "{}", callId = "c2")),
+                        ResponsesStreamEvent.Completed(Response(id = "pending-fixture", endTurn = false)),
+                    )
+                }
+            }
+        }) { f ->
+            val id = f.root()
+            val runtime = f.repo.openSessions.value.getValue(id).runtime
+            runtime.steer(listOf(StableUserMessage(listOf(ContentItem.InputText("run")))))
+            runtime.consumeSteer()
+            runtime.requestResponseApi()
+            assertEquals(2, assertIs<KodexAgentStateValue.ToolPending>(runtime.state.value).events.size)
+            f.business { a ->
+                val before = a.getLatestIndex(id)
+                runtime.steer(listOf(StableUserMessage(listOf(ContentItem.InputText("do not clear")))))
+                assertTrue(a.getPendingSteer(id).isNotEmpty())
+                // Reject only the second real commit. The first receipt must survive this PG rollback.
+                f.fixture.database.transaction {
+                    exec("ALTER TABLE agent_commits ADD CONSTRAINT fhp05_second_clear " +
+                        "CHECK (agent_id <> ${id.value} OR commit_index <> ${before + 2})")
+                }
+                try {
+                    rejected(INTERNAL, BusinessEffect.Partial) { a.clearPending(id) }
+                    assertEquals(before + 1, a.getLatestIndex(id))
+                    assertEquals(1, assertIs<KodexAgentStateValue.ToolPending>(runtime.state.value).events.size)
+                } finally {
+                    f.fixture.database.transaction {
+                        exec("ALTER TABLE agent_commits DROP CONSTRAINT fhp05_second_clear")
+                    }
+                }
+                val after = a.clearPending(id)
+                assertEquals(before + 2, after)
+                assertEquals(KodexAgentStateValue.ToolCompleted, runtime.state.value)
+                assertEquals(after, a.getLatestIndex(id))
+                assertTrue(a.getPendingSteer(id).isNotEmpty())
+                assertEquals(2, a.countCommitsIn(id, a.getCacheNonce(id), before + 1, after, AgentCommitType.WorkTypes))
+            }
+        }
+    }
+
+    test("A35/A36 workspace HTTP endpoints reject NotDirectory, block AgentCli, and recover from dropped ACK without replay") {
+        withRealAgentHttp { f ->
+            val id = f.root()
+            val validDir = Files.createDirectory(f.fixture.root.resolve("ws-target")).toRealPath().toString()
+            val missingDir = f.fixture.root.resolve("ws-missing").toString()
+            f.business(f.cli(id)) { cli ->
+                rejected(FORBIDDEN) { cli.getWorkspace(id) }
+                unconfirmed {
+                    cli.compareAndSetWorkspace(
+                        id,
+                        AgentWorkspaceSnapshot(testEnvironment.value, f.fixture.root.toString()),
+                        AgentWorkspaceSnapshot(testEnvironment.value, validDir),
+                    )
+                }
+            }
+            f.business { a ->
+                val initial = a.getWorkspace(id)
+                assertEquals(testEnvironment.value, initial.environmentId)
+                val badResult = a.compareAndSetWorkspace(
+                    id,
+                    initial,
+                    AgentWorkspaceSnapshot(testEnvironment.value, missingDir),
+                )
+                assertEquals(AgentWorkspaceUpdateResult.Rejected(AgentWorkspaceRejection.NotDirectory), badResult)
+                assertEquals(initial, a.getWorkspace(id))
+                assertEquals(1, f.observations.count { it.operation == "A36" && it.stage == BusinessStage.Handler && it.outcome == BusinessOutcome.Ok })
+
+                f.dropReply.set("/api/agents/${id.value}/workspace/compare-and-set")
+                unconfirmed {
+                    a.compareAndSetWorkspace(
+                        id,
+                        initial,
+                        AgentWorkspaceSnapshot(testEnvironment.value, validDir),
+                    )
+                }
+                assertNull(f.dropReply.get(), "dropped ACK fault must be consumed")
+                assertEquals(AgentWorkspaceSnapshot(testEnvironment.value, validDir), a.getWorkspace(id))
+                assertEquals(2, f.observations.count { it.operation == "A36" && it.stage == BusinessStage.Handler && it.outcome == BusinessOutcome.Ok })
+            }
+        }
+    }
+}

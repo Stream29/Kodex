@@ -1,0 +1,180 @@
+package io.github.stream29.kodex.rpc.contract.http
+
+import io.github.stream29.kodex.agentcontext.contract.ContextPathEvaluation
+import io.github.stream29.kodex.agentschedule.contract.ScheduleRecord
+import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
+import io.github.stream29.kodex.app.sessioncatalog.contract.SessionCatalogEntry
+import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupPage
+import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupSummary
+import io.github.stream29.kodex.app.settings.contract.SettingsAccountUsageState
+import io.github.stream29.kodex.app.settings.contract.SettingsAuthenticationState
+import io.github.stream29.kodex.cli.settings.KodexAuthSource
+import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
+import io.github.stream29.kodex.env.protocol.EnvironmentId
+import io.github.stream29.kodex.mcp.contract.McpCatalogTool
+import io.github.stream29.kodex.mcp.contract.McpManagedServerState
+import io.github.stream29.kodex.openai.CallToolResult
+import io.github.stream29.kodex.openai.ContentItem
+import io.github.stream29.kodex.openai.ModelInfo
+import io.github.stream29.kodex.openai.SearchCommands
+import io.github.stream29.kodex.openai.SearchResponse
+import io.github.stream29.kodex.openai.accountusage.CodexRateLimitResetOutcome
+import io.github.stream29.kodex.rpc.models.*
+import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
+import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
+import io.github.stream29.kodex.utils.shellclient.StdoutSlice
+import kotlinx.coroutines.flow.Flow
+import kotlinx.serialization.json.JsonObject
+
+/** Service ports borrow backend capabilities. There is no shared connection or generic invocation in this API. */
+public interface FrontendBusiness {
+    public val global: GlobalBusiness
+    public val agent: AgentBusiness
+}
+
+/**
+ * Application-wide business capabilities. A Flow initially gives the current value, then source
+ * updates, not a replayable log. Collection owns only its subscription. CAS false is a known
+ * mismatch; acknowledgement loss is never a false return or automatic write retry.
+ */
+public interface GlobalBusiness {
+    public suspend fun listDeviceTokens(): List<AccessDeviceToken>
+    public suspend fun createDeviceToken(request: CreateAccessDeviceToken): IssuedAccessDeviceToken
+    public suspend fun revokeDeviceToken(id: String): Boolean
+    public suspend fun listPasskeys(): List<AccessPasskey>
+    public suspend fun deletePasskey(id: String): Boolean
+    public suspend fun changeAccessPassword(request: ChangeAccessPassword): AccessPasswordChangeResult
+    public suspend fun logoutAllBrowserSessions()
+    public suspend fun validateDirectory(query: DirectoryQuery): DirectoryValidationResult
+    public suspend fun listDirectories(query: DirectoryQuery): DirectoryListResult
+    public suspend fun evaluateContextPaths(query: ContextPathQuery): ContextPathEvaluation
+    public suspend fun getFrontendSettings(): CliFrontendSettings
+    public fun getFrontendSettingsFlow(): Flow<CliFrontendSettings>
+    public suspend fun compareAndSetFrontendSettings(expect: CliFrontendSettings, update: CliFrontendSettings): Boolean
+    public suspend fun getSettings(): BackendSettings
+    public fun getSettingsFlow(): Flow<BackendSettings>
+    public suspend fun compareAndSetSettings(expect: BackendSettings, update: BackendSettings): Boolean
+    public suspend fun getModels(): List<ModelInfo>
+    public fun getModelsFlow(): Flow<List<ModelInfo>>
+    public suspend fun getAuthentication(): SettingsAuthenticationState
+    public fun getAuthenticationFlow(): Flow<SettingsAuthenticationState>
+    public suspend fun getAccountUsage(): SettingsAccountUsageState
+    public fun getAccountUsageFlow(): Flow<SettingsAccountUsageState>
+    public suspend fun refreshAccountUsage()
+    public suspend fun consumeUsageReset(creditId: String): CodexRateLimitResetOutcome
+    /** One start; a lost reply cannot be recovered by retrying start or looking up the target. */
+    public suspend fun startOAuthAttempt(target: OAuthTarget): OAuthAttemptStarted
+    /** Read the same ref; the terminal result is non-consuming. */
+    public suspend fun getOAuthAttempt(ref: AttemptRef): OAuthAttemptState
+    /** May end normally after a terminal value; on an incomplete read consult the same ref. */
+    public fun observeOAuthAttempt(ref: AttemptRef): Flow<OAuthAttemptState>
+    /** Releases only preparation/pending callback; not accepted exchange or persistence. */
+    public suspend fun releasePendingOAuthAttempt(ref: AttemptRef)
+    /** Requests cancellation even after callback acceptance; never rolls back proven commits. */
+    public suspend fun cancelOAuthAttempt(ref: AttemptRef)
+    public suspend fun reportFrontendError(message: String?): FrontendErrorAdmission
+    public suspend fun removeAuthentication(source: KodexAuthSource)
+    public suspend fun getMcpServers(): List<McpManagedServerState>
+    public fun getMcpServersFlow(): Flow<List<McpManagedServerState>>
+    public suspend fun setMcpServerEnabled(serverName: String, enabled: Boolean): McpManagedServerState
+    public suspend fun reconnectMcpServer(serverName: String)
+    public suspend fun logoutMcpServer(serverName: String)
+    public suspend fun getSessionCatalog(includeArchived: Boolean): List<SessionCatalogEntry>
+    public suspend fun getEnvironments(): List<EnvironmentDescriptor>
+    public fun getEnvironmentsFlow(): Flow<List<EnvironmentDescriptor>>
+    public suspend fun revokeEnvironment(environmentId: EnvironmentId): Boolean
+    public suspend fun getSessionEnvironmentId(rootAgentId: AgentId): String
+    public fun getSessionGroupsNonceFlow(): Flow<Long>
+    public suspend fun listSessionGroups(): List<SessionGroupSummary>
+    public fun getSessionGroupNonceFlow(cwd: String?, environmentId: String = ""): Flow<Long>
+    public suspend fun listSessionsInGroup(
+        cwd: String?, includeArchived: Boolean, limit: Int? = null, environmentId: String = "",
+    ): SessionGroupPage
+    public suspend fun isRootAgent(agentId: AgentId): Boolean
+    public suspend fun createSession(cwd: String, environmentId: String): AgentId
+    public suspend fun spawnSession(request: SessionSpawnRequest): SessionSpawnResult
+    public suspend fun queryAgentSql(sql: String): AgentSqlQueryResult
+    public suspend fun getAgentSqlSchema(): AgentSqlSchemaResult
+    public suspend fun createSchedule(agentId: AgentId, trigger: ScheduleTriggerSpec, description: String): ScheduleRecord
+    public suspend fun listSchedules(agentId: AgentId): List<ScheduleRecord>
+    public suspend fun deleteSchedule(scheduleId: Long): Boolean
+    public suspend fun listMcpTools(): List<McpCatalogTool>
+    /** Cancellation affects this invocation, not shared MCP clients or already effected work. */
+    public suspend fun callMcpTool(
+        serverName: String, toolName: String, arguments: JsonObject = JsonObject(emptyMap()),
+    ): CallToolResult
+    public suspend fun archiveSession(rootAgentId: AgentId)
+    public suspend fun unarchiveSession(rootAgentId: AgentId)
+    public suspend fun forkAgent(agentId: AgentId): AgentId
+    public suspend fun forkAgentHistory(agentId: AgentId, untilExclusive: Int, expectedCacheNonce: Long): AgentId
+    public suspend fun deleteSession(rootAgentId: AgentId): Boolean
+}
+
+/**
+ * Exact-Agent capabilities. Observation does not extend residency. Cancelling a wait does not
+ * roll back work accepted by the Agent owner; Stop is explicit and targets the current turn.
+ */
+public interface AgentBusiness {
+    public suspend fun spawnSubagent(request: SubagentSpawnRequest): SubagentSpawnResult
+    public suspend fun completeAgent(agentId: AgentId, expectedInvocationId: String? = null)
+    public suspend fun keepAgentAlive(agentId: AgentId)
+    public suspend fun getCacheNonce(agentId: AgentId): Long
+    public fun getCacheNonceFlow(agentId: AgentId): Flow<Long>
+    public suspend fun getLatestIndex(agentId: AgentId): Int
+    public fun getLatestIndexFlow(agentId: AgentId): Flow<Int>
+    public suspend fun countCommitsIn(
+        agentId: AgentId, cacheNonce: Long, fromInclusive: Int, toInclusive: Int,
+        types: Set<AgentCommitType> = AgentCommitType.All,
+    ): Int
+    public suspend fun getFirstCommitsIn(
+        agentId: AgentId, cacheNonce: Long, fromInclusive: Int, toInclusive: Int,
+        types: Set<AgentCommitType> = AgentCommitType.All, limit: Int = Int.MAX_VALUE,
+    ): List<IndexedAgentCommit>
+    public suspend fun getLastCommitsIn(
+        agentId: AgentId, cacheNonce: Long, fromInclusive: Int, toInclusive: Int,
+        types: Set<AgentCommitType> = AgentCommitType.All, limit: Int = Int.MAX_VALUE,
+    ): List<IndexedAgentCommit>
+    public suspend fun compareAndSetSettings(agentId: AgentId, expect: KodexAgentSettings, update: KodexAgentSettings): Boolean
+    public suspend fun getWorkspace(agentId: AgentId): AgentWorkspaceSnapshot =
+        error("Workspace read is unavailable.")
+    public suspend fun compareAndSetWorkspace(
+        agentId: AgentId, expect: AgentWorkspaceSnapshot, update: AgentWorkspaceSnapshot,
+    ): AgentWorkspaceUpdateResult = error("Workspace update is unavailable.")
+    public suspend fun getState(agentId: AgentId): AgentStateSnapshot
+    public fun getStateFlow(agentId: AgentId): Flow<AgentStateSnapshot>
+    /** Append-only text for this exact field from a UTF-8 byte offset; EOF is not business completion. */
+    public fun followText(agentId: AgentId, nonce: Long, textKey: TextKey, offset: UInt): Flow<String>
+    public suspend fun submit(agentId: AgentId, content: List<ContentItem>, expectedInvocationId: String? = null)
+    public suspend fun submitAskUserAnswer(agentId: AgentId, askId: AskId, response: RequestUserInputResponse)
+    public suspend fun getPendingSteer(agentId: AgentId): List<AgentCommit.Steerable>
+    public fun getPendingSteerFlow(agentId: AgentId): Flow<List<AgentCommit.Steerable>>
+    public suspend fun createAskUser(agentId: AgentId, arguments: RequestUserInputArgs): AskUserEntry
+    public suspend fun runWebSearch(agentId: AgentId, commands: SearchCommands): SearchResponse
+    public suspend fun generateImage(agentId: AgentId, arguments: ImageGenToolArguments): GeneratedImagePayload
+    /** Waits for completion. Cancelling this wait does not request Stop. */
+    public suspend fun resume(agentId: AgentId)
+    /** A true return denotes acceptance, not completion. */
+    public suspend fun requestResume(agentId: AgentId): Boolean
+    public suspend fun forcedCompact(agentId: AgentId): Int
+    public suspend fun clearPending(agentId: AgentId): Int
+    public suspend fun revertHistory(agentId: AgentId, untilExclusive: Int, expectedCacheNonce: Long)
+    public suspend fun getShellSessions(agentId: AgentId): Map<Int, ShellSessionState>
+    public fun getShellSessionsFlow(agentId: AgentId): Flow<Map<Int, ShellSessionState>>
+    public suspend fun readShellSessionOutput(
+        agentId: AgentId, shellSessionId: Int, offset: ULong = 0uL, limit: UInt = UInt.MAX_VALUE,
+        expectedRegistrationNonce: String? = null,
+    ): StdoutSlice
+    public suspend fun writeShellSessionStdin(agentId: AgentId, shellSessionId: Int, chars: String, closeInput: Boolean = false)
+    public suspend fun closeShellSession(agentId: AgentId, shellSessionId: Int, expectedRegistrationNonce: String? = null)
+    public suspend fun getRunningTurn(agentId: AgentId): Boolean
+    public fun getRunningTurnFlow(agentId: AgentId): Flow<Boolean>
+    /** Requests cancellation of the current turn; does not wait for the slot to clear. */
+    public suspend fun cancelRunningTurn(agentId: AgentId)
+}

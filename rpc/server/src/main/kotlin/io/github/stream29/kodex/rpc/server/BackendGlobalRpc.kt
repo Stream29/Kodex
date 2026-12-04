@@ -13,6 +13,8 @@ import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupPage
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupSummary
 import io.github.stream29.kodex.app.settings.contract.SettingsAccountUsageState
 import io.github.stream29.kodex.app.settings.contract.SettingsAuthenticationState
+import io.github.stream29.kodex.backend.http.BusinessEffect
+import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.cli.settings.KodexAuthSource
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentId
@@ -251,7 +253,16 @@ internal class BackendGlobalRpc(
             val (triggerAt, cron) = when (trigger) {
                 is ScheduleTriggerSpec.At -> trigger.triggerAt to null
                 is ScheduleTriggerSpec.DelaySeconds -> (now + trigger.seconds.seconds) to null
-                is ScheduleTriggerSpec.Cron -> nextCronTriggerAt(trigger.expression, now) to trigger.expression
+                is ScheduleTriggerSpec.Cron -> {
+                    val next = try {
+                        nextCronTriggerAt(trigger.expression, now)
+                    } catch (failure: IllegalArgumentException) {
+                        throw globalRejection(
+                            BusinessErrorCode.INVALID_SCHEDULE, failure.message ?: "Invalid schedule expression.",
+                        )
+                    }
+                    next to trigger.expression
+                }
             }
             persistence.scheduleRepository.create(
                 agentId = agentId,
@@ -296,9 +307,18 @@ internal class BackendGlobalRpc(
     ): CallToolResult = inBackend(cancelWithCaller = true) {
         // Unlike accepted settings writes, a tool invocation honors cancellation of its RPC.
         val client = settings.mcpService.clients.value[serverName]
-            ?: throw IllegalArgumentException("MCP server '$serverName' is not enabled or does not exist.")
+            ?: run {
+                val code = when (settings.settings.value.mcpServers[serverName]?.enabled) {
+                    null -> BusinessErrorCode.MCP_SERVER_NOT_FOUND
+                    false -> BusinessErrorCode.MCP_SERVER_DISABLED
+                    true -> BusinessErrorCode.UNAVAILABLE
+                }
+                throw globalRejection(code, "MCP server '$serverName' is not enabled or does not exist.")
+            }
         val tool = client.listTools().firstOrNull { it.toolName == toolName }
-            ?: throw IllegalArgumentException("MCP server '$serverName' has no tool named '$toolName'.")
+            ?: throw globalRejection(
+                BusinessErrorCode.MCP_TOOL_NOT_FOUND, "MCP server '$serverName' has no tool named '$toolName'.",
+            )
         val raw = tool.call(arguments)
         raw.validateImagePayloadBudget()
         raw
@@ -335,8 +355,10 @@ public fun CallToolResult.validateImagePayloadBudget() {
         val type = (obj["type"] as? JsonPrimitive)?.contentOrNull
         if (type != "image") continue
         val rawData = (obj["data"] as? JsonPrimitive)?.contentOrNull ?: continue
-        require(rawData.length <= MaxMediaPayloadBytes) {
-            "MCP tool image encoded payload (${rawData.length} bytes) exceeds 10 MiB limit ($MaxMediaPayloadBytes bytes)."
-        }
+        if (rawData.length > MaxMediaPayloadBytes) throw globalRejection(
+            BusinessErrorCode.RESPONSE_LIMIT,
+            "MCP tool image encoded payload (${rawData.length} bytes) exceeds 10 MiB limit ($MaxMediaPayloadBytes bytes).",
+            BusinessEffect.Accepted,
+        )
     }
 }

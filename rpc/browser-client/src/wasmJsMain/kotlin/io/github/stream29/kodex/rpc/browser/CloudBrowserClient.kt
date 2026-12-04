@@ -1,18 +1,10 @@
 package io.github.stream29.kodex.rpc.browser
 
 import io.github.stream29.kodex.backend.BackendBusinessProtocol
-import io.github.stream29.kodex.rpc.client.RpcWireSerializers
-import io.github.stream29.kodex.rpc.local.ActiveRpcPeer
-import io.github.stream29.kodex.rpc.local.BackendConnectionState
-import io.github.stream29.kodex.rpc.local.FrontendRpcConnection
-import io.github.stream29.kodex.rpc.local.ManagedFrontendRpcConnection
-import io.github.stream29.kodex.rpc.websocket.WebSocketRpcTransport
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.js.Js
 import io.ktor.client.engine.js.JsError
 import io.ktor.client.plugins.HttpTimeout
-import io.ktor.client.plugins.websocket.WebSockets
-import io.ktor.client.plugins.websocket.webSocketSession
 import io.ktor.client.request.prepareGet
 import io.ktor.client.request.preparePost
 import io.ktor.client.request.setBody
@@ -21,29 +13,9 @@ import io.ktor.client.statement.bodyAsChannel
 import io.ktor.http.ContentType
 import io.ktor.http.contentType
 import io.ktor.utils.io.readRemaining
-import io.ktor.websocket.close
-import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.NonCancellable
-import kotlinx.coroutines.cancelAndJoin
-import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeout
 import kotlinx.io.readByteArray
-import kotlinx.rpc.krpc.client.InitializedKrpcClient
-import kotlinx.rpc.krpc.rpcClientConfig
-import kotlinx.rpc.krpc.serialization.json.json
-
-private class CloudSessionRejected(
-    message: String,
-    hostManagedAuth: Boolean = false,
-) : CloudSessionException(message, hostManagedAuth = hostManagedAuth)
-
-private class CloudProtocolRejected(message: String) : IllegalArgumentException(message)
 
 private class CloudHttpRejected(
     message: String,
@@ -56,15 +28,12 @@ private class CloudTransientFailure(
     cause: Throwable? = null,
 ) : CloudSessionException(message, hostManagedAuth = hostManagedAuth, cause = cause)
 
-private class CloudRecoveryFailed(val failure: Throwable) : IllegalStateException()
-
 // Ktor Wasm wraps a rejected fetch in Error(cause = JsError), outside Exception.
 private fun isBrowserNetworkFailure(failure: Throwable): Boolean =
     failure is Exception || failure is JsError || failure.cause is JsError
 
-private fun newCloudHttpClient(webSockets: Boolean): HttpClient = HttpClient(Js) {
+private fun newCloudHttpClient(): HttpClient = HttpClient(Js) {
     followRedirects = false
-    if (webSockets) install(WebSockets)
     install(HttpTimeout) {
         requestTimeoutMillis = 10_000
         connectTimeoutMillis = 5_000
@@ -147,7 +116,7 @@ private suspend fun fetchCloudSessionWithClient(http: HttpClient, baseOrigin: St
 
 public actual suspend fun fetchCloudSession(origin: String): CloudSessionStatus {
     val baseOrigin = canonicalCloudOrigin(origin)
-    val http = newCloudHttpClient(webSockets = false)
+    val http = newCloudHttpClient()
     return try {
         fetchCloudSessionWithClient(http, baseOrigin)
     } finally {
@@ -158,7 +127,7 @@ public actual suspend fun fetchCloudSession(origin: String): CloudSessionStatus 
 public actual suspend fun loginCloudSession(origin: String, token: String): CloudSessionStatus {
     val baseOrigin = canonicalCloudOrigin(origin)
     require(token.isNotBlank()) { "Device token is required." }
-    val http = newCloudHttpClient(webSockets = false)
+    val http = newCloudHttpClient()
     return try {
         http.preparePost("$baseOrigin$CloudLoginPath") {
             contentType(ContentType.Application.Json)
@@ -197,7 +166,7 @@ public actual suspend fun loginCloudSession(origin: String, token: String): Clou
 
 public actual suspend fun logoutCloudSession(origin: String): Unit {
     val baseOrigin = canonicalCloudOrigin(origin)
-    val http = newCloudHttpClient(webSockets = false)
+    val http = newCloudHttpClient()
     try {
         http.preparePost("$baseOrigin$CloudLogoutPath").execute { reply ->
             val status = reply.status.value
@@ -214,100 +183,5 @@ public actual suspend fun logoutCloudSession(origin: String): Unit {
         throw IllegalStateException("Unable to reach the cloud backend.", failure)
     } finally {
         http.close()
-    }
-}
-
-public actual suspend fun <R> withCloudBrowserClient(
-    origin: String,
-    block: suspend CoroutineScope.(backendUrl: String?, FrontendRpcConnection) -> R,
-): R = coroutineScope {
-    val baseOrigin = canonicalCloudOrigin(origin)
-    val http = newCloudHttpClient(webSockets = true)
-    val connection = ManagedFrontendRpcConnection()
-    val initial = CompletableDeferred<String?>()
-
-    suspend fun probeSessionForRpc(): CloudSessionStatus {
-        val status = fetchCloudSessionWithClient(http, baseOrigin)
-        if (!status.authenticated) throw CloudSessionRejected(CloudSessionRejectedMessage)
-        if (status.businessProtocol != BackendBusinessProtocol) {
-            throw CloudProtocolRejected(CloudProtocolMismatchMessage)
-        }
-        return status
-    }
-
-    val loop = launch connectionLoop@ {
-        while (true) {
-            if (connection.state.value == BackendConnectionState.Failed) return@connectionLoop
-            var transport: WebSocketRpcTransport? = null
-            var peer: ActiveRpcPeer? = null
-            try {
-                val session = probeSessionForRpc()
-                val wsUrl = cloudWebSocketUrl(baseOrigin, session.businessProtocol)
-                val socket = withTimeout(10_000) { http.webSocketSession(wsUrl) }
-                try {
-                    val opened = WebSocketRpcTransport(socket, currentCoroutineContext()).also {
-                        transport = it
-                    }
-                    val client = object : InitializedKrpcClient(
-                        rpcClientConfig { serialization { json { serializersModule = RpcWireSerializers } } },
-                        opened,
-                    ) {}
-                    val replacement = ActiveRpcPeer(client) { opened.alive }.also { peer = it }
-                    // A recovery business failure on a live replacement is never a network retry.
-                    try {
-                        connection.install(replacement)
-                    } catch (failure: Throwable) {
-                        currentCoroutineContext().ensureActive()
-                        if (connection.state.value == BackendConnectionState.Failed) return@connectionLoop
-                        if (opened.alive) throw CloudRecoveryFailed(failure)
-                    }
-                    if (opened.alive) {
-                        initial.complete(cloudBackendUrlForOnboarding(baseOrigin, session))
-                        opened.awaitClosed()
-                    }
-                } finally {
-                    withContext(NonCancellable) { socket.close() }
-                }
-            } catch (recovery: CloudRecoveryFailed) {
-                throw recovery.failure
-            } catch (rejected: CloudProtocolRejected) {
-                connection.fail(rejected.message)
-                initial.completeExceptionally(rejected)
-                return@connectionLoop
-            } catch (rejected: CloudSessionRejected) {
-                connection.fail(rejected.message)
-                initial.completeExceptionally(rejected)
-                return@connectionLoop
-            } catch (rejected: CloudHttpRejected) {
-                connection.fail(rejected.message)
-                initial.completeExceptionally(rejected)
-                return@connectionLoop
-            } catch (failure: Throwable) {
-                currentCoroutineContext().ensureActive()
-                if (!isBrowserNetworkFailure(failure)) throw failure
-                // Recovery failed while alive: surface it rather than silently replacing business state.
-                if (transport?.alive == true) throw failure
-                if (!initial.isCompleted) {
-                    initial.completeExceptionally(
-                        IllegalStateException("Unable to connect to the cloud backend.", failure),
-                    )
-                    return@connectionLoop
-                }
-            } finally {
-                peer?.let(connection::detach)
-                withContext(NonCancellable) { transport?.shutdown() }
-            }
-            if (connection.state.value == BackendConnectionState.Failed) return@connectionLoop
-            delay(500)
-        }
-    }
-
-    try {
-        block(initial.await(), connection)
-    } finally {
-        withContext(NonCancellable) {
-            loop.cancelAndJoin()
-            http.close()
-        }
     }
 }

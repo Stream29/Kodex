@@ -2,6 +2,7 @@ package io.github.stream29.kodex.rpc.server
 
 import io.github.stream29.kodex.app.settings.contract.SettingsAccountUsageState
 import io.github.stream29.kodex.app.settings.contract.SettingsAuthenticationState
+import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.openai.OpenAiAuthState
 import io.github.stream29.kodex.openai.accountusage.CodexAccountUsageState
 import io.github.stream29.kodex.openai.accountusage.CodexAccountUsageStore
@@ -38,7 +39,7 @@ internal class BackendAccountState(
     suspend fun refreshAccountUsage(): Unit = usage.refresh()
 
     suspend fun consumeUsageReset(creditId: String): CodexRateLimitResetOutcome {
-        require(creditId.isNotBlank()) { "A specific reset credit is required." }
+        if (creditId.isBlank()) throw globalRejection(BusinessErrorCode.INVALID_REQUEST, "A specific reset credit is required.")
         return reset.withLock {
             usage.consumeResetAttempt(usage.createResetAttempt(creditId))
         }

@@ -1,0 +1,125 @@
+package io.github.stream29.kodex.app.cloudbackend
+
+import io.github.stream29.kodex.agentsession.postgres.InvalidSessionGroupQuery
+import io.github.stream29.kodex.backend.http.BusinessErrorCode
+import io.github.stream29.kodex.cli.settings.InvalidFrontendSettings
+import io.github.stream29.kodex.mcp.contract.McpOperationRejected
+import io.github.stream29.kodex.rpc.contract.GlobalRpc
+import io.github.stream29.kodex.rpc.contract.http.GlobalBusinessRoutes as G
+import io.github.stream29.kodex.rpc.server.GlobalOperationRejected
+import io.github.stream29.kodex.utils.rpcexception.AgentNotActive
+import io.github.stream29.kodex.utils.rpcexception.AgentNotFound
+import io.github.stream29.kodex.utils.rpcexception.CacheNonceMismatch
+import io.github.stream29.kodex.utils.rpcexception.SessionHasRunningSubagents
+import io.github.stream29.kodex.utils.rpcexception.SessionNotFound
+
+/**
+ * Registers the 55 non-attempt global routes. Ordinary calls use the original authorized global
+ * service (including Access and the caller-specific MCP projection). [globalOwner] is the original
+ * service before per-caller decoration, for the G50 stored-record authorization boundary only.
+ */
+internal fun CloudBusinessRoutes.registerGlobalDomains(globalOwner: GlobalRpc) {
+    // Selection never waits for the independently cancellable enumeration request.
+    unary(G.validateDirectory) { _, query -> daemon { legacy.global.validateDirectory(query) } }
+    unary(G.listDirectories) { _, query -> daemon { legacy.global.listDirectories(query) } }
+    unary(G.evaluateContextPaths) { _, query -> legacy.global.evaluateContextPaths(query) }
+
+    stream(G.getSessionGroupsNonceFlow) { _, _ -> legacy.global.getSessionGroupsNonceFlow() }
+    unary(G.listSessionGroups) { _, _ -> legacy.global.listSessionGroups() }
+    stream(G.getSessionGroupNonceFlow) { _, b -> legacy.global.getSessionGroupNonceFlow(b.cwd, b.environmentId) }
+    unary(G.listSessionsInGroup) { _, b ->
+        globalOutcome { legacy.global.listSessionsInGroup(b.cwd, b.includeArchived, b.limit, b.environmentId) }
+    }
+
+    unary(G.listDeviceTokens) { _, _ -> legacy.global.listDeviceTokens() }
+    unary(G.createDeviceToken) { _, b -> globalOutcome { legacy.global.createDeviceToken(b) } }
+    unary(G.revokeDeviceToken) { _, b -> legacy.global.revokeDeviceToken(b.id) }
+    unary(G.listPasskeys) { _, _ -> legacy.global.listPasskeys() }
+    unary(G.deletePasskey) { _, b -> legacy.global.deletePasskey(b.id) }
+    unary(G.changeAccessPassword) { _, b -> legacy.global.changeAccessPassword(b) }
+    unary(G.logoutAllBrowserSessions) { _, _ -> legacy.global.logoutAllBrowserSessions() }
+
+    unary(G.getFrontendSettings) { _, _ -> legacy.global.getFrontendSettings() }
+    stream(G.getFrontendSettingsFlow) { _, _ -> legacy.global.getFrontendSettingsFlow() }
+    unary(G.compareAndSetFrontendSettings) { _, b ->
+        globalOutcome { legacy.global.compareAndSetFrontendSettings(b.expect, b.update) }
+    }
+    unary(G.getSettings) { _, _ -> legacy.global.getSettings() }
+    stream(G.getSettingsFlow) { _, _ -> legacy.global.getSettingsFlow() }
+    unary(G.compareAndSetSettings) { _, b -> globalOutcome { legacy.global.compareAndSetSettings(b.expect, b.update) } }
+    unary(G.getModels) { _, _ -> legacy.global.getModels() }
+    stream(G.getModelsFlow) { _, _ -> legacy.global.getModelsFlow() }
+
+    unary(G.getAuthentication) { _, _ -> legacy.global.getAuthentication() }
+    stream(G.getAuthenticationFlow) { _, _ -> legacy.global.getAuthenticationFlow() }
+    unary(G.getAccountUsage) { _, _ -> legacy.global.getAccountUsage() }
+    stream(G.getAccountUsageFlow) { _, _ -> legacy.global.getAccountUsageFlow() }
+    unary(G.refreshAccountUsage) { _, _ -> legacy.global.refreshAccountUsage() }
+    unary(G.consumeUsageReset) { _, b -> globalOutcome { legacy.global.consumeUsageReset(b.creditId) } }
+    unary(G.reportFrontendError) { _, b -> legacy.global.reportFrontendError(b.message) }
+    // G28/G33 share the existing provider owner with the FHP-06 attempt routes. Do not add
+    // a second attempt registry or cancel-by-target here.
+    unary(G.removeAuthentication) { _, b -> legacy.global.removeAuthentication(b.source) }
+
+    unary(G.getMcpServers) { _, _ -> legacy.global.getMcpServers() }
+    stream(G.getMcpServersFlow) { _, _ -> legacy.global.getMcpServersFlow() }
+    unary(G.setMcpServerEnabled) { _, b -> globalOutcome { legacy.global.setMcpServerEnabled(b.serverName, b.enabled) } }
+    unary(G.reconnectMcpServer) { _, b -> globalOutcome { legacy.global.reconnectMcpServer(b.serverName) } }
+    unary(G.logoutMcpServer) { _, b -> globalOutcome { legacy.global.logoutMcpServer(b.serverName) } }
+    unary(G.listMcpTools) { _, _ -> legacy.global.listMcpTools() }
+    unary(G.callMcpTool) { _, b -> globalOutcome { legacy.global.callMcpTool(b.serverName, b.toolName, b.arguments) } }
+
+    unary(G.getSessionCatalog) { p, _ -> legacy.global.getSessionCatalog(p.includeArchived) }
+    unary(G.getEnvironments) { _, _ -> legacy.global.getEnvironments() }
+    stream(G.getEnvironmentsFlow) { _, _ -> legacy.global.getEnvironmentsFlow() }
+    unary(G.revokeEnvironment) { _, b -> legacy.global.revokeEnvironment(b.environmentId) }
+    unary(G.getSessionEnvironmentId) { p, _ -> globalOutcome { legacy.global.getSessionEnvironmentId(p.agentId) } }
+    unary(G.isRootAgent) { p, _ -> legacy.global.isRootAgent(p.agentId) }
+    unary(G.createSession) { _, b -> globalOutcome { legacy.global.createSession(b.cwd, b.environmentId) } }
+    unary(G.spawnSession) { _, b -> legacy.global.spawnSession(b) }
+
+    unary(G.queryAgentSql) { _, b -> legacy.global.queryAgentSql(b.sql) }
+    unary(G.getAgentSqlSchema) { _, _ -> legacy.global.getAgentSqlSchema() }
+    unary(G.createSchedule) { p, b -> globalOutcome { legacy.global.createSchedule(p.agentId, b.trigger, b.description) } }
+    unary(G.listSchedules) { p, _ -> legacy.global.listSchedules(p.agentId) }
+    deleteSchedule(globalOwner::listSchedules, globalOwner::deleteSchedule)
+
+    unary(G.archiveSession) { p, _ -> globalOutcome { legacy.global.archiveSession(p.rootAgentId) } }
+    unary(G.unarchiveSession) { p, _ -> globalOutcome { legacy.global.unarchiveSession(p.rootAgentId) } }
+    unary(G.forkAgent) { p, _ -> globalOutcome { legacy.global.forkAgent(p.agentId) } }
+    unary(G.forkAgentHistory) { p, b ->
+        globalOutcome { legacy.global.forkAgentHistory(p.agentId, b.untilExclusive, b.expectedCacheNonce) }
+    }
+    unary(G.deleteSession) { p, _ -> globalOutcome { legacy.global.deleteSession(p.rootAgentId) } }
+}
+
+private suspend inline fun <T> globalOutcome(call: () -> T): T = try {
+    call()
+} catch (_: AgentNotFound) {
+    rejectBusiness(BusinessErrorCode.AGENT_NOT_FOUND)
+} catch (_: AgentNotActive) {
+    rejectBusiness(BusinessErrorCode.AGENT_NOT_ACTIVE)
+} catch (_: SessionNotFound) {
+    rejectBusiness(BusinessErrorCode.SESSION_NOT_FOUND)
+} catch (_: CacheNonceMismatch) {
+    rejectBusiness(BusinessErrorCode.CACHE_NONCE_MISMATCH)
+} catch (_: SessionHasRunningSubagents) {
+    rejectBusiness(BusinessErrorCode.SESSION_HAS_RUNNING_SUBAGENTS)
+} catch (failure: IllegalArgumentException) {
+    // JVM coroutine stack recovery can copy the exact legacy exception around the original.
+    // Follow only this typed chain; do not inspect the diagnostic or classify other failures.
+    val original = generateSequence(failure) { it.cause as? IllegalArgumentException }.last()
+    when (val classified = original.cause) {
+        is InvalidFrontendSettings -> rejectBusiness(BusinessErrorCode.INVALID_SETTINGS)
+        is InvalidAccessDeviceTarget -> rejectBusiness(BusinessErrorCode.INVALID_ACCESS_TARGET)
+        is InvalidSessionGroupQuery -> rejectBusiness(BusinessErrorCode.INVALID_REQUEST)
+        is GlobalOperationRejected -> throw BusinessRejected(classified.code, classified.effect)
+        is McpOperationRejected -> rejectBusiness(when (classified.reason) {
+            McpOperationRejected.Reason.MissingServer -> BusinessErrorCode.MCP_SERVER_NOT_FOUND
+            McpOperationRejected.Reason.DisabledServer -> BusinessErrorCode.MCP_SERVER_DISABLED
+            McpOperationRejected.Reason.ClientUnavailable -> BusinessErrorCode.UNAVAILABLE
+            McpOperationRejected.Reason.OAuthBusy -> BusinessErrorCode.OAUTH_BUSY
+        })
+        else -> throw failure
+    }
+}

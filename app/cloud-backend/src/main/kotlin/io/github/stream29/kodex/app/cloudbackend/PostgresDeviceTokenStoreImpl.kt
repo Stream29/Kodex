@@ -612,7 +612,7 @@ public class PostgresDeviceTokenStore(
                     it[lastUsedAt] = now
                 }
             }
-            VerifiedBrowserSession(method, token)
+            VerifiedBrowserSession(method, token, sessionExpiresAt)
         }
     }
 
@@ -638,7 +638,11 @@ internal enum class BrowserAuthMethod(val wireName: String) {
     Passkey("passkey"),
 }
 
-internal data class VerifiedBrowserSession(val method: BrowserAuthMethod, val token: DeviceTokenRecord?)
+internal data class VerifiedBrowserSession(
+    val method: BrowserAuthMethod,
+    val token: DeviceTokenRecord?,
+    val expiresAt: Instant,
+)
 
 private fun parseTokenRoleColumn(raw: String): TokenRole =
     TokenRole.entries.firstOrNull { it.name.equals(raw.trim(), ignoreCase = true) }

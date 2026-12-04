@@ -11,6 +11,9 @@ import io.github.stream29.kodex.agentstorage.postgres.PostgresSslMode
 import io.github.stream29.kodex.agentstorage.postgres.grantReadOnlySqlRole
 import io.github.stream29.kodex.agentturn.inmemory.InMemoryTurnStore
 import io.github.stream29.kodex.backend.BackendBusinessProtocol
+import io.github.stream29.kodex.backend.http.BusinessCallException
+import io.github.stream29.kodex.backend.http.BusinessCallFailure
+import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
 import io.github.stream29.kodex.cli.settings.SessionTitleSettings
 import io.github.stream29.kodex.env.protocol.EnvironmentId
@@ -25,10 +28,6 @@ import io.github.stream29.kodex.openai.OpenAiSubscriptionTokenRefresh
 import io.github.stream29.kodex.openai.OpenAiSubscriptionTokens
 import io.github.stream29.kodex.openai.client.contract.OpenAiLoginClient
 import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
-import io.github.stream29.kodex.rpc.client.RestoringRpcClient
-import io.github.stream29.kodex.rpc.client.RpcWireSerializers
-import io.github.stream29.kodex.rpc.contract.AgentRuntimeRpc
-import io.github.stream29.kodex.rpc.contract.GlobalRpc
 import io.github.stream29.kodex.rpc.models.AccessDeviceRole
 import io.github.stream29.kodex.rpc.models.AccessPasswordChangeResult
 import io.github.stream29.kodex.rpc.models.ChangeAccessPassword
@@ -37,16 +36,11 @@ import io.github.stream29.kodex.rpc.models.AgentSqlError
 import io.github.stream29.kodex.rpc.models.OAuthTarget
 import io.github.stream29.kodex.rpc.server.defaultBackendSettings
 import io.github.stream29.kodex.rpc.server.withBackendServicesWithPersistence
-import io.github.stream29.kodex.rpc.websocket.WebSocketRpcTransport
 import io.github.stream29.kodex.utils.redis.RedisConnectionConfig
 import io.github.stream29.kodex.utils.redis.SharedRedisClient
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.cio.CIO
 import io.ktor.client.plugins.websocket.WebSockets
-import io.ktor.client.plugins.websocket.webSocketSession
-import io.ktor.websocket.close
-import kotlinx.coroutines.NonCancellable
-import kotlinx.coroutines.withContext
 import io.ktor.client.request.get
 import io.ktor.client.request.header
 import io.ktor.client.request.post
@@ -57,15 +51,11 @@ import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
 import io.ktor.http.contentType
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
-import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withTimeout
 import kotlinx.io.files.Path
-import kotlinx.rpc.krpc.client.InitializedKrpcClient
-import kotlinx.rpc.krpc.rpcClientConfig
-import kotlinx.rpc.krpc.serialization.json.json
-import kotlinx.rpc.withService
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -83,7 +73,9 @@ import java.security.cert.CertificateFactory
 import javax.net.ssl.TrustManagerFactory
 import javax.net.ssl.X509TrustManager
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertIs
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
@@ -180,6 +172,7 @@ val cloudBackendEndToEndTest by testSuite(compartment = { TestCompartment.RealTi
                                 checkRedisReady = { sharedRedis.ping() },
                                 checkTurnWakeupWorkerReady = { true },
                                 environmentBridge = environmentBridge,
+                                sharedRedis = sharedRedis,
                             ) { handle ->
                                 assertTrue(handle.isTls)
                                 val baseHttps = "https://127.0.0.1:${handle.boundPort}"
@@ -304,143 +297,99 @@ val cloudBackendEndToEndTest by testSuite(compartment = { TestCompartment.RealTi
                                         assertEquals("e2e-laptop", authSessionJson["token_label"]!!.jsonPrimitive.content)
                                         assertFalse("working_directory" in authSessionJson)
 
-                                        // 4. Pre-upgrade WSS security gates: protocol mismatch (426), missing auth (401), CSWSH (403)
-                                        val badProto = client.get("$baseHttps/rpc/v1?protocol=0.7.9") {
+                                        // 4. Retired /rpc/v1 returns 426 Upgrade Required; HTTP /api/* enforces auth (401) and origin (403)
+                                        assertRpcV1Retired426(client, baseHttps, baseWss) {
                                             header(HttpHeaders.Authorization, "Bearer ${issued.plaintextToken}")
                                         }
-                                        assertEquals(HttpStatusCode.UpgradeRequired, badProto.status)
 
-                                        val noAuthWs = client.get("$baseHttps/rpc/v1?protocol=$BackendBusinessProtocol")
-                                        assertEquals(HttpStatusCode.Unauthorized, noAuthWs.status)
+                                        val noAuthApi = client.get("$baseHttps/api/settings/backend")
+                                        assertEquals(HttpStatusCode.Unauthorized, noAuthApi.status)
 
-                                        val evilOriginWs = client.get("$baseHttps/rpc/v1?protocol=$BackendBusinessProtocol") {
+                                        val evilOriginApi = client.get("$baseHttps/api/settings/backend") {
                                             header(HttpHeaders.Cookie, cookiePair)
                                             header(HttpHeaders.Origin, "https://evil.example")
                                         }
-                                        assertEquals(HttpStatusCode.Forbidden, evilOriginWs.status)
+                                        assertEquals(HttpStatusCode.Forbidden, evilOriginApi.status)
 
-                                        val missingOriginWs = client.get("$baseHttps/rpc/v1?protocol=$BackendBusinessProtocol") {
+                                        val missingOriginApi = client.get("$baseHttps/api/settings/backend") {
                                             header(HttpHeaders.Cookie, cookiePair)
                                         }
-                                        assertEquals(HttpStatusCode.Forbidden, missingOriginWs.status)
+                                        assertEquals(HttpStatusCode.Forbidden, missingOriginApi.status)
 
-                                        // 5. Real kRPC over WSS using Bearer Token + PG kodex_sql_ro queryAgentSql!
+                                        // 5. Business HTTP/SSE over HTTPS using Bearer Token + PG kodex_sql_ro queryAgentSql!
                                         var createdSessionId = 0
-                                        run {
-                                            val socket = client.webSocketSession(
-                                                urlString = "$baseWss/rpc/v1?protocol=$BackendBusinessProtocol",
-                                                block = {
-                                                    header(HttpHeaders.Authorization, "Bearer ${issued.plaintextToken}")
-                                                },
+                                        withTestBearerBusiness(baseHttps, issued.plaintextToken, certFile) { ports ->
+                                            val global = ports.global
+                                            val agent = ports.agent
+
+                                            assertTrue(global.getEnvironments().isEmpty())
+                                            assertTrue(global.listPasskeys().isEmpty())
+                                            val rpcIssued = global.createDeviceToken(
+                                                CreateAccessDeviceToken("issued via RPC", AccessDeviceRole.Frontend, expiresInDays = 7),
                                             )
-                                            var transport: WebSocketRpcTransport? = null
-                                            try {
-                                                val opened = WebSocketRpcTransport(socket, currentCoroutineContext())
-                                                    .also { transport = it }
-                                                val rawClient = object : InitializedKrpcClient(
-                                                    rpcClientConfig { serialization { json { serializersModule = RpcWireSerializers } } },
-                                                    opened,
-                                                ) {}
-                                                val rpcClient = RestoringRpcClient(rawClient)
-                                                val global = rpcClient.withService<GlobalRpc>()
-                                                val runtime = rpcClient.withService<AgentRuntimeRpc>()
+                                            assertTrue(global.listDeviceTokens().any { it.id == rpcIssued.metadata.id && it.label == "issued via RPC" })
+                                            assertEquals(rpcIssued.metadata.id, tokenStore.verifyDeviceToken(rpcIssued.token)?.tokenId)
+                                            assertTrue(global.revokeDeviceToken(rpcIssued.metadata.id))
+                                            assertNull(tokenStore.verifyDeviceToken(rpcIssued.token))
+                                            val daemonId = EnvironmentId("tls-e2e-daemon")
+                                            val daemonToken = global.createDeviceToken(
+                                                CreateAccessDeviceToken("tls-e2e-daemon", AccessDeviceRole.Agent, daemonId.value),
+                                            )
+                                            withTrackOneCloudTestDaemon(
+                                                backendUrl = baseHttps,
+                                                handle = handle,
+                                                daemonId = daemonId,
+                                                token = daemonToken.token,
+                                                acceptsDirectory = { it == daemonCwd },
+                                                httpClient = client,
+                                            ) {
+                                                val environment = global.getEnvironments().single()
+                                                assertEquals(daemonId, environment.environmentId)
+                                                assertEquals(EnvironmentStatus.Online, environment.status)
 
-                                                assertTrue(global.getEnvironments().isEmpty())
-                                                assertTrue(global.listPasskeys().isEmpty())
-                                                val rpcIssued = global.createDeviceToken(
-                                                    CreateAccessDeviceToken("issued via RPC", AccessDeviceRole.Frontend, expiresInDays = 7),
+                                                val sessionId = global.createSession(daemonCwd, daemonId.value)
+                                                createdSessionId = sessionId.value
+                                                assertTrue(global.isRootAgent(sessionId))
+                                                assertEquals(daemonId.value, global.getSessionEnvironmentId(sessionId))
+
+                                                val catalog = global.getSessionCatalog(includeArchived = false)
+                                                assertTrue(catalog.any { it.rootAgentId == sessionId })
+
+                                                agent.keepAgentAlive(sessionId)
+
+                                                // Real PG kodex_sql_ro query over Business HTTP!
+                                                val sqlRes = global.queryAgentSql(
+                                                    "SELECT agent_id, root_agent_id FROM agents WHERE agent_id = ${sessionId.value}",
                                                 )
-                                                assertTrue(global.listDeviceTokens().any { it.id == rpcIssued.metadata.id && it.label == "issued via RPC" })
-                                                assertEquals(rpcIssued.metadata.id, tokenStore.verifyDeviceToken(rpcIssued.token)?.tokenId)
-                                                assertTrue(global.revokeDeviceToken(rpcIssued.metadata.id))
-                                                assertNull(tokenStore.verifyDeviceToken(rpcIssued.token))
-                                                val daemonId = EnvironmentId("tls-e2e-daemon")
-                                                val daemonToken = global.createDeviceToken(
-                                                    CreateAccessDeviceToken("tls-e2e-daemon", AccessDeviceRole.Agent, daemonId.value),
-                                                )
-                                                withTrackOneCloudTestDaemon(
-                                                    backendUrl = baseHttps,
-                                                    handle = handle,
-                                                    daemonId = daemonId,
-                                                    token = daemonToken.token,
-                                                    acceptsDirectory = { it == daemonCwd },
-                                                    httpClient = client,
-                                                ) {
-                                                    val environment = global.getEnvironments().single()
-                                                    assertEquals(daemonId, environment.environmentId)
-                                                    assertEquals(EnvironmentStatus.Online, environment.status)
+                                                assertNull(sqlRes.error, "Expected SQL query to succeed: $sqlRes")
+                                                assertEquals("postgresql", sqlRes.engine)
+                                                assertEquals(listOf("agent_id", "root_agent_id"), sqlRes.columns)
+                                                assertEquals(1, sqlRes.rows?.size)
 
-                                                    val sessionId = global.createSession(daemonCwd, daemonId.value)
-                                                    createdSessionId = sessionId.value
-                                                    assertTrue(global.isRootAgent(sessionId))
-                                                    assertEquals(daemonId.value, global.getSessionEnvironmentId(sessionId))
-
-                                                    val catalog = global.getSessionCatalog(includeArchived = false)
-                                                    assertTrue(catalog.any { it.rootAgentId == sessionId })
-
-                                                    runtime.keepAgentAlive(sessionId)
-
-                                                    // Real PG kodex_sql_ro query over WSS kRPC!
-                                                    val sqlRes = global.queryAgentSql(
-                                                        "SELECT agent_id, root_agent_id FROM agents WHERE agent_id = ${sessionId.value}",
-                                                    )
-                                                    assertNull(sqlRes.error, "Expected SQL query to succeed: $sqlRes")
-                                                    assertEquals("postgresql", sqlRes.engine)
-                                                    assertEquals(listOf("agent_id", "root_agent_id"), sqlRes.columns)
-                                                    assertEquals(1, sqlRes.rows?.size)
-
-                                                    // Private table denied by kodex_sql_ro
-                                                    val deniedRes = global.queryAgentSql("SELECT * FROM schedules")
-                                                    assertEquals(AgentSqlError.DENIED, deniedRes.error?.code)
-                                                    val authTable = global.queryAgentSql("SELECT * FROM cloud_admin_user")
-                                                    assertEquals(AgentSqlError.DENIED, authTable.error?.code)
-                                                    assertTrue(global.revokeDeviceToken(daemonToken.metadata.id))
-                                                    withTimeout(3.seconds) {
-                                                        handle.environmentHub.environments.first { environments ->
-                                                            environments.none {
-                                                                it.environmentId == daemonId && it.status == EnvironmentStatus.Online
-                                                            }
+                                                // Private table denied by kodex_sql_ro
+                                                val deniedRes = global.queryAgentSql("SELECT * FROM schedules")
+                                                assertEquals(AgentSqlError.DENIED, deniedRes.error?.code)
+                                                val authTable = global.queryAgentSql("SELECT * FROM cloud_admin_user")
+                                                assertEquals(AgentSqlError.DENIED, authTable.error?.code)
+                                                assertTrue(global.revokeDeviceToken(daemonToken.metadata.id))
+                                                withTimeout(3.seconds) {
+                                                    handle.environmentHub.environments.first { environments ->
+                                                        environments.none {
+                                                            it.environmentId == daemonId && it.status == EnvironmentStatus.Online
                                                         }
                                                     }
-                                                }
-                                            } finally {
-                                                withContext(NonCancellable) {
-                                                    transport?.shutdown()
-                                                    socket.close()
                                                 }
                                             }
                                         }
                                         assertTrue(createdSessionId > 0)
 
-                                        // 6. Real kRPC over WSS using same-origin Browser Cookie + matching Origin!
-                                        run {
-                                            val socket = client.webSocketSession(
-                                                urlString = "$baseWss/rpc/v1?protocol=$BackendBusinessProtocol",
-                                                block = {
-                                                    header(HttpHeaders.Cookie, cookiePair)
-                                                    header(HttpHeaders.Origin, baseHttps)
-                                                },
-                                            )
-                                            var transport: WebSocketRpcTransport? = null
-                                            try {
-                                                val opened = WebSocketRpcTransport(socket, currentCoroutineContext())
-                                                    .also { transport = it }
-                                                val rawClient = object : InitializedKrpcClient(
-                                                    rpcClientConfig { serialization { json { serializersModule = RpcWireSerializers } } },
-                                                    opened,
-                                                ) {}
-                                                val rpcClient = RestoringRpcClient(rawClient)
-                                                val global = rpcClient.withService<GlobalRpc>()
-                                                val id = io.github.stream29.kodex.agentstorage.cleanmodels.AgentId(createdSessionId)
-                                                assertTrue(global.isRootAgent(id))
-                                                assertTrue(global.deleteSession(id))
-                                                assertFalse(global.isRootAgent(id))
-                                            } finally {
-                                                withContext(NonCancellable) {
-                                                    transport?.shutdown()
-                                                    socket.close()
-                                                }
-                                            }
+                                        // 6. Business HTTP/SSE over HTTPS using same-origin Browser Cookie + matching Origin!
+                                        withTestCookieBusiness(baseHttps, cookiePair, certFile) { ports ->
+                                            val global = ports.global
+                                            val id = io.github.stream29.kodex.agentstorage.cleanmodels.AgentId(createdSessionId)
+                                            assertTrue(global.isRootAgent(id))
+                                            assertTrue(global.deleteSession(id))
+                                            assertFalse(global.isRootAgent(id))
                                         }
 
                                         // 7. Revoking device token immediately invalidates BOTH Bearer token AND browser cookie!
@@ -462,16 +411,31 @@ val cloudBackendEndToEndTest by testSuite(compartment = { TestCompartment.RealTi
                                                 .jsonObject["authenticated"]!!.jsonPrimitive.boolean,
                                         )
 
-                                        val revokedBearerWs = client.get("$baseHttps/rpc/v1?protocol=$BackendBusinessProtocol") {
+                                        val revokedBearerApi = client.get("$baseHttps/api/settings/backend") {
                                             header(HttpHeaders.Authorization, "Bearer ${issued.plaintextToken}")
                                         }
-                                        assertEquals(HttpStatusCode.Unauthorized, revokedBearerWs.status)
+                                        assertEquals(HttpStatusCode.Unauthorized, revokedBearerApi.status)
 
-                                        val revokedCookieWs = client.get("$baseHttps/rpc/v1?protocol=$BackendBusinessProtocol") {
+                                        val revokedCookieApi = client.get("$baseHttps/api/settings/backend") {
                                             header(HttpHeaders.Cookie, cookiePair)
                                             header(HttpHeaders.Origin, baseHttps)
                                         }
-                                        assertEquals(HttpStatusCode.Unauthorized, revokedCookieWs.status)
+                                        assertEquals(HttpStatusCode.Unauthorized, revokedCookieApi.status)
+
+                                        withTestBearerBusiness(baseHttps, issued.plaintextToken, certFile) { ports ->
+                                            val failure = assertFailsWith<BusinessCallException> {
+                                                ports.global.getSettings()
+                                            }
+                                            val reported = assertIs<BusinessCallFailure.Reported>(failure.failure)
+                                            assertEquals(BusinessErrorCode.UNAUTHENTICATED, reported.error.code)
+                                        }
+                                        withTestCookieBusiness(baseHttps, cookiePair, certFile) { ports ->
+                                            val failure = assertFailsWith<BusinessCallException> {
+                                                ports.global.getSettings()
+                                            }
+                                            val reported = assertIs<BusinessCallFailure.Reported>(failure.failure)
+                                            assertEquals(BusinessErrorCode.UNAUTHENTICATED, reported.error.code)
+                                        }
 
                                         // 8. Logout revokes browser session and clears cookie
                                         val freshToken = tokenStore.createToken("e2e-logout")
@@ -498,7 +462,7 @@ val cloudBackendEndToEndTest by testSuite(compartment = { TestCompartment.RealTi
                                                 .jsonObject["authenticated"]!!.jsonPrimitive.boolean,
                                         )
 
-                                        // 9. Active password-authenticated WSS closes on an out-of-band password reset.
+                                        // 9. Active password-authenticated browser SSE stream fails on an out-of-band password reset.
                                         val adminStore = CloudAdminStore(database)
                                         val currentPassword = "end to end old admin password"
                                         val nextPassword = "end to end new admin password"
@@ -509,41 +473,42 @@ val cloudBackendEndToEndTest by testSuite(compartment = { TestCompartment.RealTi
                                         }
                                         assertEquals(HttpStatusCode.OK, passwordResponse.status)
                                         val passwordCookie = passwordResponse.headers.getAll(HttpHeaders.SetCookie)!!.single().substringBefore(';')
-                                        val passwordSocket = client.webSocketSession("$baseWss/rpc/v1?protocol=$BackendBusinessProtocol") {
-                                            header(HttpHeaders.Cookie, passwordCookie)
-                                            header(HttpHeaders.Origin, baseHttps)
-                                        }
-                                        val bearerSocket = client.webSocketSession("$baseWss/rpc/v1?protocol=$BackendBusinessProtocol") {
-                                            header(HttpHeaders.Authorization, "Bearer ${freshToken.plaintextToken}")
-                                        }
-                                        val browserTransport = WebSocketRpcTransport(passwordSocket, currentCoroutineContext())
-                                        val bearerTransport = WebSocketRpcTransport(bearerSocket, currentCoroutineContext())
-                                        try {
-                                            fun openGlobal(transport: WebSocketRpcTransport): GlobalRpc = object : InitializedKrpcClient(
-                                                rpcClientConfig { serialization { json { serializersModule = RpcWireSerializers } } },
-                                                transport,
-                                            ) {}.withService<GlobalRpc>()
-                                            val browserRpc = openGlobal(browserTransport)
-                                            val bearerRpc = openGlobal(bearerTransport)
-                                            assertTrue(browserRpc.listDeviceTokens().isNotEmpty())
-                                            assertEquals(
-                                                AccessPasswordChangeResult.WrongPassword,
-                                                bearerRpc.changeAccessPassword(ChangeAccessPassword("wrong old password", nextPassword)),
-                                            )
-                                            assertTrue(adminStore.resetPassword(AdminPasswordHash.hash(nextPassword.toCharArray())))
-                                            assertNotNull(withTimeout(3.seconds) { passwordSocket.closeReason.await() })
-                                            assertEquals(
-                                                AccessPasswordChangeResult.Changed,
-                                                bearerRpc.changeAccessPassword(ChangeAccessPassword(nextPassword, currentPassword)),
-                                            )
-                                            bearerRpc.logoutAllBrowserSessions()
-                                            assertTrue(bearerRpc.listDeviceTokens().isNotEmpty())
-                                        } finally {
-                                            withContext(NonCancellable) {
-                                                browserTransport.shutdown()
-                                                bearerTransport.shutdown()
-                                                passwordSocket.close()
-                                                bearerSocket.close()
+                                        withTestCookieBusiness(baseHttps, passwordCookie, certFile) { browserPorts ->
+                                            withTestBearerBusiness(baseHttps, freshToken.plaintextToken, certFile) { bearerPorts ->
+                                                val browserGlobal = browserPorts.global
+                                                val bearerGlobal = bearerPorts.global
+                                                assertTrue(browserGlobal.listDeviceTokens().isNotEmpty())
+                                                val firstModelsSnapshot = CompletableDeferred<Unit>()
+                                                val browserSseFailure = async {
+                                                    try {
+                                                        browserGlobal.getModelsFlow().collect {
+                                                            firstModelsSnapshot.complete(Unit)
+                                                        }
+                                                        null
+                                                    } catch (failure: BusinessCallException) {
+                                                        failure
+                                                    }
+                                                }
+                                                withTimeout(3.seconds) { firstModelsSnapshot.await() }
+                                                assertEquals(
+                                                    AccessPasswordChangeResult.WrongPassword,
+                                                    bearerGlobal.changeAccessPassword(ChangeAccessPassword("wrong old password", nextPassword)),
+                                                )
+                                                assertTrue(adminStore.resetPassword(AdminPasswordHash.hash(nextPassword.toCharArray())))
+                                                val streamFailure = assertNotNull(withTimeout(5.seconds) { browserSseFailure.await() })
+                                                val streamReported = assertIs<BusinessCallFailure.Reported>(streamFailure.failure)
+                                                assertEquals(BusinessErrorCode.UNAUTHENTICATED, streamReported.error.code)
+                                                val callFailure = assertFailsWith<BusinessCallException> {
+                                                    browserGlobal.getSettings()
+                                                }
+                                                val callReported = assertIs<BusinessCallFailure.Reported>(callFailure.failure)
+                                                assertEquals(BusinessErrorCode.UNAUTHENTICATED, callReported.error.code)
+                                                assertEquals(
+                                                    AccessPasswordChangeResult.Changed,
+                                                    bearerGlobal.changeAccessPassword(ChangeAccessPassword(nextPassword, currentPassword)),
+                                                )
+                                                bearerGlobal.logoutAllBrowserSessions()
+                                                assertTrue(bearerGlobal.listDeviceTokens().isNotEmpty())
                                             }
                                         }
                                     } finally {

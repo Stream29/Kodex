@@ -14,6 +14,11 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCr
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SubagentCreationMode
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
+import io.github.stream29.kodex.env.protocol.EnvironmentCapabilities
+import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
+import io.github.stream29.kodex.env.protocol.EnvironmentId
+import io.github.stream29.kodex.env.protocol.EnvironmentStatus
+import io.github.stream29.kodex.env.protocol.OsPlatform
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
 import io.github.stream29.kodex.rpc.models.SessionSpawnSource
@@ -148,6 +153,80 @@ val backendSubagentSpawnerTest by testSuite(compartment = { TestCompartment.Real
                 assertEquals(rootId, stored.parentAgentId)
                 assertEquals(stage == SubagentSpawnStage.Submit, submitCalled)
             }
+        }
+    }
+
+    test("expectedEnvironmentName verifies exact bound public name, rejects tombstones, and fences concurrent moves") {
+        val client = mockOpenAiClient { createResponse { flow { awaitCancellation() } } }
+        runtimeFixture(client) { repository, rootId, _ ->
+            val repo = repository as InMemoryKodexSessionRepository
+            val bus = AgentEventBus(repo)
+            var currentEnv = EnvironmentDescriptor(
+                environmentId = EnvironmentId(FixtureDaemonId),
+                displayName = "ThinkPad",
+                osPlatform = OsPlatform.Linux,
+                hostname = "thinkpad",
+                capabilities = EnvironmentCapabilities(),
+                status = EnvironmentStatus.Online,
+            )
+            val root = checkNotNull(repo.openAgent(rootId))
+            var moveDuringValidation = false
+            val spawner = BackendSubagentSpawner(
+                repo, { emptyList() },
+                allocate = { parentId, expected -> repo.createChild(parentId, expected) },
+                discardUninitialized = repo::discardUninitializedChild,
+                record = bus::recordSubagentCreation,
+                submit = bus::submitUserMessage,
+                validateEnvironmentDirectory = { id, query ->
+                    if (moveDuringValidation) {
+                        // Simulate concurrent workspace move between validation and allocation.
+                        currentEnv = currentEnv.copy(displayName = "OtherBox")
+                    }
+                    validateFixtureDirectory(id, query)
+                },
+                getEnvironmentDescriptor = { envId -> currentEnv.takeIf { it.environmentId.value == envId } },
+            )
+            val rpc = BackendAgentRuntimeRpc(repo, bus, subagentSpawner = spawner)
+            val source = SessionSpawnSource(rootId, root.runtime.invocationId)
+
+            // 1. Name mismatch is rejected before directory validation or child allocation.
+            assertEquals(
+                SubagentSpawnResult.Rejected(SubagentSpawnRejection.EnvironmentNameMismatch),
+                rpc.spawnSubagent(
+                    SubagentSpawnRequest(source, "task", "BadEnv", workingDirectory = "sub", expectedEnvironmentName = "WrongName"),
+                ),
+            )
+
+            // 2. Concurrent workspace move between validation and allocate is caught atomically before child commit.
+            moveDuringValidation = true
+            assertEquals(
+                SubagentSpawnResult.Rejected(SubagentSpawnRejection.EnvironmentNameMismatch),
+                rpc.spawnSubagent(
+                    SubagentSpawnRequest(source, "task", "Raced", workingDirectory = "sub", expectedEnvironmentName = "ThinkPad"),
+                ),
+            )
+            moveDuringValidation = false
+            currentEnv = currentEnv.copy(displayName = "ThinkPad")
+
+            // 3. Exact matching name succeeds and resolves relative directory against parent cwd.
+            val created = assertIs<SubagentSpawnResult.Created>(
+                rpc.spawnSubagent(
+                    SubagentSpawnRequest(source, "task", "Matched", workingDirectory = "sub", expectedEnvironmentName = "ThinkPad"),
+                ),
+            )
+            val childOwner = checkNotNull(repo.openAgent(created.agentId))
+            rpc.cancelRunningTurn(created.agentId)
+            rpc.getRunningTurnFlow(created.agentId).first { !it }
+            assertEquals("sub", childOwner.storage.getSettingsAt(Int.MAX_VALUE).cwd)
+
+            // 4. Tombstone descriptor (revoked with displayName == environmentId) is rejected.
+            currentEnv = currentEnv.copy(displayName = FixtureDaemonId, status = EnvironmentStatus.Revoked)
+            assertEquals(
+                SubagentSpawnResult.Rejected(SubagentSpawnRejection.EnvironmentNameMismatch),
+                rpc.spawnSubagent(
+                    SubagentSpawnRequest(source, "task", "Tombstone", workingDirectory = "sub", expectedEnvironmentName = FixtureDaemonId),
+                ),
+            )
         }
     }
 }

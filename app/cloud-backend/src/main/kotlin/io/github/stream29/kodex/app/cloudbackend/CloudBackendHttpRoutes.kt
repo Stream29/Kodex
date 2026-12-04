@@ -225,8 +225,9 @@ internal fun Routing.installCloudHttpRoutes(
 }
 
 internal fun Routing.installCloudStaticWebRoutes(config: CloudBackendServerConfig) {
-    // Never fall back unmatched /api/* routes to SPA index.html.
+    // Never fall back unmatched /api or /api/* routes or methods to SPA index.html.
     route("/api/{...}") {
+        install(NoStoreHeadersPlugin)
         handle {
             call.respond(HttpStatusCode.NotFound)
         }

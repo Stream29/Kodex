@@ -298,6 +298,11 @@ internal class ServeCommand : PostgresCliCommand(name = "serve") {
         envvar = "KODEX_TURN_KEY_PREFIX",
         help = "Redis key prefix for distributed TurnStore state and control queues",
     ).default(CloudBackendServerConfig.DefaultTurnKeyPrefix)
+    private val commandAdmissionNamespace: String by option(
+        "--command-admission-namespace",
+        envvar = "KODEX_COMMAND_ADMISSION_NAMESPACE",
+        help = "Stable deployment namespace for the Redis frontend command admission ledger",
+    ).default("default")
     private val turnLeaseTtlMs: Long by option(
         "--turn-lease-ttl-ms",
         envvar = "KODEX_TURN_LEASE_TTL_MS",
@@ -342,6 +347,7 @@ internal class ServeCommand : PostgresCliCommand(name = "serve") {
             staticDir = staticDir,
             sessionTtlSeconds = sessionTtlSeconds,
             turnKeyPrefix = turnKeyPrefix,
+            commandAdmissionNamespace = commandAdmissionNamespace,
             turnLeaseTtlMs = turnLeaseTtlMs,
             turnClaimTtlMs = turnClaimTtlMs,
             turnWatchdogIntervalMs = turnWatchdogIntervalMs,
@@ -397,7 +403,10 @@ internal class ServeCommand : PostgresCliCommand(name = "serve") {
                                     "$scheme://$host:$port"
                                 }
                                 val agentCliRegistry = AgentCliCredentialRegistry()
-                                val environmentBridge = CloudEnvironmentRuntimeBridge(dispatcher = database.ioDispatcher)
+                                val environmentBridge = CloudEnvironmentRuntimeBridge(
+                                    dispatcher = database.ioDispatcher,
+                                    sharedRedis = sharedRedis,
+                                )
                                 withBackendServicesWithPersistence(
                                     home = Path(homeDir),
                                     codexHome = Path(codexHomeDir),
@@ -425,6 +434,7 @@ internal class ServeCommand : PostgresCliCommand(name = "serve") {
                                         services = services,
                                         oauthCallbackHub = oauthHub,
                                         checkRedisReady = { sharedRedis.ping() },
+                                        sharedRedis = sharedRedis,
                                         environmentBridge = environmentBridge,
                                         agentCliRegistry = agentCliRegistry,
                                         turnStore = turnStore,

@@ -21,7 +21,8 @@ import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.agentstorage.postgres.PostgresSslMode
 import io.github.stream29.kodex.agentturn.inmemory.InMemoryTurnStore
 import io.github.stream29.kodex.agentstorage.postgres.grantReadOnlySqlRole
-import io.github.stream29.kodex.backend.BackendBusinessProtocol
+import io.github.stream29.kodex.utils.redis.RedisConnectionConfig
+import io.github.stream29.kodex.utils.redis.SharedRedisClient
 import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
 import io.github.stream29.kodex.cli.settings.SessionTitleSettings
 import io.github.stream29.kodex.clientagent.ClientAgentConfig
@@ -54,10 +55,6 @@ import io.github.stream29.kodex.openai.ResponsesStreamEvent
 import io.github.stream29.kodex.openai.client.contract.OpenAiClient
 import io.github.stream29.kodex.openai.client.contract.OpenAiLoginClient
 import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
-import io.github.stream29.kodex.rpc.client.RestoringRpcClient
-import io.github.stream29.kodex.rpc.client.RpcWireSerializers
-import io.github.stream29.kodex.rpc.contract.AgentRuntimeRpc
-import io.github.stream29.kodex.rpc.contract.GlobalRpc
 import io.github.stream29.kodex.rpc.models.DirectoryListResult
 import io.github.stream29.kodex.rpc.models.DirectoryQuery
 import io.github.stream29.kodex.rpc.models.DirectoryValidationResult
@@ -68,33 +65,22 @@ import io.github.stream29.kodex.rpc.models.SubagentSpawnRequest
 import io.github.stream29.kodex.rpc.models.SubagentSpawnResult
 import io.github.stream29.kodex.rpc.server.defaultBackendSettings
 import io.github.stream29.kodex.rpc.server.withBackendServicesWithPersistence
-import io.github.stream29.kodex.rpc.websocket.WebSocketRpcTransport
 import io.github.stream29.kodex.tool.applypatch.ApplyPatchTools
 import io.github.stream29.kodex.tool.readmedia.ReadMediaTools
 import io.github.stream29.kodex.tool.unifiedexec.UnifiedExecTools
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.cio.CIO
 import io.ktor.client.plugins.websocket.WebSockets
-import io.ktor.client.plugins.websocket.webSocketSession
-import io.ktor.client.request.header
-import io.ktor.http.HttpHeaders
-import io.ktor.websocket.close
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
-import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.io.files.Path
-import kotlinx.rpc.krpc.client.InitializedKrpcClient
-import kotlinx.rpc.krpc.rpcClientConfig
-import kotlinx.rpc.krpc.serialization.json.json
-import kotlinx.rpc.withService
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -195,7 +181,7 @@ private fun scriptedToolCall(step: Int, callId: String, name: String, arguments:
 )
 
 val cloudRemoteToolExecutionEndToEndTest by testSuite(compartment = { TestCompartment.RealTime }) {
-    test("A running Turn self-rescues from an offline daemon and executes on the new host over private-CA WSS") {
+    test("A running Turn applies a user-authorized daemon switch and executes on the new host over private-CA WSS") {
         val pgEnv = loadRemoteToolPgEnvOrNull() ?: return@test
         withTimeout(120.seconds) {
             val tempRoot = Files.createTempDirectory("kodex-remote-tools-e2e-").toFile()
@@ -206,6 +192,8 @@ val cloudRemoteToolExecutionEndToEndTest by testSuite(compartment = { TestCompar
             File(recoveryWorkspace, "AGENTS.md").writeText("RECOVERY_DAEMON_CONTEXT_317\n")
             val remoteEnvId = EnvironmentId("env-remote-node")
             val recoveryEnvId = EnvironmentId("env-recovery-node")
+            val authorizedRequest = "Run the remote verification suite. If the primary daemon goes offline, " +
+                "switch this Session to Recovery Node at ${recoveryWorkspace.absolutePath}."
             val certFile = File(tempRoot, "ca-server.crt")
             val keyFile = File(tempRoot, "ca-server.key")
             runOpenSsl(
@@ -445,20 +433,35 @@ val cloudRemoteToolExecutionEndToEndTest by testSuite(compartment = { TestCompar
 
                                 5 -> {
                                     val notice = request.degradedNotice()
-                                    assertTrue("<bound_environment_id>${remoteEnvId.value}</bound_environment_id>" in notice)
-                                    assertTrue("<environment_id>${recoveryEnvId.value}</environment_id>" in notice)
-                                    assertFalse("<environment_id>${remoteEnvId.value}</environment_id>" in notice)
+                                    assertTrue("<online_environment_names>" in notice)
+                                    assertTrue("<environment_name>Recovery Node</environment_name>" in notice)
+                                    assertFalse("<bound_environment_id>" in notice)
+                                    assertFalse(remoteEnvId.value in notice)
+                                    assertFalse(recoveryEnvId.value in notice)
+                                    assertFalse("Remote Linux Node" in notice)
                                     assertFalse(serializedInput.contains("REMOTE_AGENTS_SENTINEL_991"))
-                                    assertTrue(request.tools.filterIsInstance<ResponsesApiTool>().any { it.name == "set_cwd" })
+                                    assertTrue("only if the user explicitly requests or approves that switch" in notice)
+                                    assertTrue(request.input.filterIsInstance<ResponseItem.Message>().any { message ->
+                                        message.role == MessageRole.User && ContentItem.InputText(authorizedRequest) in message.content
+                                    })
+                                    val setCwd = request.tools.filterIsInstance<ResponsesApiTool>().single { it.name == "set_cwd" }
+                                    assertTrue("only with the user's consent" in setCwd.description)
                                     scriptedToolCall(5, "call-recover", "set_cwd", buildJsonObject {
-                                        put("path", recoveryWorkspace.absolutePath)
-                                        put("environment_id", recoveryEnvId.value)
+                                        put("cwd", "Recovery Node:${recoveryWorkspace.absolutePath}")
                                     }.toString())
                                 }
 
                                 6 -> {
                                     assertTrue(serializedInput.contains("RECOVERY_DAEMON_CONTEXT_317"))
                                     assertFalse(serializedInput.contains("REMOTE_AGENTS_SENTINEL_991"))
+                                    assertTrue("Recovery Node:${recoveryWorkspace.canonicalPath}" in serializedInput)
+                                    assertTrue("Remote Linux Node:${remoteWorkspace.canonicalPath}" in serializedInput)
+                                    val projectedRecoverOutput = request.input
+                                        .filterIsInstance<ResponseItem.FunctionCallOutput>()
+                                        .single { it.callId == "call-recover" }
+                                        .toString()
+                                    assertFalse(recoveryEnvId.value in projectedRecoverOutput)
+                                    assertFalse(remoteEnvId.value in projectedRecoverOutput)
                                     assertTrue(request.degradedNotice().isEmpty())
                                     scriptedToolCall(6, "call-recovery-exec", UnifiedExecTools.ExecCommandName, buildJsonObject {
                                         put("cmd", "pwd")
@@ -481,7 +484,8 @@ val cloudRemoteToolExecutionEndToEndTest by testSuite(compartment = { TestCompar
 
                                 8 -> {
                                     val notice = request.degradedNotice()
-                                    assertTrue("<bound_environment_id>${recoveryEnvId.value}</bound_environment_id>" in notice)
+                                    assertFalse("<bound_environment_id>" in notice)
+                                    assertFalse(recoveryEnvId.value in notice)
                                     assertTrue("(none)" in notice)
                                     flowOf(
                                         ResponsesStreamEvent.OutputItemDone(
@@ -501,7 +505,10 @@ val cloudRemoteToolExecutionEndToEndTest by testSuite(compartment = { TestCompar
                         }
                     }
 
-                    val environmentBridge = CloudEnvironmentRuntimeBridge(dispatcher = database.ioDispatcher)
+                    val sharedRedis = System.getenv("KODEX_TEST_CLOUD_REDIS_URI")?.takeIf { it.isNotBlank() }?.let {
+                        SharedRedisClient.open(RedisConnectionConfig(uri = it))
+                    }
+                    val environmentBridge = CloudEnvironmentRuntimeBridge(dispatcher = database.ioDispatcher, sharedRedis = sharedRedis)
                     val turnStore = InMemoryTurnStore()
                     try {
                     withBackendServicesWithPersistence(
@@ -545,9 +552,9 @@ val cloudRemoteToolExecutionEndToEndTest by testSuite(compartment = { TestCompar
                             checkRedisReady = { true },
                             checkTurnWakeupWorkerReady = { true },
                             environmentBridge = environmentBridge,
+                            sharedRedis = sharedRedis,
                         ) { handle ->
                             val baseHttps = "https://127.0.0.1:${handle.boundPort}"
-                            val baseWss = "wss://127.0.0.1:${handle.boundPort}"
 
                             val frontendToken = tokenStore.createToken(
                                 label = "cli-frontend",
@@ -605,22 +612,10 @@ val cloudRemoteToolExecutionEndToEndTest by testSuite(compartment = { TestCompar
                                 ).also { daemon2 = it }
                                 recoveryDaemon.start()
 
-                                val rpcSocket = rpcHttpClient.webSocketSession(
-                                    urlString = "$baseWss/rpc/v1?protocol=$BackendBusinessProtocol",
-                                    block = {
-                                        header(HttpHeaders.Authorization, "Bearer ${frontendToken.plaintextToken}")
-                                    },
-                                )
-                                val transport = WebSocketRpcTransport(rpcSocket, kotlin.coroutines.coroutineContext)
-                                val rawRpc = object : InitializedKrpcClient(
-                                    rpcClientConfig { serialization { json { serializersModule = RpcWireSerializers } } },
-                                    transport,
-                                ) {}
-                                val restoringRpc = RestoringRpcClient(rawRpc)
-                                val globalRpc = restoringRpc.withService<GlobalRpc>()
-                                val runtimeRpc = restoringRpc.withService<AgentRuntimeRpc>()
+                                withTestBearerBusiness(baseHttps, frontendToken.plaintextToken, certFile) { ports ->
+                                    val globalRpc = ports.global
+                                    val runtimeRpc = ports.agent
 
-                                try {
                                     withTimeout(15.seconds) {
                                         globalRpc.getEnvironmentsFlow().first { list ->
                                             setOf(remoteEnvId, recoveryEnvId).all { id ->
@@ -628,7 +623,7 @@ val cloudRemoteToolExecutionEndToEndTest by testSuite(compartment = { TestCompar
                                             }
                                         }
                                     }
-                                    // 1. Remote directory validation and listing over GlobalRpc with environmentId
+                                    // 1. Remote directory validation and listing over GlobalBusiness with environmentId
                                     val validatedDir = globalRpc.validateDirectory(
                                         DirectoryQuery(
                                             path = "subproject",
@@ -738,7 +733,7 @@ val cloudRemoteToolExecutionEndToEndTest by testSuite(compartment = { TestCompar
                                     }
 
                                     // After the interactive wake, one admitted Turn sees the offline notice,
-                                    // changes daemon, runs a command and survives a second disconnect.
+                                    // changes daemon as authorized, runs a command and survives a second disconnect.
                                     val rootRuntime = services.sessionRepository.openSessions.value.getValue(rootAgentId).runtime
                                     val stopped = async(start = CoroutineStart.UNDISPATCHED) { rootRuntime.stopEvents.first() }
                                     val newPage = globalRpc.getSessionGroupNonceFlow(
@@ -765,7 +760,7 @@ val cloudRemoteToolExecutionEndToEndTest by testSuite(compartment = { TestCompar
                                     }
                                     runtimeRpc.submit(
                                         rootAgentId,
-                                        listOf(ContentItem.InputText("Run remote verification suite")),
+                                        listOf(ContentItem.InputText(authorizedRequest)),
                                     )
                                     withTimeout(45.seconds) {
                                         assertIs<AgentStopEvent.AssistantMessage>(stopped.await())
@@ -815,7 +810,11 @@ val cloudRemoteToolExecutionEndToEndTest by testSuite(compartment = { TestCompar
                                         .associateBy { it.callId }
                                     val recovered = commits.filterIsInstance<StableJsonTool>().single { it.callId == "call-recover" }
                                     assertEquals(true, recovered.success)
-                                    assertEquals(recoveryEnvId.value, recovered.result.jsonObject.getValue("environment_id").jsonPrimitive.content)
+                                    val updatedWorkspace = recovered.result.jsonObject.getValue("workspace").jsonObject
+                                    assertEquals(recoveryEnvId.value, updatedWorkspace.getValue("environment_id").jsonPrimitive.content)
+                                    assertEquals(recoveryWorkspace.canonicalPath, updatedWorkspace.getValue("path").jsonPrimitive.content)
+                                    assertFalse("environment_name" in recovered.result.jsonObject)
+                                    assertFalse("previous_environment_name" in recovered.result.jsonObject)
                                     val recoveryOutput = assertIs<StableCommandExecutionResult.Output>(
                                         cmdCommits.getValue("call-recovery-exec").result,
                                     ).value.output
@@ -868,11 +867,6 @@ val cloudRemoteToolExecutionEndToEndTest by testSuite(compartment = { TestCompar
                                     )
                                     assertTrue(offlineMediaFailure.message.contains("FAILED_NOT_DISPATCHED"))
                                     assertNotNull(mediaOk.output)
-                                } finally {
-                                    withContext(NonCancellable) {
-                                        runCatching { transport.shutdown() }
-                                        runCatching { rpcSocket.close() }
-                                    }
                                 }
                             } finally {
                                 daemon1?.shutdown("cleanup")
@@ -884,6 +878,7 @@ val cloudRemoteToolExecutionEndToEndTest by testSuite(compartment = { TestCompar
                         }
                     }
                     } finally {
+                        sharedRedis?.close()
                         turnStore.close()
                     }
                 }

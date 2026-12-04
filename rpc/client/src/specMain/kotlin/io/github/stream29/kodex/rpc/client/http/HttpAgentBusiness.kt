@@ -1,0 +1,18 @@
+package io.github.stream29.kodex.rpc.client.http
+
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.rpc.contract.http.AgentBusiness
+import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
+import io.github.stream29.kodex.rpc.models.TextKey
+import kotlinx.coroutines.flow.Flow
+
+/** FHP-07 plugs in exact state and text readers here. History never reads this port. */
+public interface HttpAgentPreview {
+    public suspend fun getState(agentId: AgentId): AgentStateSnapshot
+    public fun getStateFlow(agentId: AgentId): Flow<AgentStateSnapshot>
+    public fun followText(agentId: AgentId, nonce: Long, textKey: TextKey, offset: UInt): Flow<String>
+}
+
+/** Non-owning domain adapter. Tie waits/collections to the current view Job; non-replayable
+ * commands never become reads or accept a replacement target when the receipt is lost. */
+public expect fun httpAgentBusiness(client: BusinessHttpClient, preview: HttpAgentPreview): AgentBusiness

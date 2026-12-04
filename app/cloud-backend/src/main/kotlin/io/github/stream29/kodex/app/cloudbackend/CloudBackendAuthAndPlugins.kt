@@ -69,6 +69,7 @@ import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import java.util.UUID
+import kotlin.time.Instant
 
 private val authPluginsLogger = KotlinLogging.logger {}
 
@@ -122,6 +123,7 @@ internal data class AuthenticatedPrincipal(
     val allowAgentSql: Boolean,
     val sessionId: String? = null,
     val agentCliCredential: ActiveAgentCliCredential? = null,
+    val expiresAt: Instant? = null,
 )
 
 internal data class AgentPrincipal(val tokenContext: AuthenticatedTokenContext)
@@ -184,7 +186,11 @@ internal fun Application.installCloudJsonAndStatusPages() {
             if (cause.hasPayloadTooLargeCause()) {
                 call.respondNoStore(HttpStatusCode.PayloadTooLarge, CloudErrorResponse("Request body exceeds $MaxJsonBodyBytes bytes."))
             } else {
-                authPluginsLogger.error(cause) { "Unhandled error on ${call.request.httpMethod.value} ${call.request.path()}" }
+                if (call.request.path().isCloudApiPath()) {
+                    authPluginsLogger.error { "Unhandled Cloud API error" }
+                } else {
+                    authPluginsLogger.error(cause) { "Unhandled error on ${call.request.httpMethod.value} ${call.request.path()}" }
+                }
                 call.respondNoStore(HttpStatusCode.InternalServerError, CloudErrorResponse("Internal server error."))
             }
         }
@@ -193,7 +199,16 @@ internal fun Application.installCloudJsonAndStatusPages() {
 
 internal fun Application.installCloudCallObservabilityAndCompression() {
     install(CallId) {
-        header(HttpHeaders.XRequestId)
+        retrieve { call ->
+            val ids = call.request.headers.getAll(HttpHeaders.XRequestId)
+            if (call.request.path().isCloudBusinessPath()) {
+                // Correlate UUIDs without letting arbitrary header strings enter business logs.
+                ids?.singleOrNull()?.takeIf { id ->
+                    id.length == 36 && runCatching { UUID.fromString(id).toString() == id }.getOrDefault(false)
+                }
+            } else ids?.firstOrNull()
+        }
+        replyToHeader(HttpHeaders.XRequestId)
         generate { UUID.randomUUID().toString() }
         verify { callId ->
             callId.length in 1..128 && callId.all { ch ->
@@ -202,12 +217,16 @@ internal fun Application.installCloudCallObservabilityAndCompression() {
         }
     }
     install(CallLogging) {
+        // Business requests have their own correlated, template-based observations.
+        filter { call -> !call.request.path().isCloudBusinessPath() }
         disableDefaultColors()
         callIdMdc("requestId")
         format { call ->
             val status = call.response.status()?.value ?: 0
             val durationMs = call.processingTimeMillis()
-            "${call.request.httpMethod.value} ${call.request.path()} -> $status (${durationMs}ms)"
+            val path = call.request.path()
+            val template = if (path.startsWith("/api/v1/")) "/api/v1/{auth-facade}" else path
+            "${call.request.httpMethod.value} $template -> $status (${durationMs}ms)"
         }
     }
     install(Compression) {
@@ -320,18 +339,13 @@ internal fun Application.installCloudSecurityAndAuthPlugins(
             validate { sessionCookie ->
                 val sessionId = sessionCookie.sessionId.trim()
                 if (sessionId.isEmpty()) return@validate null
-                val isRpcWebSocket = request.path() == "/rpc/v1"
                 val originHeaders = request.headers.getAll(HttpHeaders.Origin)
                 if (originHeaders != null && originHeaders.size > 1) {
                     return@validate rejectAuth(HttpStatusCode.Forbidden, "Cross-origin request rejected.")
                 }
                 val origin = originHeaders?.singleOrNull()
                 val effectiveOrigin = resolveEffectiveOrigin(this, config, trustedProxies)
-                if (isRpcWebSocket) {
-                    if (origin == null || !originsMatch(origin, effectiveOrigin.origin)) {
-                        return@validate rejectAuth(HttpStatusCode.Forbidden, "Cross-origin WebSocket upgrade rejected.")
-                    }
-                } else if (origin != null && !originsMatch(origin, effectiveOrigin.origin)) {
+                if (origin != null && !originsMatch(origin, effectiveOrigin.origin)) {
                     return@validate rejectAuth(HttpStatusCode.Forbidden, "Cross-origin request rejected.")
                 }
                 val record = withContext(database.ioDispatcher) { tokenStore.verifyBrowserSession(sessionId) }
@@ -450,6 +464,7 @@ internal suspend fun ApplicationCall.resolveOptionalSessionPrincipal(
                 viaCookie = false,
                 allowAgentSql = false,
                 agentCliCredential = activeCli,
+                expiresAt = activeCli.expiresAt,
             )
         }
         val record = withContext(database.ioDispatcher) { tokenStore.verifyDeviceToken(bearer) }
@@ -461,6 +476,7 @@ internal suspend fun ApplicationCall.resolveOptionalSessionPrincipal(
                 boundEnvironmentId = it.boundEnvironmentId,
                 viaCookie = false,
                 allowAgentSql = it.role == TokenRole.FrontendClient,
+                expiresAt = it.expiresAt,
             )
         }
     }
@@ -477,6 +493,7 @@ internal suspend fun ApplicationCall.resolveOptionalSessionPrincipal(
                 viaCookie = true,
                 allowAgentSql = false,
                 sessionId = sessionCookie,
+                expiresAt = minOf(it.expiresAt, it.token?.expiresAt ?: it.expiresAt),
             )
         }
     }
@@ -516,10 +533,13 @@ internal fun ApplicationCall.appendBrowserSessionCookie(value: String, maxAgeSec
 }
 
 internal fun isStaticWebPath(path: String): Boolean =
-    !path.startsWith("/api/") &&
+    !path.isCloudApiPath() &&
         !path.startsWith("/rpc/") &&
         !path.startsWith("/agent/") &&
         !path.startsWith("/oauth/") &&
         !path.startsWith("/auth/") &&
         path != "/healthz" &&
         path != "/readyz"
+
+internal fun String.isCloudApiPath(): Boolean = this == "/api" || startsWith("/api/")
+private fun String.isCloudBusinessPath(): Boolean = isCloudApiPath() && !startsWith("/api/v1/")

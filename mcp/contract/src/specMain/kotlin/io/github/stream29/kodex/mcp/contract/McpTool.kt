@@ -64,6 +64,11 @@ public data class McpCatalogTool(
 
 private object McpCatalogSchemaSerializer :
     KSerializer<ObjectPropertyDefinition> by ObjectPropertyDefinition.serializer() {
+    // The existing JSON representation is a schema document, not an object with the Kotlin
+    // serializer's own field descriptor. Declare it opaque to descriptor-based wire adapters.
+    // Encode/decode remain with the original schema serializer, as on the old RPC path.
+    override val descriptor = JsonObject.serializer().descriptor
+
     override fun serialize(encoder: Encoder, value: ObjectPropertyDefinition) {
         val schema = ObjectPropertyDefinition.serializer()
         if (encoder is JsonEncoder && encoder.json.configuration.explicitNulls) {

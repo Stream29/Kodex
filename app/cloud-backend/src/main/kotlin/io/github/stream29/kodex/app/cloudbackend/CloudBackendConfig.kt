@@ -66,6 +66,7 @@ public data class CloudBackendServerConfig(
     public val turnWatchdogIntervalMs: Long = DefaultTurnWatchdogIntervalMs,
     public val turnWakeupPrefetch: Int = DefaultTurnWakeupPrefetch,
     public val authReverifyIntervalMs: Long = DefaultAuthReverifyIntervalMs,
+    public val commandAdmissionNamespace: String = "default",
 ) {
     init {
         require(host.isNotBlank()) { "Bind host must not be blank." }
@@ -77,6 +78,11 @@ public data class CloudBackendServerConfig(
         require(turnWatchdogIntervalMs > 0L) { "turnWatchdogIntervalMs must be positive: $turnWatchdogIntervalMs" }
         require(turnWakeupPrefetch >= 0) { "turnWakeupPrefetch must be non-negative: $turnWakeupPrefetch" }
         require(authReverifyIntervalMs > 0L) { "authReverifyIntervalMs must be positive: $authReverifyIntervalMs" }
+        require(commandAdmissionNamespace.matches(Regex("[A-Za-z0-9_-]{1,64}"))) { "Invalid command admission namespace." }
+        val turnPrefix = turnKeyPrefix.trimEnd(':')
+        val commandPrefix = "$CommandAdmissionRedisRoot:$commandAdmissionNamespace"
+        require(turnPrefix != commandPrefix && !commandPrefix.startsWith("$turnPrefix:") &&
+            !turnPrefix.startsWith("$commandPrefix:")) { "Redis turn and command admission prefixes must not overlap." }
     }
 
     public companion object {

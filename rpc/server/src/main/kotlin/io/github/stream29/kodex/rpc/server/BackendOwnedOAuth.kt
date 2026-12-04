@@ -1,5 +1,12 @@
+@file:OptIn(kotlin.time.ExperimentalTime::class)
+
 package io.github.stream29.kodex.rpc.server
 
+import io.github.stream29.kodex.backend.http.BusinessErrorCode
+import io.github.stream29.kodex.rpc.models.AttemptRef
+import io.github.stream29.kodex.rpc.models.OAuthAttemptFailureReason
+import io.github.stream29.kodex.rpc.models.OAuthAttemptStarted
+import io.github.stream29.kodex.rpc.models.OAuthAttemptState
 import io.github.stream29.kodex.rpc.models.OAuthAuthorization
 import io.github.stream29.kodex.rpc.models.OAuthLoginEvent
 import io.github.stream29.kodex.rpc.models.OAuthTarget
@@ -17,18 +24,25 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.withContext
+import kotlinx.io.IOException
+import java.util.concurrent.ConcurrentHashMap
+import kotlin.time.Clock
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.minutes
 import kotlin.time.TimeSource
 
 /**
  * Backend-owned callback and observation lifecycle. Provider exchange and persistence remain in
- * the existing backend OAuth engine; this adapter owns only listener resources and result handles.
+ * the existing backend OAuth engine; this adapter owns only listener resources, sanitized
+ * projections, and result handles.
  */
 internal class BackendOwnedOAuth(
     scope: CoroutineScope,
@@ -44,21 +58,37 @@ internal class BackendOwnedOAuth(
     },
     private val openTargetListener: (suspend (CoroutineScope, OAuthTarget, List<String>) -> OAuthLoopbackListener)? = null,
     private val callbackDeadline: Duration = 10.minutes,
-    capacity: Int = 128,
+    private val capacity: Int = 128,
     private val timeSource: TimeSource = TimeSource.Monotonic,
     private val reportCleanupFailure: () -> Unit = {},
-) {
+    private val clock: Clock = Clock.System,
+    private val timing: OAuthAttemptTiming = OAuthAttemptTiming(prepareAndWait = callbackDeadline),
+    private val persistenceTracker: OAuthPersistenceTracker? = null,
+) : OAuthAttemptOwner {
     private val owner = CoroutineScope(scope.coroutineContext + SupervisorJob(requireNotNull(scope.coroutineContext[Job])))
     private val attempts = BackendOAuthAttemptRegistry(owner, capacity)
+    private val terminalHandoffs = ConcurrentHashMap<AttemptRef, TerminalHandoffEntry>()
 
-    init { require(callbackDeadline.isPositive() && callbackDeadline.isFinite()) }
+    @Volatile
+    private var attachedSink: OAuthAttemptProjectionSink? = null
+
+    override val ownerEpoch: String = randomOpaque128()
+    override val isActive: Boolean get() = owner.coroutineContext.job.isActive
+
+    init {
+        require(callbackDeadline.isPositive() && callbackDeadline.isFinite())
+    }
+
+    override fun attachProjectionSink(sink: OAuthAttemptProjectionSink) {
+        attachedSink = sink
+    }
 
     fun start(target: OAuthTarget): Flow<OAuthLoginEvent> = flow {
         val slot = attempts.reserve(target)
         val reservedAt = timeSource.markNow()
         val ready = CompletableDeferred<OAuthAuthorization>()
         val worker = owner.launch(start = CoroutineStart.LAZY) {
-            runAttempt(slot, ready, reservedAt.elapsedNow())
+            runAttempt(slot, ready, null, null, reservedAt.elapsedNow(), sink = null)
         }
         worker.invokeOnCompletion {
             ready.completeExceptionally(IllegalStateException("Authorization could not be prepared."))
@@ -93,12 +123,121 @@ internal class BackendOwnedOAuth(
         }
     }
 
+    override suspend fun start(target: OAuthTarget, sink: OAuthAttemptProjectionSink): OAuthAttemptStarted {
+        currentCoroutineContext().ensureActive()
+        if (!isActive) throw globalRejection(BusinessErrorCode.UNAVAILABLE, "OAuth backend is stopped.")
+        val reservedWallMs = clock.now().toEpochMilliseconds()
+        val reservedAt = timeSource.markNow()
+        val slot = try {
+            attempts.reserveWithRef(target, reservedWallMs + timing.prepareAndWait.inWholeMilliseconds)
+        } catch (rejected: OAuthReserveRejected) {
+            throw globalRejection(rejected.code, rejected.message ?: "OAuth target is busy.")
+        }
+        val ready = CompletableDeferred<OAuthAttemptStarted>()
+        val readyDelivered = java.util.concurrent.atomic.AtomicBoolean(false)
+        val worker = owner.launch(start = CoroutineStart.LAZY) {
+            runAttempt(slot, null, ready, readyDelivered, reservedAt.elapsedNow(), sink = sink)
+        }
+        worker.invokeOnCompletion { cause ->
+            if (!ready.isCompleted) {
+                val rejection = (cause as? OAuthPreparationRejection)
+                    ?: OAuthPreparationRejection(BusinessErrorCode.UNAVAILABLE, "Authorization could not be prepared.")
+                ready.completeExceptionally(rejection)
+            }
+        }
+        var attached = false
+        var started: OAuthAttemptStarted? = null
+        try {
+            attached = attempts.attachWorker(slot, worker)
+            if (!attached) {
+                throw globalRejection(BusinessErrorCode.UNAVAILABLE, "Authorization could not be prepared.")
+            }
+            worker.start()
+            started = ready.await()
+            return started
+        } catch (error: Throwable) {
+            if (started == null && !readyDelivered.get()) {
+                withContext(NonCancellable) {
+                    if (attempts.releasePending(slot) || !attached) worker.cancelAndJoin()
+                    if (worker.isCompleted) attempts.retire(slot)
+                }
+            }
+            when (error) {
+                is CancellationException -> throw error
+                is OAuthPreparationRejection -> throw globalRejection(error.code, error.message)
+                else -> throw error
+            }
+        }
+    }
+
+    override suspend fun releasePending(ref: AttemptRef, sink: OAuthAttemptProjectionSink) {
+        val released = attempts.releasePendingByRef(ref) ?: return
+        val settled = settleAndPublishTerminal(
+            slot = released,
+            outcome = OAuthAttemptOutcome.Released,
+            terminalState = OAuthAttemptState.Cancelled,
+            sink = sink,
+        )
+        released.worker?.cancel()
+        if (settled != null && !settled.second && owner.isActive) {
+            scheduleTerminalRetry(settled.first, sink)
+        }
+    }
+
+    override suspend fun cancel(ref: AttemptRef, sink: OAuthAttemptProjectionSink) {
+        val decision = attempts.requestCancelByRef(ref) ?: return
+        if (decision.confirmedUncommitted) {
+            val settled = settleAndPublishTerminal(
+                slot = decision.attempt,
+                outcome = OAuthAttemptOutcome.Cancelled,
+                terminalState = OAuthAttemptState.Cancelled,
+                sink = sink,
+            )
+            decision.attempt.worker?.cancel()
+            if (settled != null && !settled.second && owner.isActive) {
+                scheduleTerminalRetry(settled.first, sink)
+            }
+        } else {
+            decision.attempt.worker?.cancel()
+        }
+    }
+
+    override fun lookupLocal(ref: AttemptRef): OAuthAttemptProjection? {
+        val entry = terminalHandoffs[ref] ?: return null
+        val nowMs = clock.now().toEpochMilliseconds()
+        if (nowMs > entry.terminalDeadlineMs) {
+            terminalHandoffs.remove(ref, entry)
+            return null
+        }
+        return entry.projection
+    }
+
+    override fun isOwnerAndAttemptActive(ref: AttemptRef): Boolean = isActive && attempts.isRefActive(ref)
+
+    suspend fun isTargetBusy(target: OAuthTarget): Boolean = attempts.isTargetBusy(target)
+
     suspend fun cancel(id: Long) {
         attempts.cancel(id)?.worker?.cancel()
     }
 
     suspend fun cancelTarget(target: OAuthTarget) {
-        attempts.cancelTarget(target).forEach { it.worker?.cancel() }
+        val sink = attachedSink
+        for (decision in attempts.requestCancelTarget(target)) {
+            if (decision.confirmedUncommitted && decision.attempt.ref != null) {
+                val settled = settleAndPublishTerminal(
+                    slot = decision.attempt,
+                    outcome = OAuthAttemptOutcome.Cancelled,
+                    terminalState = OAuthAttemptState.Cancelled,
+                    sink = sink,
+                )
+                decision.attempt.worker?.cancel()
+                if (settled != null && !settled.second && sink != null && owner.isActive) {
+                    scheduleTerminalRetry(settled.first, sink)
+                }
+            } else {
+                decision.attempt.worker?.cancel()
+            }
+        }
     }
 
     suspend fun closeAndJoin() = withContext(NonCancellable) {
@@ -109,42 +248,103 @@ internal class BackendOwnedOAuth(
 
     private suspend fun runAttempt(
         slot: BackendOAuthAttemptRegistry.Attempt,
-        ready: CompletableDeferred<OAuthAuthorization>,
+        legacyReady: CompletableDeferred<OAuthAuthorization>?,
+        refReady: CompletableDeferred<OAuthAttemptStarted>?,
+        readyDelivered: java.util.concurrent.atomic.AtomicBoolean?,
         elapsedBeforeStart: Duration,
+        sink: OAuthAttemptProjectionSink?,
     ) {
         var listener: OAuthLoopbackListener? = null
         var listenerClose: Deferred<Unit>? = null
         var innerId: Long? = null
+        var innerCleanedUp = false
         var watchdog: Job? = null
+        var exchangeJob: Deferred<Unit>? = null
+        var exchangeWatchdog: Job? = null
+        var trackedCode: String? = null
+        var processingPublishJob: Job? = null
+        var publishedWaiting = false
+        var exchangeSucceeded = false
+        var exchangeError: Throwable? = null
         try {
-            val remaining = callbackDeadline - elapsedBeforeStart
+            val waitBudget = if (slot.ref != null) timing.prepareAndWait else callbackDeadline
+            val remaining = waitBudget - elapsedBeforeStart
             if (!remaining.isPositive()) {
-                attempts.finish(slot, OAuthAttemptOutcome.TimedOut)
+                if (attempts.finish(slot, OAuthAttemptOutcome.TimedOut) && slot.ref != null) {
+                    val settled = settleAndPublishTerminal(slot, OAuthAttemptOutcome.TimedOut, OAuthAttemptState.Expired, sink)
+                    if (settled != null && !settled.second && owner.isActive) scheduleTerminalRetry(settled.first, sink)
+                }
                 return
             }
             val attemptJob = currentCoroutineContext().job
             watchdog = owner.launch(start = CoroutineStart.UNDISPATCHED) {
-                delay(remaining)
+                timing.awaitDeadline(OAuthDeadlineStage.PrepareAndWait, remaining)
                 if (attempts.finish(slot, OAuthAttemptOutcome.TimedOut)) {
+                    if (slot.ref != null) {
+                        val settled = settleAndPublishTerminal(slot, OAuthAttemptOutcome.TimedOut, OAuthAttemptState.Expired, sink)
+                        if (settled != null && !settled.second && owner.isActive) scheduleTerminalRetry(settled.first, sink)
+                    }
                     attemptJob.cancel(CancellationException("Authorization deadline elapsed."))
                 }
             }
             val callback = run {
-                val targetCandidates = candidates(slot.target)
+                val targetCandidates = try {
+                    candidates(slot.target)
+                } catch (failure: IllegalArgumentException) {
+                    throw OAuthPreparationRejection(BusinessErrorCode.INVALID_OAUTH_TARGET, "Invalid OAuth target.")
+                }
                 val opened = openTargetListener?.invoke(owner, slot.target, targetCandidates)
                     ?: openListener(owner, targetCandidates)
                 listener = opened
-                val prepared = begin(slot.target, opened.redirectUri) { innerId = it }
+                val prepared = try {
+                    begin(slot.target, opened.redirectUri) { innerId = it }
+                } catch (failure: IllegalArgumentException) {
+                    throw classifyPreparationArgumentFailure(failure)
+                }
                 check(innerId == prepared.id) { "OAuth preparation identity mismatch." }
-                val authorization = prepared.authorization.await()
+                val authorization = try {
+                    prepared.authorization.await()
+                } catch (failure: IllegalArgumentException) {
+                    throw classifyPreparationArgumentFailure(failure)
+                }
                 check(authorization.attemptId == prepared.id) { "OAuth preparation identity mismatch." }
-                val state = authorizationState(authorization.url, opened.redirectUri)
+                val state = try {
+                    authorizationState(authorization.url, opened.redirectUri)
+                } catch (failure: IllegalArgumentException) {
+                    throw OAuthPreparationRejection(BusinessErrorCode.INVALID_OAUTH_TARGET, "Invalid authorization binding.")
+                }
                 check(state == waitingState(prepared.id)) { "OAuth state binding mismatch." }
                 check(attempts.waiting(slot)) { "OAuth attempt is no longer pending." }
-                opened.armStateWithAdmission(state) {
-                    holdPendingDeadline(prepared.id) && attempts.accept(slot)
+                val activeSink = sink ?: attachedSink
+                if (slot.ref != null && activeSink != null) {
+                    val rev = attempts.nextRevision(slot)
+                    val waitProjection = OAuthAttemptProjection(
+                        ref = slot.ref,
+                        ownerEpoch = ownerEpoch,
+                        revision = rev,
+                        target = slot.target,
+                        state = OAuthAttemptState.WaitingForCallback,
+                        phaseDeadlineMs = slot.phaseDeadlineMs,
+                        terminalDeadlineMs = null,
+                    )
+                    if (!activeSink.publish(waitProjection)) {
+                        throw OAuthPreparationRejection(BusinessErrorCode.UNAVAILABLE, "OAuth handoff store is unavailable.")
+                    }
+                    publishedWaiting = true
                 }
-                ready.complete(OAuthAuthorization(slot.id, authorization.url))
+                withContext(NonCancellable) {
+                    opened.armStateWithAdmission(state) {
+                        val nowMs = clock.now().toEpochMilliseconds()
+                        val processingDeadlineMs =
+                            nowMs + (timing.exchangeAndPersist + timing.cleanupReserve).inWholeMilliseconds
+                        holdPendingDeadline(prepared.id) && attempts.accept(slot, processingDeadlineMs)
+                    }
+                    legacyReady?.complete(OAuthAuthorization(slot.id, authorization.url))
+                    if (slot.ref != null) {
+                        readyDelivered?.set(true)
+                        refReady?.complete(OAuthAttemptStarted(slot.ref, authorization.url))
+                    }
+                }
                 opened.awaitCallback()
             }
             watchdog.cancel()
@@ -152,24 +352,171 @@ internal class BackendOwnedOAuth(
                 listenerClose = owner.async(start = CoroutineStart.UNDISPATCHED) { opened.closeAndJoin() }
                 listener = null
             }
-            complete(requireNotNull(innerId), callback)
-            attempts.finish(slot, OAuthAttemptOutcome.Committed)
+
+            if (isProviderErrorCallback(callback)) {
+                runCatching { complete(requireNotNull(innerId), callback) }
+                if (slot.ref != null) {
+                    val settled = settleAndPublishTerminal(
+                        slot = slot,
+                        outcome = OAuthAttemptOutcome.Failed,
+                        terminalState = OAuthAttemptState.Failed(OAuthAttemptFailureReason.ProviderDenied),
+                        sink = sink,
+                    )
+                    if (settled != null && !settled.second && owner.isActive) scheduleTerminalRetry(settled.first, sink)
+                } else {
+                    attempts.finish(slot, OAuthAttemptOutcome.Failed)
+                }
+                return
+            }
+
+            val preSnap = attempts.snapshotState(slot)
+            if (preSnap.cancelRequested) {
+                if (slot.ref != null) {
+                    val settled = settleAndPublishTerminal(slot, OAuthAttemptOutcome.Cancelled, OAuthAttemptState.Cancelled, sink)
+                    if (settled != null && !settled.second && owner.isActive) scheduleTerminalRetry(settled.first, sink)
+                } else {
+                    attempts.finish(slot, OAuthAttemptOutcome.Cancelled)
+                }
+                return
+            }
+
+            trackedCode = extractCallbackCode(callback)?.also { persistenceTracker?.beginTracking(it) }
+
+            val activeSink = sink ?: attachedSink
+            if (slot.ref != null && activeSink != null) {
+                val rev = attempts.nextRevision(slot)
+                val processingProjection = OAuthAttemptProjection(
+                    ref = slot.ref,
+                    ownerEpoch = ownerEpoch,
+                    revision = rev,
+                    target = slot.target,
+                    state = OAuthAttemptState.Processing,
+                    phaseDeadlineMs = preSnap.phaseDeadlineMs,
+                    terminalDeadlineMs = null,
+                )
+                processingPublishJob = owner.launch { activeSink.publish(processingProjection) }
+            }
+
+            val id = requireNotNull(innerId)
+            val activeExchange = owner.async(start = CoroutineStart.UNDISPATCHED) {
+                try {
+                    complete(id, callback)
+                    exchangeSucceeded = true
+                } catch (failure: Throwable) {
+                    exchangeError = failure
+                    throw failure
+                }
+            }
+            exchangeJob = activeExchange
+
+            exchangeWatchdog = owner.launch(start = CoroutineStart.UNDISPATCHED) {
+                timing.awaitDeadline(OAuthDeadlineStage.ExchangeAndPersist, timing.exchangeAndPersist)
+                if (attempts.markProcessingTimedOut(slot)) {
+                    attemptJob.cancel(CancellationException("OAuth processing deadline elapsed."))
+                }
+            }
+
+            activeExchange.await()
+            exchangeWatchdog.cancel()
+            processingPublishJob?.cancel()
+
+            if (slot.ref != null) {
+                val settled = settleAndPublishTerminal(
+                    slot = slot,
+                    outcome = OAuthAttemptOutcome.Committed,
+                    terminalState = OAuthAttemptState.Committed,
+                    sink = sink,
+                )
+                if (settled != null && !settled.second && owner.isActive) scheduleTerminalRetry(settled.first, sink)
+            } else {
+                attempts.finish(slot, OAuthAttemptOutcome.Committed)
+            }
         } catch (cancelled: CancellationException) {
             withContext(NonCancellable) {
-                if (owner.coroutineContext.job.isActive) attempts.finish(slot, OAuthAttemptOutcome.Failed)
+                exchangeWatchdog?.cancel()
+                processingPublishJob?.cancel()
+                val currentExchange = exchangeJob
+                val snap = attempts.snapshotState(slot)
+                if (currentExchange != null && !currentExchange.isCompleted) {
+                    if (attempts.explicitlyCancelled(slot) && !innerCleanedUp) {
+                        innerCleanedUp = true
+                        innerId?.let { id -> owner.launch { runCatching { cancelInner(id) } } }
+                    }
+                    currentExchange.cancel(cancelled)
+                    if (slot.ref != null && owner.isActive) {
+                        awaitWithinCleanupReserve(currentExchange)
+                    }
+                }
+                if (slot.ref != null) {
+                    if (snap.terminalState == null) {
+                        val (outcome, terminalState) = resolveCancelledProcessingOutcome(
+                            exchangeStarted = currentExchange != null,
+                            exchangeCompleted = currentExchange?.isCompleted == true,
+                            exchangeSucceeded = exchangeSucceeded,
+                            exchangeError = exchangeError,
+                            snap = snap,
+                            persistenceStarted = trackedCode?.let { persistenceTracker?.hasPersistenceStarted(it) } == true,
+                            ownerActive = owner.coroutineContext.job.isActive,
+                        )
+                        if (terminalState != null) {
+                            val settled = settleAndPublishTerminal(slot, outcome, terminalState, sink)
+                            if (settled != null && !settled.second && owner.isActive) scheduleTerminalRetry(settled.first, sink)
+                        }
+                    }
+                } else if (owner.coroutineContext.job.isActive) {
+                    attempts.finish(slot, OAuthAttemptOutcome.Failed)
+                }
             }
             throw cancelled
-        } catch (_: Throwable) {
-            attempts.finish(slot, OAuthAttemptOutcome.Failed)
+        } catch (failure: Throwable) {
+            withContext(NonCancellable) {
+                exchangeWatchdog?.cancel()
+                processingPublishJob?.cancel()
+                val snap = attempts.snapshotState(slot)
+                if (slot.ref != null) {
+                    if (snap.terminalState == null) {
+                        val persistenceStarted = trackedCode?.let { persistenceTracker?.hasPersistenceStarted(it) } == true
+                        val (outcome, terminalState) = classifyExchangeFailure(
+                            failure = failure,
+                            snap = snap,
+                            publishedWaiting = publishedWaiting,
+                            persistenceStarted = persistenceStarted,
+                        )
+                        if (publishedWaiting || snap.phase != BackendOAuthAttemptRegistry.Phase.Preparing) {
+                            val settled = settleAndPublishTerminal(slot, outcome, terminalState, sink)
+                            if (settled != null && !settled.second && owner.isActive) scheduleTerminalRetry(settled.first, sink)
+                        } else {
+                            attempts.finish(slot, OAuthAttemptOutcome.Failed)
+                        }
+                    }
+                    if (refReady != null && !refReady.isCompleted) {
+                        val rejection = (failure as? OAuthPreparationRejection)
+                            ?: OAuthPreparationRejection(BusinessErrorCode.UNAVAILABLE, "Authorization could not be prepared.")
+                        refReady.completeExceptionally(rejection)
+                    }
+                } else {
+                    attempts.finish(slot, OAuthAttemptOutcome.Failed)
+                }
+            }
         } finally {
             watchdog?.cancel()
+            exchangeWatchdog?.cancel()
             withContext(NonCancellable) {
                 val explicit = attempts.explicitlyCancelled(slot)
-                innerId?.let { id ->
-                    try {
-                        if (explicit) cancelInner(id) else releaseInner(id)
-                    } catch (_: Throwable) { runCatching { reportCleanupFailure() } }
+                val currentExchange = exchangeJob
+                if (currentExchange != null && !currentExchange.isCompleted) {
+                    currentExchange.cancel()
                 }
+                if (!innerCleanedUp) {
+                    innerCleanedUp = true
+                    innerId?.let { id ->
+                        try {
+                            if (explicit) cancelInner(id) else releaseInner(id)
+                        } catch (_: Throwable) { runCatching { reportCleanupFailure() } }
+                    }
+                }
+                runCatching { currentExchange?.join() }
+                trackedCode?.let { persistenceTracker?.clear(it) }
                 try {
                     listener?.closeAndJoin()
                     listenerClose?.await()
@@ -178,7 +525,198 @@ internal class BackendOwnedOAuth(
             }
         }
     }
+
+    private suspend fun awaitWithinCleanupReserve(exchange: Deferred<Unit>) {
+        val timer = owner.launch(start = CoroutineStart.UNDISPATCHED) {
+            timing.awaitDeadline(OAuthDeadlineStage.CleanupReserve, timing.cleanupReserve)
+        }
+        try {
+            select {
+                exchange.onJoin {}
+                timer.onJoin {}
+            }
+        } finally {
+            timer.cancel()
+        }
+    }
+
+    private fun resolveCancelledProcessingOutcome(
+        exchangeStarted: Boolean,
+        exchangeCompleted: Boolean,
+        exchangeSucceeded: Boolean,
+        exchangeError: Throwable?,
+        snap: BackendOAuthAttemptRegistry.AttemptSnapshot,
+        persistenceStarted: Boolean,
+        ownerActive: Boolean,
+    ): Pair<OAuthAttemptOutcome, OAuthAttemptState.Terminal?> {
+        if (exchangeStarted && exchangeCompleted) {
+            if (exchangeSucceeded) {
+                return OAuthAttemptOutcome.Committed to OAuthAttemptState.Committed
+            }
+            if (snap.timedOutInProcessing) {
+                return OAuthAttemptOutcome.Failed to OAuthAttemptState.OutcomeUnknown
+            }
+            if (snap.cancelRequested) {
+                val exFailure = exchangeError
+                return if (persistenceStarted && exFailure is CancellationException) {
+                    OAuthAttemptOutcome.Cancelled to OAuthAttemptState.OutcomeUnknown
+                } else if (persistenceStarted && exFailure != null && isPreWritePersistenceRejection(exFailure)) {
+                    OAuthAttemptOutcome.Cancelled to OAuthAttemptState.Cancelled
+                } else if (!persistenceStarted) {
+                    OAuthAttemptOutcome.Cancelled to OAuthAttemptState.Cancelled
+                } else {
+                    OAuthAttemptOutcome.Cancelled to OAuthAttemptState.OutcomeUnknown
+                }
+            }
+            if (!ownerActive) {
+                return OAuthAttemptOutcome.BackendStopped to null
+            }
+            return OAuthAttemptOutcome.Failed to OAuthAttemptState.OutcomeUnknown
+        }
+        if (snap.timedOutInProcessing) {
+            return OAuthAttemptOutcome.Failed to OAuthAttemptState.OutcomeUnknown
+        }
+        if (!ownerActive) {
+            return OAuthAttemptOutcome.BackendStopped to null
+        }
+        if (!exchangeStarted && snap.cancelRequested) {
+            // Cancelled after admission before complete() was ever invoked.
+            return OAuthAttemptOutcome.Cancelled to OAuthAttemptState.Cancelled
+        }
+        return OAuthAttemptOutcome.Failed to OAuthAttemptState.OutcomeUnknown
+    }
+
+    private fun classifyExchangeFailure(
+        failure: Throwable,
+        snap: BackendOAuthAttemptRegistry.AttemptSnapshot,
+        publishedWaiting: Boolean,
+        persistenceStarted: Boolean,
+    ): Pair<OAuthAttemptOutcome, OAuthAttemptState.Terminal> {
+        if (snap.cancelRequested && (!persistenceStarted || isPreWritePersistenceRejection(failure))) {
+            return OAuthAttemptOutcome.Cancelled to OAuthAttemptState.Cancelled
+        }
+        if (!publishedWaiting && snap.phase == BackendOAuthAttemptRegistry.Phase.Preparing) {
+            return OAuthAttemptOutcome.Failed to OAuthAttemptState.Failed(OAuthAttemptFailureReason.PreparationFailed)
+        }
+        return if (persistenceStarted) {
+            OAuthAttemptOutcome.Failed to OAuthAttemptState.Failed(OAuthAttemptFailureReason.PersistenceFailed)
+        } else {
+            OAuthAttemptOutcome.Failed to OAuthAttemptState.Failed(OAuthAttemptFailureReason.ExchangeFailed)
+        }
+    }
+
+    private suspend fun settleAndPublishTerminal(
+        slot: BackendOAuthAttemptRegistry.Attempt,
+        outcome: OAuthAttemptOutcome,
+        terminalState: OAuthAttemptState.Terminal,
+        sink: OAuthAttemptProjectionSink?,
+    ): Pair<OAuthAttemptProjection, Boolean>? {
+        val ref = slot.ref ?: return null
+        val firstTerminalAtMs = clock.now().toEpochMilliseconds()
+        val revision = attempts.settleAttempt(slot, outcome, terminalState, firstTerminalAtMs) ?: return null
+        val terminalDeadlineMs = firstTerminalAtMs + timing.terminalRetention.inWholeMilliseconds
+        val projection = OAuthAttemptProjection(
+            ref = ref,
+            ownerEpoch = ownerEpoch,
+            revision = revision,
+            target = slot.target,
+            state = terminalState,
+            phaseDeadlineMs = slot.phaseDeadlineMs,
+            terminalDeadlineMs = terminalDeadlineMs,
+        )
+        recordTerminalHandoff(projection, published = false, terminalDeadlineMs = terminalDeadlineMs)
+        val activeSink = sink ?: attachedSink
+        val published = if (activeSink != null) {
+            runCatching { activeSink.publish(projection) }.getOrDefault(false)
+        } else {
+            false
+        }
+        if (published) {
+            markTerminalPublished(ref)
+        }
+        return projection to published
+    }
+
+    private fun recordTerminalHandoff(
+        projection: OAuthAttemptProjection,
+        published: Boolean,
+        terminalDeadlineMs: Long,
+    ) {
+        val nowMs = clock.now().toEpochMilliseconds()
+        val maxEntries = (capacity * 4).coerceAtLeast(512)
+        if (terminalHandoffs.size >= maxEntries) {
+            terminalHandoffs.entries.removeIf { nowMs > it.value.terminalDeadlineMs }
+            if (terminalHandoffs.size >= maxEntries) {
+                terminalHandoffs.entries.minByOrNull { it.value.terminalDeadlineMs }?.key?.let {
+                    terminalHandoffs.remove(it)
+                }
+            }
+        }
+        terminalHandoffs.putIfAbsent(
+            projection.ref,
+            TerminalHandoffEntry(projection, published, terminalDeadlineMs),
+        )
+    }
+
+    private fun markTerminalPublished(ref: AttemptRef) {
+        terminalHandoffs.computeIfPresent(ref) { _, existing ->
+            existing.copy(published = true)
+        }
+    }
+
+    private fun scheduleTerminalRetry(projection: OAuthAttemptProjection, explicitSink: OAuthAttemptProjectionSink?) {
+        val deadlineMs = projection.terminalDeadlineMs ?: return
+        owner.launch {
+            var backoffMs = 200L
+            while (owner.isActive) {
+                val nowMs = clock.now().toEpochMilliseconds()
+                if (nowMs >= deadlineMs) break
+                val entry = terminalHandoffs[projection.ref]
+                if (entry == null || entry.published) break
+                delay(backoffMs.coerceAtMost((deadlineMs - nowMs).coerceAtLeast(1L)))
+                val sink = explicitSink ?: attachedSink ?: break
+                val published = runCatching { sink.publish(projection) }.getOrDefault(false)
+                if (published) {
+                    markTerminalPublished(projection.ref)
+                    break
+                }
+                backoffMs = (backoffMs * 2).coerceAtMost(5_000L)
+            }
+        }
+    }
+
+    private data class TerminalHandoffEntry(
+        val projection: OAuthAttemptProjection,
+        val published: Boolean,
+        val terminalDeadlineMs: Long,
+    )
 }
+
+private class OAuthPreparationRejection(
+    val code: BusinessErrorCode,
+    override val message: String,
+) : IllegalStateException(message)
+
+private fun classifyPreparationArgumentFailure(failure: IllegalArgumentException): OAuthPreparationRejection {
+    val msg = failure.message.orEmpty()
+    return if ("already authorizing" in msg) {
+        OAuthPreparationRejection(BusinessErrorCode.OAUTH_BUSY, "This target is already authorizing.")
+    } else {
+        OAuthPreparationRejection(BusinessErrorCode.INVALID_OAUTH_TARGET, "Invalid OAuth target.")
+    }
+}
+
+private fun isPreWritePersistenceRejection(failure: Throwable): Boolean =
+    failure is IllegalStateException && (
+        failure.message == "The credential login is no longer current." ||
+            failure.message?.contains("changed during authorization") == true
+        )
+
+private fun isProviderErrorCallback(rawCallbackUrl: String): Boolean =
+    runCatching { Url(rawCallbackUrl).parameters.getAll("error") != null }.getOrDefault(false)
+
+private fun extractCallbackCode(rawCallbackUrl: String): String? =
+    runCatching { Url(rawCallbackUrl).parameters.getAll("code")?.singleOrNull() }.getOrNull()
 
 private fun authorizationState(raw: String, redirectUri: String): String {
     require(raw.length <= 16_384 && raw.encodeToByteArray().size <= 16_384) {

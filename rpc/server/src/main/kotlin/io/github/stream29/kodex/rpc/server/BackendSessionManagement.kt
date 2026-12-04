@@ -2,6 +2,7 @@ package io.github.stream29.kodex.rpc.server
 
 import io.github.stream29.kodex.agentsession.contract.AgentForkCacheNonceMismatch
 import io.github.stream29.kodex.agentsession.contract.AgentForkCopy
+import io.github.stream29.kodex.agentsession.contract.AgentForkRejected
 import io.github.stream29.kodex.agentsession.contract.AgentForkSourceChanged
 import io.github.stream29.kodex.agentsession.contract.KodexAgentSession
 import io.github.stream29.kodex.agentsession.contract.KodexSessionRepository
@@ -11,6 +12,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettin
 import io.github.stream29.kodex.agentstorage.contract.ext.initialize
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAtOrNull
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionCatalogEntry
+import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.cli.sessiontitle.SessionTitleGenerator
 import io.github.stream29.kodex.cli.sessiontitle.attachSessionTitleGeneration
 import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
@@ -75,8 +77,12 @@ internal class BackendSessionManagement(
     ): AgentId = inBackend {
         commands.withLock {
             val normalizedEnvId = environmentId.trim()
-            require(normalizedEnvId.isNotEmpty()) { "Select an online kodex daemon before creating a session." }
-            val resolvedCwd = requireValidatedDirectory(normalizedEnvId, cwd) { query ->
+            if (normalizedEnvId.isEmpty()) throw globalRejection(
+                BusinessErrorCode.INVALID_ENVIRONMENT_OR_DIRECTORY, "Select an online kodex daemon before creating a session.",
+            )
+            val resolvedCwd = requireValidatedDirectory(normalizedEnvId, cwd, invalid = {
+                globalRejection(BusinessErrorCode.INVALID_ENVIRONMENT_OR_DIRECTORY, it)
+            }) { query ->
                 validateEnvironmentDirectory(normalizedEnvId, query)
             }
             val defaults = newSessionDefaults()
@@ -213,7 +219,7 @@ internal class BackendSessionManagement(
                 if (source == null) {
                     capture()
                 } else {
-                    require(source.runtime.runningTurn.value == null) { "Cannot fork a running Agent." }
+                    if (source.runtime.runningTurn.value != null) throw AgentForkRejected.Running()
                     source.runtime.modify {
                         if (nonce != null && source.storage.cacheNonce.value != nonce) throw CacheNonceMismatch()
                         capture()
@@ -240,6 +246,14 @@ internal class BackendSessionManagement(
                 throw AgentNotActive()
             } catch (_: AgentForkCacheNonceMismatch) {
                 throw CacheNonceMismatch()
+            } catch (failure: AgentForkRejected) {
+                val code = when (failure) {
+                    is AgentForkRejected.Running -> BusinessErrorCode.TURN_BUSY
+                    is AgentForkRejected.Boundary -> BusinessErrorCode.INVALID_HISTORY_BOUNDARY
+                    is AgentForkRejected.Uninitialized -> if (boundary == null) BusinessErrorCode.FORK_NOT_ALLOWED
+                        else BusinessErrorCode.INVALID_HISTORY_BOUNDARY
+                }
+                throw globalRejection(code, checkNotNull(failure.message))
             } catch (failure: Throwable) {
                 copy?.let { (targetRootAgentId, _) ->
                     withContext(NonCancellable) {
