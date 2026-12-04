@@ -120,6 +120,18 @@ sourceSets {
     }
 }
 
+private class CleanPackagedStaticWebAction(
+    private val targetDir: Provider<Directory>,
+) : Action<Task> {
+    override fun execute(task: Task) {
+        targetDir.get().asFile.deleteRecursively()
+    }
+}
+
+tasks.named<ProcessResources>("processResources") {
+    doFirst(CleanPackagedStaticWebAction(layout.buildDirectory.dir("resources/main/static/web")))
+}
+
 dependencies {
     api(project(":env-control-protocol"))
     api(project(":rpc-server"))

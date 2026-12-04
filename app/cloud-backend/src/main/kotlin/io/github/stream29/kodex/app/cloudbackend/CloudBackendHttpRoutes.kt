@@ -236,8 +236,9 @@ internal fun Routing.installCloudStaticWebRoutes(config: CloudBackendServerConfi
         val rootDir = File(config.staticDir)
         require(rootDir.isDirectory) { "Static web directory does not exist: ${config.staticDir}" }
         staticFiles("/", rootDir) {
-            default("index.html")
+            enableAutoHeadResponse()
             preCompressed(CompressedFileType.BROTLI, CompressedFileType.GZIP)
+            lastModified { null }
             contentType { file ->
                 val baseName = file.name.removeSuffix(".br").removeSuffix(".gz")
                 if (baseName.endsWith(".wasm", ignoreCase = true)) ApplicationWasm else null
@@ -245,8 +246,9 @@ internal fun Routing.installCloudStaticWebRoutes(config: CloudBackendServerConfi
         }
     } else {
         staticResources("/", "static/web") {
-            default("index.html")
+            enableAutoHeadResponse()
             preCompressed(CompressedFileType.BROTLI, CompressedFileType.GZIP)
+            lastModified { null }
             contentType { url ->
                 val basePath = url.path.removeSuffix(".br").removeSuffix(".gz")
                 if (basePath.endsWith(".wasm", ignoreCase = true)) ApplicationWasm else null

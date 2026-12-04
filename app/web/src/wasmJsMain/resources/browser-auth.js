@@ -168,7 +168,12 @@ function openApp(status) {
         waiter.resolve(null);
         return;
     }
-    appLoad ??= import(new URL(app.dataset.module, base).href).catch(() => {
+    appLoad ??= import(new URL(app.dataset.module, base).href).then(async (module) => {
+        const entry = module?.["app-web"] ?? module?.default ?? globalThis["app-web"];
+        if (entry && typeof entry.then === "function") await entry;
+    }).catch(() => {
+        app.hidden = true;
+        app.replaceChildren();
         renderGate(null, "Could not start Kodex Web.", () => location.reload(), "Reload page");
     });
 }

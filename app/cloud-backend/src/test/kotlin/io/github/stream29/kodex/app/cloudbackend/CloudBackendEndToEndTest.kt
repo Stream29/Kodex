@@ -42,6 +42,7 @@ import io.ktor.client.HttpClient
 import io.ktor.client.engine.cio.CIO
 import io.ktor.client.plugins.websocket.WebSockets
 import io.ktor.client.request.get
+import io.ktor.client.request.head
 import io.ktor.client.request.header
 import io.ktor.client.request.post
 import io.ktor.client.request.setBody
@@ -197,6 +198,7 @@ val cloudBackendEndToEndTest by testSuite(compartment = { TestCompartment.RealTi
                                         // 2. Embedded pre-compressed Wasm hosting + ETag + 304 + br/gzip + application/wasm
                                         val indexResp = client.get("$baseHttps/")
                                         assertEquals(HttpStatusCode.OK, indexResp.status)
+                                        assertNull(indexResp.headers[HttpHeaders.LastModified])
                                         val etag = indexResp.headers[HttpHeaders.ETag]
                                         assertNotNull(etag, "Expected ETag header on GET /")
                                         assertTrue(indexResp.bodyAsText().contains("kodex-web.js"))
@@ -205,6 +207,33 @@ val cloudBackendEndToEndTest by testSuite(compartment = { TestCompartment.RealTi
                                             header(HttpHeaders.IfNoneMatch, etag)
                                         }
                                         assertEquals(HttpStatusCode.NotModified, notModified.status)
+
+                                        val jsHead = client.head("$baseHttps/kodex-web.js") {
+                                            header(HttpHeaders.AcceptEncoding, "br")
+                                        }
+                                        assertEquals(HttpStatusCode.OK, jsHead.status)
+                                        assertNull(jsHead.headers[HttpHeaders.LastModified])
+                                        val jsEtag = assertNotNull(jsHead.headers[HttpHeaders.ETag])
+
+                                        // Stale ETag + synthetic JAR epoch If-Modified-Since must serve 200, never 304.
+                                        val staleReload = client.get("$baseHttps/kodex-web.js?v=0.10.1") {
+                                            header(HttpHeaders.AcceptEncoding, "br")
+                                            header(HttpHeaders.IfNoneMatch, "\"stale-etag\"")
+                                            header(HttpHeaders.IfModifiedSince, "Thu, 31 Jan 1980 16:00:00 GMT")
+                                        }
+                                        assertEquals(HttpStatusCode.OK, staleReload.status)
+                                        assertEquals(jsEtag, staleReload.headers[HttpHeaders.ETag])
+
+                                        val jsNotModified = client.get("$baseHttps/kodex-web.js?v=0.10.1") {
+                                            header(HttpHeaders.AcceptEncoding, "br")
+                                            header(HttpHeaders.IfNoneMatch, jsEtag)
+                                            header(HttpHeaders.IfModifiedSince, "Thu, 31 Jan 1980 16:00:00 GMT")
+                                        }
+                                        assertEquals(HttpStatusCode.NotModified, jsNotModified.status)
+
+                                        // Missing hashed Wasm assets must return 404, never SPA text/html fallback.
+                                        val missingWasm = client.get("$baseHttps/0f9f792f1e04f50557d7.wasm")
+                                        assertEquals(HttpStatusCode.NotFound, missingWasm.status)
 
                                         val jsBr = client.get("$baseHttps/kodex-web.js") {
                                             header(HttpHeaders.AcceptEncoding, "br")

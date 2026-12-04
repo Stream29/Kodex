@@ -27,6 +27,7 @@ import java.util.concurrent.ConcurrentHashMap
 import io.ktor.serialization.kotlinx.json.json
 import io.ktor.server.application.Application
 import io.ktor.server.application.ApplicationCall
+import io.ktor.server.application.createApplicationPlugin
 import io.ktor.server.application.createRouteScopedPlugin
 import io.ktor.server.application.install
 import io.ktor.server.application.isHandled
@@ -369,8 +370,19 @@ internal fun Application.installCloudSecurityAndAuthPlugins(
     }
 }
 
+private val StripStaticLastModifiedPlugin = createApplicationPlugin("StripStaticLastModified") {
+    onCallRespond { call, subject ->
+        if (isStaticWebPath(call.request.path()) && subject is OutgoingContent) {
+            if (subject.versions.any { it is LastModifiedVersion }) {
+                subject.versions = subject.versions.filterNot { it is LastModifiedVersion }
+            }
+        }
+    }
+}
+
 internal fun Application.installCloudStaticAssetCaching() {
     val digestCache = ConcurrentHashMap<String, String>()
+    install(StripStaticLastModifiedPlugin)
     install(ConditionalHeaders) {
         version { call, content ->
             val path = call.request.path()

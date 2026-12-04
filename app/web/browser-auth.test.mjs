@@ -18,7 +18,7 @@ before(async () => {
 });
 after(async () => browser?.close());
 
-async function fixture(t, { setup = false, hostMarker, passkeys = false } = {}) {
+async function fixture(t, { setup = false, hostMarker, passkeys = false, appScript } = {}) {
     const calls = [];
     let origin;
     let revoked = false;
@@ -45,7 +45,7 @@ async function fixture(t, { setup = false, hostMarker, passkeys = false } = {}) 
                 appRequests++;
                 // Replace only the app bundle. The packaged HTML, CSS and auth module are real.
                 return response.writeHead(200, { "Content-Type": "text/javascript" }).end(
-                    "globalThis.testAppMounts = (globalThis.testAppMounts ?? 0) + 1;",
+                    appScript ?? "globalThis.testAppMounts = (globalThis.testAppMounts ?? 0) + 1;",
                 );
             }
             if (path === "" || path === "browser-auth.js" || path === "browser-auth.css") {
@@ -274,4 +274,16 @@ test("conditional mediation is canceled by explicit passkey login; real WebAuthn
     assert.equal(await page.evaluate(() => globalThis.conditionalAborted), true);
     assert.equal(site.calls.filter(([route]) => route === "passkey/login/verify").length, 1);
     assert.equal(site.appRequests, 1);
+});
+
+test("async app-web startup rejection surfaces recovery gate instead of blank screen", async (t) => {
+    const site = await fixture(t, {
+        appScript: "globalThis['app-web'] = Promise.reject(new TypeError('Failed Wasm compile'));",
+    });
+    const { page } = site;
+    await page.goto(site.url);
+    await fillPassword(page);
+    await page.getByText("Could not start Kodex Web.", { exact: true }).waitFor();
+    await page.getByRole("button", { name: "Reload page" }).waitFor();
+    assert.equal(await page.locator("#kodex-app").isVisible(), false);
 });
