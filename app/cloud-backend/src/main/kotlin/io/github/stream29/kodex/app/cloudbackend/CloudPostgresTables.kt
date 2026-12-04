@@ -16,6 +16,7 @@ internal object CloudBackendMetadataTable : Table("cloud_backend_metadata") {
 internal object CloudEnvironmentsTable : Table("cloud_environments") {
     val environmentId = text("environment_id")
     val displayName = text("display_name")
+    val customDisplayName = text("custom_display_name").nullable()
     val osPlatform = text("os_platform")
     val hostname = text("hostname")
     val capabilitiesJson = text("capabilities_json")

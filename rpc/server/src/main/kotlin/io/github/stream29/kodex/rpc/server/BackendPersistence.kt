@@ -88,6 +88,8 @@ public interface BackendPersistence {
 
     public suspend fun revokeEnvironment(environmentId: EnvironmentId): Boolean = false
 
+    public suspend fun renameEnvironment(environmentId: EnvironmentId, displayName: String): EnvironmentDescriptor? = null
+
     public suspend fun readAgentFrontier(agentId: AgentId): StorageFrontier? = null
     public suspend fun validateEnvironmentDirectory(
         environmentId: String,

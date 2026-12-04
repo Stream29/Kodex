@@ -175,6 +175,11 @@ public class CloudEnvironmentRuntimeBridge(
         return hub.revokeEnvironment(environmentId)
     }
 
+    public suspend fun renameEnvironment(environmentId: EnvironmentId, displayName: String): EnvironmentDescriptor? {
+        val hub = hubState.value ?: return null
+        return hub.renameEnvironment(environmentId, displayName)
+    }
+
     public fun wrapDependencies(base: KodexAgentDependencies): KodexAgentDependencies = KodexAgentDependencies(
         client = base.client,
         modelCatalog = base.modelCatalog,

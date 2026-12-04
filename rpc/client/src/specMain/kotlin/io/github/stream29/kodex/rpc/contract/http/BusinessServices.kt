@@ -93,6 +93,7 @@ public interface GlobalBusiness {
     public suspend fun getEnvironments(): List<EnvironmentDescriptor>
     public fun getEnvironmentsFlow(): Flow<List<EnvironmentDescriptor>>
     public suspend fun revokeEnvironment(environmentId: EnvironmentId): Boolean
+    public suspend fun renameEnvironment(environmentId: EnvironmentId, displayName: String): EnvironmentDescriptor
     public suspend fun getSessionEnvironmentId(rootAgentId: AgentId): String
     public fun getSessionGroupsNonceFlow(): Flow<Long>
     public suspend fun listSessionGroups(): List<SessionGroupSummary>

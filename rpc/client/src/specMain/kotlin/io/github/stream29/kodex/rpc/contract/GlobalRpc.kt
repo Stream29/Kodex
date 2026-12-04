@@ -316,6 +316,11 @@ public interface GlobalRpc {
     public suspend fun revokeEnvironment(environmentId: EnvironmentId): Boolean
 
     /**
+     * Renames registered daemon environment [environmentId] to [displayName].
+     */
+    public suspend fun renameEnvironment(environmentId: EnvironmentId, displayName: String): EnvironmentDescriptor
+
+    /**
      * Returns the bound daemon ID for [rootAgentId], including when passed a child Agent ID.
      * Throws `SessionNotFound` if no session binding exists.
      */

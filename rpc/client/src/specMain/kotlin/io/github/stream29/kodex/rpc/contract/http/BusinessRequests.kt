@@ -41,6 +41,7 @@ public object BusinessRequests {
     @Serializable public data class McpServer(public val serverName: String)
     @Serializable public data class McpEnabled(public val serverName: String, public val enabled: Boolean)
     @Serializable public data class RevokeEnvironment(public val environmentId: EnvironmentId)
+    @Serializable public data class RenameEnvironment(public val environmentId: EnvironmentId, public val displayName: String)
     @Serializable public data class SessionGroup(public val cwd: String?, public val environmentId: String = "")
     @Serializable public data class SessionGroupQuery(
         public val cwd: String?,

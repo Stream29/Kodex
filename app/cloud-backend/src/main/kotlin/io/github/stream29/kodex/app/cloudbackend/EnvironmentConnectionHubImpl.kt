@@ -205,6 +205,19 @@ public class EnvironmentConnectionHub(
         }
     }
 
+    public suspend fun renameEnvironment(environmentId: EnvironmentId, displayName: String): EnvironmentDescriptor? {
+        val trimmed = displayName.trim()
+        require(trimmed.isNotEmpty()) { "Environment displayName must not be blank." }
+        require(trimmed.length <= 128) { "Environment displayName exceeds maximum length of 128: ${trimmed.length}" }
+        return admissionLockFor(environmentId).withLock {
+            val updated = withContext(tokenStore.ioDispatcher) {
+                tokenStore.renameEnvironment(environmentId, trimmed)
+            } ?: return@withLock null
+            withContext(tokenStore.ioDispatcher) { refreshEnvironments() }
+                .firstOrNull { it.environmentId == updated.environmentId }
+        }
+    }
+
     /**
      * Bounded periodic PG re-verification for active daemon connections: detaches any live socket
      * whose environment or daemon token was revoked out-of-band (e.g. via admin CLI `env revoke`

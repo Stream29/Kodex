@@ -78,6 +78,7 @@ internal fun CloudBusinessRoutes.registerGlobalDomains(globalOwner: GlobalRpc) {
     unary(G.getEnvironments) { _, _ -> legacy.global.getEnvironments() }
     stream(G.getEnvironmentsFlow) { _, _ -> legacy.global.getEnvironmentsFlow() }
     unary(G.revokeEnvironment) { _, b -> legacy.global.revokeEnvironment(b.environmentId) }
+    unary(G.renameEnvironment) { _, b -> globalOutcome { legacy.global.renameEnvironment(b.environmentId, b.displayName) } }
     unary(G.getSessionEnvironmentId) { p, _ -> globalOutcome { legacy.global.getSessionEnvironmentId(p.agentId) } }
     unary(G.isRootAgent) { p, _ -> legacy.global.isRootAgent(p.agentId) }
     unary(G.createSession) { _, b -> globalOutcome { legacy.global.createSession(b.cwd, b.environmentId) } }

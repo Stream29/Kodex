@@ -288,6 +288,22 @@ internal class InMemoryBackendPersistence(
         return changed
     }
 
+    override suspend fun renameEnvironment(environmentId: EnvironmentId, displayName: String): EnvironmentDescriptor? {
+        ensureAdmission()
+        val trimmed = displayName.trim()
+        var updated: EnvironmentDescriptor? = null
+        remoteEnvironments.update { current ->
+            current.map { desc ->
+                if (desc.environmentId == environmentId && desc.status != EnvironmentStatus.Revoked) {
+                    desc.copy(displayName = trimmed).also { updated = it }
+                } else {
+                    desc
+                }
+            }
+        }
+        return updated
+    }
+
     override suspend fun validateEnvironmentDirectory(
         environmentId: String,
         query: DirectoryQuery,

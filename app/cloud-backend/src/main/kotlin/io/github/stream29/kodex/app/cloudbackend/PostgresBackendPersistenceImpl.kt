@@ -198,6 +198,11 @@ internal class PostgresBackendPersistence(
         return environmentBridge.revokeEnvironment(environmentId)
     }
 
+    override suspend fun renameEnvironment(environmentId: EnvironmentId, displayName: String): EnvironmentDescriptor? {
+        ensureAdmission()
+        return environmentBridge.renameEnvironment(environmentId, displayName)
+    }
+
     override suspend fun readAgentFrontier(agentId: AgentId): StorageFrontier? {
         ensureAdmission()
         return readCloudAgentFrontier(database, dispatcher, agentId)

@@ -65,6 +65,9 @@ public fun ensureCloudAuthSchema(database: PostgresDatabase) {
     val tableList = CloudAuthTables.joinToString(", ") { "$schemaIdent.${quotePgIdentifier(it.tableName)}" }
 
     database.transaction {
+        if (CloudEnvironmentsTable.exists()) {
+            exec("ALTER TABLE cloud_environments ADD COLUMN IF NOT EXISTS custom_display_name TEXT")
+        }
         if (CloudDeviceTokensTable.exists()) {
             exec("ALTER TABLE cloud_device_tokens ADD COLUMN IF NOT EXISTS role TEXT NOT NULL DEFAULT 'FrontendClient'")
             exec("ALTER TABLE cloud_device_tokens ADD COLUMN IF NOT EXISTS bound_environment_id TEXT")
@@ -409,6 +412,7 @@ public class PostgresDeviceTokenStore(
             ) {
                 it[CloudEnvironmentsTable.environmentId] = environmentId.value
                 it[CloudEnvironmentsTable.displayName] = trimmedName
+                it[CloudEnvironmentsTable.customDisplayName] = null
                 it[CloudEnvironmentsTable.osPlatform] = osPlatform.name
                 it[CloudEnvironmentsTable.hostname] = trimmedHost
                 it[CloudEnvironmentsTable.capabilitiesJson] = capabilitiesJson
@@ -418,6 +422,25 @@ public class PostgresDeviceTokenStore(
             }.single().let(::rowToRawPersistedEnvironment)
         }
         return decodePersistedEnvironment(rawRow)
+    }
+
+    public fun renameEnvironment(
+        environmentId: EnvironmentId,
+        displayName: String,
+    ): PersistedEnvironmentRecord? {
+        val trimmedName = displayName.trim()
+        require(trimmedName.isNotEmpty()) { "Environment displayName must not be blank." }
+        require(trimmedName.length <= 128) { "Environment displayName exceeds maximum length of 128: ${trimmedName.length}" }
+        val updated = database.transaction {
+            CloudEnvironmentsTable.update({
+                (CloudEnvironmentsTable.environmentId eq environmentId.value) and
+                    CloudEnvironmentsTable.revokedAt.isNull()
+            }) {
+                it[customDisplayName] = trimmedName
+            }
+        }
+        if (updated == 0) return null
+        return getEnvironment(environmentId)
     }
 
     public fun updateEnvironmentHeartbeat(
@@ -676,7 +699,8 @@ private data class RawPersistedEnvironmentRow(
 
 private fun rowToRawPersistedEnvironment(row: ResultRow): RawPersistedEnvironmentRow = RawPersistedEnvironmentRow(
     environmentId = row[CloudEnvironmentsTable.environmentId],
-    displayName = row[CloudEnvironmentsTable.displayName],
+    displayName = row[CloudEnvironmentsTable.customDisplayName]?.trim()?.takeIf { it.isNotEmpty() }
+        ?: row[CloudEnvironmentsTable.displayName],
     osPlatform = row[CloudEnvironmentsTable.osPlatform],
     hostname = row[CloudEnvironmentsTable.hostname],
     capabilitiesJson = row[CloudEnvironmentsTable.capabilitiesJson],

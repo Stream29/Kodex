@@ -153,6 +153,7 @@ public val GlobalRpcAuthorizationMatrix: Map<String, RpcMethodPolicy> = mapOf(
     "getEnvironments" to RpcMethodPolicy.OperatorOnly,
     "getEnvironmentsFlow" to RpcMethodPolicy.OperatorOnly,
     "revokeEnvironment" to RpcMethodPolicy.OperatorOnly,
+    "renameEnvironment" to RpcMethodPolicy.OperatorOnly,
     "getSessionEnvironmentId" to RpcMethodPolicy.OperatorOnly,
     "getSessionGroupsNonceFlow" to RpcMethodPolicy.OperatorOnly,
     "listSessionGroups" to RpcMethodPolicy.OperatorOnly,
@@ -430,6 +431,11 @@ internal class AuthorizedGlobalRpc(
     override suspend fun revokeEnvironment(environmentId: EnvironmentId): Boolean {
         requireOperator("revokeEnvironment")
         return delegate.revokeEnvironment(environmentId)
+    }
+
+    override suspend fun renameEnvironment(environmentId: EnvironmentId, displayName: String): EnvironmentDescriptor {
+        requireOperator("renameEnvironment")
+        return delegate.renameEnvironment(environmentId, displayName)
     }
 
     override suspend fun getSessionEnvironmentId(rootAgentId: AgentId): String {

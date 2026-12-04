@@ -188,6 +188,21 @@ internal class BackendGlobalRpc(
         persistence.revokeEnvironment(environmentId)
     }
 
+    override suspend fun renameEnvironment(environmentId: EnvironmentId, displayName: String): EnvironmentDescriptor = inBackend {
+        val trimmed = displayName.trim()
+        if (trimmed.isEmpty() || trimmed.length > 128) {
+            throw globalRejection(
+                io.github.stream29.kodex.backend.http.BusinessErrorCode.INVALID_REQUEST,
+                "Environment displayName must be 1..128 characters.",
+            )
+        }
+        persistence.renameEnvironment(environmentId, trimmed)
+            ?: throw globalRejection(
+                io.github.stream29.kodex.backend.http.BusinessErrorCode.INVALID_ENVIRONMENT_OR_DIRECTORY,
+                "Environment '${environmentId.value}' does not exist or has been revoked.",
+            )
+    }
+
     override suspend fun getSessionEnvironmentId(rootAgentId: AgentId): String =
         sessions.getSessionEnvironmentId(rootAgentId)
 
