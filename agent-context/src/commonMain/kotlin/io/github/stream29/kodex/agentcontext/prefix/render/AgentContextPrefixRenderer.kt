@@ -7,6 +7,7 @@ import io.github.stream29.kodex.agentcontext.prefix.contract.AgentSessionMeta
 import io.github.stream29.kodex.agentcontext.prefix.skill.contract.AvailableSkill
 import io.github.stream29.kodex.agentcontext.promptdsl.PromptXmlBuilder
 import io.github.stream29.kodex.agentcontext.promptdsl.promptXml
+import io.github.stream29.kodex.env.workspace.qualifiedCwdOrNull
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.MessageRole
 import io.github.stream29.kodex.openai.RequestUserInputMode
@@ -18,6 +19,7 @@ import kotlinx.datetime.TimeZone
 import kotlinx.datetime.toLocalDateTime
 
 public actual fun AgentContextPrefix.render(): List<ResponseItem.HistoryItem> {
+    val namedCwd = qualifiedCwd?.let { qualifiedCwdOrNull(it.environmentName, it.path) }
     val developerSections = listOfNotNull(
         offlineContext?.render(),
         renderToolCliInstructions(requestUserInputMode),
@@ -25,9 +27,9 @@ public actual fun AgentContextPrefix.render(): List<ResponseItem.HistoryItem> {
     )
     val contextualUserSections = buildList {
         if (agentMd.isNotEmpty()) {
-            add(agentMd.render(cwd))
+            add(agentMd.render(namedCwd))
         }
-        add(renderEnvironmentContext())
+        add(renderEnvironmentContext(namedCwd))
     }
 
     return buildList {
@@ -52,15 +54,17 @@ public actual fun AgentContextPrefix.render(): List<ResponseItem.HistoryItem> {
 
 private fun RemoteContextScan.Offline.render(): String = promptXml {
     tag("degraded_context") {
-        tag("bound_environment_id") { text(boundEnvironmentId) }
         text("The bound kodex daemon is offline or disconnected. Its AGENTS.md and Skills were not loaded.")
-        tag("online_environment_ids") {
-            if (onlineEnvironmentIds.isEmpty()) text("(none)")
-            for (id in onlineEnvironmentIds) tag("environment_id") { text(id) }
+        tag("online_environment_names") {
+            if (onlineEnvironmentNames.isEmpty()) text("(none)")
+            for (name in onlineEnvironmentNames) tag("environment_name") { text(name) }
         }
         text(
-            "If you are the root Agent and an appropriate daemon is online, call set_cwd with its " +
-                "environment_id and an absolute directory on that daemon (or ~). Otherwise report the blocker.",
+            "Do not switch daemons just because the bound daemon is offline. " +
+                "A root Agent may use set_cwd to switch to an online daemon only if the user explicitly requests " +
+                "or approves that switch. Use {\"cwd\":\"<env_name>:<path>\"} (for example, {\"cwd\":\"spare:/repo\"}) " +
+                "with its exact name and an absolute directory on that daemon (or ~). " +
+                "Without approval, keep the current binding and report the blocker if work cannot continue.",
         )
     }
 }
@@ -88,7 +92,12 @@ internal fun List<AvailableSkill>.render(): String {
 internal fun renderToolCliInstructions(mode: RequestUserInputMode): String = buildString {
     appendLine("<tool_cli_instructions>")
     appendLine("## Kodex Tool Surface & CLI")
-    appendLine("Use the direct model tools advertised in this request. If `set_cwd` is available, use it to change the Agent's working directory.")
+    appendLine("Use the direct model tools advertised in this request.")
+    appendLine(
+        "Use `set_cwd` only when the user explicitly requests or approves changing the Agent's persistent working directory " +
+            "or daemon. A request to work in a directory or nested repository is not permission to change the persistent cwd. " +
+            "Use `exec_command` with `workdir`, or use explicit paths, without changing the Agent's cwd.",
+    )
     appendLine("Every `exec_command` subprocess automatically inherits `KODEX_AGENT_ID` and `KODEX_HOME`. Use the `kodex` CLI inside `exec_command` for extended capabilities:")
     appendLine("- `kodex tool list`: List all built-in CLI tools and enabled MCP server tools (`<command>\\t<summary>`). Filter with `grep` and run `<command> --help` to inspect options or MCP JSON schemas.")
     appendLine("- `kodex terminal (list | read | write | kill)`: Inspect output, write stdin (`--stdin` / `--eof`), or terminate background shell sessions. Instead of polling, call `await_event` with `{\"events\":[{\"type\":\"terminal_exited\",\"session_id\":123},{\"type\":\"timeout\",\"duration_ms\":300000}]}`, replacing 123 with the terminal ID.")
@@ -98,7 +107,7 @@ internal fun renderToolCliInstructions(mode: RequestUserInputMode): String = bui
             appendLine("- `kodex ask answer --agent ID ASK_ID --json JSON`: Pass through a user-provided answer; never invent one.")
         }
         RequestUserInputMode.NoQuestion -> {
-            appendLine("- User questions are disabled (`NoQuestion` mode): do NOT ask the user questions or invoke external question prompts; proceed autonomously using the best evidence available.")
+            appendLine("- User questions are disabled (`NoQuestion` mode): do NOT ask the user questions or invoke external question prompts; proceed autonomously within existing authorization.")
         }
     }
     appendLine("- `kodex schedule (create | list | delete)`: Manage persisted one-shot (`--delay-seconds` / `--at`) or recurring (`--cron`) schedules.")
@@ -123,12 +132,12 @@ private const val SkillsIntro: String =
 private const val AgentsMdOpeningMarker: String = "# AGENTS.md instructions"
 private const val ProjectDocSeparator: String = "\n\n--- project-doc ---\n\n"
 
-private fun AgentsMdInstructions.render(cwd: String): String {
+private fun AgentsMdInstructions.render(namedCwd: String?): String {
     val heading = buildString {
         append(AgentsMdOpeningMarker)
-        if (projectInstructions.isNotEmpty()) {
+        if (projectInstructions.isNotEmpty() && namedCwd != null) {
             append(" for ")
-            append(cwd)
+            append(namedCwd)
         }
     }
     val instructions = buildString {
@@ -140,7 +149,7 @@ private fun AgentsMdInstructions.render(cwd: String): String {
     }
 
     return promptXml(indented = false) {
-        rawText(heading)
+        text(heading)
         rawText("\n\n")
         tag("INSTRUCTIONS") {
             rawText("\n")
@@ -153,17 +162,14 @@ private fun AgentsMdInstructions.render(cwd: String): String {
 private fun AgentsMdInstructions.isNotEmpty(): Boolean =
     globalInstructions.isNotEmpty() || projectInstructions.isNotEmpty()
 
-private fun AgentContextPrefix.renderEnvironmentContext(): String = promptXml {
+private fun AgentContextPrefix.renderEnvironmentContext(namedCwd: String?): String = promptXml {
     tag("environment_context") {
-        render(cwd)
+        if (namedCwd != null) tag("cwd") { text(namedCwd) }
+        else text("Current cwd is unavailable: its registered environment name or directory is unavailable.")
         render(shell)
         render(TimeZone.currentSystemDefault())
         render(sessionMeta)
     }
-}
-
-private fun PromptXmlBuilder.render(cwd: String) {
-    tag("cwd") { text(cwd) }
 }
 
 private fun PromptXmlBuilder.render(shell: Shell) {

@@ -7,6 +7,9 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlin.time.Duration
 
+/** Empty map flow used by fake [AgentHistoryViewModel] implementations without an environment catalog. */
+public expect fun defaultHistoryEnvironmentNamesState(): StateFlow<Map<String, String>>
+
 /**
  * One immutable newest-first snapshot of the materialized history-item window.
  *
@@ -167,6 +170,10 @@ public interface AgentHistoryViewModel : AutoCloseable {
 
     /** Elapsed duration of the currently active turn, rendered by the composer. */
     public val activeTurnDuration: StateFlow<Duration?>
+
+    /** Registered environment display names keyed by environment ID for `set_cwd` history projection. */
+    public val environmentNames: StateFlow<Map<String, String>>
+        get() = defaultHistoryEnvironmentNamesState()
 
     /**
      * Portable intent, initially true. Genuine scrolling away sets false; genuine return to

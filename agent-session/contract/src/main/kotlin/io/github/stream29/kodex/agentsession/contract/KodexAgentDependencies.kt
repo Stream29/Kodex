@@ -32,6 +32,7 @@ public class KodexAgentDependencies(
     public val toolSetFactory: ((state: KodexAgentState, dependencies: KodexAgentDependencies, invocationId: String, environmentId: String) -> Pair<List<Tool>, UnifiedExecClient>?)? = null,
     public val remoteContextProvider: (suspend (agentId: AgentId, environmentId: String, cwd: String, sources: AgentContextSourceSettings) -> RemoteContextScan?)? = null,
     public val additionalToolSpecs: List<ToolSpec> = emptyList(),
+    public val registeredEnvironmentNames: () -> Map<String, String> = { emptyMap() },
 ) : AutoCloseable {
     /**
      * Stops higher-level consumers before closing the OpenAI client they use.

@@ -329,10 +329,11 @@ public class PostgresKodexSessionRepository internal constructor(
                 clock = dependencies.clock,
                 turnStore = turnStore,
                 additionalToolSpecs = dependencies.additionalToolSpecs,
+                registeredEnvironmentNames = dependencies.registeredEnvironmentNames,
                 remoteContextProvider = dependencies.remoteContextProvider?.let { provider ->
-                    { id, cwd, sources ->
-                        val environmentId = checkNotNull(getSessionEnvironmentId(id)) { "Missing environment binding for agent $id." }
-                        provider(id, environmentId, cwd, sources)
+                    { id, _, sources ->
+                        val workspace = storage.getWorkspace()
+                        provider(id, workspace.environmentId, workspace.cwd, sources)
                     }
                 },
             )

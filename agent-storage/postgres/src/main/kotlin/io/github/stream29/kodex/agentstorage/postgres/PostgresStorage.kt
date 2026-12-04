@@ -239,26 +239,10 @@ public class PostgresAgentStorage private constructor(
 
     /** Reads the durable routing binding, rather than capturing an environment at runtime open. */
     public suspend fun getWorkspace(): PostgresAgentWorkspace = read {
-        val row = AgentsTable
-            .innerJoin(SessionCatalogViewTable, { rootAgentId }, { rootAgentId })
-            .select(AgentsTable.parentAgentId, SessionCatalogViewTable.environmentId, SessionCatalogViewTable.cwd)
-            .where { AgentsTable.agentId eq sqlAgentId }
-            .single()
-        val cwd = if (row[AgentsTable.parentAgentId] == null) row[SessionCatalogViewTable.cwd] else latestSettings()?.cwd
-        PostgresAgentWorkspace(row[SessionCatalogViewTable.environmentId], checkNotNull(cwd) { "Agent has no cwd." })
+        checkNotNull(readAgentWorkspaceUnsafe(sqlAgentId)) { "Agent has no workspace." }
     }
 
-    private fun JdbcTransaction.latestSettings(): KodexAgentSettings? =
-        AgentCommitsTable
-            .select(AgentCommitsTable.payloadJson)
-            .where {
-                (AgentCommitsTable.agentId eq sqlAgentId) and
-                    (AgentCommitsTable.type eq AgentCommitType.SettingsSnapshot.wireName)
-            }
-            .orderBy(AgentCommitsTable.commitIndex to SortOrder.DESC)
-            .limit(1)
-            .singleOrNull()
-            ?.let { AgentCommitType.SettingsSnapshot.decodePayloadJson(it[AgentCommitsTable.payloadJson]) as KodexAgentSettings }
+    private fun JdbcTransaction.latestSettings(): KodexAgentSettings? = latestSettingsFor(sqlAgentId)
 
     /**
      * Compare the workspace used for daemon validation, and patch only cwd in the latest settings.
@@ -559,6 +543,36 @@ public class PostgresAgentStorage private constructor(
             )
         }.nonce
     }
+}
+
+private fun JdbcTransaction.readAgentWorkspaceUnsafe(sqlAgentId: Int): PostgresAgentWorkspace? {
+    val row = AgentsTable
+        .innerJoin(SessionCatalogViewTable, { rootAgentId }, { rootAgentId })
+        .select(AgentsTable.parentAgentId, SessionCatalogViewTable.environmentId, SessionCatalogViewTable.cwd)
+        .where { AgentsTable.agentId eq sqlAgentId }
+        .singleOrNull() ?: return null
+    val cwd = if (row[AgentsTable.parentAgentId] == null) row[SessionCatalogViewTable.cwd] else latestSettingsFor(sqlAgentId)?.cwd
+    return cwd?.let { PostgresAgentWorkspace(row[SessionCatalogViewTable.environmentId], it) }
+}
+
+private fun JdbcTransaction.latestSettingsFor(sqlAgentId: Int): KodexAgentSettings? =
+    AgentCommitsTable
+        .select(AgentCommitsTable.payloadJson)
+        .where {
+            (AgentCommitsTable.agentId eq sqlAgentId) and
+                (AgentCommitsTable.type eq AgentCommitType.SettingsSnapshot.wireName)
+        }
+        .orderBy(AgentCommitsTable.commitIndex to SortOrder.DESC)
+        .limit(1)
+        .singleOrNull()
+        ?.let { AgentCommitType.SettingsSnapshot.decodePayloadJson(it[AgentCommitsTable.payloadJson]) as KodexAgentSettings }
+
+public suspend fun readPostgresAgentWorkspace(
+    database: PostgresDatabase,
+    dispatcher: CoroutineDispatcher,
+    agentId: AgentId,
+): PostgresAgentWorkspace? = withContext(dispatcher) {
+    database.transaction { readAgentWorkspaceUnsafe(agentId.value) }
 }
 
 private fun commitFilter(agentId: Int, range: IntRange, types: Set<AgentCommitType>): Op<Boolean> {

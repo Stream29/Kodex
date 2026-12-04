@@ -46,6 +46,7 @@ internal fun StablePatch.toHistoryHeader(elapsed: Duration): PatchHistoryItemHea
 /** Produces only the lightweight presentation retained before a tool is expanded. */
 internal fun AgentCommit.CompletedTool.toHistoryHeader(
     elapsed: Duration,
+    environmentNames: Map<String, String> = emptyMap(),
 ): ToolHistoryItemHeader = when (this) {
     is StableCommandExecution -> ToolHistoryItemHeader.CommandExecution(
         action = when (val action = action) {
@@ -83,14 +84,17 @@ internal fun AgentCommit.CompletedTool.toHistoryHeader(
     is StableReadMedia -> {
         val status = historyToolStatus()
         ToolHistoryItemHeader.Summary(
-            summary = historyToolSummary(failed = status == "failed"),
+            summary = historyToolSummary(failed = status == "failed", environmentNames = environmentNames),
             status = status,
             elapsed = elapsed,
         )
     }
 }
 
-private fun AgentCommit.CompletedTool.historyToolSummary(failed: Boolean): String = when (this) {
+private fun AgentCommit.CompletedTool.historyToolSummary(
+    failed: Boolean,
+    environmentNames: Map<String, String> = emptyMap(),
+): String = when (this) {
     is StableAwait -> arguments.name
     is StableInvalidToolCall -> when (val call = invocation) {
         is InvalidToolInvocation.Function -> when (val tool = qualifiedToolName(call.name, call.namespace)) {
@@ -109,7 +113,7 @@ private fun AgentCommit.CompletedTool.historyToolSummary(failed: Boolean): Strin
         error("Command execution uses a specialized history header.")
 
     is StablePatch -> "Apply patch"
-    is StableJsonTool -> functionToolSummary(name, namespace, failed)
+    is StableJsonTool -> setCwdHistoryPresentation(environmentNames)?.summary ?: functionToolSummary(name, namespace, failed)
     is StableTextTool -> functionToolSummary(name, namespace, failed)
     is StableCustomTool -> customToolSummary(name, namespace, input, failed)
     is StablePlanUpdate -> if (failed) "Failed to update the plan" else "Update the plan"

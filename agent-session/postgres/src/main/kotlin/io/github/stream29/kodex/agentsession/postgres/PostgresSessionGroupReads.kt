@@ -103,14 +103,17 @@ internal fun JdbcTransaction.readSessionGroupHeads(): List<PostgresSessionGroupH
         }
 }
 
+/** The read cannot reinterpret an empty cwd as the canonical null key. */
+public class InvalidSessionGroupQuery internal constructor() : Exception()
+
 internal fun JdbcTransaction.readSessionGroupPage(
     cwd: String?,
     includeArchived: Boolean,
     limit: Int?,
     environmentId: String,
 ): PostgresSessionGroupPage {
-    require(limit == null || limit >= 0) { "Session group limit must not be negative." }
-    require(cwd == null || cwd.isNotEmpty()) { "An empty cwd is reserved for the unset-directory key." }
+    if (limit != null && limit < 0) throw IllegalArgumentException("Session group limit must not be negative.", InvalidSessionGroupQuery())
+    if (cwd != null && cwd.isEmpty()) throw IllegalArgumentException("An empty cwd is reserved for the unset-directory key.", InvalidSessionGroupQuery())
     val normalizedEnv = environmentId.trim()
 
     val cwdMatch: Op<Boolean> = if (cwd == null) {

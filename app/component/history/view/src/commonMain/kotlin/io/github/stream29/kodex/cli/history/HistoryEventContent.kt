@@ -129,12 +129,21 @@ internal val LocalHistoryRenderer = staticCompositionLocalOf<HistoryContentRende
     error("History content requires a renderer")
 }
 
+internal val LocalHistoryEnvironmentNames = staticCompositionLocalOf<Map<String, String>> { emptyMap() }
+
 @Composable
 public actual fun HistoryEventContent(
     event: PendingRecord, renderer: HistoryContentRenderer, shellSessions: AgentShellSessionRegistry?,
 ) {
     CompositionLocalProvider(LocalHistoryRenderer provides renderer) { with(event) { when (this) {
-        is PendingFunctionToolCall -> ToolEvent(
+        is PendingFunctionToolCall -> if (name == "set_cwd" && namespace.isNullOrBlank()) {
+            BuiltInToolEvent("Changing working directory", name, "running", callId) {
+                val args = arguments as? JsonObject
+                val path = (args?.get("cwd") as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull
+                    ?: (args?.get("path") as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull
+                path?.let { RecordedField("Requested path", it) }
+            }
+        } else ToolEvent(
             summary = functionToolOngoingSummary(name, namespace),
             rawName = qualifiedName(name, namespace),
             status = "running",
@@ -291,6 +300,15 @@ private fun PendingCommandExecution.renderCommandExecution(
 @Composable
 private fun StableJsonTool.renderJsonTool() {
     val toolName = qualifiedName(name, namespace)
+    val cwd = setCwdHistoryPresentation(LocalHistoryEnvironmentNames.current)
+    if (cwd != null) {
+        BuiltInToolEvent(cwd.summary, toolName, success.completedStatus(), callId) {
+            cwd.from?.let { RecordedField("From", it) }
+            cwd.to?.let { RecordedField("To", it) }
+            cwd.failureReason?.let { LocalHistoryRenderer.current.RecordedError(it, TextStyle.Normal) }
+        }
+        return
+    }
     if (isReadOnlyUtility(toolName)) {
         BuiltInToolEvent(functionToolSummary(name, namespace, failed = success == false), toolName, success.completedStatus(), callId) {
             val text = (result as? JsonPrimitive)?.contentOrNull ?: result.toString()

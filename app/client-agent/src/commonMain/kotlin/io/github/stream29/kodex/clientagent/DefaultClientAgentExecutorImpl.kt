@@ -387,13 +387,20 @@ public actual class DefaultClientAgentExecutor internal constructor(
             require(found.registrationNonce == operation.registrationNonce) {
                 "Shell session ${operation.sessionId} registrationNonce mismatch"
             }
-            activeShellSessions.remove(operation.sessionId)
             found
         }
         session.closedByClient = true
         session.resultSentGate.complete(Unit)
-        session.exitWatcherJob?.cancel()
         val exitCode = terminateAndAwaitProcess(session.process) ?: session.exitCode
+        if (exitCode != null) {
+            session.exitCode = exitCode
+        }
+        if (session.exitWatcherJob == null) {
+            session.exitWatcherJob = ownerScope.launch {
+                delay(UnifiedExecCompletedSessionRetentionMillis.milliseconds)
+                evictSessionIfSame(session)
+            }
+        }
         val slice = runCatching { session.process.stdout.read(offset = session.lastReadOffset, limit = UInt.MAX_VALUE) }
             .getOrNull()
         return EnvironmentOperationResult.ShellOutput(
@@ -436,6 +443,9 @@ public actual class DefaultClientAgentExecutor internal constructor(
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Throwable) {
+                if (tracked.closedByClient) {
+                    delay(UnifiedExecCompletedSessionRetentionMillis.milliseconds)
+                }
                 evictSessionIfSame(tracked)
                 return@launch
             }

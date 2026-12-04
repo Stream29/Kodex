@@ -1,6 +1,7 @@
 package io.github.stream29.kodex.agentsession.postgres
 
 import io.github.stream29.kodex.agentsession.contract.AgentForkCacheNonceMismatch
+import io.github.stream29.kodex.agentsession.contract.AgentForkRejected
 import io.github.stream29.kodex.agentsession.contract.AgentForkSourceChanged
 import io.github.stream29.kodex.agentsession.contract.KodexAgentSession
 import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.createRoot
@@ -56,7 +57,7 @@ internal fun JdbcTransaction.executeAgentForkInTransaction(
     val sourceCacheNonce = lockAgentCacheNonce(sourceAgentId) ?: return null
     if (activeOwner !== expectedOwner) throw AgentForkSourceChanged()
     if (expectedCacheNonce != null && sourceCacheNonce != expectedCacheNonce) throw AgentForkCacheNonceMismatch()
-    require(activeOwner?.runtime?.runningTurn?.value == null && !remoteRunning) { "Cannot fork a running Agent." }
+    if (activeOwner?.runtime?.runningTurn?.value != null || remoteRunning) throw AgentForkRejected.Running()
 
     val maxIdxExpr = AgentCommitsTable.commitIndex.max()
     val source = sourceAgentId.value
@@ -65,9 +66,9 @@ internal fun JdbcTransaction.executeAgentForkInTransaction(
         .where { AgentCommitsTable.agentId eq source }
         .singleOrNull()
         ?.get(maxIdxExpr)
-    require(latest != null) { "Cannot fork an uninitialized Agent." }
+    if (latest == null) throw AgentForkRejected.Uninitialized()
     val last = if (untilExclusive == null) latest else untilExclusive - 1
-    require(last in 0..latest) { "Invalid fork boundary." }
+    if (last !in 0..latest) throw AgentForkRejected.Boundary()
 
     val settingsType = AgentCommitType.SettingsSnapshot.wireName
     val hasInitSettings = AgentCommitsTable
@@ -79,7 +80,7 @@ internal fun JdbcTransaction.executeAgentForkInTransaction(
         }
         .limit(1)
         .firstOrNull() != null
-    require(hasInitSettings) { "Cannot fork an uninitialized Agent." }
+    if (!hasInitSettings) throw AgentForkRejected.Uninitialized()
 
     val payload = AgentCommitsTable
         .select(AgentCommitsTable.payloadJson)

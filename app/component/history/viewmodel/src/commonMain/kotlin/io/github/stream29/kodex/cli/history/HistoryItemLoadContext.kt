@@ -26,9 +26,11 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTextTool
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableWebSearchCall
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.app.history.contract.item.HistoryItemViewModel
+import io.github.stream29.kodex.app.history.contract.defaultHistoryEnvironmentNamesState
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import kotlin.time.Duration
 import kotlin.time.Instant
@@ -113,7 +115,13 @@ internal class HistoryItemLoadContext(
     private val agentState: AgentHistorySource,
     private val scope: CoroutineScope,
     private val isGenerationCurrent: () -> Boolean,
+    val environmentNames: StateFlow<Map<String, String>>,
 ) {
+    constructor(
+        agentState: AgentHistorySource,
+        scope: CoroutineScope,
+        isGenerationCurrent: () -> Boolean,
+    ) : this(agentState, scope, isGenerationCurrent, defaultHistoryEnvironmentNamesState())
     fun launch(
         start: CoroutineStart = CoroutineStart.DEFAULT,
         block: suspend () -> Unit,

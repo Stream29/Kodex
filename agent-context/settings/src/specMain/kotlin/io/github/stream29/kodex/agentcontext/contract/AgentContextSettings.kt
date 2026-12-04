@@ -1,5 +1,7 @@
 package io.github.stream29.kodex.agentcontext.contract
 
+import io.github.stream29.kodex.env.workspace.QualifiedCwd
+
 import io.github.stream29.kodex.utils.shellclient.ShellSettings
 import kotlinx.io.files.Path
 import kotlinx.serialization.Serializable
@@ -61,10 +63,16 @@ public data class RemoteContextDocument(
 
 /** Result of a fresh daemon context scan. Invalid paths and scan limits remain errors. */
 public sealed interface RemoteContextScan {
-    public data class Available(public val documents: List<RemoteContextDocument>) : RemoteContextScan
+    /** The label and path describe the exact workspace used for this scan. */
+    public val qualifiedCwd: QualifiedCwd?
+
+    public data class Available(
+        public val documents: List<RemoteContextDocument>,
+        override val qualifiedCwd: QualifiedCwd? = null,
+    ) : RemoteContextScan
 
     public data class Offline(
-        public val boundEnvironmentId: String,
-        public val onlineEnvironmentIds: List<String>,
+        override val qualifiedCwd: QualifiedCwd?,
+        public val onlineEnvironmentNames: List<String>,
     ) : RemoteContextScan
 }

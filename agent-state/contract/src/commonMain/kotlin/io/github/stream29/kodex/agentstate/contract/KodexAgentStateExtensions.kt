@@ -67,11 +67,14 @@ public actual suspend fun KodexAgentState.forcedCompact(): Int =
  * @throws IllegalArgumentException when the observed call no longer matches.
  * @throws CancellationException when a completion is cancelled.
  */
-public actual suspend fun KodexAgentState.clearPending(): Int {
+public actual suspend fun KodexAgentState.clearPending(): Int = clearPending {}
+
+public actual suspend fun KodexAgentState.clearPending(onCommitted: (Int) -> Unit): Int {
     var index = latestIndex.value
     while (true) {
         val pending = state.value as? KodexAgentStateValue.ToolPending ?: return index
         index = completeToolCall(pending.events.first().toFailedToolEvent(UserInterruptToolMessage))
+        onCommitted(index)
     }
 }
 

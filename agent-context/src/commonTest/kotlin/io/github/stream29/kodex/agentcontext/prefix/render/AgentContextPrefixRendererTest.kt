@@ -8,6 +8,7 @@ import io.github.stream29.kodex.agentcontext.prefix.contract.AgentSessionMeta
 import io.github.stream29.kodex.agentcontext.prefix.skill.contract.AvailableSkill
 import io.github.stream29.kodex.agentcontext.prefix.skill.contract.SkillScope
 import io.github.stream29.kodex.agentcontext.prefix.skill.contract.SkillSource
+import io.github.stream29.kodex.env.workspace.QualifiedCwd
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.MessageRole
 import io.github.stream29.kodex.openai.RequestUserInputMode
@@ -70,6 +71,15 @@ val agentContextPrefixRendererTest by testSuite {
             ),
             rendered,
         )
+    }
+
+    test("both question modes require explicit user authorization for persistent cwd changes") {
+        for (mode in listOf(RequestUserInputMode.AskUser, RequestUserInputMode.NoQuestion)) {
+            val instructions = renderToolCliInstructions(mode)
+            assertContains(instructions, "Use `set_cwd` only when the user explicitly requests or approves")
+            assertContains(instructions, "nested repository is not permission to change the persistent cwd")
+            assertContains(instructions, "Use `exec_command` with `workdir`, or use explicit paths")
+        }
     }
 
     test("both question modes distinguish delegation and explain how to archive temporary Sessions") {
@@ -158,7 +168,7 @@ val agentContextPrefixRendererTest by testSuite {
 
                         nested workspace instructions
                         """.trimIndent(),
-                        directory = "/workspace",
+                        directory = "local:/workspace",
                     ),
                     environmentContext(),
                 ),
@@ -179,6 +189,13 @@ val agentContextPrefixRendererTest by testSuite {
             ),
             contextPrefix(availableSkills = listOf(testSkill(2))).render(),
         )
+    }
+
+    test("omits raw cwd when qualified environment name is unavailable") {
+        val rendered = contextPrefix(qualifiedCwd = null).render().toString()
+        assertContains(rendered, "Current cwd is unavailable: its registered environment name or directory is unavailable.")
+        assertFalse("<cwd>" in rendered)
+        assertFalse("/workspace" in rendered)
     }
 }
 
@@ -203,6 +220,7 @@ private fun contextPrefix(
         agentId = io.github.stream29.kodex.agentstorage.cleanmodels.AgentId(7),
         name = "Test session",
     ),
+    qualifiedCwd: QualifiedCwd? = QualifiedCwd("local", "/workspace"),
 ): AgentContextPrefix = AgentContextPrefix(
     cwd = "/workspace",
     shell = Shell(ShellType.Bash, Path("/bin/bash")),
@@ -210,6 +228,7 @@ private fun contextPrefix(
     availableSkills = availableSkills,
     sessionMeta = sessionMeta,
     requestUserInputMode = requestUserInputMode,
+    qualifiedCwd = qualifiedCwd,
 )
 
 private fun message(role: MessageRole, vararg sections: String): ResponseItem.Message =
@@ -239,7 +258,7 @@ private fun environmentContext(): String {
     val currentDate = Clock.System.now().toLocalDateTime(timeZone).date
     return """
     <environment_context>
-      <cwd>/workspace</cwd>
+      <cwd>local:/workspace</cwd>
       <shell>bash</shell>
       <current_date>$currentDate</current_date>
       <timezone>$timeZone</timezone>

@@ -1,6 +1,7 @@
 package io.github.stream29.kodex.cli.history
 
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.collectAsState
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.*
 import io.github.stream29.kodex.app.agent.contract.AgentShellSessionRegistry
@@ -31,13 +32,15 @@ public actual fun AgentHistoryContent(
         else -> null
     }
     val markerKey = marker?.let { HistoryMarkerKey(window.generation, it) }
+    val environmentNames = model.environmentNames.collectAsState().value
     val latestKey = streaming?.historyIdentity()
         ?: pending.firstOrNull()?.let { PendingHistoryKey(window.generation, it.historyIdentity(0)) }
         ?: newerKey
         ?: window.takeIf { it.size > 0 }?.peek(0)
         ?: markerKey
         ?: if (load == AgentHistoryLoadState.LoadingOlder) OlderHistoryLoadingKey else null
-    renderer.List(model, window, follows, effect, prefix, latestKey) { list ->
+    CompositionLocalProvider(LocalHistoryEnvironmentNames provides environmentNames) {
+        renderer.List(model, window, follows, effect, prefix, latestKey) { list ->
         streaming?.let { output ->
             list.Row(output.historyIdentity(), output.historyContentType()) {
                 renderer.StreamingItem(model, window.generation, output) {
@@ -66,9 +69,10 @@ public actual fun AgentHistoryContent(
             is AgentHistoryLoadState.Failed -> list.Row(checkNotNull(markerKey), HistoryContentType.Marker) {
                 renderer.Marker("History error: ${load.message}", true)
             }
-            AgentHistoryLoadState.Ready -> if (streaming == null && pending.isEmpty() && marker == HistoryMarker.Empty) {
-                list.Row(checkNotNull(markerKey), HistoryContentType.Marker) {
-                    renderer.Marker("No conversation history items", false)
+                AgentHistoryLoadState.Ready -> if (streaming == null && pending.isEmpty() && marker == HistoryMarker.Empty) {
+                    list.Row(checkNotNull(markerKey), HistoryContentType.Marker) {
+                        renderer.Marker("No conversation history items", false)
+                    }
                 }
             }
         }

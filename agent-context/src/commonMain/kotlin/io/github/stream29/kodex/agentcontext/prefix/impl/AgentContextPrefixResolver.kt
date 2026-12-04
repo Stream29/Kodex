@@ -4,7 +4,6 @@ package io.github.stream29.kodex.agentcontext.prefix.impl
 
 import io.github.stream29.kodex.agentcontext.contract.AgentContextSettings
 import io.github.stream29.kodex.agentcontext.contract.AgentContextSourceSettings
-import io.github.stream29.kodex.agentcontext.contract.RemoteContextDocument
 import io.github.stream29.kodex.agentcontext.contract.RemoteContextScan
 import io.github.stream29.kodex.agentcontext.prefix.agentsmd.contract.AgentsMdInstruction
 import io.github.stream29.kodex.agentcontext.prefix.agentsmd.contract.AgentsMdInstructions
@@ -35,8 +34,7 @@ public actual class AgentContextPrefixResolver actual constructor(
             context = context,
             settings = settings,
             agentId = agentId,
-            documents = (scan as? RemoteContextScan.Available)?.documents.orEmpty(),
-            offlineContext = scan as? RemoteContextScan.Offline,
+            scan = scan,
         )
     }
 
@@ -44,8 +42,7 @@ public actual class AgentContextPrefixResolver actual constructor(
         context: AgentContextSettings,
         settings: KodexAgentSettings,
         agentId: AgentId?,
-        documents: List<RemoteContextDocument>,
-        offlineContext: RemoteContextScan.Offline?,
+        scan: RemoteContextScan?,
     ): AgentContextPrefix {
         val globalInstructions = mutableListOf<AgentsMdInstruction>()
         val projectInstructions = mutableListOf<AgentsMdInstruction>()
@@ -53,7 +50,7 @@ public actual class AgentContextPrefixResolver actual constructor(
 
         val uniqueSkills = linkedMapOf<String, AvailableSkill>()
 
-        for (doc in documents) {
+        for (doc in (scan as? RemoteContextScan.Available)?.documents.orEmpty()) {
             when (doc.kind) {
                 "agents_md", "agents_override_md" -> {
                     if (doc.content.isBlank()) continue
@@ -108,7 +105,7 @@ public actual class AgentContextPrefixResolver actual constructor(
                 .thenBy { it.path.toString() },
         )
         return AgentContextPrefix(
-            cwd = settings.cwd,
+            cwd = scan?.qualifiedCwd?.path ?: settings.cwd,
             shell = context.shell,
             agentMd = AgentsMdInstructions(
                 globalInstructions = globalInstructions,
@@ -117,7 +114,8 @@ public actual class AgentContextPrefixResolver actual constructor(
             availableSkills = sortedSkills,
             sessionMeta = AgentSessionMeta(agentId = agentId, name = settings.name),
             requestUserInputMode = settings.requestUserInputMode,
-            offlineContext = offlineContext,
+            offlineContext = scan as? RemoteContextScan.Offline,
+            qualifiedCwd = scan?.qualifiedCwd,
         )
     }
 }

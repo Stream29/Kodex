@@ -4,6 +4,7 @@ import io.github.stream29.kodex.agentcontext.contract.RemoteContextScan
 import io.github.stream29.kodex.agentcontext.prefix.agentsmd.contract.AgentsMdInstructions
 import io.github.stream29.kodex.agentcontext.prefix.skill.contract.AvailableSkill
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.env.workspace.QualifiedCwd
 import io.github.stream29.kodex.openai.RequestUserInputMode
 import io.github.stream29.kodex.utils.shellclient.Shell
 
@@ -31,4 +32,5 @@ public data class AgentContextPrefix(
     public val sessionMeta: AgentSessionMeta,
     public val requestUserInputMode: RequestUserInputMode = RequestUserInputMode.AskUser,
     public val offlineContext: RemoteContextScan.Offline? = null,
+    public val qualifiedCwd: QualifiedCwd? = null,
 )

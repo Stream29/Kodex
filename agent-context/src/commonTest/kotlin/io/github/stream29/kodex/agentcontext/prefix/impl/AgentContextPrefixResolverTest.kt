@@ -9,6 +9,7 @@ import io.github.stream29.kodex.agentcontext.prefix.agentsmd.contract.AgentsMdIn
 import io.github.stream29.kodex.agentcontext.prefix.render.render
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
+import io.github.stream29.kodex.env.workspace.QualifiedCwd
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.MessageRole
@@ -57,7 +58,7 @@ val agentContextPrefixResolverTest by testSuite {
         val resolver = AgentContextPrefixResolver(MutableStateFlow(TestContext())) { _, _, _ -> scan }
         assertEquals("stale project rules", resolver.resolve(settings, AgentId(8)).agentMd.projectInstructions.single().text)
 
-        scan = RemoteContextScan.Offline("old-daemon", listOf("spare&ready"))
+        scan = RemoteContextScan.Offline(QualifiedCwd("old-daemon", "/daemon/project"), listOf("spare&ready"))
         val prefix = resolver.resolve(settings, AgentId(8))
         assertTrue(prefix.agentMd.projectInstructions.isEmpty())
         assertTrue(prefix.agentMd.globalInstructions.isEmpty())
@@ -66,9 +67,15 @@ val agentContextPrefixResolverTest by testSuite {
         assertEquals(MessageRole.Developer, message.role)
         val notice = message.content.filterIsInstance<ContentItem.InputText>().first().text
         assertTrue("<degraded_context>" in notice)
-        assertTrue("<bound_environment_id>old-daemon</bound_environment_id>" in notice)
-        assertTrue("<environment_id>spare&amp;ready</environment_id>" in notice)
-        assertTrue("set_cwd" in notice)
+        assertTrue("<online_environment_names>" in notice)
+        assertTrue("<environment_name>spare&amp;ready</environment_name>" in notice)
+        assertFalse("<bound_environment_id>" in notice)
+        assertFalse("old-daemon" in notice)
+        assertTrue("Do not switch daemons just because the bound daemon is offline." in notice)
+        assertTrue("may use set_cwd" in notice)
+        assertTrue("only if the user explicitly requests or approves that switch" in notice)
+        assertTrue("&lt;env_name&gt;:&lt;path&gt;" in notice)
+        assertTrue("Without approval, keep the current binding" in notice)
         assertFalse("stale project rules" in prefix.render().toString())
     }
 

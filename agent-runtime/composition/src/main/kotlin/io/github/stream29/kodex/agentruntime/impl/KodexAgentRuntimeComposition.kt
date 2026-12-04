@@ -166,6 +166,11 @@ private class AgentRuntimeImpl(
 ) : AgentRuntime, KodexAgentState by delegate {
     private val turnAgentId: AgentId = delegate.agentId ?: AgentId(0)
     private val runningTurnSlot: MutableStateFlow<Job?> = MutableStateFlow(null)
+    // Metadata for the original slot, not another running-state projection or a lease owner.
+    private val acquiredLease = MutableStateFlow<Pair<Job, String>?>(null)
+    override fun acquiredTurnId(job: Job): String? =
+        acquiredLease.value?.takeIf { it.first === job }?.second
+
     private val needsSubmittedSteerDrain: AtomicBoolean = AtomicBoolean(false)
     private val inFlightExitHandoffs: AtomicInt = AtomicInt(0)
     private val mutableStopEvents: MutableSharedFlow<AgentStopEvent> = MutableSharedFlow(
@@ -191,6 +196,11 @@ private class AgentRuntimeImpl(
     override suspend fun resume(): Unit = runAdmittedTurn()
 
     override suspend fun resume(onAccepted: () -> Unit): Unit = runAdmittedTurn(onAccepted = onAccepted)
+
+    override suspend fun resumeWithFailureObservation(
+        onAccepted: (() -> Unit)?,
+        onFailureReported: () -> Unit,
+    ): Unit = runAdmittedTurn(onAccepted = onAccepted, onFailureReported = onFailureReported)
 
     override fun requestAwaitDeadlineCheck(expected: PendingAwaitDeadline): Job =
         launchAwaitCheck(AwaitWake.Deadline(expected))
@@ -219,7 +229,11 @@ private class AgentRuntimeImpl(
         }
     }
 
-    private suspend fun runAdmittedTurn(wake: AwaitWake? = null, onAccepted: (() -> Unit)? = null) {
+    private suspend fun runAdmittedTurn(
+        wake: AwaitWake? = null,
+        onAccepted: (() -> Unit)? = null,
+        onFailureReported: (() -> Unit)? = null,
+    ) {
         var completedNormally = false
         withRunningTurn { lease ->
             val before = delegate.latestIndex.value
@@ -297,8 +311,8 @@ private class AgentRuntimeImpl(
                 logger.info { "Agent turn cancelled." }
                 throw cancellation
             } catch (failure: Throwable) {
-                if (acceptedStart) {
-                    mutableStopEvents.tryEmit(AgentStopEvent.UnhandledError(failure.message))
+                if (acceptedStart && mutableStopEvents.tryEmit(AgentStopEvent.UnhandledError(failure.message))) {
+                    onFailureReported?.invoke()
                 }
                 logger.error(failure) { "Agent turn failed." }
                 throw failure
@@ -584,6 +598,7 @@ private class AgentRuntimeImpl(
                 throw ConcurrentAgentRuntimeResumeException()
             }
             turnId = acquiredTurnId
+            acquiredLease.value = turn to acquiredTurnId
             mutableControlMirror.value = turnStore.listControls(turnAgentId)
             controlMirrorJob = launch(start = CoroutineStart.UNDISPATCHED) {
                 try {
@@ -639,6 +654,7 @@ private class AgentRuntimeImpl(
                     runCatching { turnStore.finishTurn(turnAgentId, id, force = true) }
                 }
             }
+            if (turnId != null) acquiredLease.compareAndSet(turn to turnId, null)
             runningTurnSlot.compareAndSet(turn, null)
         }
     }

@@ -105,6 +105,17 @@ public interface AgentRuntime : KodexAgentState {
      */
     public suspend fun resume(onAccepted: () -> Unit)
 
+    /**
+     * Observe an actual failure publication from this invocation. A null admission callback
+     * preserves [resume]'s synchronous (including empty history) semantics.
+     */
+    public suspend fun resumeWithFailureObservation(
+        onAccepted: (() -> Unit)?,
+        onFailureReported: () -> Unit,
+    ) {
+        if (onAccepted == null) resume() else resume(onAccepted)
+    }
+
     /** Ephemeral identity of this owner, injected into the shells launched by it. */
     public val invocationId: String
 
@@ -154,6 +165,9 @@ public interface AgentRuntime : KodexAgentState {
     )
 
     public val runningTurn: StateFlow<Job?>
+
+    /** The lease acquired by this exact local [job], if known. Never looks up a replacement. */
+    public fun acquiredTurnId(job: Job): String? = null
 
     public val stopEvents: Flow<AgentStopEvent>
 

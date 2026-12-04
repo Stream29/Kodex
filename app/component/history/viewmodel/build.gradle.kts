@@ -16,6 +16,7 @@ kotlin {
         }
         commonMain.dependencies {
             implementation(libs.kotlin.logging)
+            implementation(project(":env-control-protocol"))
             implementation(project(":utils-coroutines"))
             implementation(project(":utils-rpc-exception"))
         }

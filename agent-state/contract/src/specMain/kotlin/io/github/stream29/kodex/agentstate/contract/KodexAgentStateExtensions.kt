@@ -41,3 +41,6 @@ public expect suspend fun KodexAgentState.forcedCompact(): Int
  * @throws CancellationException when a completion is cancelled.
  */
 public expect suspend fun KodexAgentState.clearPending(): Int
+
+/** Observes each successfully committed interruption, not attempts or unrelated history writes. */
+public expect suspend fun KodexAgentState.clearPending(onCommitted: (Int) -> Unit): Int

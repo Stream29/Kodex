@@ -219,6 +219,7 @@ moduleTree("app") {
 
 moduleTree("env") {
     module("control-protocol")
+    module("workspace")
 }
 
 moduleTree("hook") {

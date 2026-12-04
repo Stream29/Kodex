@@ -95,6 +95,13 @@ public class AgentForkSourceChanged : IllegalStateException("The fork source's a
 /** The source's durable cache nonce changed before storage capture. */
 public class AgentForkCacheNonceMismatch : IllegalStateException("The fork source's cache nonce changed.")
 
+/** Rejections before copying into a new Agent; decided by the original fork transaction. */
+public sealed class AgentForkRejected(message: String) : IllegalArgumentException(message) {
+    public class Running : AgentForkRejected("Cannot fork a running Agent.")
+    public class Uninitialized : AgentForkRejected("Cannot fork an uninitialized Agent.")
+    public class Boundary : AgentForkRejected("Invalid fork boundary.")
+}
+
 /**
  * One collection of root Session entries owning in-memory [KodexAgentSession] residency and TTL.
  */

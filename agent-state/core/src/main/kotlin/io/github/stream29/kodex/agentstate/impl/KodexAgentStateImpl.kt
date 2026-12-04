@@ -46,7 +46,6 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.TokenCountDiagno
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.callId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.codexRequestWindowId
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.toResponseHistoryItems
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingCommandExecution
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingCustomToolCall
@@ -151,6 +150,7 @@ public suspend fun CoroutineScope.KodexAgentState(
     clock: Clock = Clock.System,
     remoteContextProvider: (suspend (agentId: AgentId, cwd: String, sources: AgentContextSourceSettings) -> RemoteContextScan?)? = null,
     additionalToolSpecs: List<ToolSpec> = emptyList(),
+    registeredEnvironmentNames: () -> Map<String, String> = { emptyMap() },
 ): KodexAgentState {
     val stateScope = supervisorChildScope()
     try {
@@ -162,6 +162,7 @@ public suspend fun CoroutineScope.KodexAgentState(
             turnStore = turnStore,
             contextSettings = contextSettings,
             remoteContextProvider = remoteContextProvider,
+            registeredEnvironmentNames = registeredEnvironmentNames,
             toolSpecs = visibleToolSpecs() + additionalToolSpecs,
             clock = clock,
             fallbackThreadId = Uuid.random().toString(),
@@ -189,6 +190,7 @@ private class KodexAgentStateImpl(
     override val turnStore: TurnStore,
     contextSettings: StateFlow<AgentContextSettings>,
     remoteContextProvider: (suspend (agentId: AgentId, cwd: String, sources: AgentContextSourceSettings) -> RemoteContextScan?)?,
+    private val registeredEnvironmentNames: () -> Map<String, String>,
     private val toolSpecs: List<ToolSpec>,
     private val clock: Clock,
     private val fallbackThreadId: String,
@@ -265,7 +267,7 @@ private class KodexAgentStateImpl(
 
             val settings = storage.getSettingsAt(snapshotIndex)
             val messageWindow = storage.activeMessageWindowAt(snapshotIndex)
-            val durableInput = messageWindow.flatMap(AgentCommit::toResponseHistoryItems)
+            val durableInput = modelHistory(messageWindow)
             val contextPrefix = contextPrefixResolver.resolve(settings, storage.agentId).render()
             val threadId = settings.threadId.ifEmpty { settings.firstWindowId.ifEmpty { fallbackThreadId } }
             val windowId = settings.codexRequestWindowId(threadId)
@@ -446,7 +448,7 @@ private class KodexAgentStateImpl(
         val snapshot = startCompaction()
         return try {
             val messageWindow = storage.activeMessageWindowAt(snapshot.index)
-            val input = messageWindow.flatMap(AgentCommit::toResponseHistoryItems)
+            val input = modelHistory(messageWindow)
             val threadId = snapshot.settings.threadId.ifEmpty { snapshot.settings.firstWindowId.ifEmpty { fallbackThreadId } }
             val windowId = snapshot.settings.codexRequestWindowId(threadId)
             val metadata = CodexResponsesMetadata(
@@ -482,6 +484,9 @@ private class KodexAgentStateImpl(
             finishCompaction()
         }
     }
+
+    private fun modelHistory(commits: List<AgentCommit>): List<ResponseItem.HistoryItem> =
+        ModelHistoryProjection(registeredEnvironmentNames()).project(commits)
 
     @OptIn(ExperimentalUuidApi::class)
     override suspend fun steer(events: List<AgentCommit.Steerable>): Int =

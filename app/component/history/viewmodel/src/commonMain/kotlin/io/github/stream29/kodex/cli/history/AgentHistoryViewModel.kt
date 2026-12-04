@@ -54,6 +54,7 @@ internal class AgentHistoryViewModelImpl(
     private val agentState: AgentHistorySource,
     private val scope: CoroutineScope,
     private val runningTurn: StateFlow<Boolean>,
+    override val environmentNames: StateFlow<Map<String, String>>,
 ) : AgentHistoryViewModel {
     private val commands = Channel<HistoryCommand>(capacity = Channel.BUFFERED)
     private val olderDemandPending = MutableStateFlow(false)
@@ -328,6 +329,7 @@ internal class AgentHistoryViewModelImpl(
                 !closed && activeGeneration == generation &&
                     (agentState.cacheNonce?.value?.let { it == generation } != false)
             },
+            environmentNames = environmentNames,
         )
 
     private fun materialize(
@@ -987,7 +989,8 @@ public actual fun createAgentHistoryViewModel(
     source: AgentHistorySource,
     ownerScope: CoroutineScope,
     running: StateFlow<Boolean>,
-): AgentHistoryViewModel = AgentHistoryViewModelImpl(source, ownerScope, running)
+    environmentNames: StateFlow<Map<String, String>>,
+): AgentHistoryViewModel = AgentHistoryViewModelImpl(source, ownerScope, running, environmentNames)
 
 private fun KodexAgentStateValue.toStreamingItem(): HistoryStreamingItem? = when (this) {
     KodexAgentStateValue.RequestResponse.Started -> HistoryStreamingItem.Started

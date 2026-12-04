@@ -239,7 +239,7 @@ private suspend fun <Result> runUnifiedExecProcessOperation(block: suspend () ->
     } catch (failure: ProcessException) {
         throw UnifiedExecToolException(failure.message ?: "Local process operation failed.")
     } catch (failure: ClosedSendChannelException) {
-        throw UnifiedExecToolException(failure.message ?: "Process standard input is closed.")
+        throw ShellStdinClosed(failure.message ?: "Process standard input is closed.")
     }
 
 private data class ProcessSessionOutput(

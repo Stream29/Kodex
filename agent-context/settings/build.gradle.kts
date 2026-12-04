@@ -12,6 +12,7 @@ kotlin {
             dependencies {
                 api(libs.kotlinx.serialization.core)
                 api(project(":utils-shell-client"))
+                api(project(":env-workspace"))
                 api(libs.kotlinx.io.core)
             }
         }

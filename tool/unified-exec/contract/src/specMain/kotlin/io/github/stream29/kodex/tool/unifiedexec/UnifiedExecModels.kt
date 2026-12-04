@@ -90,6 +90,9 @@ public data class UnifiedExecOutput(
 )
 
 /** Invalid request, unavailable session, or local process failure reported by unified exec. */
-public class UnifiedExecToolException(
+public open class UnifiedExecToolException(
     message: String,
 ) : IllegalArgumentException(message)
+
+/** Normal input closure proved by the process owner (not arbitrary I/O failure). */
+public class ShellStdinClosed(message: String) : UnifiedExecToolException(message)
