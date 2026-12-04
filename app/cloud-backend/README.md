@@ -49,10 +49,15 @@ From `Kodex/app/cloud-backend/`:
 
 Run from the `Kodex/` root directory:
 
-- **Cloud Backend Fat JAR** (includes embedded pre-compressed Wasm UI):
+- **Production Cloud Backend Fat JAR** (includes embedded pre-compressed Wasm UI under `static/web/` and all-platform native CLI archives + `SHA256SUMS.txt` under `static/cli/`):
   ```bash
   ./gradlew :app-cloud-backend:cloudBackendFatJar
   # Output: app/cloud-backend/build/libs/kodex-cloud-backend-<version>-all.jar
+  ```
+- **Bare Development Cloud Backend Fat JAR** (backend JVM code + version metadata only, no Wasm UI or CLI archives):
+  ```bash
+  ./gradlew :app-cloud-backend:cloudBackendDevFatJar
+  # Output: app/cloud-backend/build/libs/kodex-cloud-backend-<version>-dev.jar
   ```
 - **Unified Native Client & Daemon (`kodex`)**:
   ```bash

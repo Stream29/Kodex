@@ -1,3 +1,4 @@
+import com.github.jengelman.gradle.plugins.shadow.tasks.ShadowJar
 import java.io.File
 import java.io.FileOutputStream
 import java.util.zip.GZIPOutputStream
@@ -34,8 +35,34 @@ val webDistribution = configurations.create("webDistribution") {
     isCanBeResolved = true
 }
 
+val cliDistribution = configurations.create("cliDistribution") {
+    isCanBeConsumed = false
+    isCanBeResolved = true
+}
+
 dependencies {
     webDistribution(project(path = ":app-web", configuration = "webDistributionElements"))
+    cliDistribution(project(path = ":app-cli", configuration = "cliDistributionElements"))
+}
+
+abstract class GenerateCloudVersionTask : DefaultTask() {
+    @get:Input
+    abstract val applicationVersion: Property<String>
+
+    @get:OutputDirectory
+    abstract val outputDirectory: DirectoryProperty
+
+    @TaskAction
+    fun writeVersion() {
+        val rootDir = outputDirectory.get().asFile
+        rootDir.mkdirs()
+        File(rootDir, "kodex-cloud-version.txt").writeText(applicationVersion.get() + "\n")
+    }
+}
+
+val generateCloudVersion = tasks.register<GenerateCloudVersionTask>("generateCloudVersion") {
+    applicationVersion.set(project.version.toString())
+    outputDirectory.set(layout.buildDirectory.dir("generated/cloud-version"))
 }
 
 abstract class PrecompressWebResourcesTask : DefaultTask() {
@@ -116,20 +143,32 @@ val precompressWebResources = tasks.register<PrecompressWebResourcesTask>("preco
 
 sourceSets {
     main {
+        resources.srcDir(generateCloudVersion)
+    }
+    test {
         resources.srcDir(precompressWebResources)
     }
 }
 
-private class CleanPackagedStaticWebAction(
-    private val targetDir: Provider<Directory>,
+private class CleanPackagedStaticAssetsAction(
+    private val targetDirs: List<Provider<Directory>>,
 ) : Action<Task> {
     override fun execute(task: Task) {
-        targetDir.get().asFile.deleteRecursively()
+        for (targetDir in targetDirs) {
+            targetDir.get().asFile.deleteRecursively()
+        }
     }
 }
 
 tasks.named<ProcessResources>("processResources") {
-    doFirst(CleanPackagedStaticWebAction(layout.buildDirectory.dir("resources/main/static/web")))
+    doFirst(
+        CleanPackagedStaticAssetsAction(
+            listOf(
+                layout.buildDirectory.dir("resources/main/static/web"),
+                layout.buildDirectory.dir("resources/main/static/cli"),
+            ),
+        ),
+    )
 }
 
 dependencies {
@@ -248,9 +287,9 @@ tasks.register<JavaExec>("frontendHttpFixture") {
     javaLauncher.set(javaToolchains.launcherFor { languageVersion.set(JavaLanguageVersion.of(25)) })
 }
 
-tasks.shadowJar {
+private fun ShadowJar.configureCloudBackendFatJar(classifier: String) {
     archiveBaseName.set("kodex-cloud-backend")
-    archiveClassifier.set("all")
+    archiveClassifier.set(classifier)
     isZip64 = true
     duplicatesStrategy = DuplicatesStrategy.EXCLUDE
     filesMatching("META-INF/services/**") {
@@ -273,8 +312,24 @@ tasks.shadowJar {
     }
 }
 
-tasks.register("cloudBackendFatJar") {
+tasks.shadowJar {
+    configureCloudBackendFatJar(classifier = "dev")
+}
+
+tasks.register("cloudBackendDevFatJar") {
     group = "distribution"
-    description = "Builds a runnable Fat JAR for kodex-cloud-backend with embedded pre-compressed Wasm assets."
+    description = "Builds a bare development Fat JAR for kodex-cloud-backend (no embedded Wasm or CLI assets)."
     dependsOn(tasks.shadowJar)
+}
+
+tasks.register<ShadowJar>("cloudBackendFatJar") {
+    group = "distribution"
+    description = "Builds the complete production Fat JAR for kodex-cloud-backend with embedded Wasm UI and all-platform CLI assets."
+    configureCloudBackendFatJar(classifier = "all")
+    from(sourceSets.main.get().output)
+    configurations.set(listOf(project.configurations.runtimeClasspath.get()))
+    from(precompressWebResources)
+    from(cliDistribution) {
+        into("static/cli")
+    }
 }
