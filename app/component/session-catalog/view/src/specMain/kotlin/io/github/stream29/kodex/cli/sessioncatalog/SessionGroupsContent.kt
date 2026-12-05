@@ -20,7 +20,7 @@ public expect fun SessionGroupsContent(
     viewModel: SessionGroupsViewModel,
     focus: SessionGroupFocus?,
     renderer: SessionGroupsRenderer,
+    onNewSession: suspend () -> Unit,
     onNewInGroup: suspend (SessionGroupKey) -> Unit,
-    onCollapse: () -> Unit,
     onFailure: (Throwable) -> Unit,
 )

@@ -30,8 +30,8 @@ public data class SessionTabPresentation(
 }
 
 /**
- * Atomic immutable snapshot consumed by the renderer. A null [selected] selects
- * the singleton New Session (the plus control), not an ordinary tab. When present it must identify
+ * Atomic immutable snapshot consumed by the renderer. A null [selected] means
+ * no open tab is selected (for example when New Session is active). When present it must identify
  * one item in [tabs]. Duplicate identities are rejected so exact callbacks
  * cannot be ambiguous.
  *
@@ -61,9 +61,6 @@ public data class SessionTabBarState(
 public interface SessionTabBarCallbacks {
     /** Selects the captured tab identity; stale identities must be ignored. */
     public fun select(identity: SessionTabIdentity): Unit
-
-    /** Selects the singleton New Session without allocating a tab. */
-    public fun selectNewSession(): Unit
 
     /** Opens the Application-owned session catalog popup. */
     public val sessionsAction: (() -> Unit)? get() = null

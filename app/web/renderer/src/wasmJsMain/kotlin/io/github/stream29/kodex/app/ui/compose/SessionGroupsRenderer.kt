@@ -61,8 +61,7 @@ private class ComposeSessionGroupsRenderer(
         rows: List<SessionGroupRow>,
         showArchivedDirectories: Boolean,
         onToggleArchivedDirectories: () -> Unit,
-        onRefresh: () -> Unit,
-        onCollapse: () -> Unit,
+        onNewSession: () -> Unit,
         onToggleGroup: (SessionGroupKey) -> Unit,
         onNewInGroup: (SessionGroupKey) -> Unit,
         onToggleArchived: (SessionGroupKey) -> Unit,
@@ -82,12 +81,11 @@ private class ComposeSessionGroupsRenderer(
                     color = colors.onSurface, style = MaterialTheme.typography.titleSmall,
                     maxLines = 1, overflow = TextOverflow.Ellipsis,
                 )
+                ToolWindowIconButton("New session", ToolWindowIcon.New, onNewSession, Modifier.focusRequester(fallback))
                 SessionArchiveOptions(
                     "Sessions options", "Show archived directories", showArchivedDirectories,
                     fallback, restoration, onOpen = { groupHover.value = null }, onToggle = onToggleArchivedDirectories,
                 )
-                ToolWindowIconButton("Refresh sessions", ToolWindowIcon.Refresh, onRefresh, Modifier.focusRequester(fallback))
-                ToolWindowIconButton("Collapse Sessions", ToolWindowIcon.Collapse, onCollapse)
             }
             HorizontalDivider(color = colors.outlineVariant)
             LazyColumn(

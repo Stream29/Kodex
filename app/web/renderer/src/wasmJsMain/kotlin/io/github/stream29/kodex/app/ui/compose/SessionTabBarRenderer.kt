@@ -43,7 +43,7 @@ private class ComposeSessionTabBarRenderer : SessionTabBarRenderer {
     @Composable
     override fun Frame(
         state: SessionTabBarState, sessions: (@Composable () -> Unit)?,
-        tab: @Composable (SessionTabPresentation, Int) -> Unit, newSession: @Composable () -> Unit,
+        tab: @Composable (SessionTabPresentation, Int) -> Unit,
     ) {
         val scroll = rememberLazyListState()
         val scope = rememberCoroutineScope()
@@ -138,7 +138,6 @@ private class ComposeSessionTabBarRenderer : SessionTabBarRenderer {
                         tab(presentation, index)
                     }
                 }
-                newSession()
             }
         }
     }
@@ -188,20 +187,6 @@ private class ComposeSessionTabBarRenderer : SessionTabBarRenderer {
             }
             Text(tab.label, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelLarge)
         }
-    }
-
-    @Composable
-    override fun NewSession(selected: Boolean, onClick: () -> Unit) {
-        CompactTextButton(
-            onClick, Modifier.widthIn(min = 32.dp).semantics {
-                contentDescription = "New Session"
-                role = Role.Tab
-                this.selected = selected
-            },
-            colors = ButtonDefaults.textButtonColors(
-                containerColor = if (selected) MaterialTheme.colorScheme.secondaryContainer else Color.Transparent,
-            ),
-        ) { Text("+") }
     }
 }
 

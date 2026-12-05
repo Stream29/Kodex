@@ -38,11 +38,8 @@ val offscreenSessionTabBarTest by testSuite {
                     scene.key(key)
                     scene.settle("natural traversal tab $index") { focused("Session tab: nav-$index") }
                 }
-                scene.key(key)
-                scene.settle { focused("New Session") }
-                scene.key(Key.Enter)
-                assertEquals(listOf("nav:new"), calls)
-                for (index in tabs.indices.reversed()) {
+                assertFalse(scene.hasDescription("New Session"))
+                for (index in (tabs.lastIndex - 1) downTo 0) {
                     scene.key(if (key == Key.Tab) Key.Tab else Key.DirectionLeft, shift = key == Key.Tab)
                     scene.settle("reverse natural traversal tab $index") { focused("Session tab: nav-$index") }
                 }
@@ -126,8 +123,8 @@ val offscreenSessionTabBarTest by testSuite {
             assertEquals(tabs.last().identity, menus.single().identity)
             assertEquals(fullName + 79, menus.single().label)
             scene.clickDescription("Sessions")
-            scene.clickDescription("New Session")
-            assertEquals(listOf("narrow:sessions", "narrow:new"), commands.takeLast(2))
+            assertFalse(scene.hasDescription("New Session"))
+            assertEquals("narrow:sessions", commands.last())
             scene.frame()
         } finally { scene.close() }
     } }
@@ -177,8 +174,8 @@ val offscreenSessionTabBarTest by testSuite {
             assertEquals("new:select:first", commands.last())
             assertTrue(scene.text("Renamed").boundsInWindow.left < scene.text("Same").boundsInWindow.left)
             scene.click("Sessions")
-            scene.clickDescription("New Session")
-            assertEquals(listOf("new:sessions", "new:new"), commands.takeLast(2))
+            assertFalse(scene.hasDescription("New Session"))
+            assertEquals("new:sessions", commands.last())
             state = SessionTabBarState(listOf(second), null)
             scene.settle { !scene.hasDescription("Session tab: first") }
             val previous = commands.toList()
@@ -222,8 +219,7 @@ val offscreenSessionTabBarTest by testSuite {
             state = SessionTabBarState(emptyList(), null)
             scene.settle { active.isEmpty() }
             assertTrue(scene.hasText("Sessions"))
-            scene.clickDescription("New Session")
-            assertEquals("lazy:new", commands.last())
+            assertFalse(scene.hasDescription("New Session"))
             scene.frame()
         } finally { scene.close() }
         assertTrue(active.isEmpty())
@@ -232,7 +228,6 @@ val offscreenSessionTabBarTest by testSuite {
 
 private class TabCommands(private val tag: String, private val commands: MutableList<String>) : SessionTabBarCallbacks {
     override fun select(identity: SessionTabIdentity) { commands += "$tag:select:${identity.value}" }
-    override fun selectNewSession() { commands += "$tag:new" }
     override val sessionsAction: () -> Unit = { commands += "$tag:sessions" }
 }
 

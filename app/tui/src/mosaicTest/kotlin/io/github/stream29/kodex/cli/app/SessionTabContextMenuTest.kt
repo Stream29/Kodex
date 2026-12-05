@@ -86,12 +86,10 @@ val sessionTabContextMenuTest by testSuite {
         }
     }
 
-    test("singletonPlusHasNoOrdinaryTabContextMenu") {
-        var selections by mutableStateOf(0)
+    test("emptyTabBarRendersNoPlusAndNoTabContextMenu") {
         var menus = 0
         val callbacks = object : SessionTabBarCallbacks {
             override fun select(identity: SessionTabIdentity) = Unit
-            override fun selectNewSession() { selections++ }
             override val sessionsAction: () -> Unit = {}
         }
         runMosaicTest {
@@ -104,22 +102,16 @@ val sessionTabContextMenuTest by testSuite {
                         renderer = rememberMosaicSessionTabBarRenderer(48, mutableStateOf("")),
                         onOpenTabMenu = { menus++ },
                     )
-                    Text("selections=$selections")
                 }
             }
             }
-            assertTrue("[+]" in snapshot, snapshot)
+            assertFalse("[+]" in snapshot, snapshot)
             sendMouseEvent(MouseEvent(46, 0, MouseEvent.Type.Press, MouseEvent.Button.Right))
             sendMouseEvent(MouseEvent(46, 0, MouseEvent.Type.Release))
             sendKeyEvent(KeyboardEvent(codepoint = KeyboardEvent.F10, modifiers = KeyboardEvent.ModifierShift))
             sendKeyEvent(KeyboardEvent(codepoint = KeyboardEvent.Menu))
-            sendMouseEvent(MouseEvent(46, 0, MouseEvent.Type.Press, MouseEvent.Button.Left))
-            sendMouseEvent(MouseEvent(46, 0, MouseEvent.Type.Release))
-            val latest = awaitSnapshot()
-            assertFalse("Rename Session" in latest || "Archive Session" in latest, latest)
         }
         assertEquals(0, menus)
-        assertEquals(1, selections)
     }
 }
 

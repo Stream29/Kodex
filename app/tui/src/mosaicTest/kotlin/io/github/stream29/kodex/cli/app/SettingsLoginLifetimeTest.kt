@@ -69,8 +69,9 @@ val settingsLoginLifetimeTest by testSuite(compartment = { TestCompartment.RealT
                     val lines = snapshot.lines()
                     val topBar = lines.first()
                     val toolBar = lines[1]
-                    assertEquals(width, topBar.terminalCellWidth(), snapshot)
-                    assertEquals(width - 3, topBar.indexOf("[+]"), snapshot)
+                    assertTrue(topBar.terminalCellWidth() <= width, snapshot)
+                    assertEquals(width, toolBar.terminalCellWidth(), snapshot)
+                    assertFalse("[+]" in topBar, snapshot)
                     assertFalse("[Sessions]" in topBar || "[Sess]" in topBar, snapshot)
                     if (width < 40) {
                         assertTrue(toolBar.startsWith("[Sess]") && toolBar.endsWith("[Idx] [Term]"), snapshot)
@@ -91,7 +92,7 @@ val settingsLoginLifetimeTest by testSuite(compartment = { TestCompartment.RealT
                 }
                 state.size.value = Terminal.Size(32, 3)
                 val short = awaitRootText("[Sess]")
-                assertTrue("[+]" in short.lines().first(), short)
+                assertFalse("[+]" in short.lines().first(), short)
                 assertTrue(short.lines()[1].endsWith("[Idx] [Term]"), short)
                 assertFalse("Start a new session" in short, short)
             }
@@ -215,7 +216,8 @@ val settingsLoginLifetimeTest by testSuite(compartment = { TestCompartment.RealT
                 assertSame(session, settings.target)
                 assertEquals(SettingsPage.CurrentSession, settings.viewModel.selectedPage.value)
                 app.viewModel.dismissPopup(settings)
-                clickText(awaitRootText("[+]"), "[+]")
+                clickText(awaitRootText("[Sessions]"), "[Sessions]")
+                clickText(awaitRootText("[+][…]"), "[+]")
                 awaitRootText("retained input")
                 assertSame(singleton, app.viewModel.newSession)
                 assertEquals(3, singleton.composer.state.value.cursorOffset)
@@ -263,7 +265,8 @@ val settingsLoginLifetimeTest by testSuite(compartment = { TestCompartment.RealT
                 assertEquals(1, navigation.tabs.size)
                 assertEquals("", singleton.composer.state.value.text)
                 assertEquals(0, singleton.composer.state.value.cursorOffset)
-                clickText(awaitRootText("[+]"), "[+]")
+                clickText(awaitRootText("[Sessions]"), "[Sessions]")
+                clickText(awaitRootText("[+][…]"), "[+]")
                 awaitRootText("[Settings]")
                 assertEquals(ApplicationTabSelection.NewSession, root.navigation.value.selection)
                 assertSame(singleton, root.newSession)
@@ -700,7 +703,7 @@ private suspend fun TestMosaic<String>.awaitRootGeometry(
         assertFalse("ephemeral-authorization" in snapshot, snapshot)
         val lines = snapshot.lines()
         if (
-            lines.firstOrNull()?.indexOf("[+]") == width - 3 &&
+            lines.getOrNull(1)?.terminalCellWidth() == width &&
             lines.any { it.indexOf("Start a new session") == groupLeft } &&
             lines.any { it.indexOf("[Settings]") == settingsColumn }
         ) return snapshot

@@ -79,13 +79,11 @@ public actual fun ApplicationTabBarContent(
     renderer: SessionTabBarRenderer,
     onOperationFailure: (Throwable) -> Unit,
     onOpenTabMenu: (ApplicationTabMenuTarget) -> Unit,
-    onBeforeNewOrCatalog: () -> Unit,
 ) {
     val scope = rememberCoroutineScope()
     val currentNavigation by rememberUpdatedState(navigation)
     val currentProjection by rememberUpdatedState(projection)
     val report by rememberUpdatedState(onOperationFailure)
-    val before by rememberUpdatedState(onBeforeNewOrCatalog)
     val openMenu by rememberUpdatedState(onOpenTabMenu)
     fun targetFor(identity: SessionTabIdentity): AgentTabViewModel? =
         currentProjection.targetFor(identity)?.takeIf { target -> currentNavigation.tabs.any { it === target } }
@@ -103,7 +101,6 @@ public actual fun ApplicationTabBarContent(
                 val target = targetFor(identity) ?: return
                 command { viewModel.selectTab(target) }
             }
-            override fun selectNewSession() { before(); command { viewModel.selectNewSession() } }
         },
         renderer,
         onOpenTabMenu = { request ->

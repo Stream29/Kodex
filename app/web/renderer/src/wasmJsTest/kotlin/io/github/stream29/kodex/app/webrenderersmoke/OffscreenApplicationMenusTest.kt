@@ -177,7 +177,7 @@ val offscreenApplicationMenusTest by testSuite {
             val projection = collectApplicationTabBar(navigation)
             description = "Session tab: ${projection.state.tabs.single().identity.value}"
             ApplicationTabBarContent(app, navigation, projection, rememberComposeSessionTabBarRenderer(),
-                failures::add, { opening = it }, {})
+                failures::add, { opening = it })
             val graphical = rememberComposeApplicationMenuRenderer()
             val menu = object : ApplicationMenuRenderer by graphical {
                 override fun isTabPlaced(placement: io.github.stream29.kodex.app.sessiontabbar.contract.SessionTabMenuPlacement): Boolean =

@@ -228,22 +228,22 @@ val offscreenGraphicalRootTest by testSuite {
             viewport = 1400
             scene.settle { scene.hasDescription("Left sidebar") && scene.descriptionBounds("Left sidebar").width == width }
             assertEquals(before, sidebars.resized)
-            for ((side, rail, collapseLabel) in listOf(
-                Triple("left", "Sessions", "Collapse Sessions"),
-                Triple("right", "History Index", "Collapse right sidebar"),
-            )) {
-                val collapse = scene.nodes().single {
-                    it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains(collapseLabel) == true
-                }
-                assertTrue(assertNotNull(collapse.config.getOrNull(SemanticsActions.RequestFocus)?.action).invoke())
-                scene.key(Key.Enter)
-                scene.settle { !scene.hasDescription("${side.replaceFirstChar { it.uppercase() }} sidebar") && scene.nodes().any {
-                    it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains(rail) == true &&
-                        it.config.getOrNull(SemanticsProperties.Focused) == true
-                } }
-                scene.key(Key.Enter)
-                scene.settle { scene.hasDescription(collapseLabel) }
+            assertFalse(scene.hasDescription("Collapse Sessions"))
+            scene.clickDescription("Sessions")
+            scene.settle { !scene.hasDescription("Left sidebar") }
+            scene.clickDescription("Sessions")
+            scene.settle { scene.hasDescription("Left sidebar") }
+            val collapse = scene.nodes().single {
+                it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains("Collapse right sidebar") == true
             }
+            assertTrue(assertNotNull(collapse.config.getOrNull(SemanticsActions.RequestFocus)?.action).invoke())
+            scene.key(Key.Enter)
+            scene.settle { !scene.hasDescription("Right sidebar") && scene.nodes().any {
+                it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains("History Index") == true &&
+                    it.config.getOrNull(SemanticsProperties.Focused) == true
+            } }
+            scene.key(Key.Enter)
+            scene.settle { scene.hasDescription("Collapse right sidebar") }
             assertTrue(failures.isEmpty())
             scene.frame()
         } finally { scene.close() }

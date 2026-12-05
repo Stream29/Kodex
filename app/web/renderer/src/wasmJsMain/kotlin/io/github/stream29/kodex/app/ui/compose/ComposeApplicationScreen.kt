@@ -136,7 +136,6 @@ private fun GraphicalApplication(
                     ApplicationTabBarContent(
                         viewModel, frame.navigation, frame.tabs, rememberComposeSessionTabBarRenderer(),
                         onOperationFailure, { overlays.openMenu(ApplicationOverlayMenu.Tab(it)) },
-                        onBeforeNewOrCatalog = { overlays.clear() },
                     )
                 }
                 BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
@@ -228,13 +227,16 @@ private fun GraphicalApplication(
                                 }
                                 SessionGroupsContent(
                                     catalog, focus, rememberComposeSessionGroupsRenderer(leftControlInset),
+                                    onNewSession = {
+                                        overlays.clear()
+                                        viewModel.selectNewSession()
+                                    },
                                     onNewInGroup = { group ->
                                         overlays.clear()
                                         val groupCwd = group.cwd
                                         if (groupCwd == null) viewModel.selectNewSessionInEnvironment(group.environmentId)
                                         else viewModel.selectNewSessionInDirectory(groupCwd, group.environmentId)
                                     },
-                                    onCollapse = { collapsePanel(ToolWindowSide.Left) },
                                     onFailure = onOperationFailure,
                                 )
                             } else {
@@ -243,7 +245,6 @@ private fun GraphicalApplication(
                                     verticalAlignment = Alignment.CenterVertically,
                                 ) {
                                     Text("Sessions unavailable", Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
-                                    ToolWindowIconButton("Collapse Sessions", ToolWindowIcon.Collapse, { collapsePanel(ToolWindowSide.Left) })
                                 }
                             }
                         }

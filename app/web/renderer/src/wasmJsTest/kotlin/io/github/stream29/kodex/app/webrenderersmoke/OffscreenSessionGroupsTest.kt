@@ -57,7 +57,7 @@ val offscreenSessionGroupsTest by testSuite {
             Row(Modifier.fillMaxSize()) {
                 Box(Modifier.width(240.dp)) {
                     renderer.Panel(
-                        listOf(header, entry), false, {}, {}, {}, {}, { created += it.cwd }, {}, {}, {},
+                        listOf(header, entry), false, {}, {}, {}, { created += it.cwd }, {}, {}, {},
                         { row, origin -> menu = row to origin },
                     )
                 }
@@ -118,7 +118,7 @@ val offscreenSessionGroupsTest by testSuite {
                 Box(Modifier.width(240.dp)) {
                     rememberComposeSessionGroupsRenderer().Panel(
                         listOf(SessionGroupRow.Header(path, "project", null, true, false, false)),
-                        false, {}, {}, {}, {}, {}, {}, {}, {}, { _, _ -> },
+                        false, {}, {}, {}, {}, {}, {}, {}, { _, _ -> },
                     )
                 }
             }
@@ -141,7 +141,7 @@ val offscreenSessionGroupsTest by testSuite {
         val scene = OffscreenScene.create(width = 240, height = 210) {
             rememberComposeSessionGroupsRenderer().Panel(
                 listOf(SessionGroupRow.Header(path, "project", null, true, false, false)),
-                false, {}, {}, {}, {}, {}, {}, {}, {}, { _, _ -> },
+                false, {}, {}, {}, {}, {}, {}, {}, { _, _ -> },
             )
         }
         try {
@@ -241,8 +241,7 @@ val offscreenSessionGroupsTest by testSuite {
                 },
                 showArchivedDirectories = archivedDirectories,
                 onToggleArchivedDirectories = { archivedDirectories = !archivedDirectories },
-                onRefresh = { events += "refresh" to null },
-                onCollapse = { events += "collapse" to null },
+                onNewSession = { events += "new-global" to null },
                 onToggleGroup = { if (it.cwd == path) expanded = !expanded },
                 onNewInGroup = { events += "new" to it.cwd },
                 onToggleArchived = { archived = if (it.cwd in archived) archived - it.cwd else archived + it.cwd },
@@ -272,11 +271,13 @@ val offscreenSessionGroupsTest by testSuite {
             scene.settle { !scene.hasText(panelArchive) }
             assertTrue(archivedDirectories)
 
-            scene.clickDescription("Refresh sessions")
+            assertFalse(scene.hasDescription("Refresh sessions"))
+            assertFalse(scene.hasDescription("Collapse Sessions"))
+            scene.clickDescription("New session")
             scene.clickDescription("New session in $path")
             scene.clickDescription("New session in 未设置目录")
             scene.clickDescription("Row seven")
-            assertEquals(listOf("refresh" to null, "new" to path, "new" to null, "open" to path), events)
+            assertEquals(listOf("new-global" to null, "new" to path, "new" to null, "open" to path), events)
             assertTrue(scene.hasText("Sessions"))
             scene.click("Show more (13)")
             scene.settle { scene.hasText("Show less") }
@@ -306,8 +307,6 @@ val offscreenSessionGroupsTest by testSuite {
 
             scene.clickDescription(path)
             scene.settle { !scene.hasText("Row seven") }
-            scene.clickDescription("Collapse Sessions")
-            assertEquals("collapse" to null, events.last())
         } finally { scene.close() }
     } }
 
@@ -319,7 +318,7 @@ val offscreenSessionGroupsTest by testSuite {
                     add(SessionGroupRow.Header("/running", "running", null, expanded, false, true))
                     if (expanded) add(SessionGroupRow.Entry("/running", SessionCatalogEntry(AgentId(3), "Working", running = true), false))
                 },
-                false, {}, {}, {}, { expanded = !expanded }, {}, {}, {}, {}, { _, _ -> },
+                false, {}, {}, { expanded = !expanded }, {}, {}, {}, {}, { _, _ -> },
             )
         }
         try {
@@ -358,7 +357,7 @@ val offscreenSessionGroupsTest by testSuite {
                 val renderer = rememberComposeSessionGroupsRenderer()
                 renderer.Panel(
                     listOf(header) + entries.dropLast(1) + last,
-                    false, {}, {}, {}, {}, {}, {}, {},
+                    false, {}, {}, {}, {}, {}, {},
                     onOpen = { commands += "open" to it.entry.rootAgentId },
                     onContextMenu = { row, origin -> menu = row to origin },
                 )
@@ -411,7 +410,7 @@ val offscreenSessionGroupsTest by testSuite {
                 scene.settle { scene.overlayTextFocused("Rename") }
                 val stale = scene.controlText("Unarchive").config[SemanticsActions.OnClick].action!!
                 last = last.copy(entry = last.entry.copy(name = "Replacement", rootAgentId = AgentId(9000)))
-                scene.settle { !scene.hasText("Rename") && scene.isFocused("Refresh sessions") }
+                scene.settle { !scene.hasText("Rename") && scene.isFocused("New session") }
                 stale()
                 assertEquals(expected, commands)
 
@@ -473,8 +472,7 @@ val offscreenSessionGroupsTest by testSuite {
                     rows = rows,
                     showArchivedDirectories = false,
                     onToggleArchivedDirectories = {},
-                    onRefresh = {},
-                    onCollapse = {},
+                    onNewSession = {},
                     onToggleGroup = { toggledGroups += it },
                     onNewInGroup = { createdInGroups += it },
                     onToggleArchived = {},

@@ -94,10 +94,8 @@ val offscreenApplicationTabsTest by testSuite {
             scene.settle { app.selected.size == 2 }
             scene.advance()
             assertEquals(1, probe.failures.size)
-            scene.clickDescription("New Session")
-            scene.settle { app.newSessionIntents == 1 }
             assertFalse(scene.hasText("Sessions"))
-            assertEquals(1, probe.beforeIntents)
+            assertFalse(scene.hasDescription("New Session"))
             scene.advance()
             assertEquals(2, app.selected.size)
             assertEquals(1, probe.failures.size)
@@ -125,7 +123,6 @@ private fun NavigationHost(app: NavigationApplication, probe: NavigationProbe) {
     }
     ApplicationTabBarContent(
         app, navigation, projection, renderer, probe.failures::add, probe.menus::add,
-        onBeforeNewOrCatalog = { probe.beforeIntents++ },
     )
 }
 
@@ -135,7 +132,6 @@ private class NavigationProbe {
     var firstMenu: ((SessionTabMenuPlacement) -> Unit)? = null
     val failures = mutableListOf<Throwable>()
     val menus = mutableListOf<ApplicationTabMenuTarget>()
-    var beforeIntents = 0
 }
 
 internal class NavigationAgent : SidebarTestAgent() {

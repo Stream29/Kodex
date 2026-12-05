@@ -87,8 +87,7 @@ private class MosaicSessionGroupsRendererImpl(
         rows: List<SessionGroupRow>,
         showArchivedDirectories: Boolean,
         onToggleArchivedDirectories: () -> Unit,
-        onRefresh: () -> Unit,
-        onCollapse: () -> Unit,
+        onNewSession: () -> Unit,
         onToggleGroup: (SessionGroupKey) -> Unit,
         onNewInGroup: (SessionGroupKey) -> Unit,
         onToggleArchived: (SessionGroupKey) -> Unit,
@@ -122,7 +121,7 @@ private class MosaicSessionGroupsRendererImpl(
             }
         }
         Column(panelModifier.value.width(width).fillMaxHeight().background(TuiTheme.colorScheme.surfaceContainer)) {
-            SessionsPanelHeader(width, onRefresh, onCollapse, panelMenuAnchor) {
+            SessionsPanelHeader(width, onNewSession, panelMenuAnchor) {
                 if (panelMenuAnchor.isPlaced) {
                     pathHover = null
                     archiveMenu = ArchiveMenu(panelMenuAnchor, "Show archived directories", directoriesChecked, { true }) {
@@ -479,8 +478,7 @@ private class GroupPathHover(
 @Composable
 private fun SessionsPanelHeader(
     width: Int,
-    onRefresh: () -> Unit,
-    onCollapse: () -> Unit,
+    onNewSession: () -> Unit,
     menuAnchor: TuiPopupAnchor,
     onOptions: () -> Unit,
 ) {
@@ -492,11 +490,10 @@ private fun SessionsPanelHeader(
             color = colors.onSurface,
             textStyle = TuiTheme.typography.headline,
         )
-        if (width >= 9) {
+        if (width >= 6) TuiButton(label = "+", color = colors.onSurface, onClick = onNewSession)
+        if (width >= 3) {
             TuiButton(label = "…", color = colors.onSurface, modifier = Modifier.tuiPopupAnchor(menuAnchor), onClick = onOptions)
         }
-        if (width >= 6) TuiButton(label = "↻", color = colors.onSurface, onClick = onRefresh)
-        if (width >= 3) TuiButton(label = "—", color = colors.onSurface, onClick = onCollapse)
     }
 }
 

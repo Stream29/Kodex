@@ -41,7 +41,7 @@ val mosaicSessionGroupsRendererTest by testSuite {
                     Row {
                         renderer.Panel(
                             listOf(groupHeader().copy(cwd = path), sessionRow(3, "Adjacent session")),
-                            false, {}, {}, {}, {}, { created = it }, {}, {}, {}, { _, _ -> },
+                            false, {}, {}, {}, { created = it }, {}, {}, {}, { _, _ -> },
                         )
                         Text(List(8) { row ->
                             if (row == 7 && created != null) "Created session" else "#".repeat(available + 1)
@@ -82,7 +82,7 @@ val mosaicSessionGroupsRendererTest by testSuite {
                         Spacer(Modifier.width(inset))
                         renderer.Panel(
                             listOf(groupHeader().copy(cwd = path)),
-                            false, {}, {}, {}, {}, {}, {}, {}, {}, { _, _ -> },
+                            false, {}, {}, {}, {}, {}, {}, {}, { _, _ -> },
                         )
                     }
                     renderer.Overlays()
@@ -118,8 +118,7 @@ val mosaicSessionGroupsRendererTest by testSuite {
                                 rows = listOf(groupHeader(showArchived = archived)),
                                 showArchivedDirectories = archivedDirectories,
                                 onToggleArchivedDirectories = { archivedDirectories = !archivedDirectories },
-                                onRefresh = { panelActions += "refresh" },
-                                onCollapse = { panelActions += "collapse" },
+                                onNewSession = { panelActions += "new" },
                                 onToggleGroup = {},
                                 onNewInGroup = { created += it.cwd },
                                 onToggleArchived = { toggled += it.cwd; archived = !archived },
@@ -134,29 +133,30 @@ val mosaicSessionGroupsRendererTest by testSuite {
                     renderer.Overlays()
                 }
             }
-            assertTrue(first.lineSequence().first().contains("[↻][—]"), first)
+            assertTrue(first.lineSequence().first().contains("[+][…]"), first)
+            assertFalse(first.lineSequence().first().contains("↻"), first)
+            assertFalse(first.lineSequence().first().contains("—"), first)
             assertTrue(first.lineSequence().drop(1).first().contains("[+][…]"), first)
 
-            click(16, 0)
+            click(22, 0)
             awaitText("[ ] Show archived directories")
             sendKeyEvent(KeyboardEvent(codepoint = 13))
-            awaitText("[↻][—]", absent = "Show archived directories")
+            awaitText("[+][…]", absent = "Show archived directories")
             assertTrue(archivedDirectories)
             assertFalse(archived)
-            click(16, 0)
+            click(22, 0)
             awaitText("[x] Show archived directories")
             sendKeyEvent(KeyboardEvent(codepoint = 27))
-            awaitText("[↻][—]", absent = "Show archived directories")
+            awaitText("[+][…]", absent = "Show archived directories")
             assertTrue(archivedDirectories)
 
             click(19, 0)
-            click(22, 0)
             click(19, 1)
             click(22, 1)
             val menu = awaitText("[ ] Show archived")
             // The narrow panel ends at 24, so this popup is drawn in the wider root host.
             assertTrue(menu.lineSequence().any { it.indexOf("Show archived") >= PanelWidth }, menu)
-            assertEquals(listOf("refresh", "collapse"), panelActions)
+            assertEquals(listOf("new"), panelActions)
             assertEquals(listOf<String?>(null), created)
 
             sendKeyEvent(KeyboardEvent(codepoint = 13))
@@ -184,8 +184,7 @@ val mosaicSessionGroupsRendererTest by testSuite {
                             rows = listOf(groupHeader(), firstRow, secondRow, SessionGroupRow.Limit(null, 7)),
                             showArchivedDirectories = false,
                             onToggleArchivedDirectories = {},
-                            onRefresh = {},
-                            onCollapse = {},
+                            onNewSession = {},
                             onToggleGroup = {},
                             onNewInGroup = {},
                             onToggleArchived = {},
@@ -250,8 +249,7 @@ val mosaicSessionGroupsRendererTest by testSuite {
                         rows = rows,
                         showArchivedDirectories = false,
                         onToggleArchivedDirectories = {},
-                        onRefresh = {},
-                        onCollapse = {},
+                        onNewSession = {},
                         onToggleGroup = {},
                         onNewInGroup = {},
                         onToggleArchived = {},
@@ -315,8 +313,7 @@ val mosaicSessionGroupsRendererTest by testSuite {
                         rows = rows,
                         showArchivedDirectories = false,
                         onToggleArchivedDirectories = {},
-                        onRefresh = {},
-                        onCollapse = {},
+                        onNewSession = {},
                         onToggleGroup = { toggledGroups += it },
                         onNewInGroup = { createdInGroups += it },
                         onToggleArchived = {},

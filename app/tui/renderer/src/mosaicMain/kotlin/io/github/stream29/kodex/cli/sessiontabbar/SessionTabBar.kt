@@ -4,6 +4,7 @@ import androidx.compose.runtime.*
 import com.jakewharton.mosaic.focus.focusCursor
 import com.jakewharton.mosaic.focus.focusable
 import com.jakewharton.mosaic.layout.background
+import com.jakewharton.mosaic.layout.height
 import com.jakewharton.mosaic.layout.width
 import com.jakewharton.mosaic.modifier.Modifier
 import com.jakewharton.mosaic.ui.Box
@@ -29,9 +30,9 @@ private class MosaicSessionTabBarRenderer(
     @Composable
     override fun Frame(
         state: SessionTabBarState, sessions: (@Composable () -> Unit)?,
-        tab: @Composable (SessionTabPresentation, Int) -> Unit, newSession: @Composable () -> Unit,
+        tab: @Composable (SessionTabPresentation, Int) -> Unit,
     ) {
-        val controlsColumns = if (sessions == null) 4 else TabControlsColumns
+        val controlsColumns = if (sessions == null) 0 else TabControlsColumns
         val minimumColumns = controlsColumns + 1
         val tabColumns = (columns - controlsColumns).coerceAtLeast(1)
         val scrollState = rememberScrollState()
@@ -48,11 +49,11 @@ private class MosaicSessionTabBarRenderer(
         }
         // Tiny surfaces retain a tab viewport and page the outer row to reach its controls.
         Box(
-            Modifier.width(columns.coerceAtLeast(1)).horizontalScroll(controlsScrollState)
+            Modifier.width(columns.coerceAtLeast(1)).height(1).horizontalScroll(controlsScrollState)
                 .focusCursor(0).focusable(enabled = columns < minimumColumns),
         ) {
             Row(
-                Modifier.width(columns.coerceAtLeast(minimumColumns)).background(SessionTopBarBackground)
+                Modifier.width(columns.coerceAtLeast(minimumColumns)).height(1).background(SessionTopBarBackground)
                     .scrollablePaging(scrollState, viewportSize = { scrollState.viewportSize }, orientation = ScrollOrientation.Horizontal),
             ) {
                 if (sessions != null) {
@@ -62,8 +63,6 @@ private class MosaicSessionTabBarRenderer(
                 Row(Modifier.width(tabColumns).horizontalScroll(scrollState)) {
                     state.tabs.forEachIndexed { index, presentation -> tab(presentation, index) }
                 }
-                Text(" ")
-                newSession()
             }
         }
     }
@@ -86,11 +85,6 @@ private class MosaicSessionTabBarRenderer(
             color = SessionForeground, selected = selected, onClick = onSelect,
             onSecondaryClick = { position -> onMenu(MosaicSessionTabMenuPlacement(anchor, position)) },
         )
-    }
-
-    @Composable
-    override fun NewSession(selected: Boolean, onClick: () -> Unit) {
-        TuiButton("+", Modifier.background(SessionButtonBackground), color = SessionButtonForeground, selected = selected, onClick = onClick)
     }
 }
 
@@ -115,7 +109,7 @@ internal fun ScrollState.ensureSessionTabRangeVisible(bounds: SessionTabBounds) 
 private const val MaximumTabLabelColumns: Int = 20
 private const val TabBracketsColumns: Int = 2
 private const val TabSpacingColumns: Int = 1
-private const val TabControlsColumns: Int = 15
+private const val TabControlsColumns: Int = 11
 
 private val SessionForeground
     @Composable get() = TuiTheme.colorScheme.onSurface

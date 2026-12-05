@@ -22,14 +22,15 @@ public actual fun SessionGroupsContent(
     viewModel: SessionGroupsViewModel,
     focus: SessionGroupFocus?,
     renderer: SessionGroupsRenderer,
+    onNewSession: suspend () -> Unit,
     onNewInGroup: suspend (SessionGroupKey) -> Unit,
-    onCollapse: () -> Unit,
     onFailure: (Throwable) -> Unit,
 ) {
     key(viewModel) {
         val scope = rememberCoroutineScope()
         val focused = rememberUpdatedState(focus)
         val failure = rememberUpdatedState(onFailure)
+        val requestNewSession = rememberUpdatedState(onNewSession)
         val requestNew = rememberUpdatedState(onNewInGroup)
         val state by viewModel.state.collectAsState()
         val environments by viewModel.environments.collectAsState()
@@ -59,8 +60,7 @@ public actual fun SessionGroupsContent(
             rows = remember(state, focus, environments) { state.rows(focus, environments) },
             showArchivedDirectories = state.showArchivedDirectories,
             onToggleArchivedDirectories = viewModel::toggleArchivedDirectories,
-            onRefresh = viewModel::refresh,
-            onCollapse = onCollapse,
+            onNewSession = { runCommand { requestNewSession.value() } },
             onToggleGroup = { viewModel.toggleGroup(it, focused.value) },
             onNewInGroup = { groupKey ->
                 runCommand {

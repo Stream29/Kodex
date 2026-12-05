@@ -17,14 +17,12 @@ public interface SessionTabBarRenderer {
         state: SessionTabBarState,
         sessions: (@Composable () -> Unit)?,
         tab: @Composable (SessionTabPresentation, index: Int) -> Unit,
-        newSession: @Composable () -> Unit,
     )
     @Composable public fun Sessions(onClick: () -> Unit)
     @Composable public fun Tab(
         tab: SessionTabPresentation, selected: Boolean, first: Boolean,
         onSelect: () -> Unit, onMenu: (SessionTabMenuPlacement) -> Unit,
     )
-    @Composable public fun NewSession(selected: Boolean, onClick: () -> Unit)
 }
 
 /**

@@ -34,6 +34,5 @@ public actual fun SessionTabBarContent(
                 )
             }
         },
-        newSession = { renderer.NewSession(state.selected == null) { currentCallbacks.selectNewSession() } },
     )
 }

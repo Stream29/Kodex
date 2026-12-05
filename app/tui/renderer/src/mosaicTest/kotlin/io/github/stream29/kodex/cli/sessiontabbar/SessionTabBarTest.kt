@@ -29,7 +29,7 @@ import kotlin.test.assertTrue
 private val fixedRunningIndicatorFrame = mutableStateOf("⠋")
 
 val sessionTabBarRendererTest by testSuite {
-    test("plus and ordinary selected tab use mutually exclusive reverse video") {
+    test("selected tab uses reverse video and null selection leaves tabs uninverted") {
         val identity = SessionTabIdentity("persisted")
         var selected by mutableStateOf<SessionTabIdentity?>(null)
         val snapshots = SnapshotStrategy { mosaic ->
@@ -49,20 +49,18 @@ val sessionTabBarRendererTest by testSuite {
                     }
                 }
             }
-            assertTrue(inverted("+").containsMatchIn(newSession), newSession)
+            assertFalse("[+]" in newSession, newSession)
             assertFalse(inverted("Persisted").containsMatchIn(newSession), newSession)
             selected = identity
             val persisted = awaitSnapshot()
             assertTrue(inverted("Persisted").containsMatchIn(persisted), persisted)
-            assertFalse(inverted("+").containsMatchIn(persisted), persisted)
         }
     }
 
-    test("empty tabs retain Sessions and plus pointer and keyboard actions") {
+    test("empty tabs retain Sessions pointer and keyboard actions without plus") {
         var revision by mutableStateOf(0)
         val recording = RecordingCallbacks()
         val callbacks = object : SessionTabBarCallbacks by recording {
-            override fun selectNewSession() { recording.selectNewSession(); revision++ }
             override val sessionsAction: () -> Unit = { recording.sessionsAction(); revision++ }
         }
         runMosaicTest {
@@ -78,24 +76,21 @@ val sessionTabBarRendererTest by testSuite {
                     }
                 }
             }
-            assertTrue("[Sessions]" in initial && "[+]" in initial, initial)
-            sendMouseEvent(MouseEvent(30, 0, MouseEvent.Type.Press, MouseEvent.Button.Left))
-            sendMouseEvent(MouseEvent(30, 0, MouseEvent.Type.Release))
-            awaitSnapshot()
-            assertEquals(1, recording.newSessionCount)
-            sendKeyEvent(KeyboardEvent(codepoint = 13))
-            awaitSnapshot()
-            assertEquals(2, recording.newSessionCount)
-            sendKeyEvent(KeyboardEvent(codepoint = 9))
-            sendKeyEvent(KeyboardEvent(codepoint = 13))
+            assertTrue("[Sessions]" in initial, initial)
+            assertFalse("[+]" in initial, initial)
+            sendMouseEvent(MouseEvent(2, 0, MouseEvent.Type.Press, MouseEvent.Button.Left))
+            sendMouseEvent(MouseEvent(2, 0, MouseEvent.Type.Release))
             awaitSnapshot()
             assertEquals(1, recording.sessionsCount)
+            sendKeyEvent(KeyboardEvent(codepoint = 13))
+            awaitSnapshot()
+            assertEquals(2, recording.sessionsCount)
         }
         assertTrue(recording.selected.isEmpty())
     }
 
-    for (width in listOf(1, 8, 14, 15, 16, 32)) {
-        test("empty top bar clips to $width columns and can page to both controls") {
+    for (width in listOf(1, 8, 11, 12, 16, 32)) {
+        test("empty top bar clips to $width columns and pages back to Sessions") {
             val callbacks = RecordingCallbacks()
             runMosaicTest {
                 val initial = setContentAndSnapshot {
@@ -111,14 +106,13 @@ val sessionTabBarRendererTest by testSuite {
                 }
                 assertTrue(initial.lines().all { it.length <= width }, initial)
                 // Empty tabs leave paging available to the outer controls viewport.
-                val pages = if (width < 16) (16 - width + width - 1) / width else 0
+                val pages = if (width < 12) (12 - width + width - 1) / width else 0
                 var end = initial
                 repeat(pages) {
                     sendKeyEvent(KeyboardEvent(KeyboardEvent.PageDown))
                     end = awaitSnapshot()
                 }
                 assertTrue(end.lines().all { it.length <= width }, end)
-                if (width >= 3) assertTrue("[+]" in end, end)
                 var start = end
                 repeat(pages) {
                     sendKeyEvent(KeyboardEvent(KeyboardEvent.PageUp))
@@ -155,7 +149,8 @@ val sessionTabBarRendererTest by testSuite {
                     }
                 }
             }
-            assertTrue("[Sessions]" in snapshot && "[+]" in snapshot, snapshot)
+            assertTrue("[Sessions]" in snapshot, snapshot)
+            assertFalse("[+]" in snapshot, snapshot)
             assertTrue("[First]" in snapshot, snapshot)
             assertTrue("[⠋" in snapshot, snapshot)
             assertFalse("abcdefghijklmnopqrstuv" in snapshot, snapshot)
@@ -264,15 +259,10 @@ val sessionTabBarRendererTest by testSuite {
 
 private class RecordingCallbacks : SessionTabBarCallbacks {
     val selected = mutableListOf<SessionTabIdentity>()
-    var newSessionCount = 0
     var sessionsCount = 0
 
     override fun select(identity: SessionTabIdentity) {
         selected += identity
-    }
-
-    override fun selectNewSession() {
-        newSessionCount++
     }
 
     override val sessionsAction: () -> Unit = {

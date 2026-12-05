@@ -55,7 +55,6 @@ val sessionTabBarTest by testSuite {
                                 columns = 80,
                                 onSelectTab = {},
                                 onOpenTabMenu = { _, _, _, _ -> },
-                                onSelectNewSession = {},
                                 onOpenSessions = {},
                             )
                         }
@@ -97,7 +96,6 @@ val sessionTabBarTest by testSuite {
                                 columns = 80,
                                 onSelectTab = {},
                                 onOpenTabMenu = { _, _, _, _ -> },
-                                onSelectNewSession = {},
                                 onOpenSessions = {},
                             )
                         }
@@ -134,7 +132,6 @@ val sessionTabBarTest by testSuite {
                                 columns = 80,
                                 onSelectTab = {},
                                 onOpenTabMenu = { _, _, _, _ -> },
-                                onSelectNewSession = {},
                                 onOpenSessions = {},
                             )
                         }
@@ -174,7 +171,6 @@ val sessionTabBarTest by testSuite {
                                 columns = 32,
                                 onSelectTab = {},
                                 onOpenTabMenu = { _, _, _, _ -> },
-                                onSelectNewSession = {},
                                 onOpenSessions = {},
                             )
                         }
@@ -182,7 +178,8 @@ val sessionTabBarTest by testSuite {
                 }
                 assertTrue("[Tab 0]" in initial, initial)
                 assertFalse("[Tab 9]" in initial, initial)
-                assertTrue("[Sessions]" in initial && "[+]" in initial, initial)
+                assertTrue("[Sessions]" in initial, initial)
+                assertFalse("[+]" in initial, initial)
 
                 awaitSnapshot()
                 repeat(4) {
@@ -199,7 +196,8 @@ val sessionTabBarTest by testSuite {
                 }
 
                 assertTrue("[Tab 9]" in latest, latest)
-                assertTrue("[Sessions]" in latest && "[+]" in latest, latest)
+                assertTrue("[Sessions]" in latest, latest)
+                assertFalse("[+]" in latest, latest)
             }
         } finally {
             fixture.close()
@@ -230,7 +228,6 @@ val sessionTabBarTest by testSuite {
                                 columns = 32,
                                 onSelectTab = {},
                                 onOpenTabMenu = { _, _, _, _ -> },
-                                onSelectNewSession = {},
                                 onOpenSessions = {},
                             )
                         }
@@ -248,7 +245,8 @@ val sessionTabBarTest by testSuite {
                 }
 
                 assertTrue("[Tab 2]" in scrolled, scrolled)
-                assertTrue("[Sessions]" in scrolled && "[+]" in scrolled, scrolled)
+                assertTrue("[Sessions]" in scrolled, scrolled)
+                assertFalse("[+]" in scrolled, scrolled)
             }
         } finally {
             fixture.close()
@@ -278,7 +276,6 @@ val sessionTabBarTest by testSuite {
                                 columns = 32,
                                 onSelectTab = {},
                                 onOpenTabMenu = { _, _, _, _ -> },
-                                onSelectNewSession = {},
                                 onOpenSessions = {},
                             )
                         }
@@ -329,7 +326,6 @@ val sessionTabBarTest by testSuite {
                                     menuInitialName = initialName
                                     menuClickPosition = clickPosition
                                 },
-                                onSelectNewSession = {},
                                 onOpenSessions = {},
                             )
                             Text("${selectedTarget != null}/${menuTarget != null}/$menuInitialName")
@@ -374,7 +370,6 @@ val sessionTabBarTest by testSuite {
                                 columns = 80,
                                 onSelectTab = { selected -> selectedTarget = selected },
                                 onOpenTabMenu = { opened, _, _, _ -> menuTarget = opened },
-                                onSelectNewSession = {},
                                 onOpenSessions = {},
                             )
                             Text("${selectedTarget != null}/${menuTarget != null}")

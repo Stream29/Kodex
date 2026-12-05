@@ -24,7 +24,6 @@ internal fun SessionTabBar(
     columns: Int,
     onSelectTab: (AgentTabViewModel) -> Unit,
     onOpenTabMenu: (AgentTabViewModel, String, TuiPopupAnchor, IntOffset?) -> Unit,
-    onSelectNewSession: () -> Unit,
     onOpenSessions: () -> Unit,
 ) {
     val targets = remember { mutableListOf<AgentTabViewModel>() }
@@ -52,8 +51,6 @@ internal fun SessionTabBar(
             override fun select(identity: SessionTabIdentity) {
                 byIdentity[identity]?.target?.let(onSelectTab)
             }
-
-            override fun selectNewSession() = onSelectNewSession()
 
             override val sessionsAction: () -> Unit = onOpenSessions
         },
