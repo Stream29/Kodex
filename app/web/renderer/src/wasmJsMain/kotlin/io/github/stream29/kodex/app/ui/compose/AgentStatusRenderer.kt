@@ -310,8 +310,6 @@ private class ComposeAgentStatusRenderer : AgentStatusRenderer {
                 .semantics { contentDescription = "Working directory: $directory" },
         ) {
             MaterialText(directory, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            Spacer(Modifier.width(4.dp))
-            MaterialText("…", color = colors.onSurfaceVariant)
         }
     }
 
@@ -348,8 +346,6 @@ private class ComposeAgentStatusRenderer : AgentStatusRenderer {
             },
         ) {
             MaterialText(label, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            Spacer(Modifier.width(4.dp))
-            MaterialText("…", color = if (warning) colors.onErrorContainer else colors.onSurfaceVariant)
         }
     }
 
