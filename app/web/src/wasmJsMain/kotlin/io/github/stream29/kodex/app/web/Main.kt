@@ -2,10 +2,16 @@
 
 package io.github.stream29.kodex.app.web
 
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -145,52 +151,104 @@ private fun CloudBrowserApplication() {
     val app = application.takeIf { phase == CloudAuthPhase.Authenticated }
     val connectionState = app?.connectionState?.collectAsState()?.value
     val connectionFailure = app?.connectionFailureReason?.collectAsState()?.value
+    val isDisconnected = connectionState == BackendConnectionState.Failed || phase == CloudAuthPhase.Unavailable
     val bannerMessage = message ?: connectionFailure?.takeIf { connectionState == BackendConnectionState.Failed }
 
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val viewportHeight = maxHeight
+        val colors = MaterialTheme.colorScheme
         Column(Modifier.fillMaxSize()) {
-            FlowRow(
-                Modifier.fillMaxWidth().heightIn(max = viewportHeight / 3)
-                    .verticalScroll(rememberScrollState()).padding(horizontal = 12.dp, vertical = 4.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalArrangement = Arrangement.spacedBy(4.dp),
-                itemVerticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text("Kodex", style = MaterialTheme.typography.titleMedium)
-                if (phase == CloudAuthPhase.Authenticated) {
-                    tokenLabel?.takeIf { it.isNotBlank() }?.let {
-                        UiText(if (hostManagedAuth) "Host: $it" else "Token: $it", UiTextRole.Supporting)
+            Surface(color = colors.surfaceContainer) {
+                Column(Modifier.fillMaxWidth()) {
+                    Row(
+                        Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 3.dp),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text("Kodex", style = MaterialTheme.typography.titleSmall)
+                        Spacer(Modifier.weight(1f))
+                        if (phase == CloudAuthPhase.Authenticated) {
+                            connectionState?.let { state ->
+                                Row(
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Box(
+                                        Modifier.size(6.dp).background(
+                                            when (state) {
+                                                BackendConnectionState.Connected -> colors.primary
+                                                BackendConnectionState.Failed -> colors.error
+                                                else -> colors.outline
+                                            },
+                                            CircleShape,
+                                        ),
+                                    )
+                                    Text(
+                                        tokenLabel?.takeIf { it.isNotBlank() }?.let { "$it · $state" } ?: "$state",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = colors.onSurfaceVariant,
+                                    )
+                                }
+                            }
+                            if (!hostManagedAuth) {
+                                UiAction(
+                                    label = if (signingOut) "Signing out…" else "Sign out",
+                                    onClick = { signOut() },
+                                    enabled = !signingOut,
+                                )
+                            }
+                        }
                     }
-                    connectionState?.let {
-                        UiText("Backend: $it", UiTextRole.Supporting)
-                    }
-                    if (!hostManagedAuth) {
-                        UiAction(
-                            label = if (signingOut) "Signing out…" else "Sign out",
-                            onClick = { signOut() },
-                            enabled = !signingOut,
-                        )
-                    }
+                    HorizontalDivider(color = colors.outlineVariant)
                 }
             }
-            bannerMessage?.let { errorText ->
-                Column(
-                    Modifier.fillMaxWidth().heightIn(max = viewportHeight / 3)
-                        .verticalScroll(rememberScrollState()).padding(horizontal = 12.dp, vertical = 4.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp),
+            if (isDisconnected || bannerMessage != null) {
+                Surface(
+                    Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
+                    shape = RoundedCornerShape(8.dp),
+                    color = colors.errorContainer.copy(alpha = 0.55f),
+                    border = BorderStroke(1.dp, colors.error.copy(alpha = 0.45f)),
                 ) {
-                    UiText(errorText, UiTextRole.Error)
-                    UiActions {
-                        if (message != null) {
-                            UiAction("Dismiss message", { message = null })
+                    Row(
+                        Modifier.fillMaxWidth().heightIn(max = viewportHeight / 3)
+                            .verticalScroll(rememberScrollState()).padding(horizontal = 12.dp, vertical = 8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            if (isDisconnected) {
+                                Text(
+                                    "网络已断开，点击刷新",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = colors.onErrorContainer,
+                                )
+                            }
+                            bannerMessage?.let { errorText ->
+                                Text(
+                                    errorText,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = colors.onErrorContainer.copy(alpha = 0.85f),
+                                )
+                            }
                         }
-                        if (hostManagedAuth && phase == CloudAuthPhase.Authenticated && connectionState == BackendConnectionState.Failed) {
-                            UiAction(
-                                label = "Reconnect",
-                                onClick = { retry++ },
-                                role = UiActionRole.Primary,
-                            )
+                        UiActions {
+                            if (isDisconnected && !hostManagedAuth) {
+                                UiAction(
+                                    label = "刷新页面",
+                                    onClick = { reloadBrowserPage() },
+                                    role = UiActionRole.Primary,
+                                )
+                            }
+                            if (hostManagedAuth && phase == CloudAuthPhase.Authenticated && connectionState == BackendConnectionState.Failed) {
+                                UiAction(
+                                    label = "Reconnect",
+                                    onClick = { retry++ },
+                                    role = UiActionRole.Primary,
+                                )
+                            }
+                            if (message != null) {
+                                UiAction("Dismiss", { message = null })
+                            }
                         }
                     }
                 }
@@ -261,3 +319,6 @@ private external fun signOutBrowserSession(): Promise<JsAny?>
 
 @JsFun("() => globalThis.kodexBrowserAuth.waitForSignIn()")
 private external fun waitForBrowserSignIn(): Promise<JsAny?>
+
+@JsFun("() => { globalThis.location.reload(); }")
+private external fun reloadBrowserPage()

@@ -3,6 +3,8 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="theme-color" media="(prefers-color-scheme: light)" content="#F9F9FF">
+    <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#111318">
     <meta name="referrer" content="strict-origin">
     <title>Kodex Web</title>
     <meta http-equiv="Cache-Control" content="no-cache">
@@ -20,7 +22,7 @@
             <p id="auth-message" role="status"></p>
             <form id="password-login" method="post" hidden>
                 <label>Username
-                    <input name="username" type="text" autocomplete="username webauthn" autocapitalize="none" spellcheck="false" required>
+                    <input name="username" type="text" autocomplete="username webauthn" autocapitalize="none" spellcheck="false" autofocus required>
                 </label>
                 <label>Password
                     <input name="password" type="password" autocomplete="current-password" required>
@@ -31,7 +33,7 @@
             <form id="admin-setup" method="post" hidden>
                 <p>Use the one-time bootstrap code shown in the backend startup log.</p>
                 <label>Bootstrap code
-                    <input name="bootstrap_code" type="text" autocomplete="one-time-code" autocapitalize="none" spellcheck="false" required>
+                    <input name="bootstrap_code" type="text" autocomplete="one-time-code" autocapitalize="none" spellcheck="false" autofocus required>
                 </label>
                 <label>Username
                     <input name="username" type="text" autocomplete="username" autocapitalize="none" spellcheck="false" required>
