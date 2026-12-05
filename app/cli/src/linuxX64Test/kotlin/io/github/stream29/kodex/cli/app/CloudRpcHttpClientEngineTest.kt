@@ -33,10 +33,9 @@ val cloudRpcHttpClientEngineTest by testSuite(compartment = { TestCompartment.Re
         }
     }
 
-    test("clientYmlAndDaemonYmlAreWrittenWithStrict0600OwnerOnlyPosixPermissions") {
+    test("authYmlIsWrittenWithStrict0600OwnerOnlyPosixPermissions") {
         val sandbox = Path(SystemTemporaryDirectory, "kodex-posix-mode-${Random.nextLong().toULong()}")
-        val clientYml = Path(sandbox, "client.yml")
-        val daemonYml = Path(sandbox, "daemon.yml")
+        val authYml = Path(sandbox, "auth.yml")
         val fs = SystemCoroutineFileSystem
         fun posixMode(path: Path): UInt = memScoped {
             val st = alloc<stat>()
@@ -44,9 +43,10 @@ val cloudRpcHttpClientEngineTest by testSuite(compartment = { TestCompartment.Re
             st.st_mode and 0x1ffu // 0777 octal
         }
         try {
-            ClientConfigStore.save(clientYml, "https://kodex.example.com", "client-secret-token", fs)
+            ClientConfigStore.save(authYml, "https://kodex.example.com", "client-secret-token", fs)
+            assertEquals(0x180u, posixMode(authYml), "Expected 0600 permissions on client auth.yml")
             ClientAgentConfigStore.save(
-                daemonYml,
+                authYml,
                 ClientAgentConfig(
                     backendUrl = "https://kodex.example.com",
                     token = "daemon-secret-token",
@@ -54,8 +54,7 @@ val cloudRpcHttpClientEngineTest by testSuite(compartment = { TestCompartment.Re
                     displayName = "Linux Host",
                 ),
             )
-            assertEquals(0x180u, posixMode(clientYml), "Expected 0600 permissions on client.yml")
-            assertEquals(0x180u, posixMode(daemonYml), "Expected 0600 permissions on daemon.yml")
+            assertEquals(0x180u, posixMode(authYml), "Expected 0600 permissions on merged auth.yml")
         } finally {
             suspend fun deleteTree(path: Path) {
                 val meta = fs.metadataOrNull(path) ?: return

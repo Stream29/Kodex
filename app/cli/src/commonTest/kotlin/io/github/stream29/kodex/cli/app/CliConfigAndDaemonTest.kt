@@ -5,7 +5,7 @@ import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.app.faketest.withFakeBackendServices
 import io.github.stream29.kodex.cli.rpc.RpcServices
 import io.github.stream29.kodex.clientagent.ClientAgentConfigStore
-import io.github.stream29.kodex.clientagent.KodexDaemonConfigEnvironmentVariable
+import io.github.stream29.kodex.clientagent.KodexAuthConfigEnvironmentVariable
 import io.github.stream29.kodex.env.protocol.BackendInstanceId
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.mcp.contract.McpAuthenticationState
@@ -50,11 +50,11 @@ val cliConfigAndDaemonTest by testSuite(compartment = { TestCompartment.RealTime
         fs.delete(path, mustExist = false)
     }
 
-    test("kodex config login, status, and logout manage client.yml atomically without leaking tokens or querying MCP") {
+    test("kodex config login, status, and logout manage auth.yml atomically without leaking tokens or querying MCP") {
         val sandbox = Path(SystemTemporaryDirectory, "kodex-cli-config-${Random.nextLong().toULong()}")
         val fakeHome = Path(sandbox, "home-kodex")
-        val defaultClientYml = Path(fakeHome, "client.yml")
-        val customClientYml = Path(sandbox, "custom/client.yml")
+        val defaultAuthYml = Path(fakeHome, "auth.yml")
+        val customAuthYml = Path(sandbox, "custom/auth.yml")
         val fs = SystemCoroutineFileSystem
         val secretToken = "super-secret-frontend-bearer-token"
         val envSecretToken = "super-secret-env-bearer-token"
@@ -95,10 +95,10 @@ val cliConfigAndDaemonTest by testSuite(compartment = { TestCompartment.RealTime
             assertFalse(initialStatus.configured)
             assertNull(initialStatus.backendUrl)
             assertEquals("none", initialStatus.source)
-            assertEquals(defaultClientYml.toString(), initialStatus.configPath)
+            assertEquals(defaultAuthYml.toString(), initialStatus.configPath)
             assertFalse(initialStatus.filePresent)
 
-            // 2. Failed verification aborts BEFORE writing client.yml.
+            // 2. Failed verification aborts BEFORE writing auth.yml.
             assertFailsWith<IllegalStateException> {
                 runConfig(
                     listOf(
@@ -112,9 +112,9 @@ val cliConfigAndDaemonTest by testSuite(compartment = { TestCompartment.RealTime
                     verify = { _, _ -> throw IllegalStateException("Cloud backend rejected authentication (HTTP 401).") },
                 )
             }
-            assertFalse(fs.exists(defaultClientYml))
+            assertFalse(fs.exists(defaultAuthYml))
 
-            // 3. Verified login calls getAuthentication() against real RPC service, normalizes URL, and saves client.yml.
+            // 3. Verified login calls getAuthentication() against real RPC service, normalizes URL, and saves auth.yml.
             val backendRoot = Path(sandbox, "fake-backend")
             fs.createDirectories(backendRoot)
             var verifiedCalls = 0
@@ -139,12 +139,12 @@ val cliConfigAndDaemonTest by testSuite(compartment = { TestCompartment.RealTime
                     val loginReceipt = CliToolJson.decodeFromString(CliConfigLoginOutput.serializer(), loginJson)
                     assertEquals("logged_in", loginReceipt.status)
                     assertEquals("https://kodex.example.com:8443/sub", loginReceipt.backendUrl)
-                    assertEquals(defaultClientYml.toString(), loginReceipt.configPath)
+                    assertEquals(defaultAuthYml.toString(), loginReceipt.configPath)
                     assertTrue(loginReceipt.verified)
                 }
             }
             assertEquals(1, verifiedCalls)
-            assertTrue(fs.exists(defaultClientYml))
+            assertTrue(fs.exists(defaultAuthYml))
             assertTrue(fs.list(fakeHome).none { it.name.endsWith(".tmp") })
 
             // 4. Status with saved client.yml -> source="file", configured=true.
@@ -199,7 +199,7 @@ val cliConfigAndDaemonTest by testSuite(compartment = { TestCompartment.RealTime
             assertEquals("env", fullEnvStatus.source)
             assertTrue(fullEnvStatus.filePresent)
 
-            // 8. --no-verify skips RPC check and respects --config override over KODEX_CLIENT_CONFIG.
+            // 8. --no-verify skips RPC check and respects --config override over KODEX_AUTH_CONFIG.
             val noVerifyJson = runConfig(
                 listOf(
                     "config",
@@ -210,28 +210,28 @@ val cliConfigAndDaemonTest by testSuite(compartment = { TestCompartment.RealTime
                     secretToken,
                     "--no-verify",
                     "--config",
-                    customClientYml.toString(),
+                    customAuthYml.toString(),
                 ),
-                envMap = mapOf(KodexClientConfigEnvironmentVariable to Path(sandbox, "ignored.yml").toString()),
+                envMap = mapOf(KodexAuthConfigEnvironmentVariable to Path(sandbox, "ignored.yml").toString()),
                 verify = { _, _ -> fail("--no-verify must not connect to backend") },
             )
             val noVerifyReceipt = CliToolJson.decodeFromString(CliConfigLoginOutput.serializer(), noVerifyJson)
             assertFalse(noVerifyReceipt.verified)
             assertEquals("http://127.0.0.1:8080", noVerifyReceipt.backendUrl)
-            assertEquals(customClientYml.toString(), noVerifyReceipt.configPath)
-            assertTrue(fs.exists(customClientYml))
+            assertEquals(customAuthYml.toString(), noVerifyReceipt.configPath)
+            assertTrue(fs.exists(customAuthYml))
 
-            // 9. Atomic save failure cleans up temp file and leaves existing client.yml intact.
+            // 9. Atomic save failure cleans up temp file and leaves existing auth.yml intact.
             val failingFs = object : CoroutineFileSystem by fs {
                 override suspend fun atomicMove(source: Path, destination: Path) {
                     throw IllegalStateException("Simulated atomicMove failure")
                 }
             }
             assertFailsWith<IllegalStateException> {
-                ClientConfigStore.save(defaultClientYml, "https://broken.example.com", "new-token", failingFs)
+                ClientConfigStore.save(defaultAuthYml, "https://broken.example.com", "new-token", failingFs)
             }
             assertTrue(fs.list(fakeHome).none { it.name.endsWith(".tmp") })
-            assertEquals("https://kodex.example.com:8443/sub", ClientConfigStore.load(defaultClientYml, fs).backendUrl)
+            assertEquals("https://kodex.example.com:8443/sub", ClientConfigStore.load(defaultAuthYml, fs).backendUrl)
 
             // 10. Idempotent logout removes file first time and reports removed=false second time.
             val firstLogout = CliToolJson.decodeFromString(
@@ -240,7 +240,7 @@ val cliConfigAndDaemonTest by testSuite(compartment = { TestCompartment.RealTime
             )
             assertEquals("logged_out", firstLogout.status)
             assertTrue(firstLogout.removed)
-            assertFalse(fs.exists(defaultClientYml))
+            assertFalse(fs.exists(defaultAuthYml))
 
             val secondLogout = CliToolJson.decodeFromString(
                 CliConfigLogoutOutput.serializer(),
@@ -253,20 +253,20 @@ val cliConfigAndDaemonTest by testSuite(compartment = { TestCompartment.RealTime
         }
     }
 
-    test("resolveCloudBackendConfig and dispatchCliWithToolRpc honor CLI flag > env var > client.yml per field") {
+    test("resolveCloudBackendConfig and dispatchCliWithToolRpc honor CLI flag > env var > auth.yml per field") {
         val sandbox = Path(SystemTemporaryDirectory, "kodex-cli-fallback-${Random.nextLong().toULong()}")
-        val clientYml = Path(sandbox, "client.yml")
+        val authYml = Path(sandbox, "auth.yml")
         val backendRoot = Path(sandbox, "backend")
         val fs = SystemCoroutineFileSystem
         try {
             fs.createDirectories(backendRoot)
             ClientConfigStore.save(
-                path = clientYml,
+                path = authYml,
                 backendUrl = "https://file-backend.example.com:8443/",
                 token = "file-secret-token",
                 fileSystem = fs,
             )
-            val baseEnv = mapOf(KodexClientConfigEnvironmentVariable to clientYml.toString())
+            val baseEnv = mapOf(KodexAuthConfigEnvironmentVariable to authYml.toString())
 
             // Pure file fallback
             val fromFile = resolveCloudBackendConfig(target = null, env = baseEnv::get, fileSystem = fs)
@@ -395,9 +395,9 @@ val cliConfigAndDaemonTest by testSuite(compartment = { TestCompartment.RealTime
                         )
                         assertContains(mcpOut.single(), "pong")
 
-                        // 3) After client.yml is removed (post-logout), zero-flag `kodex session list` emits a
+                        // 3) After auth.yml is removed (post-logout), zero-flag `kodex session list` emits a
                         // structured failure envelope carrying the actionable `kodex config login` message.
-                        fs.delete(clientYml, mustExist = true)
+                        fs.delete(authYml, mustExist = true)
                         val missingOut = mutableListOf<String>()
                         val missingExit = dispatchCliWithToolRpc(
                             arguments = listOf("session", "list"),
@@ -426,7 +426,7 @@ val cliConfigAndDaemonTest by testSuite(compartment = { TestCompartment.RealTime
 
     test("kodex daemon register and run route through KodexCommand to app-client-agent without querying MCP") {
         val sandbox = Path(SystemTemporaryDirectory, "kodex-cli-daemon-${Random.nextLong().toULong()}")
-        val daemonYml = Path(sandbox, "daemon.yml")
+        val authYml = Path(sandbox, "auth.yml")
         val secretAgentToken = "agent-daemon-secret-token"
         try {
             val registerMessages = mutableListOf<Pair<String, Boolean>>()
@@ -455,14 +455,14 @@ val cliConfigAndDaemonTest by testSuite(compartment = { TestCompartment.RealTime
                 executeCliDaemonCommand(
                     command = assertIs<DaemonRegisterCommand>(leaf),
                     output = { msg, err -> registerMessages += msg to err },
-                    env = mapOf(KodexDaemonConfigEnvironmentVariable to daemonYml.toString())::get,
+                    env = mapOf(KodexAuthConfigEnvironmentVariable to authYml.toString())::get,
                 )
             }
             assertEquals(0, registerExit)
             assertTrue(registerMessages.none { (msg, _) -> secretAgentToken in msg })
             assertTrue(registerMessages.any { (msg, err) -> !err && "env-workstation-01" in msg })
 
-            val loaded = ClientAgentConfigStore.load(daemonYml)
+            val loaded = ClientAgentConfigStore.load(authYml)
             assertEquals("https://kodex.example.com:8443", loaded.backendUrl)
             assertEquals(secretAgentToken, loaded.token)
             assertEquals(EnvironmentId("env-workstation-01"), loaded.environmentId)
@@ -471,10 +471,30 @@ val cliConfigAndDaemonTest by testSuite(compartment = { TestCompartment.RealTime
             assertEquals("ws01.local", loaded.hostname)
             assertEquals(2500L, loaded.reconnectDelayMillis)
 
+            // Saving client auth and logging out on the same auth.yml preserves the registered daemon section.
+            ClientConfigStore.save(authYml, "https://kodex.example.com:8443", "client-peer-tok")
+            val logoutStdout = mutableListOf<String>()
+            val logoutExit = dispatchCli(
+                arguments = listOf("config", "logout"),
+                output = { msg, _ -> fail("Unexpected parser output: $msg") },
+                withMcpDomains = { _, _ -> fail("kodex config must NEVER enter withMcpDomains") },
+            ) { leaf ->
+                executeCliConfigCommand(
+                    command = assertIs<ConfigLeafCommand>(leaf),
+                    env = mapOf(KodexAuthConfigEnvironmentVariable to authYml.toString())::get,
+                    writeStdout = logoutStdout::add,
+                )
+            }
+            assertEquals(0, logoutExit)
+            assertTrue(CliToolJson.decodeFromString(CliConfigLogoutOutput.serializer(), logoutStdout.single()).removed)
+            val afterLogout = ClientAgentConfigStore.loadAuth(authYml)
+            assertNull(afterLogout?.clientToken)
+            assertEquals(EnvironmentId("env-workstation-01"), afterLogout?.daemon?.environmentId)
+
             // `kodex daemon run --config <nonexistent>` fails cleanly with nonzero exit code and stderr diagnostic.
             val missingConfigErrors = mutableListOf<Pair<String, Boolean>>()
             val missingExit = dispatchCli(
-                arguments = listOf("daemon", "run", "--config", Path(sandbox, "missing-daemon.yml").toString()),
+                arguments = listOf("daemon", "run", "--config", Path(sandbox, "missing-auth.yml").toString()),
                 output = { msg, _ -> fail("Unexpected parser output: $msg") },
                 withMcpDomains = { _, _ -> fail("kodex daemon must NEVER enter withMcpDomains") },
             ) { leaf ->

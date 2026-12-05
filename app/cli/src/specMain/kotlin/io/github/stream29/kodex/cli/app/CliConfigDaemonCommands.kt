@@ -12,11 +12,11 @@ import com.github.ajalt.clikt.parameters.types.long
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
-/** Environment variable overriding the default persistent client YAML configuration path (`~/.kodex/client.yml`). */
-public const val KodexClientConfigEnvironmentVariable: String = "KODEX_CLIENT_CONFIG"
+/** Environment variable overriding the default unified Kodex auth YAML path (`~/.kodex/auth.yml`). */
+public const val KodexAuthConfigEnvironmentVariable: String = "KODEX_AUTH_CONFIG"
 
-/** Default file name under Kodex Home for persistent Cloud Backend client credentials (`~/.kodex/client.yml`). */
-public const val DefaultClientConfigFileName: String = "client.yml"
+/** Default file name under Kodex Home for unified Cloud Backend client and daemon credentials (`~/.kodex/auth.yml`). */
+public const val DefaultAuthConfigFileName: String = "auth.yml"
 
 /** JSON receipt printed by `kodex config login`. Never includes the Bearer token. */
 @Serializable
@@ -54,7 +54,7 @@ public data class CliConfigLogoutOutput(
 /** `kodex config (login | status | logout)` — persistent Cloud Backend client configuration domain. */
 public class ConfigCommand : KodexGroupCommand(
     "config",
-    "Manage persistent Cloud Backend client configuration (~/.kodex/client.yml).",
+    "Manage persistent Cloud Backend client credentials (~/.kodex/auth.yml).",
     ConfigLoginCommand(),
     ConfigStatusCommand(),
     ConfigLogoutCommand(),
@@ -68,7 +68,7 @@ public sealed class ConfigLeafCommand(
     public val configPath: String? by option(
         "--config",
         metavar = "PATH",
-        help = "Path to client.yml configuration file (defaults to $KodexClientConfigEnvironmentVariable or ~/.kodex/$DefaultClientConfigFileName).",
+        help = "Path to auth.yml configuration file (defaults to $KodexAuthConfigEnvironmentVariable or ~/.kodex/$DefaultAuthConfigFileName).",
     ).convert {
         val trimmed = it.trim()
         if (trimmed.isEmpty()) fail("Config path must not be blank.") else trimmed
@@ -77,7 +77,7 @@ public sealed class ConfigLeafCommand(
 
 public class ConfigLoginCommand : ConfigLeafCommand(
     "login",
-    "Sign in and save Cloud Backend credentials to ~/.kodex/client.yml (0600).",
+    "Sign in and save Cloud Backend client credentials to ~/.kodex/auth.yml (0600).",
 ) {
     public val backendUrl: String? by option(
         "--backend-url",
@@ -139,13 +139,13 @@ public class ConfigStatusCommand : ConfigLeafCommand(
 
 public class ConfigLogoutCommand : ConfigLeafCommand(
     "logout",
-    "Remove the saved Cloud Backend client configuration file (~/.kodex/client.yml).",
+    "Clear saved client credentials from ~/.kodex/auth.yml (removing the file if no daemon section exists).",
 )
 
 /** `kodex daemon (register | run | enroll)` — local Client Agent execution daemon domain. */
 public class DaemonCommand : KodexGroupCommand(
     "daemon",
-    "Register, enroll, or run the local Client Agent execution daemon (~/.kodex/daemon.yml).",
+    "Register, enroll, or run the local Client Agent execution daemon (~/.kodex/auth.yml).",
     DaemonRegisterCommand(),
     DaemonRunCommand(),
     DaemonEnrollCommand(),
@@ -192,7 +192,7 @@ public class DaemonCliOptions : OptionGroup() {
     public val configPath: String? by option(
         "--config",
         metavar = "PATH",
-        help = "Path to daemon.yml configuration file (defaults to KODEX_DAEMON_CONFIG or ~/.kodex/daemon.yml).",
+        help = "Path to auth.yml configuration file (defaults to $KodexAuthConfigEnvironmentVariable or ~/.kodex/$DefaultAuthConfigFileName).",
     ).convert {
         val trimmed = it.trim()
         if (trimmed.isEmpty()) fail("Config path must not be blank.") else trimmed
@@ -220,7 +220,7 @@ public sealed class DaemonLeafCommand(
 
 public class DaemonRegisterCommand : DaemonLeafCommand(
     "register",
-    "Register this environment with an existing token or by signing in, and save daemon.yml (0600).",
+    "Register this environment with an existing token or by signing in, and save to ~/.kodex/auth.yml (0600).",
 ) {
     public val login: CliDeviceLoginOptions by CliDeviceLoginOptions()
 
@@ -234,7 +234,7 @@ public class DaemonRunCommand : DaemonLeafCommand(
 
 public class DaemonEnrollCommand : KodexLeafCommand(
     "enroll",
-    "Redeem a single-use connect token, save daemon.yml, and start the daemon service.",
+    "Redeem a single-use connect token, save ~/.kodex/auth.yml, and start the daemon service.",
     isToolCommand = false,
 ) {
     public val backendUrl: String by option(
@@ -279,7 +279,7 @@ public class DaemonEnrollCommand : KodexLeafCommand(
     public val configPath: String? by option(
         "--config",
         metavar = "PATH",
-        help = "Path to daemon.yml configuration file (defaults to KODEX_DAEMON_CONFIG or ~/.kodex/daemon.yml).",
+        help = "Path to auth.yml configuration file (defaults to $KodexAuthConfigEnvironmentVariable or ~/.kodex/$DefaultAuthConfigFileName).",
     ).convert {
         val trimmed = it.trim()
         if (trimmed.isEmpty()) fail("Config path must not be blank.") else trimmed

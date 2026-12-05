@@ -183,7 +183,7 @@ Authenticated `FrontendClient` operators inspect and manage environments over `/
 On each machine hosting local workspace execution (outbound-only WSS; no inbound ports required on the workstation):
 
 ```bash
-# Approve registration in a browser and save ~/.kodex/daemon.yml (0600).
+# Approve registration in a browser and save the `daemon` section to ~/.kodex/auth.yml (0600).
 # Use --password for a hidden terminal prompt, or --token for a preissued environment token.
 kodex daemon register \
   --backend-url https://kodex.example.com:8443 \
@@ -191,7 +191,7 @@ kodex daemon register \
   --name "Linux Workstation" \
   --backend-id "<backend_instance_id from /healthz>"
 
-# Start outbound daemon (reads ~/.kodex/daemon.yml, KODEX_DAEMON_CONFIG / --config, or KODEX_AGENT_* env vars)
+# Start outbound daemon (reads ~/.kodex/auth.yml, KODEX_AUTH_CONFIG / --config, or KODEX_AGENT_* env vars)
 kodex daemon run
 ```
 
@@ -215,19 +215,19 @@ kodex config login --backend-url https://kodex.example.com:8443
 # Alternatively:
 kodex config login --backend-url https://kodex.example.com:8443 --password --username admin
 
-# Client credentials are saved to ~/.kodex/client.yml (0600).
+# Client credentials are saved to ~/.kodex/auth.yml (0600).
 kodex config status
 
-# Launch TUI, desktop window, local browser bridge, or CLI tools using saved client.yml
+# Launch TUI, desktop window, local browser bridge, or CLI tools using saved auth.yml
 kodex tui
 kodex app
 kodex web
 kodex session list
 
-# Remove saved credentials when done
+# Clear saved client credentials (retains any daemon registration in auth.yml)
 kodex config logout
 
-# Or override per invocation / via environment variables without writing client.yml:
+# Or override per invocation / via environment variables without writing auth.yml:
 export KODEX_BACKEND_URL="https://kodex.example.com:8443"
 export KODEX_BACKEND_TOKEN="$FRONTEND_TOKEN"
 kodex tui --backend-url https://kodex.example.com:8443 --token "$FRONTEND_TOKEN"
@@ -258,7 +258,7 @@ Device authorization uses a five-minute approval code. Compare it with the code 
 
 - **Strict Role Separation & Default-Deny kRPC**: `EnvironmentAgent` tokens are rejected (`403`) on `/rpc/v1`, `/api/v1/auth/login`, and `/api/v1/auth/session`. `AgentCli` credentials are rejected (`403`) on `/agent/v1/connect`, `/api/v1/auth/login`, and `/api/v1/auth/session`, and are strictly confined by the default-deny kRPC matrix on `/rpc/v1`. `FrontendClient` tokens are rejected (`403`) on `/agent/v1/connect`.
 - **No Silent Failover or Auto-Replay**: Each session is bound to one `environment_id`. If an agent drops mid-call, the backend returns `FAILED_DISCONNECTED_UNKNOWN_OUTCOME` (`sideEffectsPossible = true`) and never replays the call on reconnect or fails over to another environment.
-- **Credential Hygiene**: Always replace default passwords in `docker/init-postgres-roles.sql` and `docker-compose.yml` before exposing the service beyond loopback. Protect `~/.kodex/client.yml` (`0600`), `~/.kodex/daemon.yml` (`0600`), and TLS private keys.
+- **Credential Hygiene**: Always replace default passwords in `docker/init-postgres-roles.sql` and `docker-compose.yml` before exposing the service beyond loopback. Protect `~/.kodex/auth.yml` (`0600`) and TLS private keys.
 - **Trusted Proxies**: Restrict `--trusted-proxies` strictly to your actual ingress proxy IP/CIDR; otherwise spoofed `X-Forwarded-*` headers could affect OAuth callback URLs or cookie `Secure` flags.
 - **Database Transport**: For non-loopback PostgreSQL deployments, enable `--pg-ssl-mode verify-full` with `--pg-ssl-root-cert`.
 

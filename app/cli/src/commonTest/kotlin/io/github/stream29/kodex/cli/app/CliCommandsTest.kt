@@ -524,22 +524,22 @@ val cliCommandsTest by testSuite {
 
         // Built-in config and daemon commands NEVER enter withMcpDomains so they work completely offline.
         assertEquals(0, dispatchCli(
-            listOf("config", "status", "--config", "/tmp/isolated-client.yml"),
+            listOf("config", "status", "--config", "/tmp/isolated-auth.yml"),
             { _, _ -> fail("Unexpected output") },
             withMcpDomains = { _, _ -> fail("Built-in config must NEVER query MCP domains") },
         ) { leaf ->
             val status = assertIs<ConfigStatusCommand>(leaf)
-            assertEquals("/tmp/isolated-client.yml", status.configPath)
+            assertEquals("/tmp/isolated-auth.yml", status.configPath)
             0
         })
         assertEquals(0, dispatchCli(
-            listOf("daemon", "register", "--backend-url", "https://kodex.example.com", "--token", "tok", "--env-id", "env-1", "--name", "Node 1", "--config", "/tmp/isolated-daemon.yml"),
+            listOf("daemon", "register", "--backend-url", "https://kodex.example.com", "--token", "tok", "--env-id", "env-1", "--name", "Node 1", "--config", "/tmp/isolated-auth.yml"),
             { _, _ -> fail("Unexpected output") },
             withMcpDomains = { _, _ -> fail("Built-in daemon must NEVER query MCP domains") },
         ) { leaf ->
             val reg = assertIs<DaemonRegisterCommand>(leaf)
             assertEquals("env-1", reg.daemon.envId)
-            assertEquals("/tmp/isolated-daemon.yml", reg.daemon.configPath)
+            assertEquals("/tmp/isolated-auth.yml", reg.daemon.configPath)
             0
         })
         assertEquals(0, dispatchCli(

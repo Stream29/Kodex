@@ -189,19 +189,18 @@ internal class CloudEnvironmentConnectStore(
             ?: candidateTargetName
             ?: "env-${envId.value.take(8)}"
 
-        val label = "env-${displayName.take(64)}"
-        val issued = withContext(tokenStore.ioDispatcher) {
-            tokenStore.createToken(
-                label = label,
-                role = TokenRole.EnvironmentAgent,
-                boundEnvironmentId = envId,
+        val (agentIssued, clientIssued) = withContext(tokenStore.ioDispatcher) {
+            tokenStore.createEnrolledEnvironmentTokens(
+                environmentId = envId,
+                displayName = displayName,
             )
         }
         return RedeemEnrollmentResult.Redeemed(
             EnvironmentEnrollmentRedeemResponse(
                 environmentId = envId,
                 displayName = displayName,
-                agentToken = issued.plaintextToken,
+                agentToken = agentIssued.plaintextToken,
+                clientToken = clientIssued.plaintextToken,
                 backendUrl = stored.backendUrl,
             ),
         )

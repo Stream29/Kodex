@@ -140,6 +140,11 @@ public suspend fun <R> withCloudBackendServer(
         if (revokedIds.isEmpty()) return@setRevocationListener
         businessSubscriptions.revokeAgentCli(revokedIds)
     }
+    val detachEnvTokenListener = activeHub.addEnvironmentTokenRevocationListener { revokedIds ->
+        for (tokenId in revokedIds) {
+            businessSubscriptions.revokeDevice(tokenId)
+        }
+    }
 
     fun cloudAccess(call: ApplicationCall): CloudAccessOperations =
         CloudAccessOperationsImpl(
@@ -221,7 +226,10 @@ public suspend fun <R> withCloudBackendServer(
             installCloudBusinessRoutes(businessAuthentication, businessSubscriptions, commandAdmission, legacy = { call, identity ->
                 val caller = identity.rpcCaller()
                 BusinessLegacyServices(
-                    global = services.authorizedGlobal(caller, if (caller is RpcCallerIdentity.Operator) cloudAccess(call) else null),
+                    global = services.authorizedGlobal(
+                        caller,
+                        if (caller is RpcCallerIdentity.Operator || caller is RpcCallerIdentity.AgentCli) cloudAccess(call) else null,
+                    ),
                     agent = services.authorizedRuntime(caller),
                 )
             }) {
@@ -353,6 +361,7 @@ public suspend fun <R> withCloudBackendServer(
                     try {
                         engine.stopSuspend(gracePeriodMillis = 200, timeoutMillis = 2_000)
                     } finally {
+                        detachEnvTokenListener()
                         runCatching { oauthAttemptStore.close() }
                         runCatching { activeTextStore?.close() }
                     }

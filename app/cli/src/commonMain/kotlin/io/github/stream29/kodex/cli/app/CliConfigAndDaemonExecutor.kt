@@ -1,15 +1,12 @@
 package io.github.stream29.kodex.cli.app
 
-import com.charleskorn.kaml.SingleLineStringStyle
-import com.charleskorn.kaml.Yaml
-import com.charleskorn.kaml.YamlConfiguration
 import io.github.stream29.kodex.clientagent.ClientAgentConfigStore
 import io.github.stream29.kodex.clientagent.ClientAgentDaemonOptions
 import io.github.stream29.kodex.clientagent.ClientAgentEnrollOptions
 import io.github.stream29.kodex.clientagent.CloudDeviceLoginRole
 import io.github.stream29.kodex.clientagent.CloudDeviceLoginTarget
 import io.github.stream29.kodex.clientagent.clientAgentWebSocketUrl
-import io.github.stream29.kodex.clientagent.defaultClientAgentConfigFile
+import io.github.stream29.kodex.clientagent.defaultKodexAuthFile
 import io.github.stream29.kodex.clientagent.executeClientAgentEnroll
 import io.github.stream29.kodex.clientagent.executeClientAgentRegister
 import io.github.stream29.kodex.clientagent.executeClientAgentRun
@@ -24,8 +21,6 @@ import io.github.stream29.kodex.utils.kotlinxiocoroutines.writePrivateStringAtom
 import io.github.stream29.kodex.utils.osenvironment.environmentVariable
 import kotlinx.io.files.Path
 import kotlinx.serialization.ExperimentalSerializationApi
-import kotlinx.serialization.SerialName
-import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 
 internal data class PartialClientConfig(
@@ -35,24 +30,6 @@ internal data class PartialClientConfig(
     override fun toString(): String =
         "PartialClientConfig(backendUrl=$backendUrl, token=${if (token != null) "<redacted>" else "null"})"
 }
-
-@Serializable
-private data class ClientConfigYamlPayload(
-    @SerialName("backend_url")
-    val backendUrl: String? = null,
-    val token: String? = null,
-) {
-    override fun toString(): String =
-        "ClientConfigYamlPayload(backendUrl=$backendUrl, token=${if (token != null) "<redacted>" else "null"})"
-}
-
-private val ClientConfigYaml: Yaml = Yaml(
-    configuration = YamlConfiguration(
-        encodeDefaults = false,
-        strictMode = false,
-        singleLineStringStyle = SingleLineStringStyle.PlainExceptAmbiguous,
-    ),
-)
 
 @OptIn(ExperimentalSerializationApi::class)
 private val CliConfigReceiptJson: Json = Json {
@@ -70,9 +47,9 @@ internal fun resolveClientConfigPath(
 ): Path {
     val explicit = explicitPath?.trim()?.takeIf(String::isNotEmpty)
     if (explicit != null) return Path(explicit)
-    val fromEnv = env(KodexClientConfigEnvironmentVariable)?.trim()?.takeIf(String::isNotEmpty)
+    val fromEnv = env(KodexAuthConfigEnvironmentVariable)?.trim()?.takeIf(String::isNotEmpty)
     if (fromEnv != null) return Path(fromEnv)
-    return Path(defaultHome(), DefaultClientConfigFileName)
+    return Path(defaultHome(), DefaultAuthConfigFileName)
 }
 
 internal object ClientConfigStore {
@@ -83,9 +60,9 @@ internal object ClientConfigStore {
         val yamlText = fileSystem.readString(path)
         if (yamlText.isBlank()) return PartialClientConfig()
         val parsed = try {
-            ClientConfigYaml.decodeFromString(ClientConfigYamlPayload.serializer(), yamlText)
+            ClientAgentConfigStore.decodeAuth(yamlText, path)
         } catch (_: Exception) {
-            throw IllegalStateException("Invalid client configuration YAML at $path.")
+            throw IllegalStateException("Invalid auth configuration YAML at $path.")
         }
         val validatedUrl = parsed.backendUrl?.trim()?.takeIf(String::isNotEmpty)?.let { rawUrl ->
             try {
@@ -94,11 +71,11 @@ internal object ClientConfigStore {
                 throw IllegalStateException("Invalid backend_url in $path: ${e.message}")
             }
         }
-        val validatedToken = parsed.token?.let { rawToken ->
+        val validatedToken = parsed.clientToken?.let { rawToken ->
             try {
                 validateBackendTokenValue(rawToken)
             } catch (e: IllegalArgumentException) {
-                throw IllegalStateException("Invalid token in $path: ${e.message}")
+                throw IllegalStateException("Invalid client_token in $path: ${e.message}")
             }
         }
         return PartialClientConfig(backendUrl = validatedUrl, token = validatedToken)
@@ -112,9 +89,12 @@ internal object ClientConfigStore {
     ) {
         val normalizedUrl = parseCloudBackendUrl(backendUrl)
         val validatedToken = validateBackendTokenValue(token)
-        val encoded = ClientConfigYaml.encodeToString(
-            ClientConfigYamlPayload.serializer(),
-            ClientConfigYamlPayload(backendUrl = normalizedUrl, token = validatedToken),
+        val existingYaml = if (fileSystem.exists(path)) fileSystem.readString(path) else null
+        val encoded = ClientAgentConfigStore.mergeClientAuth(
+            existingYaml = existingYaml,
+            backendUrl = normalizedUrl,
+            clientToken = validatedToken,
+            sourcePath = path,
         )
         writePrivateFileAtomically(fileSystem, path, encoded)
     }
@@ -214,15 +194,30 @@ internal suspend fun executeCliConfigCommand(
         }
         is ConfigLogoutCommand -> {
             val existed = fileSystem.exists(configPath)
-            if (existed) {
-                fileSystem.delete(configPath, mustExist = false)
+            val removed = if (existed) {
+                val existingYaml = fileSystem.readString(configPath)
+                val updatedYaml = ClientAgentConfigStore.clearClientAuth(existingYaml, configPath)
+                if (updatedYaml == null) {
+                    fileSystem.delete(configPath, mustExist = false)
+                    true
+                } else {
+                    val hadClientToken = runCatching {
+                        ClientAgentConfigStore.decodeAuth(existingYaml, configPath).clientToken != null
+                    }.getOrDefault(false)
+                    if (hadClientToken) {
+                        writePrivateFileAtomically(fileSystem, configPath, updatedYaml)
+                    }
+                    hadClientToken
+                }
+            } else {
+                false
             }
             writeStdout(
                 CliConfigReceiptJson.encodeToString(
                     CliConfigLogoutOutput.serializer(),
                     CliConfigLogoutOutput(
                         status = "logged_out",
-                        removed = existed,
+                        removed = removed,
                         configPath = configPath.toString(),
                     ),
                 ),
@@ -300,8 +295,8 @@ private suspend fun authorizeDaemonRegistration(
     val backendUrl = options.backendUrl
         ?: env("KODEX_AGENT_BACKEND_URL")?.trim()?.takeIf(String::isNotEmpty)
         ?: throw IllegalArgumentException("Missing --backend-url (or KODEX_AGENT_BACKEND_URL).")
-    val path = options.configPath?.let(::Path) ?: defaultClientAgentConfigFile(env)
-    val existing = if (SystemCoroutineFileSystem.exists(path)) ClientAgentConfigStore.load(path) else null
+    val path = options.configPath?.let(::Path) ?: defaultKodexAuthFile(env)
+    val existing = ClientAgentConfigStore.loadAuth(path)?.daemon
     val sameTarget = existing?.takeIf {
         it.environmentId == id &&
             clientAgentWebSocketUrl(it.backendUrl, it.allowInsecureLoopback) ==

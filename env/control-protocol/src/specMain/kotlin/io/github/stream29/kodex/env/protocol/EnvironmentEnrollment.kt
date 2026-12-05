@@ -18,7 +18,7 @@ public fun normalizeOptionalEnvironmentDisplayName(raw: String?): String? {
     return trimmed
 }
 
-/** Exchanges a single-use enrollment token for a durable bound [TokenRole.EnvironmentAgent] credential. */
+/** Exchanges a single-use enrollment token for paired [TokenRole.EnvironmentAgent] and 1:1 [TokenRole.FrontendClient] credentials. */
 @Serializable
 public data class EnvironmentEnrollmentRedeemRequest(
     @SerialName("enrollment_token")
@@ -42,9 +42,11 @@ public data class EnvironmentEnrollmentRedeemResponse(
     public val displayName: String,
     @SerialName("agent_token")
     public val agentToken: String,
+    @SerialName("client_token")
+    public val clientToken: String,
     @SerialName("backend_url")
     public val backendUrl: String,
 ) {
     override fun toString(): String =
-        "EnvironmentEnrollmentRedeemResponse(environmentId=$environmentId, displayName=$displayName, agentToken=<redacted>, backendUrl=$backendUrl)"
+        "EnvironmentEnrollmentRedeemResponse(environmentId=$environmentId, displayName=$displayName, agentToken=<redacted>, clientToken=<redacted>, backendUrl=$backendUrl)"
 }

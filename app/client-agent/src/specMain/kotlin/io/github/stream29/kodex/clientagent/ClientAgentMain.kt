@@ -29,7 +29,7 @@ public data class ClientAgentDaemonOptions(
 }
 
 /**
- * Validates and persists Client Agent daemon registration (`~/.kodex/daemon.yml`),
+ * Validates and persists Client Agent daemon registration into `~/.kodex/auth.yml`,
  * returning the process exit code.
  */
 public expect suspend fun executeClientAgentRegister(
@@ -50,7 +50,8 @@ public expect suspend fun executeClientAgentRun(
 
 /**
  * CLI options for `kodex daemon enroll`, which exchanges a single-use enrollment token,
- * persists `daemon.yml`, and launches the daemon as a background service (or foreground).
+ * persists unified `~/.kodex/auth.yml` (`daemon` + 1:1 `client_token`), and launches the daemon
+ * as a background service (or foreground).
  */
 public data class ClientAgentEnrollOptions(
     public val backendUrl: String,
@@ -76,7 +77,7 @@ public data class ClientAgentEnrollOptions(
 }
 
 /**
- * Exchanges a single-use enrollment token, stores `daemon.yml`, and starts the daemon service.
+ * Exchanges a single-use enrollment token, stores unified `~/.kodex/auth.yml`, and starts the daemon service.
  */
 public expect suspend fun executeClientAgentEnroll(
     options: ClientAgentEnrollOptions,

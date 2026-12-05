@@ -165,13 +165,13 @@ public class CloudBackendOptions : OptionGroup() {
     public val backendUrl: String? by option(
         "--backend-url",
         metavar = "URL",
-        help = "Cloud backend base URL (https://<host>[:port][/base] or http://...; defaults to $KodexBackendUrlEnvironmentVariable or ~/.kodex/client.yml).",
+        help = "Cloud backend base URL (https://<host>[:port][/base] or http://...; defaults to $KodexBackendUrlEnvironmentVariable or ~/.kodex/auth.yml).",
     ).convert { parseCloudBackendUrl(it) }
 
     public val token: String? by option(
         "--token",
         metavar = "TOKEN",
-        help = "Device Bearer token for the cloud backend (defaults to $KodexBackendTokenEnvironmentVariable or ~/.kodex/client.yml).",
+        help = "Device Bearer token for the cloud backend (defaults to $KodexBackendTokenEnvironmentVariable or ~/.kodex/auth.yml).",
     ).convert { validateBackendTokenValue(it) }
 
     public fun resolve(): CliBackendTarget? {

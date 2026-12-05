@@ -5,36 +5,87 @@ package io.github.stream29.kodex.clientagent
 import kotlinx.io.files.Path
 
 /**
- * Environment variable overriding the default Client Agent daemon configuration file path.
+ * Environment variable overriding the default unified Kodex auth configuration file path (`~/.kodex/auth.yml`).
  */
-public const val KodexDaemonConfigEnvironmentVariable: String = "KODEX_DAEMON_CONFIG"
+public const val KodexAuthConfigEnvironmentVariable: String = "KODEX_AUTH_CONFIG"
 
 /**
- * Default relative path under the user's home directory for Client Agent daemon registration YAML.
+ * Default relative path under the user's home directory for unified Kodex client and daemon credentials.
  */
-public const val DefaultClientAgentConfigRelativePath: String = ".kodex/daemon.yml"
+public const val DefaultKodexAuthRelativePath: String = ".kodex/auth.yml"
 
 /**
- * Returns the default local YAML config file path ([KodexDaemonConfigEnvironmentVariable] when set,
- * otherwise `~/.kodex/daemon.yml`).
+ * Unified snapshot loaded from `~/.kodex/auth.yml`.
+ *
+ * [toString] strictly redacts [clientToken] and any [daemon] credential.
  */
-public expect fun defaultClientAgentConfigFile(
+public data class KodexAuthSnapshot(
+    public val backendUrl: String? = null,
+    public val clientToken: String? = null,
+    public val daemon: ClientAgentConfig? = null,
+) {
+    override fun toString(): String =
+        "KodexAuthSnapshot(" +
+            "backendUrl=$backendUrl, " +
+            "clientToken=${if (clientToken != null) "<redacted>" else "null"}, " +
+            "daemon=$daemon" +
+            ")"
+}
+
+/**
+ * Returns the default local YAML auth config file path ([KodexAuthConfigEnvironmentVariable] when set,
+ * otherwise `~/.kodex/auth.yml`).
+ */
+public expect fun defaultKodexAuthFile(
     env: ((String) -> String?)? = null,
 ): Path
 
 /**
- * Loads and saves Client Agent daemon registration YAML (`daemon.yml`) without storing business data
+ * Loads and saves unified Kodex auth YAML (`~/.kodex/auth.yml`) without storing business data
  * or logging credentials.
  */
 public expect object ClientAgentConfigStore {
     /**
-     * Reads and validates [ClientAgentConfig] from [path].
+     * Reads and validates [ClientAgentConfig] from the `daemon` section of [path].
      */
     public suspend fun load(path: Path): ClientAgentConfig
 
     /**
-     * Atomically persists [config] to [path], creating parent directories and restricting permissions
-     * to owner-only (`0600`) where supported by the host OS.
+     * Atomically persists [config] into the `daemon` section of [path] while preserving any
+     * matching `client_token`, creating parent directories and restricting permissions to `0600`.
      */
     public suspend fun save(path: Path, config: ClientAgentConfig)
+
+    /**
+     * Atomically persists both enrolled [config] (`daemon` section) and its 1:1 [clientToken]
+     * into [path] with owner-only (`0600`) permissions.
+     */
+    public suspend fun saveEnrolled(path: Path, config: ClientAgentConfig, clientToken: String)
+
+    /**
+     * Reads the full [KodexAuthSnapshot] from [path], or `null` when [path] does not exist.
+     */
+    public suspend fun loadAuth(path: Path): KodexAuthSnapshot?
+
+    /**
+     * Decodes a [KodexAuthSnapshot] from raw YAML [yamlText].
+     */
+    public fun decodeAuth(yamlText: String, sourcePath: Path? = null): KodexAuthSnapshot
+
+    /**
+     * Merges [backendUrl] and [clientToken] into [existingYaml] (preserving a `daemon` section
+     * only when its normalized backend endpoint matches [backendUrl]) and returns encoded YAML.
+     */
+    public fun mergeClientAuth(
+        existingYaml: String?,
+        backendUrl: String,
+        clientToken: String,
+        sourcePath: Path? = null,
+    ): String
+
+    /**
+     * Clears `client_token` from [existingYaml], returning updated YAML if a `daemon` section
+     * remains, or `null` when the file should be removed.
+     */
+    public fun clearClientAuth(existingYaml: String?, sourcePath: Path? = null): String?
 }

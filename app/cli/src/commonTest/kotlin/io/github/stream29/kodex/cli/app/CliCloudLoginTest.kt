@@ -6,7 +6,7 @@ import io.github.stream29.kodex.backend.BackendBusinessProtocol
 import io.github.stream29.kodex.clientagent.ClientAgentConfigStore
 import io.github.stream29.kodex.clientagent.CloudDeviceLoginRole
 import io.github.stream29.kodex.clientagent.CloudDeviceLoginTarget
-import io.github.stream29.kodex.clientagent.KodexDaemonConfigEnvironmentVariable
+import io.github.stream29.kodex.clientagent.KodexAuthConfigEnvironmentVariable
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSystem
 import kotlinx.coroutines.CancellationException
@@ -28,8 +28,8 @@ val cliCloudLoginTest by testSuite(compartment = { TestCompartment.RealTime }) {
     test("config login prompts for a URL, defaults to browser, and reuses the saved URL for renewal") {
         withLoginSandbox { sandbox ->
             val fs = SystemCoroutineFileSystem
-            val path = Path(sandbox, "client-override.yml")
-            val env = mapOf(KodexClientConfigEnvironmentVariable to path.toString())
+            val path = Path(sandbox, "auth-override.yml")
+            val env = mapOf(KodexAuthConfigEnvironmentVariable to path.toString())
             val prompts = ArrayDeque(listOf("$BackendUrl/", "", ""))
             val receivedTargets = mutableListOf<CloudDeviceLoginTarget>()
             val login = CliCloudLogin(
@@ -51,7 +51,7 @@ val cliCloudLoginTest by testSuite(compartment = { TestCompartment.RealTime }) {
                     executeCliConfigCommand(
                         assertIs<ConfigLoginCommand>(it),
                         env = env::get,
-                        defaultHome = { fail("KODEX_CLIENT_CONFIG must take precedence") },
+                        defaultHome = { fail("KODEX_AUTH_CONFIG must take precedence") },
                         verifyConnection = { url, token ->
                             assertEquals(BackendUrl, url)
                             assertEquals(IssuedToken, token)
@@ -70,7 +70,7 @@ val cliCloudLoginTest by testSuite(compartment = { TestCompartment.RealTime }) {
 
     test("password stdin passes the supplied password without trimming and never prompts on a pipe") {
         withLoginSandbox { sandbox ->
-            val path = Path(sandbox, "client.yml")
+            val path = Path(sandbox, "auth.yml")
             val secret = "  significant whitespace  "
             var passwordReads = 0
             var issuances = 0
@@ -142,7 +142,7 @@ val cliCloudLoginTest by testSuite(compartment = { TestCompartment.RealTime }) {
 
     test("TUI only starts recovery for missing or rejected implicit credentials and saves only after preflight succeeds") {
         withLoginSandbox { sandbox ->
-            val path = Path(sandbox, "client.yml")
+            val path = Path(sandbox, "auth.yml")
             val selectedTargets = mutableListOf<CloudDeviceLoginTarget>()
             val unexpectedLogin = CliCloudLogin(
                 terminal = CliLoginTerminal(isInteractive = { true }, prompt = { fail("Unexpected sign-in prompt") }),
@@ -229,10 +229,10 @@ val cliCloudLoginTest by testSuite(compartment = { TestCompartment.RealTime }) {
 
     test("daemon auto-mints for the exact environment, respects insecure loopback policy, and preserves daemon store") {
         withLoginSandbox { sandbox ->
-            val path = Path(sandbox, "daemon.yml")
+            val path = Path(sandbox, "auth.yml")
             val messages = mutableListOf<Pair<String, Boolean>>()
             var issuances = 0
-            val env = mutableMapOf(KodexDaemonConfigEnvironmentVariable to path.toString())
+            val env = mutableMapOf(KodexAuthConfigEnvironmentVariable to path.toString())
             val login = CliCloudLogin(
                 terminal = CliLoginTerminal(isInteractive = { false }),
                 browserLogin = { url, target, allowInsecure ->

@@ -53,71 +53,63 @@ class ClientAgentConfigAndCliTest {
     }
 
     @Test
-    fun legacyDaemonYamlCapabilitiesPreCheckFailsClosedOnRestrictedSubsetAndIgnoresLocalMcp(): Unit = runBlocking {
-        val tempDir = createTempTestDirectory("kodex-legacy-yaml")
+    fun unifiedAuthYmlMergesClientAndDaemonSectionsAndPreservesMatchingEndpoints(): Unit = runBlocking {
+        val tempDir = createTempTestDirectory("kodex-unified-auth")
         try {
-            // 1. Full remaining standard surface (including retired LocalMcp) + legacy local_mcp_servers -> allowed
-            val fullLegacyPath = Path(tempDir, "full-legacy.yml")
-            SystemCoroutineFileSystem.writeString(
-                fullLegacyPath,
-                """
-                backend_url: https://kodex.example.com
-                token: tok-legacy-full
-                environment_id: env-legacy-1
-                display_name: Legacy Full
-                max_frame_bytes: 4194304
-                max_concurrent_calls: 12
-                capabilities:
-                  - Shell
-                  - Filesystem
-                  - Directory
-                  - ContextDiscovery
-                  - LocalMcp
-                  - Hooks
-                local_mcp_servers:
-                  idea:
-                    type: stdio
-                    command: /bin/echo
-                """.trimIndent(),
+            val authPath = Path(tempDir, "auth.yml")
+            val daemonCfg = ClientAgentConfig(
+                backendUrl = "https://kodex.example.com/sub",
+                token = "daemon-secret-tok",
+                environmentId = EnvironmentId("env-unified-1"),
+                displayName = "Unified Host",
+                agentConfigFile = authPath,
             )
-            val loadedFull = ClientAgentConfigStore.load(fullLegacyPath)
-            assertEquals(4_194_304, loadedFull.capabilities.maxFrameBytes)
-            assertEquals(12, loadedFull.capabilities.maxConcurrentCalls)
 
-            // 2. Restricted non-empty subset -> MUST fail closed
-            val restrictedPath = Path(tempDir, "restricted.yml")
-            SystemCoroutineFileSystem.writeString(
-                restrictedPath,
-                """
-                backend_url: https://kodex.example.com
-                token: tok-legacy-restricted
-                environment_id: env-legacy-2
-                display_name: Legacy Restricted
-                capabilities:
-                  - Shell
-                  - Directory
-                """.trimIndent(),
-            )
-            val restrictedError = assertFailsWith<IllegalArgumentException> {
-                ClientAgentConfigStore.load(restrictedPath)
-            }
-            assertTrue("capabilities" in restrictedError.message.orEmpty())
+            // 1. Enrolled save writes both client_token and daemon atomically.
+            ClientAgentConfigStore.saveEnrolled(authPath, daemonCfg, "client-1to1-tok")
+            val snapshot1 = ClientAgentConfigStore.loadAuth(authPath)
+            assertEquals("https://kodex.example.com/sub", snapshot1?.backendUrl)
+            assertEquals("client-1to1-tok", snapshot1?.clientToken)
+            assertEquals(daemonCfg, snapshot1?.daemon)
+            assertFalse("client-1to1-tok" in snapshot1.toString())
 
-            // 3. Empty capabilities list -> MUST fail closed
-            val emptyCapsPath = Path(tempDir, "empty-caps.yml")
-            SystemCoroutineFileSystem.writeString(
-                emptyCapsPath,
-                """
-                backend_url: https://kodex.example.com
-                token: tok-legacy-empty
-                environment_id: env-legacy-3
-                display_name: Legacy Empty
-                capabilities: []
-                """.trimIndent(),
+            // 2. Client login on the same normalized endpoint updates client_token and keeps daemon untouched.
+            val mergedSame = ClientAgentConfigStore.mergeClientAuth(
+                existingYaml = SystemCoroutineFileSystem.readString(authPath),
+                backendUrl = "HTTPS://KODEX.EXAMPLE.COM:443/sub/",
+                clientToken = "updated-client-tok",
+                sourcePath = authPath,
             )
-            assertFailsWith<IllegalArgumentException> {
-                ClientAgentConfigStore.load(emptyCapsPath)
-            }
+            SystemCoroutineFileSystem.writeString(authPath, mergedSame)
+            val snapshot2 = ClientAgentConfigStore.loadAuth(authPath)
+            assertEquals("updated-client-tok", snapshot2?.clientToken)
+            assertEquals(daemonCfg.environmentId, snapshot2?.daemon?.environmentId)
+
+            // 3. Re-saving daemon preserves matching client_token.
+            ClientAgentConfigStore.save(authPath, daemonCfg.copy(displayName = "Renamed Unified"))
+            val snapshot3 = ClientAgentConfigStore.loadAuth(authPath)
+            assertEquals("updated-client-tok", snapshot3?.clientToken)
+            assertEquals("Renamed Unified", snapshot3?.daemon?.displayName)
+
+            // 4. Clearing client_token keeps daemon intact; switching backend drops mismatched daemon.
+            val cleared = ClientAgentConfigStore.clearClientAuth(
+                SystemCoroutineFileSystem.readString(authPath),
+                authPath,
+            )
+            val snapshot4 = ClientAgentConfigStore.decodeAuth(cleared!!, authPath)
+            assertEquals(null, snapshot4.clientToken)
+            assertEquals("Renamed Unified", snapshot4.daemon?.displayName)
+
+            val mergedOther = ClientAgentConfigStore.mergeClientAuth(
+                existingYaml = cleared,
+                backendUrl = "https://other.example.com",
+                clientToken = "other-client-tok",
+                sourcePath = authPath,
+            )
+            val snapshot5 = ClientAgentConfigStore.decodeAuth(mergedOther, authPath)
+            assertEquals("other-client-tok", snapshot5.clientToken)
+            assertEquals(null, snapshot5.daemon)
+            assertEquals(null, ClientAgentConfigStore.clearClientAuth(mergedOther, authPath))
         } finally {
             deleteRecursively(tempDir)
         }
@@ -226,13 +218,13 @@ class ClientAgentConfigAndCliTest {
     @Test
     fun cliRegisterCommandSavesConfigWithoutLeakingToken() = runBlocking {
         val tempDir = createTempTestDirectory("kodex-daemon-cli")
-        val configFile = Path(tempDir, "daemon.yml")
-        val envOverrideFile = Path(tempDir, "env-daemon.yml")
+        val configFile = Path(tempDir, "auth.yml")
+        val envOverrideFile = Path(tempDir, "env-auth.yml")
         try {
-            assertEquals(".kodex/daemon.yml", DefaultClientAgentConfigRelativePath)
+            assertEquals(".kodex/auth.yml", DefaultKodexAuthRelativePath)
             assertEquals(
                 envOverrideFile,
-                defaultClientAgentConfigFile(env = mapOf(KodexDaemonConfigEnvironmentVariable to envOverrideFile.toString())::get),
+                defaultKodexAuthFile(env = mapOf(KodexAuthConfigEnvironmentVariable to envOverrideFile.toString())::get),
             )
 
             val messages = mutableListOf<Pair<String, Boolean>>()
@@ -265,20 +257,20 @@ class ClientAgentConfigAndCliTest {
             assertEquals(BackendInstanceId("backend-01"), loaded.expectedBackendInstanceId)
             assertEquals(configFile, loaded.agentConfigFile)
 
-            // Verify KODEX_DAEMON_CONFIG env var override when --config is omitted.
+            // Verify KODEX_AUTH_CONFIG env var override when --config is omitted.
             val envExitCode = executeClientAgentRegister(
                 options = ClientAgentDaemonOptions(
                     backendUrl = "https://backend.example.com",
                     token = secretToken,
-                    envId = "env-from-daemon-env",
+                    envId = "env-from-auth-env",
                     displayName = "Env Override Node",
                 ),
                 output = { msg, _ -> assertFalse(secretToken in msg) },
-                env = mapOf(KodexDaemonConfigEnvironmentVariable to envOverrideFile.toString())::get,
+                env = mapOf(KodexAuthConfigEnvironmentVariable to envOverrideFile.toString())::get,
             )
             assertEquals(0, envExitCode)
             val envLoaded = ClientAgentConfigStore.load(envOverrideFile)
-            assertEquals(EnvironmentId("env-from-daemon-env"), envLoaded.environmentId)
+            assertEquals(EnvironmentId("env-from-auth-env"), envLoaded.environmentId)
 
             // Verify atomic write cleans up temp file and preserves existing daemon.yml on move failure.
             val failingFs = object : CoroutineFileSystem by SystemCoroutineFileSystem {

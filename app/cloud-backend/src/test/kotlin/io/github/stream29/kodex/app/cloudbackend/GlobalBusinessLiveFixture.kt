@@ -92,6 +92,9 @@ internal suspend fun withGlobalBusinessLiveFixture(block: suspend GlobalLiveFixt
                 val hub = cloud.environmentHub
                 val passkey = CloudPasskeyAuth(admin, CloudPasskeyStore(database), tokens, cloud.backendInstanceId)
                 val subscriptions = CloudBusinessSubscriptions(this)
+                val detachEnvTokens = hub.addEnvironmentTokenRevocationListener { ids ->
+                    for (tokenId in ids) subscriptions.revokeDevice(tokenId)
+                }
                 // Use the same live owner, invocation, environment and generation checks as the public root.
                 val authentication = CloudBusinessAuthentication(config, proxies, database, tokens, registry) { host ->
                     val owner = services.sessionRepository.openSessions.value[host.agentId]
@@ -101,7 +104,11 @@ internal suspend fun withGlobalBusinessLiveFixture(block: suspend GlobalLiveFixt
                         services.sessionRepository.openSessions.value[host.agentId] === owner && owner.isActive &&
                         hub.activeGeneration(host.environmentId) == host.connectionGeneration
                 }
-                val access = CloudAccessOperationsImpl(tokens, passkey.store, admin, password, "fixture", subscriptions::revokeDevice)
+                val connectStore = CloudEnvironmentConnectStore(redis, tokens)
+                val access = CloudAccessOperationsImpl(
+                    tokens, passkey.store, admin, password, "fixture", subscriptions::revokeDevice,
+                    connectStore = connectStore, backendBaseUrl = "http://127.0.0.1",
+                )
                 val observations = ConcurrentLinkedQueue<BusinessObservationEvent>()
                 val dropCreate = AtomicBoolean(false)
                 val eofGroups = AtomicBoolean(false)
@@ -144,7 +151,7 @@ internal suspend fun withGlobalBusinessLiveFixture(block: suspend GlobalLiveFixt
                         installCloudBusinessRoutes(authentication, subscriptions, admission, legacy = { _, identity ->
                             val caller = identity.rpcCaller()
                             BusinessLegacyServices(
-                                services.authorizedGlobal(caller, access.takeIf { caller is RpcCallerIdentity.Operator }),
+                                services.authorizedGlobal(caller, access.takeIf { caller is RpcCallerIdentity.Operator || caller is RpcCallerIdentity.AgentCli }),
                                 services.authorizedRuntime(caller),
                             )
                         }, observe = { event ->
@@ -161,6 +168,7 @@ internal suspend fun withGlobalBusinessLiveFixture(block: suspend GlobalLiveFixt
                         observations, dropCreate, eofGroups, eofGroup).block()
                 } finally {
                     withContext(NonCancellable) {
+                        detachEnvTokens()
                         notice.cancelAndJoin()
                         subscriptions.stop()
                         netty.stopSuspend(gracePeriodMillis = 0, timeoutMillis = 2_000)

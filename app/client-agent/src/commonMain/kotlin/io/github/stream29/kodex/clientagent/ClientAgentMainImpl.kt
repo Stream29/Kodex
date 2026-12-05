@@ -26,15 +26,11 @@ public actual suspend fun executeClientAgentRegister(
     val effectiveEnv = env ?: ::environmentVariable
     return try {
         val configPath = options.configPath?.trim()?.takeIf(String::isNotEmpty)?.let(::Path)
-            ?: defaultClientAgentConfigFile(effectiveEnv)
+            ?: defaultKodexAuthFile(effectiveEnv)
 
-        // Pre-check any existing daemon.yml (enforcing §1.2.3 fail-closed legacy capabilities rule)
-        // and preserve existing tuning options ONLY when normalized endpoint & environmentId match.
-        val existingConfig = if (SystemCoroutineFileSystem.exists(configPath)) {
-            ClientAgentConfigStore.load(configPath)
-        } else {
-            null
-        }
+        // Preserve existing daemon tuning options ONLY when normalized endpoint & environmentId match;
+        // ignore a client-only auth.yml that has no `daemon` section yet.
+        val existingConfig = ClientAgentConfigStore.loadAuth(configPath)?.daemon
 
         val candidateBackendUrl = options.backendUrl
             ?: effectiveEnv("KODEX_AGENT_BACKEND_URL")?.trim()?.takeIf(String::isNotEmpty)
@@ -121,7 +117,7 @@ private suspend fun runDaemonLoop(
             "Daemon config file does not exist: $explicitConfigPath"
         }
     }
-    val defaultConfigPath = defaultClientAgentConfigFile(env)
+    val defaultConfigPath = defaultKodexAuthFile(env)
     val baseConfig = when {
         explicitConfigPath != null -> ClientAgentConfigStore.load(explicitConfigPath)
         SystemCoroutineFileSystem.exists(defaultConfigPath) &&

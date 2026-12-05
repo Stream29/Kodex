@@ -54,6 +54,7 @@ val clientAgentEnrollTest by testSuite(compartment = { TestCompartment.RealTime 
                 environmentId = EnvironmentId("env-enrolled-1"),
                 displayName = expectedDisplayName ?: parsed.hostname ?: "fallback",
                 agentToken = "kdx_agent_secret_token",
+                clientToken = "kdx_client_1to1_secret_token",
             )
             respond(
                 content = EnrollTestJson.encodeToString(EnvironmentEnrollmentRedeemResponse.serializer(), reply),
@@ -90,11 +91,14 @@ val clientAgentEnrollTest by testSuite(compartment = { TestCompartment.RealTime 
                 )
                 assertEquals(0, exit)
             }
-            val savedConfig = ClientAgentConfigStore.load(Path(homeDir, ".kodex/daemon.yml"))
+            val savedAuth = ClientAgentConfigStore.loadAuth(Path(homeDir, ".kodex/auth.yml"))
+            val savedConfig = savedAuth?.daemon!!
             assertEquals("https://kodex.example/base", savedConfig.backendUrl)
             assertEquals(EnvironmentId("env-enrolled-1"), savedConfig.environmentId)
             assertEquals("Lab Box", savedConfig.displayName)
             assertEquals("kdx_agent_secret_token", savedConfig.token)
+            assertEquals("kdx_client_1to1_secret_token", savedAuth.clientToken)
+            assertFalse(SystemCoroutineFileSystem.exists(Path(homeDir, ".kodex/daemon.yml")))
             val unitText = SystemCoroutineFileSystem.readString(Path(homeDir, ".config/systemd/user/kodex-daemon.service"))
             assertTrue(binPath.toString() in unitText)
             assertTrue("daemon run" in unitText)
@@ -212,7 +216,7 @@ val clientAgentEnrollTest by testSuite(compartment = { TestCompartment.RealTime 
                 )
                 assertEquals(0, exit)
             }
-            assertEquals(Path(homeDir, ".kodex/daemon.yml").toString(), foregroundOpts?.configPath)
+            assertEquals(Path(homeDir, ".kodex/auth.yml").toString(), foregroundOpts?.configPath)
 
             val failHome = Path(tempRoot, "fail-home")
             val errOut = mutableListOf<Pair<String, Boolean>>()
@@ -231,7 +235,7 @@ val clientAgentEnrollTest by testSuite(compartment = { TestCompartment.RealTime 
                 )
                 assertEquals(1, exit)
             }
-            assertFalse(SystemCoroutineFileSystem.exists(Path(failHome, ".kodex/daemon.yml")))
+            assertFalse(SystemCoroutineFileSystem.exists(Path(failHome, ".kodex/auth.yml")))
             assertTrue(errOut.any { it.second && "401" in it.first })
         } finally {
             deleteRecursively(tempRoot)

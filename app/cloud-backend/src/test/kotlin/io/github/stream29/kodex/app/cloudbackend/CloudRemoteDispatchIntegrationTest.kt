@@ -934,20 +934,20 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                 ensureCloudAuthSchema(database)
                 assertEquals(firstId, store.getBackendInstanceId())
 
-                // Enforce role-to-environmentId binding invariants.
+                // Enforce role-to-environmentId binding invariants: EnvironmentAgent requires boundEnvironmentId;
+                // FrontendClient may bind 1:1 to an enrolled EnvironmentId or stay unbound (pure frontend).
                 assertFailsWith<IllegalArgumentException> {
                     store.createToken(label = "bad-agent", role = TokenRole.EnvironmentAgent, boundEnvironmentId = null)
-                }
-                assertFailsWith<IllegalArgumentException> {
-                    store.createToken(
-                        label = "bad-frontend",
-                        role = TokenRole.FrontendClient,
-                        boundEnvironmentId = EnvironmentId("env-should-not-bind"),
-                    )
                 }
 
                 val envId = EnvironmentId("env-pg-unit")
                 val frontendTok = store.createToken(label = "fe", role = TokenRole.FrontendClient)
+                val pairedFrontendTok = store.createToken(
+                    label = "env-client-unit",
+                    role = TokenRole.FrontendClient,
+                    boundEnvironmentId = envId,
+                )
+                assertEquals(envId, pairedFrontendTok.record.boundEnvironmentId)
                 val agentTok = store.createToken(
                     label = "ag",
                     role = TokenRole.EnvironmentAgent,

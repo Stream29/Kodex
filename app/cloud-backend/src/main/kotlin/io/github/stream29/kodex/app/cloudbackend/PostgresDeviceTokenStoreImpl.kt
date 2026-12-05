@@ -189,9 +189,8 @@ public class PostgresDeviceTokenStore(
             TokenRole.EnvironmentAgent -> require(boundEnvironmentId != null) {
                 "boundEnvironmentId is required when creating an EnvironmentAgent token."
             }
-            TokenRole.FrontendClient -> require(boundEnvironmentId == null) {
-                "boundEnvironmentId must be null when creating a FrontendClient token."
-            }
+            // FrontendClient may bind 1:1 to an enrolled EnvironmentId or stay null (pure frontend).
+            TokenRole.FrontendClient -> Unit
             TokenRole.AgentCli -> Unit
         }
         val now = clock.now()
@@ -498,7 +497,30 @@ public class PostgresDeviceTokenStore(
         }
     }
 
-    public fun revokeEnvironment(environmentId: EnvironmentId): Boolean {
+    public fun createEnrolledEnvironmentTokens(
+        environmentId: EnvironmentId,
+        displayName: String,
+    ): Pair<IssuedDeviceToken, IssuedDeviceToken> = database.transaction {
+        val cleanName = displayName.trim().take(64).ifEmpty { environmentId.value.take(64) }
+        val agentToken = insertToken(
+            this,
+            label = "env-$cleanName",
+            role = TokenRole.EnvironmentAgent,
+            boundEnvironmentId = environmentId,
+        )
+        val clientToken = insertToken(
+            this,
+            label = "env-client-$cleanName",
+            role = TokenRole.FrontendClient,
+            boundEnvironmentId = environmentId,
+        )
+        agentToken to clientToken
+    }
+
+    public fun revokeEnvironment(environmentId: EnvironmentId): Boolean =
+        revokeEnvironmentAndCollectTokenIds(environmentId).first
+
+    public fun revokeEnvironmentAndCollectTokenIds(environmentId: EnvironmentId): Pair<Boolean, List<String>> {
         val now = clock.now()
         return database.transaction {
             val envRow = CloudEnvironmentsTable
@@ -507,11 +529,23 @@ public class PostgresDeviceTokenStore(
                 .limit(1)
                 .singleOrNull()
 
-            val tokensRevoked = CloudDeviceTokensTable.update({
-                (CloudDeviceTokensTable.boundEnvironmentId eq environmentId.value) and
-                    CloudDeviceTokensTable.revokedAt.isNull()
-            }) {
-                it[revokedAt] = now
+            val activeBoundTokenIds = CloudDeviceTokensTable
+                .select(CloudDeviceTokensTable.tokenId)
+                .where {
+                    (CloudDeviceTokensTable.boundEnvironmentId eq environmentId.value) and
+                        CloudDeviceTokensTable.revokedAt.isNull()
+                }
+                .map { it[CloudDeviceTokensTable.tokenId] }
+
+            val tokensRevoked = if (activeBoundTokenIds.isNotEmpty()) {
+                CloudDeviceTokensTable.update({
+                    (CloudDeviceTokensTable.boundEnvironmentId eq environmentId.value) and
+                        CloudDeviceTokensTable.revokedAt.isNull()
+                }) {
+                    it[revokedAt] = now
+                }
+            } else {
+                0
             }
             if (tokensRevoked > 0) {
                 val boundTokensQuery = CloudDeviceTokensTable
@@ -554,7 +588,7 @@ public class PostgresDeviceTokenStore(
                 else -> false
             }
 
-            envUpdated || tokensRevoked > 0
+            (envUpdated || tokensRevoked > 0) to activeBoundTokenIds
         }
     }
 

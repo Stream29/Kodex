@@ -81,8 +81,7 @@ internal suspend fun executeClientAgentEnrollInternal(
         require(hostname.isNotBlank()) { "Hostname must not be blank." }
 
         val configPath = options.configPath?.trim()?.takeIf { it.isNotEmpty() }?.let(::Path)
-            ?: effectiveEnv(KodexDaemonConfigEnvironmentVariable)?.trim()?.takeIf { it.isNotEmpty() }?.let(::Path)
-            ?: Path(homeDirectory(effectiveEnv), DefaultClientAgentConfigRelativePath)
+            ?: defaultKodexAuthFile(effectiveEnv)
 
         val redeemed = redeemEnrollmentToken(
             httpClient = httpClient,
@@ -105,7 +104,7 @@ internal suspend fun executeClientAgentEnrollInternal(
             allowInsecureLoopback = options.allowInsecureLocal,
             agentConfigFile = configPath,
         )
-        ClientAgentConfigStore.save(configPath, savedConfig)
+        ClientAgentConfigStore.saveEnrolledToFileSystem(configPath, savedConfig, redeemed.clientToken, fileSystem)
         output(
             "Enrolled environment '${savedConfig.displayName}' and saved configuration to $configPath",
             false,

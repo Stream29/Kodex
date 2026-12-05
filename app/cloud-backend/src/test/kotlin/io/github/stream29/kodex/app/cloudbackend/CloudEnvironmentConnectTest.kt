@@ -248,6 +248,13 @@ val cloudEnvironmentConnectIntegrationTest by testSuite(
                                         )
                                         assertEquals("Remote Studio", redeemed.displayName)
                                         assertEquals(baseUrl, redeemed.backendUrl)
+                                        assertTrue(redeemed.clientToken.isNotBlank())
+
+                                        // 1:1 paired clientToken authenticates as FrontendClient on frontend business routes
+                                        withBearerBusinessHttpClient(baseUrl, redeemed.clientToken, { HttpClient(CIO, it) }) { pairedHttp ->
+                                            val pairedGlobal = httpGlobalBusiness(pairedHttp, ConnectNoOAuth)
+                                            assertNotNull(pairedGlobal.getEnvironments())
+                                        }
 
                                         // Non-operator EnvironmentAgent token cannot issue connect commands (403 FORBIDDEN on server + typed client fails)
                                         val forbiddenRaw = http.post("$baseUrl/api/environments/connect-command") {
@@ -290,12 +297,42 @@ val cloudEnvironmentConnectIntegrationTest by testSuite(
                                             val online = global.getEnvironments().single { it.environmentId == redeemed.environmentId }
                                             assertEquals(EnvironmentStatus.Online, online.status)
 
+                                            // AgentCli is permitted to list environments and issue connect onboarding commands, while revoke/rename remain forbidden
+                                            val rootId = global.createSession(tempRoot.absolutePath, redeemed.environmentId.value)
+                                            val rootInv = services.sessionRepository.openSessions.value.getValue(rootId).runtime.invocationId
+                                            val cliCred = registry.issue(
+                                                AgentCliHostKey(
+                                                    rootId,
+                                                    rootInv,
+                                                    redeemed.environmentId,
+                                                    checkNotNull(online.connectionGeneration),
+                                                ),
+                                            )
+                                            withBearerBusinessHttpClient(baseUrl, cliCred.plaintextToken, { HttpClient(CIO, it) }) { cliHttp ->
+                                                val cliGlobal = httpGlobalBusiness(cliHttp, ConnectNoOAuth)
+                                                assertTrue(cliGlobal.getEnvironments().any { it.environmentId == redeemed.environmentId })
+                                                val cliIssued = cliGlobal.createEnvironmentConnectCommand(
+                                                    EnvironmentConnectRequest(displayName = "Agent Paired"),
+                                                )
+                                                assertEquals("Agent Paired", cliIssued.displayName)
+                                                assertContains(cliIssued.unixCommand, "$baseUrl$EnvironmentConnectUnixScriptPath")
+                                            }
+
                                             val renamed = global.renameEnvironment(redeemed.environmentId, "Renamed Studio")
                                             assertEquals("Renamed Studio", renamed.displayName)
                                             assertTrue(global.revokeEnvironment(redeemed.environmentId))
                                             val after = global.getEnvironments().firstOrNull { it.environmentId == redeemed.environmentId }
                                             assertTrue(after == null || after.status == EnvironmentStatus.Revoked)
                                         }
+
+                                        // Revoking the environment also revokes its 1:1 paired clientToken, while unbound operatorToken remains valid
+                                        withBearerBusinessHttpClient(baseUrl, redeemed.clientToken, { HttpClient(CIO, it) }) { revokedClientHttp ->
+                                            val revokedClientGlobal = httpGlobalBusiness(revokedClientHttp, ConnectNoOAuth)
+                                            assertFailsWith<BusinessCallException> {
+                                                revokedClientGlobal.getEnvironments()
+                                            }
+                                        }
+                                        assertTrue(global.getEnvironments().none { it.environmentId == redeemed.environmentId && it.status == EnvironmentStatus.Online })
 
                                         // Rate limit triggers 429 on bursts
                                         var gotRateLimited = false

@@ -371,7 +371,7 @@ val globalBusinessLiveTest by testSuite(
 
                             val every = GlobalBusinessRoutes.all.filter { it.id.startsWith('G') && it.id !in setOf("G25", "G27") }
                             assertEquals(60, every.size)
-                            val cliAllowed = setOf("G17", "G18", "G29", "G30", "G43", "G48", "G49", "G50", "G51", "G52")
+                            val cliAllowed = setOf("G17", "G18", "G29", "G30", "G35", "G36", "G43", "G48", "G49", "G50", "G51", "G52", "G62")
                             for (route in every) {
                                 val method = if (route.method == BusinessHttpMethod.GET) HttpMethod.Get else HttpMethod.Post
                                 val path = route.pathTemplate.replace(Regex("\\{[^}]+}"), owner.value.toString())
@@ -384,6 +384,10 @@ val globalBusinessLiveTest by testSuite(
                             business(cli.plaintextToken) { restricted ->
                                 assertEquals(g.getModels(), restricted.getModels())
                                 assertEquals(restricted.getModels(), restricted.getModelsFlow().first())
+                                assertTrue(restricted.getEnvironments().any { it.environmentId == A })
+                                assertTrue(restricted.getEnvironmentsFlow().first().any { it.environmentId == A })
+                                val cliConnect = restricted.createEnvironmentConnectCommand(EnvironmentConnectRequest("live-cli-paired"))
+                                assertEquals("live-cli-paired", cliConnect.displayName)
                                 val one = restricted.getMcpServers()
                                 assertEquals(one, restricted.getMcpServersFlow().first())
                                 assertEquals("fixture-stdio-not-spawned", one.single { it.serverName == "fixture-stdio" }.stdioCommand)
@@ -469,7 +473,7 @@ val globalBusinessLiveTest by testSuite(
                             put("HOME", homeDir.absolutePath)
                             put("KODEX_BACKEND_URL", oldHttp)
                             put("KODEX_BACKEND_TOKEN", token)
-                            remove("KODEX_CLIENT_CONFIG")
+                            remove("KODEX_AUTH_CONFIG")
                             remove("KODEX_AGENT_ID")
                             remove("KODEX_INVOCATION_ID")
                             putAll(extraEnv)
@@ -542,7 +546,7 @@ val globalBusinessLiveTest by testSuite(
                                 g.listSessionsInGroup("/work/shared/host-a", true, environmentId = A.value).entries.single().rootAgentId,
                             )
 
-                            // 3. Restricted AgentCli: `environment list` fails 403 with no `[]` stdout; `agent spawn` honors parent binding.
+                            // 3. AgentCli can list environments and issue connect commands, while destructive environment remove remains forbidden and `agent spawn` honors parent binding.
                             val cli = restricted(rootAgentId, A)
                             val callerInvocation = services.sessionRepository.openSessions.value.getValue(rootAgentId).runtime.invocationId
                             val cliEnv = mapOf(
@@ -550,9 +554,27 @@ val globalBusinessLiveTest by testSuite(
                                 "KODEX_INVOCATION_ID" to callerInvocation,
                             )
                             val (cliEnvExit, cliEnvOut, cliEnvErr) = execCli(listOf("environment", "list"), token = cli.plaintextToken, extraEnv = cliEnv)
-                            assertNotEquals(0, cliEnvExit)
-                            assertEquals("", cliEnvOut.trim())
-                            assertTrue(cliEnvErr.isNotBlank())
+                            assertEquals(0, cliEnvExit, "stderr=$cliEnvErr stdout=$cliEnvOut")
+                            assertTrue(Json.parseToJsonElement(cliEnvOut).jsonArray.any {
+                                it.jsonObject["env_name"]?.jsonPrimitive?.content == "host-a"
+                            })
+
+                            val (cliConnectExit, cliConnectOut, cliConnectErr) = execCli(
+                                listOf("environment", "connect", "--name", "agent-paired"),
+                                token = cli.plaintextToken,
+                                extraEnv = cliEnv,
+                            )
+                            assertEquals(0, cliConnectExit, "stderr=$cliConnectErr stdout=$cliConnectOut")
+                            assertContains(cliConnectOut, "connect.sh")
+
+                            val (cliRemoveExit, cliRemoveOut, cliRemoveErr) = execCli(
+                                listOf("environment", "remove", "--name", "host-a"),
+                                token = cli.plaintextToken,
+                                extraEnv = cliEnv,
+                            )
+                            assertNotEquals(0, cliRemoveExit)
+                            assertEquals("", cliRemoveOut.trim())
+                            assertTrue(cliRemoveErr.isNotBlank())
 
                             val (childOkExit, childOkOut, childOkErr) = execCli(
                                 args = listOf("agent", "spawn", "--name", "cli-child", "--cwd", "host-a:/work/shared/host-a", "--stdin"),

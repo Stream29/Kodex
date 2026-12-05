@@ -499,12 +499,7 @@ internal class TokenCreateCommand : PostgresCliCommand(name = "create") {
             TokenRole.EnvironmentAgent -> EnvironmentId(
                 boundEnvironmentIdOption?.trim()?.takeIf { it.isNotEmpty() } ?: UUID.randomUUID().toString(),
             )
-            TokenRole.FrontendClient -> {
-                require(boundEnvironmentIdOption.isNullOrBlank()) {
-                    "--environment-id is only valid when --role agent is specified."
-                }
-                null
-            }
+            TokenRole.FrontendClient -> boundEnvironmentIdOption?.trim()?.takeIf { it.isNotEmpty() }?.let(::EnvironmentId)
             TokenRole.AgentCli -> error("AgentCli tokens are issued dynamically and cannot be created via CLI.")
         }
         val expiresAt = expiresDays?.let { days ->

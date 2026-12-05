@@ -30,6 +30,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CopyOnWriteArrayList
 import kotlin.time.Clock
 
 private val hubLogger = KotlinLogging.logger {}
@@ -57,6 +58,12 @@ public class EnvironmentConnectionHub(
     internal val terminalCallStates: LinkedHashMap<ExecutionCallId, RemoteCallState> = LinkedHashMap()
     private val lastHeartbeatPersistMs: ConcurrentHashMap<EnvironmentId, Long> = ConcurrentHashMap()
     internal val backgroundShellCliTokens: ConcurrentHashMap<BackgroundShellKey, String> = ConcurrentHashMap()
+    private val environmentTokenRevocationListeners = CopyOnWriteArrayList<(List<String>) -> Unit>()
+
+    public fun addEnvironmentTokenRevocationListener(listener: (List<String>) -> Unit): () -> Unit {
+        environmentTokenRevocationListeners += listener
+        return { environmentTokenRevocationListeners -= listener }
+    }
 
     public val backendInstanceId: BackendInstanceId = tokenStore.getBackendInstanceId()
 
@@ -191,10 +198,12 @@ public class EnvironmentConnectionHub(
     )
 
     public suspend fun revokeEnvironment(environmentId: EnvironmentId): Boolean {
-        return admissionLockFor(environmentId).withLock {
-            val revokedInDb = withContext(tokenStore.ioDispatcher) {
-                tokenStore.revokeEnvironment(environmentId)
+        val revokedIds = mutableListOf<String>()
+        val result = admissionLockFor(environmentId).withLock {
+            val (revokedInDb, boundTokenIds) = withContext(tokenStore.ioDispatcher) {
+                tokenStore.revokeEnvironmentAndCollectTokenIds(environmentId)
             }
+            revokedIds += boundTokenIds
             agentCliRegistry.revokeByEnvironment(environmentId)
             val active = synchronized(stateLock) { liveSessions[environmentId] }
             if (active != null) {
@@ -203,6 +212,12 @@ public class EnvironmentConnectionHub(
             withContext(tokenStore.ioDispatcher) { refreshEnvironments() }
             revokedInDb || active != null
         }
+        if (revokedIds.isNotEmpty()) {
+            for (listener in environmentTokenRevocationListeners) {
+                listener(revokedIds)
+            }
+        }
+        return result
     }
 
     public suspend fun renameEnvironment(environmentId: EnvironmentId, displayName: String): EnvironmentDescriptor? {
