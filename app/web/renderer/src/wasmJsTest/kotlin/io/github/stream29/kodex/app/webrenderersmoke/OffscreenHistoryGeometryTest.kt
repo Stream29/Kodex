@@ -68,7 +68,7 @@ val offscreenHistoryGeometryTest by testSuite {
         } finally { scene.close() }
     } }
 
-    test("sparse product history is bottom aligned in original newest-first window order") { historyGeometryModel(2) { model ->
+    test("sparse product history is top aligned in original newest-first window order") { historyGeometryModel(2) { model ->
         val scene = OffscreenScene.create(width = 480, height = 600) {
             Box(Modifier.height(400.dp)) {
                 AgentHistoryContent(model, rememberComposeHistoryListRenderer(remember { ComposeHistoryViewState() }))
@@ -78,7 +78,7 @@ val offscreenHistoryGeometryTest by testSuite {
             scene.settle { scene.hasText("Geometry message 2") && scene.hasText("Geometry message 1") }
             val newest = scene.entryBounds(2)
             val older = scene.entryBounds(1)
-            assertEquals(400f, newest.bottom, 1f, "Sparse newest row must touch the viewport bottom: $newest")
+            assertEquals(0f, older.top, 1f, "Sparse oldest row must start at the viewport top: $older")
             assertTrue(older.bottom <= newest.top + 1f, "Older rows belong above newer rows: $older / $newest")
         } finally { scene.close() }
     } }
@@ -108,7 +108,8 @@ val offscreenHistoryGeometryTest by testSuite {
                 assertSame(HistoryScrollTarget.Latest, acknowledgments.single().target)
                 val body = scene.text(text)
                 assertTrue(body.size.height > 300)
-                assertEquals(300f, body.positionInRoot.y + body.size.height, 1f,
+                assertEquals(300f, scene.entryBounds(2).bottom, 1f)
+                assertEquals(294f, body.positionInRoot.y + body.size.height, 1f,
                     "Loading placeholder must not leave a long newest message at its header")
                 assertTrue(model.followsLatest.value)
             } finally { scene.close() }
@@ -142,7 +143,7 @@ val offscreenHistoryGeometryTest by testSuite {
         }
         try {
             scene.settle("initial stream") { scene.hasText(tail) }
-            assertEquals(height.toFloat(), renderedTail(), 1f)
+            assertTrue(renderedTail() <= height.toFloat() + 1f)
             assertTrue(scene.entryBounds(2).bottom <= scene.text("Assistant responding").boundsInWindow.top + 1f)
             repeat(3) {
                 append(20)
@@ -246,11 +247,15 @@ val offscreenHistoryGeometryTest by testSuite {
                 assertEquals(viewportHeight.toFloat(), measuredTail, 1f, "$label: tail must stay at latest edge")
                 assertTrue(model.followsLatest.value)
             }
-            assertTail("sparse")
+            fun assertSparseTail(label: String) {
+                assertTrue(measuredTail <= viewportHeight.toFloat() + 1f, "$label: sparse tail fits inside viewport: $measuredTail")
+                assertTrue(model.followsLatest.value)
+            }
+            assertSparseTail("sparse")
             for (height in listOf(100, 600, 1200, 40)) {
                 bodyHeight = height
                 scene.settle { scene.hasText("Newest tail") }
-                assertTail("growth/collapse=$height")
+                if (height < 300) assertSparseTail("growth/collapse=$height") else assertTail("growth/collapse=$height")
             }
             bodyHeight = 900
             scene.settle { scene.hasText("Newest tail") }

@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.app.ui.compose
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -39,6 +40,8 @@ import kotlinx.coroutines.launch
 import kotlinx.io.files.Path
 import androidx.compose.material3.Text as MaterialText
 
+internal val LocalFlatStatusControls = staticCompositionLocalOf { false }
+
 @Composable
 internal fun rememberComposeAgentStatusRenderer(): AgentStatusRenderer =
     remember { ComposeAgentStatusRenderer() }
@@ -63,11 +66,30 @@ private fun RuntimeMenuButton(
     val triggerFocus = remember { FocusRequester() }
     val scope = rememberCoroutineScope()
     val available by rememberUpdatedState(enabled)
+    val colors = MaterialTheme.colorScheme
+    val flat = LocalFlatStatusControls.current
     Box(modifier) {
         CompactTextButton(
             onClick = { expanded = true }, enabled = enabled && roots.isNotEmpty(),
-            modifier = Modifier.focusRequester(triggerFocus).semantics { contentDescription = "$field: $label" },
-        ) { MaterialText(label, maxLines = 1, overflow = TextOverflow.Ellipsis) }
+            shape = if (flat) RoundedCornerShape(50) else RoundedCornerShape(8.dp),
+            colors = ButtonDefaults.textButtonColors(
+                containerColor = if (flat) Color.Transparent else colors.surfaceContainerLow,
+                contentColor = if (flat) colors.onSurfaceVariant else colors.onSurface,
+            ),
+            border = if (flat) null else BorderStroke(1.dp, colors.outlineVariant.copy(alpha = 0.6f)),
+            modifier = Modifier
+                .focusRequester(triggerFocus)
+                .semantics { contentDescription = "$field: $label" },
+        ) {
+            MaterialText(label, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Spacer(Modifier.width(4.dp))
+            Icon(
+                ToolWindowIcon.ChevronDown.vector,
+                contentDescription = null,
+                modifier = Modifier.size(14.dp),
+                tint = colors.onSurfaceVariant,
+            )
+        }
         RuntimeCascadeMenu(
             owner = owner,
             field = field,
@@ -95,12 +117,35 @@ private class ComposeAgentStatusRenderer : AgentStatusRenderer {
     }
 
     @Composable
-    override fun Text(value: String) { MaterialText(value, style = MaterialTheme.typography.labelLarge) }
+    override fun Text(value: String) {
+        val colors = MaterialTheme.colorScheme
+        val tokenTip = value.removeSuffix("t").toLongOrNull()?.let { "Context window: $it tokens" }
+        val badge: @Composable () -> Unit = {
+            Box(Modifier.defaultMinSize(minHeight = 32.dp), contentAlignment = Alignment.CenterStart) {
+                MaterialText(
+                    value,
+                    style = MaterialTheme.typography.labelLarge.copy(fontFeatureSettings = "tnum"),
+                    color = colors.onSurfaceVariant,
+                )
+            }
+        }
+        if (tokenTip != null) {
+            ToolWindowTooltip(tokenTip) { badge() }
+        } else {
+            badge()
+        }
+    }
 
     @Composable
     override fun Action(label: String, enabled: Boolean, onClick: () -> Unit) {
+        val colors = MaterialTheme.colorScheme
         CompactTextButton(
-            onClick = onClick, enabled = enabled,
+            onClick = onClick,
+            enabled = enabled,
+            colors = ButtonDefaults.textButtonColors(
+                containerColor = colors.surfaceContainerLow,
+                contentColor = colors.primary,
+            ),
         ) { MaterialText(label) }
     }
 
@@ -251,10 +296,22 @@ private class ComposeAgentStatusRenderer : AgentStatusRenderer {
 
     @Composable
     override fun Directory(directory: String, onBrowse: () -> Unit) {
+        val colors = MaterialTheme.colorScheme
+        val flat = LocalFlatStatusControls.current
         CompactTextButton(
             onClick = onBrowse, enabled = LocalGraphicalHostCapabilities.current.directoryBrowsing,
-            modifier = Modifier.semantics { contentDescription = "Working directory: $directory" }) {
+            shape = if (flat) RoundedCornerShape(50) else RoundedCornerShape(8.dp),
+            colors = ButtonDefaults.textButtonColors(
+                containerColor = if (flat) Color.Transparent else colors.surfaceContainerLow,
+                contentColor = if (flat) colors.onSurfaceVariant else colors.onSurface,
+            ),
+            border = if (flat) null else BorderStroke(1.dp, colors.outlineVariant.copy(alpha = 0.6f)),
+            modifier = Modifier
+                .semantics { contentDescription = "Working directory: $directory" },
+        ) {
             MaterialText(directory, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Spacer(Modifier.width(4.dp))
+            MaterialText("…", color = colors.onSurfaceVariant)
         }
     }
 
@@ -264,17 +321,35 @@ private class ComposeAgentStatusRenderer : AgentStatusRenderer {
     ) {
         val label = formatWorkspaceDirectory(environmentName, directory).ifBlank { "Select directory" }
         val warning = status == EnvironmentStatus.Offline || status == EnvironmentStatus.Revoked
+        val colors = MaterialTheme.colorScheme
+        val flat = LocalFlatStatusControls.current
         CompactTextButton(
             onClick = onBrowse, enabled = LocalGraphicalHostCapabilities.current.directoryBrowsing,
+            shape = if (flat) RoundedCornerShape(50) else RoundedCornerShape(8.dp),
+            colors = ButtonDefaults.textButtonColors(
+                containerColor = when {
+                    warning -> colors.errorContainer.copy(alpha = 0.45f)
+                    flat -> Color.Transparent
+                    else -> colors.surfaceContainerLow
+                },
+                contentColor = when {
+                    warning -> colors.onErrorContainer
+                    flat -> colors.onSurfaceVariant
+                    else -> colors.onSurface
+                },
+            ),
+            border = if (flat && !warning) null else BorderStroke(
+                1.dp,
+                if (warning) colors.error.copy(alpha = 0.5f) else colors.outlineVariant.copy(alpha = 0.6f),
+            ),
             modifier = Modifier.semantics {
                 contentDescription = "Working directory: $label"
                 if (status != null) stateDescription = status.statusLabel()
             },
         ) {
-            MaterialText(
-                label, maxLines = 1, overflow = TextOverflow.Ellipsis,
-                color = if (warning) MaterialTheme.colorScheme.error else Color.Unspecified,
-            )
+            MaterialText(label, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Spacer(Modifier.width(4.dp))
+            MaterialText("…", color = if (warning) colors.onErrorContainer else colors.onSurfaceVariant)
         }
     }
 

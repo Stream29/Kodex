@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.app.ui.compose
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.ScrollState
@@ -11,8 +12,10 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.key.*
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.semantics.Role
@@ -21,6 +24,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.paneTitle
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.DialogProperties
 import io.github.stream29.kodex.app.ui.compose.EditorDialog as ComposeDialog
@@ -82,13 +86,19 @@ private class ComposeSettingsRoot(
             Surface(
                 Modifier.padding(12.dp).widthIn(max = 1040.dp).fillMaxWidth()
                     .heightIn(max = 780.dp).fillMaxHeight().semantics { paneTitle = "Settings" },
-                shape = RoundedCornerShape(4.dp), color = MaterialTheme.colorScheme.surfaceContainerLow,
+                shape = RoundedCornerShape(16.dp),
+                color = MaterialTheme.colorScheme.surfaceContainerLow,
+                shadowElevation = 6.dp,
             ) {
                 Column(
                     Modifier.fillMaxSize().onPreviewKeyEvent { navigationFocused && pageKey(it) }.onKeyEvent(::pageKey),
                 ) {
-                    Box(Modifier.padding(12.dp)) {
-                        Text("Settings", style = MaterialTheme.typography.titleLarge)
+                    Row(
+                        Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text("Settings", Modifier.weight(1f), style = MaterialTheme.typography.titleLarge)
+                        ToolWindowIconButton("Dismiss settings", ToolWindowIcon.Close, onDismiss)
                     }
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                     BoxWithConstraints(Modifier.fillMaxWidth().weight(1f)) {
@@ -105,15 +115,24 @@ private class ComposeSettingsRoot(
                                             role = Role.Tab
                                             selected = isSelected
                                         }
-                                    CompactTextButton(
-                                        { onSelect(entry.page) }, modifier,
-                                        colors = ButtonDefaults.textButtonColors(
-                                            containerColor = if (isSelected) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surfaceContainerLow,
-                                            contentColor = if (isSelected) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
-                                        ),
-                                    ) {
-                                        Text(entry.label, if (wide) Modifier.weight(1f) else Modifier,
-                                            style = MaterialTheme.typography.labelLarge)
+                                    CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides 36.dp) {
+                                        TextButton(
+                                            onClick = { onSelect(entry.page) },
+                                            modifier = modifier.defaultMinSize(minWidth = 1.dp, minHeight = 36.dp),
+                                            shape = RoundedCornerShape(50),
+                                            colors = ButtonDefaults.textButtonColors(
+                                                containerColor = if (isSelected) MaterialTheme.colorScheme.secondaryContainer else Color.Transparent,
+                                                contentColor = if (isSelected) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
+                                            ),
+                                            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
+                                        ) {
+                                            Text(
+                                                entry.label,
+                                                if (wide) Modifier.weight(1f) else Modifier,
+                                                style = MaterialTheme.typography.labelLarge,
+                                                fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
+                                            )
+                                        }
                                     }
                                     LaunchedEffect(isSelected) { if (isSelected) reveal.bringIntoView() }
                                 }
@@ -132,10 +151,11 @@ private class ComposeSettingsRoot(
                         if (wide) {
                             Row(Modifier.fillMaxSize()) {
                                 Column(
-                                    Modifier.width(192.dp).verticalScroll(rememberScrollState()).padding(8.dp)
+                                    Modifier.width(192.dp).fillMaxHeight().verticalScroll(rememberScrollState()).padding(8.dp)
                                         .onFocusChanged { navigationFocused = it.hasFocus }.focusGroup(),
                                     verticalArrangement = Arrangement.spacedBy(2.dp),
                                 ) { Navigation() }
+                                VerticalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                                 Page(Modifier.weight(1f).fillMaxHeight())
                             }
                         } else {
@@ -150,7 +170,10 @@ private class ComposeSettingsRoot(
                         }
                     }
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                    Box(Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
+                    Box(
+                        Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
+                        contentAlignment = Alignment.CenterEnd,
+                    ) {
                         UiActions { UiAction("Close", onClick = onDismiss) }
                     }
                 }
@@ -174,11 +197,13 @@ private class ComposeSettingsRoot(
         ComposeDialog(onDismissRequest = onDismiss) {
             Surface(
                 modifier = Modifier.semantics { paneTitle = title },
-                shape = RoundedCornerShape(4.dp), color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                shape = RoundedCornerShape(10.dp),
+                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
             ) {
                 Column(
                     Modifier.widthIn(max = 760.dp).heightIn(max = 720.dp)
-                        .semantics { contentDescription = "Settings modal content" }.verticalScroll(rememberScrollState()).padding(12.dp),
+                        .semantics { contentDescription = "Settings modal content" }.verticalScroll(rememberScrollState()).padding(16.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     UiText(title, UiTextRole.Title)
@@ -194,11 +219,13 @@ private class ComposeSettingsRoot(
             ComposeDialog(onDismissRequest = onDismiss) {
                 Surface(
                     modifier = Modifier.semantics { paneTitle = "Rename session" },
-                    shape = RoundedCornerShape(4.dp), color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                    shape = RoundedCornerShape(10.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
                 ) {
                     Column(
                         Modifier.widthIn(max = 600.dp).heightIn(max = 640.dp)
-                            .semantics { contentDescription = "Rename dialog content" }.verticalScroll(rememberScrollState()).padding(12.dp),
+                            .semantics { contentDescription = "Rename dialog content" }.verticalScroll(rememberScrollState()).padding(16.dp),
                     ) { content() }
                 }
             }

@@ -132,11 +132,14 @@ private fun GraphicalApplication(
         ) {
         Box(Modifier.fillMaxSize()) {
             Column(Modifier.fillMaxSize()) {
-                Box(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surfaceContainer).padding(4.dp)) {
-                    ApplicationTabBarContent(
-                        viewModel, frame.navigation, frame.tabs, rememberComposeSessionTabBarRenderer(),
-                        onOperationFailure, { overlays.openMenu(ApplicationOverlayMenu.Tab(it)) },
-                    )
+                Column(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surfaceContainer)) {
+                    Box(Modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = 4.dp)) {
+                        ApplicationTabBarContent(
+                            viewModel, frame.navigation, frame.tabs, rememberComposeSessionTabBarRenderer(),
+                            onOperationFailure, { overlays.openMenu(ApplicationOverlayMenu.Tab(it)) },
+                        )
+                    }
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                 }
                 BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
                     val railWidth = minOf(40.dp, maxWidth / 4f)
@@ -257,7 +260,7 @@ private fun GraphicalApplication(
                                 val label = if (rightContent == SidebarContent.HistoryIndex) "History Index" else "Terminal sessions"
                                 rightRenderer.Frame(rightSide, { rightRenderer.Header(rightSide, rightContent, label, onCollapse) }) {
                                     Text(
-                                        "Select an Agent to use this tool window.", Modifier.padding(8.dp),
+                                        "Select a session to use this tool window.", Modifier.padding(12.dp),
                                         style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     )
                                 }
@@ -280,7 +283,15 @@ private fun GraphicalApplication(
                         )
                         if (leftDocked) {
                             leftPanel(Modifier.width(with(density) { leftPixels.toDp() }).fillMaxHeight())
-                            Spacer(Modifier.width(GraphicalSidebarSplitterWidth))
+                            Box(
+                                Modifier.width(GraphicalSidebarSplitterWidth).fillMaxHeight()
+                                    .background(MaterialTheme.colorScheme.surfaceContainerLow),
+                            ) {
+                                Box(
+                                    Modifier.align(Alignment.CenterEnd).width(1.dp).fillMaxHeight()
+                                        .background(MaterialTheme.colorScheme.outlineVariant),
+                                )
+                            }
                         }
                         Box(Modifier.weight(1f).fillMaxHeight().semantics { contentDescription = "Session surface" }) {
                             ApplicationPageContent(
@@ -363,7 +374,15 @@ private fun GraphicalApplication(
                             }
                         }
                         if (rightDocked) {
-                            Spacer(Modifier.width(GraphicalSidebarSplitterWidth))
+                            Box(
+                                Modifier.width(GraphicalSidebarSplitterWidth).fillMaxHeight()
+                                    .background(MaterialTheme.colorScheme.surfaceContainerLow),
+                            ) {
+                                Box(
+                                    Modifier.align(Alignment.CenterStart).width(1.dp).fillMaxHeight()
+                                        .background(MaterialTheme.colorScheme.outlineVariant),
+                                )
+                            }
                             rightPanel(Modifier.width(with(density) { rightPixels.toDp() }).fillMaxHeight())
                         }
                         ComposeToolWindowRail(

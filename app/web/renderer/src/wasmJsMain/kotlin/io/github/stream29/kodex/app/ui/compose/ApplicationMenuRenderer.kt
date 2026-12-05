@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.app.ui.compose
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -56,7 +57,9 @@ private class ComposeApplicationMenuRenderer : ApplicationMenuRenderer {
         Dialog(onDismissRequest = onCancel) {
             Surface(
                 modifier = Modifier.semantics { paneTitle = title },
-                shape = RoundedCornerShape(4.dp), color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                shape = RoundedCornerShape(10.dp),
+                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
             ) {
                 Column(
                     Modifier.widthIn(max = 560.dp).heightIn(max = 560.dp).verticalScroll(rememberScrollState()).padding(12.dp),
@@ -105,12 +108,14 @@ private fun ApplicationMenu(bounds: Rect, point: Offset?, entries: List<Applicat
         properties = PopupProperties(focusable = true, dismissOnBackPress = false),
     ) {
         Surface(
-            shape = MaterialTheme.shapes.extraSmall, color = MaterialTheme.colorScheme.surfaceContainer,
-            shadowElevation = 3.dp,
+            shape = RoundedCornerShape(8.dp),
+            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+            shadowElevation = 6.dp,
         ) {
             Column(
                 Modifier.width(IntrinsicSize.Max).widthIn(min = 160.dp, max = 480.dp)
-                    .heightIn(max = 480.dp).verticalScroll(rememberScrollState())
+                    .heightIn(max = 480.dp).verticalScroll(rememberScrollState()).padding(6.dp)
                     .onPreviewKeyEvent {
                         if (it.type != KeyEventType.KeyDown || actionKeys.isEmpty()) return@onPreviewKeyEvent false
                         val current = actionKeys.indexOf(focusedKey).coerceAtLeast(0)

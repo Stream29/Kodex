@@ -1,7 +1,8 @@
-@file:OptIn(androidx.compose.ui.ExperimentalComposeUiApi::class)
+@file:OptIn(androidx.compose.ui.ExperimentalComposeUiApi::class, kotlin.time.ExperimentalTime::class)
 
 package io.github.stream29.kodex.app.ui.compose
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -41,7 +42,9 @@ import io.github.stream29.kodex.app.ui.*
 import io.github.stream29.kodex.cli.components.formatPopupTimestamp
 import io.github.stream29.kodex.cli.sessioncatalog.SessionCatalogMenuOrigin
 import kotlinx.datetime.TimeZone
+import kotlinx.datetime.toLocalDateTime
 import kotlin.math.roundToInt
+import kotlin.time.Instant
 
 @Composable
 internal fun CatalogContextMenu(
@@ -69,12 +72,13 @@ internal fun CatalogContextMenu(
             command()
         }
         CatalogMenuPopup(origin, bounds, graphical.point, onDismiss = { run(onDismiss) }) { first ->
-            UiText(entry.name ?: "Session ${entry.rootAgentId}")
-            UiText("Index: ${entry.rootAgentId}")
-            entry.environmentId?.takeIf(String::isNotBlank)?.let { UiText("Environment: $it") }
+            UiText(entry.name ?: "Session ${entry.rootAgentId}", UiTextRole.Title)
+            UiText("Index: ${entry.rootAgentId}", UiTextRole.Supporting)
+            entry.environmentId?.takeIf(String::isNotBlank)?.let { UiText("Environment: $it", UiTextRole.Supporting) }
             val zone = TimeZone.currentSystemDefault()
-            entry.createdAt?.let { UiText("Created at: ${formatPopupTimestamp(it, zone)}") }
-            entry.updatedAt?.let { UiText("Updated at: ${formatPopupTimestamp(it, zone)}") }
+            entry.createdAt?.let { UiText("Created at: ${formatPopupTimestamp(it, zone)}", UiTextRole.Supporting) }
+            entry.updatedAt?.let { UiText("Updated at: ${formatPopupTimestamp(it, zone)}", UiTextRole.Supporting) }
+            HorizontalDivider(Modifier.padding(vertical = 4.dp), color = MaterialTheme.colorScheme.outlineVariant)
             if (onRename != null) {
                 CompactTextButton({ run(onRename) }, Modifier.fillMaxWidth().focusRequester(first)) {
                     Text("Rename", Modifier.weight(1f))
@@ -84,6 +88,7 @@ internal fun CatalogContextMenu(
                 { run(onToggleArchived) },
                 Modifier.fillMaxWidth().then(if (onRename == null) Modifier.focusRequester(first) else Modifier),
             ) { Text(if (entry.archived) "Unarchive" else "Archive", Modifier.weight(1f)) }
+            HorizontalDivider(Modifier.padding(vertical = 4.dp), color = MaterialTheme.colorScheme.outlineVariant)
             CompactTextButton(
                 { run(onDelete) }, Modifier.fillMaxWidth(),
                 colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error),
@@ -106,10 +111,15 @@ internal fun CatalogMenuPopup(
         popupPositionProvider = placement, onDismissRequest = onDismiss,
         properties = PopupProperties(focusable = true, dismissOnBackPress = false),
     ) {
-        Surface(shape = RoundedCornerShape(4.dp), shadowElevation = 3.dp) {
+        Surface(
+            shape = RoundedCornerShape(8.dp),
+            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+            shadowElevation = 6.dp,
+        ) {
             Column(
-                Modifier.width(IntrinsicSize.Max).widthIn(min = 160.dp, max = 480.dp)
-                    .heightIn(max = 480.dp).verticalScroll(rememberScrollState()).padding(8.dp),
+                Modifier.width(IntrinsicSize.Max).widthIn(min = 180.dp, max = 480.dp)
+                    .heightIn(max = 480.dp).verticalScroll(rememberScrollState()).padding(10.dp),
                 verticalArrangement = Arrangement.spacedBy(2.dp),
             ) { content(first) }
         }
@@ -127,10 +137,14 @@ internal fun CatalogMenuPopup(
 internal fun CatalogDelete(viewModel: SessionDeleteViewModel, onDismiss: () -> Unit) {
     SessionDeleteContent(viewModel, onDismiss, {}, frame = { content ->
         ComposeDialog(onDismissRequest = onDismiss) {
-            Surface(shape = RoundedCornerShape(4.dp), color = MaterialTheme.colorScheme.surfaceContainerHigh) {
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+            ) {
                 Column(
                     Modifier.widthIn(max = 560.dp).heightIn(max = 560.dp)
-                        .verticalScroll(rememberScrollState()).padding(12.dp),
+                        .verticalScroll(rememberScrollState()).padding(16.dp),
                 ) { content() }
             }
         }
@@ -223,8 +237,13 @@ internal fun CatalogRow(
                 }
                 entry.updatedAt?.let {
                     Text(
-                        "Updated: ${formatPopupTimestamp(it, TimeZone.currentSystemDefault())}",
-                        style = MaterialTheme.typography.bodySmall,
+                        if (selected == null) {
+                            "Updated: ${formatPopupTimestamp(it, TimeZone.currentSystemDefault())}"
+                        } else {
+                            formatCompactSidebarTimestamp(it, TimeZone.currentSystemDefault())
+                        },
+                        style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
+                        color = if (selected == true) colors.onSecondaryContainer.copy(alpha = 0.8f) else colors.onSurfaceVariant,
                         maxLines = if (selected == null) Int.MAX_VALUE else 1,
                         overflow = if (selected == null) TextOverflow.Clip else TextOverflow.Ellipsis,
                     )
@@ -255,6 +274,15 @@ private class ComposeCatalogOrigin(
     val bounds: Rect? get() = anchor.bounds
     override val isPlaced: Boolean
         get() = anchor.entry == entry && bounds?.let { it.width > 0 && it.height > 0 } == true
+}
+
+private fun formatCompactSidebarTimestamp(timestamp: Instant, timeZone: TimeZone): String {
+    val local = timestamp.toLocalDateTime(timeZone)
+    val month = (local.month.ordinal + 1).toString().padStart(2, '0')
+    val day = local.day.toString().padStart(2, '0')
+    val hour = local.hour.toString().padStart(2, '0')
+    val minute = local.minute.toString().padStart(2, '0')
+    return "$month-$day $hour:$minute"
 }
 
 private class CatalogMenuPosition(private val bounds: Rect, private val point: Offset?) : PopupPositionProvider {

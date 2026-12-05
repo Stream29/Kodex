@@ -3,6 +3,7 @@ package io.github.stream29.kodex.cli.settings
 import androidx.compose.runtime.*
 import io.github.stream29.kodex.app.settings.contract.*
 import io.github.stream29.kodex.app.ui.UiText
+import io.github.stream29.kodex.app.ui.UiTextRole
 import io.github.stream29.kodex.cli.accountusage.AccountUsageComponent
 import io.github.stream29.kodex.cli.authenticationsettings.AuthenticationLogoutHost
 import io.github.stream29.kodex.cli.authenticationsettings.AuthenticationSettingsPage
@@ -56,11 +57,13 @@ public actual fun SettingsContent(
                 } else UiText("Access management is unavailable in this host.")
                 SettingsPage.Mcp -> McpSettingsPage(viewModel.global.mcpSettings, fields.preferences)
                 SettingsPage.Hooks -> {
-                    UiText("Backend notifications")
-                    HookSettingsPage(viewModel.global.hookSettings, fields.preferences)
-                    UiText(renderer.frontendErrorHooksLabel)
-                    if (capabilities.frontendErrorHooks) HookSettingsPage(viewModel.global.frontendErrorHooks, fields.preferences)
-                    else UiText("Frontend shell hooks are unavailable in this host.")
+                    fields.preferences.Section("Backend notifications") {
+                        HookSettingsPage(viewModel.global.hookSettings, fields.preferences)
+                    }
+                    fields.preferences.Section(renderer.frontendErrorHooksLabel) {
+                        if (capabilities.frontendErrorHooks) HookSettingsPage(viewModel.global.frontendErrorHooks, fields.preferences)
+                        else UiText("Frontend shell hooks are unavailable in this host.", UiTextRole.Supporting)
+                    }
                 }
                 SettingsPage.CurrentSession -> SessionSettingsContent(viewModel.session, fields.session, capabilities.directoryBrowsing)
                 SettingsPage.NewSession -> {

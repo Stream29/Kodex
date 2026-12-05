@@ -38,7 +38,12 @@ public actual fun AuthenticationSettingsPage(
                 listOf(UiChoiceOption("", "None (unselected)")) +
                     state.credentials.map { cred ->
                         val identity = cred.email ?: cred.accountId ?: cred.authMode
-                        UiChoiceOption(cred.id, "${cred.label} ($identity)")
+                        val optionLabel = if (cred.label.equals(identity, ignoreCase = true)) {
+                            cred.label
+                        } else {
+                            "${cred.label} ($identity)"
+                        }
+                        UiChoiceOption(cred.id, optionLabel)
                     }
             }
             renderer.Choice(

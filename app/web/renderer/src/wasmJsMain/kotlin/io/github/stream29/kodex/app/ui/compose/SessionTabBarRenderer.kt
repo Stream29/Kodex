@@ -2,6 +2,7 @@
 
 package io.github.stream29.kodex.app.ui.compose
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.MutatePriority
@@ -97,10 +98,10 @@ private class ComposeSessionTabBarRenderer : SessionTabBarRenderer {
                     scroll.scrollBy(direction * (scroll.layoutInfo.viewportEndOffset - scroll.layoutInfo.viewportStartOffset).toFloat())
                 }
                 true
-            }, verticalAlignment = Alignment.CenterVertically) {
+            }, verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                 if (sessions != null) Box(Modifier.widthIn(max = sessionsMaximum)) { sessions() }
                 LazyRow(
-                    Modifier.weight(1f).pointerInput(scroll, wheelInput, density, layoutDirection) {
+                    Modifier.weight(1f, fill = false).pointerInput(scroll, wheelInput, density, layoutDirection) {
                         awaitPointerEventScope {
                             while (true) {
                                 val event = awaitPointerEvent(PointerEventPass.Initial)
@@ -132,7 +133,7 @@ private class ComposeSessionTabBarRenderer : SessionTabBarRenderer {
                             }
                         }
                     }, state = scroll,
-                    horizontalArrangement = Arrangement.spacedBy(2.dp),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
                     itemsIndexed(state.tabs, key = { _, presentation -> presentation.identity }) { index, presentation ->
                         tab(presentation, index)
@@ -156,12 +157,18 @@ private class ComposeSessionTabBarRenderer : SessionTabBarRenderer {
     ) {
         val origin = remember(tab.identity) { ComposeMenuOrigin() }
         DisposableEffect(origin) { onDispose { origin.bounds = null } }
+        val colors = MaterialTheme.colorScheme
         CompactTextButton(
             onClick = onSelect,
             colors = ButtonDefaults.textButtonColors(
-                containerColor = if (selected) MaterialTheme.colorScheme.secondaryContainer else Color.Transparent,
-                contentColor = if (selected) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
+                containerColor = if (selected) colors.secondaryContainer else colors.surface.copy(alpha = 0.72f),
+                contentColor = if (selected) colors.onSecondaryContainer else colors.onSurfaceVariant,
             ),
+            border = BorderStroke(
+                1.dp,
+                if (selected) colors.outline.copy(alpha = 0.45f) else colors.outlineVariant.copy(alpha = 0.65f),
+            ),
+            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
             modifier = Modifier.widthIn(max = 260.dp).onGloballyPositioned { origin.bounds = it.boundsInWindow() }
                 .semantics {
                     this[SemanticsProperties.ContentDescription] = listOf(tab.label, "Session tab: ${tab.identity.value}")

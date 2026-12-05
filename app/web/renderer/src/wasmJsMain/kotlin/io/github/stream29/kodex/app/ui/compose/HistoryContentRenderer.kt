@@ -1,11 +1,21 @@
 package io.github.stream29.kodex.app.ui.compose
 
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.*
 import androidx.compose.material3.Text as MaterialText
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.contentDescription
@@ -16,13 +26,58 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import io.github.stream29.kodex.cli.history.*
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAskUserEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePatch
-import io.github.stream29.kodex.openai.StepStatus
+import io.github.stream29.kodex.app.ui.browser.browserMonospaceFontFamily
+import io.github.stream29.kodex.cli.history.*
 import io.github.stream29.kodex.cli.patch.*
+import io.github.stream29.kodex.openai.StepStatus
 import io.github.stream29.kodex.utils.applypatch.Patch
+import kotlin.math.abs
+import kotlin.math.roundToLong
 import kotlin.time.Duration
+
+internal val LocalSuppressAssistantHeading = staticCompositionLocalOf { false }
+internal val LocalInsideGroupHeading = staticCompositionLocalOf { false }
+
+internal fun Duration.formatWebDuration(): String {
+    if (isInfinite()) return toString()
+    val rounded = roundToMilliseconds()
+    val roundedMillis = abs(rounded.inWholeMilliseconds)
+    if (roundedMillis == 0L) return "0s"
+    if (roundedMillis < 1_000L) return rounded.toString()
+    val negative = isNegative()
+    val millis = abs(inWholeMilliseconds)
+    val prefix = if (negative) "-" else ""
+    if (millis < 60_000L) {
+        val tenths = (millis / 100.0).roundToLong()
+        val whole = tenths / 10
+        val frac = tenths % 10
+        return if (frac == 0L) "${prefix}${whole}s" else "${prefix}${whole}.${frac}s"
+    }
+    val totalSeconds = (millis / 1000.0).roundToLong()
+    val hours = totalSeconds / 3600
+    val minutes = (totalSeconds % 3600) / 60
+    val seconds = totalSeconds % 60
+    return buildString {
+        append(prefix)
+        if (hours > 0) {
+            append("${hours}h ")
+            append("${minutes}m")
+            if (seconds > 0) append(" ${seconds}s")
+        } else {
+            append("${minutes}m")
+            if (seconds > 0) append(" ${seconds}s")
+        }
+    }
+}
+
+internal fun Duration.formatWebElapsedSuffix(): String {
+    if (!isInfinite() && abs(inWholeMilliseconds) in 1L..999L) {
+        return historyElapsedSuffix()
+    }
+    return " +${formatWebDuration()}"
+}
 
 @Composable
 internal fun rememberComposeHistoryContentRenderer(
@@ -42,18 +97,63 @@ private class ComposeHistoryContentRenderer(
     @Composable override fun Frame(content: @Composable () -> Unit) { Column(Modifier.fillMaxWidth()) { content() } }
     @Composable override fun Row(row: RequestUserInputHistoryRowModel) { rememberComposeHistoryFormRenderer().Row(row) }
     @Composable override fun Heading(value: String, style: HistoryTextStyle) {
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        if (value == "Assistant" && LocalSuppressAssistantHeading.current) return
+        val insideGroupHeader = LocalInsideGroupHeading.current
+        val colors = MaterialTheme.colorScheme
+        val isThink = value == "Think" && style == HistoryTextStyle.Dim
+        val isUser = value == "User" && style == HistoryTextStyle.Bold
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .then(if (insideGroupHeader) Modifier else Modifier.padding(horizontal = 8.dp, vertical = 2.dp)),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            if (isThink) {
+                Box(
+                    Modifier.width(20.dp * LocalDensity.current.fontScale),
+                    contentAlignment = Alignment.CenterStart,
+                ) {
+                    Box(
+                        Modifier
+                            .padding(start = 5.dp)
+                            .size(6.dp)
+                            .background(colors.outline, CircleShape),
+                    )
+                }
+            }
             MaterialText(
-                value, Modifier.weight(1f),
+                value,
+                Modifier.weight(1f),
                 style = MaterialTheme.typography.bodyLarge,
-                fontWeight = if (style == HistoryTextStyle.Bold) FontWeight.Bold else FontWeight.Normal,
-                color = if (style == HistoryTextStyle.Dim) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurface,
+                fontWeight = when {
+                    style == HistoryTextStyle.Bold -> FontWeight.Bold
+                    isThink -> FontWeight.Medium
+                    else -> FontWeight.Normal
+                },
+                color = when {
+                    isUser -> colors.primary
+                    style == HistoryTextStyle.Dim -> colors.onSurfaceVariant
+                    else -> colors.onSurface
+                },
             )
-            elapsed.value?.let { MaterialText(it.historyElapsedSuffix(), style = MaterialTheme.typography.bodySmall) }
+            elapsed.value?.let {
+                MaterialText(
+                    it.formatWebElapsedSuffix(),
+                    style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
+                    color = colors.onSurfaceVariant,
+                )
+            }
         }
     }
-    @Composable override fun Text(value: String, style: HistoryTextStyle) { HistoryPlainText(value, style) }
-    @Composable override fun AssistantText(value: String) { AssistantMarkdownText(value) }
+    @Composable override fun Text(value: String, style: HistoryTextStyle) {
+        HistoryPlainText(value, style, modifier = Modifier.padding(horizontal = 8.dp))
+    }
+    @Composable override fun AssistantText(value: String) {
+        Box(Modifier.fillMaxWidth().padding(horizontal = 8.dp)) {
+            AssistantMarkdownText(value)
+        }
+    }
     @Composable override fun AssistantStreamEligibility(isAssistant: Boolean?) {
         val report = LocalAssistantStreamEligibility.current
         SideEffect { report(isAssistant) }
@@ -65,7 +165,16 @@ private class ComposeHistoryContentRenderer(
         HistoryPlainText(value, HistoryTextStyle.Dim, textStyle = MaterialTheme.typography.bodySmall)
     }
     @Composable override fun RecordedJson(value: String, style: HistoryTextStyle) {
-        HistoryPlainText(value, style, FontFamily.Monospace)
+        val mono = browserMonospaceFontFamily()
+        Surface(
+            shape = RoundedCornerShape(6.dp),
+            color = MaterialTheme.colorScheme.surfaceContainerLow,
+            modifier = Modifier.fillMaxWidth().border(
+                1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f), RoundedCornerShape(6.dp),
+            ),
+        ) {
+            HistoryPlainText(value, style, mono, modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp))
+        }
     }
     @Composable override fun RequestUserInput(event: StableAskUserEvent, elapsed: Duration?) {
         HistoryRequestUserInputContent(event, elapsed, ComposeAnsweredQuestionHistoryFormRenderer)
@@ -89,15 +198,21 @@ private class ComposeHistoryContentRenderer(
             singleLineWhenCollapsed = rawName == "exec_command", expandedSummary = expandedSummary,
         ) {
             val details = remember(expansionKey, detailStyle) { ComposeHistoryToolDetails(detailStyle) }
-            rawName?.takeIf(String::isNotBlank)?.let { HistoryPlainText("Tool: $it", HistoryTextStyle.Dim) }
+            rawName?.takeIf(String::isNotBlank)?.let {
+                HistoryPlainText("Tool: $it", HistoryTextStyle.Dim, textStyle = MaterialTheme.typography.bodySmall)
+            }
             content(details)
         }
     }
     @Composable override fun TerminalExit(
         summary: String, status: String, expansionKey: Any, content: @Composable () -> Unit,
     ) {
-        Disclosure(summary, status, expansionKey, summary, singleLineWhenCollapsed = true,
-            showElapsed = false, content = content)
+        Disclosure(
+            summary, status, expansionKey, summary,
+            singleLineWhenCollapsed = true,
+            showElapsed = true,
+            content = content,
+        )
     }
 
     @Composable override fun SubagentSpawn(
@@ -112,10 +227,16 @@ private class ComposeHistoryContentRenderer(
     ) {
         var localExpanded by remember(expansionKey) { mutableStateOf(false) }
         val expanded = expansion.value ?: localExpanded
+        val colors = MaterialTheme.colorScheme
         val color = when (status) {
-            "failed" -> MaterialTheme.colorScheme.error
-            "running", "streaming", "starting", "in_progress", "inprogress" -> MaterialTheme.colorScheme.tertiary
-            else -> MaterialTheme.colorScheme.onSurface
+            "failed" -> colors.error
+            "running", "streaming", "starting", "in_progress", "inprogress" -> colors.tertiary
+            else -> colors.onSurface
+        }
+        val elapsedColor = when (status) {
+            "failed" -> colors.error
+            "running", "streaming", "starting", "in_progress", "inprogress" -> colors.tertiary
+            else -> colors.onSurfaceVariant
         }
         Column(Modifier.fillMaxWidth()) {
             HistoryDisclosureButton(
@@ -126,9 +247,14 @@ private class ComposeHistoryContentRenderer(
                 },
                 stage = if (expansion.value != null) DisclosureFocusStage.Expanded else null,
             ) {
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.Top,
+                ) {
                     HistoryToolDisclosureMark(
-                        if (expanded) HistoryDisclosureState.Expanded else HistoryDisclosureState.Collapsed, color,
+                        if (expanded) HistoryDisclosureState.Expanded else HistoryDisclosureState.Collapsed,
+                        if (color == colors.onSurface) colors.onSurfaceVariant else color,
                     )
                     MaterialText(
                         if (expanded) expandedSummary ?: summary else summary,
@@ -138,11 +264,39 @@ private class ComposeHistoryContentRenderer(
                         style = if (LocalHistoryPatchTitle.current) historyPatchTitleStyle() else historyToolTitleStyle(),
                     )
                     if (showElapsed) elapsed.value?.let {
-                        MaterialText(it.historyElapsedSuffix(), color = color, style = MaterialTheme.typography.bodySmall)
+                        MaterialText(
+                            it.formatWebElapsedSuffix(),
+                            color = elapsedColor,
+                            style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
+                        )
                     }
                 }
             }
-            if (expanded) content()
+            if (expanded) {
+                val guideColor = colors.outlineVariant
+                Column(
+                    Modifier
+                        .fillMaxWidth()
+                        .drawBehind {
+                            val strokeW = 2.dp.toPx()
+                            val x = 15.dp.toPx()
+                            val topY = 4.dp.toPx()
+                            val h = (size.height - topY - 2.dp.toPx()).coerceAtLeast(0f)
+                            if (h > 0f) {
+                                drawRoundRect(
+                                    color = guideColor,
+                                    topLeft = Offset(x, topY),
+                                    size = Size(strokeW, h),
+                                    cornerRadius = CornerRadius(1.dp.toPx()),
+                                )
+                            }
+                        }
+                        .padding(start = 29.dp, end = 8.dp, top = 2.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    content()
+                }
+            }
         }
     }
     @Composable override fun StablePatch(event: StablePatch) {
@@ -155,6 +309,7 @@ private class ComposeHistoryContentRenderer(
     }
     @Composable private fun PatchContent(presentation: PatchPresentation, identity: Any) {
         var visible by remember(identity) { mutableIntStateOf(200) }
+        val mono = browserMonospaceFontFamily()
         CompositionLocalProvider(LocalHistoryPatchTitle provides true) {
             Tool(
                 presentation.header, null, when (presentation.status) {
@@ -165,14 +320,20 @@ private class ComposeHistoryContentRenderer(
             ) {
                 RecordedMetadata(presentation.rawToolName, HistoryTextStyle.Dim)
                 presentation.lines.take(visible).forEach { line ->
+                    val lineBg = when (line.kind) {
+                        PatchPresentationLineKind.Addition -> MaterialTheme.colorScheme.tertiary.copy(alpha = 0.08f)
+                        PatchPresentationLineKind.Removal -> MaterialTheme.colorScheme.error.copy(alpha = 0.08f)
+                        else -> Color.Transparent
+                    }
                     SelectionContainer {
                         MaterialText(
-                            line.text, Modifier.fillMaxWidth(),
+                            line.text,
+                            Modifier.fillMaxWidth().background(lineBg).padding(horizontal = 4.dp),
                             style = if (line.kind == PatchPresentationLineKind.Metadata)
                                 MaterialTheme.typography.bodySmall else MaterialTheme.typography.bodyMedium,
                             fontFamily = when (line.kind) {
                                 PatchPresentationLineKind.Addition, PatchPresentationLineKind.Removal,
-                                PatchPresentationLineKind.Context, PatchPresentationLineKind.File -> FontFamily.Monospace
+                                PatchPresentationLineKind.Context, PatchPresentationLineKind.File -> mono
                                 PatchPresentationLineKind.Metadata, PatchPresentationLineKind.Failure -> null
                             },
                             fontWeight = if (line.kind == PatchPresentationLineKind.File) FontWeight.Bold else FontWeight.Normal,
@@ -200,12 +361,27 @@ private class ComposeHistoryContentRenderer(
 }
 
 private class ComposeHistoryToolDetails(private val style: HistoryTextStyle) : HistoryToolDetails {
-    @Composable override fun Text(value: String, style: HistoryTextStyle) { HistoryPlainText(value, style) }
+    @Composable override fun Text(value: String, style: HistoryTextStyle) {
+        val mono = browserMonospaceFontFamily()
+        HistoryPlainText(value, style, fontFamily = mono)
+    }
     @Composable override fun RecordedMetadata(value: String, fallback: HistoryTextStyle) {
         HistoryPlainText(value, HistoryTextStyle.Dim, textStyle = MaterialTheme.typography.bodySmall)
     }
     @Composable override fun RecordedOutput(value: String, style: HistoryTextStyle) {
-        HistoryPlainText(value, style, FontFamily.Monospace)
+        val mono = browserMonospaceFontFamily()
+        Surface(
+            shape = RoundedCornerShape(6.dp),
+            color = MaterialTheme.colorScheme.surfaceContainerLow,
+            modifier = Modifier.fillMaxWidth().border(
+                1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f), RoundedCornerShape(6.dp),
+            ),
+        ) {
+            HistoryPlainText(
+                value, style, mono,
+                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+            )
+        }
     }
     @Composable override fun Section(label: String, content: @Composable () -> Unit) {
         var expanded by remember(label) { mutableStateOf(false) }
@@ -213,15 +389,21 @@ private class ComposeHistoryToolDetails(private val style: HistoryTextStyle) : H
             CompactTextButton(onClick = { expanded = !expanded },
                 modifier = Modifier.semantics { stateDescription = if (expanded) "Expanded" else "Collapsed" },
             ) {
-                HistoryToolDisclosureMark(if (expanded) HistoryDisclosureState.Expanded else HistoryDisclosureState.Collapsed)
-                Box(Modifier.weight(1f)) {
-                    MaterialText(
-                        label, Modifier.fillMaxWidth(),
-                        style = MaterialTheme.typography.bodyLarge,
-                        fontWeight = if (style == HistoryTextStyle.Bold) FontWeight.Bold else FontWeight.Normal,
-                        color = if (style == HistoryTextStyle.Dim) MaterialTheme.colorScheme.onSurfaceVariant
-                            else MaterialTheme.colorScheme.onSurface,
-                    )
+                Row(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.Top,
+                ) {
+                    HistoryToolDisclosureMark(if (expanded) HistoryDisclosureState.Expanded else HistoryDisclosureState.Collapsed)
+                    Box(Modifier.weight(1f)) {
+                        MaterialText(
+                            label, Modifier.fillMaxWidth(),
+                            style = MaterialTheme.typography.bodyLarge,
+                            fontWeight = if (style == HistoryTextStyle.Bold) FontWeight.Bold else FontWeight.Normal,
+                            color = if (style == HistoryTextStyle.Dim) MaterialTheme.colorScheme.onSurfaceVariant
+                                else MaterialTheme.colorScheme.onSurface,
+                        )
+                    }
                 }
             }
             if (expanded) content()
@@ -233,10 +415,11 @@ private class ComposeHistoryToolDetails(private val style: HistoryTextStyle) : H
 private fun HistoryPlainText(
     value: String, style: HistoryTextStyle, fontFamily: FontFamily? = null, colorOverride: Color? = null,
     textStyle: TextStyle = MaterialTheme.typography.bodyLarge,
+    modifier: Modifier = Modifier,
 ) {
     SelectionContainer {
         MaterialText(
-            value, Modifier.fillMaxWidth(),
+            value, modifier.fillMaxWidth(),
             fontFamily = fontFamily,
             style = textStyle,
             fontWeight = if (style == HistoryTextStyle.Bold) FontWeight.Bold else FontWeight.Normal,
@@ -249,7 +432,7 @@ private fun HistoryPlainText(
 @Composable
 internal fun ComposeHistoryPlanBody(value: HistoryPlanModel) {
     val color = MaterialTheme.colorScheme.onSurfaceVariant
-    Column(Modifier.fillMaxWidth().padding(start = 16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+    Column(Modifier.fillMaxWidth().padding(start = 24.dp, end = 8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
         value.explanation?.let { explanation ->
             SelectionContainer { MaterialText(explanation, color = color) }
         }

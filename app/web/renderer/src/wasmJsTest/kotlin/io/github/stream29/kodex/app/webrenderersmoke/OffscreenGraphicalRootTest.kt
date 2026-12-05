@@ -297,7 +297,7 @@ val offscreenGraphicalRootTest by testSuite {
             assertFalse(scene.hasDescription("Sidebar content right"))
             val rightWidth = scene.descriptionBounds("Right sidebar").width
             scene.clickDescription("Terminal")
-            scene.settle { scene.railSelected("Terminal") && scene.hasText("Select an Agent to use this tool window.") }
+            scene.settle { scene.railSelected("Terminal") && scene.hasText("Select a session to use this tool window.") }
             assertFalse(scene.railSelected("History Index"))
             assertTrue(scene.railSelected("Sessions"))
             assertEquals(rightWidth, scene.descriptionBounds("Right sidebar").width)

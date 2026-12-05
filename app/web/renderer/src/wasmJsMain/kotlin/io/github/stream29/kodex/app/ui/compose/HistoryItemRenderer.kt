@@ -2,16 +2,25 @@
 
 package io.github.stream29.kodex.app.ui.compose
 
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.focusable
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
@@ -27,9 +36,13 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.app.agent.contract.AgentShellSessionRegistry
 import io.github.stream29.kodex.app.history.contract.item.HistoryItemViewModel
+import io.github.stream29.kodex.app.history.contract.item.MessageHistoryItemState
+import io.github.stream29.kodex.app.history.contract.item.MessageHistoryItemViewModel
 import io.github.stream29.kodex.app.history.contract.item.WorkGroupHistoryItemViewModel
 import io.github.stream29.kodex.app.history.contract.item.ToolHistoryItemViewModel
 import io.github.stream29.kodex.app.history.contract.item.ToolHistoryItemState
@@ -130,15 +143,18 @@ private class ComposeHistoryItemRenderer(
         rememberComposeHistoryContentRenderer(elapsed).Heading(value, style)
     }
     @Composable override fun TurnMarker(duration: Duration) {
-        Column(Modifier.fillMaxWidth()) {
+        Column(
+            Modifier.fillMaxWidth().padding(vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
             Text(
-                "Worked for ${duration.roundToMilliseconds()}",
+                "Worked for ${duration.formatWebDuration()}",
                 style = MaterialTheme.typography.bodyLarge,
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp),
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
             HorizontalDivider(
-                Modifier.fillMaxWidth().testTag("history-turn-divider"),
+                Modifier.fillMaxWidth().padding(horizontal = 8.dp).testTag("history-turn-divider"),
                 color = MaterialTheme.colorScheme.outlineVariant,
             )
         }
@@ -173,8 +189,23 @@ private class ComposeHistoryItemRenderer(
             onDispose { if (entryFocus?.get(item) === disclosure.requester) entryFocus.remove(item) }
         }
         DisposableEffect(origin) { onDispose { origin.bounds = null } }
+        val msgState = (item as? MessageHistoryItemViewModel)?.state?.collectAsState()?.value
+        val isUserMessage = (msgState as? MessageHistoryItemState.Ready)?.event is StableUserMessage
+        val colors = MaterialTheme.colorScheme
+        val userShape = RoundedCornerShape(8.dp)
         Box(
             Modifier.fillMaxWidth().semantics { contentDescription = "History entry $storageIndex" }
+                .then(
+                    if (isUserMessage) {
+                        Modifier
+                            .clip(userShape)
+                            .background(colors.surfaceContainerLow)
+                            .border(1.dp, colors.outlineVariant.copy(alpha = 0.65f), userShape)
+                            .padding(vertical = 6.dp)
+                    } else {
+                        Modifier
+                    },
+                )
                 .onGloballyPositioned { origin.bounds = it.boundsInWindow() }
                 .onPointerEvent(PointerEventType.Press, pass = PointerEventPass.Initial) { event ->
                     val open = contextMenu.value
@@ -233,23 +264,34 @@ private class ComposeHistoryItemRenderer(
         group: WorkGroupHistoryItemViewModel, value: String, elapsed: Duration,
         disclosure: HistoryDisclosureState, onClick: () -> Unit,
     ) {
+        val colors = MaterialTheme.colorScheme
         CompactTextButton(
-            onClick, Modifier.fillMaxWidth().semantics {
+            onClick,
+            Modifier.fillMaxWidth().semantics {
                 contentDescription = "History group: $value"
                 stateDescription = disclosure.name
             },
+            colors = ButtonDefaults.textButtonColors(contentColor = colors.onSurfaceVariant),
         ) {
-            HistoryDisclosureIndicator(disclosure)
-            Box(Modifier.weight(1f)) { ItemHeading(value, elapsed, HistoryTextStyle.Normal) }
+            HistoryDisclosureIndicator(disclosure, colors.onSurfaceVariant)
+            CompositionLocalProvider(LocalInsideGroupHeading provides true) {
+                Box(Modifier.weight(1f).padding(start = 4.dp)) { ItemHeading(value, elapsed, HistoryTextStyle.Dim) }
+            }
         }
     }
     @Composable override fun Collapsed(
         summary: String, status: String, elapsed: Duration, onClick: () -> Unit,
     ) {
+        val colors = MaterialTheme.colorScheme
         val color = when (status) {
-            "failed" -> MaterialTheme.colorScheme.error
-            "running", "streaming", "starting", "in_progress", "inprogress" -> MaterialTheme.colorScheme.tertiary
-            else -> MaterialTheme.colorScheme.onSurface
+            "failed" -> colors.error
+            "running", "streaming", "starting", "in_progress", "inprogress" -> colors.tertiary
+            else -> colors.onSurface
+        }
+        val elapsedColor = when (status) {
+            "failed" -> colors.error
+            "running", "streaming", "starting", "in_progress", "inprogress" -> colors.tertiary
+            else -> colors.onSurfaceVariant
         }
         HistoryDisclosureButton(
             onClick, Modifier.fillMaxWidth().semantics {
@@ -258,15 +300,28 @@ private class ComposeHistoryItemRenderer(
             },
             stage = DisclosureFocusStage.Collapsed,
         ) {
-            HistoryToolDisclosureMark(HistoryDisclosureState.Collapsed, color)
-            Text(
-                summary, Modifier.weight(1f),
-                style = if (LocalHistoryPatchTitle.current) historyPatchTitleStyle() else historyToolTitleStyle(),
-                maxLines = if (LocalCollapsedCommand.current) 1 else Int.MAX_VALUE,
-                overflow = if (LocalCollapsedCommand.current) TextOverflow.Ellipsis else TextOverflow.Clip,
-                color = color,
-            )
-            Text(elapsed.historyElapsedSuffix(), color = color, style = MaterialTheme.typography.bodySmall)
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.Top,
+            ) {
+                HistoryToolDisclosureMark(
+                    HistoryDisclosureState.Collapsed,
+                    if (color == colors.onSurface) colors.onSurfaceVariant else color,
+                )
+                Text(
+                    summary, Modifier.weight(1f),
+                    style = if (LocalHistoryPatchTitle.current) historyPatchTitleStyle() else historyToolTitleStyle(),
+                    maxLines = if (LocalCollapsedCommand.current) 1 else Int.MAX_VALUE,
+                    overflow = if (LocalCollapsedCommand.current) TextOverflow.Ellipsis else TextOverflow.Clip,
+                    color = color,
+                )
+                Text(
+                    elapsed.formatWebElapsedSuffix(),
+                    color = elapsedColor,
+                    style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
+                )
+            }
         }
     }
     @Composable override fun Event(

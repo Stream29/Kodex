@@ -1,9 +1,11 @@
 package io.github.stream29.kodex.app.ui.compose
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -71,7 +73,7 @@ private class ComposeSessionGroupsRenderer(
     ) {
         val fallback = remember { FocusRequester() }
         val colors = MaterialTheme.colorScheme
-        Column(Modifier.fillMaxSize().background(colors.surface)) {
+        Column(Modifier.fillMaxSize().background(colors.surfaceContainerLow)) {
             Row(
                 Modifier.fillMaxWidth().padding(horizontal = 4.dp).padding(end = endControlInset.value),
                 verticalAlignment = Alignment.CenterVertically,
@@ -245,7 +247,10 @@ private fun SessionGroupHeader(
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             if (resolvedStatus != null) {
-                                EnvironmentStatusDot(environmentStatusDotColor(resolvedStatus, colors))
+                                EnvironmentStatusDot(
+                                    environmentStatusDotColor(resolvedStatus, colors),
+                                    Modifier.padding(top = 1.dp),
+                                )
                             }
                             Text(
                                 subtitle,
@@ -286,8 +291,10 @@ private fun SessionGroupPathPopup(path: String, bounds: Rect) {
     EditorPopup(popupPositionProvider = placement, properties = PopupProperties(focusable = false)) {
         Surface(
             modifier = Modifier.widthIn(max = maxWidth),
+            shape = RoundedCornerShape(6.dp),
             color = MaterialTheme.colorScheme.surfaceContainerHigh,
-            shadowElevation = 3.dp,
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+            shadowElevation = 4.dp,
         ) {
             Text(path, Modifier.padding(horizontal = 8.dp, vertical = 4.dp), style = MaterialTheme.typography.bodySmall)
         }

@@ -126,12 +126,20 @@ val offscreenHistoryItemsTest by testSuite {
                 }
                 try {
                     scene.settle { scene.hasText("Lazy tool") }
-                    val expected = when (status) {
+                    val expectedTitle = when (status) {
                         "failed" -> scheme.error
                         "completed" -> scheme.onSurface
                         else -> scheme.tertiary
                     }
-                    for (text in listOf("Lazy tool", 123.milliseconds.historyElapsedSuffix())) {
+                    val expectedElapsed = when (status) {
+                        "failed" -> scheme.error
+                        "completed" -> scheme.onSurfaceVariant
+                        else -> scheme.tertiary
+                    }
+                    for ((text, expected) in listOf(
+                        "Lazy tool" to expectedTitle,
+                        123.milliseconds.historyElapsedSuffix() to expectedElapsed,
+                    )) {
                         val layouts = mutableListOf<TextLayoutResult>()
                         assertTrue(assertNotNull(scene.text(text).config.getOrNull(
                             SemanticsActions.GetTextLayoutResult,

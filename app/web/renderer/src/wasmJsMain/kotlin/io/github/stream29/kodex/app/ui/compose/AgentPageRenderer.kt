@@ -21,8 +21,6 @@ import io.github.stream29.kodex.app.history.contract.AgentHistoryViewModel
 import io.github.stream29.kodex.app.history.contract.HistoryStreamingItem
 import io.github.stream29.kodex.app.history.contract.item.HistoryItemViewModel
 import io.github.stream29.kodex.app.ui.UiEditorFocusHandle
-import io.github.stream29.kodex.app.ui.WithUiEditorFocus
-import io.github.stream29.kodex.app.ui.WithAdaptiveEditor
 import io.github.stream29.kodex.cli.agent.*
 import io.github.stream29.kodex.cli.app.*
 import io.github.stream29.kodex.cli.history.AgentHistoryContent
@@ -128,12 +126,13 @@ private class ComposeAgentPageScope(
 
     @Composable
     override fun Composer(viewModel: ComposerViewModel, newLineKey: NewLineKey, autoFocus: Boolean) {
-        @Composable fun Editor() {
-            WithAdaptiveEditor {
+        ComposeComposerCard(
+            variant = ComposerCardVariant.Docked,
+            focusHandle = composerFocus,
+            editor = {
                 ComposerContent(viewModel, newLineKey, autoFocus = autoFocus)
-            }
-        }
-        if (composerFocus == null) Editor() else WithUiEditorFocus(composerFocus) { Editor() }
+            },
+        )
     }
 }
 

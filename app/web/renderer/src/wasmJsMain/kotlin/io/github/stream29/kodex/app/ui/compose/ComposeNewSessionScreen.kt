@@ -7,15 +7,16 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.BiasAlignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import io.github.stream29.kodex.app.session.contract.NewSessionViewModel
-import io.github.stream29.kodex.app.ui.WithAdaptiveEditor
+import io.github.stream29.kodex.app.ui.UiAction
+import io.github.stream29.kodex.app.ui.UiActionRole
+import io.github.stream29.kodex.app.ui.browser.browserMonospaceFontFamily
 import io.github.stream29.kodex.cli.app.ApplicationDraftStatusContent
 import io.github.stream29.kodex.cli.app.NewSessionDraft
 import io.github.stream29.kodex.cli.settings.NewLineKey
@@ -31,53 +32,80 @@ internal fun ComposeNewSessionScreen(
     onSelectEnvironment: (String) -> Unit,
 ) {
     val environments by viewModel.environments.collectAsState()
-    Box(Modifier.fillMaxSize().padding(8.dp), contentAlignment = Alignment.Center) {
+    Box(
+        Modifier.fillMaxSize().padding(horizontal = 16.dp, vertical = 12.dp),
+        contentAlignment = BiasAlignment(0f, -0.38f),
+    ) {
         Column(
-            Modifier.widthIn(max = 800.dp).fillMaxWidth().verticalScroll(rememberScrollState()),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
+            Modifier.widthIn(max = 760.dp).fillMaxWidth().verticalScroll(rememberScrollState()),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             Text("Start a new session", style = MaterialTheme.typography.headlineMedium)
             if (environments.none { it.status == EnvironmentStatus.Online }) {
-                ComposeDaemonOnboarding(viewModel.daemonRegistrationCommand, onOpenSettings)
+                Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    ComposeDaemonOnboarding(viewModel.daemonRegistrationCommand, onOpenSettings)
+                }
             } else {
                 val workspace = viewModel.workspace?.collectAsState()?.value
                 val selectedId = workspace?.environmentId ?: viewModel.environmentId.collectAsState().value
                 val settings by viewModel.settings.collectAsState()
+                val composerState by viewModel.composer.state.collectAsState()
                 val selectedOnline = environments.any {
                     it.status == EnvironmentStatus.Online && it.environmentId.value == selectedId
+                }
+                fun submitRevision(revision: Long) {
+                    if (viewModel.environmentId.value == selectedId &&
+                        viewModel.environments.value.any {
+                            it.status == EnvironmentStatus.Online && it.environmentId.value == selectedId
+                        }
+                    ) onSubmit(revision)
                 }
                 Text(
                     if (selectedOnline) "Describe a task to work on together." else "Select an online daemon to continue.",
                     style = MaterialTheme.typography.bodyLarge,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
-                Surface(shape = MaterialTheme.shapes.small, color = MaterialTheme.colorScheme.surfaceContainerLow) {
-                    Column(Modifier.padding(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        if (selectedOnline) {
-                            WithAdaptiveEditor {
-                                NewSessionDraft(viewModel.composer, newLineKey, onSubmit = { revision ->
-                                    if (viewModel.environmentId.value == selectedId &&
-                                        viewModel.environments.value.any {
-                                            it.status == EnvironmentStatus.Online && it.environmentId.value == selectedId
-                                        }
-                                    ) onSubmit(revision)
-                                })
+                Spacer(Modifier.height(6.dp))
+                ComposeComposerCard(
+                    variant = ComposerCardVariant.Hero,
+                    showEditor = selectedOnline,
+                    editor = {
+                        NewSessionDraft(viewModel.composer, newLineKey, onSubmit = ::submitRevision)
+                    },
+                    footer = {
+                        Row(
+                            Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Box(Modifier.weight(1f)) {
+                                CompositionLocalProvider(LocalFlatStatusControls provides true) {
+                                    ApplicationDraftStatusContent(
+                                        if (workspace == null) settings else settings.copy(cwd = workspace.directory),
+                                        viewModel.runtimeConfiguration, rememberComposeAgentStatusRenderer(),
+                                        onBrowseWorkingDirectory, onOpenSettings,
+                                        selectedEnvironmentId = selectedId,
+                                        environments = environments,
+                                        onSelectEnvironment = { id ->
+                                            if (viewModel.environments.value.any {
+                                                it.status == EnvironmentStatus.Online && it.environmentId.value == id
+                                            }) onSelectEnvironment(id)
+                                        },
+                                    )
+                                }
+                            }
+                            if (selectedOnline) {
+                                UiAction(
+                                    label = "Send",
+                                    enabled = composerState.text.isNotBlank(),
+                                    role = UiActionRole.Primary,
+                                    onClick = { submitRevision(composerState.revision) },
+                                )
                             }
                         }
-                        ApplicationDraftStatusContent(
-                            if (workspace == null) settings else settings.copy(cwd = workspace.directory),
-                            viewModel.runtimeConfiguration, rememberComposeAgentStatusRenderer(),
-                            onBrowseWorkingDirectory, onOpenSettings,
-                            selectedEnvironmentId = selectedId,
-                            environments = environments,
-                            onSelectEnvironment = { id ->
-                                if (viewModel.environments.value.any {
-                                    it.status == EnvironmentStatus.Online && it.environmentId.value == id
-                                }) onSelectEnvironment(id)
-                            },
-                        )
-                    }
-                }
+                    },
+                )
             }
         }
     }
@@ -92,8 +120,9 @@ internal fun ComposeDaemonOnboarding(
     val result = remember(registrationCommand) { mutableStateOf<Boolean?>(null) }
     Text("No execution daemons are online", style = MaterialTheme.typography.titleMedium)
     Text("Use the environment ID and daemon token from your administrator. Register on the execution machine:")
+    val mono = browserMonospaceFontFamily()
     SelectionContainer {
-        Text(registrationCommand, style = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace))
+        Text(registrationCommand, style = MaterialTheme.typography.bodyMedium.copy(fontFamily = mono))
     }
     CompactTextButton(onClick = { copyCommand(registrationCommand) { result.value = it } }) {
         Text("Copy registration command")

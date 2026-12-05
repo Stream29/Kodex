@@ -2,6 +2,7 @@
 
 package io.github.stream29.kodex.app.ui.compose
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -23,7 +24,6 @@ import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.semantics.paneTitle
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.PopupProperties
@@ -32,6 +32,7 @@ import androidx.navigationevent.compose.NavigationBackHandler
 import androidx.navigationevent.compose.rememberNavigationEventState
 import io.github.stream29.kodex.app.application.contract.TerminalOutputItem
 import io.github.stream29.kodex.app.application.contract.TerminalOutputState
+import io.github.stream29.kodex.app.ui.browser.browserMonospaceFontFamily
 import io.github.stream29.kodex.cli.app.SidebarShellOutputPlacement
 import io.github.stream29.kodex.cli.app.terminalOutputItemLabel
 import io.github.stream29.kodex.cli.app.terminalOutputStatus
@@ -72,16 +73,18 @@ internal fun ComposeTerminalOutput(
         }
         NavigationBackHandler(rememberNavigationEventState(NavigationEventInfo.None), onBackCompleted = onBack)
         BoxWithConstraints {
+            val mono = browserMonospaceFontFamily()
             val width = (maxWidth - 12.dp).coerceIn(1.dp, 560.dp)
             val height = (maxHeight - 12.dp).coerceIn(1.dp, 420.dp)
             Surface(
                 modifier = Modifier.width(width).height(height).semantics { paneTitle = title },
-                shape = RoundedCornerShape(4.dp),
+                shape = RoundedCornerShape(8.dp),
                 color = MaterialTheme.colorScheme.surface,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
                 shadowElevation = 6.dp,
             ) {
                 Column(
-                    Modifier.fillMaxSize().padding(8.dp).onPreviewKeyEvent { event ->
+                    Modifier.fillMaxSize().padding(10.dp).onPreviewKeyEvent { event ->
                         if (event.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
                         when (event.key) {
                             Key.Escape -> { onBack(); true }
@@ -94,13 +97,18 @@ internal fun ComposeTerminalOutput(
                             else -> false
                         }
                     },
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
                     Text(title, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     SelectionContainer {
-                        Text(command, maxLines = 2, overflow = TextOverflow.Ellipsis, fontFamily = FontFamily.Monospace,
-                            style = MaterialTheme.typography.bodySmall)
+                        Text(command, maxLines = 2, overflow = TextOverflow.Ellipsis, fontFamily = mono,
+                            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
-                    Text(terminalOutputStatus(state.phase, state.items.isNotEmpty()), style = MaterialTheme.typography.bodySmall)
+                    Text(
+                        terminalOutputStatus(state.phase, state.items.isNotEmpty()),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                     SelectionContainer(Modifier.weight(1f).fillMaxWidth()) {
                         LazyColumn(
                             modifier = Modifier.fillMaxSize().onSizeChanged { viewport = it.height.coerceAtLeast(1) }.nestedScroll(gestures),
@@ -111,7 +119,7 @@ internal fun ComposeTerminalOutput(
                                 val item = state.items[state.items.lastIndex - index]
                                 Text(
                                     terminalOutputItemLabel(item).ifEmpty { " " },
-                                    fontFamily = FontFamily.Monospace,
+                                    fontFamily = mono,
                                     style = MaterialTheme.typography.bodySmall,
                                     color = if (item is TerminalOutputItem.Text) MaterialTheme.colorScheme.onSurface
                                         else MaterialTheme.colorScheme.onSurfaceVariant,

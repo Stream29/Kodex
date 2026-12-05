@@ -20,6 +20,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.InputMode
+import androidx.compose.ui.platform.LocalInputModeManager
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
@@ -87,7 +89,8 @@ internal fun ToolWindowIconButton(
     val hovered by interaction.collectIsHoveredAsState()
     var focused by remember { mutableStateOf(false) }
     val colors = MaterialTheme.colorScheme
-    val shape = RoundedCornerShape(6.dp)
+    val inputMode = LocalInputModeManager.current
+    val shape = RoundedCornerShape(8.dp)
     val indication = LocalIndication.current
     val action = if (selected == null) {
         Modifier.clickable(interactionSource = interaction, indication = indication, role = Role.Button, onClick = onClick)
@@ -106,7 +109,13 @@ internal fun ToolWindowIconButton(
                     else -> Color.Transparent
                 })
                 .onFocusChanged { focused = it.isFocused }
-                .border(1.dp, if (focused) colors.primary else Color.Transparent, shape)
+                .then(
+                    if (focused && inputMode.inputMode == InputMode.Keyboard) {
+                        Modifier.border(1.5.dp, colors.primary, shape)
+                    } else {
+                        Modifier
+                    },
+                )
                 .semantics { contentDescription = label }
                 .then(action),
             contentAlignment = Alignment.Center,
@@ -175,6 +184,10 @@ internal enum class ToolWindowIcon(val vector: ImageVector) {
     }),
     Check(toolWindowVector("Checked") {
         moveTo(4.5f, 10f); lineTo(8.5f, 14f); lineTo(15.5f, 6f)
+    }),
+    Close(toolWindowVector("Close") {
+        moveTo(6f, 6f); lineTo(14f, 14f)
+        moveTo(14f, 6f); lineTo(6f, 14f)
     }),
 }
 

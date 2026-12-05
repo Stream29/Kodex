@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.app.ui.compose
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -30,10 +31,11 @@ private class ComposeSettingsRenderer : SettingsRenderer {
     @Composable
     override fun Section(title: String, content: @Composable () -> Unit) {
         Surface(
-            Modifier.fillMaxWidth(), shape = RoundedCornerShape(4.dp),
-            color = MaterialTheme.colorScheme.surfaceContainerLowest,
+            Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(12.dp),
+            color = MaterialTheme.colorScheme.surface,
         ) {
-            Column(Modifier.padding(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Column(Modifier.padding(horizontal = 8.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 UiText(title, UiTextRole.Title)
                 content()
             }
@@ -78,8 +80,9 @@ private class ComposeSettingsRenderer : SettingsRenderer {
             onClick = { if (admitted) invoke() },
             modifier = Modifier.fillMaxWidth().semantics { role = Role.Button },
             enabled = enabled,
-            shape = RoundedCornerShape(4.dp),
-            color = MaterialTheme.colorScheme.surfaceContainerLowest,
+            shape = RoundedCornerShape(6.dp),
+            color = MaterialTheme.colorScheme.surfaceContainerLow,
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)),
         ) {
             Column(
                 Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
@@ -248,10 +251,26 @@ private class ComposeSettingsRenderer : SettingsRenderer {
             LaunchedEffect(enabled, options.isEmpty()) { if (!enabled || options.isEmpty()) expanded = false }
             Item(label, supportingText, enabled) {
                 Box {
+                    val colors = MaterialTheme.colorScheme
                     CompactTextButton(
                         onClick = { expanded = true }, enabled = enabled && options.isNotEmpty(),
+                        shape = RoundedCornerShape(8.dp),
+                        colors = ButtonDefaults.textButtonColors(
+                            containerColor = colors.surfaceContainerHigh,
+                            contentColor = colors.onSurface,
+                        ),
+                        contentPadding = PaddingValues(start = 12.dp, end = 8.dp, top = 6.dp, bottom = 6.dp),
                         modifier = Modifier.semantics { contentDescription = "$label: $selected" },
-                    ) { Text(selected, maxLines = 2, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodyMedium) }
+                    ) {
+                        Text(selected, maxLines = 2, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodyMedium)
+                        Spacer(Modifier.width(6.dp))
+                        Icon(
+                            ToolWindowIcon.ChevronDown.vector,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp),
+                            tint = colors.onSurfaceVariant,
+                        )
+                    }
                     DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
                         options.forEach { option ->
                             key(option.key) {

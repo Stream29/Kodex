@@ -6,6 +6,7 @@ package io.github.stream29.kodex.app.ui.compose
 import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.ui.focus.FocusRequester
 import kotlinx.coroutines.launch
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.Box
@@ -16,7 +17,9 @@ import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.unit.dp
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.input.key.*
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
@@ -211,7 +214,11 @@ private class ComposeHistoryListRenderer(
             }
         }
         CompositionLocalProvider(LocalHistoryEntryFocus provides entryFocus) {
-            LazyColumn(state = list, reverseLayout = true, modifier = Modifier.fillMaxSize().nestedScroll(gesture)
+            LazyColumn(
+                state = list,
+                reverseLayout = true,
+                verticalArrangement = Arrangement.Top,
+                modifier = Modifier.fillMaxSize().nestedScroll(gesture)
                 .onPreviewKeyEvent { event ->
                     if (event.type != KeyEventType.KeyDown || event.isShiftPressed || event.isCtrlPressed ||
                         event.isAltPressed || event.isMetaPressed) return@onPreviewKeyEvent false
@@ -334,6 +341,14 @@ private class ComposeHistoryListScope(private val original: androidx.compose.fou
         window: HistoryItemWindow, contentType: (HistoryItemViewModel) -> Any,
         content: @Composable (HistoryItemViewModel) -> Unit,
     ) {
-        original.items(window.size, window::peek, { contentType(window.peek(it)) }) { content(window[it]) }
+        original.items(window.size, window::peek, { contentType(window.peek(it)) }) { pos ->
+            val current = window[pos]
+            // In reverseLayout, index pos + 1 is the immediately preceding older committed item.
+            val older = if (pos + 1 < window.size) window.peek(pos + 1) else null
+            val olderIsAssistant = ((older as? MessageHistoryItemViewModel)?.state?.collectAsState()?.value as? MessageHistoryItemState.Ready)?.event is StableAssistantMessage
+            CompositionLocalProvider(LocalSuppressAssistantHeading provides olderIsAssistant) {
+                content(current)
+            }
+        }
     }
 }

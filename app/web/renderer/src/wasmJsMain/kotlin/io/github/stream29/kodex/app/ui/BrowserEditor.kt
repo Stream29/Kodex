@@ -18,6 +18,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.focus.FocusDirection
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
@@ -75,8 +76,10 @@ internal fun BrowserUiEditor(
     val colors = MaterialTheme.colorScheme
     val rows = if (multiline) maximumLines else 1
     val adaptive = LocalAdaptiveEditor.current && multiline
+    val minimumAdaptiveLines = if (adaptive) LocalMinimumAdaptiveLines.current.coerceIn(1, rows) else 1
+    val minimumAdaptiveHeight = 24f * minimumAdaptiveLines
     val density = LocalDensity.current.density
-    var editorHeight by remember { mutableFloatStateOf(24f) }
+    var editorHeight by remember(minimumAdaptiveHeight) { mutableFloatStateOf(minimumAdaptiveHeight) }
     var editorWidth by remember { mutableIntStateOf(0) }
     var nativeInput by remember { mutableStateOf<HTMLTextAreaElement?>(null) }
     val measurement = remember { EditorMeasurementFrame() }
@@ -86,7 +89,7 @@ internal fun BrowserUiEditor(
             val cssWidth = editorCssWidth(input)
             if (cssWidth > 0.0) {
                 val cssHeight = measureAdaptiveEditorHeight(input, rows)
-                val heightDp = (cssHeight * editorWidth / cssWidth / density).toFloat()
+                val heightDp = (cssHeight * editorWidth / cssWidth / density).toFloat().coerceAtLeast(minimumAdaptiveHeight)
                 if (kotlin.math.abs(editorHeight - heightDp) > 0.1f) editorHeight = heightDp
             }
         }
@@ -115,10 +118,13 @@ internal fun BrowserUiEditor(
     }
     val interactions = remember { MutableInteractionSource() }
     var focusInteraction by remember { mutableStateOf<FocusInteraction.Focus?>(null) }
+    val focusObserver by rememberUpdatedState(LocalEditorFocusChanged.current)
+    DisposableEffect(Unit) { onDispose { focusObserver?.invoke(false) } }
     Box(
         Modifier.fillMaxWidth().padding(top = if (label.isEmpty()) 0.dp else 8.dp)
             .focusRequester(focus).onFocusChanged {
                 bridge.composeFocus(it.isFocused)
+                focusObserver?.invoke(it.isFocused)
                 if (it.isFocused && focusInteraction == null) {
                     FocusInteraction.Focus().also { event -> focusInteraction = event; interactions.tryEmit(event) }
                 } else if (!it.isFocused) {
@@ -128,101 +134,114 @@ internal fun BrowserUiEditor(
             }.focusable(interactive)
             .onPointerEvent(PointerEventType.Press) { if (interactive) focus.requestFocus() },
     ) {
-        OutlinedTextFieldDefaults.DecorationBox(
-            value = text, enabled = enabled, singleLine = !multiline,
-            visualTransformation = VisualTransformation.None, interactionSource = interactions,
-            contentPadding = browserEditorContentPadding(adaptive = adaptive, multiline = multiline),
-            label = if (label.isEmpty()) null else { { Text(label) } },
-            innerTextField = {
-                HtmlElementView(
-                    modifier = Modifier.fillMaxWidth().height(if (adaptive) editorHeight.dp else (24f * rows).dp)
-                        .onSizeChanged { if (editorWidth != it.width) { editorWidth = it.width; scheduleMeasure() } },
-                    factory = {
-                        (document.createElement("textarea") as HTMLTextAreaElement).apply {
-                            nativeInput = this
-                            style.cssText = "box-sizing:border-box;width:100%;height:100%;resize:none;" +
-                                "font-size:16px;line-height:24px;font-weight:400;padding:0;" +
-                                "border:0;outline:none;overflow:auto;background:transparent;"
-                            style.fontFamily = BrowserInputFontFamily
-                            setAttribute("autocomplete", "off")
-                            setAttribute("autocapitalize", "off")
-                            spellcheck = false
-                            bridge.bindFocus { focused ->
-                                if (focused && policy.enabled) bridge.focusNative(this)
-                                else if (!focused) bridge.restoreCanvasAfterFocusChange(this)
+        val innerField: @Composable () -> Unit = {
+            HtmlElementView(
+                modifier = Modifier.fillMaxWidth().height(if (adaptive) editorHeight.dp else (24f * rows).dp)
+                    .onSizeChanged { if (editorWidth != it.width) { editorWidth = it.width; scheduleMeasure() } },
+                factory = {
+                    ensureBrowserEditorSelectionStyle()
+                    (document.createElement("textarea") as HTMLTextAreaElement).apply {
+                        nativeInput = this
+                        className = "kodex-browser-editor"
+                        style.cssText = "box-sizing:border-box;width:100%;height:100%;resize:none;" +
+                            "font-size:16px;line-height:24px;font-weight:400;padding:0;" +
+                            "border:0;outline:none;overflow:auto;background:transparent;"
+                        style.fontFamily = BrowserInputFontFamily
+                        setAttribute("autocomplete", "off")
+                        setAttribute("autocapitalize", "off")
+                        spellcheck = false
+                        bridge.bindFocus { focused ->
+                            if (focused && policy.enabled) bridge.focusNative(this)
+                            else if (!focused) bridge.restoreCanvasAfterFocusChange(this)
+                        }
+                        onfocus = {
+                            bridge.rememberCanvasForRelease(this)
+                            if (!bridge.composeFocused) focus.requestFocus()
+                        }
+                        oninput = { bridge.publish(this, change); scheduleMeasure() }
+                        onkeyup = { bridge.publish(this, change) }
+                        onselect = { bridge.publish(this, change) }
+                        addEventListener("selectionchange", { bridge.publish(this, change) })
+                        addEventListener("compositionstart", { bridge.composing = true })
+                        addEventListener("compositionend", {
+                            bridge.composing = false
+                            bridge.publish(this, change)
+                            scheduleMeasure()
+                        })
+                        onkeydown = keyDown@{ event ->
+                            val current = policy
+                            if (bridge.routeBack(event, current.enabled, backAction)) return@keyDown
+                            if (bridge.routeVerticalFocus(event, this, current.multiline, focusManager::moveFocus)) {
+                                return@keyDown
                             }
-                            onfocus = {
-                                bridge.rememberCanvasForRelease(this)
-                                if (!bridge.composeFocused) focus.requestFocus()
-                            }
-                            oninput = { bridge.publish(this, change); scheduleMeasure() }
-                            onkeyup = { bridge.publish(this, change) }
-                            onselect = { bridge.publish(this, change) }
-                            addEventListener("selectionchange", { bridge.publish(this, change) })
-                            addEventListener("compositionstart", { bridge.composing = true })
-                            addEventListener("compositionend", {
-                                bridge.composing = false
-                                bridge.publish(this, change)
-                                scheduleMeasure()
-                            })
-                            onkeydown = keyDown@{ event ->
-                                val current = policy
-                                if (bridge.routeBack(event, current.enabled, backAction)) return@keyDown
-                                if (bridge.routeVerticalFocus(event, this, current.multiline, focusManager::moveFocus)) {
-                                    return@keyDown
+                            if (event.key == "Tab" && !event.ctrlKey && !event.altKey && !event.metaKey &&
+                                !bridge.composing && !event.isComposing
+                            ) {
+                                val direction = if (event.shiftKey) FocusDirection.Previous else FocusDirection.Next
+                                val moved = focusManager.moveFocus(direction)
+                                if (moved) {
+                                    event.preventDefault()
+                                    if (nativeFocused()) focusCanvas()
                                 }
-                                if (event.key == "Tab" && !event.ctrlKey && !event.altKey && !event.metaKey &&
-                                    !bridge.composing && !event.isComposing
-                                ) {
-                                    val direction = if (event.shiftKey) FocusDirection.Previous else FocusDirection.Next
-                                    val moved = focusManager.moveFocus(direction)
-                                    if (moved) {
-                                        event.preventDefault()
-                                        if (nativeFocused()) focusCanvas()
-                                    }
-                                } else if (event.key == "Enter" && current.enabled && !current.readOnly &&
-                                    !bridge.composing && !event.isComposing && event.keyCode != 229
-                                ) {
-                                    val command = !event.altKey && !event.metaKey && !event.shiftKey &&
-                                        event.ctrlKey == (current.submitKey == SubmitKey.CtrlEnter)
-                                    val newline = current.multiline && !event.ctrlKey && !event.altKey && !event.metaKey &&
-                                        event.shiftKey == (current.submitKey == SubmitKey.Enter)
-                                    if (command) {
-                                        event.preventDefault()
-                                        bridge.publish(this, change)
-                                        submit(value, activeCursor())
-                                    } else if (!newline) {
-                                        event.preventDefault()
-                                    }
+                            } else if (event.key == "Enter" && current.enabled && !current.readOnly &&
+                                !bridge.composing && !event.isComposing && event.keyCode != 229
+                            ) {
+                                val command = !event.altKey && !event.metaKey && !event.shiftKey &&
+                                    event.ctrlKey == (current.submitKey == SubmitKey.CtrlEnter)
+                                val newline = current.multiline && !event.ctrlKey && !event.altKey && !event.metaKey &&
+                                    event.shiftKey == (current.submitKey == SubmitKey.Enter)
+                                if (command) {
+                                    event.preventDefault()
+                                    bridge.publish(this, change)
+                                    submit(value, activeCursor())
+                                } else if (!newline) {
+                                    event.preventDefault()
                                 }
                             }
                         }
-                    },
-                    update = { input ->
-                        configureBrowserEditorInteraction(input, enabled, obscured)
-                        input.readOnly = readOnly
-                        input.rows = rows
-                        input.wrap = if (multiline) "soft" else "off"
-                        syncOverlayElement(input, singleLine = !multiline, adaptive = adaptive, maximumLines = rows)
-                        input.setAttribute("aria-label", label.ifEmpty { "Message" })
-                        input.style.color = (if (enabled) colors.onSurface else colors.onSurface.copy(alpha = 0.38f)).css()
-                        input.style.setProperty("caret-color", colors.primary.css())
-                        bridge.project(input, text, cursorOffset, revision, disabled = !enabled)
-                        scheduleMeasure()
-                        bridge.focus(input, autoFocus && interactive)
-                    },
-                    onRelease = { input ->
-                        bridge.release()
-                        nativeInput = null
-                        input.oninput = null
-                        input.onfocus = null
-                        input.onkeyup = null
-                        input.onselect = null
-                        input.onkeydown = null
-                    },
-                )
-            },
-        )
+                    }
+                },
+                update = { input ->
+                    configureBrowserEditorInteraction(input, enabled, obscured)
+                    input.readOnly = readOnly
+                    input.rows = rows
+                    input.wrap = if (multiline) "soft" else "off"
+                    syncOverlayElement(input, singleLine = !multiline, adaptive = adaptive, maximumLines = rows)
+                    input.setAttribute("aria-label", label.ifEmpty { "Message" })
+                    input.style.color = (if (enabled) colors.onSurface else colors.onSurface.copy(alpha = 0.38f)).css()
+                    input.style.setProperty("caret-color", colors.primary.css())
+                    input.style.setProperty("color-scheme", if (colors.surface.luminance() < 0.5f) "dark" else "light")
+                    input.style.setProperty("scrollbar-color", "${colors.outlineVariant.css()} transparent")
+                    input.style.setProperty("--kodex-sel-bg", colors.primaryContainer.css())
+                    input.style.setProperty("--kodex-sel-fg", colors.onPrimaryContainer.css())
+                    bridge.project(input, text, cursorOffset, revision, disabled = !enabled)
+                    scheduleMeasure()
+                    bridge.focus(input, autoFocus && interactive)
+                },
+                onRelease = { input ->
+                    bridge.release()
+                    nativeInput = null
+                    input.oninput = null
+                    input.onfocus = null
+                    input.onkeyup = null
+                    input.onselect = null
+                    input.onkeydown = null
+                },
+            )
+        }
+        if (LocalBorderlessEditor.current && label.isEmpty()) {
+            Box(Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 2.dp)) {
+                innerField()
+            }
+        } else {
+            OutlinedTextFieldDefaults.DecorationBox(
+                value = text, enabled = enabled, singleLine = !multiline,
+                visualTransformation = VisualTransformation.None, interactionSource = interactions,
+                contentPadding = browserEditorContentPadding(adaptive = adaptive, multiline = multiline),
+                label = if (label.isEmpty()) null else { { Text(label) } },
+                innerTextField = innerField,
+            )
+        }
     }
 }
 
@@ -440,6 +459,14 @@ internal fun measureAdaptiveEditorHeight(input: HTMLTextAreaElement, maximumLine
 }
 
 private fun browserEditorFontEvents(): org.w3c.dom.events.EventTarget = js("document.fonts")
+
+private fun ensureBrowserEditorSelectionStyle(): Unit = js("""{
+    if (document.getElementById("kodex-browser-editor-style")) return;
+    const style = document.createElement("style");
+    style.id = "kodex-browser-editor-style";
+    style.textContent = ".kodex-browser-editor::selection { background: var(--kodex-sel-bg); color: var(--kodex-sel-fg); }";
+    (document.head || document.documentElement).appendChild(style);
+}""")
 
 internal fun measureEditorHeight(input: HTMLTextAreaElement): Double = js("""{
     const mirror = input.cloneNode(false);

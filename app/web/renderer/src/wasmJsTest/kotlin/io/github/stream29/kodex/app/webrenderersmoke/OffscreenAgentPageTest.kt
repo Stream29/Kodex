@@ -109,8 +109,8 @@ val offscreenAgentPageTest by testSuite {
             val entryBounds = scene.nodes().single {
                 it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains("History entry 1") == true
             }.boundsInWindow
-            assertEquals(historyBounds.bottom, entryBounds.bottom, 1f,
-                "Sparse History must touch the allocated history bottom, not the page top")
+            assertEquals(historyBounds.top, entryBounds.top, 1f,
+                "Sparse History must start at the allocated history top")
             val outer = scene.nodes().single {
                 it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains("Agent page") == true &&
                     it.config.getOrNull(SemanticsProperties.VerticalScrollAxisRange) != null

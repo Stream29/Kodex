@@ -21,6 +21,7 @@ import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.sp
 import io.github.stream29.kodex.app.ui.UiTheme
+import io.github.stream29.kodex.app.ui.browser.browserMonospaceFontFamily
 import io.github.stream29.kodex.cli.patch.*
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.Density
@@ -495,10 +496,12 @@ val offscreenHistoryEventsTest by testSuite {
                 else stable.toStablePatchPresentation()
             val scheme = if (dark) darkColorScheme() else lightColorScheme()
             var bodyFamily: FontFamily? = null
+            var monoFamily: FontFamily? = null
             val scene = OffscreenScene.create(width = width, height = 2400) {
                 UiTheme {
                     MaterialTheme(colorScheme = scheme) {
                         bodyFamily = MaterialTheme.typography.bodyMedium.fontFamily
+                        monoFamily = browserMonospaceFontFamily()
                         CompositionLocalProvider(LocalDensity provides Density(1f, scale)) {
                             Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
                                 val renderer = rememberComposeHistoryContentRenderer()
@@ -521,7 +524,7 @@ val offscreenHistoryEventsTest by testSuite {
                     assertEquals(size.sp, actual.fontSize, value)
                     assertEquals(height.sp, actual.lineHeight, value)
                     assertEquals(weight, actual.fontWeight, value)
-                    assertEquals(if (mono) FontFamily.Monospace else bodyFamily, actual.fontFamily, value)
+                    assertEquals(if (mono) monoFamily else bodyFamily, actual.fontFamily, value)
                     assertEquals(color, actual.color, value)
                 }
                 scene.settle { scene.hasDescription("History tool: ${presentation.header}") }

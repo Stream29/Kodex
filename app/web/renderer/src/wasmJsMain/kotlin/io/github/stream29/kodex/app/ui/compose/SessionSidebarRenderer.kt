@@ -84,7 +84,7 @@ private class ComposeSessionSidebarRenderer(
     @Composable override fun Frame(side: SessionSidebarSide, header: @Composable () -> Unit, body: @Composable () -> Unit) {
         val fallback = remember(side) { FocusRequester() }
         CompositionLocalProvider(LocalRowMenuFallback provides fallback) {
-            Surface {
+            Surface(color = MaterialTheme.colorScheme.surfaceContainerLow) {
                 Column(Modifier.fillMaxSize()) {
                     header()
                     Box(Modifier.weight(1f).fillMaxWidth()) { body() }
