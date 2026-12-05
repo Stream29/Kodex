@@ -54,7 +54,7 @@ val hookSettingsComponentTest by testSuite {
                     }
                     val initialComposition = compositions
                     sendKeyEvent(KeyboardEvent(codepoint = 'N'.code))
-                    repeat(4) { sendKeyEvent(KeyboardEvent(codepoint = 9)) }
+                    repeat(5) { sendKeyEvent(KeyboardEvent(codepoint = 9)) }
                     sendKeyEvent(KeyboardEvent(codepoint = 'C'.code))
                     // No awaitSnapshot/frame between these two genuine TextInput callbacks.
                     // Mosaic drains the entire queued burst before applying this frame.
@@ -134,8 +134,8 @@ val hookSettingsComponentTest by testSuite {
                 }
                 sendKeyEvent(KeyboardEvent(codepoint = 'N'.code))
                 awaitHookSnapshot("N")
-                // Name -> three type buttons -> Command.
-                repeat(4) { sendKeyEvent(KeyboardEvent(codepoint = 9)) }
+                // Name -> Target environment -> three type buttons -> Command.
+                repeat(5) { sendKeyEvent(KeyboardEvent(codepoint = 9)) }
                 sendKeyEvent(KeyboardEvent(codepoint = 'C'.code))
                 awaitHookSnapshot("C")
                 assertEquals("C", (vm.state.value.dialog as HookSettingsDialog.Editing).draft.command)
@@ -242,7 +242,19 @@ private suspend fun TestMosaic<String>.awaitHookSnapshot(expected: String): Stri
 
 private class HookRenderPorts : HookSettingsDependencies {
     override val hooks = MutableStateFlow(
-        listOf(NotificationHook("notify", setOf(NotificationHookType.StopAssistantMessage), "notify-command")),
+        listOf(NotificationHook("notify", setOf(NotificationHookType.StopAssistantMessage), "notify-command", "env-local")),
+    )
+    override val environments = MutableStateFlow(
+        listOf(
+            io.github.stream29.kodex.env.protocol.EnvironmentDescriptor(
+                environmentId = io.github.stream29.kodex.env.protocol.EnvironmentId("env-local"),
+                displayName = "Local",
+                osPlatform = io.github.stream29.kodex.env.protocol.OsPlatform.Linux,
+                hostname = "local.host",
+                capabilities = io.github.stream29.kodex.env.protocol.EnvironmentCapabilities(),
+                status = io.github.stream29.kodex.env.protocol.EnvironmentStatus.Online,
+            ),
+        ),
     )
     override val operationFailure = MutableStateFlow(false)
     val saved = mutableListOf<NotificationHook>()

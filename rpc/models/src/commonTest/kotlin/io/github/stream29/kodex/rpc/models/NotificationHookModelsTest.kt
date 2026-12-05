@@ -17,12 +17,14 @@ val notificationHookModelsTest by testSuite {
         name = "notify",
         types = NotificationHookType.entries.toSet(),
         command = " fixture-notifier --label '通知'\nsecond fixture ",
+        environmentId = "env-local",
     )
 
     test("one Hook round trips all selected notification types and the exact command") {
         val encoded = json.encodeToJsonElement(NotificationHook.serializer(), hook).jsonObject
-        assertEquals(setOf("name", "types", "command"), encoded.keys)
+        assertEquals(setOf("name", "types", "command", "environment_id"), encoded.keys)
         assertEquals(hook.command, encoded.getValue("command").jsonPrimitive.content)
+        assertEquals(hook.environmentId, encoded.getValue("environment_id").jsonPrimitive.content)
         assertEquals(
             setOf(
                 "stop_assistant_message",
@@ -66,6 +68,7 @@ val notificationHookModelsTest by testSuite {
         assertFailsWith<IllegalArgumentException> { hook.copy(name = " \n\t") }
         assertFailsWith<IllegalArgumentException> { hook.copy(types = emptySet()) }
         assertFailsWith<IllegalArgumentException> { hook.copy(command = " \n\t") }
+        assertFailsWith<IllegalArgumentException> { hook.copy(environmentId = " \n\t") }
         assertFailsWith<IllegalArgumentException> {
             CliFrontendSettings(hooks = listOf(hook, hook.copy(command = "other fixture")))
         }
@@ -76,9 +79,10 @@ val notificationHookModelsTest by testSuite {
 
     test("decoding enforces Hook validation and unique names") {
         for (invalid in listOf(
-            """{"name":" ","types":["stop_assistant_message"],"command":"fixture"}""",
-            """{"name":"notify","types":[],"command":"fixture"}""",
-            """{"name":"notify","types":["stop_assistant_message"],"command":" "}""",
+            """{"name":" ","types":["stop_assistant_message"],"command":"fixture","environment_id":"env-local"}""",
+            """{"name":"notify","types":[],"command":"fixture","environment_id":"env-local"}""",
+            """{"name":"notify","types":["stop_assistant_message"],"command":" ","environment_id":"env-local"}""",
+            """{"name":"notify","types":["stop_assistant_message"],"command":"fixture","environment_id":" "}""",
         )) {
             assertFailsWith<IllegalArgumentException> {
                 json.decodeFromString<NotificationHook>(invalid)
@@ -92,15 +96,17 @@ val notificationHookModelsTest by testSuite {
 
     test("required fields unknown types and the old single type shape are rejected") {
         for (invalid in listOf(
-            """{"types":["stop_assistant_message"],"command":"fixture"}""",
-            """{"name":"notify","command":"fixture"}""",
-            """{"name":"notify","types":["stop_assistant_message"]}""",
-            """{"name":null,"types":["stop_assistant_message"],"command":"fixture"}""",
-            """{"name":"notify","types":null,"command":"fixture"}""",
-            """{"name":"notify","types":["stop_assistant_message"],"command":null}""",
-            """{"name":"notify","types":["future_notification"],"command":"fixture"}""",
-            """{"name":"notify","types":[null],"command":"fixture"}""",
-            """{"name":"notify","type":"stop_assistant_message","command":"fixture"}""",
+            """{"types":["stop_assistant_message"],"command":"fixture","environment_id":"env-local"}""",
+            """{"name":"notify","command":"fixture","environment_id":"env-local"}""",
+            """{"name":"notify","types":["stop_assistant_message"],"environment_id":"env-local"}""",
+            """{"name":"notify","types":["stop_assistant_message"],"command":"fixture"}""",
+            """{"name":null,"types":["stop_assistant_message"],"command":"fixture","environment_id":"env-local"}""",
+            """{"name":"notify","types":null,"command":"fixture","environment_id":"env-local"}""",
+            """{"name":"notify","types":["stop_assistant_message"],"command":null,"environment_id":"env-local"}""",
+            """{"name":"notify","types":["stop_assistant_message"],"command":"fixture","environment_id":null}""",
+            """{"name":"notify","types":["future_notification"],"command":"fixture","environment_id":"env-local"}""",
+            """{"name":"notify","types":[null],"command":"fixture","environment_id":"env-local"}""",
+            """{"name":"notify","type":"stop_assistant_message","command":"fixture","environment_id":"env-local"}""",
         )) {
             assertFailsWith<SerializationException> {
                 json.decodeFromString<NotificationHook>(invalid)
@@ -110,7 +116,7 @@ val notificationHookModelsTest by testSuite {
 
     test("duplicate type selections decode as one selection") {
         val decoded = json.decodeFromString<NotificationHook>(
-            """{"name":"notify","types":["stop_assistant_message","stop_assistant_message"],"command":"fixture"}""",
+            """{"name":"notify","types":["stop_assistant_message","stop_assistant_message"],"command":"fixture","environment_id":"env-local"}""",
         )
         assertEquals(setOf(NotificationHookType.StopAssistantMessage), decoded.types)
         assertEquals(

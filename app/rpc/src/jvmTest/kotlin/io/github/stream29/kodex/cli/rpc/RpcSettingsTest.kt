@@ -39,7 +39,7 @@ private fun queueHook(page: RpcGlobalEditor, hook: NotificationHook, frontend: B
         child.state.value.dialog,
     )
     child.updateDraft(editing.token) { io.github.stream29.kodex.app.hooksettings.HookEditorDraft(
-        name = hook.name, command = hook.command, types = hook.types,
+        name = hook.name, command = hook.command, types = hook.types, environmentId = hook.environmentId,
     ) }
     child.save(editing.token)
 }
@@ -104,7 +104,7 @@ val rpcSettingsTest by testSuite(compartment = { TestCompartment.RealTime }) {
                 accepting && queue.submit { action(); global.dismissOperationFailure() }
             }
             val original = NotificationHook(
-                "same", setOf(NotificationHookType.StopUnhandledError), "echo original",
+                "same", setOf(NotificationHookType.StopUnhandledError), "echo original", "env-1",
             )
             val replacement = original.copy(command = "echo replacement")
             val added = original.copy(name = "admitted", command = "echo admitted")
@@ -203,7 +203,7 @@ val rpcSettingsTest by testSuite(compartment = { TestCompartment.RealTime }) {
             try {
                 assertEquals(30 to 30, global.sidebarWidths.value)
                 global.resizeSidebars(17, 29)
-                val hooks = listOf(NotificationHook("notify", setOf(NotificationHookType.StopUnhandledError), "echo local"))
+                val hooks = listOf(NotificationHook("notify", setOf(NotificationHookType.StopUnhandledError), "echo local", "env-1"))
                 store.update { it.copy(hooks = hooks) }
                 assertNotNull(SystemCoroutineFileSystem.metadataOrNull(Path(home, "settings.yml")))
                 assertNull(SystemCoroutineFileSystem.metadataOrNull(Path(home, "settings.frontend.cli.yml")))
@@ -311,7 +311,8 @@ val rpcSettingsTest by testSuite(compartment = { TestCompartment.RealTime }) {
                     it.enabled && it.effectiveModel == OpenAiModelId("title-model")
                 }
                 page.applicationPreferences.state.first { it.newLineKey == NewLineKey.Enter && it.leftWidth == 19 }
-                val hook = NotificationHook("local", setOf(NotificationHookType.StopUnhandledError), "echo error")
+                val envId = global.environments.first { it.isNotEmpty() }.first().environmentId.value
+                val hook = NotificationHook("local", setOf(NotificationHookType.StopUnhandledError), "echo error", envId)
                 queueHook(page, hook, frontend = true)
                 global.frontend.settings.first { it.hooks == listOf(hook) }
                 val loaded = UnifiedSettingsStore.open(home, services.global.getSettings())
@@ -527,7 +528,8 @@ val rpcSettingsTest by testSuite(compartment = { TestCompartment.RealTime }) {
             }
             val global = RpcGlobalSettings.open(rpc, this, 80)
             val page = RpcGlobalEditor(global, rpc, this, home.toString())
-            val hook = NotificationHook("queued-after-mcp", setOf(NotificationHookType.StopAssistantMessage), "echo ordered")
+            val envId = global.environments.first { it.isNotEmpty() }.first().environmentId.value
+            val hook = NotificationHook("queued-after-mcp", setOf(NotificationHookType.StopAssistantMessage), "echo ordered", envId)
             try {
                 val child = page.mcpSettings
                 child.add()
@@ -554,7 +556,8 @@ val rpcSettingsTest by testSuite(compartment = { TestCompartment.RealTime }) {
         frontend {
             val global = RpcGlobalSettings.open(services.global, this, 80)
             val page = RpcGlobalEditor(global, services.global, this, home.toString())
-            val hook = NotificationHook("after-close", setOf(NotificationHookType.StopUnhandledError), "echo kept")
+            val envId = global.environments.first { it.isNotEmpty() }.first().environmentId.value
+            val hook = NotificationHook("after-close", setOf(NotificationHookType.StopUnhandledError), "echo kept", envId)
             try {
                 queueHook(page, hook, frontend = true)
                 page.close()

@@ -15,7 +15,6 @@ import io.github.stream29.kodex.agentturn.contract.TurnStore
 import io.github.stream29.kodex.cli.auth.BackendOpenAiCredentialStore
 import io.github.stream29.kodex.cli.auth.InMemoryOpenAiCredentialRepository
 import io.github.stream29.kodex.cli.auth.OpenAiCredentialRepository
-import io.github.stream29.kodex.cli.notification.notifyUnhandledErrorHooks
 import io.github.stream29.kodex.cli.sessiontitle.OpenAiSessionTitleGenerator
 import io.github.stream29.kodex.cli.sessiontitle.SessionTitleGenerator
 import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
@@ -43,6 +42,8 @@ import io.github.stream29.kodex.rpc.models.AgentSqlQueryResult
 import io.github.stream29.kodex.rpc.models.AgentSqlSchemaResult
 import io.github.stream29.kodex.rpc.models.BackendSettings
 import io.github.stream29.kodex.rpc.models.Notification
+import io.github.stream29.kodex.rpc.models.NotificationHook
+import io.github.stream29.kodex.rpc.models.NotificationHookType
 import io.github.stream29.kodex.rpc.models.OAuthTarget
 import io.github.stream29.kodex.utils.coroutines.cancelAndJoin
 import io.github.stream29.kodex.utils.coroutines.supervisorChildScope
@@ -67,6 +68,9 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.io.files.Path
 import kotlinx.rpc.RpcServer
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
 import kotlin.time.Clock
 
 /** Transport composition and durable environment admission supplied by the hosting backend. */
@@ -105,6 +109,7 @@ public suspend fun <R> withBackendServicesWithPersistence(
     mcpRuntime: BackendMcpRuntime? = null,
     oauthTiming: OAuthAttemptTiming = OAuthAttemptTiming(),
     credentialRepository: OpenAiCredentialRepository? = null,
+    executeFrontendErrorHook: (suspend (NotificationHook, String) -> Unit)? = null,
     createPersistence: suspend (
         owner: CoroutineScope,
         dependencies: KodexAgentDependencies,
@@ -127,6 +132,7 @@ public suspend fun <R> withBackendServicesWithPersistence(
     mcpRuntime = mcpRuntime,
     oauthTiming = oauthTiming,
     credentialRepository = credentialRepository,
+    executeFrontendErrorHook = executeFrontendErrorHook,
     createPersistence = createPersistence,
     block = block,
 )
@@ -147,6 +153,7 @@ internal suspend fun <R> withBackendServicesCore(
     mcpRuntime: BackendMcpRuntime? = null,
     oauthTiming: OAuthAttemptTiming = OAuthAttemptTiming(),
     credentialRepository: OpenAiCredentialRepository? = null,
+    executeFrontendErrorHook: (suspend (NotificationHook, String) -> Unit)? = null,
     createPersistence: suspend (
         owner: CoroutineScope,
         dependencies: KodexAgentDependencies,
@@ -268,7 +275,24 @@ internal suspend fun <R> withBackendServicesCore(
                 }
             }
             val errors = FrontendErrorQueue(owner, { unified.current.frontend.hooks }) { hooks, message ->
-                notifyUnhandledErrorHooks(message, hooks, home)
+                val executor = executeFrontendErrorHook ?: return@FrontendErrorQueue
+                val selected = hooks.filter { NotificationHookType.StopUnhandledError in it.types }
+                if (selected.isEmpty()) return@FrontendErrorQueue
+                val payloadJson = buildJsonObject {
+                    put("type", JsonPrimitive("unhandled_error"))
+                    put("message", message?.let(::JsonPrimitive) ?: JsonNull)
+                }.toString()
+                for (hook in selected) {
+                    try {
+                        executor(hook, payloadJson)
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (failure: Throwable) {
+                        BackendLogger.warn(failure) {
+                            "Frontend error hook '${hook.name}' failed for env='${hook.environmentId}'."
+                        }
+                    }
+                }
             }
             val effects = BackendFrontendEffectsImpl(owned, oauth, errors)
             val dependencies = KodexAgentDependencies(

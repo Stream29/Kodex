@@ -337,8 +337,7 @@ class DualEnvironmentIsolationTest {
                     hookACall,
                     EnvironmentOperation.InvokeEnvironmentHook(
                         hookName = "on_turn_complete",
-                        command = "cat > hook-output.json",
-                        workingDirectory = dirA.toString(),
+                        command = "cd '$dirA' && cat > hook-output.json",
                         payloadJson = """{"event":"turn_complete","env":"A"}""",
                     ),
                 )
@@ -347,8 +346,7 @@ class DualEnvironmentIsolationTest {
                     hookBCall,
                     EnvironmentOperation.InvokeEnvironmentHook(
                         hookName = "on_turn_complete",
-                        command = "cat > hook-output.json && exit 3",
-                        workingDirectory = dirB.toString(),
+                        command = "cd '$dirB' && cat > hook-output.json && exit 3",
                         payloadJson = """{"event":"turn_complete","env":"B"}""",
                     ),
                 )

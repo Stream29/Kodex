@@ -76,7 +76,7 @@ val unifiedSettingsStoreTest by testSuite(compartment = { TestCompartment.RealTi
         withSettingsDirectory { directory ->
             val store = UnifiedSettingsStore.open(directory, backendDefaults())
             val old = store.current
-            val bad = CliFrontendSettings(hooks = listOf(NotificationHook("bad", setOf(NotificationHookType.StopAssistantMessage), "cmd")))
+            val bad = CliFrontendSettings(hooks = listOf(NotificationHook("bad", setOf(NotificationHookType.StopAssistantMessage), "cmd", "env-1")))
             assertFailsWith<IllegalArgumentException> { store.compareAndSetFrontend(old.frontend, bad) }
             SystemCoroutineFileSystem.createDirectories(directory)
             SystemCoroutineFileSystem.writeString(store.path, "backend:\n  new_session:\n    service_tier: invalid_tier\nfrontend: {}\n")

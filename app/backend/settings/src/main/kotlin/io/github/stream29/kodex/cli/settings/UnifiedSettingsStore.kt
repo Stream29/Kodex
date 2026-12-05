@@ -65,12 +65,17 @@ public class UnifiedSettingsStore private constructor(
         }
     }
 
-    public suspend fun compareAndSetFrontend(expect: CliFrontendSettings, update: CliFrontendSettings): Boolean =
+    public suspend fun compareAndSetFrontend(
+        expect: CliFrontendSettings,
+        update: CliFrontendSettings,
+        validate: (CliFrontendSettings, CliFrontendSettings) -> Unit = { _, _ -> },
+    ): Boolean =
         mutex.withLock {
             val old = snapshot
             if (old.frontend != expect) return@withLock false
             if (expect == update) return@withLock true
             validateFrontend(update)
+            validate(old.frontend, update)
             persist(old.copy(frontend = update))
             true
         }
@@ -83,10 +88,24 @@ public class UnifiedSettingsStore private constructor(
         expected: UnifiedSettings,
         candidate: UnifiedSettings,
         validate: (BackendSettings, BackendSettings) -> Unit,
+    ): Boolean = acceptReload(
+        expected = expected,
+        candidate = candidate,
+        validate = validate,
+        validateFrontendUpdate = { _, _ -> },
+    )
+
+    /** Invoke through the backend MCP configuration coordination boundary. Does not rewrite disk. */
+    public suspend fun acceptReload(
+        expected: UnifiedSettings,
+        candidate: UnifiedSettings,
+        validate: (BackendSettings, BackendSettings) -> Unit,
+        validateFrontendUpdate: (CliFrontendSettings, CliFrontendSettings) -> Unit,
     ): Boolean = mutex.withLock {
         if (snapshot != expected) return@withLock false
         validate(expected.backend, candidate.backend)
         validateFrontend(candidate.frontend)
+        validateFrontendUpdate(expected.frontend, candidate.frontend)
         publish(candidate)
         true
     }

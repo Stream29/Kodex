@@ -18,6 +18,7 @@ internal class RpcHookSettingsDependencies(
     private val accept: (suspend () -> Unit) -> Boolean,
 ) : HookSettingsDependencies {
     override val operationFailure: StateFlow<Boolean> = global.operationFailure
+    override val environments = global.environments
     override val supportedTypes: Set<NotificationHookType> =
         if (backend) NotificationHookType.entries.toSet() else setOf(NotificationHookType.StopUnhandledError)
 

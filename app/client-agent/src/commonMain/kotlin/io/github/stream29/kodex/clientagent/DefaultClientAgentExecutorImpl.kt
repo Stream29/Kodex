@@ -554,14 +554,14 @@ public actual class DefaultClientAgentExecutor internal constructor(
         injectedEnv: Map<String, String>,
     ): EnvironmentOperationResult.HookInvoked {
         require(operation.command.isNotBlank()) { "InvokeEnvironmentHook.command must not be blank" }
-        val resolvedWorkdir = pathResolver.resolveWorkingDirectory(operation.workingDirectory)
+        val workingDirectory = pathResolver.defaultWorkingDirectoryPhysical()
         var process: ProcessSession? = null
         return try {
             val exitCode = withTimeout(EnvironmentHookTimeout) {
                 val started = shellClient.start(
                     ShellProcessCommand(
                         command = operation.command,
-                        workingDirectory = resolvedWorkdir.physical,
+                        workingDirectory = workingDirectory,
                         shell = Shell.default,
                         login = false,
                         tty = false,

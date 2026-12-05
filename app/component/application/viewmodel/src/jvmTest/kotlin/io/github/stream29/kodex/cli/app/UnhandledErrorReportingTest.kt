@@ -33,10 +33,12 @@ val unhandledErrorReportingTest by testSuite(compartment = { TestCompartment.Rea
             // Configure global Hooks before the first backend turn, rather than
             // letting a fixture bootstrap run race Hook dispatch during setup.
             val popup = app.viewModel.openSettingsPopup(null, SettingsPage.Hooks)
+            val envId = popup.viewModel.global.hookSettings.state.first { it.environments.isNotEmpty() }
+                .environments.first().environmentId.value
             val configured = listOf(
-                NotificationHook("failed-local-hook", setOf(NotificationHookType.StopUnhandledError), "exit 17"),
+                NotificationHook("failed-local-hook", setOf(NotificationHookType.StopUnhandledError), "exit 17", envId),
                 NotificationHook("capture", NotificationHookType.entries.toSet(),
-                    "cat >> host-errors.jsonl; printf '\\n' >> host-errors.jsonl"),
+                    "cat >> host-errors.jsonl; printf '\\n' >> host-errors.jsonl", envId),
             )
             for (hooks in listOf(popup.viewModel.global.hookSettings, popup.viewModel.global.frontendErrorHooks)) {
                 for (configuredHook in configured) {
@@ -45,7 +47,7 @@ val unhandledErrorReportingTest by testSuite(compartment = { TestCompartment.Rea
                     ) else configuredHook
                     hooks.add()
                     val editor = assertIs<HookSettingsDialog.Editing>(hooks.state.value.dialog)
-                    hooks.updateDraft(editor.token) { HookEditorDraft(hook.name, hook.command, hook.types) }
+                    hooks.updateDraft(editor.token) { HookEditorDraft(hook.name, hook.command, hook.types, hook.environmentId) }
                     hooks.save(editor.token)
                     hooks.state.first { state -> state.hooks.any { it.name == hook.name } }
                 }
@@ -96,19 +98,21 @@ val unhandledErrorReportingTest by testSuite(compartment = { TestCompartment.Rea
         var fail = false
         applicationFixture(response = { if (fail) error("test provider failure") else testAnswer() }) { app, home ->
             val popup = app.viewModel.openSettingsPopup(null, SettingsPage.Hooks)
+            val envId = popup.viewModel.global.hookSettings.state.first { it.environments.isNotEmpty() }
+                .environments.first().environmentId.value
             val hook = NotificationHook("capture", NotificationHookType.entries.toSet(),
-                "cat >> notification.jsonl; printf '\\n' >> notification.jsonl")
+                "cat >> notification.jsonl; printf '\\n' >> notification.jsonl", envId)
             val hooks = popup.viewModel.global.hookSettings
             hooks.add()
             val editor = hooks.state.value.dialog as HookSettingsDialog.Editing
-            hooks.updateDraft(editor.token) { HookEditorDraft(hook.name, hook.command, hook.types) }
+            hooks.updateDraft(editor.token) { HookEditorDraft(hook.name, hook.command, hook.types, hook.environmentId) }
             hooks.save(editor.token)
             hooks.state.first { it.hooks == listOf(hook) }
             val local = popup.viewModel.global.frontendErrorHooks
             local.add()
             val localEditor = local.state.value.dialog as HookSettingsDialog.Editing
             local.updateDraft(localEditor.token) {
-                HookEditorDraft("local-errors", hook.command, setOf(NotificationHookType.StopUnhandledError))
+                HookEditorDraft("local-errors", hook.command, setOf(NotificationHookType.StopUnhandledError), envId)
             }
             local.save(localEditor.token)
             local.state.first { it.hooks.size == 1 }

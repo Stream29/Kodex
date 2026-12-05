@@ -71,7 +71,7 @@ val frontendErrorQueueTest by testSuite(testConfig = TestConfig.testScope(isEnab
     test("admitted events retain their own immutable configuration snapshot") { runTest {
         val gate = CompletableDeferred<Unit>()
         val configured = mutableListOf(
-            NotificationHook("old", setOf(NotificationHookType.StopUnhandledError), "fake-command"),
+            NotificationHook("old", setOf(NotificationHookType.StopUnhandledError), "fake-command", "env-1"),
         )
         val observed = mutableListOf<List<String>>()
         val queue = FrontendErrorQueue(backgroundScope, hooks = { configured }) { hooks, message ->
@@ -83,7 +83,7 @@ val frontendErrorQueueTest by testSuite(testConfig = TestConfig.testScope(isEnab
             runCurrent()
             queue.admit("second")
             configured.clear()
-            configured += NotificationHook("new", setOf(NotificationHookType.StopUnhandledError), "fake-command")
+            configured += NotificationHook("new", setOf(NotificationHookType.StopUnhandledError), "fake-command", "env-1")
             queue.admit("third")
             gate.complete(Unit)
             runCurrent()

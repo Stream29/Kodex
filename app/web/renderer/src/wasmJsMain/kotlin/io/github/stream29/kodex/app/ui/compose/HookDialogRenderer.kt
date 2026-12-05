@@ -17,6 +17,7 @@ import io.github.stream29.kodex.app.hooksettings.*
 import io.github.stream29.kodex.app.ui.UiText
 import io.github.stream29.kodex.app.ui.UiTextRole
 import io.github.stream29.kodex.cli.settings.*
+import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.rpc.models.NotificationHook
 import io.github.stream29.kodex.rpc.models.NotificationHookType
 
@@ -26,14 +27,18 @@ public actual fun rememberComposeHookDialogRenderer(): HookDialogRenderer = reme
 private class ComposeHookDialogs : HookDialogRenderer {
     @Composable override fun Editor(
         editor: HookSettingsDialog.Editing, supportedTypes: Set<NotificationHookType>,
+        environments: List<EnvironmentDescriptor>,
         onDraftChange: ((HookEditorDraft) -> HookEditorDraft) -> Unit, onDismiss: () -> Unit, onSave: () -> Unit,
     ) {
-        HookEditorContent(editor, rememberComposeSettingsRenderer(), supportedTypes, onDraftChange, onDismiss, onSave) { title, dismiss, content ->
+        HookEditorContent(editor, rememberComposeSettingsRenderer(), supportedTypes, environments, onDraftChange, onDismiss, onSave) { title, dismiss, content ->
             HookDialogFrame(title, dismiss, content)
         }
     }
-    @Composable override fun Details(hook: NotificationHook, onDismiss: () -> Unit, onEdit: () -> Unit, onDelete: () -> Unit) {
-        HookDetailsContent(hook, onDismiss, onEdit, onDelete) { title, dismiss, content ->
+    @Composable override fun Details(
+        hook: NotificationHook, environments: List<EnvironmentDescriptor>,
+        onDismiss: () -> Unit, onEdit: () -> Unit, onDelete: () -> Unit,
+    ) {
+        HookDetailsContent(hook, environments, onDismiss, onEdit, onDelete) { title, dismiss, content ->
             HookDialogFrame(title, dismiss, content)
         }
     }

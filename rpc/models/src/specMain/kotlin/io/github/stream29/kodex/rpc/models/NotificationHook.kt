@@ -6,13 +6,15 @@ import kotlinx.serialization.Serializable
 /**
  * A configured command receiving a complete notification as JSON on stdin.
  *
- * Matching any selected type invokes this Hook once per notification. Type order is
- * irrelevant; command order comes from the owning configuration's ordered hooks list.
- * Each notification captures that list once; later edits affect only later notifications.
- * Names must be unique within that list. Strings are preserved without trimming.
- * Backend notifications and frontend error Hooks execute on the backend. Frontend error
- * Hooks use the backend Home; this model neither executes commands nor authorizes an
- * execution request. Configuration still uses the existing settings RPC.
+ * Matching any selected type invokes this Hook once per notification on the bound
+ * client-agent identified by [environmentId]. Type order is irrelevant; command order
+ * comes from the owning configuration's ordered hooks list. Each notification captures
+ * that list once; later edits affect only later notifications. Names must be unique
+ * within that list. Strings are preserved without trimming.
+ *
+ * Both business notifications and frontend error Hooks dispatch to their bound client-agent
+ * environment rather than executing locally on the backend. This model neither executes
+ * commands nor authorizes an execution request. Configuration uses the existing settings RPC.
  * Output cannot block tools, inject context or continue an Agent turn.
  */
 @Serializable
@@ -20,11 +22,14 @@ public data class NotificationHook(
     public val name: String,
     public val types: Set<NotificationHookType>,
     public val command: String,
+    @SerialName("environment_id")
+    public val environmentId: String,
 ) {
     init {
         require(name.isNotBlank()) { "Notification Hook name must not be blank." }
         require(types.isNotEmpty()) { "Notification Hook requires at least one notification type." }
         require(command.isNotBlank()) { "Notification Hook command must not be blank." }
+        require(environmentId.isNotBlank()) { "Notification Hook environment id must not be blank." }
     }
 }
 

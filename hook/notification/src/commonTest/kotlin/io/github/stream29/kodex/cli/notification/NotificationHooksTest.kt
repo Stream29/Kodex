@@ -31,7 +31,7 @@ import kotlin.time.Instant
 
 private val event = Notification.Stop.UnhandledError(AgentId(4), "literal $(touch unwanted)\n\"JSON\"")
 private fun hook(name: String, command: String = name) = NotificationHook(
-    name, setOf(NotificationHookType.StopUnhandledError, NotificationHookType.StopAssistantMessage), command,
+    name, setOf(NotificationHookType.StopUnhandledError, NotificationHookType.StopAssistantMessage), command, "env-1",
 )
 
 val notificationHookControlTest by testSuite(testConfig = TestConfig.testScope(isEnabled = false)) {
@@ -70,7 +70,7 @@ val notificationHookControlTest by testSuite(testConfig = TestConfig.testScope(i
                 event,
             )
             val settings = MutableStateFlow(CliFrontendSettings(hooks = NotificationHookType.entries.map {
-                NotificationHook(it.name, setOf(it), it.name)
+                NotificationHook(it.name, setOf(it), it.name, "env-1")
             }))
             val seen = mutableListOf<Pair<String, String>>()
             collectNotificationHooks(events.asFlow(), { settings.value.hooks }, Path("."), { command, input ->
@@ -103,7 +103,7 @@ val notificationHookControlTest by testSuite(testConfig = TestConfig.testScope(i
     test("unmatched hooks do not run and ordinary failures do not stop later commands") {
         runTest {
             val settings = MutableStateFlow(CliFrontendSettings(hooks = listOf(
-                NotificationHook("skip", setOf(NotificationHookType.AskUserCreated), "skip"),
+                NotificationHook("skip", setOf(NotificationHookType.AskUserCreated), "skip", "env-1"),
                 hook("bad"), hook("good"),
             )))
             val commands = mutableListOf<String>()
@@ -202,7 +202,7 @@ val notificationHookControlTest by testSuite(testConfig = TestConfig.testScope(i
     test("notifyUnhandledErrorHooks selects stop_unhandled_error hooks and formats unhandled_error payload") {
         runTest {
             val hooks = listOf(
-                NotificationHook("skip", setOf(NotificationHookType.StopAssistantMessage), "skip"),
+                NotificationHook("skip", setOf(NotificationHookType.StopAssistantMessage), "skip", "env-1"),
                 hook("report"),
             )
             val seen = mutableListOf<Pair<String, String>>()

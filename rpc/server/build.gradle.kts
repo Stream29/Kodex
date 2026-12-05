@@ -27,7 +27,6 @@ dependencies {
     implementation(project(":tool-image-generation"))
     implementation(project(":tool-web-run"))
     implementation(project(":utils-kotlinx-io-coroutines"))
-    implementation(project(":hook-notification"))
     implementation(project(":utils-os-environment"))
     implementation(project(":openai-account-usage-backend"))
     implementation(project(":utils-coroutines"))

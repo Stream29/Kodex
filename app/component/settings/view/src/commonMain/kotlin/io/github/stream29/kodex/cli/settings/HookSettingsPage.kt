@@ -3,6 +3,8 @@ package io.github.stream29.kodex.cli.settings
 import androidx.compose.runtime.*
 import io.github.stream29.kodex.app.hooksettings.*
 import io.github.stream29.kodex.app.ui.*
+import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
+import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.rpc.models.NotificationHook
 import io.github.stream29.kodex.rpc.models.NotificationHookType
 
@@ -44,11 +46,14 @@ public actual fun HookSettingsDialogHost(viewModel: HookSettingsViewModel, rende
     when (val dialog = state.dialog) {
         HookSettingsDialog.Hidden -> Unit
         is HookSettingsDialog.Details -> key(viewModel, dialog.token) {
-            renderer.Details(dialog.hook, { viewModel.dismiss(dialog.token) }, { viewModel.edit(dialog.token) }, { viewModel.requestDelete(dialog.token) })
+            renderer.Details(
+                dialog.hook, state.environments,
+                { viewModel.dismiss(dialog.token) }, { viewModel.edit(dialog.token) }, { viewModel.requestDelete(dialog.token) },
+            )
         }
         is HookSettingsDialog.Editing -> key(viewModel, dialog.token) {
             renderer.Editor(
-                dialog, state.supportedTypes, { viewModel.updateDraft(dialog.token, it) },
+                dialog, state.supportedTypes, state.environments, { viewModel.updateDraft(dialog.token, it) },
                 { viewModel.dismiss(dialog.token) }, { viewModel.save(dialog.token) },
             )
         }
@@ -63,6 +68,7 @@ public actual fun HookEditorContent(
     editor: HookSettingsDialog.Editing,
     renderer: SettingsRenderer,
     supportedTypes: Set<NotificationHookType>,
+    environments: List<EnvironmentDescriptor>,
     onDraftChange: ((HookEditorDraft) -> HookEditorDraft) -> Unit,
     onDismiss: () -> Unit,
     onSave: () -> Unit,
@@ -70,10 +76,29 @@ public actual fun HookEditorContent(
 ) {
     key(editor.token) {
         val draft = editor.draft
+        val options = environments.filter { it.status != EnvironmentStatus.Revoked }.map { environment ->
+            val name = environment.displayName.ifBlank { "Unnamed environment" }
+            val label = if (environment.status == EnvironmentStatus.Offline) "$name · Offline" else name
+            UiChoiceOption(environment.environmentId.value, label)
+        }
+        val selectedEnv = draft.environmentId.trim()
         frame(if (editor.originalName == null) "Add Hook" else "Edit Hook", onDismiss) {
             renderer.TextField(editor.token, "Name", draft.name, autoFocus = true) { value ->
                 onDraftChange { it.copy(name = value) }
             }
+            renderer.Choice(
+                "TargetEnvironment",
+                "Target environment",
+                options,
+                selectedKey = when {
+                    selectedEnv.isEmpty() -> "Select an environment"
+                    options.any { it.key == selectedEnv } -> selectedEnv
+                    else -> "Unavailable environment"
+                },
+                onSelect = { value -> onDraftChange { it.copy(environmentId = value) } },
+                enabled = options.isNotEmpty(),
+                supportingText = if (options.isEmpty()) "No registered environments are available." else null,
+            )
             UiText("Types:")
             NotificationHookType.entries.filter { it in supportedTypes }.forEach { type ->
                 key(type) {
@@ -104,10 +129,23 @@ public actual fun HookEditorContent(
 
 @Composable
 public actual fun HookDetailsContent(
-    hook: NotificationHook, onDismiss: () -> Unit, onEdit: () -> Unit, onDelete: () -> Unit,
+    hook: NotificationHook,
+    environments: List<EnvironmentDescriptor>,
+    onDismiss: () -> Unit,
+    onEdit: () -> Unit,
+    onDelete: () -> Unit,
     frame: @Composable (title: String, onDismiss: () -> Unit, content: @Composable () -> Unit) -> Unit,
 ) {
+    val environmentLabel = environments.firstOrNull { it.environmentId.value == hook.environmentId }?.let { env ->
+        val name = env.displayName.ifBlank { "Unnamed environment" }
+        when (env.status) {
+            EnvironmentStatus.Online -> name
+            EnvironmentStatus.Offline -> "$name · Offline"
+            EnvironmentStatus.Revoked -> "$name · Revoked"
+        }
+    } ?: "Unavailable environment"
     frame(hook.name, onDismiss) {
+        UiText("Target environment: $environmentLabel", UiTextRole.Supporting)
         UiText("Types: ${hook.types.joinToString { it.settingsLabel() }}", UiTextRole.Supporting)
         UiActions {
             UiAction("Close", onClick = onDismiss)

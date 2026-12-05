@@ -289,7 +289,7 @@ val globalBusinessLiveTest by testSuite(
                     assertFalse(g.compareAndSetFrontendSettings(beforeFrontend, changedFrontend))
                     reported(BusinessErrorCode.INVALID_SETTINGS) {
                         g.compareAndSetFrontendSettings(changedFrontend, changedFrontend.copy(hooks = listOf(
-                            NotificationHook("invalid frontend type", setOf(NotificationHookType.AskUserCreated), "true"),
+                            NotificationHook("invalid frontend type", setOf(NotificationHookType.AskUserCreated), "true", "env-1"),
                         )))
                     }
                     val changedBackend = beforeBackend.copy(sessionTitle = beforeBackend.sessionTitle.copy(enabled = !beforeBackend.sessionTitle.enabled))

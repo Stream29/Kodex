@@ -184,12 +184,19 @@ public class BackendGlobalState internal constructor(
     ): Boolean =
         mcpManager.commitConfigurationChange(expect.mcpServers, update.mcpServers) {
             if (settings.value != expect) return@commitConfigurationChange false
-            val unavailable = unavailableStdioEnvironments(expect, update)
+            val unavailableMcp = unavailableStdioEnvironments(expect, update)
+            val unavailableHooks = unavailableHookEnvironments(expect.hooks, update.hooks)
             store.compareAndSet(expect, update) { current, proposed ->
                 try {
                     validateMcpConfigurationUpdate(current.mcpServers, proposed.mcpServers) { id ->
-                        if (id in unavailable) throw globalRejection(
+                        if (id in unavailableMcp) throw globalRejection(
                             stdioRejection, "MCP stdio environment '$id' does not exist or is revoked.",
+                        )
+                    }
+                    validateHookEnvironmentsUpdate(current.hooks, proposed.hooks) { id ->
+                        if (id in unavailableHooks) throw globalRejection(
+                            BusinessErrorCode.INVALID_ENVIRONMENT_OR_DIRECTORY,
+                            "Notification hook environment '$id' does not exist or is revoked.",
                         )
                     }
                 } catch (failure: IllegalArgumentException) {
@@ -202,8 +209,18 @@ public class BackendGlobalState internal constructor(
             }
         }
 
-    internal suspend fun compareAndSetFrontendSettings(expect: CliFrontendSettings, update: CliFrontendSettings): Boolean =
-        unified.compareAndSetFrontend(expect, update)
+    internal suspend fun compareAndSetFrontendSettings(expect: CliFrontendSettings, update: CliFrontendSettings): Boolean {
+        if (unified.current.frontend != expect) return false
+        val unavailableHooks = unavailableHookEnvironments(expect.hooks, update.hooks)
+        return unified.compareAndSetFrontend(expect, update) { current, proposed ->
+            validateHookEnvironmentsUpdate(current.hooks, proposed.hooks) { id ->
+                if (id in unavailableHooks) throw globalRejection(
+                    BusinessErrorCode.INVALID_ENVIRONMENT_OR_DIRECTORY,
+                    "Notification hook environment '$id' does not exist or is revoked.",
+                )
+            }
+        }
+    }
 
     internal suspend fun reconnectMcpServer(name: String): Unit = mcpManager.reconnect(name)
 
@@ -218,12 +235,26 @@ public class BackendGlobalState internal constructor(
         val candidate = unified.readCandidate()
         val accepted = mcpManager.commitConfigurationChange(expected.backend.mcpServers, candidate.backend.mcpServers) {
             if (unified.current != expected) return@commitConfigurationChange false
-            val unavailable = unavailableStdioEnvironments(expected.backend, candidate.backend)
-            unified.acceptReload(expected, candidate) { before, after ->
-                validateMcpConfigurationUpdate(before.mcpServers, after.mcpServers) { id ->
-                    requireStdioEnvironmentAvailable(id, unavailable)
-                }
-            }
+            val unavailableMcp = unavailableStdioEnvironments(expected.backend, candidate.backend)
+            val unavailableBackendHooks = unavailableHookEnvironments(expected.backend.hooks, candidate.backend.hooks)
+            val unavailableFrontendHooks = unavailableHookEnvironments(expected.frontend.hooks, candidate.frontend.hooks)
+            unified.acceptReload(
+                expected = expected,
+                candidate = candidate,
+                validate = { before, after ->
+                    validateMcpConfigurationUpdate(before.mcpServers, after.mcpServers) { id ->
+                        requireStdioEnvironmentAvailable(id, unavailableMcp)
+                    }
+                    validateHookEnvironmentsUpdate(before.hooks, after.hooks) { id ->
+                        requireHookEnvironmentAvailable(id, unavailableBackendHooks)
+                    }
+                },
+                validateFrontendUpdate = { before, after ->
+                    validateHookEnvironmentsUpdate(before.hooks, after.hooks) { id ->
+                        requireHookEnvironmentAvailable(id, unavailableFrontendHooks)
+                    }
+                },
+            )
         }
         check(accepted) { "Settings changed during reload; retry the explicit reload." }
     }
@@ -243,9 +274,43 @@ public class BackendGlobalState internal constructor(
         return changedIds.filterNot { isAvailable(it) }.toSet()
     }
 
+    private suspend fun unavailableHookEnvironments(
+        before: List<io.github.stream29.kodex.rpc.models.NotificationHook>,
+        after: List<io.github.stream29.kodex.rpc.models.NotificationHook>,
+    ): Set<String> {
+        val isAvailable = isStdioEnvironmentAvailable ?: return emptySet()
+        if (before == after) return emptySet()
+        val previousByName = before.associateBy { it.name }
+        val changedIds = after.mapNotNull { hook ->
+            val previous = previousByName[hook.name]
+            hook.environmentId.takeIf { it != previous?.environmentId }
+        }.toSet()
+        return changedIds.filterNot { isAvailable(it) }.toSet()
+    }
+
+    private fun validateHookEnvironmentsUpdate(
+        before: List<io.github.stream29.kodex.rpc.models.NotificationHook>,
+        after: List<io.github.stream29.kodex.rpc.models.NotificationHook>,
+        requireAvailable: (String) -> Unit,
+    ) {
+        val previousByName = before.associateBy { it.name }
+        for (hook in after) {
+            val previous = previousByName[hook.name]
+            if (hook.environmentId != previous?.environmentId) {
+                requireAvailable(hook.environmentId)
+            }
+        }
+    }
+
     private fun requireStdioEnvironmentAvailable(environmentId: String, unavailable: Set<String>) {
         require(environmentId !in unavailable) {
             "MCP stdio environment '$environmentId' does not exist or is revoked."
+        }
+    }
+
+    private fun requireHookEnvironmentAvailable(environmentId: String, unavailable: Set<String>) {
+        require(environmentId !in unavailable) {
+            "Notification hook environment '$environmentId' does not exist or is revoked."
         }
     }
 }

@@ -273,7 +273,6 @@ public suspend fun <R> withCloudBackendServer(
         notifications = services.notifications,
         hooksProvider = { services.settings.unified.current.backend.hooks },
         database = database,
-        sessionRepository = services.sessionRepository,
         hub = activeHub,
     )
     try {

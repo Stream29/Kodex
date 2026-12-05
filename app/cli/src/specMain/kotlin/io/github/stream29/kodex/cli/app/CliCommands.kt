@@ -216,6 +216,7 @@ public class KodexCommand(
     SearchCommand(),
     ImageCommand(),
     McpCommand(),
+    HookCommand(),
     AuthCommand(),
     SettingsCommand(),
     ToolCommand(),

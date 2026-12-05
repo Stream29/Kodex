@@ -18,19 +18,20 @@ val notificationHookSpecTest by testSuite {
             listOf("\"stop_assistant_message\"", "\"ask_user_created\"", "\"stop_unhandled_error\""),
             NotificationHookType.entries.map { Json.encodeToString(it) },
         )
-        val original = NotificationHook(" keep spaces ", NotificationHookType.entries.toSet(), " literal command ")
+        val original = NotificationHook(" keep spaces ", NotificationHookType.entries.toSet(), " literal command ", "env-1")
         assertEquals(original, Json.decodeFromString<NotificationHook>(Json.encodeToString(original)))
     }
 
-    test("the authoritative value rejects blank names commands and empty selections") {
+    test("the authoritative value rejects blank names commands environment ids and empty selections") {
         val selected = setOf(NotificationHookType.StopAssistantMessage)
-        assertFailsWith<IllegalArgumentException> { NotificationHook(" ", selected, "literal") }
-        assertFailsWith<IllegalArgumentException> { NotificationHook("name", selected, "\n") }
-        assertFailsWith<IllegalArgumentException> { NotificationHook("name", emptySet(), "literal") }
+        assertFailsWith<IllegalArgumentException> { NotificationHook(" ", selected, "literal", "env-1") }
+        assertFailsWith<IllegalArgumentException> { NotificationHook("name", selected, "\n", "env-1") }
+        assertFailsWith<IllegalArgumentException> { NotificationHook("name", emptySet(), "literal", "env-1") }
+        assertFailsWith<IllegalArgumentException> { NotificationHook("name", selected, "literal", " ") }
         assertEquals(
-            NotificationHook("name", selected, "literal"),
+            NotificationHook("name", selected, "literal", "env-1"),
             Json.decodeFromString<NotificationHook>(
-                """{"name":"name","types":["stop_assistant_message","stop_assistant_message"],"command":"literal"}""",
+                """{"name":"name","types":["stop_assistant_message","stop_assistant_message"],"command":"literal","environment_id":"env-1"}""",
             ),
         )
     }

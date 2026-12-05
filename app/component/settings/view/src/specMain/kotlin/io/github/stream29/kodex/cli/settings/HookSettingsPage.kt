@@ -3,6 +3,7 @@ package io.github.stream29.kodex.cli.settings
 import androidx.compose.runtime.Composable
 import io.github.stream29.kodex.app.hooksettings.*
 import io.github.stream29.kodex.app.ui.SettingsRenderer
+import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.rpc.models.NotificationHook
 import io.github.stream29.kodex.rpc.models.NotificationHookType
 
@@ -12,6 +13,7 @@ public interface HookDialogRenderer {
     public fun Editor(
         editor: HookSettingsDialog.Editing,
         supportedTypes: Set<NotificationHookType>,
+        environments: List<EnvironmentDescriptor>,
         onDraftChange: ((HookEditorDraft) -> HookEditorDraft) -> Unit,
         onDismiss: () -> Unit,
         onSave: () -> Unit,
@@ -20,6 +22,7 @@ public interface HookDialogRenderer {
     @Composable
     public fun Details(
         hook: NotificationHook,
+        environments: List<EnvironmentDescriptor>,
         onDismiss: () -> Unit,
         onEdit: () -> Unit,
         onDelete: () -> Unit,
@@ -60,6 +63,7 @@ public expect fun HookEditorContent(
     editor: HookSettingsDialog.Editing,
     renderer: SettingsRenderer,
     supportedTypes: Set<NotificationHookType>,
+    environments: List<EnvironmentDescriptor>,
     onDraftChange: ((HookEditorDraft) -> HookEditorDraft) -> Unit,
     onDismiss: () -> Unit,
     onSave: () -> Unit,
@@ -69,6 +73,7 @@ public expect fun HookEditorContent(
 @Composable
 public expect fun HookDetailsContent(
     hook: NotificationHook,
+    environments: List<EnvironmentDescriptor>,
     onDismiss: () -> Unit,
     onEdit: () -> Unit,
     onDelete: () -> Unit,

@@ -730,8 +730,7 @@ val cloudOrchestrationEndToEndTest by testSuite(compartment = { TestCompartment.
                         gatewayAlpha.invokeEnvironmentHook(
                             EnvironmentOperation.InvokeEnvironmentHook(
                                 hookName = "on_turn_complete",
-                                command = "cat > hook-out.json",
-                                workingDirectory = alphaWork.absolutePath,
+                                command = "cd '${alphaWork.absolutePath}' && cat > hook-out.json",
                                 payloadJson = """{"env":"alpha","session":${sessionId.value}}""",
                             ),
                         ),
@@ -740,8 +739,7 @@ val cloudOrchestrationEndToEndTest by testSuite(compartment = { TestCompartment.
                         gatewayBeta.invokeEnvironmentHook(
                             EnvironmentOperation.InvokeEnvironmentHook(
                                 hookName = "on_turn_complete",
-                                command = "cat > hook-out.json && exit 2",
-                                workingDirectory = betaWork.absolutePath,
+                                command = "cd '${betaWork.absolutePath}' && cat > hook-out.json && exit 2",
                                 payloadJson = """{"env":"beta","session":${sessionId.value}}""",
                             ),
                         ),

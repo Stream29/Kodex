@@ -1,6 +1,7 @@
 package io.github.stream29.kodex.app.hooksettings
 
 import io.github.stream29.kodex.app.settings.contract.SettingsWriteAdmission
+import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.rpc.models.NotificationHook
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -26,6 +27,7 @@ private class DefaultHookSettingsViewModel(
         hooks = dependencies.hooks.value,
         operationFailure = dependencies.operationFailure.value,
         supportedTypes = dependencies.supportedTypes,
+        environments = dependencies.environments.value,
     ))
     override val state: StateFlow<HookSettingsState> = mutable.asStateFlow()
     private var editor: HookEditHandle? = null
@@ -40,6 +42,11 @@ private class DefaultHookSettingsViewModel(
                             ?: HookSettingsDialog.Hidden
                     } else dialog,
                 )
+            }
+        }
+        scope.launch {
+            dependencies.environments.collect { environments ->
+                mutable.value = mutable.value.copy(environments = environments)
             }
         }
         scope.launch {
@@ -67,10 +74,14 @@ private class DefaultHookSettingsViewModel(
         clearDialog()
         editor = handle
         val original = handle.original
+        val defaultEnvId = mutable.value.environments
+            .firstOrNull { it.status != EnvironmentStatus.Revoked }
+            ?.environmentId?.value
+            .orEmpty()
         mutable.value = mutable.value.copy(dialog = HookSettingsDialog.Editing(
             HookDialogToken(), original?.name,
-            original?.let { HookEditorDraft(it.name, it.command, it.types) }
-                ?: HookEditorDraft(types = dependencies.supportedTypes),
+            original?.let { HookEditorDraft(it.name, it.command, it.types, it.environmentId) }
+                ?: HookEditorDraft(types = dependencies.supportedTypes, environmentId = defaultEnvId),
         ))
     }
     override fun requestDelete(token: HookDialogToken) {
@@ -90,10 +101,19 @@ private class DefaultHookSettingsViewModel(
         val draft = current.draft
         val updated = try {
             val name = draft.name.trim()
+            val environmentId = draft.environmentId.trim()
+            val original = editor?.original
             require(name.isNotEmpty()) { "Hook name is required." }
+            require(environmentId.isNotEmpty()) { "Target environment is required." }
+            if (original == null || environmentId != original.environmentId) {
+                val available = mutable.value.environments.any {
+                    it.environmentId.value == environmentId && it.status != EnvironmentStatus.Revoked
+                }
+                require(available) { "Target environment is unavailable." }
+            }
             require(draft.command.isNotBlank()) { "Command is required." }
             require(draft.types.all { it in dependencies.supportedTypes }) { "Unsupported Hook type for this owner." }
-            NotificationHook(name, draft.types, draft.command)
+            NotificationHook(name, draft.types, draft.command, environmentId)
         } catch (failure: IllegalArgumentException) {
             mutable.value = mutable.value.copy(dialog = current.copy(error = failure.message))
             return

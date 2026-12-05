@@ -32,6 +32,9 @@ internal class ClientAgentPathResolver(
 ) {
     fun effectiveUserHomePhysical(): Path? = userHomeOverride ?: userHomeDirectory()
 
+    fun defaultWorkingDirectoryPhysical(): Path =
+        defaultWorkingDirectory ?: effectiveUserHomePhysical() ?: virtualRootDirectory ?: Path(".")
+
     suspend fun resolveWorkingDirectory(rawWorkingDirectory: String): ResolvedEnvironmentPath {
         val resolved = resolvePath(rawWorkingDirectory)
         val metadata = if (resolved.existsInVirtualFs) fileSystem.metadataOrNull(resolved.physical) else null

@@ -1,11 +1,9 @@
 package io.github.stream29.kodex.app.cloudbackend
 
 import io.github.oshai.kotlinlogging.KotlinLogging
-import io.github.stream29.kodex.agentsession.contract.KodexSessionRepository
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSnapshot
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.decodePayloadJson
 import io.github.stream29.kodex.agentstorage.postgres.AgentCommitsTable
 import io.github.stream29.kodex.agentstorage.postgres.AgentsTable
@@ -36,8 +34,6 @@ private const val NotificationHookQueueCapacity: Int = 64
 
 private data class QueuedNotificationHook(
     val notification: Notification,
-    val environmentId: String,
-    val workingDirectory: String,
     val capturedCacheNonce: Long?,
 )
 
@@ -46,17 +42,15 @@ private data class QueuedNotificationHook(
  *
  * - Decouples slow notification hook execution from RPC notification fanout via a bounded
  *   `DROP_OLDEST` channel.
- * - Carries root/agent ID, event identity, bound environment, and `cwd`.
  * - Drops stale queued items after session deletion or history revert.
- * - Executes hooks on the bound daemon via [EnvironmentOperation.InvokeEnvironmentHook]
- *   (non-login, non-TTY, no replay, no `AgentCli` credentials).
+ * - Executes each matching hook on its explicitly bound client-agent ([NotificationHook.environmentId])
+ *   via [EnvironmentOperation.InvokeEnvironmentHook] (non-login, non-TTY, no replay, no `AgentCli` credentials).
  */
 internal class CloudNotificationHookDispatcher(
     parentScope: CoroutineScope,
     private val notifications: Flow<Notification>,
     private val hooksProvider: () -> List<NotificationHook>,
     private val database: PostgresDatabase,
-    private val sessionRepository: KodexSessionRepository,
     private val hub: EnvironmentConnectionHub,
 ) {
     private val dispatcherScope: CoroutineScope = parentScope.supervisorChildScope()
@@ -74,13 +68,11 @@ internal class CloudNotificationHookDispatcher(
             notifications.collect { notification ->
                 val matchingHooks = hooksProvider().filter { notification.hookType in it.types }
                 if (matchingHooks.isEmpty()) return@collect
-                val metadata = runCatching { captureEventMetadata(notification.agentId) }.getOrNull() ?: return@collect
+                val cacheNonce = runCatching { captureCacheNonce(notification.agentId) }.getOrNull() ?: return@collect
                 queue.trySend(
                     QueuedNotificationHook(
                         notification = notification,
-                        environmentId = metadata.environmentId,
-                        workingDirectory = metadata.workingDirectory,
-                        capturedCacheNonce = metadata.cacheNonce,
+                        capturedCacheNonce = cacheNonce,
                     ),
                 )
             }
@@ -95,12 +87,12 @@ internal class CloudNotificationHookDispatcher(
                 val payloadJson = Json.encodeToString(Notification.serializer(), item.notification)
                 for (hook in selected) {
                     try {
-                        executeRemoteHook(item.environmentId, hook, item.workingDirectory, payloadJson)
+                        executeRemoteHook(hook, payloadJson)
                     } catch (cancelled: CancellationException) {
                         throw cancelled
                     } catch (failure: Throwable) {
                         hookDispatcherLogger.warn(failure) {
-                            "Notification hook '${hook.name}' failed for env='${item.environmentId}' agent=${item.notification.agentId}."
+                            "Notification hook '${hook.name}' failed for env='${hook.environmentId}' agent=${item.notification.agentId}."
                         }
                     }
                 }
@@ -113,46 +105,15 @@ internal class CloudNotificationHookDispatcher(
         dispatcherScope.cancelAndJoin()
     }
 
-    private data class EventMetadata(
-        val environmentId: String,
-        val workingDirectory: String,
-        val cacheNonce: Long?,
-    )
-
-    private suspend fun captureEventMetadata(agentId: AgentId): EventMetadata? {
-        val envId = sessionRepository.getSessionEnvironmentId(agentId)?.trim()?.takeIf(String::isNotEmpty)
-            ?: return null
-        val (cwd, cacheNonce) = database.suspendTransaction(database.ioDispatcher) {
-            val nonce = AgentsTable
+    private suspend fun captureCacheNonce(agentId: AgentId): Long? =
+        database.suspendTransaction(database.ioDispatcher) {
+            AgentsTable
                 .select(AgentsTable.cacheNonce)
                 .where { AgentsTable.agentId eq agentId.value }
                 .limit(1)
                 .singleOrNull()
                 ?.get(AgentsTable.cacheNonce)
-                ?: return@suspendTransaction null
-            val latestSettingsPayload = AgentCommitsTable
-                .select(AgentCommitsTable.payloadJson)
-                .where {
-                    (AgentCommitsTable.agentId eq agentId.value) and
-                        (AgentCommitsTable.type eq AgentCommitType.SettingsSnapshot.name)
-                }
-                .orderBy(AgentCommitsTable.commitIndex to SortOrder.DESC)
-                .limit(1)
-                .singleOrNull()
-                ?.get(AgentCommitsTable.payloadJson)
-            val resolvedCwd = latestSettingsPayload?.let { payload ->
-                runCatching {
-                    (AgentCommitType.SettingsSnapshot.decodePayloadJson(payload) as? KodexAgentSettings)?.cwd
-                }.getOrNull()
-            } ?: "."
-            resolvedCwd to nonce
-        } ?: return null
-        return EventMetadata(
-            environmentId = envId,
-            workingDirectory = cwd,
-            cacheNonce = cacheNonce,
-        )
-    }
+        }
 
     private suspend fun isQueuedItemStillValid(item: QueuedNotificationHook): Boolean {
         val agentId = item.notification.agentId
@@ -211,27 +172,24 @@ internal class CloudNotificationHookDispatcher(
     }
 
     private suspend fun executeRemoteHook(
-        environmentId: String,
         hook: NotificationHook,
-        workingDirectory: String,
         payloadJson: String,
     ) {
         val gateway = RemoteEnvironmentExecutionGateway(
             hub = hub,
-            environmentId = EnvironmentId(environmentId),
+            environmentId = EnvironmentId(hook.environmentId),
             agentId = null, // Never issue or inject AgentCli credentials for hooks.
         )
         val result = gateway.invokeEnvironmentHook(
             EnvironmentOperation.InvokeEnvironmentHook(
                 hookName = hook.name,
                 command = hook.command,
-                workingDirectory = workingDirectory,
                 payloadJson = payloadJson,
             ),
         )
         if (result is RemoteExecutionResult.Failure) {
             hookDispatcherLogger.warn {
-                "Remote notification hook '${hook.name}' failed on env='$environmentId': ${result.agentFacingMessage}"
+                "Remote notification hook '${hook.name}' failed on env='${hook.environmentId}': ${result.agentFacingMessage}"
             }
         }
     }

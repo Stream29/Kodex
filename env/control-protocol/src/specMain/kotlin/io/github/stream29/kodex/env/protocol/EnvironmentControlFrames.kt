@@ -277,7 +277,6 @@ public sealed interface EnvironmentOperation {
     public data class InvokeEnvironmentHook(
         public val hookName: String,
         public val command: String,
-        public val workingDirectory: String,
         public val payloadJson: String,
     ) : EnvironmentOperation
 

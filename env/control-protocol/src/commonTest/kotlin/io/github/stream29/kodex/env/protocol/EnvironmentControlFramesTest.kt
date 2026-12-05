@@ -192,7 +192,6 @@ class EnvironmentControlFramesTest {
             EnvironmentOperation.InvokeEnvironmentHook(
                 hookName = "on_turn_finished",
                 command = "notify-send",
-                workingDirectory = "/repo",
                 payloadJson = """{"status":"ok"}""",
             ),
         )

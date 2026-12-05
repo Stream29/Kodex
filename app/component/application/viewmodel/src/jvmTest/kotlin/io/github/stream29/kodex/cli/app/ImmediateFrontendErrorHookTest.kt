@@ -38,6 +38,7 @@ val immediateFrontendErrorHookTest by testSuite(compartment = { TestCompartment.
                     "capture-immediate",
                     setOf(NotificationHookType.StopUnhandledError),
                     "cat > immediate-hook.json",
+                    "test-daemon",
                 )
                 assertTrue(settings.compareAndSetFrontend(before, before.copy(hooks = listOf(hook))))
                 withKodexApplication(

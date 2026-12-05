@@ -47,6 +47,7 @@ import io.github.stream29.kodex.rpc.server.BackendSessionGroupPage
 import io.github.stream29.kodex.rpc.server.BackendSessionGroupSummary
 import io.github.stream29.kodex.rpc.server.OAuthLoopbackListener
 import io.github.stream29.kodex.rpc.server.defaultBackendSettings
+import io.github.stream29.kodex.cli.notification.notifyUnhandledErrorHooks
 import io.github.stream29.kodex.rpc.server.withBackendServicesWithPersistence
 import io.github.stream29.kodex.utils.coroutines.cancelAndJoin
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSystem
@@ -119,6 +120,15 @@ public suspend fun <R> withInMemoryBackendServices(
     checkAdmission = checkAdmission,
     clock = clock,
     openOAuthListener = openOAuthListener,
+    executeFrontendErrorHook = { hook, payloadJson ->
+        val message = runCatching {
+            kotlinx.serialization.json.Json.parseToJsonElement(payloadJson)
+                .let { it as? kotlinx.serialization.json.JsonObject }
+                ?.get("message")
+                ?.let { (it as? kotlinx.serialization.json.JsonPrimitive)?.takeIf { p -> p.isString }?.content }
+        }.getOrNull()
+        notifyUnhandledErrorHooks(message, listOf(hook), home)
+    },
     createPersistence = { owner, dependencies, admission ->
         TestInMemoryBackendPersistence(
             owner = owner,

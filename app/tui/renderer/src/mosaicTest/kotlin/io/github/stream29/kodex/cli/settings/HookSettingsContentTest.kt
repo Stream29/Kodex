@@ -95,6 +95,7 @@ val hookSettingsContentTest by testSuite {
 
             assertTrue("Edit Hook" in snapshot, snapshot)
             assertTrue("Name" in snapshot, snapshot)
+            assertTrue("Target environment" in snapshot, snapshot)
             assertTrue("[x] Assistant message" in snapshot, snapshot)
             assertTrue("[ ] Ask user created" in snapshot, snapshot)
             assertTrue("[ ] Unhandled error" in snapshot, snapshot)
@@ -102,7 +103,6 @@ val hookSettingsContentTest by testSuite {
             assertTrue("guard-command" in snapshot, snapshot)
             assertFalse("Matcher" in snapshot, snapshot)
             assertFalse("Timeout" in snapshot, snapshot)
-            assertFalse("Environment" in snapshot, snapshot)
         }
     }
 }
@@ -112,4 +112,5 @@ private fun managedHook(): NotificationHook =
         name = "notify",
         types = linkedSetOf(NotificationHookType.StopAssistantMessage, NotificationHookType.StopUnhandledError),
         command = "notify-command",
+        environmentId = "env-local",
     )

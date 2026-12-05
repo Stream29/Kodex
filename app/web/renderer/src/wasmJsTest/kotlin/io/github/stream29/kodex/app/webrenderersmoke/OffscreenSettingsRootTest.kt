@@ -824,7 +824,7 @@ internal class RootGlobalFixture(owner: CoroutineScope) : GlobalSettingsViewMode
     val hookPorts = HookPorts(NotificationHookType.entries.toSet())
     val frontendHookPorts = HookPorts(setOf(NotificationHookType.StopUnhandledError)).apply {
         hooks.value = listOf(NotificationHook(
-            "frontend-error", setOf(NotificationHookType.StopUnhandledError), "frontend-error-command",
+            "frontend-error", setOf(NotificationHookType.StopUnhandledError), "frontend-error-command", "local",
         ))
     }
     val mcpPorts = McpPorts()

@@ -202,10 +202,14 @@ private class MosaicSettingsRoot(
 internal class MosaicHookDialogs(private val box: BoxScope) : HookDialogRenderer {
     @Composable override fun Editor(
         editor: HookSettingsDialog.Editing, supportedTypes: Set<NotificationHookType>,
+        environments: List<EnvironmentDescriptor>,
         onDraftChange: ((HookEditorDraft) -> HookEditorDraft) -> Unit, onDismiss: () -> Unit, onSave: () -> Unit,
-    ) { with(box) { HookEditorDialog(editor, supportedTypes, onDraftChange, onDismiss, onSave) } }
-    @Composable override fun Details(hook: NotificationHook, onDismiss: () -> Unit, onEdit: () -> Unit, onDelete: () -> Unit) {
-        with(box) { HookDetailsDialog(hook, onDismiss, onEdit, onDelete) }
+    ) { with(box) { HookEditorDialog(editor, supportedTypes, environments, onDraftChange, onDismiss, onSave) } }
+    @Composable override fun Details(
+        hook: NotificationHook, environments: List<EnvironmentDescriptor>,
+        onDismiss: () -> Unit, onEdit: () -> Unit, onDelete: () -> Unit,
+    ) {
+        with(box) { HookDetailsDialog(hook, environments, onDismiss, onEdit, onDelete) }
     }
     @Composable override fun Deleting(hook: NotificationHook, error: String?, onDismiss: () -> Unit, onConfirm: () -> Unit) {
         with(box) { HookDeleteConfirmationDialog(hook, onDismiss, onConfirm, error) }
@@ -216,19 +220,30 @@ internal class MosaicHookDialogs(private val box: BoxScope) : HookDialogRenderer
 internal fun BoxScope.HookEditorDialog(
     editor: HookSettingsDialog.Editing,
     supportedTypes: Set<NotificationHookType> = NotificationHookType.entries.toSet(),
+    environments: List<EnvironmentDescriptor> = emptyList(),
     onDraftChange: ((HookEditorDraft) -> HookEditorDraft) -> Unit,
     onDismiss: () -> Unit,
     onSave: () -> Unit,
 ) {
-    val renderer = remember { MosaicSettingsRenderer() }
-    HookEditorContent(editor, renderer, supportedTypes, onDraftChange, onDismiss, onSave) { title, dismiss, content ->
+    val targetEnvironmentDropdown = rememberTuiDropdownState()
+    val renderer = remember(targetEnvironmentDropdown) {
+        MosaicSettingsRenderer(mapOf("TargetEnvironment" to targetEnvironmentDropdown))
+    }
+    HookEditorContent(editor, renderer, supportedTypes, environments, onDraftChange, onDismiss, onSave) { title, dismiss, content ->
         SettingsModalDialogFrame(title, 96, dismiss, content)
     }
+    with(renderer) { Menus() }
 }
 
 @Composable
-internal fun BoxScope.HookDetailsDialog(hook: NotificationHook, onDismiss: () -> Unit, onEdit: () -> Unit, onDelete: () -> Unit) {
-    HookDetailsContent(hook, onDismiss, onEdit, onDelete) { title, dismiss, content ->
+internal fun BoxScope.HookDetailsDialog(
+    hook: NotificationHook,
+    environments: List<EnvironmentDescriptor> = emptyList(),
+    onDismiss: () -> Unit,
+    onEdit: () -> Unit,
+    onDelete: () -> Unit,
+) {
+    HookDetailsContent(hook, environments, onDismiss, onEdit, onDelete) { title, dismiss, content ->
         SettingsModalDialogFrame(title, 72, dismiss, content)
     }
 }

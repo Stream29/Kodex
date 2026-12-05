@@ -201,12 +201,13 @@ val settingsViewModelTest by testSuite {
                 sources.updateDraft(add.token, contextPath)
                 sources.save(add.token)
                 global.settings.first { !it.contextSources.workingDirectoryEnabled && it.contextSources.customSources.size == 1 }
-                val hook = NotificationHook("notify", NotificationHookType.entries.toSet(), "echo test")
+                val envId = global.environments.first { it.isNotEmpty() }.first().environmentId.value
+                val hook = NotificationHook("notify", NotificationHookType.entries.toSet(), "echo test", envId)
                 val child = editor.hookSettings
                 child.add()
                 val adding = assertIs<io.github.stream29.kodex.app.hooksettings.HookSettingsDialog.Editing>(child.state.value.dialog)
                 child.updateDraft(adding.token) { io.github.stream29.kodex.app.hooksettings.HookEditorDraft(
-                    hook.name, hook.command, hook.types,
+                    hook.name, hook.command, hook.types, hook.environmentId,
                 ) }
                 child.save(adding.token)
                 child.state.first { it.hooks == listOf(hook) }

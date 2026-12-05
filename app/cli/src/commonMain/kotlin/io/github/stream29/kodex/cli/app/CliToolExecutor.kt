@@ -600,6 +600,9 @@ internal suspend fun executeCliToolCommand(
         is AuthDeleteCommand -> return executeAuthDelete(command, services.global, writeStdout)
         is SettingsGetCommand -> return getCliSettings(services.global, writeStdout, writeStderr)
         is SettingsSetCommand -> return setCliSettings(command, services.global, readStdin, writeStderr)
+        is HookListCommand -> return listCliHooks(command, services.global, writeStdout)
+        is HookAddCommand -> return addCliHook(command, services.global, writeStdout, writeStderr)
+        is HookRemoveCommand -> return removeCliHook(command, services.global, writeStdout, writeStderr)
         is EnvironmentListCommand -> {
             val rows = projectCliEnvironments(services.global.getEnvironments())
             writeStdout(CliToolJson.encodeToString(ListSerializer(CliEnvironmentListRow.serializer()), rows))
@@ -691,7 +694,7 @@ private fun writeOperationFailure(
     return 1
 }
 
-private class OperationRejected(val code: String, val diagnostic: String) : Exception(diagnostic)
+internal class OperationRejected(val code: String, val diagnostic: String) : Exception(diagnostic)
 
 private suspend fun executeSessionAgentOperation(
     command: SessionAgentOperation, services: FrontendBusiness, write: (String) -> Unit, now: () -> Instant,
@@ -1409,7 +1412,7 @@ internal fun projectCliEnvironments(environments: List<EnvironmentDescriptor>): 
     }
 }
 
-private fun resolveMutableEnvironmentByName(
+internal fun resolveMutableEnvironmentByName(
     environments: List<EnvironmentDescriptor>,
     requestedName: String,
 ): EnvironmentDescriptor {

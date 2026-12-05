@@ -119,7 +119,7 @@ val offscreenHookSettingsTest by testSuite {
                     scene.settle { child.state.value.dialog == HookSettingsDialog.Hidden }
                     assertEquals(1, ports.releases)
                     val longName = "完整 Hook target ".repeat(25)
-                    ports.hooks.value = listOf(NotificationHook(longName, NotificationHookType.entries.toSet(), "private-command"))
+                    ports.hooks.value = listOf(NotificationHook(longName, NotificationHookType.entries.toSet(), "private-command", "env-local"))
                     scene.settle { child.state.value.hooks.single().name == longName }
                     child.details(longName)
                     scene.settle { scene.hasText(longName) }
@@ -155,7 +155,7 @@ val offscreenHookSettingsTest by testSuite {
             scene.click("Save")
             scene.settle { child.state.value.dialog == HookSettingsDialog.Hidden }
             assertEquals(listOf(NotificationHook(
-                "New name", setOf(NotificationHookType.AskUserCreated), "echo value",
+                "New name", setOf(NotificationHookType.AskUserCreated), "echo value", "env-local",
             )), ports.saved)
             assertEquals("notify", ports.hooks.value.single().name)
             assertEquals(1, ports.releases)
@@ -271,8 +271,18 @@ private suspend fun hookScene(
 
 internal class HookPorts(override val supportedTypes: Set<NotificationHookType>) : HookSettingsDependencies {
     override val hooks = MutableStateFlow(listOf(NotificationHook(
-        "notify", setOf(NotificationHookType.StopAssistantMessage), "notify-command",
+        "notify", setOf(NotificationHookType.StopAssistantMessage), "notify-command", "env-local",
     )))
+    override val environments = MutableStateFlow(listOf(
+        io.github.stream29.kodex.env.protocol.EnvironmentDescriptor(
+            environmentId = io.github.stream29.kodex.env.protocol.EnvironmentId("env-local"),
+            displayName = "Workshop",
+            osPlatform = io.github.stream29.kodex.env.protocol.OsPlatform.Linux,
+            hostname = "workshop.local",
+            capabilities = io.github.stream29.kodex.env.protocol.EnvironmentCapabilities(),
+            status = io.github.stream29.kodex.env.protocol.EnvironmentStatus.Online,
+        ),
+    ))
     override val operationFailure = MutableStateFlow(false)
     var admission: SettingsWriteAdmission = SettingsWriteAdmission.Accepted
     val saved = mutableListOf<NotificationHook>()

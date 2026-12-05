@@ -260,6 +260,43 @@ val backendGlobalStateTest by testSuite(testConfig = TestConfig.testScope(isEnab
             deleteGlobalTestTree(root)
         }
     }
+    test("backend and frontend hook CAS validate added or changed environment ids while keeping unchanged bindings") {
+        val available = mutableSetOf("env-live")
+        withGlobalFixture(isStdioEnvironmentAvailable = { it in available }) { global, _, _, _ ->
+            val backendInitial = global.settings.value
+            val validBackendHook = io.github.stream29.kodex.rpc.models.NotificationHook(
+                "notify", setOf(io.github.stream29.kodex.rpc.models.NotificationHookType.StopAssistantMessage),
+                "echo ok", "env-live",
+            )
+            assertTrue(global.compareAndSetSettings(backendInitial, backendInitial.copy(hooks = listOf(validBackendHook))))
+
+            // Reject adding a hook targeting a missing/revoked environment.
+            val currentBackend = global.settings.value
+            val invalidBackendHook = validBackendHook.copy(name = "bad", environmentId = "env-revoked")
+            val backendFailure = assertFailsWith<IllegalArgumentException> {
+                global.compareAndSetSettings(currentBackend, currentBackend.copy(hooks = currentBackend.hooks + invalidBackendHook))
+            }
+            assertTrue(backendFailure.cause is GlobalOperationRejected)
+
+            // Revoking env-live later does not block unrelated edits when the existing hook binding is unchanged.
+            available.remove("env-live")
+            assertTrue(global.compareAndSetSettings(currentBackend, currentBackend.copy(activeCredentialId = "cred-2")))
+
+            // Frontend hooks enforce the same environment validation.
+            val frontendInitial = global.unified.current.frontend
+            val invalidFrontendHook = io.github.stream29.kodex.rpc.models.NotificationHook(
+                "err", setOf(io.github.stream29.kodex.rpc.models.NotificationHookType.StopUnhandledError),
+                "echo err", "env-revoked",
+            )
+            val frontendFailure = assertFailsWith<IllegalArgumentException> {
+                global.compareAndSetFrontendSettings(frontendInitial, frontendInitial.copy(hooks = listOf(invalidFrontendHook)))
+            }
+            assertTrue(frontendFailure.cause is GlobalOperationRejected)
+            available.add("env-live")
+            val validFrontendHook = invalidFrontendHook.copy(environmentId = "env-live")
+            assertTrue(global.compareAndSetFrontendSettings(frontendInitial, frontendInitial.copy(hooks = listOf(validFrontendHook))))
+        }
+    }
 }
 
 private suspend fun withGlobalFixture(

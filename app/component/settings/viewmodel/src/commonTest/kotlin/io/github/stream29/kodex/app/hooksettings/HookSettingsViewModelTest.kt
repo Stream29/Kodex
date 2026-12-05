@@ -4,6 +4,11 @@ package io.github.stream29.kodex.app.hooksettings
 
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.app.settings.contract.SettingsWriteAdmission
+import io.github.stream29.kodex.env.protocol.EnvironmentCapabilities
+import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
+import io.github.stream29.kodex.env.protocol.EnvironmentId
+import io.github.stream29.kodex.env.protocol.EnvironmentStatus
+import io.github.stream29.kodex.env.protocol.OsPlatform
 import io.github.stream29.kodex.rpc.models.NotificationHook
 import io.github.stream29.kodex.rpc.models.NotificationHookType
 import kotlinx.coroutines.CancellationException
@@ -88,8 +93,11 @@ val hookSettingsViewModelTest by testSuite {
             vm.updateDraft(token) { HookEditorDraft(name = "name") }
             assertNull(vm.editor().error)
             vm.save(token)
+            assertEquals("Target environment is required.", vm.editor().error)
+            vm.updateDraft(token) { HookEditorDraft(name = "name", environmentId = "env-1") }
+            vm.save(token)
             assertEquals("Command is required.", vm.editor().error)
-            vm.updateDraft(token) { HookEditorDraft("name", "echo", emptySet()) }
+            vm.updateDraft(token) { HookEditorDraft("name", "echo", emptySet(), "env-1") }
             vm.save(token)
             assertNotNull(vm.editor().error)
             assertTrue(vm.editor().draft.types.isEmpty())
@@ -128,7 +136,7 @@ val hookSettingsViewModelTest by testSuite {
             val vm = createHookSettingsViewModel(deps, backgroundScope)
             vm.add()
             val editor = vm.editor()
-            vm.updateDraft(editor.token) { HookEditorDraft("existing", "echo") }
+            vm.updateDraft(editor.token) { HookEditorDraft("existing", "echo", environmentId = "env-1") }
             vm.save(editor.token)
             assertSame(editor.token, vm.editor().token)
             assertEquals("The Hook name is no longer available.", vm.editor().error)
@@ -200,7 +208,7 @@ val hookSettingsViewModelTest by testSuite {
             val vm = createHookSettingsViewModel(deps, backgroundScope)
             vm.add()
             val token = vm.editor().token
-            vm.updateDraft(token) { HookEditorDraft("name", "echo") }
+            vm.updateDraft(token) { HookEditorDraft("name", "echo", environmentId = "env-1") }
             vm.save(token)
             runCurrent()
             assertEquals(1, deps.failures.size)
@@ -223,7 +231,7 @@ val hookSettingsViewModelTest by testSuite {
             val vm = createHookSettingsViewModel(deps, backgroundScope)
             vm.add()
             val token = vm.editor().token
-            vm.updateDraft(token) { HookEditorDraft("name", "echo") }
+            vm.updateDraft(token) { HookEditorDraft("name", "echo", environmentId = "env-1") }
             assertSame(cancelled, assertFailsWith<CancellationException> { vm.save(token) })
             assertTrue(deps.failures.isEmpty())
             assertNotNull(vm.editor())
@@ -256,7 +264,7 @@ val hookSettingsViewModelTest by testSuite {
             val vm = createHookSettingsViewModel(deps, backgroundScope)
             vm.add()
             val token = vm.editor().token
-            vm.updateDraft(token) { HookEditorDraft("name", "command") }
+            vm.updateDraft(token) { HookEditorDraft("name", "command", environmentId = "env-1") }
             deps.onWrite = { vm.close() }
             deps.admission = SettingsWriteAdmission.Rejected("No longer accepting.")
             vm.save(token)
@@ -272,8 +280,18 @@ private fun HookSettingsViewModel.editor(): HookSettingsDialog.Editing =
 
 private class HookPorts : HookSettingsDependencies {
     override val hooks = MutableStateFlow(listOf(NotificationHook(
-        "existing", setOf(NotificationHookType.StopAssistantMessage), "old command",
+        "existing", setOf(NotificationHookType.StopAssistantMessage), "old command", "env-1",
     )))
+    override val environments = MutableStateFlow(listOf(
+        EnvironmentDescriptor(
+            environmentId = EnvironmentId("env-1"),
+            displayName = "Workstation",
+            osPlatform = OsPlatform.Linux,
+            hostname = "workstation.local",
+            capabilities = EnvironmentCapabilities(),
+            status = EnvironmentStatus.Online,
+        ),
+    ))
     override val operationFailure = MutableStateFlow(false)
     val handles = mutableListOf<Editor>()
     val accepted = mutableListOf<Pair<NotificationHook?, NotificationHook>>()

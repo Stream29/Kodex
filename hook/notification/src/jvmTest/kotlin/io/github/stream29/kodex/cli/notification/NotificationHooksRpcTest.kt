@@ -37,9 +37,9 @@ val notificationHooksRpcTest by testSuite(compartment = { TestCompartment.RealTi
     test("real RPC stop runs local commands in order and cannot restore legacy control semantics") {
         withNotificationRpc { root, global, runtime, index, notifications, awaitSubscription ->
             val settings = MutableStateFlow(CliFrontendSettings(hooks = listOf(
-                NotificationHook("unmatched", setOf(NotificationHookType.StopUnhandledError), "exit 99"),
-                NotificationHook("failed", setOf(NotificationHookType.StopAssistantMessage), "exit 17"),
-                NotificationHook("capture", setOf(NotificationHookType.StopAssistantMessage), captureCommand()),
+                NotificationHook("unmatched", setOf(NotificationHookType.StopUnhandledError), "exit 99", "env-1"),
+                NotificationHook("failed", setOf(NotificationHookType.StopAssistantMessage), "exit 17", "env-1"),
+                NotificationHook("capture", setOf(NotificationHookType.StopAssistantMessage), captureCommand(), "env-1"),
             )))
             val collected = async(start = CoroutineStart.UNDISPATCHED) {
                 collectNotificationHooks(notifications.take(1), { settings.value.hooks }, root)
@@ -72,8 +72,8 @@ val notificationHooksRpcTest by testSuite(compartment = { TestCompartment.RealTi
     test("a real notification command timeout cleans up before the next command without failing the Agent") {
         withNotificationRpc { root, _, runtime, index, notifications, awaitSubscription ->
             val settings = MutableStateFlow(CliFrontendSettings(hooks = listOf(
-                NotificationHook("slow", setOf(NotificationHookType.StopAssistantMessage), slowCommand()),
-                NotificationHook("capture", setOf(NotificationHookType.StopAssistantMessage), captureCommand()),
+                NotificationHook("slow", setOf(NotificationHookType.StopAssistantMessage), slowCommand(), "env-1"),
+                NotificationHook("capture", setOf(NotificationHookType.StopAssistantMessage), captureCommand(), "env-1"),
             )))
             val collected = async(start = CoroutineStart.UNDISPATCHED) {
                 collectNotificationHooks(notifications.take(1), { settings.value.hooks }, root)
@@ -108,6 +108,7 @@ val notificationHooksRpcTest by testSuite(compartment = { TestCompartment.RealTi
             val settings = MutableStateFlow(CliFrontendSettings(hooks = listOf(NotificationHook(
                 "capture", setOf(NotificationHookType.AskUserCreated),
                 captureCommand(append = true),
+                "env-1",
             ))))
             val collected = async(start = CoroutineStart.UNDISPATCHED) {
                 collectNotificationHooks(notifications.take(2), { settings.value.hooks }, root)

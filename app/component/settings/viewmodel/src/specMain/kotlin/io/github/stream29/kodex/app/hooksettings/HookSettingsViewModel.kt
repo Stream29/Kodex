@@ -1,6 +1,7 @@
 package io.github.stream29.kodex.app.hooksettings
 
 import io.github.stream29.kodex.app.settings.contract.SettingsWriteAdmission
+import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.rpc.models.NotificationHook
 import io.github.stream29.kodex.rpc.models.NotificationHookType
 import kotlinx.coroutines.flow.StateFlow
@@ -27,6 +28,7 @@ public interface HookEditHandle {
 public interface HookSettingsDependencies {
     public val supportedTypes: Set<NotificationHookType> get() = NotificationHookType.entries.toSet()
     public val hooks: StateFlow<List<NotificationHook>>
+    public val environments: StateFlow<List<EnvironmentDescriptor>>
     public val operationFailure: StateFlow<Boolean>
     /**
      * Null name captures an Add capability; a missing exact named target returns null.
@@ -54,6 +56,7 @@ public data class HookEditorDraft(
     public val name: String = "",
     public val command: String = "",
     public val types: Set<NotificationHookType> = NotificationHookType.entries.toSet(),
+    public val environmentId: String = "",
 )
 
 /**
@@ -92,6 +95,7 @@ public data class HookSettingsState(
     public val operationFailure: Boolean = false,
     public val closed: Boolean = false,
     public val supportedTypes: Set<NotificationHookType> = NotificationHookType.entries.toSet(),
+    public val environments: List<EnvironmentDescriptor> = emptyList(),
 )
 
 /**

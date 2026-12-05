@@ -113,6 +113,8 @@ import kotlin.uuid.Uuid
 
 private const val CloseShellSessionTimeoutMillis: Long = 1_000L
 
+private val remoteToolLogger = io.github.oshai.kotlinlogging.KotlinLogging.logger {}
+
 /**
  * Explicitly injected runtime bridge connecting Cloud Backend sessions to [EnvironmentConnectionHub].
  *
@@ -173,6 +175,30 @@ public class CloudEnvironmentRuntimeBridge(
     public suspend fun revokeEnvironment(environmentId: EnvironmentId): Boolean {
         val hub = hubState.value ?: return false
         return hub.revokeEnvironment(environmentId)
+    }
+
+    public suspend fun invokeEnvironmentHook(
+        hook: io.github.stream29.kodex.rpc.models.NotificationHook,
+        payloadJson: String,
+    ) {
+        val hub = hubState.value ?: return
+        val gateway = RemoteEnvironmentExecutionGateway(
+            hub = hub,
+            environmentId = EnvironmentId(hook.environmentId),
+            agentId = null, // Never issue or inject AgentCli credentials for hooks.
+        )
+        val result = gateway.invokeEnvironmentHook(
+            EnvironmentOperation.InvokeEnvironmentHook(
+                hookName = hook.name,
+                command = hook.command,
+                payloadJson = payloadJson,
+            ),
+        )
+        if (result is RemoteExecutionResult.Failure) {
+            remoteToolLogger.warn {
+                "Remote notification hook '${hook.name}' failed on env='${hook.environmentId}': ${result.agentFacingMessage}"
+            }
+        }
     }
 
     public suspend fun renameEnvironment(environmentId: EnvironmentId, displayName: String): EnvironmentDescriptor? {
