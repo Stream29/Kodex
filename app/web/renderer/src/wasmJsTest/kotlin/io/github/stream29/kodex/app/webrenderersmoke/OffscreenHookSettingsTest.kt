@@ -26,6 +26,7 @@ import io.github.stream29.kodex.app.ui.compose.rememberComposeSettingsRenderer
 import io.github.stream29.kodex.app.ui.UiText
 import io.github.stream29.kodex.app.ui.UiTextRole
 import io.github.stream29.kodex.cli.settings.*
+import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.rpc.models.NotificationHook
 import io.github.stream29.kodex.rpc.models.NotificationHookType
 import kotlinx.coroutines.*
@@ -64,7 +65,7 @@ val offscreenHookSettingsTest by testSuite {
             compact.hookPaneHeight("Add Hook")
         } finally { compact.close() }
         val baseline = OffscreenScene.create(width = 1024, height = 900) {
-            HookEditorContent(editor, rememberComposeSettingsRenderer(), NotificationHookType.entries.toSet(), {}, {}, {}) { title, dismiss, body ->
+            HookEditorContent(editor, rememberComposeSettingsRenderer(), NotificationHookType.entries.toSet(), emptyList(), {}, {}, {}) { title, dismiss, body ->
                 Dialog(dismiss) {
                     Surface(
                         Modifier.semantics { paneTitle = "Original Hook frame" },
@@ -175,10 +176,11 @@ val offscreenHookSettingsTest by testSuite {
                     @Composable
                     override fun Editor(
                         editor: HookSettingsDialog.Editing, supportedTypes: Set<NotificationHookType>,
+                        environments: List<EnvironmentDescriptor>,
                         onDraftChange: ((HookEditorDraft) -> HookEditorDraft) -> Unit, onDismiss: () -> Unit, onSave: () -> Unit,
                     ) {
                         dismiss = onDismiss; save = onSave; draft = onDraftChange
-                        graphical.Editor(editor, supportedTypes, onDraftChange, onDismiss, onSave)
+                        graphical.Editor(editor, supportedTypes, environments, onDraftChange, onDismiss, onSave)
                     }
                 }
                 HookSettingsDialogHost(child, capturing)
