@@ -23,12 +23,14 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 public actual suspend fun <R> withBearerBusinessHttpClient(
     baseUrl: String,
@@ -50,7 +52,18 @@ public actual suspend fun <R> withBearerBusinessHttpClient(
     try {
         coroutineScope { block(businessHttpClient(KtorBusinessTransport(endpoint, token, shared, newClient))) }
     } finally {
-        shared.close()
+        closeAndJoinHttpClient(shared)
+    }
+}
+
+private suspend fun closeAndJoinHttpClient(client: HttpClient) {
+    withContext(NonCancellable) {
+        client.close()
+        client.coroutineContext[Job]?.join()
+        val engineJob = client.engine.coroutineContext[Job]
+        if (engineJob != null && (engineJob.isCancelled || engineJob.isCompleted)) {
+            engineJob.join()
+        }
     }
 }
 
@@ -96,7 +109,7 @@ private class KtorBusinessTransport(
                 currentCoroutineContext().ensureActive()
                 if (failure is CancellationException) throw failure
             } finally {
-                if (request.nonReplayable) client.close()
+                if (request.nonReplayable) closeAndJoinHttpClient(client)
             }
         }
         return try {

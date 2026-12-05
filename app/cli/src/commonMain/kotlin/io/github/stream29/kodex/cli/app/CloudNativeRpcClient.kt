@@ -23,6 +23,7 @@ import kotlinx.serialization.json.booleanOrNull
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
 import kotlinx.io.files.Path
@@ -157,7 +158,14 @@ internal suspend fun preflightCloudBackendSession(
         }
         checkCloudBackendSessionResponse(response.status.value) { response.bodyAsText() }
     } finally {
-        withContext(NonCancellable) { http.close() }
+        withContext(NonCancellable) {
+            http.close()
+            http.coroutineContext[Job]?.join()
+            val engineJob = http.engine.coroutineContext[Job]
+            if (engineJob != null && (engineJob.isCancelled || engineJob.isCompleted)) {
+                engineJob.join()
+            }
+        }
     }
 }
 
