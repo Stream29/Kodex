@@ -5,64 +5,130 @@
 
 package io.github.stream29.kodex.app.ui.browser
 
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Text
-import androidx.compose.material3.Surface
-import androidx.compose.material3.Typography
-import androidx.compose.material3.lightColorScheme
-import androidx.compose.material3.darkColorScheme
 import androidx.compose.foundation.isSystemInDarkTheme
-import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.produceState
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalFontFamilyResolver
 import androidx.compose.ui.text.font.FontFamily
-import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontVariation
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.platform.Font
+import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.github.stream29.kodex.app.ui.browser.resources.Res
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.await
+import org.khronos.webgl.Int8Array
+import org.khronos.webgl.get
 import kotlin.js.JsAny
 import kotlin.js.Promise
 import kotlin.js.js
+import kotlin.math.roundToLong
+
+private val LocalBrowserMonospaceFontFamily = staticCompositionLocalOf<FontFamily> { FontFamily.Monospace }
+
+@Composable
+public actual fun browserMonospaceFontFamily(): FontFamily = LocalBrowserMonospaceFontFamily.current
+
+private const val NOTO_SC_BYTES = 17_772_300L
+private const val MONO_REG_BYTES = 264_860L
+private const val MONO_BOLD_BYTES = 268_484L
+private const val NOTO_MATH_BYTES = 1_015_396L
+private const val TOTAL_PACKAGED_FONT_BYTES = NOTO_SC_BYTES + MONO_REG_BYTES + MONO_BOLD_BYTES + NOTO_MATH_BYTES
 
 @Composable
 public actual fun BrowserTheme(content: @Composable () -> Unit) {
     val resolver = LocalFontFamilyResolver.current
-    val status by produceState<FontStatus>(FontStatus.Loading, resolver) {
+    val status by produceState<FontStatus>(
+        FontStatus.Loading(0L, TOTAL_PACKAGED_FONT_BYTES, "Loading interface fonts…"),
+        resolver,
+    ) {
         try {
-            val bytes = Res.readBytes("font/noto_sans_sc.ttf")
-            val family = FontFamily(
-                Font(
-                    "NotoSansSC", bytes,
-                    weight = FontWeight.Normal,
-                    variationSettings = FontVariation.Settings(FontVariation.weight(400)),
-                ),
-                Font(
-                    "NotoSansSC", bytes,
-                    weight = FontWeight.Medium,
-                    variationSettings = FontVariation.Settings(FontVariation.weight(500)),
-                ),
-                Font(
-                    "NotoSansSC", bytes,
-                    weight = FontWeight.SemiBold,
-                    variationSettings = FontVariation.Settings(FontVariation.weight(600)),
-                ),
-                Font(
-                    "NotoSansSC", bytes,
-                    weight = FontWeight.Bold,
-                    variationSettings = FontVariation.Settings(FontVariation.weight(700)),
-                ),
+            var completedBeforeCurrent = 0L
+            var totalBytes = TOTAL_PACKAGED_FONT_BYTES
+
+            suspend fun loadAsset(path: String, fallbackSize: Long, stage: String): ByteArray {
+                var assetExpected = fallbackSize
+                var assetLoaded = 0L
+                val url = resolveDomResourceUri(Res.getUri(path))
+                val bytes = try {
+                    val arr = fetchBytesWithProgress(
+                        url = url,
+                        onTotal = { actual ->
+                            if (actual > 0) {
+                                totalBytes = (totalBytes - assetExpected + actual.toLong()).coerceAtLeast(1L)
+                                assetExpected = actual.toLong()
+                                value = FontStatus.Loading(
+                                    (completedBeforeCurrent + assetLoaded).coerceAtMost(totalBytes),
+                                    totalBytes,
+                                    stage,
+                                )
+                            }
+                        },
+                        onChunk = { delta ->
+                            assetLoaded += delta.toLong()
+                            val loaded = (completedBeforeCurrent + assetLoaded).coerceAtMost(totalBytes)
+                            value = FontStatus.Loading(loaded, totalBytes, stage)
+                        },
+                    ).await<Int8Array>()
+                    ByteArray(arr.length) { arr[it] }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Throwable) {
+                    Res.readBytes(path)
+                }
+                if (bytes.size.toLong() != assetExpected) {
+                    totalBytes = (totalBytes - assetExpected + bytes.size.toLong()).coerceAtLeast(1L)
+                }
+                completedBeforeCurrent += bytes.size.toLong()
+                value = FontStatus.Loading(completedBeforeCurrent.coerceAtMost(totalBytes), totalBytes, stage)
+                return bytes
+            }
+
+            val scBytes = loadAsset("font/noto_sans_sc.ttf", NOTO_SC_BYTES, "Loading interface fonts…")
+            val scNormal = Font(
+                "NotoSansSC", scBytes,
+                weight = FontWeight.Normal,
+                variationSettings = FontVariation.Settings(FontVariation.weight(400)),
             )
-            resolver.preload(family)
-            resolver.preload(FontFamily(Font("NotoSansMath", Res.readBytes("font/noto_sans_math.ttf"))))
+            val scMedium = Font(
+                "NotoSansSC", scBytes,
+                weight = FontWeight.Medium,
+                variationSettings = FontVariation.Settings(FontVariation.weight(500)),
+            )
+            val scSemiBold = Font(
+                "NotoSansSC", scBytes,
+                weight = FontWeight.SemiBold,
+                variationSettings = FontVariation.Settings(FontVariation.weight(600)),
+            )
+            val scBold = Font(
+                "NotoSansSC", scBytes,
+                weight = FontWeight.Bold,
+                variationSettings = FontVariation.Settings(FontVariation.weight(700)),
+            )
+            val sansFamily = FontFamily(scNormal, scMedium, scSemiBold, scBold)
+            val monoRegBytes = loadAsset("font/jetbrains_mono_regular.ttf", MONO_REG_BYTES, "Loading monospace & math fonts…")
+            val monoBoldBytes = loadAsset("font/jetbrains_mono_bold.ttf", MONO_BOLD_BYTES, "Loading monospace & math fonts…")
+            val mathBytes = loadAsset("font/noto_sans_math.ttf", NOTO_MATH_BYTES, "Loading monospace & math fonts…")
+            val monoFamily = FontFamily(
+                Font("JetBrainsMono", monoRegBytes, weight = FontWeight.Normal),
+                Font("JetBrainsMono", monoBoldBytes, weight = FontWeight.Medium),
+                Font("JetBrainsMono", monoBoldBytes, weight = FontWeight.SemiBold),
+                Font("JetBrainsMono", monoBoldBytes, weight = FontWeight.Bold),
+                scNormal, scMedium, scSemiBold, scBold,
+            )
+            value = FontStatus.Loading(totalBytes, totalBytes, "Initializing renderer…")
+            resolver.preload(sansFamily)
+            resolver.preload(monoFamily)
+            resolver.preload(FontFamily(Font("NotoSansMath", mathBytes)))
             domFonts.await()
-            value = FontStatus.Ready(family)
+            value = FontStatus.Ready(sansFamily, monoFamily)
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: Exception) {
@@ -72,21 +138,79 @@ public actual fun BrowserTheme(content: @Composable () -> Unit) {
     val ready = status as? FontStatus.Ready
     MaterialTheme(
         colorScheme = if (isSystemInDarkTheme()) BrowserDarkColors else BrowserLightColors,
-        typography = browserTypography(ready?.family ?: FontFamily.SansSerif),
+        typography = browserTypography(ready?.sansFamily ?: FontFamily.SansSerif),
     ) {
-        Surface(Modifier.fillMaxSize()) {
-            when (status) {
-                is FontStatus.Ready -> content()
-                FontStatus.Loading -> Text("Loading packaged fonts…")
-                FontStatus.Failed -> Text("Unable to load packaged fonts. Reload the page to retry.")
+        CompositionLocalProvider(
+            LocalBrowserMonospaceFontFamily provides (ready?.monoFamily ?: FontFamily.Monospace),
+        ) {
+            Surface(Modifier.fillMaxSize()) {
+                when (val current = status) {
+                    is FontStatus.Ready -> content()
+                    is FontStatus.Loading -> BrowserLoadingProgress(current.loadedBytes, current.totalBytes, current.stage)
+                    FontStatus.Failed -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        Text("Unable to load packaged fonts. Reload the page to retry.")
+                    }
+                }
             }
         }
     }
 }
 
+@Composable
+private fun BrowserLoadingProgress(loadedBytes: Long, totalBytes: Long, stage: String) {
+    val colors = MaterialTheme.colorScheme
+    val safeTotal = totalBytes.coerceAtLeast(1L)
+    val progress = (loadedBytes.toFloat() / safeTotal.toFloat()).coerceIn(0f, 1f)
+    val sizeText = "${formatByteSize(loadedBytes, preferMb = safeTotal >= 1024L * 1024L)} / ${formatByteSize(safeTotal)}"
+    Box(Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
+        Column(
+            Modifier.widthIn(max = 360.dp).fillMaxWidth(),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text("Kodex", style = MaterialTheme.typography.titleMedium, color = colors.onSurface)
+                Text(
+                    "$sizeText · ${(progress * 100).toInt()}%",
+                    style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
+                    color = colors.onSurfaceVariant,
+                )
+            }
+            LinearProgressIndicator(
+                progress = { progress },
+                modifier = Modifier.fillMaxWidth().height(6.dp).clip(RoundedCornerShape(3.dp)),
+                color = colors.primary,
+                trackColor = colors.surfaceContainerHighest,
+            )
+            Text(
+                stage,
+                style = MaterialTheme.typography.bodySmall,
+                color = colors.onSurfaceVariant,
+            )
+        }
+    }
+}
+
+private fun formatByteSize(bytes: Long, preferMb: Boolean = false): String {
+    val clamped = bytes.coerceAtLeast(0L)
+    val mb = 1024.0 * 1024.0
+    if (clamped >= 1024L * 1024L || (preferMb && clamped == 0L)) {
+        val tenths = ((clamped / mb) * 10.0).roundToLong()
+        return "${tenths / 10}.${tenths % 10} MB"
+    }
+    if (clamped >= 1024L) {
+        return "${(clamped / 1024.0).roundToLong()} KB"
+    }
+    return "$clamped B"
+}
+
 private sealed interface FontStatus {
-    data object Loading : FontStatus
-    data class Ready(val family: FontFamily) : FontStatus
+    data class Loading(val loadedBytes: Long, val totalBytes: Long, val stage: String) : FontStatus
+    data class Ready(val sansFamily: FontFamily, val monoFamily: FontFamily) : FontStatus
     data object Failed : FontStatus
 }
 
@@ -156,6 +280,7 @@ private val domFonts by lazy {
     loadDomFonts(
         resolveDomResourceUri(Res.getUri("font/noto_sans_sc.ttf")),
         resolveDomResourceUri(Res.getUri("font/noto_sans_math.ttf")),
+        resolveDomResourceUri(Res.getUri("font/jetbrains_mono_regular.ttf")),
     )
 }
 
@@ -164,9 +289,48 @@ private fun resolveDomResourceUri(uri: String): String = js("""
     new URL(uri.startsWith(location.href) ? uri.slice(location.href.length) : uri, document.baseURI).href
 """)
 
-private fun loadDomFonts(sc: String, math: String): Promise<JsAny?> = js("""
+private fun fetchBytesWithProgress(
+    url: String,
+    onTotal: (Int) -> Unit,
+    onChunk: (Int) -> Unit,
+): Promise<Int8Array> = js("""
+    (async () => {
+        const response = await fetch(url);
+        if (!response.ok) throw new Error("HTTP " + response.status);
+        const header = response.headers.get("Content-Length");
+        const contentLength = header ? parseInt(header, 10) : 0;
+        if (contentLength > 0) onTotal(contentLength);
+        if (!response.body || typeof response.body.getReader !== "function") {
+            const buf = new Int8Array(await response.arrayBuffer());
+            onChunk(buf.length);
+            return buf;
+        }
+        const reader = response.body.getReader();
+        const chunks = [];
+        let received = 0;
+        while (true) {
+            const step = await reader.read();
+            if (step.done) break;
+            if (step.value && step.value.byteLength > 0) {
+                chunks.push(step.value);
+                received += step.value.byteLength;
+                onChunk(step.value.byteLength);
+            }
+        }
+        const merged = new Uint8Array(received);
+        let offset = 0;
+        for (const chunk of chunks) {
+            merged.set(chunk, offset);
+            offset += chunk.byteLength;
+        }
+        return new Int8Array(merged.buffer);
+    })()
+""")
+
+private fun loadDomFonts(sc: String, math: String, mono: String): Promise<JsAny?> = js("""
     Promise.all([
         new FontFace("Kodex Browser SC", "url('" + sc + "')", {weight:"100 900"}).load(),
-        new FontFace("Kodex Browser Math", "url('" + math + "')").load()
+        new FontFace("Kodex Browser Math", "url('" + math + "')").load(),
+        new FontFace("Kodex Browser Mono", "url('" + mono + "')").load()
     ]).then(fonts => { fonts.forEach(font => document.fonts.add(font)); return null; })
 """)
