@@ -11,6 +11,8 @@ import kotlinx.io.files.Path
 internal data class ResolvedEnvironmentPath(
     val physical: Path,
     val logical: String,
+    val existsInVirtualFs: Boolean = true,
+    val nearestExistingVirtualAncestor: String? = null,
 )
 
 /**
@@ -32,7 +34,7 @@ internal class ClientAgentPathResolver(
 
     suspend fun resolveWorkingDirectory(rawWorkingDirectory: String): ResolvedEnvironmentPath {
         val resolved = resolvePath(rawWorkingDirectory)
-        val metadata = fileSystem.metadataOrNull(resolved.physical)
+        val metadata = if (resolved.existsInVirtualFs) fileSystem.metadataOrNull(resolved.physical) else null
         require(metadata?.isDirectory == true) {
             "Working directory does not exist or is not a directory: ${resolved.logical}"
         }
@@ -103,7 +105,7 @@ internal class ClientAgentPathResolver(
         }
         return try {
             val resolved = resolvePath(rawPath)
-            val metadata = fileSystem.metadataOrNull(resolved.physical)
+            val metadata = if (resolved.existsInVirtualFs) fileSystem.metadataOrNull(resolved.physical) else null
             if (metadata?.isDirectory == true) {
                 EnvironmentOperationResult.DirectoryValidation(
                     valid = true,
@@ -112,7 +114,11 @@ internal class ClientAgentPathResolver(
                     nearestExistingAncestor = null,
                 )
             } else {
-                val nearestAncestor = findNearestExistingAncestor(resolved.physical)
+                val nearestAncestor = if (!resolved.existsInVirtualFs) {
+                    resolved.nearestExistingVirtualAncestor
+                } else {
+                    findNearestExistingAncestor(resolved.physical)
+                }
                 EnvironmentOperationResult.DirectoryValidation(
                     valid = false,
                     canonicalPath = null,
@@ -134,7 +140,7 @@ internal class ClientAgentPathResolver(
     suspend fun listDirectories(rawPath: String?): EnvironmentOperationResult.DirectoryListing {
         val targetInput = rawPath?.takeIf(String::isNotBlank) ?: defaultLogicalDirectory()
         val resolved = resolvePath(targetInput)
-        val metadata = fileSystem.metadataOrNull(resolved.physical)
+        val metadata = if (resolved.existsInVirtualFs) fileSystem.metadataOrNull(resolved.physical) else null
         require(metadata?.isDirectory == true) {
             "Directory does not exist or is not a directory: $targetInput"
         }
@@ -222,15 +228,27 @@ internal class ClientAgentPathResolver(
         }
 
         var current = resolvedRoot
+        var allMatched = fileSystem.metadataOrNull(current)?.isDirectory == true
+        var lastExistingVirtualPhysical: Path? = if (allMatched) current else null
         val matchedLogicalSegments = mutableListOf<String>()
         for ((index, segment) in physicalSegments.withIndex()) {
             val isDriveSlot = drivePrefix != null && index == 0
-            val matchedChild = resolveSegmentUnder(
-                parent = current,
-                segment = segment,
-                caseInsensitive = osPlatform == OsPlatform.Windows,
-            )
+            val matchedChild = if (allMatched) {
+                resolveSegmentUnder(
+                    parent = current,
+                    segment = segment,
+                    caseInsensitive = osPlatform == OsPlatform.Windows,
+                )
+            } else {
+                null
+            }
+            if (matchedChild == null) {
+                allMatched = false
+            }
             current = matchedChild ?: Path(current, segment)
+            if (allMatched && fileSystem.metadataOrNull(current)?.isDirectory == true) {
+                lastExistingVirtualPhysical = current
+            }
             if (!isDriveSlot) {
                 matchedLogicalSegments += current.name
             }
@@ -249,7 +267,17 @@ internal class ClientAgentPathResolver(
                 }
             }
         }
-        return ResolvedEnvironmentPath(physical = current, logical = canonicalLogical)
+        val nearestAncestorLogical = if (!allMatched) {
+            lastExistingVirtualPhysical?.let { formatPhysicalAsLogical(it) }
+        } else {
+            null
+        }
+        return ResolvedEnvironmentPath(
+            physical = current,
+            logical = canonicalLogical,
+            existsInVirtualFs = allMatched,
+            nearestExistingVirtualAncestor = nearestAncestorLogical,
+        )
     }
 
     private suspend fun resolveSegmentUnder(
@@ -257,12 +285,13 @@ internal class ClientAgentPathResolver(
         segment: String,
         caseInsensitive: Boolean,
     ): Path? {
-        val direct = Path(parent, segment)
-        if (fileSystem.metadataOrNull(direct) != null) return direct
-        if (!caseInsensitive) return null
         if (fileSystem.metadataOrNull(parent)?.isDirectory != true) return null
         return fileSystem.list(parent).firstOrNull { child ->
-            child.name.equals(segment, ignoreCase = true)
+            if (caseInsensitive) {
+                child.name.equals(segment, ignoreCase = true)
+            } else {
+                child.name == segment
+            }
         }
     }
 
