@@ -14,9 +14,9 @@ import kotlinx.io.files.Path
  * Discovers environment-scoped user-level and project-level `AGENTS.md`, `AGENTS.override.md`,
  * and `skills/**/SKILL.md` files on this host in a single bounded scan per request.
  *
- * Aligns with local context resolution by honoring [AgentContextSourceSettings], enforcing
- * symlink boundaries, a file-count cap ([MaxContextFiles]), and an encoded response cap
- * ([MaxEncodedContextResponseBytes] = 2 MiB).
+ * Aligns with local context resolution by honoring [AgentContextSourceSettings], trusting
+ * host symlinks while preserving cycle protection, a file-count cap ([MaxContextFiles]),
+ * and an encoded response cap ([MaxEncodedContextResponseBytes] = 2 MiB).
  */
 internal class ClientAgentContextScanner(
     private val pathResolver: ClientAgentPathResolver,
@@ -200,7 +200,7 @@ internal class ClientAgentContextScanner(
             val file = Path(root, fileName)
             if (fileSystem.metadataOrNull(file)?.isRegularFile != true) continue
             val resolved = runCatching { fileSystem.resolve(file) }.getOrNull() ?: continue
-            if (!isWithinBoundary(resolved, root) || !isWithinVirtualBoundary(resolved)) continue
+            if (!isWithinVirtualBoundary(resolved)) continue
             if (!seenPhysical.add(resolved)) continue
             output += DiscoveredEntry(
                 physical = resolved,
@@ -229,8 +229,7 @@ internal class ClientAgentContextScanner(
             currentCoroutineContext().ensureActive()
             if (depth > MaxSkillScanDepth || dirCount >= MaxSkillDirectoriesPerRoot) return
             val resolvedDir = runCatching { fileSystem.resolve(directory) }.getOrNull() ?: return
-            // Enforce symlink boundary: resolved directory must stay within skillsRoot (and virtualRoot if set).
-            if (!isWithinBoundary(resolvedDir, canonicalSkillsRoot) || !isWithinVirtualBoundary(resolvedDir)) return
+            if (!isWithinVirtualBoundary(resolvedDir)) return
             if (!visitedDirs.add(resolvedDir)) return
             dirCount += 1
 
@@ -244,7 +243,6 @@ internal class ClientAgentContextScanner(
             if (skillFile != null) {
                 val resolvedSkill = runCatching { fileSystem.resolve(skillFile) }.getOrNull()
                 if (resolvedSkill != null &&
-                    isWithinBoundary(resolvedSkill, canonicalSkillsRoot) &&
                     isWithinVirtualBoundary(resolvedSkill) &&
                     seenPhysical.add(resolvedSkill)
                 ) {
