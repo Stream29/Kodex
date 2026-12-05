@@ -106,6 +106,15 @@ internal object CloudOpenAiCredentialsTable : Table("cloud_openai_credentials") 
     override val primaryKey = PrimaryKey(id)
 }
 
+internal object CloudSettingsTable : Table("cloud_settings") {
+    val singletonKey = integer("singleton_key").check("chk_cloud_settings_singleton") { it eq 1 }
+    val backendJson = text("backend_json")
+    val frontendJson = text("frontend_json")
+    val updatedAt = instantWithTimeZone("updated_at")
+
+    override val primaryKey = PrimaryKey(singletonKey)
+}
+
 internal val CloudAuthTables: List<Table> = listOf(
     CloudBackendMetadataTable,
     CloudEnvironmentsTable,
@@ -114,4 +123,5 @@ internal val CloudAuthTables: List<Table> = listOf(
     CloudAdminUserTable,
     CloudWebAuthnCredentialsTable,
     CloudOpenAiCredentialsTable,
+    CloudSettingsTable,
 )

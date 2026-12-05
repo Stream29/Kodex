@@ -84,6 +84,28 @@ val unifiedSettingsStoreTest by testSuite(compartment = { TestCompartment.RealTi
             assertEquals(old, store.current)
         }
     }
+    test("custom persistence supports CAS and reload without touching the filesystem") {
+        var persisted: UnifiedSettings? = null
+        val memoryPersistence = object : UnifiedSettingsPersistence {
+            override suspend fun load(defaults: UnifiedSettings): UnifiedSettings = persisted ?: defaults
+            override suspend fun save(value: UnifiedSettings) { persisted = value }
+        }
+        val store = UnifiedSettingsStore.open(memoryPersistence, backendDefaults())
+        assertEquals(backendDefaults(), store.current.backend)
+        assertTrue(store.backendStore.compareAndSet(store.current.backend, store.current.backend.copy(activeCredentialId = "cred-db")))
+        assertEquals("cred-db", persisted?.backend?.activeCredentialId)
+        assertTrue(store.compareAndSetFrontend(store.current.frontend, store.current.frontend.copy(newLineKey = NewLineKey.Enter)))
+        assertEquals(NewLineKey.Enter, persisted?.frontend?.newLineKey)
+
+        // External DB update is observed via readCandidate + acceptReload.
+        val currentPersisted = requireNotNull(persisted)
+        val external = currentPersisted.copy(backend = currentPersisted.backend.copy(activeCredentialId = "cred-reloaded"))
+        persisted = external
+        val candidate = store.readCandidate()
+        assertEquals("cred-reloaded", candidate.backend.activeCredentialId)
+        assertTrue(store.acceptReload(store.current, candidate) { _, _ -> })
+        assertEquals("cred-reloaded", store.current.backend.activeCredentialId)
+    }
 }
 
 internal class FaultingSettingsFileSystem : CoroutineFileSystem by SystemCoroutineFileSystem {

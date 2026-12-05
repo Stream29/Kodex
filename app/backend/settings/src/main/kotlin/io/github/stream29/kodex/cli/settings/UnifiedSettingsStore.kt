@@ -18,7 +18,21 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.io.files.Path
 
 /**
- * One runtime authority and one atomic settings.yml publication boundary.
+ * Pluggable durable storage seam for [UnifiedSettingsStore].
+ *
+ * Implementations persist the complete [UnifiedSettings] snapshot (including embedded MCP
+ * credentials) without logging raw values.
+ */
+public interface UnifiedSettingsPersistence {
+    /** Reads the current durable snapshot, returning [defaults] when none is stored yet. */
+    public suspend fun load(defaults: UnifiedSettings): UnifiedSettings
+
+    /** Atomically persists [value] as the new durable snapshot. */
+    public suspend fun save(value: UnifiedSettings)
+}
+
+/**
+ * One runtime authority and one atomic settings publication boundary.
  * Normal saves use runtime state, deliberately overwriting un-reloaded external edits.
  * Reload is staged then CAS-accepted with the backend's business validation/manager boundary.
  */
@@ -26,7 +40,7 @@ public class UnifiedSettingsStore private constructor(
     public val path: Path,
     private val defaults: UnifiedSettings,
     initial: UnifiedSettings,
-    private val fileSystem: CoroutineFileSystem,
+    private val persistence: UnifiedSettingsPersistence,
 ) {
     private val mutex = Mutex()
     @kotlin.concurrent.Volatile
@@ -81,7 +95,9 @@ public class UnifiedSettingsStore private constructor(
         }
 
     /** Parsing never publishes, writes, normalizes or resets the running snapshot. */
-    public suspend fun readCandidate(): UnifiedSettings = readUnified(path, defaults, fileSystem)
+    public suspend fun readCandidate(): UnifiedSettings = persistence.load(defaults).also {
+        validateFrontend(it.frontend)
+    }
 
     /** Invoke through the backend MCP configuration coordination boundary. Does not rewrite disk. */
     public suspend fun acceptReload(
@@ -112,11 +128,7 @@ public class UnifiedSettingsStore private constructor(
 
     private suspend fun persist(value: UnifiedSettings) {
         validateFrontend(value.frontend)
-        val text = "backend:\n" + encodeBackendSettingsFile(value.backend).prependIndent("  ") +
-            "\nfrontend:\n" + encodeCliFrontendSettingsFile(value.frontend).prependIndent("  ")
-        val directory = requireNotNull(path.parent)
-        fileSystem.createDirectories(directory)
-        fileSystem.writePrivateStringAtomically(path, "$text\n")
+        persistence.save(value)
         publish(value)
     }
 
@@ -127,9 +139,37 @@ public class UnifiedSettingsStore private constructor(
             fileSystem: CoroutineFileSystem = SystemCoroutineFileSystem,
         ): UnifiedSettingsStore {
             val path = Path(home, "settings.yml")
+            val persistence = FileUnifiedSettingsPersistence(path, fileSystem)
             val initialDefaults = UnifiedSettings(defaults, CliFrontendSettings())
-            return UnifiedSettingsStore(path, initialDefaults, readUnified(path, initialDefaults, fileSystem), fileSystem)
+            return UnifiedSettingsStore(path, initialDefaults, persistence.load(initialDefaults), persistence)
         }
+
+        public suspend fun open(
+            persistence: UnifiedSettingsPersistence,
+            defaults: BackendSettings,
+            logicalPath: Path = Path("/.kodex/settings.yml"),
+        ): UnifiedSettingsStore {
+            val initialDefaults = UnifiedSettings(defaults, CliFrontendSettings())
+            val loaded = persistence.load(initialDefaults)
+            validateFrontend(loaded.frontend)
+            return UnifiedSettingsStore(logicalPath, initialDefaults, loaded, persistence)
+        }
+    }
+}
+
+private class FileUnifiedSettingsPersistence(
+    private val path: Path,
+    private val fileSystem: CoroutineFileSystem,
+) : UnifiedSettingsPersistence {
+    override suspend fun load(defaults: UnifiedSettings): UnifiedSettings =
+        readUnified(path, defaults, fileSystem)
+
+    override suspend fun save(value: UnifiedSettings) {
+        val text = "backend:\n" + encodeBackendSettingsFile(value.backend).prependIndent("  ") +
+            "\nfrontend:\n" + encodeCliFrontendSettingsFile(value.frontend).prependIndent("  ")
+        val directory = requireNotNull(path.parent)
+        fileSystem.createDirectories(directory)
+        fileSystem.writePrivateStringAtomically(path, "$text\n")
     }
 }
 

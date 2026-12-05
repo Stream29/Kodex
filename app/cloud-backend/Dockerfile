@@ -8,8 +8,8 @@ FROM eclipse-temurin:25-jre-alpine AS runtime
 
 RUN addgroup -g 10001 -S kodex \
     && adduser -u 10001 -S kodex -G kodex \
-    && mkdir -p /app /var/lib/kodex/home /var/lib/kodex/codex /var/lib/kodex/agents \
-    && chown -R kodex:kodex /app /var/lib/kodex
+    && mkdir -p /app \
+    && chown -R kodex:kodex /app
 
 WORKDIR /app
 
@@ -20,9 +20,6 @@ USER kodex
 
 ENV KODEX_HOST=0.0.0.0 \
     KODEX_PORT=8080 \
-    KODEX_HOME=/var/lib/kodex/home \
-    KODEX_CODEX_HOME=/var/lib/kodex/codex \
-    KODEX_AGENTS_HOME=/var/lib/kodex/agents \
     JAVA_OPTS="-XX:MaxRAMPercentage=75.0"
 
 EXPOSE 8080 8443

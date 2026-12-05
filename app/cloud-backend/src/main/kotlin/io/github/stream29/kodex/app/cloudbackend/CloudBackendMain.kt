@@ -263,28 +263,13 @@ internal class ServeCommand : PostgresCliCommand(name = "serve") {
     private val cliAssetsDir: String? by option(
         "--cli-assets-dir",
         envvar = "KODEX_CLI_ASSETS_DIR",
-        help = "Optional local directory storing downloadable kodex CLI archives and SHA256SUMS.txt (defaults to <home>/cli-downloads)",
+        help = "Optional local directory storing downloadable kodex CLI archives and SHA256SUMS.txt (omit to serve embedded JAR assets only)",
     )
     private val cliReleaseBaseUrl: String by option(
         "--cli-release-base-url",
         envvar = "KODEX_CLI_RELEASE_BASE_URL",
-        help = "Upstream release base URL used to fetch and cache CLI archives when absent locally (empty to disable)",
+        help = "Upstream release base URL used to fetch and cache CLI archives when --cli-assets-dir is set (empty to disable)",
     ).default(defaultCliReleaseBaseUrl())
-    private val homeDir: String by option(
-        "--home",
-        envvar = "KODEX_HOME",
-        help = "Kodex backend state/config directory",
-    ).default(File(System.getProperty("user.home") ?: ".", ".kodex").absolutePath)
-    private val codexHomeDir: String by option(
-        "--codex-home",
-        envvar = "KODEX_CODEX_HOME",
-        help = "Codex auth directory",
-    ).default(File(System.getProperty("user.home") ?: ".", ".codex").absolutePath)
-    private val agentsHomeDir: String by option(
-        "--agents-home",
-        envvar = "KODEX_AGENTS_HOME",
-        help = "Agents instructions/skills directory",
-    ).default(File(System.getProperty("user.home") ?: ".", ".agents").absolutePath)
     private val redisUri: String by option("--redis-uri", envvar = "KODEX_REDIS_URI", help = "Redis connection URI")
         .default("redis://127.0.0.1:6379")
     private val redisPassword: String? by option("--redis-password", envvar = "KODEX_REDIS_PASSWORD", help = "Optional Redis password")
@@ -355,7 +340,7 @@ internal class ServeCommand : PostgresCliCommand(name = "serve") {
             insecureHttp = insecureHttp,
             publicBaseUrl = publicBaseUrl,
             staticDir = staticDir,
-            cliAssetsDir = cliAssetsDir?.trim()?.takeIf { it.isNotEmpty() } ?: File(homeDir, "cli-downloads").absolutePath,
+            cliAssetsDir = cliAssetsDir?.trim()?.takeIf { it.isNotEmpty() },
             cliReleaseBaseUrl = cliReleaseBaseUrl.trim().takeIf { it.isNotEmpty() },
             sessionTtlSeconds = sessionTtlSeconds,
             turnKeyPrefix = turnKeyPrefix,
@@ -420,13 +405,11 @@ internal class ServeCommand : PostgresCliCommand(name = "serve") {
                                     sharedRedis = sharedRedis,
                                 )
                                 withBackendServicesWithPersistence(
-                                    home = Path(homeDir),
-                                    codexHome = Path(codexHomeDir),
-                                    agentsHome = Path(agentsHomeDir),
                                     turnStore = turnStore,
                                     mcpRuntime = environmentBridge.cloudMcpRuntime(tokenStore),
                                     credentialRepository = PostgresOpenAiCredentialRepository(database),
                                     executeFrontendErrorHook = environmentBridge::invokeEnvironmentHook,
+                                    settingsPersistence = PostgresUnifiedSettingsPersistence(database),
                                     oauthCandidates = { target -> oauthHub.candidateRedirectUris(effectiveBase, target) },
                                     openOAuthListener = { scope, target, candidates ->
                                         oauthHub.openListener(scope, target, candidates)

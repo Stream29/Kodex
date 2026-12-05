@@ -19,6 +19,7 @@ import io.github.stream29.kodex.cli.sessiontitle.OpenAiSessionTitleGenerator
 import io.github.stream29.kodex.cli.sessiontitle.SessionTitleGenerator
 import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
 import io.github.stream29.kodex.cli.settings.SessionTitleSettings
+import io.github.stream29.kodex.cli.settings.UnifiedSettingsPersistence
 import io.github.stream29.kodex.cli.settings.UnifiedSettingsStore
 import io.github.stream29.kodex.mcp.contract.McpConfigurationStore
 import io.github.stream29.kodex.mcp.contract.McpOAuthTokenRefresher
@@ -95,9 +96,9 @@ public class BackendMcpRuntime(
  * after normal return.
  */
 public suspend fun <R> withBackendServicesWithPersistence(
-    home: Path,
-    codexHome: Path,
-    agentsHome: Path,
+    home: Path = Path("/.kodex"),
+    codexHome: Path = Path("/.codex"),
+    agentsHome: Path = Path("/.agents"),
     defaults: BackendSettings = defaultBackendSettings(),
     createLoginClient: () -> LoginClient = { OpenAiLoginClient() },
     createClient: (OpenAiAuthStore) -> Client = { OpenAiClient(it) },
@@ -110,6 +111,7 @@ public suspend fun <R> withBackendServicesWithPersistence(
     oauthTiming: OAuthAttemptTiming = OAuthAttemptTiming(),
     credentialRepository: OpenAiCredentialRepository? = null,
     executeFrontendErrorHook: (suspend (NotificationHook, String) -> Unit)? = null,
+    settingsPersistence: UnifiedSettingsPersistence? = null,
     createPersistence: suspend (
         owner: CoroutineScope,
         dependencies: KodexAgentDependencies,
@@ -133,14 +135,15 @@ public suspend fun <R> withBackendServicesWithPersistence(
     oauthTiming = oauthTiming,
     credentialRepository = credentialRepository,
     executeFrontendErrorHook = executeFrontendErrorHook,
+    settingsPersistence = settingsPersistence,
     createPersistence = createPersistence,
     block = block,
 )
 
 internal suspend fun <R> withBackendServicesCore(
-    home: Path,
-    codexHome: Path,
-    agentsHome: Path,
+    home: Path = Path("/.kodex"),
+    codexHome: Path = Path("/.codex"),
+    agentsHome: Path = Path("/.agents"),
     defaults: BackendSettings = defaultBackendSettings(),
     createLoginClient: () -> LoginClient = { OpenAiLoginClient() },
     createClient: (OpenAiAuthStore) -> Client = { OpenAiClient(it) },
@@ -154,6 +157,7 @@ internal suspend fun <R> withBackendServicesCore(
     oauthTiming: OAuthAttemptTiming = OAuthAttemptTiming(),
     credentialRepository: OpenAiCredentialRepository? = null,
     executeFrontendErrorHook: (suspend (NotificationHook, String) -> Unit)? = null,
+    settingsPersistence: UnifiedSettingsPersistence? = null,
     createPersistence: suspend (
         owner: CoroutineScope,
         dependencies: KodexAgentDependencies,
@@ -167,7 +171,11 @@ internal suspend fun <R> withBackendServicesCore(
     var client: Client? = null
     var failure: Throwable? = null
     try {
-        val unified = UnifiedSettingsStore.open(home, defaults)
+        val unified = if (settingsPersistence != null) {
+            UnifiedSettingsStore.open(settingsPersistence, defaults)
+        } else {
+            UnifiedSettingsStore.open(home, defaults)
+        }
         val store = unified.backendStore
         val selectedCredentialId = store.settings
             .map { it.activeCredentialId }
