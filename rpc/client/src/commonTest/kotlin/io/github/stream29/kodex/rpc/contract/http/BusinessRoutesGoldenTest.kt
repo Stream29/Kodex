@@ -54,8 +54,9 @@ class BusinessRoutesGoldenTest {
     @Test
     fun authorizationMatchesExistingPolicyOnAllRouteIds() {
         val sql = setOf("G46", "G47")
-        val readOnly = setOf("G17", "G18")
+        val readOnly = setOf("G17", "G18", "G35", "G36")
         val mcp = setOf("G29", "G30", "G51", "G52")
+        val envConnect = setOf("G62")
         val ownGlobal = setOf("G43", "G48", "G49", "G50")
         val operatorAgent = setOf("A11", "A15", "A16", "A22", "A23", "A24", "A25", "A26", "A34", "A35", "A36")
         for (route in BusinessRoutes.all) {
@@ -63,6 +64,7 @@ class BusinessRoutesGoldenTest {
                 route.id in sql -> BusinessPolicy.OperatorBearerSqlOnly
                 route.id in readOnly -> BusinessPolicy.AgentCliAllowedReadOnly
                 route.id in mcp -> BusinessPolicy.AgentCliAllowedMcp
+                route.id in envConnect -> BusinessPolicy.AgentCliAllowedEnvironmentConnect
                 route.id in ownGlobal || (route.family == BusinessFamily.Agent && route.id !in operatorAgent) ->
                     BusinessPolicy.AgentCliOwnAgentScoped
                 else -> BusinessPolicy.OperatorOnly
@@ -78,7 +80,10 @@ class BusinessRoutesGoldenTest {
             assertEquals(
                 when (expected) {
                     BusinessPolicy.OperatorOnly, BusinessPolicy.OperatorBearerSqlOnly -> BusinessAuthorization.Forbidden
-                    BusinessPolicy.AgentCliAllowedReadOnly, BusinessPolicy.AgentCliAllowedMcp -> BusinessAuthorization.Allowed
+                    BusinessPolicy.AgentCliAllowedReadOnly,
+                    BusinessPolicy.AgentCliAllowedMcp,
+                    BusinessPolicy.AgentCliAllowedEnvironmentConnect,
+                    -> BusinessAuthorization.Allowed
                     BusinessPolicy.AgentCliOwnAgentScoped -> BusinessAuthorization.CheckBoundAgent
                 },
                 route.policy.authorizationFor(BusinessCaller.AgentCli),

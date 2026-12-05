@@ -107,6 +107,9 @@ public enum class RpcMethodPolicy {
     /** Permitted for `Operator` and `AgentCli` (MCP discovery/call, redacted for `AgentCli`). */
     AgentCliAllowedMcp,
 
+    /** Permitted for `Operator` and `AgentCli` (issue one-time environment connect onboarding command). */
+    AgentCliAllowedEnvironmentConnect,
+
     /** Permitted for `Operator`, and for `AgentCli` strictly scoped to `(boundAgentId, boundInvocationId)`. */
     AgentCliOwnAgentScoped,
 }
@@ -150,11 +153,11 @@ public val GlobalRpcAuthorizationMatrix: Map<String, RpcMethodPolicy> = mapOf(
     "reconnectMcpServer" to RpcMethodPolicy.OperatorOnly,
     "logoutMcpServer" to RpcMethodPolicy.OperatorOnly,
     "getSessionCatalog" to RpcMethodPolicy.OperatorOnly,
-    "getEnvironments" to RpcMethodPolicy.OperatorOnly,
-    "getEnvironmentsFlow" to RpcMethodPolicy.OperatorOnly,
+    "getEnvironments" to RpcMethodPolicy.AgentCliAllowedReadOnly,
+    "getEnvironmentsFlow" to RpcMethodPolicy.AgentCliAllowedReadOnly,
     "revokeEnvironment" to RpcMethodPolicy.OperatorOnly,
     "renameEnvironment" to RpcMethodPolicy.OperatorOnly,
-    "createEnvironmentConnectCommand" to RpcMethodPolicy.OperatorOnly,
+    "createEnvironmentConnectCommand" to RpcMethodPolicy.AgentCliAllowedEnvironmentConnect,
     "getSessionEnvironmentId" to RpcMethodPolicy.OperatorOnly,
     "getSessionGroupsNonceFlow" to RpcMethodPolicy.OperatorOnly,
     "listSessionGroups" to RpcMethodPolicy.OperatorOnly,
@@ -251,7 +254,7 @@ internal class AuthorizedGlobalRpc(
     override suspend fun createEnvironmentConnectCommand(
         request: io.github.stream29.kodex.rpc.models.EnvironmentConnectRequest,
     ): io.github.stream29.kodex.rpc.models.EnvironmentConnectCommand =
-        accessFor("createEnvironmentConnectCommand").createEnvironmentConnectCommand(request)
+        (cloudAccess ?: cloudAccessUnavailable()).createEnvironmentConnectCommand(request)
 
     override suspend fun listPasskeys(): List<AccessPasskey> = accessFor("listPasskeys").listPasskeys()
 
@@ -426,13 +429,11 @@ internal class AuthorizedGlobalRpc(
         return delegate.getSessionCatalog(includeArchived)
     }
 
-    override suspend fun getEnvironments(): List<EnvironmentDescriptor> {
-        requireOperator("getEnvironments")
-        return delegate.getEnvironments()
-    }
+    override suspend fun getEnvironments(): List<EnvironmentDescriptor> =
+        delegate.getEnvironments()
 
     override fun getEnvironmentsFlow(): Flow<List<EnvironmentDescriptor>> =
-        if (caller is RpcCallerIdentity.Operator) delegate.getEnvironmentsFlow() else deniedFlow("GlobalRpc.getEnvironmentsFlow")
+        delegate.getEnvironmentsFlow()
 
     override suspend fun revokeEnvironment(environmentId: EnvironmentId): Boolean {
         requireOperator("revokeEnvironment")

@@ -139,10 +139,10 @@ public object GlobalBusinessRoutes {
         g("G34", GlobalBusiness::getSessionCatalog, "/sessions/catalog", Global)
         .get(catalogUrl, ListSerializer(SessionCatalogEntry.serializer()), QX)
     public val getEnvironments: BusinessHttpRoute<Unit, Unit, List<EnvironmentDescriptor>> =
-        g("G35", GlobalBusiness::getEnvironments, "/environments", Global)
+        g("G35", GlobalBusiness::getEnvironments, "/environments", Global, AgentCliAllowedReadOnly)
         .get(ListSerializer(EnvironmentDescriptor.serializer()), Q)
     public val getEnvironmentsFlow: BusinessHttpRoute<Unit, Unit, List<EnvironmentDescriptor>> =
-        g("G36", GlobalBusiness::getEnvironmentsFlow, "/environments/changes", Global)
+        g("G36", GlobalBusiness::getEnvironmentsFlow, "/environments/changes", Global, AgentCliAllowedReadOnly)
         .watch(noUrl, ListSerializer(EnvironmentDescriptor.serializer()))
     public val revokeEnvironment: BusinessHttpRoute<Unit, BusinessRequests.RevokeEnvironment, Boolean> =
         g("G37", GlobalBusiness::revokeEnvironment, "/environments/revoke", Environment)
@@ -153,7 +153,7 @@ public object GlobalBusinessRoutes {
         .post(BusinessRequests.RenameEnvironment.serializer(), EnvironmentDescriptor.serializer(), W)
     public val createEnvironmentConnectCommand: BusinessHttpRoute<Unit, EnvironmentConnectRequest, EnvironmentConnectCommand> =
         g("G62", GlobalBusiness::createEnvironmentConnectCommand, "/environments/connect-command", Environment,
-        errors = arrayOf(INVALID_REQUEST))
+        AgentCliAllowedEnvironmentConnect, errors = arrayOf(INVALID_REQUEST))
         .post(EnvironmentConnectRequest.serializer(), EnvironmentConnectCommand.serializer(), W)
     public val getSessionEnvironmentId: BusinessHttpRoute<BusinessParameters.Agent, Unit, String> =
         g("G38", GlobalBusiness::getSessionEnvironmentId, "/agents/{agentId}/environment",

@@ -16,7 +16,10 @@ public actual fun BusinessPolicy.authorizationFor(caller: BusinessCaller): Busin
         BusinessAuthorization.SqlRequiresOperatorBearer else BusinessAuthorization.Allowed
     BusinessCaller.AgentCli -> when (this) {
         BusinessPolicy.OperatorOnly, BusinessPolicy.OperatorBearerSqlOnly -> BusinessAuthorization.Forbidden
-        BusinessPolicy.AgentCliAllowedReadOnly, BusinessPolicy.AgentCliAllowedMcp -> BusinessAuthorization.Allowed
+        BusinessPolicy.AgentCliAllowedReadOnly,
+        BusinessPolicy.AgentCliAllowedMcp,
+        BusinessPolicy.AgentCliAllowedEnvironmentConnect,
+        -> BusinessAuthorization.Allowed
         BusinessPolicy.AgentCliOwnAgentScoped -> BusinessAuthorization.CheckBoundAgent
     }
 }

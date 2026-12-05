@@ -18,8 +18,14 @@ import io.github.stream29.kodex.rpc.contract.AgentRuntimeRpc
 import io.github.stream29.kodex.rpc.contract.GlobalRpc
 import io.github.stream29.kodex.rpc.models.ImageGenToolArguments
 import io.github.stream29.kodex.rpc.models.AccessDeviceRole
+import io.github.stream29.kodex.rpc.models.AccessDeviceToken
+import io.github.stream29.kodex.rpc.models.AccessPasskey
+import io.github.stream29.kodex.rpc.models.AccessPasswordChangeResult
 import io.github.stream29.kodex.rpc.models.ChangeAccessPassword
 import io.github.stream29.kodex.rpc.models.CreateAccessDeviceToken
+import io.github.stream29.kodex.rpc.models.EnvironmentConnectCommand
+import io.github.stream29.kodex.rpc.models.EnvironmentConnectRequest
+import io.github.stream29.kodex.rpc.models.IssuedAccessDeviceToken
 import io.github.stream29.kodex.rpc.models.OAuthTarget
 import io.github.stream29.kodex.rpc.models.SessionSpawnRequest
 import io.github.stream29.kodex.rpc.models.SessionSpawnSource
@@ -96,9 +102,32 @@ val rpcAuthorizationMatrixTest by testSuite(compartment = { TestCompartment.Real
                 boundInvocationId = "inv-10",
                 boundEnvironmentId = FixtureDaemonId,
             )
-            val agentGlobal = services.authorizedGlobal(caller)
+            val stubCloudAccess = object : CloudAccessOperations {
+                override suspend fun listDeviceTokens(): List<AccessDeviceToken> = error("operator only")
+                override suspend fun createDeviceToken(request: CreateAccessDeviceToken): IssuedAccessDeviceToken = error("operator only")
+                override suspend fun revokeDeviceToken(id: String): Boolean = error("operator only")
+                override suspend fun createEnvironmentConnectCommand(request: EnvironmentConnectRequest): EnvironmentConnectCommand =
+                    EnvironmentConnectCommand(
+                        unixCommand = "curl -fsSL https://kodex.test/connect.sh | sh -s -- --token tok",
+                        windowsCommand = "irm https://kodex.test/connect.ps1",
+                        expiresAt = Instant.parse("2030-01-01T00:00:00Z"),
+                        displayName = request.displayName,
+                        foreground = request.foreground,
+                    )
+                override suspend fun listPasskeys(): List<AccessPasskey> = error("operator only")
+                override suspend fun deletePasskey(id: String): Boolean = error("operator only")
+                override suspend fun changeAccessPassword(request: ChangeAccessPassword): AccessPasswordChangeResult = error("operator only")
+                override suspend fun logoutAllBrowserSessions() = error("operator only")
+            }
+            val agentGlobal = services.authorizedGlobal(caller, stubCloudAccess)
             val agentRuntime = services.authorizedRuntime(caller)
             val cookieGlobal = services.authorizedGlobal(RpcCallerIdentity.Operator(allowAgentSql = false))
+
+            // AgentCli is permitted to list environments and issue connect onboarding commands
+            assertTrue(agentGlobal.getEnvironments().any { it.environmentId.value == FixtureDaemonId })
+            assertTrue(agentGlobal.getEnvironmentsFlow().first().any { it.environmentId.value == FixtureDaemonId })
+            val agentIssuedConnect = agentGlobal.createEnvironmentConnectCommand(EnvironmentConnectRequest("paired-box"))
+            assertEquals("paired-box", agentIssuedConnect.displayName)
 
             // Operator-only GlobalRpc methods denied for AgentCli
             assertFailsWith<RpcAuthorizationDeniedException> { agentGlobal.listDeviceTokens() }
@@ -116,14 +145,8 @@ val rpcAuthorizationMatrixTest by testSuite(compartment = { TestCompartment.Real
             assertFailsWith<RpcAuthorizationDeniedException> { agentGlobal.getSettingsFlow().first() }
             assertFailsWith<RpcAuthorizationDeniedException> { agentGlobal.getFrontendSettings() }
             assertFailsWith<RpcAuthorizationDeniedException> { agentGlobal.reportFrontendError("boom") }
-            assertFailsWith<RpcAuthorizationDeniedException> { agentGlobal.getEnvironments() }
             assertFailsWith<RpcAuthorizationDeniedException> { agentGlobal.revokeEnvironment(EnvironmentId("remote-1")) }
             assertFailsWith<RpcAuthorizationDeniedException> { agentGlobal.renameEnvironment(EnvironmentId("remote-1"), "renamed") }
-            assertFailsWith<RpcAuthorizationDeniedException> {
-                agentGlobal.createEnvironmentConnectCommand(
-                    io.github.stream29.kodex.rpc.models.EnvironmentConnectRequest("denied"),
-                )
-            }
             assertFailsWith<RpcAuthorizationDeniedException> { agentGlobal.startOAuthLogin(OAuthTarget.OpenAi()).first() }
             assertFailsWith<RpcAuthorizationDeniedException> { agentGlobal.listOpenAiCredentials() }
             assertFailsWith<RpcAuthorizationDeniedException> { agentGlobal.getOpenAiCredentialsFlow().first() }
