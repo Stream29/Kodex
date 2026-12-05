@@ -124,6 +124,14 @@ class EnvironmentControlFramesTest {
                     ),
                 ),
             ),
+            EnvironmentControlFrame.TerminalOutputPush(
+                generation = gen,
+                sessionId = 9,
+                registrationNonce = "nonce-123",
+                offset = 18uL,
+                dataBase64 = "c3Rkb3V0Cg==",
+                omittedByteCount = 0uL,
+            ),
             EnvironmentControlFrame.TerminalExitedPush(
                 generation = gen,
                 agentId = AgentId(7),
@@ -131,6 +139,15 @@ class EnvironmentControlFramesTest {
                 registrationNonce = "nonce-123",
                 commandName = "gradle test",
                 tailOutput = "BUILD SUCCESSFUL",
+                exitCode = 0,
+            ),
+            EnvironmentControlFrame.TerminalExitedPush(
+                generation = gen,
+                agentId = null,
+                sessionId = 10,
+                registrationNonce = "nonce-456",
+                commandName = "sleep 1",
+                tailOutput = "",
                 exitCode = 0,
             ),
         )
@@ -159,12 +176,6 @@ class EnvironmentControlFramesTest {
                 chars = "y\n",
                 yieldTimeMillis = 300L,
                 maxOutputTokens = 512,
-            ),
-            EnvironmentOperation.ReadShellOutput(
-                sessionId = 1,
-                offset = 1024uL,
-                limit = 4096u,
-                registrationNonce = "nonce-a",
             ),
             EnvironmentOperation.CloseShellSession(
                 sessionId = 1,

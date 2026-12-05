@@ -56,18 +56,27 @@ import io.github.stream29.kodex.openai.SearchResponse
 import io.github.stream29.kodex.openai.client.contract.OpenAiClient
 import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
 import io.github.stream29.kodex.rpc.client.http.HttpAgentPreview
+import io.github.stream29.kodex.rpc.client.http.OAuthAttemptBusiness
 import io.github.stream29.kodex.rpc.client.http.httpAgentBusiness
+import io.github.stream29.kodex.rpc.client.http.httpGlobalBusiness
 import io.github.stream29.kodex.rpc.client.http.withBearerBusinessHttpClient
 import io.github.stream29.kodex.rpc.contract.http.AgentBusiness
 import io.github.stream29.kodex.rpc.contract.http.AgentBusinessRoutes
 import io.github.stream29.kodex.rpc.contract.http.BusinessHttpMethod
 import io.github.stream29.kodex.rpc.contract.http.BusinessPolicy
+import io.github.stream29.kodex.rpc.contract.http.GlobalBusiness
 import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
 import io.github.stream29.kodex.rpc.models.AgentWorkspaceRejection
 import io.github.stream29.kodex.rpc.models.AgentWorkspaceSnapshot
 import io.github.stream29.kodex.rpc.models.AgentWorkspaceUpdateResult
+import io.github.stream29.kodex.rpc.models.AttemptRef
+import io.github.stream29.kodex.rpc.models.EnvironmentTerminalStatus
+import io.github.stream29.kodex.rpc.models.EnvironmentTerminalWriteRequest
 import io.github.stream29.kodex.rpc.models.ImageGenToolArguments
 import io.github.stream29.kodex.rpc.models.Notification
+import io.github.stream29.kodex.rpc.models.OAuthAttemptStarted
+import io.github.stream29.kodex.rpc.models.OAuthAttemptState
+import io.github.stream29.kodex.rpc.models.OAuthTarget
 import io.github.stream29.kodex.rpc.models.SessionSpawnSource
 import io.github.stream29.kodex.rpc.models.SubagentSpawnRequest
 import io.github.stream29.kodex.rpc.models.SubagentSpawnResult
@@ -146,6 +155,14 @@ private object NoAgentPreview : HttpAgentPreview {
     override fun followText(agentId: AgentId, nonce: Long, textKey: TextKey, offset: UInt): Flow<String> = error("Not in FHP-05")
 }
 
+private object NoOAuthBusiness : OAuthAttemptBusiness {
+    override suspend fun startOAuthAttempt(target: OAuthTarget): OAuthAttemptStarted = error("Not in FHP-05")
+    override suspend fun getOAuthAttempt(ref: AttemptRef): OAuthAttemptState = error("Not in FHP-05")
+    override fun observeOAuthAttempt(ref: AttemptRef): Flow<OAuthAttemptState> = error("Not in FHP-05")
+    override suspend fun releasePendingOAuthAttempt(ref: AttemptRef) = error("Not in FHP-05")
+    override suspend fun cancelOAuthAttempt(ref: AttemptRef) = error("Not in FHP-05")
+}
+
 private class ControlledTurnStore(val actual: TurnStore) : TurnStore by actual {
     @Volatile var onSignal: suspend (AgentId, String?) -> Unit = { _, _ -> }
     @Volatile var onStart: (AgentId) -> Unit = {}
@@ -194,6 +211,10 @@ private class AgentHttpFixture(
         withBearerBusinessHttpClient(url, token, { config -> HttpClient(CIO) { config(this) } }) {
             block(httpAgentBusiness(it, NoAgentPreview))
         }
+    suspend fun <R> global(token: String = operator, block: suspend CoroutineScope.(GlobalBusiness) -> R): R =
+        withBearerBusinessHttpClient(url, token, { config -> HttpClient(CIO) { config(this) } }) {
+            block(httpGlobalBusiness(it, NoOAuthBusiness))
+        }
 }
 
 private suspend fun withRealAgentHttp(
@@ -205,7 +226,7 @@ private suspend fun withRealAgentHttp(
         val prefix = "fhp-05:${UUID.randomUUID()}"
         RedisTurnStore(client = f.redis, keyPrefix = prefix, wakeupStreamKey = "$prefix:wakeups").use { redisTurns ->
             val turns = ControlledTurnStore(redisTurns)
-            val cfg = CloudBackendServerConfig(host = "127.0.0.1", port = 0, insecureHttp = true)
+            val cfg = CloudBackendServerConfig(host = "127.0.0.1", port = 0, insecureHttp = true, turnKeyPrefix = prefix)
             val bridge = CloudEnvironmentRuntimeBridge(dispatcher = f.database.ioDispatcher, sharedRedis = f.redis)
             val registry = AgentCliCredentialRegistry()
             val oauth = CloudOAuthCallbackHub()
@@ -281,7 +302,10 @@ private suspend fun withRealAgentHttp(
                                     logBusinessObservation(it)
                                     observations.add(it)
                                 },
-                            ) { registerAgentDomains(CloudAgentWorkspaceService(services, bridge, f.database)) }
+                            ) {
+                                registerAgentDomains(CloudAgentWorkspaceService(services, bridge, f.database))
+                                registerEnvironmentTerminalDomains(hub, checkNotNull(hub.terminalStore))
+                            }
                         }
                     }
                     try {
@@ -325,7 +349,7 @@ private fun finalResponse(text: String): Flow<ResponsesStreamEvent> = flow {
 }
 
 val agentBusinessDomainTest by testSuite(compartment = { TestCompartment.RealTime }) {
-    test("31 canonical registrations deny unauthenticated, EnvironmentAgent and wrong Agent CLI; A12-A14 absent") {
+    test("28 canonical registrations deny unauthenticated, EnvironmentAgent and wrong Agent CLI; A12-A14 absent") {
         withRealAgentHttp { f ->
             val own = f.root()
             val peer = f.root()
@@ -341,13 +365,10 @@ val agentBusinessDomainTest by testSuite(compartment = { TestCompartment.RealTim
                 "A19" to """{"arguments":{"questions":[]}}""",
                 "A20" to """{"commands":{}}""",
                 "A21" to """{"arguments":{"prompt":"test"}}""",
-                "A29" to "{}",
-                "A30" to """{"chars":"x"}""",
-                "A31" to "{}",
             )
             HttpClient(CIO).use { client ->
                 for (route in AgentBusinessRoutes.all) {
-                    val path = route.pathTemplate.replace("{agentId}", peer.value.toString()).replace("{shellSessionId}", "1")
+                    val path = route.pathTemplate.replace("{agentId}", peer.value.toString())
                         .replace("{askId}", "1").replace("{nonce}", "1").replace("{textKey}", "AAAAAAAAAAAAAAAAAAAAAA")
                     suspend fun status(bearer: String?, body: String? = null) = client.request(f.url + path) {
                         method = if (route.method == BusinessHttpMethod.GET) HttpMethod.Get else HttpMethod.Post
@@ -370,7 +391,7 @@ val agentBusinessDomainTest by testSuite(compartment = { TestCompartment.RealTim
                     }
                 }
             }
-            assertEquals(33, ops.size)
+            assertEquals(28, ops.size)
             assertEquals(ops, f.observations.map { it.operation }.toSet())
             assertTrue(f.observations.none { it.stage == BusinessStage.Handler || it.stage == BusinessStage.Admission })
         }
@@ -586,70 +607,87 @@ val agentBusinessDomainTest by testSuite(compartment = { TestCompartment.RealTim
         }
     }
 
-    test("Shell uses real daemon registration, flush and EOF; preserves the old active-close read limitation") {
+    test("Shell uses real daemon registration, flush and EOF; retains buffer in Redis across disconnect") {
         withRealAgentHttp { f ->
             val id = f.root()
             val runtime = f.repo.openSessions.value.getValue(id).runtime
-            f.business(f.cli(id)) { a ->
+            f.global(f.cli(id)) { g ->
                 val exec = runtime.unifiedExecToolClient.execCommand(
                     ExecCommandArguments("cat", "Echo isolated input", yieldTimeMillis = 10),
                 )
                 val sid = assertNotNull(exec.sessionId)
-                val first = a.getShellSessionsFlow(id).first().getValue(sid)
+                val first = g.listEnvironmentTerminalsFlow(agentId = id).first { list ->
+                    list.any { it.agentSessionId == sid }
+                }.single { it.agentSessionId == sid }
                 assertNull(first.exitCode)
-                assertEquals(first, a.getShellSessions(id).getValue(sid))
-                rejected(SHELL_NOT_REGISTERED) { a.readShellSessionOutput(id, sid, expectedRegistrationNonce = "old") }
-                rejected(SHELL_NOT_REGISTERED, BusinessEffect.NotApplied) { a.closeShellSession(id, sid, "old") }
-                assertNull(a.getShellSessions(id).getValue(sid).exitCode)
-                a.writeShellSessionStdin(id, sid, "once\n", closeInput = true)
-                val completed = a.getShellSessionsFlow(id).first { it[sid]?.exitCode != null }.getValue(sid)
+                assertEquals("Echo isolated input", first.name)
+                assertEquals(first, g.listEnvironmentTerminals(agentId = id).single { it.ref == first.ref })
+                g.writeEnvironmentTerminal(first.ref, EnvironmentTerminalWriteRequest("once\n", closeInput = true, yieldTimeMs = 2_000L))
+                val completed = g.listEnvironmentTerminalsFlow(agentId = id).first { list ->
+                    list.firstOrNull { it.ref == first.ref }?.status == EnvironmentTerminalStatus.Exited
+                }.single { it.ref == first.ref }
                 assertEquals(first.registrationNonce, completed.registrationNonce)
-                val out = a.readShellSessionOutput(id, sid, expectedRegistrationNonce = first.registrationNonce)
+                val out = g.readEnvironmentTerminalOutput(first.ref)
                 assertEquals("once\n", out.head.decodeToString())
-                val again = a.readShellSessionOutput(id, sid, expectedRegistrationNonce = first.registrationNonce)
+                val again = g.readEnvironmentTerminalOutput(first.ref)
                 assertTrue(out.head.contentEquals(again.head))
                 assertEquals(out.nextOffset, again.nextOffset)
-                assertTrue(a.readShellSessionOutput(id, sid, offset = out.nextOffset, limit = 0u,
-                    expectedRegistrationNonce = first.registrationNonce).head.isEmpty())
-                rejected(SHELL_STDIN_CLOSED, BusinessEffect.NotApplied) { a.writeShellSessionStdin(id, sid, "late\n") }
-                a.closeShellSession(id, sid, first.registrationNonce)
-                assertEquals("once\n", a.readShellSessionOutput(id, sid, expectedRegistrationNonce = first.registrationNonce).head.decodeToString())
-                rejected(SHELL_NOT_REGISTERED, BusinessEffect.NotApplied) { a.writeShellSessionStdin(id, Int.MAX_VALUE, "absent") }
+                assertTrue(g.readEnvironmentTerminalOutput(first.ref, offset = out.nextOffset, limit = 0u).head.isEmpty())
+                rejected(SHELL_STDIN_CLOSED, BusinessEffect.NotApplied) {
+                    g.writeEnvironmentTerminal(first.ref, EnvironmentTerminalWriteRequest("late\n"))
+                }
+                g.killEnvironmentTerminal(first.ref)
+                assertEquals("once\n", g.readEnvironmentTerminalOutput(first.ref).head.decodeToString())
 
                 val second = assertNotNull(runtime.unifiedExecToolClient.execCommand(
                     ExecCommandArguments("cat", "Echo second isolated input", yieldTimeMillis = 10),
                 ).sessionId)
-                f.dropReply.set("/api/agents/${id.value}/shell-sessions/$second/stdin")
-                unconfirmed { a.writeShellSessionStdin(id, second, "flushed\u0004\n", closeInput = true) }
-                val secondDone = a.getShellSessionsFlow(id).first { it[second]?.exitCode != null }.getValue(second)
-                val bytes = a.readShellSessionOutput(id, second, expectedRegistrationNonce = secondDone.registrationNonce)
+                val secondSummary = g.listEnvironmentTerminalsFlow(agentId = id).first { list ->
+                    list.any { it.agentSessionId == second }
+                }.single { it.agentSessionId == second }
+                f.dropReply.set("/api/environments/terminals/${secondSummary.ref.value}/write")
+                unconfirmed {
+                    g.writeEnvironmentTerminal(secondSummary.ref, EnvironmentTerminalWriteRequest("flushed\u0004\n", closeInput = true))
+                }
+                g.listEnvironmentTerminalsFlow(agentId = id).first { list ->
+                    list.firstOrNull { it.ref == secondSummary.ref }?.status == EnvironmentTerminalStatus.Exited
+                }
+                val bytes = g.readEnvironmentTerminalOutput(secondSummary.ref)
                 assertEquals("flushed\u0004\n", bytes.head.decodeToString())
-                assertEquals(2, f.observations.count { it.operation == "A30" && it.stage == BusinessStage.Handler && it.outcome == BusinessOutcome.Ok })
+                assertEquals(2, f.observations.count { it.operation == "G68" && it.stage == BusinessStage.Handler && it.outcome == BusinessOutcome.Ok })
 
                 val third = assertNotNull(runtime.unifiedExecToolClient.execCommand(
                     ExecCommandArguments("printf 'retained\\n'; cat", "Keep final isolated output", yieldTimeMillis = 15),
                 ).sessionId)
-                val thirdRegistration = a.getShellSessions(id).getValue(third).registrationNonce
+                val thirdSummary = g.listEnvironmentTerminalsFlow(agentId = id).first { list ->
+                    list.any { it.agentSessionId == third }
+                }.single { it.agentSessionId == third }
                 withTimeout(5.seconds) {
-                    while (a.readShellSessionOutput(id, third, expectedRegistrationNonce = thirdRegistration).head.isEmpty()) delay(15)
+                    while (g.readEnvironmentTerminalOutput(thirdSummary.ref).head.isEmpty()) delay(15)
                 }
-                a.closeShellSession(id, third, thirdRegistration)
-                a.getShellSessionsFlow(id).first { it[third]?.exitCode != null }
-                assertEquals("retained\n", f.services.runtime.readShellSessionOutput(id, third, expectedRegistrationNonce = thirdRegistration).head.decodeToString())
-                assertEquals("retained\n", a.readShellSessionOutput(id, third, expectedRegistrationNonce = thirdRegistration).head.decodeToString())
-                rejected(SHELL_STDIN_CLOSED, BusinessEffect.NotApplied) { a.writeShellSessionStdin(id, third, "late\n") }
+                g.killEnvironmentTerminal(thirdSummary.ref)
+                g.listEnvironmentTerminalsFlow(agentId = id).first { list ->
+                    list.firstOrNull { it.ref == thirdSummary.ref }?.status == EnvironmentTerminalStatus.Exited
+                }
+                assertEquals("retained\n", g.readEnvironmentTerminalOutput(thirdSummary.ref).head.decodeToString())
+                rejected(SHELL_STDIN_CLOSED, BusinessEffect.NotApplied) {
+                    g.writeEnvironmentTerminal(thirdSummary.ref, EnvironmentTerminalWriteRequest("late\n"))
+                }
 
                 // Verify active close retains the buffer in Redis with natural TTL (never deleted on close)
                 // and remains readable via Operator even after the daemon disconnects.
                 f.daemon.shutdown("post-close-disconnect")
                 f.hub.environments.first { list -> list.none { it.environmentId == testEnvironment && it.status == EnvironmentStatus.Online } }
-                f.business { op ->
-                    assertEquals("retained\n", op.readShellSessionOutput(id, third, expectedRegistrationNonce = thirdRegistration).head.decodeToString())
+                f.global { op ->
+                    assertEquals("retained\n", op.readEnvironmentTerminalOutput(thirdSummary.ref).head.decodeToString())
                 }
                 f.fixture.redis.connectStrings().use { conn ->
-                    val keys = conn.async().keys("kodex:shell-buffer:${testEnvironment.value}:*:$thirdRegistration").awaitRedisCancellable()
-                    assertEquals(1, keys.size)
-                    assertTrue(conn.async().pttl(keys.single()).awaitRedisCancellable() > 0L)
+                    val idxKeys = conn.async().keys("*:idx:${testEnvironment.value}:*:${thirdSummary.sessionId}:${thirdSummary.registrationNonce}").awaitRedisCancellable()
+                    assertEquals(1, idxKeys.size)
+                    val ref = assertNotNull(conn.async().get(idxKeys.single()).awaitRedisCancellable())
+                    val prefix = idxKeys.single().substringBefore(":idx:")
+                    assertTrue(conn.async().pttl("$prefix:meta:$ref").awaitRedisCancellable() > 0L)
+                    assertTrue(conn.async().pttl("$prefix:buf:$ref").awaitRedisCancellable() > 0L)
                 }
             }
         }

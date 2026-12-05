@@ -10,6 +10,8 @@ import kotlinx.coroutines.channels.SendChannel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.sync.Mutex
@@ -59,6 +61,9 @@ private class MutableStdoutBufferImpl(
     private val flushes: Channel<CompletableDeferred<Unit>> = Channel(Channel.RENDEZVOUS)
     private val terminal: MutableStateFlow<Boolean> = MutableStateFlow(false)
     private val abortCause: MutableStateFlow<CancellationException?> = MutableStateFlow(null)
+    private val mutableTotalByteCount: MutableStateFlow<ULong> = MutableStateFlow(0uL)
+
+    override val totalByteCount: StateFlow<ULong> = mutableTotalByteCount.asStateFlow()
 
     private val writer: Job = scope.launch(start = CoroutineStart.UNDISPATCHED) {
         consumeInput()
@@ -104,9 +109,11 @@ private class MutableStdoutBufferImpl(
                 select {
                     input.onReceiveCatching { result ->
                         result.getOrNull()?.let { bytes ->
-                            stateMutex.withLock {
+                            val updatedTotal = stateMutex.withLock {
                                 retainedOutput.append(bytes)
+                                retainedOutput.currentTotalByteCount()
                             }
+                            mutableTotalByteCount.value = updatedTotal
                         }
                         !result.isClosed
                     }
@@ -154,6 +161,8 @@ private class RetainedStdoutBytes(
         val tailByteBudget = ((quotaByteCount.toLong() * headTailRetentionPercent) / 100L).toInt()
         tailRing = RingBytes(tailByteBudget)
     }
+
+    fun currentTotalByteCount(): ULong = totalByteCount
 
     fun append(bytes: ByteArray) {
         if (bytes.isEmpty()) return

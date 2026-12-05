@@ -149,6 +149,7 @@ class ClientAgentDaemonLifecycleTest {
 
             override suspend fun cancelCall(callId: ExecutionCallId) = Unit
             override suspend fun cleanupDisconnected() = Unit
+            override val terminalOutputPushes: Flow<EnvironmentControlFrame.TerminalOutputPush> = emptyFlow()
             override val terminalExitPushes: Flow<EnvironmentControlFrame.TerminalExitedPush> = emptyFlow()
             override fun close() = Unit
         }
@@ -230,6 +231,7 @@ class ClientAgentDaemonLifecycleTest {
 
             override suspend fun cancelCall(callId: ExecutionCallId) = Unit
             override suspend fun cleanupDisconnected() = Unit
+            override val terminalOutputPushes: Flow<EnvironmentControlFrame.TerminalOutputPush> = emptyFlow()
             override val terminalExitPushes: Flow<EnvironmentControlFrame.TerminalExitedPush> = emptyFlow()
             override fun close() = Unit
         }
@@ -483,22 +485,88 @@ class ClientAgentDaemonLifecycleTest {
                 assertEquals(nonce, push.registrationNonce)
                 assertEquals(0, push.exitCode)
                 assertTrue("GOT:hello-pty" in push.tailOutput)
+            } finally {
+                daemon.shutdown()
+            }
+        } finally {
+            server.close()
+            deleteRecursively(tempDir)
+        }
+    }
 
-                // Completed session remains readable within retention window via ReadShellOutput.
-                val readCall = ExecutionCallId("call-bg-read")
+    @Test
+    fun environmentTerminalWithoutAgentIdStreamsTerminalOutputPushAndTerminalExitedPush() = runBlocking {
+        val tempDir = createTempTestDirectory("kodex-agent-env-stream")
+        val envId = EnvironmentId("env-stream-01")
+        val server = MockBackendWsServer(heartbeatIntervalMillis = 500L)
+
+        try {
+            val baseUrl = server.start()
+            val daemon = ClientAgentDaemon(
+                ClientAgentConfig(
+                    backendUrl = baseUrl,
+                    token = "stream-token",
+                    environmentId = envId,
+                    displayName = "Stream Node",
+                    allowInsecureLoopback = true,
+                ),
+            )
+            daemon.start()
+            try {
+                server.awaitConnection(envId, ConnectionGeneration(1L))
+                val startCall = ExecutionCallId("call-env-stream-start")
                 server.dispatch(
                     environmentId = envId,
-                    callId = readCall,
-                    operation = EnvironmentOperation.ReadShellOutput(
-                        sessionId = sessionId,
-                        offset = 0uL,
-                        limit = 4096u,
-                        registrationNonce = nonce,
+                    callId = startCall,
+                    agentId = null,
+                    operation = EnvironmentOperation.ExecCommand(
+                        command = "printf 'before\\n'; sleep 0.25; printf 'stream-chunk\\n'; read line && printf 'done:%s\\n' \"\$line\"",
+                        workingDirectory = tempDir.toString(),
+                        tty = false,
+                        yieldTimeMillis = 100L,
                     ),
                 )
-                val readResult = assertIs<EnvironmentCallOutcome.Succeeded>(server.awaitResult(readCall).outcome)
-                val readShell = assertIs<EnvironmentOperationResult.ShellOutput>(readResult.result)
-                assertTrue("GOT:hello-pty" in readShell.output)
+
+                val startResult = assertIs<EnvironmentCallOutcome.Succeeded>(server.awaitResult(startCall).outcome)
+                val startedShell = assertIs<EnvironmentOperationResult.ShellOutput>(startResult.result)
+                assertTrue(startedShell.running)
+                val sessionId = assertNotNull(startedShell.sessionId)
+                val nonce = assertNotNull(startedShell.registrationNonce)
+
+                val streamedText = buildString {
+                    var chunk = server.awaitTerminalOutputPush(envId)
+                    assertEquals(sessionId, chunk.sessionId)
+                    assertEquals(nonce, chunk.registrationNonce)
+                    append(kotlin.io.encoding.Base64.decode(chunk.dataBase64).decodeToString())
+                    while ("stream-chunk" !in this) {
+                        chunk = server.awaitTerminalOutputPush(envId)
+                        append(kotlin.io.encoding.Base64.decode(chunk.dataBase64).decodeToString())
+                    }
+                }
+                assertTrue("stream-chunk" in streamedText)
+
+                val writeCall = ExecutionCallId("call-env-stream-write")
+                server.dispatch(
+                    environmentId = envId,
+                    callId = writeCall,
+                    agentId = null,
+                    operation = EnvironmentOperation.WriteStdin(
+                        sessionId = sessionId,
+                        registrationNonce = nonce,
+                        chars = "ok\n",
+                        yieldTimeMillis = 3_000L,
+                    ),
+                )
+                val writeResult = assertIs<EnvironmentCallOutcome.Succeeded>(server.awaitResult(writeCall).outcome)
+                val writeShell = assertIs<EnvironmentOperationResult.ShellOutput>(writeResult.result)
+                assertEquals(0, writeShell.exitCode)
+                assertFalse(writeShell.running)
+
+                val exited = server.awaitTerminalExitedPush(envId)
+                assertEquals(null, exited.agentId)
+                assertEquals(sessionId, exited.sessionId)
+                assertEquals(nonce, exited.registrationNonce)
+                assertEquals(0, exited.exitCode)
             } finally {
                 daemon.shutdown()
             }

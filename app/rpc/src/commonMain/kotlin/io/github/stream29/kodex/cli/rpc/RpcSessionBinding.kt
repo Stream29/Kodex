@@ -29,11 +29,14 @@ import io.github.stream29.kodex.rpc.models.AgentStateValue
 import io.github.stream29.kodex.rpc.models.AgentWorkspaceRejection
 import io.github.stream29.kodex.rpc.models.AgentWorkspaceSnapshot
 import io.github.stream29.kodex.rpc.models.AgentWorkspaceUpdateResult
-import io.github.stream29.kodex.rpc.models.ShellSessionState
+import io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef
+import io.github.stream29.kodex.rpc.models.EnvironmentTerminalStatus
+import io.github.stream29.kodex.rpc.models.EnvironmentTerminalSummary
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 import io.github.stream29.kodex.utils.rpcexception.CacheNonceMismatch
 import io.github.stream29.kodex.utils.rpcexception.SessionNotActive
 import io.github.stream29.kodex.utils.rpcexception.SessionNotFound
+import io.github.stream29.kodex.utils.rpcexception.ShellSessionNotRegistered
 import io.github.stream29.kodex.utils.rpcexception.AgentNotActive
 import io.github.stream29.kodex.utils.rpcexception.AgentNotFound
 import io.github.stream29.kodex.utils.shellclient.StdoutSlice
@@ -46,6 +49,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onCompletion
 import kotlinx.coroutines.launch
 import kotlin.time.Instant
@@ -57,8 +61,8 @@ internal interface SessionBindingActions {
     suspend fun forcedCompact(): Int
     suspend fun clearPending(): Int
     suspend fun submitAskUserAnswer(askId: AskId, response: RequestUserInputResponse)
-    suspend fun readShellSessionOutput(id: Int, offset: ULong, limit: UInt, registrationNonce: String): StdoutSlice
-    suspend fun closeShellSession(id: Int, registrationNonce: String)
+    suspend fun readEnvironmentTerminalOutput(ref: EnvironmentTerminalRef, offset: ULong, limit: UInt): StdoutSlice
+    suspend fun killEnvironmentTerminal(ref: EnvironmentTerminalRef)
     suspend fun revertHistory(untilExclusive: Int, selectedCacheNonce: Long)
     suspend fun forkHistory(untilExclusive: Int, selectedCacheNonce: Long): AgentId
     val supportsWorkspaceApi: Boolean get() = false
@@ -76,7 +80,7 @@ public actual class RpcSessionBinding private constructor(
     public actual val state: StateFlow<AgentStateValue>,
     public actual val displayState: StateFlow<KodexAgentStateValue>,
     public actual val running: StateFlow<Boolean>,
-    public actual val shellSessions: StateFlow<Map<Int, ShellSessionState>>,
+    public actual val environmentTerminals: StateFlow<Map<Int, EnvironmentTerminalSummary>>,
     public actual val settings: SuspendMutableStateFlow<KodexAgentSettings>,
     public actual val pendingSteer: StateFlow<List<AgentCommit.Steerable>>,
     internal val pendingAskUser: StateFlow<AskUserEntry?>,
@@ -100,10 +104,10 @@ public actual class RpcSessionBinding private constructor(
     public actual suspend fun clearPending(): Int = command { actions.clearPending() }
     public actual suspend fun submitAskUserAnswer(askId: AskId, response: RequestUserInputResponse): Unit =
         command { actions.submitAskUserAnswer(askId, response) }
-    public actual suspend fun readShellSessionOutput(id: Int, offset: ULong, limit: UInt, registrationNonce: String): StdoutSlice =
-        command { actions.readShellSessionOutput(id, offset, limit, registrationNonce) }
-    public actual suspend fun closeShellSession(id: Int, registrationNonce: String): Unit =
-        command { actions.closeShellSession(id, registrationNonce) }
+    public actual suspend fun readEnvironmentTerminalOutput(ref: EnvironmentTerminalRef, offset: ULong, limit: UInt): StdoutSlice =
+        command { actions.readEnvironmentTerminalOutput(ref, offset, limit) }
+    public actual suspend fun killEnvironmentTerminal(ref: EnvironmentTerminalRef): Unit =
+        command { actions.killEnvironmentTerminal(ref) }
     public actual suspend fun revertHistory(untilExclusive: Int, selectedCacheNonce: Long): Unit =
         command { actions.revertHistory(untilExclusive, selectedCacheNonce) }
     public actual suspend fun forkHistory(untilExclusive: Int, selectedCacheNonce: Long): AgentId =
@@ -149,6 +153,10 @@ public actual class RpcSessionBinding private constructor(
             val tokenCount = scope.visibleValue(storage) { position ->
                 if (position >= 0) storage.getLlmRequestMetaAtOrNull(position) else null
             }
+            val terminals = scope.rpcStateIn(
+                { global.listEnvironmentTerminals(agentId = agentId).toAgentTerminalMap() },
+                { global.listEnvironmentTerminalsFlow(agentId = agentId).map { it.toAgentTerminalMap() } },
+            )
             val actions = object : SessionBindingActions {
                 override suspend fun submit(content: List<ContentItem>) = httpBinding.submit(content)
                 override suspend fun resume() = httpBinding.resume()
@@ -157,10 +165,10 @@ public actual class RpcSessionBinding private constructor(
                 override suspend fun clearPending() = httpBinding.clearPending()
                 override suspend fun submitAskUserAnswer(askId: AskId, response: RequestUserInputResponse) =
                     httpBinding.submitAskUserAnswer(askId, response)
-                override suspend fun readShellSessionOutput(id: Int, offset: ULong, limit: UInt, registrationNonce: String) =
-                    httpBinding.readShellSessionOutput(id, offset, limit, registrationNonce)
-                override suspend fun closeShellSession(id: Int, registrationNonce: String) =
-                    httpBinding.closeShellSession(id, registrationNonce)
+                override suspend fun readEnvironmentTerminalOutput(ref: EnvironmentTerminalRef, offset: ULong, limit: UInt) =
+                    global.readEnvironmentTerminalOutput(ref, offset, limit)
+                override suspend fun killEnvironmentTerminal(ref: EnvironmentTerminalRef) =
+                    global.killEnvironmentTerminal(ref)
                 override suspend fun revertHistory(untilExclusive: Int, selectedCacheNonce: Long) =
                     httpBinding.revertHistory(untilExclusive, selectedCacheNonce)
                 override suspend fun forkHistory(untilExclusive: Int, selectedCacheNonce: Long) =
@@ -174,7 +182,7 @@ public actual class RpcSessionBinding private constructor(
             }
             return RpcSessionBinding(
                 agentId, storage, latest, preview.state, preview.displayState,
-                httpBinding.running, httpBinding.shellSessions,
+                httpBinding.running, terminals,
                 settings.asSuspendMutableStateFlow { expect, update ->
                     runSessionCommand(owner, invalidate) { httpBinding.compareAndSetSettings(expect, update) }
                 },
@@ -201,9 +209,7 @@ public actual class RpcSessionBinding private constructor(
             val running = scope.rpcStateIn(
                 { runtime.getRunningTurn(agentId) }, { runtime.getRunningTurnFlow(agentId).requiredState() },
             )
-            val shell = scope.rpcStateIn(
-                { runtime.getShellSessions(agentId) }, { runtime.getShellSessionsFlow(agentId).requiredState() },
-            )
+            val terminals = MutableStateFlow<Map<Int, EnvironmentTerminalSummary>>(emptyMap()).asStateFlow()
             val pending = scope.rpcStateIn(
                 { runtime.getPendingSteer(agentId) }, { runtime.getPendingSteerFlow(agentId).requiredState() },
             )
@@ -228,17 +234,17 @@ public actual class RpcSessionBinding private constructor(
                 override suspend fun clearPending() = services.runtime.clearPending(agentId)
                 override suspend fun submitAskUserAnswer(askId: AskId, response: RequestUserInputResponse) =
                     services.runtime.submitAskUserAnswer(agentId, askId, response)
-                override suspend fun readShellSessionOutput(id: Int, offset: ULong, limit: UInt, registrationNonce: String) =
-                    services.runtime.readShellSessionOutput(agentId, id, offset, limit, registrationNonce)
-                override suspend fun closeShellSession(id: Int, registrationNonce: String) =
-                    services.runtime.closeShellSession(agentId, id, registrationNonce)
+                override suspend fun readEnvironmentTerminalOutput(ref: EnvironmentTerminalRef, offset: ULong, limit: UInt): StdoutSlice =
+                    throw ShellSessionNotRegistered()
+                override suspend fun killEnvironmentTerminal(ref: EnvironmentTerminalRef) =
+                    throw ShellSessionNotRegistered()
                 override suspend fun revertHistory(untilExclusive: Int, selectedCacheNonce: Long) =
                     services.runtime.revertHistory(agentId, untilExclusive, selectedCacheNonce)
                 override suspend fun forkHistory(untilExclusive: Int, selectedCacheNonce: Long) =
                     services.global.forkAgentHistory(agentId, untilExclusive, selectedCacheNonce)
             }
             return RpcSessionBinding(
-                agentId, storage, latest, state, scope.projectOutput(agentId, runtime, state), running, shell,
+                agentId, storage, latest, state, scope.projectOutput(agentId, runtime, state), running, terminals,
                 settings.asSuspendMutableStateFlow { expect, update ->
                     runSessionCommand(owner, invalidate) { runtime.compareAndSetSettings(agentId, expect, update) }
                 },
@@ -249,6 +255,10 @@ public actual class RpcSessionBinding private constructor(
         }
     }
 }
+
+private fun List<EnvironmentTerminalSummary>.toAgentTerminalMap(): Map<Int, EnvironmentTerminalSummary> =
+    filter { it.status != EnvironmentTerminalStatus.Disconnected }
+        .associateBy { it.agentSessionId ?: it.sessionId }
 
 private suspend fun <R> runSessionCommand(
     owner: Job,

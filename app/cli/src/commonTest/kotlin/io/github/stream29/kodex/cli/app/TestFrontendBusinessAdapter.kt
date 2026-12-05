@@ -49,7 +49,6 @@ import io.github.stream29.kodex.utils.rpcexception.CacheNonceMismatch
 import io.github.stream29.kodex.utils.rpcexception.SessionHasRunningSubagents
 import io.github.stream29.kodex.utils.rpcexception.SessionNotActive
 import io.github.stream29.kodex.utils.rpcexception.SessionNotFound
-import io.github.stream29.kodex.utils.rpcexception.ShellSessionNotRegistered
 import io.github.stream29.kodex.utils.rpcexception.SubagentCompletionNoticeFailed
 import io.github.stream29.kodex.utils.shellclient.StdoutSlice
 import kotlinx.coroutines.flow.Flow
@@ -149,6 +148,24 @@ private fun GlobalRpc.asGlobalBusiness(): GlobalBusiness {
         override suspend fun forkAgentHistory(agentId: AgentId, untilExclusive: Int, expectedCacheNonce: Long): AgentId =
             mapLegacy { rpc.forkAgentHistory(agentId, untilExclusive, expectedCacheNonce) }
         override suspend fun deleteSession(rootAgentId: AgentId): Boolean = mapLegacy { rpc.deleteSession(rootAgentId) }
+        override suspend fun spawnEnvironmentTerminal(request: EnvironmentTerminalSpawnRequest): EnvironmentTerminalOutputResult =
+            error("Environment terminals are not supported by legacy RpcServices test adapter.")
+        override suspend fun listEnvironmentTerminals(environmentName: String?, agentId: AgentId?): List<EnvironmentTerminalSummary> =
+            error("Environment terminals are not supported by legacy RpcServices test adapter.")
+        override fun listEnvironmentTerminalsFlow(environmentName: String?, agentId: AgentId?): Flow<List<EnvironmentTerminalSummary>> =
+            error("Environment terminals are not supported by legacy RpcServices test adapter.")
+        override suspend fun getEnvironmentTerminalDetails(ref: EnvironmentTerminalRef): EnvironmentTerminalSummary =
+            error("Environment terminals are not supported by legacy RpcServices test adapter.")
+        override suspend fun readEnvironmentTerminalOutput(ref: EnvironmentTerminalRef, offset: ULong, limit: UInt): StdoutSlice =
+            error("Environment terminals are not supported by legacy RpcServices test adapter.")
+        override fun followEnvironmentTerminalOutput(ref: EnvironmentTerminalRef, offset: ULong): Flow<EnvironmentTerminalFollowChunk> =
+            error("Environment terminals are not supported by legacy RpcServices test adapter.")
+        override suspend fun writeEnvironmentTerminal(ref: EnvironmentTerminalRef, request: EnvironmentTerminalWriteRequest): EnvironmentTerminalOutputResult =
+            error("Environment terminals are not supported by legacy RpcServices test adapter.")
+        override fun awaitEnvironmentTerminals(request: EnvironmentTerminalAwaitRequest): Flow<EnvironmentTerminalAwaitState> =
+            error("Environment terminals are not supported by legacy RpcServices test adapter.")
+        override suspend fun killEnvironmentTerminal(ref: EnvironmentTerminalRef): Unit =
+            error("Environment terminals are not supported by legacy RpcServices test adapter.")
     }
 }
 
@@ -212,19 +229,6 @@ private fun AgentRuntimeRpc.asAgentBusiness(): AgentBusiness {
         override suspend fun clearPending(agentId: AgentId): Int = mapLegacy { rpc.clearPending(agentId) }
         override suspend fun revertHistory(agentId: AgentId, untilExclusive: Int, expectedCacheNonce: Long): Unit =
             mapLegacy { rpc.revertHistory(agentId, untilExclusive, expectedCacheNonce) }
-        override suspend fun getShellSessions(agentId: AgentId): Map<Int, ShellSessionState> = mapLegacy { rpc.getShellSessions(agentId) }
-        override fun getShellSessionsFlow(agentId: AgentId): Flow<Map<Int, ShellSessionState>> = rpc.getShellSessionsFlow(agentId).mapLegacyFlow()
-        override suspend fun readShellSessionOutput(
-            agentId: AgentId,
-            shellSessionId: Int,
-            offset: ULong,
-            limit: UInt,
-            expectedRegistrationNonce: String?,
-        ): StdoutSlice = mapLegacy { rpc.readShellSessionOutput(agentId, shellSessionId, offset, limit, expectedRegistrationNonce) }
-        override suspend fun writeShellSessionStdin(agentId: AgentId, shellSessionId: Int, chars: String, closeInput: Boolean): Unit =
-            mapLegacy { rpc.writeShellSessionStdin(agentId, shellSessionId, chars, closeInput) }
-        override suspend fun closeShellSession(agentId: AgentId, shellSessionId: Int, expectedRegistrationNonce: String?): Unit =
-            mapLegacy { rpc.closeShellSession(agentId, shellSessionId, expectedRegistrationNonce) }
         override suspend fun getRunningTurn(agentId: AgentId): Boolean = mapLegacy { rpc.getRunningTurn(agentId) }
         override fun getRunningTurnFlow(agentId: AgentId): Flow<Boolean> = rpc.getRunningTurnFlow(agentId).mapLegacyFlow()
         override suspend fun cancelRunningTurn(agentId: AgentId): Unit = mapLegacy { rpc.cancelRunningTurn(agentId) }
@@ -248,7 +252,6 @@ private fun Throwable.toTestBusinessCallExceptionOrSelf(): Throwable {
         is SessionHasRunningSubagents -> BusinessErrorCode.SESSION_HAS_RUNNING_SUBAGENTS to BusinessEffect.NotApplied
         is AskAnswerRejected -> (if (alreadyAnswered) BusinessErrorCode.ASK_ALREADY_ANSWERED else BusinessErrorCode.ASK_NOT_FOUND) to BusinessEffect.NotApplied
         is CacheNonceMismatch -> BusinessErrorCode.CACHE_NONCE_MISMATCH to BusinessEffect.NotApplied
-        is ShellSessionNotRegistered -> BusinessErrorCode.SHELL_NOT_REGISTERED to BusinessEffect.NotApplied
         is SubagentCompletionNoticeFailed -> BusinessErrorCode.SUBAGENT_NOTICE_FAILED to BusinessEffect.Partial
         is BackendLocalCredentialRequired -> BusinessErrorCode.SQL_REQUIRES_OPERATOR_BEARER to BusinessEffect.NotApplied
         else -> return this

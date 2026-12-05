@@ -108,9 +108,20 @@ public suspend fun <R> withCloudBackendServer(
         backendUrlProvider = { resolvedBackendUrl },
         agentCliRegistry = effectiveRegistry,
     )
+    val environmentTerminalStore = (sharedRedis ?: environmentBridge?.terminalRedis)?.let {
+        EnvironmentTerminalStore(
+            sharedClient = it,
+            keyPrefix = "${config.turnKeyPrefix.trimEnd(':')}:env-terminal",
+            clock = activeHub.clock,
+        )
+    }
     val passkeyAuth = CloudPasskeyAuth(adminStore, CloudPasskeyStore(database), tokenStore, activeHub.backendInstanceId)
     val deviceAuth = CloudDeviceAuth()
     environmentBridge?.attachHub(activeHub)
+    environmentTerminalStore?.let {
+        activeHub.attachTerminalStore(it)
+        environmentBridge?.attachTerminalStore(it)
+    }
 
     val activeWakeupWorkerRef = AtomicReference<TurnWakeupWorker?>(null)
     val effectiveCheckTurnWakeupWorkerReady: suspend () -> Boolean = checkTurnWakeupWorkerReady ?: {
@@ -236,6 +247,7 @@ public suspend fun <R> withCloudBackendServer(
                 registerGlobalDomains(services.global)
                 registerAgentDomains(CloudAgentWorkspaceService(services, environmentBridge, database))
                 registerOAuthDomains(services, oauthAttemptStore)
+                environmentTerminalStore?.let { registerEnvironmentTerminalDomains(activeHub, it) }
                 activeTextStore?.let { registerActiveTextDomains(services, it) }
             }
 
@@ -298,6 +310,9 @@ public suspend fun <R> withCloudBackendServer(
                 businessSubscriptions.reverifyActive()
             }
         }
+        environmentTerminalStore?.let {
+            startEnvironmentTerminalLeaseReaper(backgroundScope, activeHub, it, activeHub.clock)
+        }
         // Start bounded periodic PG re-verification for active persistent environment connections (§1.5.3).
         backgroundScope.launch(CoroutineName("cloud-auth-reverify")) {
             while (isActive) {
@@ -353,6 +368,8 @@ public suspend fun <R> withCloudBackendServer(
                         turnWorkerScope?.cancelAndJoin()
                     } finally {
                         runCatching { notificationHookDispatcher.closeAndJoin() }
+                        environmentBridge?.attachTerminalStore(null)
+                        activeHub.attachTerminalStore(null)
                         environmentBridge?.detachHub(activeHub)
                         activeHub.closeAll()
                     }
@@ -363,6 +380,7 @@ public suspend fun <R> withCloudBackendServer(
                         detachEnvTokenListener()
                         runCatching { oauthAttemptStore.close() }
                         runCatching { activeTextStore?.close() }
+                        runCatching { environmentTerminalStore?.close() }
                     }
                 }
             }

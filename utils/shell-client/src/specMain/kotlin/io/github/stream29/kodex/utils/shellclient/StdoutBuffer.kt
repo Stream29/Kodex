@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.utils.shellclient
 
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.io.Buffer
 import kotlinx.io.readByteArray
 import kotlinx.serialization.Serializable
@@ -20,6 +21,9 @@ public const val StdoutBufferHeadTailRetentionPercent: Int = 10
  * buffered bytes.
  */
 public interface StdoutBuffer {
+    /** Monotonic total number of source bytes appended to this stream so far. */
+    public val totalByteCount: StateFlow<ULong>
+
     /**
      * Non-destructively reads at most [limit] retained source bytes starting at logical stream byte
      * [offset] from one coherent buffer snapshot, without waiting for future output or consuming bytes.

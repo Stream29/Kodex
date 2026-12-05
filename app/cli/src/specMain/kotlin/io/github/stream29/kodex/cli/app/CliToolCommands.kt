@@ -8,6 +8,7 @@ import com.github.ajalt.clikt.core.UsageError
 import com.github.ajalt.clikt.parameters.arguments.argument
 import com.github.ajalt.clikt.parameters.arguments.check
 import com.github.ajalt.clikt.parameters.arguments.convert
+import com.github.ajalt.clikt.parameters.arguments.multiple
 import com.github.ajalt.clikt.parameters.arguments.optional
 import com.github.ajalt.clikt.parameters.groups.MutuallyExclusiveOptions
 import com.github.ajalt.clikt.parameters.groups.default
@@ -31,6 +32,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.mcp.contract.McpCatalogTool
 import io.github.stream29.kodex.openai.SearchCommands
 import io.github.stream29.kodex.openai.SearchQuery
+import io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import kotlin.time.Instant
 import kotlinx.schema.json.ObjectPropertyDefinition
@@ -72,38 +74,74 @@ private fun <T : Any> ParameterHolder.jsonPayloadOptions(
         .switch("--stdin" to CliPayloadInput.Stdin),
 ).single()
 
+private fun KodexToolLeafCommand.terminalRefArgument(help: String = "Opaque environment terminal reference.") =
+    argument("terminal-id", help = help).convert { raw ->
+        runCatching { EnvironmentTerminalRef(raw) }
+            .getOrElse { fail("Invalid terminal-id '$raw': expected 128-bit base64url reference.") }
+    }
+
 public class TerminalCommand : KodexGroupCommand(
     "terminal",
-    "Inspect, write to, or terminate Agent background shell sessions.",
+    "Spawn, inspect, follow, await, write to, or terminate environment shell sessions.",
+    TerminalSpawnCommand(),
     TerminalListCommand(),
+    TerminalDetailsCommand(),
     TerminalReadCommand(),
     TerminalWriteCommand(),
+    TerminalAwaitCommand(),
     TerminalKillCommand(),
     isToolGroup = true,
 )
 
-public class TerminalListCommand : KodexAgentToolCommand(
-    "list",
-    "List background shell sessions for the target Agent.",
-)
-
-public class TerminalReadCommand : KodexAgentToolCommand(
-    "read",
-    "Non-destructively read buffered output from a shell session.",
+public class TerminalSpawnCommand : KodexToolLeafCommand(
+    "spawn",
+    "Execute a shell command on an environment and keep long-running commands alive as a tracked terminal.",
 ) {
-    public val sessionId: Int by argument("session-id", help = "Shell session ID.").int()
-    public val offset: ULong by option("--offset", metavar = "BYTES", help = "Zero-based byte offset.").ulong().default(0uL)
-    public val limit: UInt by option("--limit", metavar = "BYTES", help = "Maximum bytes to return.").uint().default(UInt.MAX_VALUE)
+    public val environmentName: String? by option("--env", "-e", metavar = "ENV", help = "Target environment name or ID (optional when bound to an Agent or only one environment is online).")
+    public val cwd: String by option("--cwd", metavar = "DIR", help = "Working directory on the target environment (defaults to '~').").default("~")
+    public val yieldTimeMs: Long by option("--yield-ms", metavar = "MS", help = "Milliseconds to wait for initial output before returning (default 10000).").long().default(10_000L).check("yield-ms must be non-negative.") { it >= 0L }
+    public val maxOutputTokens: UInt? by option("--max-output-tokens", metavar = "TOKENS", help = "Optional output token cap for initial yield response.").uint()
+    public val shell: String? by option("--shell", metavar = "SHELL", help = "Optional shell executable override on the target environment.")
+    public val noTty: Boolean by option("--no-tty", help = "Disable PTY allocation and run with piped stdio.").flag()
+    public val noLogin: Boolean by option("--no-login", help = "Disable login shell initialization.").flag()
+    public val ttlSeconds: Long? by option("--ttl", metavar = "SECONDS", help = "Optional maximum runtime lease in seconds before automatic termination.").long().check("ttl must be positive.") { it > 0L }
+    public val command: String by argument("command", help = "Shell command string to execute.")
 }
 
-public class TerminalWriteCommand : KodexAgentToolCommand(
-    "write",
-    "Write UTF-8 text or stdin bytes to a running shell session.",
+public class TerminalListCommand : KodexToolLeafCommand(
+    "list",
+    "List active and recently retained environment terminals.",
 ) {
-    public val sessionId: Int by argument("session-id", help = "Running shell session ID.").int()
+    public val environmentName: String? by option("--env", "-e", metavar = "ENV", help = "Filter environment terminals by environment name or ID.")
+}
+
+public class TerminalDetailsCommand : KodexToolLeafCommand(
+    "details",
+    "Inspect metadata and lifecycle state for one environment terminal.",
+) {
+    public val ref: EnvironmentTerminalRef by terminalRefArgument()
+}
+
+public class TerminalReadCommand : KodexToolLeafCommand(
+    "read",
+    "Non-destructively read or follow buffered output from an environment terminal.",
+) {
+    public val ref: EnvironmentTerminalRef by terminalRefArgument()
+    public val offset: ULong by option("--offset", metavar = "BYTES", help = "Zero-based byte offset.").ulong().default(0uL)
+    public val limit: UInt by option("--limit", metavar = "BYTES", help = "Maximum bytes to return.").uint().default(UInt.MAX_VALUE)
+    public val follow: Boolean by option("--follow", "-f", help = "Stream incremental UTF-8 chunks via SSE until the terminal exits or disconnects.").flag()
+}
+
+public class TerminalWriteCommand : KodexToolLeafCommand(
+    "write",
+    "Write UTF-8 text or stdin bytes to a running environment terminal.",
+) {
+    public val ref: EnvironmentTerminalRef by terminalRefArgument()
     public val chars: String? by argument("chars", help = "UTF-8 text to write (omit with --stdin or --eof).").optional()
     public val useStdin: Boolean by option("--stdin", help = "Read input bytes from standard input.").flag()
     public val closeInput: Boolean by option("--eof", help = "Close process stdin after writing.").flag()
+    public val yieldTimeMs: Long by option("--yield-ms", metavar = "MS", help = "Milliseconds to wait for post-write output (default 250).").long().default(250L).check("yield-ms must be non-negative.") { it >= 0L }
+    public val maxOutputTokens: UInt? by option("--max-output-tokens", metavar = "TOKENS", help = "Optional output token cap for write response.").uint()
 
     override fun validate() {
         if (chars != null && useStdin) throw UsageError("Cannot combine positional chars with --stdin.", paramName = "--stdin")
@@ -111,11 +149,19 @@ public class TerminalWriteCommand : KodexAgentToolCommand(
     }
 }
 
-public class TerminalKillCommand : KodexAgentToolCommand(
-    "kill",
-    "Request termination of a background shell session.",
+public class TerminalAwaitCommand : KodexToolLeafCommand(
+    "await",
+    "Wait via SSE until one or more environment terminals exit or disconnect.",
 ) {
-    public val sessionId: Int by argument("session-id", help = "Shell session ID to terminate.").int()
+    public val refs: List<EnvironmentTerminalRef> by terminalRefArgument("One or more opaque environment terminal references.").multiple(required = true)
+    public val timeoutMs: Long by option("--timeout-ms", metavar = "MS", help = "Maximum milliseconds to wait before returning timed_out state (default 300000).").long().default(300_000L).check("timeout-ms must be between 0 and 900000.") { it in 0L..900_000L }
+}
+
+public class TerminalKillCommand : KodexToolLeafCommand(
+    "kill",
+    "Request termination of a background environment terminal.",
+) {
+    public val ref: EnvironmentTerminalRef by terminalRefArgument()
 }
 
 public class AskCommand : KodexGroupCommand(

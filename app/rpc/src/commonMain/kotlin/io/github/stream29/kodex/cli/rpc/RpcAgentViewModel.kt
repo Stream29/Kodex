@@ -35,13 +35,17 @@ import io.github.stream29.kodex.rpc.models.AgentStateValue
 import io.github.stream29.kodex.rpc.models.AgentWorkspaceRejection
 import io.github.stream29.kodex.rpc.models.AgentWorkspaceSnapshot
 import io.github.stream29.kodex.rpc.models.AgentWorkspaceUpdateResult
-import io.github.stream29.kodex.rpc.models.ShellSessionState
+import io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef
+import io.github.stream29.kodex.rpc.models.EnvironmentTerminalStatus
+import io.github.stream29.kodex.rpc.models.EnvironmentTerminalSummary
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 import io.github.stream29.kodex.tool.unifiedexec.ExecCommandArguments
 import io.github.stream29.kodex.utils.rpcexception.AgentRunFailureReported
 import io.github.stream29.kodex.utils.rpcexception.CacheNonceMismatch
 import io.github.stream29.kodex.utils.rpcexception.ShellSessionNotRegistered
+import io.github.stream29.kodex.utils.shellclient.Shell
 import io.github.stream29.kodex.utils.shellclient.StdoutSlice
+import io.github.stream29.kodex.utils.shellclient.shellTypeOrNull
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
@@ -169,18 +173,20 @@ internal class RpcAgentViewModel(
             history.close()
             historyIndex.close(); requestUserInput.close()
         }
-        updateShells(binding.shellSessions.value)
+        updateShells(binding.environmentTerminals.value)
         local.launch {
-            binding.shellSessions.collect(::updateShells)
+            binding.environmentTerminals.collect(::updateShells)
         }
     }
 
-    private fun updateShells(snapshot: Map<Int, ShellSessionState>) {
+    private fun updateShells(snapshot: Map<Int, EnvironmentTerminalSummary>) {
         val previous = mutableShells.value
-        mutableShells.value = snapshot.mapValues { (id, state) ->
-            val handle = (previous[id] as? ShellView)?.takeIf { it.registrationNonce == state.registrationNonce }
-                ?: ShellView(id, state.arguments, state.registrationNonce, state.exitCode)
-            handle.observedExit.value = state.exitCode
+        mutableShells.value = snapshot.mapValues { (id, summary) ->
+            val exitCodeValue = if (summary.status == EnvironmentTerminalStatus.Exited) (summary.exitCode ?: 0) else null
+            val handle = (previous[id] as? ShellView)
+                ?.takeIf { it.registrationNonce == summary.registrationNonce && it.ref == summary.ref }
+                ?: ShellView(id, summary.toExecCommandArguments(), summary.ref, summary.registrationNonce, exitCodeValue)
+            handle.observedExit.value = exitCodeValue
             handle
         }
     }
@@ -350,6 +356,7 @@ internal class RpcAgentViewModel(
     private inner class ShellView(
         override val sessionId: Int,
         override val arguments: ExecCommandArguments,
+        val ref: EnvironmentTerminalRef,
         val registrationNonce: String,
         initialExitCode: Int?,
     ) : AgentShellSession {
@@ -358,7 +365,9 @@ internal class RpcAgentViewModel(
         override val completed: StateFlow<Boolean> = exitCode.projectState { it != null }
 
         private fun isRegistered(): Boolean = mutableShells.value[sessionId] === this &&
-            binding.shellSessions.value[sessionId]?.registrationNonce == registrationNonce
+            binding.environmentTerminals.value[sessionId]?.let {
+                it.registrationNonce == registrationNonce && it.ref == ref
+            } == true
 
         private suspend fun requireRegistered() {
             currentCoroutineContext().ensureActive()
@@ -369,7 +378,16 @@ internal class RpcAgentViewModel(
 
         override suspend fun readOutput(offset: ULong, limit: UInt): StdoutSlice {
             requireRegistered()
-            val slice = binding.readShellSessionOutput(sessionId, offset, limit, registrationNonce)
+            val slice = try {
+                binding.readEnvironmentTerminalOutput(ref, offset, limit)
+            } catch (failure: BusinessCallException) {
+                val code = (failure.failure as? BusinessCallFailure.Reported)?.error?.code
+                if (code == io.github.stream29.kodex.backend.http.BusinessErrorCode.SHELL_NOT_REGISTERED) {
+                    throw ShellSessionNotRegistered()
+                } else {
+                    throw failure
+                }
+            }
             requireRegistered()
             return slice
         }
@@ -377,16 +395,36 @@ internal class RpcAgentViewModel(
         override fun close() {
             if (!isRegistered() || exitCode.value != null) return
             operate {
-                if (isRegistered() && binding.shellSessions.value[sessionId]?.exitCode == null) {
+                if (isRegistered() && binding.environmentTerminals.value[sessionId]?.status == EnvironmentTerminalStatus.Running) {
                     try {
-                        binding.closeShellSession(sessionId, registrationNonce)
+                        binding.killEnvironmentTerminal(ref)
                     } catch (_: ShellSessionNotRegistered) {
                         // A menu action raced with removal; never terminate the replacement.
+                    } catch (failure: BusinessCallException) {
+                        val code = (failure.failure as? BusinessCallFailure.Reported)?.error?.code
+                        if (code != io.github.stream29.kodex.backend.http.BusinessErrorCode.SHELL_NOT_REGISTERED) throw failure
                     }
                 }
             }
         }
     }
+}
+
+private fun EnvironmentTerminalSummary.toExecCommandArguments(): ExecCommandArguments {
+    val cleanName = buildString {
+        for (ch in name.ifBlank { command }) {
+            if (ch in '\u0000'..'\u001f' || ch in '\u007f'..'\u009f' || ch == '\u2028' || ch == '\u2029') append(' ')
+            else append(ch)
+        }
+    }.trim().ifBlank { "Terminal" }
+    val parsedShell = shell?.let { raw -> raw.shellTypeOrNull()?.let { Shell(it, Path(raw)) } }
+    return ExecCommandArguments(
+        command = command,
+        name = cleanName,
+        workdir = cwd,
+        shell = parsedShell,
+        yieldTimeMillis = 0L,
+    )
 }
 
 private fun AgentWorkspaceRejection.toUserMessage(targetLabel: String): String = when (this) {

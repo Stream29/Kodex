@@ -80,14 +80,4 @@ private class HttpAgentBusinessAdapter(
     override suspend fun clearPending(agentId: AgentId) = client.unary(A.clearPending, P.Agent(agentId), Unit)
     override suspend fun getRunningTurn(agentId: AgentId) = client.unary(A.getRunningTurn, P.Agent(agentId), Unit)
     override fun getRunningTurnFlow(agentId: AgentId) = client.snapshots(A.getRunningTurnFlow, P.Agent(agentId), Unit)
-
-    override suspend fun getShellSessions(agentId: AgentId) = client.unary(A.getShellSessions, P.Agent(agentId), Unit)
-    override fun getShellSessionsFlow(agentId: AgentId) = client.snapshots(A.getShellSessionsFlow, P.Agent(agentId), Unit)
-    override suspend fun readShellSessionOutput(
-        agentId: AgentId, shellSessionId: Int, offset: ULong, limit: UInt, expectedRegistrationNonce: String?,
-    ) = client.unary(A.readShellSessionOutput, P.Shell(agentId, shellSessionId), B.ReadShell(offset, limit, expectedRegistrationNonce))
-    override suspend fun writeShellSessionStdin(agentId: AgentId, shellSessionId: Int, chars: String, closeInput: Boolean) =
-        client.unary(A.writeShellSessionStdin, P.Shell(agentId, shellSessionId), B.WriteShell(chars, closeInput))
-    override suspend fun closeShellSession(agentId: AgentId, shellSessionId: Int, expectedRegistrationNonce: String?) =
-        client.unary(A.closeShellSession, P.Shell(agentId, shellSessionId), B.CloseShell(expectedRegistrationNonce))
 }

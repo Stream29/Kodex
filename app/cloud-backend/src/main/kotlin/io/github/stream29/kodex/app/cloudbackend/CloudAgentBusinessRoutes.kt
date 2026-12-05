@@ -17,18 +17,15 @@ import io.github.stream29.kodex.rpc.server.AgentImageInputUnsupported
 import io.github.stream29.kodex.rpc.server.AgentPendingClearPartiallyCommitted
 import io.github.stream29.kodex.rpc.server.AgentProviderFailed
 import io.github.stream29.kodex.rpc.server.AgentProviderUnavailable
-import io.github.stream29.kodex.rpc.server.AgentStdinSessionMissing
 import io.github.stream29.kodex.rpc.server.AgentTurnBusy
 import io.github.stream29.kodex.rpc.server.AgentWorkingDirectoryInvalid
 import io.github.stream29.kodex.rpc.server.RpcAuthorizationDeniedException
-import io.github.stream29.kodex.tool.unifiedexec.ShellStdinClosed
 import io.github.stream29.kodex.utils.rpcexception.AgentCompleted
 import io.github.stream29.kodex.utils.rpcexception.AgentNotActive
 import io.github.stream29.kodex.utils.rpcexception.AgentNotFound
 import io.github.stream29.kodex.utils.rpcexception.AgentRunFailureReported
 import io.github.stream29.kodex.utils.rpcexception.AskAnswerRejected
 import io.github.stream29.kodex.utils.rpcexception.CacheNonceMismatch
-import io.github.stream29.kodex.utils.rpcexception.ShellSessionNotRegistered
 import io.github.stream29.kodex.utils.rpcexception.SubagentCompletionNoticeFailed
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
@@ -75,18 +72,6 @@ internal fun CloudBusinessRoutes.registerAgentDomains(
     agentUnary(A.clearPending) { p, _ -> legacy.agent.clearPending(p.agentId) }
     agentUnary(A.getRunningTurn) { p, _ -> legacy.agent.getRunningTurn(p.agentId) }
     agentStream(A.getRunningTurnFlow) { p, _ -> legacy.agent.getRunningTurnFlow(p.agentId) }
-
-    agentUnary(A.getShellSessions) { p, _ -> legacy.agent.getShellSessions(p.agentId) }
-    agentStream(A.getShellSessionsFlow) { p, _ -> legacy.agent.getShellSessionsFlow(p.agentId) }
-    agentUnary(A.readShellSessionOutput) { p, b ->
-        legacy.agent.readShellSessionOutput(p.agentId, p.shellSessionId, b.offset, b.limit, b.expectedRegistrationNonce)
-    }
-    agentUnary(A.writeShellSessionStdin) { p, b ->
-        legacy.agent.writeShellSessionStdin(p.agentId, p.shellSessionId, b.chars, b.closeInput)
-    }
-    agentUnary(A.closeShellSession) { p, b ->
-        legacy.agent.closeShellSession(p.agentId, p.shellSessionId, b.expectedRegistrationNonce)
-    }
 
     agentUnary(A.getWorkspace) { p, _ ->
         requireNotNull(workspaceService) { "Workspace service is not configured." }.getWorkspace(p.agentId)
@@ -142,8 +127,6 @@ internal fun Throwable.toAgentBusinessFailure(allowed: Set<BusinessErrorCode>): 
         is AgentWorkingDirectoryInvalid -> INVALID_ENVIRONMENT_OR_DIRECTORY to BusinessEffect.NotApplied
         is AgentHistoryBoundaryInvalid -> INVALID_HISTORY_BOUNDARY to BusinessEffect.NotApplied
         is AgentTurnBusy, is ConcurrentAgentRuntimeResumeException -> TURN_BUSY to BusinessEffect.NotApplied
-        is ShellSessionNotRegistered, is AgentStdinSessionMissing -> SHELL_NOT_REGISTERED to BusinessEffect.NotApplied
-        is ShellStdinClosed -> SHELL_STDIN_CLOSED to BusinessEffect.NotApplied
         is AgentImageInputUnsupported -> UNSUPPORTED_IMAGE_INPUT to BusinessEffect.NotApplied
         is AgentProviderUnavailable -> PROVIDER_UNAVAILABLE to null
         is OpenAiAuthenticationUnavailable -> PROVIDER_UNAVAILABLE to BusinessEffect.NotApplied

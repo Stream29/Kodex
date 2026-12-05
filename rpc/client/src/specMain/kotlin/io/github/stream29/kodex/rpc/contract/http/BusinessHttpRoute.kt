@@ -18,7 +18,7 @@ public enum class BusinessHttpResponse(public val status: Int, public val event:
 
 /** Admission is separate from transport credentials and the domain's object/lifecycle validation. */
 public enum class BusinessPolicy {
-    OperatorOnly, OperatorBearerSqlOnly, AgentCliAllowedReadOnly, AgentCliAllowedMcp, AgentCliAllowedEnvironmentConnect, AgentCliOwnAgentScoped,
+    OperatorOnly, OperatorBearerSqlOnly, AgentCliAllowedReadOnly, AgentCliAllowedMcp, AgentCliAllowedEnvironmentConnect, AgentCliAllowedEnvironmentTerminal, AgentCliOwnAgentScoped,
 }
 
 /** Identities *after* authentication (including same-origin/CSRF checks for Cookie requests). */
@@ -36,9 +36,9 @@ public expect fun BusinessPolicy.authorizationFor(caller: BusinessCaller): Busin
 
 /** Business object used by the existing owner, independent of the caller's ACL. */
 public enum class BusinessScope {
-    Global, Access, Directory, Settings, Account, OAuthTarget, OAuthAttempt, Environment, SessionBinding,
+    Global, Access, Directory, Settings, Account, OAuthTarget, OAuthAttempt, Environment, EnvironmentTerminal, SessionBinding,
     SessionGroup, SessionRoot, SpawnSource, PersistentAgent, ActiveAgent, AgentInvocation, HistoryWindow,
-    CurrentTurn, ActiveOutput, RegisteredShell, Ask, McpServer, McpTool, ScheduleRecord,
+    CurrentTurn, ActiveOutput, Ask, McpServer, McpTool, ScheduleRecord,
 }
 
 /** Target evidence required for a *live* bound Agent CLI, never supplied by an Operator Cookie. */
@@ -57,8 +57,6 @@ public enum class BusinessAgentCliScope {
 public enum class BusinessRecovery {
     /** Same object/binding, one automatic retry on transient failure with jitter. */
     RetrySameQuery,
-    /** A29: only on same active binding and with exact registration nonce. */
-    RetryBoundShellRead,
     ExplicitReadOnly,
     /** A read-only reconciliation can inform UI, but must not stand in for replay of a command. */
     NeverReplay,
@@ -96,7 +94,7 @@ public enum class BusinessBudget(
 }
 
 public enum class BusinessFamily { Global, Agent }
-public enum class BusinessToken { AgentId, AskId, Int, Long, UInt, Boolean, Opaque128 }
+public enum class BusinessToken { AgentId, AskId, Int, Long, UInt, ULong, Boolean, Opaque128 }
 
 public data class BusinessUrlField(public val name: String, public val token: BusinessToken)
 

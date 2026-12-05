@@ -24,7 +24,6 @@ import io.github.stream29.kodex.rpc.models.OutputPart
 import io.github.stream29.kodex.rpc.models.OutputPresentation
 import io.github.stream29.kodex.rpc.models.OutputSlot
 import io.github.stream29.kodex.rpc.models.OutputToolKind
-import io.github.stream29.kodex.rpc.models.ShellSessionState
 import io.github.stream29.kodex.rpc.models.TextKey
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -276,7 +275,6 @@ class HttpOutputTest {
             A.getLatestIndex -> 1
             A.getRunningTurn -> false
             A.getPendingSteer -> emptyList<Nothing>()
-            A.getShellSessions -> emptyMap<Int, ShellSessionState>()
             A.getState -> stateFlow.value
             else -> error("Unexpected unary ${route.id}")
         } as R
@@ -290,7 +288,6 @@ class HttpOutputTest {
                 A.getLatestIndexFlow -> 1
                 A.getRunningTurnFlow -> false
                 A.getPendingSteerFlow -> emptyList<Nothing>()
-                A.getShellSessionsFlow -> emptyMap<Int, ShellSessionState>()
                 else -> error("Unexpected snapshots ${route.id}")
             } as R)
             awaitCancellation()

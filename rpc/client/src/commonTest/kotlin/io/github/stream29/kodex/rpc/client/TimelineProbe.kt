@@ -18,12 +18,10 @@ import io.github.stream29.kodex.rpc.inmemory.withInMemoryRpc
 import io.github.stream29.kodex.rpc.models.AgentStateValue
 import io.github.stream29.kodex.rpc.models.GeneratedImagePayload
 import io.github.stream29.kodex.rpc.models.ImageGenToolArguments
-import io.github.stream29.kodex.rpc.models.ShellSessionState
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 import io.github.stream29.kodex.utils.rpcexception.CacheNonceMismatch
 import io.github.stream29.kodex.utils.rpcexception.SessionNotActive
-import io.github.stream29.kodex.utils.shellclient.StdoutSlice
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -79,25 +77,6 @@ internal abstract class StubAgentRuntimeRpc : AgentRuntimeRpc {
         untilExclusive: Int,
         expectedCacheNonce: Long,
     ) = throw UnsupportedOperationException()
-    override suspend fun getShellSessions(agentId: AgentId): Map<Int, ShellSessionState> =
-        throw UnsupportedOperationException()
-    override fun getShellSessionsFlow(agentId: AgentId): Flow<Map<Int, ShellSessionState>> =
-        throw UnsupportedOperationException()
-    override suspend fun readShellSessionOutput(
-        agentId: AgentId,
-        shellSessionId: Int,
-        offset: ULong,
-        limit: UInt,
-        expectedRegistrationNonce: String?,
-    ): StdoutSlice = throw UnsupportedOperationException()
-    override suspend fun writeShellSessionStdin(
-        agentId: AgentId,
-        shellSessionId: Int,
-        chars: String,
-        closeInput: Boolean,
-    ) = throw UnsupportedOperationException()
-    override suspend fun closeShellSession(agentId: AgentId, shellSessionId: Int, expectedRegistrationNonce: String?) =
-        throw UnsupportedOperationException()
     override suspend fun getRunningTurn(agentId: AgentId): Boolean = throw UnsupportedOperationException()
     override fun getRunningTurnFlow(agentId: AgentId): Flow<Boolean> = throw UnsupportedOperationException()
     override suspend fun cancelRunningTurn(agentId: AgentId) = throw UnsupportedOperationException()

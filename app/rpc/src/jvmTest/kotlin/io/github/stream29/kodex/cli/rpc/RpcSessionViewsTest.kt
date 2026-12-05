@@ -20,12 +20,29 @@ import io.github.stream29.kodex.openai.client.contract.OpenAiLoginClient
 import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
 import io.github.stream29.kodex.openai.client.test.withFixtureResponseReadTiming
 import io.github.stream29.kodex.rpc.client.RestoringRpcClient
+import io.github.stream29.kodex.rpc.client.http.BusinessHttpClient
+import io.github.stream29.kodex.rpc.client.http.HttpAgentPreview
+import io.github.stream29.kodex.rpc.client.http.OAuthAttemptBusiness
+import io.github.stream29.kodex.rpc.client.http.httpAgentBusiness
+import io.github.stream29.kodex.rpc.client.http.httpGlobalBusiness
 import io.github.stream29.kodex.rpc.client.update
 import io.github.stream29.kodex.rpc.contract.AgentRuntimeRpc
+import io.github.stream29.kodex.rpc.contract.http.AgentBusinessRoutes as A
+import io.github.stream29.kodex.rpc.contract.http.BusinessHttpRoute
+import io.github.stream29.kodex.rpc.contract.http.BusinessParameters
+import io.github.stream29.kodex.rpc.contract.http.GlobalBusinessRoutes as G
 import io.github.stream29.kodex.rpc.inmemory.withInMemoryRpc
 import io.github.stream29.kodex.rpc.local.BackendConnectionLost
+import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
 import io.github.stream29.kodex.rpc.models.AgentStateValue
-import io.github.stream29.kodex.rpc.models.ShellSessionState
+import io.github.stream29.kodex.rpc.models.AttemptRef
+import io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef
+import io.github.stream29.kodex.rpc.models.EnvironmentTerminalStatus
+import io.github.stream29.kodex.rpc.models.EnvironmentTerminalSummary
+import io.github.stream29.kodex.rpc.models.OAuthAttemptStarted
+import io.github.stream29.kodex.rpc.models.OAuthAttemptState
+import io.github.stream29.kodex.rpc.models.OAuthTarget
+import io.github.stream29.kodex.rpc.models.TextKey
 import io.github.stream29.kodex.app.test.withInMemoryBackendServices
 import io.github.stream29.kodex.rpc.server.defaultBackendSettings
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
@@ -877,98 +894,104 @@ val rpcSessionViewsTest by testSuite(compartment = { TestCompartment.RealTime })
     }
 
     test("shell completion is a projection and completed entries remain until the registry removes them") {
-        val arguments = ExecCommandArguments("not executed", name = "Inspect terminal fixture", yieldTimeMillis = 10_000)
-        val snapshot = MutableStateFlow(mapOf(9 to ShellSessionState(arguments, "first")))
+        val ts = kotlin.time.Instant.fromEpochMilliseconds(1_700_000_000_000L)
+        val firstRef = EnvironmentTerminalRef("AAAAAAAAAAAAAAAAAAAAAA")
+        val initial = EnvironmentTerminalSummary(
+            ref = firstRef, environmentId = "env-1", environmentName = "local", agentId = AgentId(1),
+            sessionId = 9, agentSessionId = 9, registrationNonce = "first",
+            name = "Inspect terminal fixture", command = "not executed", cwd = "/work",
+            status = EnvironmentTerminalStatus.Running, createdAt = ts, updatedAt = ts,
+        )
+        val snapshot = MutableStateFlow(listOf(initial))
         val closed = CompletableDeferred<Unit>()
-        frontend(decorate = { delegate ->
-            object : RpcClient by delegate {
-                @Suppress("UNCHECKED_CAST")
-                override suspend fun <T> call(call: RpcCall): T = when (call.callableName) {
-                    "getShellSessions" -> snapshot.value as T
-                    "closeShellSession" -> {
-                        assertEquals("first", call.parameters.last())
-                        closed.complete(Unit)
-                        Unit as T
-                    }
-                    else -> delegate.call(call)
-                }
-                @Suppress("UNCHECKED_CAST")
-                override fun <T> callServerStreaming(call: RpcCall): Flow<T> =
-                    if (call.callableName == "getShellSessionsFlow") snapshot as Flow<T>
-                    else delegate.callServerStreaming(call)
+        coroutineScope {
+            val views = openHttpTerminalTestViews(
+                scope = this,
+                terminals = snapshot,
+                onKill = { ref ->
+                    assertEquals(firstRef, ref)
+                    closed.complete(Unit)
+                },
+            )
+            try {
+                val view = views.open(AgentId(1))
+                val registry = requireNotNull(view.rootAgent.value).shellSessions
+                val shell = registry.activeSessions.value.getValue(9)
+                shell.close()
+                closed.await()
+                assertFalse(shell.completed.value)
+                snapshot.value = listOf(initial.copy(status = EnvironmentTerminalStatus.Exited, exitCode = 7))
+                shell.completed.first { it }
+                assertEquals(7, shell.exitCode.value)
+                assertSame(shell, registry.activeSessions.value[9])
+                snapshot.value = emptyList()
+                registry.activeSessions.first { it.isEmpty() }
+                views.release(view)
+            } finally {
+                views.close()
             }
-        }) {
-            val view = views.open(services.global.createSession(home.toString()))
-            val registry = requireNotNull(view.rootAgent.value).shellSessions
-            val shell = registry.activeSessions.value.getValue(9)
-            shell.close()
-            closed.await()
-            assertFalse(shell.completed.value)
-            snapshot.value = mapOf(9 to ShellSessionState(arguments, "first", 7))
-            shell.completed.first { it }
-            assertEquals(7, shell.exitCode.value)
-            assertSame(shell, registry.activeSessions.value[9])
-            snapshot.value = emptyMap()
-            registry.activeSessions.first { it.isEmpty() }
-            views.release(view)
         }
     }
 
     test("a read from a replaced registration is discarded and cancellation stays in the read scope") {
-        val arguments = ExecCommandArguments("identical command", name = "Inspect identical registrations", yieldTimeMillis = 10_000)
-        val snapshot = MutableStateFlow(mapOf(9 to ShellSessionState(arguments, "first")))
+        val ts = kotlin.time.Instant.fromEpochMilliseconds(1_700_000_000_000L)
+        val firstRef = EnvironmentTerminalRef("AAAAAAAAAAAAAAAAAAAAAA")
+        val secondRef = EnvironmentTerminalRef("AQAAAAAAAAAAAAAAAAAAAA")
+        val firstSummary = EnvironmentTerminalSummary(
+            ref = firstRef, environmentId = "env-1", environmentName = "local", agentId = AgentId(1),
+            sessionId = 9, agentSessionId = 9, registrationNonce = "first",
+            name = "Inspect identical registrations", command = "identical command", cwd = "/work",
+            status = EnvironmentTerminalStatus.Running, createdAt = ts, updatedAt = ts,
+        )
+        val snapshot = MutableStateFlow(listOf(firstSummary))
         val started = CompletableDeferred<Unit>()
         val resume = CompletableDeferred<Unit>()
         val secondStarted = CompletableDeferred<Unit>()
         val secondReleased = CompletableDeferred<Unit>()
         var closeCalls = 0
-        frontend(decorate = { delegate ->
-            object : RpcClient by delegate {
-                @Suppress("UNCHECKED_CAST")
-                override suspend fun <T> call(call: RpcCall): T = when (call.callableName) {
-                    "getShellSessions" -> snapshot.value as T
-                    "readShellSessionOutput" -> {
-                        when (call.parameters.last()) {
-                            "first" -> { started.complete(Unit); resume.await() }
-                            "second" -> {
-                                secondStarted.complete(Unit)
-                                try { awaitCancellation() } finally { secondReleased.complete(Unit) }
-                            }
-                            else -> error("Read did not pass a captured registration")
+        coroutineScope {
+            val views = openHttpTerminalTestViews(
+                scope = this,
+                terminals = snapshot,
+                onRead = { ref ->
+                    when (ref) {
+                        firstRef -> { started.complete(Unit); resume.await() }
+                        secondRef -> {
+                            secondStarted.complete(Unit)
+                            try { awaitCancellation() } finally { secondReleased.complete(Unit) }
                         }
-                        StdoutSlice(byteArrayOf(65), byteArrayOf(), 0uL, 0uL, 1uL, 1uL) as T
+                        else -> error("Read did not pass a captured ref")
                     }
-                    "closeShellSession" -> { closeCalls++; Unit as T }
-                    else -> delegate.call(call)
-                }
-                @Suppress("UNCHECKED_CAST")
-                override fun <T> callServerStreaming(call: RpcCall): Flow<T> =
-                    if (call.callableName == "getShellSessionsFlow") snapshot as Flow<T>
-                    else delegate.callServerStreaming(call)
-            }
-        }) {
-            val view = views.open(services.global.createSession(home.toString()))
-            val registry = requireNotNull(view.rootAgent.value).shellSessions
-            val old = registry.activeSessions.value.getValue(9)
-            coroutineScope {
-                val read = async {
+                    StdoutSlice(byteArrayOf(65), byteArrayOf(), 0uL, 0uL, 1uL, 1uL)
+                },
+                onKill = { closeCalls++ },
+            )
+            try {
+                val view = views.open(AgentId(1))
+                val registry = requireNotNull(view.rootAgent.value).shellSessions
+                val old = registry.activeSessions.value.getValue(9)
+                coroutineScope {
+                    val read = async {
+                        assertFailsWith<ShellSessionNotRegistered> { old.readOutput(0uL, 8u) }
+                    }
+                    started.await()
+                    snapshot.value = listOf(firstSummary.copy(ref = secondRef, registrationNonce = "second"))
+                    val replacement = registry.activeSessions.first { it[9] !== old }.getValue(9)
+                    assertFalse(replacement.completed.value)
+                    old.close()
+                    resume.complete(Unit)
+                    read.await()
                     assertFailsWith<ShellSessionNotRegistered> { old.readOutput(0uL, 8u) }
+                    val next = launch { replacement.readOutput(0uL, 8u) }
+                    secondStarted.await()
+                    next.cancelAndJoin()
+                    secondReleased.await()
+                    assertEquals(0, closeCalls)
                 }
-                started.await()
-                snapshot.value = mapOf(9 to ShellSessionState(arguments, "second"))
-                val replacement = registry.activeSessions.first { it[9] !== old }.getValue(9)
-                assertFalse(replacement.completed.value)
-                old.close()
-                resume.complete(Unit)
-                read.await()
-                assertFailsWith<ShellSessionNotRegistered> { old.readOutput(0uL, 8u) }
-                val next = launch { replacement.readOutput(0uL, 8u) }
-                secondStarted.await()
-                next.cancelAndJoin()
-                secondReleased.await()
-                assertEquals(0, closeCalls)
+                views.release(view)
+            } finally {
+                views.close()
             }
-            views.release(view)
         }
     }
 
@@ -1142,4 +1165,86 @@ internal suspend fun FlowCollector<ResponsesStreamEvent>.answer() {
         content = listOf(ContentItem.OutputText("answer")),
     )))
     emit(ResponsesStreamEvent.Completed(Response(id = "response", endTurn = true)))
+}
+
+private fun openHttpTerminalTestViews(
+    scope: CoroutineScope,
+    terminals: StateFlow<List<EnvironmentTerminalSummary>>,
+    onRead: suspend (EnvironmentTerminalRef) -> StdoutSlice = { error("Unused read") },
+    onKill: suspend (EnvironmentTerminalRef) -> Unit = {},
+): RpcSessionViews {
+    val state = MutableStateFlow(AgentStateSnapshot.Empty)
+    val initCommit = io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit(
+        index = 0,
+        commit = io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings(
+            model = OpenAiModelId("m"),
+            cwd = "/work",
+        ),
+    )
+    val http = object : BusinessHttpClient {
+        @Suppress("UNCHECKED_CAST")
+        override suspend fun <P, B, R> unary(
+            route: BusinessHttpRoute<P, B, R>, parameters: P, body: B, mayRetry: () -> Boolean,
+        ): R = when (route) {
+            A.keepAgentAlive, G.unarchiveSession -> Unit
+            A.getCacheNonce -> 1L
+            A.getLatestIndex -> 0
+            A.countCommitsIn -> {
+                val query = body as io.github.stream29.kodex.rpc.contract.http.BusinessRequests.HistoryCount
+                if (initCommit.commit.commitType in query.types && 0 in query.fromInclusive..query.toInclusive) 1 else 0
+            }
+            A.getFirstCommitsIn, A.getLastCommitsIn -> {
+                val page = body as io.github.stream29.kodex.rpc.contract.http.BusinessRequests.HistoryPage
+                if (initCommit.commit.commitType in page.types && 0 in page.fromInclusive..page.toInclusive) {
+                    listOf(initCommit)
+                } else {
+                    emptyList()
+                }
+            }
+            A.getRunningTurn -> false
+            A.getPendingSteer -> emptyList<Nothing>()
+            A.getWorkspace -> io.github.stream29.kodex.rpc.models.AgentWorkspaceSnapshot("env-1", "/work")
+            G.getSessionEnvironmentId -> "env-1"
+            G.isRootAgent -> true
+            G.listEnvironmentTerminals -> terminals.value
+            G.readEnvironmentTerminalOutput -> onRead((parameters as BusinessParameters.Terminal).ref)
+            G.killEnvironmentTerminal -> onKill((parameters as BusinessParameters.Terminal).ref)
+            else -> error("Unexpected unary ${route.id}")
+        } as R
+
+        @Suppress("UNCHECKED_CAST")
+        override fun <P, B, R> snapshots(
+            route: BusinessHttpRoute<P, B, R>, parameters: P, body: B,
+        ): Flow<R> = when (route) {
+            G.listEnvironmentTerminalsFlow -> terminals
+            A.getCacheNonceFlow -> flow<Any?> { emit(1L); awaitCancellation() }
+            A.getLatestIndexFlow -> flow<Any?> { emit(0); awaitCancellation() }
+            A.getRunningTurnFlow -> flow<Any?> { emit(false); awaitCancellation() }
+            A.getPendingSteerFlow -> flow<Any?> { emit(emptyList<Nothing>()); awaitCancellation() }
+            else -> flow<Any?> { awaitCancellation() }
+        } as Flow<R>
+
+        override fun oauthAttemptStates(ref: AttemptRef): Flow<OAuthAttemptState> = emptyFlow()
+        override suspend fun followText(start: BusinessParameters.Output, isCurrent: () -> Boolean, apply: (UInt, String) -> Unit) = Unit
+    }
+    val preview = object : HttpAgentPreview {
+        override suspend fun getState(agentId: AgentId) = state.value
+        override fun getStateFlow(agentId: AgentId) = flow { emit(state.value); awaitCancellation() }
+        override fun followText(agentId: AgentId, nonce: Long, textKey: TextKey, offset: UInt): Flow<String> = emptyFlow()
+    }
+    val oauth = object : OAuthAttemptBusiness {
+        override suspend fun startOAuthAttempt(target: OAuthTarget): OAuthAttemptStarted = error("Unused")
+        override suspend fun getOAuthAttempt(ref: AttemptRef): OAuthAttemptState = error("Unused")
+        override fun observeOAuthAttempt(ref: AttemptRef): Flow<OAuthAttemptState> = emptyFlow()
+        override suspend fun releasePendingOAuthAttempt(ref: AttemptRef) = Unit
+        override suspend fun cancelOAuthAttempt(ref: AttemptRef) = Unit
+    }
+    return openHttpSessionViews(
+        scope,
+        httpGlobalBusiness(http, oauth),
+        httpAgentBusiness(http, preview),
+        MutableStateFlow(emptyList()),
+        { throw it },
+        MutableStateFlow(emptyList()),
+    )
 }

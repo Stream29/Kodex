@@ -120,6 +120,31 @@ public interface GlobalBusiness {
     public suspend fun forkAgent(agentId: AgentId): AgentId
     public suspend fun forkAgentHistory(agentId: AgentId, untilExclusive: Int, expectedCacheNonce: Long): AgentId
     public suspend fun deleteSession(rootAgentId: AgentId): Boolean
+    public suspend fun spawnEnvironmentTerminal(request: EnvironmentTerminalSpawnRequest): EnvironmentTerminalOutputResult
+    public suspend fun listEnvironmentTerminals(
+        environmentName: String? = null,
+        agentId: AgentId? = null,
+    ): List<EnvironmentTerminalSummary>
+    public fun listEnvironmentTerminalsFlow(
+        environmentName: String? = null,
+        agentId: AgentId? = null,
+    ): Flow<List<EnvironmentTerminalSummary>>
+    public suspend fun getEnvironmentTerminalDetails(ref: EnvironmentTerminalRef): EnvironmentTerminalSummary
+    public suspend fun readEnvironmentTerminalOutput(
+        ref: EnvironmentTerminalRef,
+        offset: ULong = 0uL,
+        limit: UInt = UInt.MAX_VALUE,
+    ): StdoutSlice
+    public fun followEnvironmentTerminalOutput(
+        ref: EnvironmentTerminalRef,
+        offset: ULong = 0uL,
+    ): Flow<EnvironmentTerminalFollowChunk>
+    public suspend fun writeEnvironmentTerminal(
+        ref: EnvironmentTerminalRef,
+        request: EnvironmentTerminalWriteRequest,
+    ): EnvironmentTerminalOutputResult
+    public fun awaitEnvironmentTerminals(request: EnvironmentTerminalAwaitRequest): Flow<EnvironmentTerminalAwaitState>
+    public suspend fun killEnvironmentTerminal(ref: EnvironmentTerminalRef)
 }
 
 /**
@@ -170,14 +195,6 @@ public interface AgentBusiness {
     public suspend fun forcedCompact(agentId: AgentId): Int
     public suspend fun clearPending(agentId: AgentId): Int
     public suspend fun revertHistory(agentId: AgentId, untilExclusive: Int, expectedCacheNonce: Long)
-    public suspend fun getShellSessions(agentId: AgentId): Map<Int, ShellSessionState>
-    public fun getShellSessionsFlow(agentId: AgentId): Flow<Map<Int, ShellSessionState>>
-    public suspend fun readShellSessionOutput(
-        agentId: AgentId, shellSessionId: Int, offset: ULong = 0uL, limit: UInt = UInt.MAX_VALUE,
-        expectedRegistrationNonce: String? = null,
-    ): StdoutSlice
-    public suspend fun writeShellSessionStdin(agentId: AgentId, shellSessionId: Int, chars: String, closeInput: Boolean = false)
-    public suspend fun closeShellSession(agentId: AgentId, shellSessionId: Int, expectedRegistrationNonce: String? = null)
     public suspend fun getRunningTurn(agentId: AgentId): Boolean
     public fun getRunningTurnFlow(agentId: AgentId): Flow<Boolean>
     /** Requests cancellation of the current turn; does not wait for the slot to clear. */

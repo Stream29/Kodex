@@ -372,6 +372,41 @@ private suspend fun CoroutineScope.processIncomingAgentFrames(
                 }
             }
 
+            is EnvironmentControlFrame.TerminalOutputPush -> {
+                val valid = synchronized(hub.stateLock) {
+                    !receivingSession.closed &&
+                        hub.liveSessions[receivingSession.environmentId] === receivingSession &&
+                        controlFrame.generation == receivingSession.generation
+                }
+                if (!valid) {
+                    wsSessionLogger.warn {
+                        "Dropping stale TerminalOutputPush from '${receivingSession.environmentId}' " +
+                            "frameGen=${controlFrame.generation} activeGen=${receivingSession.generation}"
+                    }
+                    continue
+                }
+                val bytes = runCatching {
+                    if (controlFrame.dataBase64.isEmpty()) {
+                        byteArrayOf()
+                    } else {
+                        java.util.Base64.getDecoder().decode(controlFrame.dataBase64)
+                    }
+                }.getOrElse { failure ->
+                    wsSessionLogger.warn(failure) {
+                        "Dropping invalid base64 TerminalOutputPush from '${receivingSession.environmentId}' session=${controlFrame.sessionId}"
+                    }
+                    continue
+                }
+                hub.terminalStore?.recordOutputPush(
+                    environmentId = receivingSession.environmentId,
+                    generation = controlFrame.generation,
+                    sessionId = controlFrame.sessionId,
+                    registrationNonce = controlFrame.registrationNonce,
+                    offset = controlFrame.offset,
+                    bytes = bytes,
+                )
+            }
+
             is EnvironmentControlFrame.TerminalExitedPush -> {
                 val (valid, matchedTerminal, exitedBgTokenId) = synchronized(hub.stateLock) {
                     if (receivingSession.closed ||
@@ -398,6 +433,13 @@ private suspend fun CoroutineScope.processIncomingAgentFrames(
                     continue
                 }
                 // Update connection-bound terminal state directly on frame receipt before emitting event.
+                hub.terminalStore?.markExited(
+                    environmentId = receivingSession.environmentId,
+                    generation = controlFrame.generation,
+                    sessionId = controlFrame.sessionId,
+                    registrationNonce = controlFrame.registrationNonce,
+                    exitCode = controlFrame.exitCode,
+                )
                 matchedTerminal?.onRemoteExited(controlFrame.exitCode)
                 if (exitedBgTokenId != null) {
                     hub.agentCliRegistry.revokeByCredentialId(exitedBgTokenId)

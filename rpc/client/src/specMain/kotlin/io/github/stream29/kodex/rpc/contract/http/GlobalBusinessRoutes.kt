@@ -21,6 +21,7 @@ import io.github.stream29.kodex.rpc.contract.http.BusinessBudget.*
 import io.github.stream29.kodex.rpc.contract.http.BusinessPolicy.*
 import io.github.stream29.kodex.rpc.contract.http.BusinessScope.*
 import io.github.stream29.kodex.rpc.models.*
+import io.github.stream29.kodex.utils.shellclient.StdoutSlice
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.builtins.serializer
 import kotlin.reflect.KFunction
@@ -236,6 +237,52 @@ public object GlobalBusinessRoutes {
         errors = arrayOf(INVALID_REQUEST, CREDENTIAL_NOT_FOUND, CREDENTIAL_LABEL_CONFLICT))
         .post(BusinessRequests.RenameOpenAiCredential.serializer(), CloudOpenAiCredentialSummary.serializer(), W)
 
+    public val spawnEnvironmentTerminal: BusinessHttpRoute<Unit, EnvironmentTerminalSpawnRequest, EnvironmentTerminalOutputResult> =
+        g("G63", GlobalBusiness::spawnEnvironmentTerminal, "/environments/terminals/spawn", EnvironmentTerminal,
+        AgentCliAllowedEnvironmentTerminal, legacy = null,
+        errors = arrayOf(INVALID_REQUEST, INVALID_ENVIRONMENT_OR_DIRECTORY, UNAVAILABLE))
+        .post(EnvironmentTerminalSpawnRequest.serializer(), EnvironmentTerminalOutputResult.serializer(), WL)
+    public val listEnvironmentTerminals: BusinessHttpRoute<Unit, BusinessRequests.EnvironmentTerminalList, List<EnvironmentTerminalSummary>> =
+        g("G64", GlobalBusiness::listEnvironmentTerminals, "/environments/terminals/list", EnvironmentTerminal,
+        AgentCliAllowedEnvironmentTerminal, legacy = null,
+        errors = arrayOf(INVALID_REQUEST, INVALID_ENVIRONMENT_OR_DIRECTORY))
+        .post(BusinessRequests.EnvironmentTerminalList.serializer(), ListSerializer(EnvironmentTerminalSummary.serializer()), Q)
+    public val getEnvironmentTerminalDetails: BusinessHttpRoute<BusinessParameters.Terminal, Unit, EnvironmentTerminalSummary> =
+        g("G65", GlobalBusiness::getEnvironmentTerminalDetails, "/environments/terminals/{ref}", EnvironmentTerminal,
+        AgentCliAllowedEnvironmentTerminal, legacy = null,
+        errors = arrayOf(INVALID_REQUEST, SHELL_NOT_REGISTERED))
+        .get(terminalUrl, EnvironmentTerminalSummary.serializer(), Q)
+    public val readEnvironmentTerminalOutput: BusinessHttpRoute<BusinessParameters.Terminal, BusinessRequests.EnvironmentTerminalRead, StdoutSlice> =
+        g("G66", GlobalBusiness::readEnvironmentTerminalOutput, "/environments/terminals/{ref}/output", EnvironmentTerminal,
+        AgentCliAllowedEnvironmentTerminal, legacy = null,
+        errors = arrayOf(INVALID_REQUEST, SHELL_NOT_REGISTERED, OUTPUT_NOT_RETAINED, OFFSET_OUT_OF_RANGE))
+        .post(terminalUrl, BusinessRequests.EnvironmentTerminalRead.serializer(), StdoutSlice.serializer(), Q)
+    public val followEnvironmentTerminalOutput: BusinessHttpRoute<BusinessParameters.TerminalFollow, Unit, EnvironmentTerminalFollowChunk> =
+        g("G67", GlobalBusiness::followEnvironmentTerminalOutput, "/environments/terminals/{ref}/output/follow", EnvironmentTerminal,
+        AgentCliAllowedEnvironmentTerminal, legacy = null,
+        errors = arrayOf(INVALID_REQUEST, SHELL_NOT_REGISTERED, OUTPUT_NOT_RETAINED, OFFSET_OUT_OF_RANGE))
+        .watch(terminalFollowUrl, EnvironmentTerminalFollowChunk.serializer())
+    public val writeEnvironmentTerminal: BusinessHttpRoute<BusinessParameters.Terminal, EnvironmentTerminalWriteRequest, EnvironmentTerminalOutputResult> =
+        g("G68", GlobalBusiness::writeEnvironmentTerminal, "/environments/terminals/{ref}/write", EnvironmentTerminal,
+        AgentCliAllowedEnvironmentTerminal, legacy = null,
+        errors = arrayOf(INVALID_REQUEST, SHELL_NOT_REGISTERED, SHELL_STDIN_CLOSED, UNAVAILABLE))
+        .post(terminalUrl, EnvironmentTerminalWriteRequest.serializer(), EnvironmentTerminalOutputResult.serializer(), WL)
+    public val awaitEnvironmentTerminals: BusinessHttpRoute<Unit, EnvironmentTerminalAwaitRequest, EnvironmentTerminalAwaitState> =
+        g("G69", GlobalBusiness::awaitEnvironmentTerminals, "/environments/terminals/await", EnvironmentTerminal,
+        AgentCliAllowedEnvironmentTerminal, legacy = null,
+        errors = arrayOf(INVALID_REQUEST, SHELL_NOT_REGISTERED))
+        .post(EnvironmentTerminalAwaitRequest.serializer(), EnvironmentTerminalAwaitState.serializer(), S, response = BusinessHttpResponse.Snapshot)
+    public val killEnvironmentTerminal: BusinessHttpRoute<BusinessParameters.Terminal, Unit, Unit> =
+        g("G70", GlobalBusiness::killEnvironmentTerminal, "/environments/terminals/{ref}/kill", EnvironmentTerminal,
+        AgentCliAllowedEnvironmentTerminal, legacy = null,
+        errors = arrayOf(INVALID_REQUEST, SHELL_NOT_REGISTERED, UNAVAILABLE))
+        .command(terminalUrl, W)
+    public val listEnvironmentTerminalsFlow: BusinessHttpRoute<Unit, BusinessRequests.EnvironmentTerminalList, List<EnvironmentTerminalSummary>> =
+        g("G71", GlobalBusiness::listEnvironmentTerminalsFlow, "/environments/terminals/list/changes", EnvironmentTerminal,
+        AgentCliAllowedEnvironmentTerminal, legacy = null,
+        errors = arrayOf(INVALID_REQUEST, INVALID_ENVIRONMENT_OR_DIRECTORY))
+        .post(BusinessRequests.EnvironmentTerminalList.serializer(), ListSerializer(EnvironmentTerminalSummary.serializer()), S, response = BusinessHttpResponse.Snapshot)
+
     public val getOAuthAttempt: BusinessHttpRoute<BusinessParameters.Attempt, Unit, OAuthAttemptState> =
         g("OA-GET", GlobalBusiness::getOAuthAttempt, "/oauth/attempts/{ref}", OAuthAttempt,
         legacy = null, errors = arrayOf(OAUTH_RESULT_UNAVAILABLE)).get(attemptUrl, OAuthAttemptState.serializer(), Q)
@@ -260,6 +307,9 @@ public object GlobalBusinessRoutes {
         createSession, spawnSession, queryAgentSql, getAgentSqlSchema, createSchedule, listSchedules, deleteSchedule,
         listMcpTools, callMcpTool, archiveSession, unarchiveSession, forkAgent, forkAgentHistory, deleteSession,
         listOpenAiCredentials, getOpenAiCredentialsFlow, renameOpenAiCredential,
+        spawnEnvironmentTerminal, listEnvironmentTerminals, getEnvironmentTerminalDetails,
+        readEnvironmentTerminalOutput, followEnvironmentTerminalOutput, writeEnvironmentTerminal,
+        awaitEnvironmentTerminals, killEnvironmentTerminal, listEnvironmentTerminalsFlow,
         getOAuthAttempt, observeOAuthAttempt, releasePendingOAuthAttempt,
     )
 }

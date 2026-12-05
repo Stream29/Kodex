@@ -95,9 +95,12 @@ private data class WaitRegressionShellSettings(
 
 private class ControllableStdoutBuffer : StdoutBuffer {
     private var bytes: ByteArray = ByteArray(0)
+    private val mutableTotalByteCount = kotlinx.coroutines.flow.MutableStateFlow(0uL)
+    override val totalByteCount: kotlinx.coroutines.flow.StateFlow<ULong> = mutableTotalByteCount
 
     fun append(text: String) {
         bytes += text.encodeToByteArray()
+        mutableTotalByteCount.value = bytes.size.toULong()
     }
 
     override suspend fun read(offset: ULong, limit: UInt): StdoutSlice {

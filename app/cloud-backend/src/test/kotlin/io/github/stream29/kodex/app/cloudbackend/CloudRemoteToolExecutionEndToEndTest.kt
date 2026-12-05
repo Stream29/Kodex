@@ -694,21 +694,25 @@ val cloudRemoteToolExecutionEndToEndTest by testSuite(compartment = { TestCompar
                                     // Orchestrate interactive stdin + offline + reconnect/mid-flight-drop phases in background while root turn runs
                                     val orchestratorJob = launch {
                                         val activeShellId = interactiveSessionReady.await()
-                                        runtimeRpc.writeShellSessionStdin(
-                                            agentId = rootAgentId,
-                                            shellSessionId = activeShellId,
-                                            chars = "remote-ping\n",
-                                            closeInput = true,
+                                        val term = withTimeout(10.seconds) {
+                                            globalRpc.listEnvironmentTerminalsFlow(agentId = rootAgentId)
+                                                .first { list -> list.any { (it.agentSessionId ?: it.sessionId) == activeShellId } }
+                                                .first { (it.agentSessionId ?: it.sessionId) == activeShellId }
+                                        }
+                                        globalRpc.writeEnvironmentTerminal(
+                                            ref = term.ref,
+                                            request = io.github.stream29.kodex.rpc.models.EnvironmentTerminalWriteRequest(
+                                                chars = "remote-ping\n",
+                                                closeInput = true,
+                                            ),
                                         )
                                         var combinedSlice = ""
                                         withTimeout(10.seconds) {
                                             while (!combinedSlice.contains("STDIN_ECHO:remote-ping")) {
-                                                val slice = runtimeRpc.readShellSessionOutput(
-                                                    agentId = rootAgentId,
-                                                    shellSessionId = activeShellId,
+                                                val slice = globalRpc.readEnvironmentTerminalOutput(
+                                                    ref = term.ref,
                                                     offset = 0uL,
                                                     limit = 4096u,
-                                                    expectedRegistrationNonce = null,
                                                 )
                                                 combinedSlice = slice.head.decodeToString() + slice.tail.decodeToString()
                                                 if (!combinedSlice.contains("STDIN_ECHO:remote-ping")) {

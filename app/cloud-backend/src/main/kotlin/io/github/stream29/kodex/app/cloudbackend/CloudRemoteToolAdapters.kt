@@ -43,6 +43,7 @@ import io.github.stream29.kodex.rpc.models.DirectoryListResult
 import io.github.stream29.kodex.rpc.models.DirectoryQuery
 import io.github.stream29.kodex.rpc.models.DirectoryQueryFailure
 import io.github.stream29.kodex.rpc.models.DirectoryValidationResult
+import io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef
 import io.github.stream29.kodex.tool.applypatch.ApplyPatchTools
 import io.github.stream29.kodex.tool.contract.Tool
 import io.github.stream29.kodex.tool.contract.typedTool
@@ -71,10 +72,7 @@ import io.github.stream29.kodex.utils.images.PromptImages
 import io.github.stream29.kodex.utils.images.codec.HostPromptImageTransformer
 import io.github.stream29.kodex.utils.images.toPromptImage
 import io.github.stream29.kodex.utils.redis.SharedRedisClient
-import io.github.stream29.kodex.utils.redis.awaitRedisCancellable
 import io.github.stream29.kodex.utils.shellclient.StdoutSlice
-import io.lettuce.core.SetArgs
-import io.lettuce.core.api.StatefulRedisConnection
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
@@ -124,14 +122,24 @@ public class CloudEnvironmentRuntimeBridge(
     private val dispatcher: CoroutineDispatcher = Dispatchers.IO,
     initialHub: EnvironmentConnectionHub? = null,
     sharedRedis: SharedRedisClient? = null,
-    private val shellBufferRetentionMillis: Long = UnifiedExecCompletedSessionRetentionMillis,
 ) {
-    private val shellBufferStore: RedisShellBufferStore? =
-        sharedRedis?.let { RedisShellBufferStore(it, shellBufferRetentionMillis) }
+    internal val terminalRedis: SharedRedisClient? = sharedRedis
+    @Volatile
+    private var attachedTerminalStore: EnvironmentTerminalStore? = null
+    private val fallbackTerminalStore: EnvironmentTerminalStore? by lazy { sharedRedis?.let(::EnvironmentTerminalStore) }
     private val hubState: MutableStateFlow<EnvironmentConnectionHub?> = MutableStateFlow(initialHub)
     internal val hubs: StateFlow<EnvironmentConnectionHub?> get() = hubState
     private val stdioSettingsLock = Any()
     private var stdioSettings: StateFlow<BackendSettings>? = null
+
+    internal fun attachTerminalStore(store: EnvironmentTerminalStore?) {
+        attachedTerminalStore = store
+    }
+
+    private fun currentTerminalStore(): EnvironmentTerminalStore? =
+        attachedTerminalStore ?: hubState.value?.terminalStore ?: fallbackTerminalStore?.also { store ->
+            hubState.value?.let { if (it.terminalStore == null) it.attachTerminalStore(store) }
+        }
 
     public fun attachHub(hub: EnvironmentConnectionHub): Unit = synchronized(stdioSettingsLock) {
         hubState.value?.takeIf { it !== hub }?.stdioMcp?.bindTargets(null)
@@ -255,7 +263,7 @@ public class CloudEnvironmentRuntimeBridge(
         val execClient = RemoteUnifiedExecClient(
             parentScope = state,
             targetProvider = targetProvider,
-            shellBufferStore = shellBufferStore,
+            terminalStoreProvider = ::currentTerminalStore,
         )
         val tools = listOf(
             RemoteApplyPatchTool(targetProvider),
@@ -415,7 +423,7 @@ internal data class RemoteWorkspaceTarget(
 internal class RemoteUnifiedExecClient(
     parentScope: CoroutineScope,
     private val targetProvider: suspend () -> RemoteWorkspaceTarget,
-    private val shellBufferStore: RedisShellBufferStore? = null,
+    private val terminalStoreProvider: () -> EnvironmentTerminalStore? = { null },
 ) : UnifiedExecClient {
     private val clientScope: CoroutineScope = parentScope.supervisorChildScope()
     private val inFlightStarts: AtomicInt = AtomicInt(0)
@@ -480,6 +488,24 @@ internal class RemoteUnifiedExecClient(
                         val live = requireNotNull(ownerSession) {
                             "Missing LiveAgentSession for running remote terminal $sessionId"
                         }
+                        val store = terminalStoreProvider()
+                        val registeredSummary = store?.register(
+                            EnvironmentTerminalRegistration(
+                                environmentId = environmentId,
+                                environmentName = gateway.hub.resolveEnvironmentName(environmentId),
+                                generation = live.generation,
+                                agentId = gateway.agentId,
+                                sessionId = remoteSessionId,
+                                agentSessionId = sessionId,
+                                registrationNonce = nonce,
+                                name = arguments.name,
+                                command = arguments.command,
+                                cwd = effectiveWorkdir,
+                                shell = arguments.shell?.path?.toString(),
+                                initialBytes = shellOutput.output.encodeToByteArray(),
+                                initialTotalByteCount = shellOutput.totalBytes,
+                            ),
+                        )
                         val remoteSession = RemoteUnifiedExecProcessSession(
                             ownerScope = clientScope,
                             environmentId = environmentId,
@@ -491,7 +517,8 @@ internal class RemoteUnifiedExecClient(
                             cwd = Path(effectiveWorkdir),
                             arguments = arguments,
                             gateway = gateway,
-                            shellBufferStore = shellBufferStore,
+                            terminalStore = store,
+                            terminalRef = registeredSummary?.ref,
                             onEvict = ::evictIfSame,
                         )
                         val registeredLive = synchronized(gateway.hub.stateLock) {
@@ -582,7 +609,8 @@ internal class RemoteUnifiedExecProcessSession(
     override val cwd: Path,
     override val arguments: ExecCommandArguments,
     private val gateway: RemoteEnvironmentExecutionGateway,
-    private val shellBufferStore: RedisShellBufferStore? = null,
+    private val terminalStore: EnvironmentTerminalStore? = null,
+    private val terminalRef: EnvironmentTerminalRef? = null,
     private val onEvict: (RemoteUnifiedExecProcessSession) -> Unit,
 ) : UnifiedExecProcessSession, RemoteTerminalHandle {
     private val mutableExitCode: MutableStateFlow<Int?> = MutableStateFlow(null)
@@ -641,43 +669,26 @@ internal class RemoteUnifiedExecProcessSession(
     }
 
     override suspend fun readOutput(offset: ULong, limit: UInt): StdoutSlice {
-        val blockedReason = unavailableReason
-        if (blockedReason != null) {
-            return shellBufferStore?.read(environmentId, remoteSessionId, registrationNonce, offset, limit)
-                ?: throw UnifiedExecToolException(blockedReason)
-        }
-        val result = gateway.readShellOutputOnSession(
-            session = ownerSession,
-            operation = EnvironmentOperation.ReadShellOutput(
-                sessionId = remoteSessionId,
-                offset = offset,
-                limit = limit,
-                registrationNonce = registrationNonce,
-            ),
-        )
-        return when (result) {
-            is RemoteExecutionResult.Failure ->
-                shellBufferStore?.read(environmentId, remoteSessionId, registrationNonce, offset, limit)
-                    ?: throw UnifiedExecToolException(result.agentFacingMessage)
-            is RemoteExecutionResult.Success -> {
-                val out = result.value
-                if (!out.running && out.exitCode != null) {
-                    onRemoteExited(out.exitCode!!)
-                }
-                val bytes = out.output.encodeToByteArray()
-                val total = maxOf(out.totalBytes, offset + bytes.size.toULong())
-                val effectiveOffset = minOf(offset, total)
-                val nextOffset = minOf(total, effectiveOffset + bytes.size.toULong())
-                StdoutSlice(
-                    head = bytes,
+        val store = terminalStore
+        val ref = terminalRef
+        if (store != null && ref != null) {
+            when (val cached = store.readOutput(ref, offset, limit)) {
+                is ReadTerminalResult.Chunk -> return cached.slice
+                is ReadTerminalResult.OffsetOutOfRange -> return StdoutSlice(
+                    head = byteArrayOf(),
                     tail = byteArrayOf(),
                     omittedByteCount = 0uL,
-                    offset = effectiveOffset,
-                    nextOffset = nextOffset,
-                    totalByteCount = total,
+                    offset = cached.totalByteCount,
+                    nextOffset = cached.totalByteCount,
+                    totalByteCount = cached.totalByteCount,
                 )
+                ReadTerminalResult.NotRetained -> throw UnifiedExecToolException("Terminal output at offset $offset is no longer retained.")
+                ReadTerminalResult.NotFound -> Unit
             }
         }
+        throw UnifiedExecToolException(
+            unavailableReason ?: "Terminal session $sessionId is no longer registered.",
+        )
     }
 
     override suspend fun writeStdin(chars: String, closeInput: Boolean) {
@@ -698,6 +709,16 @@ internal class RemoteUnifiedExecProcessSession(
             is RemoteExecutionResult.Failure -> throw UnifiedExecToolException(result.agentFacingMessage)
             is RemoteExecutionResult.Success -> {
                 val out = result.value
+                val ref = terminalRef
+                val store = terminalStore
+                if (store != null && ref != null) {
+                    if (closeInput) {
+                        store.markStdinClosed(ref)
+                    }
+                    if (!out.running && out.exitCode != null) {
+                        store.markExitedByRef(ref, out.exitCode!!)
+                    }
+                }
                 if (!out.running && out.exitCode != null) {
                     onRemoteExited(out.exitCode!!)
                 }
@@ -708,35 +729,11 @@ internal class RemoteUnifiedExecProcessSession(
     internal suspend fun closeBoundedOnOwnerSession() {
         if (!isAlive) return
         val exit = requestRemoteClose()
-        snapshotRetainedBufferToRedis()
         if (exit != null) {
             onRemoteExited(exit)
         } else {
             onConnectionLost(DisconnectReason.SocketClosed)
         }
-    }
-
-    private suspend fun snapshotRetainedBufferToRedis() {
-        val store = shellBufferStore ?: return
-        val snapshot = withTimeoutOrNull(CloseShellSessionTimeoutMillis) {
-            runCatching {
-                gateway.readShellOutputOnSession(
-                    session = ownerSession,
-                    operation = EnvironmentOperation.ReadShellOutput(
-                        sessionId = remoteSessionId,
-                        offset = 0uL,
-                        limit = UInt.MAX_VALUE,
-                        registrationNonce = registrationNonce,
-                    ),
-                )
-            }.getOrNull()
-        } as? RemoteExecutionResult.Success ?: return
-        store.retain(
-            environmentId = environmentId,
-            sessionId = remoteSessionId,
-            registrationNonce = registrationNonce,
-            bytes = snapshot.value.output.encodeToByteArray(),
-        )
     }
 
     private suspend fun requestRemoteClose(): Int? {
@@ -751,7 +748,11 @@ internal class RemoteUnifiedExecProcessSession(
                 )
             }.getOrNull()
         }
-        return (closed as? RemoteExecutionResult.Success)?.value?.exitCode
+        val exitCode = (closed as? RemoteExecutionResult.Success)?.value?.exitCode
+        if (exitCode != null) {
+            terminalRef?.let { ref -> runCatching { terminalStore?.markExitedByRef(ref, exitCode) } }
+        }
+        return exitCode
     }
 
     override fun close() {
@@ -979,67 +980,4 @@ private fun isRemoteAbsoluteOrHome(path: String): Boolean =
 
 private fun nextRemoteChunkId(): String = buildString(6) {
     repeat(6) { append(Random.nextInt(16).toString(16)) }
-}
-
-internal class RedisShellBufferStore(
-    private val redis: SharedRedisClient,
-    private val retentionMillis: Long = UnifiedExecCompletedSessionRetentionMillis,
-) {
-    private val connMutex = Mutex()
-    @Volatile
-    private var connection: StatefulRedisConnection<ByteArray, ByteArray>? = null
-
-    private suspend fun conn(): StatefulRedisConnection<ByteArray, ByteArray> {
-        connection?.takeIf { it.isOpen }?.let { return it }
-        return connMutex.withLock {
-            connection?.takeIf { it.isOpen }?.let { return@withLock it }
-            redis.connectBytes().also { connection = it }
-        }
-    }
-
-    internal fun key(environmentId: EnvironmentId, sessionId: Int, registrationNonce: String): ByteArray =
-        "kodex:shell-buffer:${environmentId.value}:$sessionId:$registrationNonce".encodeToByteArray()
-
-    suspend fun retain(
-        environmentId: EnvironmentId,
-        sessionId: Int,
-        registrationNonce: String,
-        bytes: ByteArray,
-    ) {
-        if (retentionMillis <= 0L || redis.isClosed) return
-        runCatching {
-            conn().async().set(
-                key(environmentId, sessionId, registrationNonce),
-                bytes,
-                SetArgs.Builder.px(retentionMillis),
-            ).awaitRedisCancellable()
-        }
-    }
-
-    suspend fun read(
-        environmentId: EnvironmentId,
-        sessionId: Int,
-        registrationNonce: String,
-        offset: ULong,
-        limit: UInt,
-    ): StdoutSlice? {
-        if (redis.isClosed) return null
-        val bytes = runCatching {
-            conn().async().get(key(environmentId, sessionId, registrationNonce)).awaitRedisCancellable()
-        }.getOrNull() ?: return null
-        val total = bytes.size.toULong()
-        val effectiveOffset = minOf(offset, total)
-        val startInt = effectiveOffset.toInt()
-        val endULong = minOf(total, effectiveOffset + limit.toULong())
-        val endInt = endULong.toInt()
-        val head = if (endInt > startInt) bytes.copyOfRange(startInt, endInt) else byteArrayOf()
-        return StdoutSlice(
-            head = head,
-            tail = byteArrayOf(),
-            omittedByteCount = 0uL,
-            offset = effectiveOffset,
-            nextOffset = endULong,
-            totalByteCount = total,
-        )
-    }
 }

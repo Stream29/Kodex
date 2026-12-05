@@ -12,7 +12,6 @@ import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.rpc.client.http.httpCachedAgentStorage
 import io.github.stream29.kodex.rpc.client.rpcStateIn
 import io.github.stream29.kodex.rpc.contract.http.AgentBusiness
-import io.github.stream29.kodex.rpc.models.ShellSessionState
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
@@ -58,7 +57,6 @@ private suspend fun CoroutineScope.bindHttpRuntimeInternal(
         val history = binding.httpCachedAgentStorage(agentId, runtime)
         val running = binding.rpcStateIn({ runtime.getRunningTurn(agentId) }, { runtime.getRunningTurnFlow(agentId).required() })
         val pending = binding.rpcStateIn({ runtime.getPendingSteer(agentId) }, { runtime.getPendingSteerFlow(agentId).required() })
-        val shell = binding.rpcStateIn({ runtime.getShellSessions(agentId) }, { runtime.getShellSessionsFlow(agentId).required() })
         val preview = if (withPreview) {
             val initialSnapshot = runtime.getState(agentId)
             binding.openHttpOutput(agentId, runtime, initialSnapshot, onStateFailure = onOwnerInvalid)
@@ -66,7 +64,7 @@ private suspend fun CoroutineScope.bindHttpRuntimeInternal(
             null
         }
         job.ensureActive()
-        return HttpBoundAgent(agentId, history, running, pending, shell, preview, job, runtime, onOwnerInvalid)
+        return HttpBoundAgent(agentId, history, running, pending, preview, job, runtime, onOwnerInvalid)
     } catch (failure: Throwable) {
         try {
             withContext(NonCancellable) { withTimeout(10.seconds) { job.cancelAndJoin() } }
@@ -86,7 +84,6 @@ private class HttpBoundAgent(
     override val storage: ObservableKodexAgentStorage,
     override val running: StateFlow<Boolean>,
     override val pendingSteer: StateFlow<List<AgentCommit.Steerable>>,
-    override val shellSessions: StateFlow<Map<Int, ShellSessionState>>,
     override val previewState: HttpOutput?,
     private val owner: Job,
     private val runtime: AgentBusiness,
@@ -127,10 +124,4 @@ private class HttpBoundAgent(
         wait { runtime.compareAndSetSettings(agentId, expect, update) }
     override suspend fun revertHistory(untilExclusive: Int, selectedCacheNonce: Long) =
         wait { runtime.revertHistory(agentId, untilExclusive, selectedCacheNonce) }
-    override suspend fun readShellSessionOutput(id: Int, offset: ULong, limit: UInt, registrationNonce: String) =
-        wait { runtime.readShellSessionOutput(agentId, id, offset, limit, registrationNonce) }
-    override suspend fun writeShellSessionStdin(id: Int, chars: String, closeInput: Boolean) =
-        wait { runtime.writeShellSessionStdin(agentId, id, chars, closeInput) }
-    override suspend fun closeShellSession(id: Int, registrationNonce: String) =
-        wait { runtime.closeShellSession(agentId, id, registrationNonce) }
 }

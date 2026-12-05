@@ -1195,14 +1195,12 @@ val cliToolExecutionTest by testSuite(compartment = { TestCompartment.RealTime }
                     assertEquals("rename_conflict", CliToolJson.decodeFromString(CliOperationEnvelope.serializer(), rnBody).error?.code)
 
                     // 6. SHELL_NOT_REGISTERED -> withTerminalRegistration error
-                    val shellMissingSvc = business(overrideAgent = { delegate ->
-                        object : AgentBusiness by delegate {
-                            override suspend fun readShellSessionOutput(
-                                agentId: AgentId,
-                                shellSessionId: Int,
+                    val shellMissingSvc = business(overrideGlobal = { delegate ->
+                        object : GlobalBusiness by delegate {
+                            override suspend fun readEnvironmentTerminalOutput(
+                                ref: io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef,
                                 offset: ULong,
                                 limit: UInt,
-                                expectedRegistrationNonce: String?,
                             ) = throw BusinessCallException(
                                 BusinessCallFailure.Reported(
                                     BusinessError(BusinessErrorCode.SHELL_NOT_REGISTERED, "req-shell", BusinessEffect.NotApplied),
@@ -1211,7 +1209,7 @@ val cliToolExecutionTest by testSuite(compartment = { TestCompartment.RealTime }
                         }
                     })
                     val shellFailure = assertFailsWith<IllegalStateException> {
-                        runTool(listOf("terminal", "read", "1", "--agent", "$rootId"), shellMissingSvc)
+                        runTool(listOf("terminal", "read", "AAAAAAAAAAAAAAAAAAAAAA"), shellMissingSvc)
                     }
                     assertContains(shellFailure.message.orEmpty(), "Shell session is no longer registered.")
                 }
@@ -1533,6 +1531,68 @@ val cliToolExecutionTest by testSuite(compartment = { TestCompartment.RealTime }
                     assertEquals(CliOperationOutcome.Rejected, rejected.outcome)
                     assertFalse("other-host" in rejected.message)
                     assertFalse("win11" in rejected.message)
+                }
+            }
+        } finally {
+            fakeDeleteTestDirectory(home)
+        }
+    }
+
+    test("terminal commands delegate cleanly via GlobalBusiness") {
+        val home = Path(SystemTemporaryDirectory, "kodex-cli-env-term-${Random.nextLong().toULong()}")
+        try {
+            withFakeBackendServices(home = home) { backend ->
+                val ref = io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef("AAAAAAAAAAAAAAAAAAAAAA")
+                val now = kotlin.time.Instant.fromEpochMilliseconds(1_700_000_000_000L)
+                val summary = io.github.stream29.kodex.rpc.models.EnvironmentTerminalSummary(
+                    ref = ref, environmentId = "env-macbook", environmentName = "macbook",
+                    sessionId = 7, registrationNonce = "n7", command = "echo hi", cwd = "/repo",
+                    status = io.github.stream29.kodex.rpc.models.EnvironmentTerminalStatus.Running,
+                    totalByteCount = 3uL, createdAt = now, updatedAt = now,
+                )
+                val exited = summary.copy(status = io.github.stream29.kodex.rpc.models.EnvironmentTerminalStatus.Exited, exitCode = 0, totalByteCount = 8uL)
+                val killed = mutableListOf<io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef>()
+                withInMemoryRpc(registerServices = { registerService(GlobalRpc::class) { backend.global } }) { raw ->
+                    val base = RpcServices(RestoringRpcClient(raw)).asFrontendBusiness()
+                    val services = object : FrontendBusiness {
+                        override val agent: AgentBusiness = base.agent
+                        override val global: GlobalBusiness = object : GlobalBusiness by base.global {
+                            override suspend fun spawnEnvironmentTerminal(request: io.github.stream29.kodex.rpc.models.EnvironmentTerminalSpawnRequest) =
+                                io.github.stream29.kodex.rpc.models.EnvironmentTerminalOutputResult(ref, "env-macbook", request.environmentName ?: "macbook", summary.status, output = "hi\n", nextOffset = 3uL, totalByteCount = 3uL)
+                            override suspend fun listEnvironmentTerminals(environmentName: String?, agentId: io.github.stream29.kodex.agentstorage.cleanmodels.AgentId?) = listOf(summary)
+                            override fun listEnvironmentTerminalsFlow(environmentName: String?, agentId: io.github.stream29.kodex.agentstorage.cleanmodels.AgentId?) =
+                                kotlinx.coroutines.flow.flowOf(listOf(summary))
+                            override suspend fun getEnvironmentTerminalDetails(ref: io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef) = summary
+                            override suspend fun readEnvironmentTerminalOutput(ref: io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef, offset: ULong, limit: UInt) =
+                                io.github.stream29.kodex.utils.shellclient.StdoutSlice("hi\ndone\n".encodeToByteArray(), byteArrayOf(), 0uL, offset, 8uL, 8uL)
+                            override fun followEnvironmentTerminalOutput(ref: io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef, offset: ULong) =
+                                kotlinx.coroutines.flow.flowOf(
+                                    io.github.stream29.kodex.rpc.models.EnvironmentTerminalFollowChunk(ref, summary.status, null, 3uL, 3uL, 3uL, ""),
+                                    io.github.stream29.kodex.rpc.models.EnvironmentTerminalFollowChunk(ref, exited.status, 0, 3uL, 8uL, 8uL, "done\n"),
+                                )
+                            override suspend fun writeEnvironmentTerminal(ref: io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef, request: io.github.stream29.kodex.rpc.models.EnvironmentTerminalWriteRequest) =
+                                io.github.stream29.kodex.rpc.models.EnvironmentTerminalOutputResult(ref, "env-macbook", "macbook", summary.status, output = "ok\n", nextOffset = 11uL, totalByteCount = 11uL)
+                            override fun awaitEnvironmentTerminals(request: io.github.stream29.kodex.rpc.models.EnvironmentTerminalAwaitRequest) =
+                                kotlinx.coroutines.flow.flowOf(io.github.stream29.kodex.rpc.models.EnvironmentTerminalAwaitState(listOf(exited), listOf(ref), allDone = true))
+                            override suspend fun killEnvironmentTerminal(ref: io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef) { killed += ref }
+                        }
+                    }
+                    suspend fun runTerm(vararg args: String): List<String> {
+                        val stdout = mutableListOf<String>()
+                        assertEquals(0, dispatchCli(listOf("terminal") + args, { diagnostic, _ -> error(diagnostic) }) { leaf ->
+                            executeCliToolCommand(assertIs<KodexToolLeafCommand>(leaf), services, env = { null }, readStdin = { "" }, writeStdout = stdout::add)
+                        })
+                        return stdout
+                    }
+                    assertEquals(ref, CliToolJson.decodeFromString(io.github.stream29.kodex.rpc.models.EnvironmentTerminalOutputResult.serializer(), runTerm("spawn", "--env", "macbook", "--cwd", "/repo", "echo hi").single()).ref)
+                    assertEquals(listOf(summary), CliToolJson.decodeFromString(ListSerializer(io.github.stream29.kodex.rpc.models.EnvironmentTerminalSummary.serializer()), runTerm("list", "--env", "macbook").single()))
+                    assertEquals(summary, CliToolJson.decodeFromString(io.github.stream29.kodex.rpc.models.EnvironmentTerminalSummary.serializer(), runTerm("details", ref.value).single()))
+                    assertEquals("hi\ndone\n", CliToolJson.decodeFromString(io.github.stream29.kodex.utils.shellclient.StdoutSlice.serializer(), runTerm("read", ref.value).single()).head.decodeToString())
+                    assertEquals("done\n", CliToolJson.decodeFromString(io.github.stream29.kodex.rpc.models.EnvironmentTerminalFollowChunk.serializer(), runTerm("read", ref.value, "--follow", "--offset", "3").last()).text)
+                    assertEquals("ok\n", CliToolJson.decodeFromString(io.github.stream29.kodex.rpc.models.EnvironmentTerminalOutputResult.serializer(), runTerm("write", ref.value, "ping\n").single()).output)
+                    assertTrue(CliToolJson.decodeFromString(io.github.stream29.kodex.rpc.models.EnvironmentTerminalAwaitState.serializer(), runTerm("await", ref.value).single()).allDone)
+                    assertTrue(CliToolJson.decodeFromString(CliEnvironmentTerminalKillOutput.serializer(), runTerm("kill", ref.value).single()).terminated)
+                    assertEquals(listOf(ref), killed)
                 }
             }
         } finally {

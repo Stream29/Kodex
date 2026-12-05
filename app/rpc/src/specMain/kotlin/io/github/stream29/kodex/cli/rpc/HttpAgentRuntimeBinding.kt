@@ -11,9 +11,7 @@ import io.github.stream29.kodex.rpc.contract.http.AgentBusiness
 import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
 import io.github.stream29.kodex.rpc.models.AgentStateValue
 import io.github.stream29.kodex.rpc.models.OutputSlot
-import io.github.stream29.kodex.rpc.models.ShellSessionState
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
-import io.github.stream29.kodex.utils.shellclient.StdoutSlice
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.StateFlow
 
@@ -51,7 +49,6 @@ public interface HttpAgentRuntimeBinding : AutoCloseable {
     public val storage: ObservableKodexAgentStorage
     public val running: StateFlow<Boolean>
     public val pendingSteer: StateFlow<List<AgentCommit.Steerable>>
-    public val shellSessions: StateFlow<Map<Int, ShellSessionState>>
     public val previewState: HttpOutput? get() = null
 
     public suspend fun submit(content: List<ContentItem>, expectedInvocationId: String? = null)
@@ -63,9 +60,6 @@ public interface HttpAgentRuntimeBinding : AutoCloseable {
     public suspend fun submitAskUserAnswer(askId: AskId, response: RequestUserInputResponse)
     public suspend fun compareAndSetSettings(expect: KodexAgentSettings, update: KodexAgentSettings): Boolean
     public suspend fun revertHistory(untilExclusive: Int, selectedCacheNonce: Long)
-    public suspend fun readShellSessionOutput(id: Int, offset: ULong, limit: UInt, registrationNonce: String): StdoutSlice
-    public suspend fun writeShellSessionStdin(id: Int, chars: String, closeInput: Boolean = false)
-    public suspend fun closeShellSession(id: Int, registrationNonce: String)
 }
 
 /**

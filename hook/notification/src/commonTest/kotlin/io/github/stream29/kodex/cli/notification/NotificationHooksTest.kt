@@ -264,6 +264,8 @@ private class FakeNotificationProcess(
     override val stdin = Channel<String>(if (bufferedInput) 1 else 0)
     override val exitCode = CompletableDeferred<Int>()
     override val stdout: StdoutBuffer = object : StdoutBuffer {
+        override val totalByteCount: kotlinx.coroutines.flow.StateFlow<ULong> =
+            kotlinx.coroutines.flow.MutableStateFlow(0uL)
         override suspend fun read(offset: ULong, limit: UInt): StdoutSlice =
             error("Hook output must not be read as control data")
     }

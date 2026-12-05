@@ -4,7 +4,6 @@ package io.github.stream29.kodex.rpc.server
 public class AgentTurnBusy(message: String) : IllegalStateException(message)
 public class AgentHistoryBoundaryInvalid(message: String) : IllegalArgumentException(message)
 public class AgentWorkingDirectoryInvalid(message: String) : IllegalArgumentException(message)
-public class AgentStdinSessionMissing : IllegalArgumentException("Shell session is no longer registered.")
 public class AgentAskDisabled(message: String) : IllegalStateException(message)
 public class AgentProviderUnavailable(message: String) : IllegalStateException(message)
 public class AgentProviderFailed(message: String) : IllegalStateException(message)

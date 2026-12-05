@@ -15,6 +15,7 @@ import io.github.stream29.kodex.env.protocol.EnvironmentOperation
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.env.protocol.ExecutionCallId
 import io.github.stream29.kodex.env.protocol.RemoteCallState
+import io.github.stream29.kodex.env.protocol.normalizeOptionalEnvironmentDisplayName
 import io.ktor.server.websocket.DefaultWebSocketServerSession
 import io.ktor.websocket.CloseReason
 import kotlinx.coroutines.CancellationException
@@ -59,6 +60,20 @@ public class EnvironmentConnectionHub(
     private val lastHeartbeatPersistMs: ConcurrentHashMap<EnvironmentId, Long> = ConcurrentHashMap()
     internal val backgroundShellCliTokens: ConcurrentHashMap<BackgroundShellKey, String> = ConcurrentHashMap()
     private val environmentTokenRevocationListeners = CopyOnWriteArrayList<(List<String>) -> Unit>()
+
+    @Volatile
+    internal var terminalStore: EnvironmentTerminalStore? = null
+
+    internal fun attachTerminalStore(store: EnvironmentTerminalStore?) {
+        terminalStore = store
+    }
+
+    internal fun resolveEnvironmentName(environmentId: EnvironmentId): String {
+        val desc = _environments.value.firstOrNull { it.environmentId == environmentId }
+        return normalizeOptionalEnvironmentDisplayName(desc?.displayName)
+            ?: normalizeOptionalEnvironmentDisplayName(desc?.hostname)
+            ?: environmentId.value
+    }
 
     public fun addEnvironmentTokenRevocationListener(listener: (List<String>) -> Unit): () -> Unit {
         environmentTokenRevocationListeners += listener
@@ -388,6 +403,9 @@ public class EnvironmentConnectionHub(
         // (never forging exitCode = -1, releasing stale residency immediately).
         for (terminal in detachedTerminals) {
             runCatching { terminal.onConnectionLost(reason) }
+        }
+        runCatching {
+            terminalStore?.onConnectionDisconnected(live.environmentId, live.generation, reason)
         }
         // Immediately revoke all in-memory AgentCli credentials bound to this connection generation.
         agentCliRegistry.revokeByEnvironment(live.environmentId, live.generation)

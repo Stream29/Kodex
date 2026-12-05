@@ -335,16 +335,6 @@ public class RemoteEnvironmentExecutionGateway(
     ): RemoteExecutionResult<EnvironmentOperationResult.ShellOutput> =
         dispatchTypedWithSession<EnvironmentOperationResult.ShellOutput>(operation, exactSession = session).first
 
-    public suspend fun readShellOutput(
-        operation: EnvironmentOperation.ReadShellOutput,
-    ): RemoteExecutionResult<EnvironmentOperationResult.ShellOutput> = dispatchTyped(operation)
-
-    internal suspend fun readShellOutputOnSession(
-        session: LiveAgentSession,
-        operation: EnvironmentOperation.ReadShellOutput,
-    ): RemoteExecutionResult<EnvironmentOperationResult.ShellOutput> =
-        dispatchTypedWithSession<EnvironmentOperationResult.ShellOutput>(operation, exactSession = session).first
-
     public suspend fun closeShellSession(
         operation: EnvironmentOperation.CloseShellSession,
     ): RemoteExecutionResult<EnvironmentOperationResult.ShellOutput> = dispatchTyped(operation)

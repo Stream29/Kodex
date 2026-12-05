@@ -49,6 +49,7 @@ internal suspend fun <R> withTrackOneCloudTestDaemon(
             else -> error("Unexpected daemon operation: $operation")
         }
 
+        override val terminalOutputPushes = emptyFlow<io.github.stream29.kodex.env.protocol.EnvironmentControlFrame.TerminalOutputPush>()
         override val terminalExitPushes = emptyFlow<io.github.stream29.kodex.env.protocol.EnvironmentControlFrame.TerminalExitedPush>()
         override suspend fun cancelCall(callId: ExecutionCallId): Unit = Unit
         override suspend fun cleanupDisconnected(): Unit = Unit

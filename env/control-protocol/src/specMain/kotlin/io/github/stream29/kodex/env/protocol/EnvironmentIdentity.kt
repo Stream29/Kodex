@@ -8,7 +8,7 @@ import kotlin.jvm.JvmInline
 /**
  * Current wire protocol version for the Backend <-> Environment Agent control channel.
  */
-public const val EnvironmentControlProtocolVersion: Int = 2
+public const val EnvironmentControlProtocolVersion: Int = 3
 
 /**
  * Default maximum serialized frame size in bytes (16 MiB).

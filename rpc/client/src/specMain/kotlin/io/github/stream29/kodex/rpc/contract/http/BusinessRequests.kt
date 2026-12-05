@@ -8,6 +8,7 @@ import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.SearchCommands
 import io.github.stream29.kodex.rpc.models.AttemptRef
+import io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef
 import io.github.stream29.kodex.rpc.models.ImageGenToolArguments
 import io.github.stream29.kodex.rpc.models.OAuthTarget
 import io.github.stream29.kodex.rpc.models.TextKey
@@ -21,8 +22,9 @@ public object BusinessParameters {
     @Serializable public data class Agent(public val agentId: AgentId)
     @Serializable public data class Root(public val rootAgentId: AgentId)
     @Serializable public data class Ask(public val agentId: AgentId, public val askId: AskId)
-    @Serializable public data class Shell(public val agentId: AgentId, public val shellSessionId: Int)
     @Serializable public data class Attempt(public val ref: AttemptRef)
+    @Serializable public data class Terminal(public val ref: EnvironmentTerminalRef)
+    @Serializable public data class TerminalFollow(public val ref: EnvironmentTerminalRef, public val offset: ULong = 0uL)
     @Serializable public data class Catalog(public val includeArchived: Boolean)
     @Serializable public data class Output(
         public val agentId: AgentId, public val nonce: Long, public val textKey: TextKey, public val offset: UInt,
@@ -78,13 +80,14 @@ public object BusinessRequests {
     @Serializable public data class CreateAsk(public val arguments: RequestUserInputArgs)
     @Serializable public data class WebSearch(public val commands: SearchCommands)
     @Serializable public data class GenerateImage(public val arguments: ImageGenToolArguments)
-    @Serializable public data class ReadShell(
+    @Serializable public data class EnvironmentTerminalList(
+        public val environmentName: String? = null,
+        public val agentId: AgentId? = null,
+    )
+    @Serializable public data class EnvironmentTerminalRead(
         public val offset: ULong = 0uL,
         public val limit: UInt = UInt.MAX_VALUE,
-        public val expectedRegistrationNonce: String? = null,
     )
-    @Serializable public data class WriteShell(public val chars: String, public val closeInput: Boolean = false)
-    @Serializable public data class CloseShell(public val expectedRegistrationNonce: String? = null)
 }
 
 public const val BusinessFrontendErrorMaxTextBytes: Int = 8192

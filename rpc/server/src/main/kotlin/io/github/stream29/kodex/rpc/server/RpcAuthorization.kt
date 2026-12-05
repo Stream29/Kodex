@@ -49,13 +49,11 @@ import io.github.stream29.kodex.rpc.models.OAuthLoginEvent
 import io.github.stream29.kodex.rpc.models.OAuthTarget
 import io.github.stream29.kodex.rpc.models.SessionSpawnRequest
 import io.github.stream29.kodex.rpc.models.SessionSpawnResult
-import io.github.stream29.kodex.rpc.models.ShellSessionState
 import io.github.stream29.kodex.rpc.models.SubagentSpawnRequest
 import io.github.stream29.kodex.rpc.models.SubagentSpawnResult
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 import io.github.stream29.kodex.utils.rpcexception.BackendLocalCredentialRequired
-import io.github.stream29.kodex.utils.shellclient.StdoutSlice
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
@@ -208,11 +206,6 @@ public val AgentRuntimeRpcAuthorizationMatrix: Map<String, RpcMethodPolicy> = ma
     "forcedCompact" to RpcMethodPolicy.OperatorOnly,
     "clearPending" to RpcMethodPolicy.OperatorOnly,
     "revertHistory" to RpcMethodPolicy.OperatorOnly,
-    "getShellSessions" to RpcMethodPolicy.AgentCliOwnAgentScoped,
-    "getShellSessionsFlow" to RpcMethodPolicy.AgentCliOwnAgentScoped,
-    "readShellSessionOutput" to RpcMethodPolicy.AgentCliOwnAgentScoped,
-    "writeShellSessionStdin" to RpcMethodPolicy.AgentCliOwnAgentScoped,
-    "closeShellSession" to RpcMethodPolicy.AgentCliOwnAgentScoped,
     "getRunningTurn" to RpcMethodPolicy.AgentCliOwnAgentScoped,
     "getRunningTurnFlow" to RpcMethodPolicy.AgentCliOwnAgentScoped,
     "cancelRunningTurn" to RpcMethodPolicy.OperatorOnly,
@@ -755,44 +748,6 @@ internal class AuthorizedAgentRuntimeRpc(
     override suspend fun revertHistory(agentId: AgentId, untilExclusive: Int, expectedCacheNonce: Long) {
         requireOperator("revertHistory")
         delegate.revertHistory(agentId, untilExclusive, expectedCacheNonce)
-    }
-
-    override suspend fun getShellSessions(agentId: AgentId): Map<Int, ShellSessionState> {
-        requireOwnAgent("getShellSessions", agentId)
-        return delegate.getShellSessions(agentId)
-    }
-
-    override fun getShellSessionsFlow(agentId: AgentId): Flow<Map<Int, ShellSessionState>> =
-        ownAgentFlow("getShellSessionsFlow", agentId) { delegate.getShellSessionsFlow(agentId) }
-
-    override suspend fun readShellSessionOutput(
-        agentId: AgentId,
-        shellSessionId: Int,
-        offset: ULong,
-        limit: UInt,
-        expectedRegistrationNonce: String?,
-    ): StdoutSlice {
-        requireOwnAgent("readShellSessionOutput", agentId)
-        return delegate.readShellSessionOutput(agentId, shellSessionId, offset, limit, expectedRegistrationNonce)
-    }
-
-    override suspend fun writeShellSessionStdin(
-        agentId: AgentId,
-        shellSessionId: Int,
-        chars: String,
-        closeInput: Boolean,
-    ) {
-        requireOwnAgent("writeShellSessionStdin", agentId)
-        delegate.writeShellSessionStdin(agentId, shellSessionId, chars, closeInput)
-    }
-
-    override suspend fun closeShellSession(
-        agentId: AgentId,
-        shellSessionId: Int,
-        expectedRegistrationNonce: String?,
-    ) {
-        requireOwnAgent("closeShellSession", agentId)
-        delegate.closeShellSession(agentId, shellSessionId, expectedRegistrationNonce)
     }
 
     override suspend fun getRunningTurn(agentId: AgentId): Boolean {

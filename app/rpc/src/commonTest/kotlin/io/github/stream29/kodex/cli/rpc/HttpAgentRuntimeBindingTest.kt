@@ -14,7 +14,6 @@ import io.github.stream29.kodex.rpc.contract.http.BusinessRequests
 import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
 import io.github.stream29.kodex.rpc.models.AttemptRef
 import io.github.stream29.kodex.rpc.models.OAuthAttemptState
-import io.github.stream29.kodex.rpc.models.ShellSessionState
 import io.github.stream29.kodex.rpc.models.TextKey
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -41,7 +40,7 @@ class HttpAgentRuntimeBindingTest {
         runCurrent()
         assertEquals(1, http.calls.count { it.first == "A03" })
         assertEquals(9_007_199_254_740_997L, binding.storage.cacheNonce.value)
-        assertEquals(5, http.activeStreams)
+        assertEquals(4, http.activeStreams)
         assertFalse(binding.running.value)
         advanceTimeBy(20_000)
         runCurrent()
@@ -102,7 +101,6 @@ private class TrackingHttp : BusinessHttpClient {
             A.getLatestIndex -> 1
             A.getRunningTurn -> false
             A.getPendingSteer -> emptyList<Nothing>()
-            A.getShellSessions -> emptyMap<Int, ShellSessionState>()
             A.submit -> {
                 submitWait.complete(Unit)
                 awaitCancellation()
@@ -121,7 +119,6 @@ private class TrackingHttp : BusinessHttpClient {
                 A.getLatestIndexFlow -> 1
                 A.getRunningTurnFlow -> false
                 A.getPendingSteerFlow -> emptyList<Nothing>()
-                A.getShellSessionsFlow -> emptyMap<Int, ShellSessionState>()
                 else -> error("Unexpected Agent stream ${route.id}")
             } as R)
             awaitCancellation()

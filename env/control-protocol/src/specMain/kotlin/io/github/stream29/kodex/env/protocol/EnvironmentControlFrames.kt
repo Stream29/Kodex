@@ -158,13 +158,27 @@ public sealed interface EnvironmentControlFrame {
     ) : EnvironmentControlFrame
 
     /**
+     * Asynchronous incremental stdout/stderr chunk emitted for a watched background terminal session.
+     */
+    @Serializable
+    @SerialName("terminal_output_push")
+    public data class TerminalOutputPush(
+        public val generation: ConnectionGeneration,
+        public val sessionId: Int,
+        public val registrationNonce: String,
+        public val offset: ULong,
+        public val dataBase64: String,
+        public val omittedByteCount: ULong = 0uL,
+    ) : EnvironmentControlFrame
+
+    /**
      * Asynchronous push notification emitted when a background terminal session exits on the Agent.
      */
     @Serializable
     @SerialName("terminal_exited_push")
     public data class TerminalExitedPush(
         public val generation: ConnectionGeneration,
-        public val agentId: AgentId,
+        public val agentId: AgentId? = null,
         public val sessionId: Int,
         public val registrationNonce: String,
         public val commandName: String,
@@ -217,15 +231,6 @@ public sealed interface EnvironmentOperation {
         public val yieldTimeMillis: Long = 250L,
         public val maxOutputTokens: Int? = null,
         public val closeInput: Boolean = false,
-    ) : EnvironmentOperation
-
-    @Serializable
-    @SerialName("read_shell_output")
-    public data class ReadShellOutput(
-        public val sessionId: Int,
-        public val offset: ULong,
-        public val limit: UInt,
-        public val registrationNonce: String,
     ) : EnvironmentOperation
 
     @Serializable

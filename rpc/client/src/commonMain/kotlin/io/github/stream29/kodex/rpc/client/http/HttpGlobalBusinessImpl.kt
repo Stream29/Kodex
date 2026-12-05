@@ -10,7 +10,11 @@ import io.github.stream29.kodex.rpc.contract.http.BusinessRequests as B
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusiness
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusinessRoutes as G
 import io.github.stream29.kodex.rpc.models.*
+import io.github.stream29.kodex.utils.shellclient.StdoutSlice
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.emitAll
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.transformWhile
 import kotlinx.serialization.json.JsonObject
 
 public actual fun httpGlobalBusiness(client: BusinessHttpClient, oauth: OAuthAttemptBusiness): GlobalBusiness =
@@ -115,4 +119,57 @@ private class HttpGlobalBusiness(
     override suspend fun forkAgentHistory(agentId: AgentId, untilExclusive: Int, expectedCacheNonce: Long) =
         http.unary(G.forkAgentHistory, P.Agent(agentId), B.HistoryBoundary(untilExclusive, expectedCacheNonce))
     override suspend fun deleteSession(rootAgentId: AgentId) = http.unary(G.deleteSession, P.Root(rootAgentId), Unit)
+
+    override suspend fun spawnEnvironmentTerminal(request: EnvironmentTerminalSpawnRequest) =
+        call(G.spawnEnvironmentTerminal, request)
+
+    override suspend fun listEnvironmentTerminals(environmentName: String?, agentId: AgentId?) =
+        call(G.listEnvironmentTerminals, B.EnvironmentTerminalList(environmentName, agentId))
+
+    override fun listEnvironmentTerminalsFlow(environmentName: String?, agentId: AgentId?) =
+        http.snapshots(G.listEnvironmentTerminalsFlow, Unit, B.EnvironmentTerminalList(environmentName, agentId))
+
+    override suspend fun getEnvironmentTerminalDetails(ref: EnvironmentTerminalRef) =
+        http.unary(G.getEnvironmentTerminalDetails, P.Terminal(ref), Unit)
+
+    override suspend fun readEnvironmentTerminalOutput(
+        ref: EnvironmentTerminalRef,
+        offset: ULong,
+        limit: UInt,
+    ): StdoutSlice = http.unary(
+        G.readEnvironmentTerminalOutput,
+        P.Terminal(ref),
+        B.EnvironmentTerminalRead(offset, limit),
+    )
+
+    override fun followEnvironmentTerminalOutput(
+        ref: EnvironmentTerminalRef,
+        offset: ULong,
+    ): Flow<EnvironmentTerminalFollowChunk> = http.snapshots(
+        G.followEnvironmentTerminalOutput,
+        P.TerminalFollow(ref, offset),
+        Unit,
+    ).transformWhile { chunk ->
+        emit(chunk)
+        chunk.status == EnvironmentTerminalStatus.Running || chunk.nextOffset < chunk.totalByteCount
+    }
+
+    override suspend fun writeEnvironmentTerminal(
+        ref: EnvironmentTerminalRef,
+        request: EnvironmentTerminalWriteRequest,
+    ): EnvironmentTerminalOutputResult = http.unary(G.writeEnvironmentTerminal, P.Terminal(ref), request)
+
+    override fun awaitEnvironmentTerminals(
+        request: EnvironmentTerminalAwaitRequest,
+    ): Flow<EnvironmentTerminalAwaitState> = flow {
+        emitAll(
+            http.snapshots(G.awaitEnvironmentTerminals, Unit, request).transformWhile { state ->
+                emit(state)
+                !state.allDone && !state.timedOut
+            },
+        )
+    }
+
+    override suspend fun killEnvironmentTerminal(ref: EnvironmentTerminalRef) =
+        http.unary(G.killEnvironmentTerminal, P.Terminal(ref), Unit)
 }

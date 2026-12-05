@@ -107,6 +107,8 @@ private class CompletionTrackingProcessSession(
 }
 
 private data object EmptyStdoutBuffer : StdoutBuffer {
+    override val totalByteCount: kotlinx.coroutines.flow.StateFlow<ULong> =
+        kotlinx.coroutines.flow.MutableStateFlow(0uL)
     override suspend fun read(offset: ULong, limit: UInt): StdoutSlice = EmptyStdoutSlice
 }
 

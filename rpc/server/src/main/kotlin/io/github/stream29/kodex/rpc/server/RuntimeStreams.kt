@@ -6,13 +6,10 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.openai.ResponsesStreamEvent
 import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
 import io.github.stream29.kodex.rpc.models.AgentStateValue
-import io.github.stream29.kodex.rpc.models.ShellSessionState
-import io.github.stream29.kodex.tool.unifiedexec.UnifiedExecProcessSession
 import io.github.stream29.kodex.utils.rpcexception.AgentNotActive
 import io.github.stream29.kodex.utils.rpcexception.NoMatchException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
-import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.cancelAndJoin
@@ -28,7 +25,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlin.random.Random
 
-/** Direct in-memory projection of a resident [KodexAgentSession] (state, shells, and captured Output flow). */
+/** Direct in-memory projection of a resident [KodexAgentSession] (state and captured Output flow). */
 internal class RuntimeStreams(
     private val session: KodexAgentSession,
     private val scope: CoroutineScope,
@@ -36,11 +33,9 @@ internal class RuntimeStreams(
     private val activeTextSinkProvider: () -> ActiveTextSink? = { null },
 ) {
     private val stateLock = Mutex()
-    private val shellsLock = Mutex()
     private val snapshotLock = Any()
     private val stateValue = MutableStateFlow<AgentStateValue?>(null)
     private val snapshotValue = MutableStateFlow<AgentStateSnapshot?>(null)
-    private val shellsValue = MutableStateFlow<Map<Int, ShellSessionState>?>(null)
     private var activeOutput: Output? = null
     private var activeProjector: ActiveTextOutputProjector? = null
     private var retainedOutput: Output? = null
@@ -51,15 +46,8 @@ internal class RuntimeStreams(
     private val sessionJob get() = session.coroutineContext.job
 
     suspend fun observeRuntime(): Unit = coroutineScope {
-        launch {
-            session.runtime.state.collect {
-                stateLock.withLock { if (sessionJob.isActive) publishState() }
-            }
-        }
-        launch {
-            observeShells().collect {
-                shellsLock.withLock { if (sessionJob.isActive) publishShells() }
-            }
+        session.runtime.state.collect {
+            stateLock.withLock { if (sessionJob.isActive) publishState() }
         }
     }
 
@@ -81,16 +69,6 @@ internal class RuntimeStreams(
     fun stateSnapshotFlow(): Flow<AgentStateSnapshot> = flow {
         whileActive(stateLock) { publishState() }
         emitAll(snapshotValue.filterNotNull())
-    }.distinctUntilChanged()
-
-    suspend fun getShells(): Map<Int, ShellSessionState> = whileActive(shellsLock) {
-        publishShells()
-        checkNotNull(shellsValue.value)
-    }
-
-    fun shellsFlow(): Flow<Map<Int, ShellSessionState>> = flow {
-        whileActive(shellsLock) { publishShells() }
-        emitAll(shellsValue.filterNotNull())
     }.distinctUntilChanged()
 
     suspend fun currentOutput(): Long? = whileActive(stateLock) {
@@ -177,22 +155,6 @@ internal class RuntimeStreams(
             }
         }
     }
-
-    private fun publishShells() {
-        val next = session.runtime.unifiedExecToolClient.activeSessions.value.mapValues { (_, process) ->
-            process.toShellSessionState()
-        }
-        if (next != shellsValue.value) {
-            shellsValue.value = next
-        }
-    }
-
-    @OptIn(ExperimentalCoroutinesApi::class)
-    private fun observeShells(): Flow<Unit> =
-        session.runtime.unifiedExecToolClient.activeSessions.flatMapLatest { sessions ->
-            if (sessions.isEmpty()) flowOf(Unit)
-            else combine(sessions.values.map { it.exitCode }) { Unit }
-        }
 
     suspend fun close() {
         stateLock.withLock {
@@ -291,9 +253,6 @@ internal class RuntimeStreams(
         }
     }
 }
-
-private fun UnifiedExecProcessSession.toShellSessionState(): ShellSessionState =
-    ShellSessionState(arguments = arguments, registrationNonce = registrationNonce, exitCode = exitCode.value)
 
 private fun KodexAgentStateValue.outputEvents(): SharedFlow<ResponsesStreamEvent>? = when (this) {
     is KodexAgentStateValue.RequestResponse.Message -> events

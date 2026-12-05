@@ -190,7 +190,7 @@ val rpcAuthorizationMatrixTest by testSuite(compartment = { TestCompartment.Real
             assertFailsWith<RpcAuthorizationDeniedException> { agentGlobal.deleteSchedule(own.scheduleId) }
             assertEquals(listOf(other), services.schedules.list(AgentId(99)))
             assertFailsWith<RpcAuthorizationDeniedException> { agentRuntime.getState(AgentId(99)) }
-            assertFailsWith<RpcAuthorizationDeniedException> { agentRuntime.getShellSessions(AgentId(99)) }
+            assertFailsWith<RpcAuthorizationDeniedException> { agentRuntime.getRunningTurn(AgentId(99)) }
             assertFailsWith<RpcAuthorizationDeniedException> {
                 agentRuntime.createAskUser(
                     AgentId(99),

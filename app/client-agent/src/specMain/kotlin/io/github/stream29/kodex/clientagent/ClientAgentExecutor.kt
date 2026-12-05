@@ -51,6 +51,11 @@ public interface ClientAgentExecutor : AutoCloseable {
     public suspend fun cleanupDisconnected()
 
     /**
+     * Stream of incremental output chunks emitted by watched background PTY sessions.
+     */
+    public val terminalOutputPushes: Flow<EnvironmentControlFrame.TerminalOutputPush>
+
+    /**
      * Stream of watched background PTY exit notifications to forward to the Cloud Backend.
      */
     public val terminalExitPushes: Flow<EnvironmentControlFrame.TerminalExitedPush>
@@ -79,6 +84,8 @@ public expect class DefaultClientAgentExecutor : ClientAgentExecutor {
     public override suspend fun cancelCall(callId: ExecutionCallId)
 
     public override suspend fun cleanupDisconnected()
+
+    public override val terminalOutputPushes: Flow<EnvironmentControlFrame.TerminalOutputPush>
 
     public override val terminalExitPushes: Flow<EnvironmentControlFrame.TerminalExitedPush>
 

@@ -38,12 +38,14 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.takeWhile
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -86,6 +88,12 @@ public actual class DefaultClientAgentExecutor internal constructor(
     private val pendingResultSentGates: MutableMap<ExecutionCallId, CompletableDeferred<Unit>> = linkedMapOf()
     private var nextSessionId: Int = 1
 
+    private val mutableTerminalOutputPushes: MutableSharedFlow<EnvironmentControlFrame.TerminalOutputPush> =
+        MutableSharedFlow(extraBufferCapacity = 256)
+
+    public actual override val terminalOutputPushes: Flow<EnvironmentControlFrame.TerminalOutputPush> =
+        mutableTerminalOutputPushes.asSharedFlow()
+
     private val mutableTerminalExitPushes: MutableSharedFlow<EnvironmentControlFrame.TerminalExitedPush> =
         MutableSharedFlow(extraBufferCapacity = 64)
 
@@ -114,7 +122,6 @@ public actual class DefaultClientAgentExecutor internal constructor(
     ): EnvironmentOperationResult = when (operation) {
         is EnvironmentOperation.ExecCommand -> executeShellCommand(callId, agentId, operation, injectedEnv)
         is EnvironmentOperation.WriteStdin -> executeWriteStdin(operation)
-        is EnvironmentOperation.ReadShellOutput -> executeReadShellOutput(operation)
         is EnvironmentOperation.CloseShellSession -> executeCloseShellSession(operation)
         is EnvironmentOperation.ApplyPatch -> executeApplyPatch(operation)
         is EnvironmentOperation.ReadMedia -> executeReadMedia(operation)
@@ -173,6 +180,7 @@ public actual class DefaultClientAgentExecutor internal constructor(
         for (session in sessionsToCleanup) {
             session.disconnected = true
             session.resultSentGate.complete(Unit)
+            session.outputStreamerJob?.cancel()
             session.exitWatcherJob?.cancel()
             processesToTerminate += session.process
         }
@@ -352,30 +360,6 @@ public actual class DefaultClientAgentExecutor internal constructor(
         )
     }
 
-    private suspend fun executeReadShellOutput(
-        operation: EnvironmentOperation.ReadShellOutput,
-    ): EnvironmentOperationResult.ShellOutput {
-        val session = processMutex.withLock { activeShellSessions[operation.sessionId] }
-            ?: throw IllegalArgumentException("Shell session ${operation.sessionId} does not exist or has expired")
-        require(session.registrationNonce == operation.registrationNonce) {
-            "Shell session ${operation.sessionId} registrationNonce mismatch"
-        }
-        val slice = session.process.stdout.read(offset = operation.offset, limit = operation.limit)
-        val exitCode = session.exitCode ?: if (session.process.exitCode.isCompleted) {
-            runCatching { session.process.exitCode.await() }.getOrNull()?.also { session.exitCode = it }
-        } else {
-            null
-        }
-        return EnvironmentOperationResult.ShellOutput(
-            sessionId = session.sessionId,
-            registrationNonce = session.registrationNonce,
-            output = slice.renderedBytes().decodeToString(),
-            exitCode = exitCode,
-            running = exitCode == null,
-            totalBytes = slice.totalByteCount,
-        )
-    }
-
     private suspend fun executeCloseShellSession(
         operation: EnvironmentOperation.CloseShellSession,
     ): EnvironmentOperationResult.ShellOutput {
@@ -389,6 +373,7 @@ public actual class DefaultClientAgentExecutor internal constructor(
         }
         session.closedByClient = true
         session.resultSentGate.complete(Unit)
+        session.outputStreamerJob?.cancel()
         val exitCode = terminateAndAwaitProcess(session.process) ?: session.exitCode
         if (exitCode != null) {
             session.exitCode = exitCode
@@ -430,10 +415,23 @@ public actual class DefaultClientAgentExecutor internal constructor(
                 commandName = commandName,
                 process = process,
                 lastReadOffset = initialOffset,
+                pushedOffset = initialOffset,
                 resultSentGate = resultSentGate,
             ).also { created ->
                 activeShellSessions[allocatedId] = created
             }
+        }
+        tracked.outputStreamerJob = ownerScope.launch(start = CoroutineStart.UNDISPATCHED) {
+            withTimeoutOrNull(ResultSentGateTimeoutMillis) {
+                tracked.resultSentGate.await()
+            }
+            process.stdout.totalByteCount
+                .takeWhile { !tracked.closedByClient && !tracked.disconnected }
+                .collect { total ->
+                    if (total > tracked.pushedOffset) {
+                        pushOutputSinceCursor(tracked)
+                    }
+                }
         }
         tracked.exitWatcherJob = ownerScope.launch(start = CoroutineStart.UNDISPATCHED) {
             val exitCode = try {
@@ -441,6 +439,7 @@ public actual class DefaultClientAgentExecutor internal constructor(
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Throwable) {
+                tracked.outputStreamerJob?.cancel()
                 if (tracked.closedByClient) {
                     delay(UnifiedExecCompletedSessionRetentionMillis.milliseconds)
                 }
@@ -448,13 +447,15 @@ public actual class DefaultClientAgentExecutor internal constructor(
                 return@launch
             }
             tracked.exitCode = exitCode
-            // Ensure initial CallResult(ShellOutput) has been sent before pushing TerminalExitedPush.
+            // Ensure initial CallResult(ShellOutput) has been sent before pushing TerminalOutputPush/TerminalExitedPush.
             withTimeoutOrNull(ResultSentGateTimeoutMillis) {
                 tracked.resultSentGate.await()
             }
-            if (!tracked.closedByClient && !tracked.disconnected && tracked.agentId != null) {
+            tracked.outputStreamerJob?.cancelAndJoin()
+            if (!tracked.closedByClient && !tracked.disconnected) {
+                pushOutputSinceCursor(tracked)
                 val tailOutput = readTailOutput(process)
-                mutableTerminalExitPushes.tryEmit(
+                mutableTerminalExitPushes.emit(
                     EnvironmentControlFrame.TerminalExitedPush(
                         generation = ConnectionGeneration(1L),
                         agentId = tracked.agentId,
@@ -470,6 +471,35 @@ public actual class DefaultClientAgentExecutor internal constructor(
             evictSessionIfSame(tracked)
         }
         return tracked
+    }
+
+    private suspend fun pushOutputSinceCursor(tracked: TrackedShellSession) {
+        tracked.streamMutex.withLock {
+            while (!tracked.closedByClient && !tracked.disconnected) {
+                val slice = runCatching {
+                    tracked.process.stdout.read(
+                        offset = tracked.pushedOffset,
+                        limit = TerminalOutputPushChunkBytes,
+                    )
+                }.getOrNull() ?: return
+                if (slice.nextOffset <= tracked.pushedOffset) return
+                val bytes = if (slice.omittedByteCount > 0uL) slice.renderedBytes() else slice.head
+                if (bytes.isNotEmpty()) {
+                    mutableTerminalOutputPushes.emit(
+                        EnvironmentControlFrame.TerminalOutputPush(
+                            generation = ConnectionGeneration(1L),
+                            sessionId = tracked.sessionId,
+                            registrationNonce = tracked.registrationNonce,
+                            offset = slice.offset,
+                            dataBase64 = Base64.encode(bytes),
+                            omittedByteCount = slice.omittedByteCount,
+                        ),
+                    )
+                }
+                tracked.pushedOffset = slice.nextOffset
+                if (slice.nextOffset >= slice.totalByteCount) return
+            }
+        }
     }
 
     private fun allocateSessionIdLocked(): Int {
@@ -648,11 +678,14 @@ private class TrackedShellSession(
     val commandName: String,
     val process: ProcessSession,
     var lastReadOffset: ULong,
+    var pushedOffset: ULong,
     val resultSentGate: CompletableDeferred<Unit>,
 ) {
+    val streamMutex: Mutex = Mutex()
     var exitCode: Int? = null
     var closedByClient: Boolean = false
     var disconnected: Boolean = false
+    var outputStreamerJob: Job? = null
     var exitWatcherJob: Job? = null
 }
 
@@ -694,3 +727,4 @@ private val EnvironmentHookTimeout = 10.seconds
 private const val ProcessShutdownWaitMillis: Long = 3_000L
 private const val ResultSentGateTimeoutMillis: Long = 2_000L
 private const val TerminalExitTailMaxBytes: ULong = 4096uL
+private const val TerminalOutputPushChunkBytes: UInt = 65_536u

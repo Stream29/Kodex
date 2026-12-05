@@ -101,7 +101,6 @@ import io.github.stream29.kodex.rpc.models.OAuthTarget
 import io.github.stream29.kodex.rpc.models.SessionSpawnRejection
 import io.github.stream29.kodex.rpc.models.SessionSpawnRequest
 import io.github.stream29.kodex.rpc.models.SessionSpawnResult
-import io.github.stream29.kodex.rpc.models.ShellSessionState
 import io.github.stream29.kodex.rpc.models.SubagentSpawnRejection
 import io.github.stream29.kodex.rpc.models.SubagentSpawnRequest
 import io.github.stream29.kodex.rpc.models.SubagentSpawnResult
@@ -115,10 +114,8 @@ import io.github.stream29.kodex.utils.rpcexception.AskAnswerRejected
 import io.github.stream29.kodex.utils.rpcexception.CacheNonceMismatch
 import io.github.stream29.kodex.utils.rpcexception.NoMatchException
 import io.github.stream29.kodex.utils.rpcexception.SessionNotFound
-import io.github.stream29.kodex.utils.rpcexception.ShellSessionNotRegistered
 import io.github.stream29.kodex.utils.shellclient.Shell
 import io.github.stream29.kodex.utils.shellclient.ShellType
-import io.github.stream29.kodex.utils.shellclient.StdoutSlice
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
@@ -207,7 +204,6 @@ private class FakeAgent(
     val state = MutableStateFlow<AgentStateValue>(AgentStateValue.Empty)
     val running = MutableStateFlow(false)
     val pendingSteer = MutableStateFlow<List<AgentCommit.Steerable>>(emptyList())
-    val shellSessions = MutableStateFlow<Map<Int, ShellSessionState>>(emptyMap())
     var turnJob: Job? = null
     var responseJob: Job? = null
     var nextAskId: Int = 1
@@ -1010,35 +1006,6 @@ public actual class FakeBackendServices internal constructor(
             agent.state.value = deriveState(agent.storage)
             agent.updatedAt = Clock.System.now()
         }
-
-        override suspend fun getShellSessions(agentId: AgentId): Map<Int, ShellSessionState> =
-            requireAgent(agentId).shellSessions.value
-
-        override fun getShellSessionsFlow(agentId: AgentId): Flow<Map<Int, ShellSessionState>> = flow {
-            val agent = requireAgent(agentId)
-            agent.shellSessions.collect { emit(it) }
-        }
-
-        override suspend fun readShellSessionOutput(
-            agentId: AgentId,
-            shellSessionId: Int,
-            offset: ULong,
-            limit: UInt,
-            expectedRegistrationNonce: String?,
-        ): StdoutSlice = throw ShellSessionNotRegistered()
-
-        override suspend fun writeShellSessionStdin(
-            agentId: AgentId,
-            shellSessionId: Int,
-            chars: String,
-            closeInput: Boolean,
-        ) = throw ShellSessionNotRegistered()
-
-        override suspend fun closeShellSession(
-            agentId: AgentId,
-            shellSessionId: Int,
-            expectedRegistrationNonce: String?,
-        ) = throw ShellSessionNotRegistered()
 
         override suspend fun getRunningTurn(agentId: AgentId): Boolean = requireAgent(agentId).running.value
         override fun getRunningTurnFlow(agentId: AgentId): Flow<Boolean> = flow {

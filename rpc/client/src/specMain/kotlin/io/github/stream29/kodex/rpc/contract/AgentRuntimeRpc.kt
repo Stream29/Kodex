@@ -14,12 +14,10 @@ import io.github.stream29.kodex.openai.SearchResponse
 import io.github.stream29.kodex.rpc.models.AgentStateValue
 import io.github.stream29.kodex.rpc.models.GeneratedImagePayload
 import io.github.stream29.kodex.rpc.models.ImageGenToolArguments
-import io.github.stream29.kodex.rpc.models.ShellSessionState
 import io.github.stream29.kodex.rpc.models.SubagentSpawnRequest
 import io.github.stream29.kodex.rpc.models.SubagentSpawnResult
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
-import io.github.stream29.kodex.utils.shellclient.StdoutSlice
 import kotlinx.coroutines.flow.Flow
 import kotlinx.rpc.annotations.Rpc
 
@@ -287,80 +285,6 @@ public interface AgentRuntimeRpc {
         agentId: AgentId,
         untilExclusive: Int,
         expectedCacheNonce: Long,
-    ): Unit
-
-    /** Reads the initial shell registry snapshot; subsequent changes use [getShellSessionsFlow]. */
-    public suspend fun getShellSessions(agentId: AgentId): Map<Int, ShellSessionState>
-
-    /**
-     * Includes the current registry and subsequent membership and process-completion changes.
-     *
-     * Keys are the original shell process session IDs, scoped to this Agent. Completed processes
-     * retained for final tool output reads remain in the map with completed=true. Absence and
-     * completion are distinct; this is not a list filtered to running processes.
-     *
-     * Project both registry membership and each registered process's completed state. Mapping
-     * only the registry misses completion updates that do not change membership. The frontend
-     * observes this single value flow and may derive local per-process presentation from it.
-     *
-     * Cancelling collection does not close processes, stop the Agent or renew the Session TTL.
-     * Non-destructive output cursor reads and standard-input writes use [readShellSessionOutput]
-     * and [writeShellSessionStdin].
-     */
-    public fun getShellSessionsFlow(agentId: AgentId): Flow<Map<Int, ShellSessionState>>
-
-    /**
-     * Non-destructively reads buffered output from [shellSessionId] starting at byte [offset]
-     * up to [limit] retained bytes.
-     *
-     * Captures the currently registered process instance in the active backend Agent without
-     * implicitly activating an inactive Agent (`AgentNotActive`) or renewing Session TTL;
-     * unknown or evicted [shellSessionId], or a mismatch with [expectedRegistrationNonce],
-     * fails with `ShellSessionNotRegistered`. A null nonce denotes numeric addressing.
-     * Returns immediately from the captured buffer
-     * snapshot without waiting for future output or consuming buffered bytes.
-     */
-    public suspend fun readShellSessionOutput(
-        agentId: AgentId,
-        shellSessionId: Int,
-        offset: ULong = 0uL,
-        limit: UInt = UInt.MAX_VALUE,
-        expectedRegistrationNonce: String? = null,
-    ): StdoutSlice
-
-    /**
-     * Writes [chars] to [shellSessionId]'s standard input, optionally closing stdin afterwards
-     * when [closeInput] is `true`.
-     *
-     * Captures the currently registered running process instance in the active backend Agent
-     * without implicitly activating an inactive Agent (`AgentNotActive`) or renewing Session
-     * TTL; unknown/evicted [shellSessionId], completed process, or closed input fails. Accepted
-     * writes belong to the backend Agent owner and complete when flushed to the process pipe.
-     */
-    public suspend fun writeShellSessionStdin(
-        agentId: AgentId,
-        shellSessionId: Int,
-        chars: String,
-        closeInput: Boolean = false,
-    ): Unit
-
-    /**
-     * Requests process-tree termination for the currently registered [shellSessionId].
-     *
-     * Resolve the process in the specified Agent and capture that instance; missing Agent or
-     * process, or a mismatch with [expectedRegistrationNonce], fails. A null nonce denotes
-     * numeric addressing. IDs identify current registry entries, not permanent identities across
-     * removal or owner reconstruction. Does not redirect an accepted operation to another entry.
-     *
-     * Preserves the original close behavior: leave registration and final output available for
-     * the backend tool's final read. Returns after requesting termination, not after completion
-     * or output consumption; does not optimistically publish completed=true.
-     * Does not close the Kodex Session, stop the Agent or renew TTL.
-     */
-    public suspend fun closeShellSession(
-        agentId: AgentId,
-        shellSessionId: Int,
-        expectedRegistrationNonce: String? = null,
     ): Unit
 
     /** Reads whether ordinary execution or manual compaction owns the running-turn slot. */

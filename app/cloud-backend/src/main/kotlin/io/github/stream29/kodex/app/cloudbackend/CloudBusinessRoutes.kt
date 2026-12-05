@@ -261,7 +261,6 @@ internal class CloudBusinessRoutes(
                 requireOwn(when (p) {
                     is BusinessParameters.Agent -> p.agentId
                     is BusinessParameters.Ask -> p.agentId
-                    is BusinessParameters.Shell -> p.agentId
                     is BusinessParameters.Output -> p.agentId
                     else -> rejectBusiness(BusinessErrorCode.FORBIDDEN)
                 })

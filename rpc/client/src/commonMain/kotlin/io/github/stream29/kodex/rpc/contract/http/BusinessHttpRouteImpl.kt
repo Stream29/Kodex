@@ -19,6 +19,7 @@ public actual fun BusinessPolicy.authorizationFor(caller: BusinessCaller): Busin
         BusinessPolicy.AgentCliAllowedReadOnly,
         BusinessPolicy.AgentCliAllowedMcp,
         BusinessPolicy.AgentCliAllowedEnvironmentConnect,
+        BusinessPolicy.AgentCliAllowedEnvironmentTerminal,
         -> BusinessAuthorization.Allowed
         BusinessPolicy.AgentCliOwnAgentScoped -> BusinessAuthorization.CheckBoundAgent
     }
@@ -46,6 +47,7 @@ private fun urlFields(
                 JsonPrimitive(BusinessDecimal.longOrNull(raw) ?: invalidUrl())
             }
             BusinessToken.Long -> JsonPrimitive(BusinessDecimal.longOrNull(raw)?.toString() ?: invalidUrl())
+            BusinessToken.ULong -> JsonPrimitive(BusinessDecimal.ulongOrNull(raw)?.toString() ?: invalidUrl())
             BusinessToken.Boolean -> JsonPrimitive(raw.toBooleanStrictOrNull() ?: invalidUrl())
             BusinessToken.Opaque128 -> JsonPrimitive(raw.takeIf(::isBusinessOpaqueReference) ?: invalidUrl())
         }

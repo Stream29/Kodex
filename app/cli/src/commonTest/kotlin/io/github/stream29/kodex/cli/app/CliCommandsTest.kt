@@ -185,7 +185,8 @@ val cliCommandsTest by testSuite {
             listOf("config"), listOf("config", "login"), listOf("config", "status"), listOf("config", "logout"),
             listOf("daemon"), listOf("daemon", "enroll"), listOf("daemon", "register"), listOf("daemon", "run"),
             listOf("environment"), listOf("environment", "list"), listOf("environment", "connect"), listOf("environment", "rename"), listOf("environment", "remove"),
-            listOf("terminal"), listOf("terminal", "read"), listOf("terminal", "write"),
+            listOf("terminal"), listOf("terminal", "spawn"), listOf("terminal", "list"), listOf("terminal", "details"),
+            listOf("terminal", "read"), listOf("terminal", "write"), listOf("terminal", "await"), listOf("terminal", "kill"),
             listOf("ask"), listOf("ask", "create"), listOf("ask", "answer"),
             listOf("schedule"), listOf("schedule", "create"),
             listOf("session"), listOf("session", "list"), listOf("session", "spawn"),
@@ -340,8 +341,13 @@ val cliCommandsTest by testSuite {
             listOf("daemon", "run", "--password"),
             listOf("daemon", "run", "--reconnect-delay-ms", "0"),
             listOf("daemon", "run", "--reconnect-delay-ms", "-10"),
-            listOf("terminal", "write", "1"),
-            listOf("terminal", "write", "1", "hello", "--stdin"),
+            listOf("terminal", "write", "AAAAAAAAAAAAAAAAAAAAAA"),
+            listOf("terminal", "write", "AAAAAAAAAAAAAAAAAAAAAA", "hello", "--stdin"),
+            listOf("terminal", "spawn", "--ttl", "0", "echo hi"),
+            listOf("terminal", "spawn", "--yield-ms", "-1", "echo hi"),
+            listOf("terminal", "read", "not-a-valid-ref"),
+            listOf("terminal", "await", "not-a-valid-ref"),
+            listOf("terminal", "await", "AAAAAAAAAAAAAAAAAAAAAA", "--timeout-ms", "-1"),
             listOf("ask", "get", "0"),
             listOf("schedule", "create", "-d", "ping"),
             listOf("schedule", "create", "-d", "ping", "--delay-seconds", "0"),
@@ -595,6 +601,56 @@ val cliCommandsTest by testSuite {
             { _, _ -> },
             withMcpDomains = { _, _ -> fail("Built-in environment domain must NEVER be shadowed by MCP") },
         ) { fail("Unknown environment subcommand must not execute") })
+    }
+
+    test("terminal environment-first subcommands parse and validate flags cleanly") {
+        val refA = io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef("AAAAAAAAAAAAAAAAAAAAAA")
+        val refB = io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef("BBBBBBBBBBBBBBBBBBBBBA")
+
+        assertEquals(0, dispatchCli(
+            listOf("terminal", "spawn", "--env", "macbook", "--cwd", "/repo", "--yield-ms", "2500", "--ttl", "120", "--no-tty", "--no-login", "make test"),
+            { msg, _ -> fail(msg) },
+        ) { leaf ->
+            val spawn = assertIs<TerminalSpawnCommand>(leaf)
+            assertEquals("macbook", spawn.environmentName)
+            assertEquals("/repo", spawn.cwd)
+            assertEquals(2500L, spawn.yieldTimeMs)
+            assertEquals(120L, spawn.ttlSeconds)
+            assertTrue(spawn.noTty)
+            assertTrue(spawn.noLogin)
+            assertEquals("make test", spawn.command)
+            0
+        })
+
+        assertEquals(0, dispatchCli(listOf("terminal", "list", "--env", "win11"), { msg, _ -> fail(msg) }) { leaf ->
+            assertEquals("win11", assertIs<TerminalListCommand>(leaf).environmentName)
+            0
+        })
+
+        assertEquals(0, dispatchCli(listOf("terminal", "details", refA.value), { msg, _ -> fail(msg) }) { leaf ->
+            assertEquals(refA, assertIs<TerminalDetailsCommand>(leaf).ref)
+            0
+        })
+
+        assertEquals(0, dispatchCli(listOf("terminal", "read", refA.value, "--follow", "--offset", "16"), { msg, _ -> fail(msg) }) { leaf ->
+            val read = assertIs<TerminalReadCommand>(leaf)
+            assertEquals(refA, read.ref)
+            assertEquals(16uL, read.offset)
+            assertTrue(read.follow)
+            0
+        })
+
+        assertEquals(0, dispatchCli(listOf("terminal", "await", refA.value, refB.value, "--timeout-ms", "4500"), { msg, _ -> fail(msg) }) { leaf ->
+            val awaitCmd = assertIs<TerminalAwaitCommand>(leaf)
+            assertEquals(listOf(refA, refB), awaitCmd.refs)
+            assertEquals(4500L, awaitCmd.timeoutMs)
+            0
+        })
+
+        assertEquals(0, dispatchCli(listOf("terminal", "kill", refA.value), { msg, _ -> fail(msg) }) { leaf ->
+            assertEquals(refA, assertIs<TerminalKillCommand>(leaf).ref)
+            0
+        })
     }
 
     test("runtime failures propagate rather than becoming parser errors") {

@@ -810,8 +810,8 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                             val groups = ports.global.listSessionGroups()
                             assertTrue(groups.any { it.environmentId == b.value && it.cwd == sharedDir })
                             assertFalse(groups.any { it.environmentId == a.value && it.cwd == sharedDir })
-                            assertFailsWith<BusinessCallException> {
-                                ports.agent.writeShellSessionStdin(created, termASid, "after-switch", false)
+                            assertFailsWith<UnifiedExecToolException> {
+                                execClient.activeSessions.value.getValue(termASid).writeStdin("after-switch", false)
                             }
 
                             // Stale baseline conflict rejects cleanly without mutation.

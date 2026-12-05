@@ -11,18 +11,14 @@ import io.github.stream29.kodex.rpc.contract.http.BusinessBudget.*
 import io.github.stream29.kodex.rpc.contract.http.BusinessPolicy.*
 import io.github.stream29.kodex.rpc.contract.http.BusinessScope.*
 import io.github.stream29.kodex.rpc.models.*
-import io.github.stream29.kodex.utils.shellclient.StdoutSlice
 import kotlinx.serialization.builtins.ListSerializer
-import kotlinx.serialization.builtins.MapSerializer
 import kotlinx.serialization.builtins.serializer
 import kotlin.reflect.KFunction
 
 private val active = arrayOf(AGENT_NOT_FOUND, AGENT_NOT_ACTIVE)
 private val history = arrayOf(*active, CACHE_NONCE_MISMATCH)
-private val shell = arrayOf(*active, SHELL_NOT_REGISTERED)
 private val provider = arrayOf(*active, PROVIDER_UNAVAILABLE, PROVIDER_FAILED)
 private val pendingSteer = ListSerializer(AgentCommit.Steerable.serializer())
-private val shellSessions = MapSerializer(Int.serializer(), ShellSessionState.serializer())
 
 /** Runtime HTTP registrations. Active output is text only, separate from state and history. */
 public object AgentBusinessRoutes {
@@ -113,25 +109,6 @@ public object AgentBusinessRoutes {
         a("A26", AgentBusiness::revertHistory, "/agents/{agentId}/history/revert", HistoryWindow,
         OperatorOnly, errors = arrayOf(AGENT_NOT_FOUND, TURN_BUSY, CACHE_NONCE_MISMATCH, INVALID_HISTORY_BOUNDARY))
         .command(agentUrl, BusinessRequests.HistoryBoundary.serializer(), W)
-    public val getShellSessions: BusinessHttpRoute<BusinessParameters.Agent, Unit, Map<Int, ShellSessionState>> =
-        a("A27", AgentBusiness::getShellSessions, "/agents/{agentId}/shell-sessions", ActiveAgent,
-        errors = active).get(agentUrl, shellSessions, QX)
-    public val getShellSessionsFlow: BusinessHttpRoute<BusinessParameters.Agent, Unit, Map<Int, ShellSessionState>> =
-        a("A28", AgentBusiness::getShellSessionsFlow, "/agents/{agentId}/shell-sessions/changes",
-        ActiveAgent, errors = active).watch(agentUrl, shellSessions)
-    public val readShellSessionOutput: BusinessHttpRoute<BusinessParameters.Shell, BusinessRequests.ReadShell, StdoutSlice> =
-        a("A29", AgentBusiness::readShellSessionOutput,
-        "/agents/{agentId}/shell-sessions/{shellSessionId}/output", RegisteredShell, errors = shell)
-        .post(shellUrl, BusinessRequests.ReadShell.serializer(), StdoutSlice.serializer(), QX,
-            recovery = BusinessRecovery.RetryBoundShellRead)
-    public val writeShellSessionStdin: BusinessHttpRoute<BusinessParameters.Shell, BusinessRequests.WriteShell, Unit> =
-        a("A30", AgentBusiness::writeShellSessionStdin,
-        "/agents/{agentId}/shell-sessions/{shellSessionId}/stdin", RegisteredShell,
-        errors = arrayOf(*shell, SHELL_STDIN_CLOSED)).command(shellUrl, BusinessRequests.WriteShell.serializer(), WX)
-    public val closeShellSession: BusinessHttpRoute<BusinessParameters.Shell, BusinessRequests.CloseShell, Unit> =
-        a("A31", AgentBusiness::closeShellSession,
-        "/agents/{agentId}/shell-sessions/{shellSessionId}/close", RegisteredShell, errors = shell)
-        .command(shellUrl, BusinessRequests.CloseShell.serializer(), W)
     public val getRunningTurn: BusinessHttpRoute<BusinessParameters.Agent, Unit, Boolean> =
         a("A32", AgentBusiness::getRunningTurn, "/agents/{agentId}/turn/running", CurrentTurn,
         errors = arrayOf(AGENT_NOT_FOUND)).get(agentUrl, Boolean.serializer(), Q)
@@ -154,8 +131,7 @@ public object AgentBusinessRoutes {
         spawnSubagent, completeAgent, keepAgentAlive, getCacheNonce, getCacheNonceFlow, getLatestIndex, getLatestIndexFlow,
         countCommitsIn, getFirstCommitsIn, getLastCommitsIn, compareAndSetSettings, getState, getStateFlow, followText,
         submit, submitAskUserAnswer, getPendingSteer, getPendingSteerFlow, createAskUser, runWebSearch, generateImage,
-        resume, requestResume, forcedCompact, clearPending, revertHistory, getShellSessions, getShellSessionsFlow,
-        readShellSessionOutput, writeShellSessionStdin, closeShellSession, getRunningTurn, getRunningTurnFlow, cancelRunningTurn,
+        resume, requestResume, forcedCompact, clearPending, revertHistory, getRunningTurn, getRunningTurnFlow, cancelRunningTurn,
         getWorkspace, compareAndSetWorkspace,
     )
 }

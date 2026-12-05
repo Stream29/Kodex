@@ -26,11 +26,16 @@ internal val rootUrl = BusinessUrl(
 internal val askUrl = BusinessUrl(
     BusinessParameters.Ask.serializer(), path = listOf(agentField, BusinessUrlField("askId", BusinessToken.AskId)),
 )
-internal val shellUrl = BusinessUrl(
-    BusinessParameters.Shell.serializer(), path = listOf(agentField, BusinessUrlField("shellSessionId", BusinessToken.Int)),
-)
 internal val attemptUrl = BusinessUrl(
     BusinessParameters.Attempt.serializer(), path = listOf(BusinessUrlField("ref", BusinessToken.Opaque128)),
+)
+internal val terminalUrl = BusinessUrl(
+    BusinessParameters.Terminal.serializer(), path = listOf(BusinessUrlField("ref", BusinessToken.Opaque128)),
+)
+internal val terminalFollowUrl = BusinessUrl(
+    BusinessParameters.TerminalFollow.serializer(),
+    path = listOf(BusinessUrlField("ref", BusinessToken.Opaque128)),
+    query = listOf(BusinessUrlField("offset", BusinessToken.ULong)),
 )
 internal val catalogUrl = BusinessUrl(
     BusinessParameters.Catalog.serializer(), query = listOf(BusinessUrlField("includeArchived", BusinessToken.Boolean)),

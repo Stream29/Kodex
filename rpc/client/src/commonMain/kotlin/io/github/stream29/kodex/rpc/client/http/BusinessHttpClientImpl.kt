@@ -31,7 +31,6 @@ private class HttpBusinessClient(private val transport: BusinessHttpTransport) :
         val prepared = prepare(route, parameters, body)
         val canRetry = when (route.recovery) {
             BusinessRecovery.RetrySameQuery -> true
-            BusinessRecovery.RetryBoundShellRead -> !(body as BusinessRequests.ReadShell).expectedRegistrationNonce.isNullOrBlank()
             else -> false
         }
         val failure = try {

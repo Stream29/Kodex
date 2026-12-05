@@ -14,7 +14,7 @@ import io.github.stream29.kodex.env.protocol.RemoteCallState
 public data class EnvironmentTerminalExitedEvent(
     public val environmentId: EnvironmentId,
     public val generation: ConnectionGeneration,
-    public val agentId: AgentId,
+    public val agentId: AgentId?,
     public val sessionId: Int,
     public val registrationNonce: String,
     public val commandName: String,

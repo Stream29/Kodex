@@ -59,6 +59,7 @@ internal class MockBackendWsServer(
     private val heartbeats = mutableMapOf<EnvironmentId, Channel<EnvironmentControlFrame.Heartbeat>>()
     private val drainings = mutableMapOf<EnvironmentId, Channel<EnvironmentControlFrame.AgentDraining>>()
     private val terminalPushes = mutableMapOf<EnvironmentId, Channel<EnvironmentControlFrame.TerminalExitedPush>>()
+    private val terminalOutputPushes = mutableMapOf<EnvironmentId, Channel<EnvironmentControlFrame.TerminalOutputPush>>()
     private val mcpPushes = mutableMapOf<EnvironmentId, Channel<EnvironmentControlFrame.McpStdioStatePush>>()
     private val callResults = mutableMapOf<ExecutionCallId, CompletableDeferred<EnvironmentControlFrame.CallResult>>()
 
@@ -134,6 +135,9 @@ internal class MockBackendWsServer(
                             }
                             is EnvironmentControlFrame.CallResult -> {
                                 resultDeferred(decoded.callId).complete(decoded)
+                            }
+                            is EnvironmentControlFrame.TerminalOutputPush -> {
+                                terminalOutputPushChannel(hello.environmentId).trySend(decoded)
                             }
                             is EnvironmentControlFrame.TerminalExitedPush -> {
                                 terminalPushChannel(hello.environmentId).trySend(decoded)
@@ -299,6 +303,13 @@ internal class MockBackendWsServer(
         terminalPushChannel(environmentId).receive()
     }
 
+    suspend fun awaitTerminalOutputPush(
+        environmentId: EnvironmentId,
+        timeoutMillis: Long = 10_000L,
+    ): EnvironmentControlFrame.TerminalOutputPush = withTimeout(timeoutMillis) {
+        terminalOutputPushChannel(environmentId).receive()
+    }
+
     suspend fun awaitMcpState(
         environmentId: EnvironmentId,
         predicate: (EnvironmentControlFrame.McpStdioStatePush) -> Boolean,
@@ -329,6 +340,11 @@ internal class MockBackendWsServer(
 
     private suspend fun terminalPushChannel(envId: EnvironmentId): Channel<EnvironmentControlFrame.TerminalExitedPush> =
         stateMutex.withLock { terminalPushes.getOrPut(envId) { Channel(Channel.UNLIMITED) } }
+
+    private suspend fun terminalOutputPushChannel(
+        envId: EnvironmentId,
+    ): Channel<EnvironmentControlFrame.TerminalOutputPush> =
+        stateMutex.withLock { terminalOutputPushes.getOrPut(envId) { Channel(Channel.UNLIMITED) } }
 
     private suspend fun mcpPushChannel(envId: EnvironmentId): Channel<EnvironmentControlFrame.McpStdioStatePush> =
         stateMutex.withLock { mcpPushes.getOrPut(envId) { Channel(Channel.UNLIMITED) } }

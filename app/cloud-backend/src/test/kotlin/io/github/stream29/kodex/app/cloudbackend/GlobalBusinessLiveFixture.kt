@@ -114,6 +114,7 @@ internal suspend fun withGlobalBusinessLiveFixture(block: suspend GlobalLiveFixt
                 val eofGroups = AtomicBoolean(false)
                 val eofGroup = AtomicBoolean(false)
                 val admission = CloudCommandAdmission(redis, "fhp04-${UUID.randomUUID()}")
+                val envTerminalStore = checkNotNull(hub.terminalStore)
                 val notice = launch { listenForBrowserRevocations(database) { subscriptions.reverifyActive(browserOnly = true) } }
                 val netty = embeddedServer(Netty, configure = {
                     connector { host = "127.0.0.1"; port = 0 }
@@ -157,7 +158,10 @@ internal suspend fun withGlobalBusinessLiveFixture(block: suspend GlobalLiveFixt
                         }, observe = { event ->
                             observations.add(event)
                             logBusinessObservation(event)
-                        }) { registerGlobalDomains(services.global) }
+                        }) {
+                            registerGlobalDomains(services.global)
+                            registerEnvironmentTerminalDomains(hub, envTerminalStore)
+                        }
                     }
                 }
                 try {

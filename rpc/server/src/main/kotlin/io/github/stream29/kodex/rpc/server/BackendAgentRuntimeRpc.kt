@@ -36,7 +36,6 @@ import io.github.stream29.kodex.rpc.models.AgentStateValue
 import io.github.stream29.kodex.rpc.models.GeneratedImagePayload
 import io.github.stream29.kodex.rpc.models.ImageGenToolArguments
 import io.github.stream29.kodex.rpc.models.Notification
-import io.github.stream29.kodex.rpc.models.ShellSessionState
 import io.github.stream29.kodex.rpc.models.SubagentSpawnRejection
 import io.github.stream29.kodex.rpc.models.SubagentSpawnRequest
 import io.github.stream29.kodex.rpc.models.SubagentSpawnResult
@@ -45,8 +44,6 @@ import io.github.stream29.kodex.tool.imagegeneration.ImagePayloadInputRejected
 import io.github.stream29.kodex.tool.imagegeneration.ImagePayloadProviderFailed
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
-import io.github.stream29.kodex.tool.unifiedexec.UnifiedExecProcessSession
-import io.github.stream29.kodex.tool.unifiedexec.ShellStdinClosed
 import io.github.stream29.kodex.tool.webrun.WebRunToolClient
 import io.github.stream29.kodex.utils.coroutines.supervisorChildScope
 import io.github.stream29.kodex.utils.rpcexception.AgentRunFailureReported
@@ -58,9 +55,7 @@ import io.github.stream29.kodex.utils.rpcexception.NoMatchException
 import io.github.stream29.kodex.utils.rpcexception.AgentNotActive
 import io.github.stream29.kodex.utils.rpcexception.AgentNotFound
 import io.github.stream29.kodex.utils.rpcexception.AgentCompleted
-import io.github.stream29.kodex.utils.rpcexception.ShellSessionNotRegistered
 import io.github.stream29.kodex.utils.rpcexception.SubagentCompletionNoticeFailed
-import io.github.stream29.kodex.utils.shellclient.StdoutSlice
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -590,58 +585,6 @@ internal class BackendAgentRuntimeRpc(
         }
     }
 
-    override suspend fun getShellSessions(agentId: AgentId): Map<Int, ShellSessionState> =
-        view(agentId).streams.getShells()
-
-    override fun getShellSessionsFlow(agentId: AgentId): Flow<Map<Int, ShellSessionState>> = flow {
-        val view = view(agentId)
-        emitAll(view.session.observeActive(checkAdmission, view.streams.shellsFlow()))
-    }
-
-    override suspend fun readShellSessionOutput(
-        agentId: AgentId,
-        shellSessionId: Int,
-        offset: ULong,
-        limit: UInt,
-        expectedRegistrationNonce: String?,
-    ): StdoutSlice {
-        currentCoroutineContext().ensureActive()
-        val session = openSession(agentId)
-        val shell = session.runtime.unifiedExecToolClient.activeSessions.value
-            .registeredShell(shellSessionId, expectedRegistrationNonce)
-        val output = shell.readOutput(offset = offset, limit = limit)
-        currentCoroutineContext().ensureActive()
-        if (repository.openSessions.value[agentId] !== session || !session.coroutineContext.job.isActive) {
-            throw AgentNotActive()
-        }
-        return output
-    }
-
-    override suspend fun writeShellSessionStdin(
-        agentId: AgentId,
-        shellSessionId: Int,
-        chars: String,
-        closeInput: Boolean,
-    ): Unit =
-        command(agentId) {
-            val shellSession = runtime.unifiedExecToolClient.activeSessions.value[shellSessionId]
-                ?: throw AgentStdinSessionMissing()
-            if (chars.isNotEmpty() && shellSession.exitCode.value != null) {
-                throw ShellStdinClosed("Process standard input is closed.")
-            }
-            shellSession.writeStdin(chars = chars, closeInput = closeInput)
-        }
-
-    override suspend fun closeShellSession(
-        agentId: AgentId,
-        shellSessionId: Int,
-        expectedRegistrationNonce: String?,
-    ): Unit =
-        command(agentId) {
-            runtime.unifiedExecToolClient.activeSessions.value
-                .registeredShell(shellSessionId, expectedRegistrationNonce).close()
-        }
-
     override suspend fun getRunningTurn(agentId: AgentId): Boolean {
         checkAdmission()
         val localSession = activeLocalSession(agentId)
@@ -709,17 +652,6 @@ internal fun <T> KodexAgentSession.observeActive(
         completionHandle.dispose()
         watcher.cancel()
     }
-}
-
-internal fun Map<Int, UnifiedExecProcessSession>.registeredShell(
-    id: Int,
-    expectedRegistrationNonce: String?,
-): UnifiedExecProcessSession {
-    val shell = this[id] ?: throw ShellSessionNotRegistered()
-    if (expectedRegistrationNonce != null && expectedRegistrationNonce != shell.registrationNonce) {
-        throw ShellSessionNotRegistered()
-    }
-    return shell
 }
 
 private val CompletionLogger = KotlinLogging.logger("SubagentCompletion")

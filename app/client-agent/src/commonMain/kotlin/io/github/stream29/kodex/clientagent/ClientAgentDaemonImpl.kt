@@ -340,6 +340,14 @@ public actual class ClientAgentDaemon internal constructor(
             }
 
             callsScope.launch {
+                executor.terminalOutputPushes.collect { push ->
+                    runCatching {
+                        sendFrame(push.copy(generation = welcome.connectionGeneration))
+                    }
+                }
+            }
+
+            callsScope.launch {
                 executor.terminalExitPushes.collect { push ->
                     runCatching {
                         sendFrame(push.copy(generation = welcome.connectionGeneration))
@@ -388,6 +396,7 @@ public actual class ClientAgentDaemon internal constructor(
                     is EnvironmentControlFrame.AgentHello,
                     is EnvironmentControlFrame.BackendWelcome,
                     is EnvironmentControlFrame.CallResult,
+                    is EnvironmentControlFrame.TerminalOutputPush,
                     is EnvironmentControlFrame.TerminalExitedPush,
                     is EnvironmentControlFrame.McpStdioStatePush,
                     -> Unit

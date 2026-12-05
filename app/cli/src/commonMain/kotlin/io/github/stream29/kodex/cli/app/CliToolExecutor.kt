@@ -44,6 +44,15 @@ import io.github.stream29.kodex.rpc.contract.http.GlobalBusiness
 import io.github.stream29.kodex.rpc.models.GeneratedImageArtifact
 import io.github.stream29.kodex.rpc.models.AgentSqlError
 import io.github.stream29.kodex.rpc.models.AgentSqlInputBytes
+import io.github.stream29.kodex.rpc.models.EnvironmentTerminalAwaitRequest
+import io.github.stream29.kodex.rpc.models.EnvironmentTerminalAwaitState
+import io.github.stream29.kodex.rpc.models.EnvironmentTerminalFollowChunk
+import io.github.stream29.kodex.rpc.models.EnvironmentTerminalOutputResult
+import io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef
+import io.github.stream29.kodex.rpc.models.EnvironmentTerminalSpawnRequest
+import io.github.stream29.kodex.rpc.models.EnvironmentTerminalStatus
+import io.github.stream29.kodex.rpc.models.EnvironmentTerminalSummary
+import io.github.stream29.kodex.rpc.models.EnvironmentTerminalWriteRequest
 import io.github.stream29.kodex.rpc.models.ImageGenToolArguments
 import io.github.stream29.kodex.rpc.models.MaxMediaPayloadBytes
 import io.github.stream29.kodex.rpc.models.ReferencedImageInput
@@ -76,6 +85,7 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.firstOrNull
+import kotlinx.coroutines.flow.last
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.io.files.Path
 import kotlinx.serialization.KSerializer
@@ -89,27 +99,8 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 
 @Serializable
-internal data class CliTerminalSummary(
-    @SerialName("session_id")
-    val sessionId: Int,
-    val command: String,
-    val workdir: String? = null,
-    val completed: Boolean,
-)
-
-@Serializable
-internal data class CliTerminalWriteOutput(
-    @SerialName("session_id")
-    val sessionId: Int,
-    @SerialName("bytes_written")
-    val bytesWritten: Int,
-    val eof: Boolean,
-)
-
-@Serializable
-internal data class CliTerminalKillOutput(
-    @SerialName("session_id")
-    val sessionId: Int,
+internal data class CliEnvironmentTerminalKillOutput(
+    val ref: EnvironmentTerminalRef,
     val terminated: Boolean,
 )
 
@@ -404,68 +395,82 @@ internal suspend fun executeCliToolCommand(
     writeStderr: (String) -> Unit = { printCliMessage(it, true) },
 ): Int {
     when (command) {
+        is TerminalSpawnCommand -> {
+            val result = services.global.spawnEnvironmentTerminal(
+                EnvironmentTerminalSpawnRequest(
+                    environmentName = command.environmentName,
+                    command = command.command,
+                    cwd = command.cwd,
+                    shell = command.shell,
+                    yieldTimeMs = command.yieldTimeMs,
+                    maxOutputTokens = command.maxOutputTokens,
+                    tty = !command.noTty,
+                    login = !command.noLogin,
+                    ttlSeconds = command.ttlSeconds,
+                ),
+            )
+            writeStdout(CliToolJson.encodeToString(EnvironmentTerminalOutputResult.serializer(), result))
+        }
         is TerminalListCommand -> {
-            val agentId = resolveTargetAgentId(command.agent, env)
-            services.agent.keepAgentAlive(agentId)
-            val sessions = services.agent.getShellSessions(agentId)
-                .entries
-                .sortedBy { it.key }
-                .map { (id, state) ->
-                    CliTerminalSummary(
-                        sessionId = id,
-                        command = state.arguments.command,
-                        workdir = state.arguments.workdir,
-                        completed = state.completed,
-                    )
-                }
-            writeStdout(CliToolJson.encodeToString(ListSerializer(CliTerminalSummary.serializer()), sessions))
+            val terminals = services.global.listEnvironmentTerminals(command.environmentName)
+            writeStdout(CliToolJson.encodeToString(ListSerializer(EnvironmentTerminalSummary.serializer()), terminals))
+        }
+        is TerminalDetailsCommand -> {
+            val summary = withTerminalRegistration { services.global.getEnvironmentTerminalDetails(command.ref) }
+            writeStdout(CliToolJson.encodeToString(EnvironmentTerminalSummary.serializer(), summary))
         }
         is TerminalReadCommand -> {
-            val agentId = resolveTargetAgentId(command.agent, env)
-            services.agent.keepAgentAlive(agentId)
-            val slice = withTerminalRegistration {
-                services.agent.readShellSessionOutput(
-                    agentId = agentId,
-                    shellSessionId = command.sessionId,
-                    offset = command.offset,
-                    limit = command.limit,
-                )
+            if (command.follow) {
+                var emittedAny = false
+                withTerminalRegistration {
+                    services.global.followEnvironmentTerminalOutput(command.ref, command.offset).collect { chunk ->
+                        val isTerminal = chunk.status != EnvironmentTerminalStatus.Running
+                        if (!emittedAny || chunk.text.isNotEmpty() || isTerminal) {
+                            writeStdout(CliToolJson.encodeToString(EnvironmentTerminalFollowChunk.serializer(), chunk))
+                            emittedAny = true
+                        }
+                    }
+                }
+            } else {
+                val slice = withTerminalRegistration {
+                    services.global.readEnvironmentTerminalOutput(command.ref, command.offset, command.limit)
+                }
+                writeStdout(CliToolJson.encodeToString(StdoutSlice.serializer(), slice))
             }
-            writeStdout(CliToolJson.encodeToString(StdoutSlice.serializer(), slice))
         }
         is TerminalWriteCommand -> {
-            val agentId = resolveTargetAgentId(command.agent, env)
             val text = when {
                 command.useStdin -> readStdin()
                 command.chars != null -> command.chars!!
                 else -> ""
             }
-            services.agent.keepAgentAlive(agentId)
-            services.agent.writeShellSessionStdin(
-                agentId = agentId,
-                shellSessionId = command.sessionId,
-                chars = text,
-                closeInput = command.closeInput,
-            )
-            writeStdout(
-                CliToolJson.encodeToString(
-                    CliTerminalWriteOutput.serializer(),
-                    CliTerminalWriteOutput(
-                        sessionId = command.sessionId,
-                        bytesWritten = text.encodeToByteArray().size,
-                        eof = command.closeInput,
+            val result = withTerminalRegistration {
+                services.global.writeEnvironmentTerminal(
+                    ref = command.ref,
+                    request = EnvironmentTerminalWriteRequest(
+                        chars = text,
+                        closeInput = command.closeInput,
+                        yieldTimeMs = command.yieldTimeMs,
+                        maxOutputTokens = command.maxOutputTokens,
                     ),
-                ),
-            )
+                )
+            }
+            writeStdout(CliToolJson.encodeToString(EnvironmentTerminalOutputResult.serializer(), result))
+        }
+        is TerminalAwaitCommand -> {
+            val state = withTerminalRegistration {
+                services.global.awaitEnvironmentTerminals(
+                    EnvironmentTerminalAwaitRequest(refs = command.refs, timeoutMs = command.timeoutMs),
+                ).last()
+            }
+            writeStdout(CliToolJson.encodeToString(EnvironmentTerminalAwaitState.serializer(), state))
         }
         is TerminalKillCommand -> {
-            val agentId = resolveTargetAgentId(command.agent, env)
-            services.agent.keepAgentAlive(agentId)
-            withTerminalRegistration { services.agent.closeShellSession(agentId, command.sessionId) }
+            withTerminalRegistration { services.global.killEnvironmentTerminal(command.ref) }
             writeStdout(
                 CliToolJson.encodeToString(
-                    CliTerminalKillOutput.serializer(),
-                    CliTerminalKillOutput(sessionId = command.sessionId, terminated = true),
+                    CliEnvironmentTerminalKillOutput.serializer(),
+                    CliEnvironmentTerminalKillOutput(ref = command.ref, terminated = true),
                 ),
             )
         }

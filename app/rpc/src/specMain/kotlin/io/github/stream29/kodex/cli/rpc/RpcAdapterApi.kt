@@ -50,7 +50,8 @@ import io.github.stream29.kodex.rpc.contract.GlobalRpc
 import io.github.stream29.kodex.rpc.contract.SuspendMutableStateFlow
 import io.github.stream29.kodex.rpc.models.AgentStateValue
 import io.github.stream29.kodex.rpc.models.BackendSettings
-import io.github.stream29.kodex.rpc.models.ShellSessionState
+import io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef
+import io.github.stream29.kodex.rpc.models.EnvironmentTerminalSummary
 import io.github.stream29.kodex.utils.shellclient.StdoutSlice
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 import kotlinx.coroutines.CoroutineScope
@@ -134,7 +135,7 @@ public expect class RpcSessionBinding {
     public val state: StateFlow<AgentStateValue>
     public val displayState: StateFlow<KodexAgentStateValue>
     public val running: StateFlow<Boolean>
-    public val shellSessions: StateFlow<Map<Int, ShellSessionState>>
+    public val environmentTerminals: StateFlow<Map<Int, EnvironmentTerminalSummary>>
     public val settings: SuspendMutableStateFlow<KodexAgentSettings>
     public val pendingSteer: StateFlow<List<AgentCommit.Steerable>>
     public val tokenCount: StateFlow<LlmRequestMeta?>
@@ -145,8 +146,8 @@ public expect class RpcSessionBinding {
     public suspend fun forcedCompact(): Int
     public suspend fun clearPending(): Int
     public suspend fun submitAskUserAnswer(askId: AskId, response: RequestUserInputResponse): Unit
-    public suspend fun readShellSessionOutput(id: Int, offset: ULong, limit: UInt, registrationNonce: String): StdoutSlice
-    public suspend fun closeShellSession(id: Int, registrationNonce: String): Unit
+    public suspend fun readEnvironmentTerminalOutput(ref: EnvironmentTerminalRef, offset: ULong, limit: UInt): StdoutSlice
+    public suspend fun killEnvironmentTerminal(ref: EnvironmentTerminalRef): Unit
     public suspend fun revertHistory(untilExclusive: Int, selectedCacheNonce: Long): Unit
     public suspend fun forkHistory(untilExclusive: Int, selectedCacheNonce: Long): AgentId
     public suspend fun readCreatedAt(): Instant?
