@@ -42,6 +42,8 @@ public data class AcpHotSnapshot(
     public val updatedAtMs: Long = 0L,
 )
 
+public data class AcpCatalogHotState(public val snapshot: AcpHotSnapshot?, public val queueSize: Int)
+
 /**
  * Hot-state backing for ACP sessions (`kodex:acp:v1`).
  *
@@ -56,6 +58,9 @@ public data class AcpHotSnapshot(
  */
 public interface AcpHotStateBacking {
     public suspend fun getSnapshot(sessionId: AcpSessionId): AcpHotSnapshot?
+
+    /** Reads each requested ID's snapshot and independent queue length, even if the snapshot is absent. */
+    public suspend fun readCatalogHotStates(sessionIds: List<AcpSessionId>): Map<AcpSessionId, AcpCatalogHotState>
 
     /** Single-flight CAS: `Detached` (or absent) -> `Attaching`. Returns true iff this caller won. */
     public suspend fun tryBeginAttach(
@@ -107,6 +112,7 @@ public interface AcpHotStateBacking {
 
 public const val DefaultAcpRedisKeyPrefix: String = "kodex:acp:v1"
 public const val DefaultAcpDetachedTtlMillis: Long = 600_000L
+private const val AcpCatalogRedisBatchSize = 128
 
 /** Redis implementation of [AcpHotStateBacking] sharing [SharedRedisClient] and [RedisPubSubBus]. */
 public class RedisAcpHotStateBacking(
@@ -160,8 +166,25 @@ public class RedisAcpHotStateBacking(
         }
     }
 
-    override suspend fun getSnapshot(sessionId: AcpSessionId): AcpHotSnapshot? {
-        val map = cmd().hgetall(stateKey(sessionId)).await()
+    override suspend fun getSnapshot(sessionId: AcpSessionId): AcpHotSnapshot? =
+        decodeSnapshot(cmd().hgetall(stateKey(sessionId)).await())
+
+    override suspend fun readCatalogHotStates(sessionIds: List<AcpSessionId>): Map<AcpSessionId, AcpCatalogHotState> {
+        if (sessionIds.isEmpty()) return emptyMap()
+        val commands = cmd()
+        return buildMap(sessionIds.size) {
+            for (batch in sessionIds.asSequence().chunked(AcpCatalogRedisBatchSize)) {
+                val pending = batch.map { id ->
+                    Triple(id, commands.hgetall(stateKey(id)), commands.llen(queueKey(id)))
+                }
+                for ((id, snapshot, queueSize) in pending) {
+                    put(id, AcpCatalogHotState(decodeSnapshot(snapshot.await()), queueSize.await().toInt()))
+                }
+            }
+        }
+    }
+
+    private fun decodeSnapshot(map: Map<String, String>?): AcpHotSnapshot? {
         if (map.isNullOrEmpty()) return null
         val stateJson = map["state_json"] ?: return null
         val state = runCatching { AcpContractJson.decodeFromString(AcpSessionStateValue.serializer(), stateJson) }.getOrNull()
@@ -476,6 +499,11 @@ public class InMemoryAcpHotStateBacking : AcpHotStateBacking {
     override suspend fun getSnapshot(sessionId: AcpSessionId): AcpHotSnapshot? = mutex.withLock {
         states[sessionId]
     }
+
+    override suspend fun readCatalogHotStates(sessionIds: List<AcpSessionId>): Map<AcpSessionId, AcpCatalogHotState> =
+        mutex.withLock {
+            sessionIds.associateWith { id -> AcpCatalogHotState(states[id], queues[id]?.size ?: 0) }
+        }
 
     override suspend fun tryBeginAttach(
         sessionId: AcpSessionId,

@@ -53,6 +53,8 @@ public data class StoredAcpSession(
     public val clientArgs: List<String> = emptyList(),
 )
 
+public data class AcpCatalogRow(public val session: StoredAcpSession, public val latestSeq: Int)
+
 /** Layer 1 persistent store for ACP profiles, legacy defaults, sessions, and events. */
 public interface AcpStore : AcpConfigStore {
     public suspend fun listClientConfigs(): List<AcpClientConfig>
@@ -94,6 +96,14 @@ public interface AcpStore : AcpConfigStore {
         environmentId: String? = null,
         includeArchived: Boolean = false,
     ): List<StoredAcpSession>
+
+    /** Reads directory rows and durable tail sequences (or -1) in one snapshot. */
+    public suspend fun listSessionCatalog(environmentId: String?, includeArchived: Boolean): List<AcpCatalogRow>
+
+    /** Derives outstanding questions from one batch of tails, bounded by the inclusive directory sequences. */
+    public suspend fun deriveCatalogAwaitingAnswers(
+        latestSeqBySession: Map<AcpSessionId, Int>,
+    ): Map<AcpSessionId, List<AcpQuestion>>
 
     public suspend fun updateSessionSnapshots(
         sessionId: AcpSessionId,
@@ -139,6 +149,9 @@ public interface AcpStore : AcpConfigStore {
 
 private fun clientConfigIdOrNew(id: String?): String =
     id?.takeIf { it.isNotBlank() } ?: UUID.randomUUID().toString()
+
+internal const val AcpCatalogTailBatchSize = 128
+private const val AcpTailEventLimit = 32
 
 private fun AcpClientConfig.matchesLaunch(environmentId: String, command: String, args: List<String>): Boolean =
     this.environmentId == environmentId && this.command == command && this.args == args
@@ -548,34 +561,109 @@ public class PostgresAcpStore(
     override suspend fun listSessions(
         environmentId: String?,
         includeArchived: Boolean,
-    ): List<StoredAcpSession> = withContext(Dispatchers.IO) {
+    ): List<StoredAcpSession> = readSessionRows(environmentId, includeArchived, withLatestSeq = false, ::readStoredSession)
+
+    override suspend fun listSessionCatalog(environmentId: String?, includeArchived: Boolean): List<AcpCatalogRow> =
+        readSessionRows(environmentId, includeArchived, withLatestSeq = true) { rs ->
+            AcpCatalogRow(readStoredSession(rs), rs.getInt("latest_seq"))
+        }
+
+    private suspend fun <T> readSessionRows(
+        environmentId: String?,
+        includeArchived: Boolean,
+        withLatestSeq: Boolean,
+        readRow: (ResultSet) -> T,
+    ): List<T> = withContext(Dispatchers.IO) {
         val where = buildList {
-            if (environmentId != null) add("environment_id = ?")
-            if (!includeArchived) add("archived = FALSE")
+            if (environmentId != null) add("s.environment_id = ?")
+            if (!includeArchived) add("s.archived = FALSE")
         }
         val sql = buildString {
             append(
                 """
-                SELECT acp_session_id, environment_id, external_session_id, provider, cwd, title,
-                       archived, last_config_json, last_usage_json, created_at, updated_at,
-                       client_config_id, client_launch_json, client_external_session_id
-                FROM acp_sessions
+                SELECT s.acp_session_id, s.environment_id, s.external_session_id, s.provider, s.cwd, s.title,
+                       s.archived, s.last_config_json, s.last_usage_json, s.created_at, s.updated_at,
+                       s.client_config_id, s.client_launch_json, s.client_external_session_id
                 """.trimIndent(),
             )
+            if (withLatestSeq) append(", COALESCE(tail.seq, -1) AS latest_seq")
+            append(" FROM acp_sessions s")
+            if (withLatestSeq) {
+                append(
+                    """
+                     LEFT JOIN LATERAL (
+                        SELECT seq FROM acp_session_events
+                        WHERE acp_session_id = s.acp_session_id
+                        ORDER BY seq DESC
+                        LIMIT 1
+                    ) tail ON TRUE
+                    """.trimIndent().prependIndent(" "),
+                )
+            }
             if (where.isNotEmpty()) {
                 append(" WHERE ")
                 append(where.joinToString(" AND "))
             }
-            append(" ORDER BY updated_at DESC, acp_session_id DESC")
+            append(" ORDER BY s.updated_at DESC, s.acp_session_id DESC")
         }
         dataSource.connection.use { conn ->
             conn.prepareStatement(sql).use { ps ->
                 if (environmentId != null) ps.setString(1, environmentId)
                 ps.executeQuery().use { rs ->
                     buildList {
-                        while (rs.next()) add(readStoredSession(rs))
+                        while (rs.next()) add(readRow(rs))
                     }
                 }
+            }
+        }
+    }
+
+    override suspend fun deriveCatalogAwaitingAnswers(
+        latestSeqBySession: Map<AcpSessionId, Int>,
+    ): Map<AcpSessionId, List<AcpQuestion>> {
+        if (latestSeqBySession.isEmpty()) return emptyMap()
+        require(latestSeqBySession.size <= AcpCatalogTailBatchSize)
+        val requested = latestSeqBySession.entries.toList()
+        return withContext(Dispatchers.IO) {
+            val tails = dataSource.connection.use { conn ->
+                conn.prepareStatement(
+                    """
+                    SELECT requested.session_id, tail.seq, tail.type, tail.created_at, tail.payload_json
+                    FROM (VALUES ${requested.joinToString(", ") { "(?::integer, ?::integer)" }})
+                         AS requested(session_id, latest_seq)
+                    CROSS JOIN LATERAL (
+                        SELECT seq, type, created_at, payload_json
+                        FROM acp_session_events
+                        WHERE acp_session_id = requested.session_id AND seq <= requested.latest_seq
+                        ORDER BY seq DESC
+                        LIMIT $AcpTailEventLimit
+                    ) tail
+                    ORDER BY requested.session_id, tail.seq DESC
+                    """.trimIndent(),
+                ).use { ps ->
+                    requested.forEachIndexed { index, (sessionId, latestSeq) ->
+                        ps.setInt(index * 2 + 1, sessionId.value)
+                        ps.setInt(index * 2 + 2, latestSeq)
+                    }
+                    ps.executeQuery().use { rs ->
+                        val records = linkedMapOf<AcpSessionId, MutableList<AcpRecord>>()
+                        while (rs.next()) {
+                            val type = AcpEventType.fromWireNameOrNull(rs.getString("type")) ?: continue
+                            records.getOrPut(AcpSessionId(rs.getInt("session_id"))) { mutableListOf() }.add(
+                                AcpRecord(
+                                    seq = rs.getInt("seq"),
+                                    type = type,
+                                    createdAt = Instant.fromEpochMilliseconds(rs.getTimestamp("created_at").time),
+                                    payloadJson = rs.getString("payload_json"),
+                                ),
+                            )
+                        }
+                        records
+                    }
+                }
+            }
+            buildMap {
+                for ((id, records) in tails) extractPendingAskQuestions(records)?.let { put(id, it) }
             }
         }
     }
@@ -792,7 +880,7 @@ public class PostgresAcpStore(
                     FROM acp_session_events
                     WHERE acp_session_id = ?
                     ORDER BY seq DESC
-                    LIMIT 32
+                    LIMIT $AcpTailEventLimit
                     """.trimIndent(),
                 ).use { ps ->
                     ps.setInt(1, sessionId.value)
@@ -948,9 +1036,30 @@ public class InMemoryAcpStore : AcpStore {
         environmentId: String?,
         includeArchived: Boolean,
     ): List<StoredAcpSession> = mutex.withLock {
+        sessionRows(environmentId, includeArchived)
+    }
+
+    override suspend fun listSessionCatalog(environmentId: String?, includeArchived: Boolean): List<AcpCatalogRow> =
+        mutex.withLock {
+            sessionRows(environmentId, includeArchived).map { AcpCatalogRow(it, events[it.sessionId].orEmpty().size - 1) }
+        }
+
+    private fun sessionRows(environmentId: String?, includeArchived: Boolean): List<StoredAcpSession> =
         sessions.values
             .filter { (environmentId == null || it.environmentId == environmentId) && (includeArchived || !it.archived) }
             .sortedWith(compareByDescending<StoredAcpSession> { it.updatedAt }.thenByDescending { it.sessionId.value })
+
+    override suspend fun deriveCatalogAwaitingAnswers(
+        latestSeqBySession: Map<AcpSessionId, Int>,
+    ): Map<AcpSessionId, List<AcpQuestion>> = mutex.withLock {
+        require(latestSeqBySession.size <= AcpCatalogTailBatchSize)
+        buildMap {
+            for ((id, latestSeq) in latestSeqBySession) {
+                val records = events[id].orEmpty().asReversed().asSequence()
+                    .dropWhile { it.seq > latestSeq }.take(AcpTailEventLimit).toList()
+                extractPendingAskQuestions(records)?.let { put(id, it) }
+            }
+        }
     }
 
     override suspend fun updateSessionSnapshots(
@@ -1041,10 +1150,10 @@ public class InMemoryAcpStore : AcpStore {
 
     override suspend fun deriveTailAwaitingAnswer(sessionId: AcpSessionId): List<AcpQuestion>? = mutex.withLock {
         val list = events[sessionId].orEmpty()
-        extractPendingAskQuestions(list.takeLast(32).asReversed())
+        extractPendingAskQuestions(list.takeLast(AcpTailEventLimit).asReversed())
     }
 
     override suspend fun deriveTailInterrupted(sessionId: AcpSessionId): Boolean = mutex.withLock {
-        isInterruptedTail(events[sessionId].orEmpty().takeLast(32).asReversed())
+        isInterruptedTail(events[sessionId].orEmpty().takeLast(AcpTailEventLimit).asReversed())
     }
 }

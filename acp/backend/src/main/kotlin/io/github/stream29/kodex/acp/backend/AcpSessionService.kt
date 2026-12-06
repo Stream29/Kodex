@@ -260,13 +260,37 @@ public class AcpSessionService(
         environmentName: String? = null,
         includeArchived: Boolean = false,
     ): List<AcpSessionSummary> {
-        val envId = if (environmentName != null) {
-            envProvider.resolveEnvironmentByName(environmentName)?.environmentId ?: return emptyList()
-        } else {
-            null
+        val environments = envProvider.listAcpEnvironments().associateBy { it.environmentId }
+        val envId = environmentName?.let { name ->
+            environments[name]?.environmentId
+                ?: environments.values.singleOrNull { it.displayName == name }?.environmentId
+                ?: return emptyList()
         }
-        return store.listSessions(environmentId = envId, includeArchived = includeArchived)
-            .map { toSummary(it) }
+        val rows = store.listSessionCatalog(envId, includeArchived)
+        if (rows.isEmpty()) return emptyList()
+
+        val hot = hotState.readCatalogHotStates(rows.map { it.session.sessionId })
+        val awaitingAnswers = buildMap {
+            rows.asSequence().filter { (session, latestSeq) ->
+                val raw = hot.getValue(session.sessionId).snapshot?.state
+                latestSeq >= 0 && session.isOnline(environments[session.environmentId]) &&
+                    (raw == null || raw is AcpSessionStateValue.Detached)
+            }.chunked(AcpCatalogTailBatchSize).forEach { batch ->
+                putAll(store.deriveCatalogAwaitingAnswers(batch.associate { it.session.sessionId to it.latestSeq }))
+            }
+        }
+        return rows.map { (session, latestSeq) ->
+            val env = environments[session.environmentId]
+            val online = session.isOnline(env)
+            val view = hot.getValue(session.sessionId)
+            val questions = awaitingAnswers[session.sessionId]
+            val state = when {
+                !online -> AcpSessionStateValue.Detached(AcpDetachReason.Disconnected)
+                questions != null -> AcpSessionStateValue.AwaitingAnswer(questions)
+                else -> view.snapshot?.state ?: AcpSessionStateValue.Detached()
+            }
+            sessionSummary(session, env, online, state, latestSeq, view.queueSize)
+        }
     }
 
     public suspend fun getSessionSummary(sessionId: AcpSessionId): AcpSessionSummary? {
@@ -1292,7 +1316,20 @@ public class AcpSessionService(
         val online = stored.isOnline(env)
         val raw = hotState.getSnapshot(stored.sessionId)?.state ?: AcpSessionStateValue.Detached()
         val state = projectState(stored.sessionId, raw, online)
-        return AcpSessionSummary(
+        return sessionSummary(
+            stored, env, online, state, store.latestSeq(stored.sessionId), hotState.queueSize(stored.sessionId),
+        )
+    }
+
+    private fun sessionSummary(
+        stored: StoredAcpSession,
+        env: AcpEnvironmentDescriptor?,
+        online: Boolean,
+        state: AcpSessionStateValue,
+        latestSeq: Int,
+        pendingInputCount: Int,
+    ): AcpSessionSummary =
+        AcpSessionSummary(
             sessionId = stored.sessionId,
             provider = stored.provider,
             environmentName = env?.displayName ?: stored.environmentId,
@@ -1301,15 +1338,14 @@ public class AcpSessionService(
             archived = stored.archived,
             online = online,
             state = state,
-            latestSeq = store.latestSeq(stored.sessionId),
-            pendingInputCount = hotState.queueSize(stored.sessionId),
+            latestSeq = latestSeq,
+            pendingInputCount = pendingInputCount,
             configOptions = filterVisibleConfigOptions(stored.lastConfig, isAgyCommand(stored.clientCommand)),
             usage = stored.lastUsage,
             createdAt = stored.createdAt,
             updatedAt = stored.updatedAt,
             clientConfigId = stored.clientConfigId,
         )
-    }
 
     private suspend fun projectState(
         sid: AcpSessionId, state: AcpSessionStateValue, online: Boolean,

@@ -143,6 +143,14 @@ val cloudAcpIntegrationTest by testSuite(
         System.getenv("KODEX_TEST_CLOUD_REDIS_URI") == null
     ) TestConfig.disable() else TestConfig,
 ) {
+    test("P04 projects the same catalog across batches with real PostgreSQL and Redis") {
+        verifyBatchedAcpCatalog()
+    }
+
+    test("P04 SQL counts and EXPLAIN buffers across catalog and history sizes") {
+        verifyAcpCatalogQueryBudget()
+    }
+
     test("ACP profile migration preserves pre-existing sessions, events, and defaults") {
         withFrontendHttpFixture(listen = false) { fixture ->
             val dataSource = CloudAcpDataSource(fixture.database)
