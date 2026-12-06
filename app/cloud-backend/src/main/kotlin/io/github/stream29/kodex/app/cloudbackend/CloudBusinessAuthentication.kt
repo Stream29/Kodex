@@ -25,8 +25,8 @@ internal class CloudBusinessAuthentication(
     private val tokens: PostgresDeviceTokenStore,
     private val agentCli: AgentCliCredentialRegistry,
     private val isLiveHost: suspend (AgentCliHostKey) -> Boolean,
-) {
-    suspend fun authenticate(call: RoutingCall): CloudBusinessIdentity {
+) : BusinessAuthenticator {
+    override suspend fun authenticate(call: RoutingCall): CloudBusinessIdentity {
         // This is also the identity reader used by the existing auth facade. It does not fall back
         // when any Authorization header was present, including duplicate/malformed values.
         val principal = call.resolveOptionalSessionPrincipal(database, tokens, agentCli)

@@ -34,6 +34,32 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
 
 private val AcpBridgeLogger = KotlinLogging.logger {}
+private const val InvalidParams = "-32602"
+
+private enum class AcpSystemPromptCapability {
+    StandardAppend,
+    AntigravityMetaAppend,
+    Unsupported,
+}
+
+private fun JsonObject.child(name: String): JsonObject? = get(name) as? JsonObject
+
+private fun JsonObject.systemPromptCapability(): AcpSystemPromptCapability {
+    val agentCapabilities = child("agentCapabilities")
+    val standard = agentCapabilities?.child("sessionCapabilities")?.child("systemPrompt")
+    if (standard?.get("append") == JsonPrimitive(true) ||
+        (standard?.get("modes") as? JsonArray)?.contains(JsonPrimitive("append")) == true
+    ) {
+        return AcpSystemPromptCapability.StandardAppend
+    }
+    fun JsonObject.hasAntigravityAppend(): Boolean =
+        child("_meta")?.child("antigravity")?.child("systemPrompt")?.get("append") == JsonPrimitive(true)
+    return if (hasAntigravityAppend() || agentCapabilities?.hasAntigravityAppend() == true) {
+        AcpSystemPromptCapability.AntigravityMetaAppend
+    } else {
+        AcpSystemPromptCapability.Unsupported
+    }
+}
 
 /** Parsed `session/new` or `session/resume` result from `agy acp` v1. */
 public data class AcpV1SessionOpenResult(
@@ -70,7 +96,7 @@ public class AcpV1Bridge(
     private val nextId = AtomicInteger(1)
     private val pending = ConcurrentHashMap<Int, CompletableDeferred<JsonObject>>()
     private val initMutex = Mutex()
-    private var initialized: Boolean = false
+    private var systemPromptCapability: AcpSystemPromptCapability? = null
 
     private val mutableUpdates = MutableSharedFlow<AcpV1SessionUpdate>(extraBufferCapacity = 512)
     public val updates: SharedFlow<AcpV1SessionUpdate> = mutableUpdates.asSharedFlow()
@@ -97,9 +123,12 @@ public class AcpV1Bridge(
         get() = transport.isOpen && readerJob.isActive
 
     public suspend fun ensureInitialized() {
-        if (initialized) return
+        initialize()
+    }
+
+    private suspend fun initialize(): AcpSystemPromptCapability =
         initMutex.withLock {
-            if (initialized) return
+            systemPromptCapability?.let { return@withLock it }
             val params = buildJsonObject {
                 put("protocolVersion", 1)
                 put(
@@ -123,18 +152,15 @@ public class AcpV1Bridge(
                     },
                 )
             }
-            rpcCall("initialize", params)
-            initialized = true
+            rpcCall("initialize", params).systemPromptCapability().also { systemPromptCapability = it }
         }
-    }
 
-    public suspend fun newSession(cwd: String): AcpV1SessionOpenResult {
-        ensureInitialized()
+    public suspend fun newSession(cwd: String, systemPromptAppend: String? = null): AcpV1SessionOpenResult {
         val params = buildJsonObject {
             put("cwd", cwd)
             put("mcpServers", buildJsonArray {})
         }
-        val result = rpcCall("session/new", params)
+        val result = rpcCall("session/new", withSystemPromptAppend(params, systemPromptAppend))
         val sid = result["sessionId"]?.jsonPrimitive?.content
             ?: error("ACP session/new returned no sessionId")
         return AcpV1SessionOpenResult(
@@ -147,24 +173,57 @@ public class AcpV1Bridge(
      * Restores an existing session without replaying history (`session/resume`),
      * falling back to `session/load` if needed (caller discards replayed chunks).
      */
-    public suspend fun resumeSession(externalSessionId: String, cwd: String): AcpV1SessionOpenResult {
-        ensureInitialized()
+    public suspend fun resumeSession(
+        externalSessionId: String,
+        cwd: String,
+        systemPromptAppend: String? = null,
+    ): AcpV1SessionOpenResult {
         val params = buildJsonObject {
             put("sessionId", externalSessionId)
             put("cwd", cwd)
             put("mcpServers", buildJsonArray {})
         }
+        var request = withSystemPromptAppend(params, systemPromptAppend)
+        suspend fun restore(method: String): JsonObject = try {
+            rpcCall(method, request)
+        } catch (failure: AcpRpcException) {
+            if (failure.code != InvalidParams || request == params) throw failure
+            AcpBridgeLogger.warn { "ACP $method rejected the request with system prompt append; retrying without it." }
+            // Do not reintroduce the rejected extension if this restore also needs session/load.
+            request = params
+            rpcCall(method, request)
+        }
         val result = try {
-            rpcCall("session/resume", params)
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (_: Exception) {
-            rpcCall("session/load", params)
+            restore("session/resume")
+        } catch (_: AcpRpcException) {
+            restore("session/load")
         }
         return AcpV1SessionOpenResult(
             externalSessionId = externalSessionId,
             configOptions = parseConfigOptions(result["configOptions"] as? JsonArray),
         )
+    }
+
+    private suspend fun withSystemPromptAppend(params: JsonObject, append: String?): JsonObject {
+        val capability = initialize()
+        if (append == null) return params
+        return when (capability) {
+            AcpSystemPromptCapability.StandardAppend -> JsonObject(params + ("systemPrompt" to buildJsonObject {
+                put("mode", "append")
+                put("content", buildJsonArray {
+                    add(buildJsonObject {
+                        put("type", "text")
+                        put("text", append)
+                    })
+                })
+            }))
+            AcpSystemPromptCapability.AntigravityMetaAppend -> JsonObject(params + ("_meta" to buildJsonObject {
+                put("antigravity", buildJsonObject {
+                    put("systemPrompt", buildJsonObject { put("append", append) })
+                })
+            }))
+            AcpSystemPromptCapability.Unsupported -> params
+        }
     }
 
     public suspend fun closeSession(externalSessionId: String, timeoutMs: Long = rpcTimeoutMs) {

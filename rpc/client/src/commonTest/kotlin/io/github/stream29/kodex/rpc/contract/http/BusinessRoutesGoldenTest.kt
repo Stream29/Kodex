@@ -30,16 +30,16 @@ class BusinessRoutesGoldenTest {
     @Test
     fun coversEachNumberedOperationAndOnlyOAuthExtensions() {
         val routes = BusinessRoutes.all
-        assertEquals(130, routes.size)
-        val expectedIds = ((1..71) + (77..78)).map { "G" + it.toString().padStart(2, '0') } +
+        assertEquals(132, routes.size)
+        val expectedIds = ((1..71) + (75..78)).map { "G" + it.toString().padStart(2, '0') } +
             ((1..26) + (32..36)).map { "A" + it.toString().padStart(2, '0') } +
             (1..23).map { "P" + it.toString().padStart(2, '0') } +
             listOf("OA-GET", "OA-SSE", "OA-REL")
         assertEquals(expectedIds.toSet(), routes.map { it.id }.toSet())
         assertEquals(91, routes.mapNotNull { row -> row.legacyMethod?.let { row.family to it } }.toSet().size)
-        assertEquals(130, routes.map { it.family to it.businessMethod }.toSet().size)
-        assertEquals(260, routes.flatMap { listOf(it.positiveTestId, it.negativeTestId) }.toSet().size)
-        assertEquals(130, routes.map { it.method to it.pathTemplate }.toSet().size)
+        assertEquals(132, routes.map { it.family to it.businessMethod }.toSet().size)
+        assertEquals(264, routes.flatMap { listOf(it.positiveTestId, it.negativeTestId) }.toSet().size)
+        assertEquals(132, routes.map { it.method to it.pathTemplate }.toSet().size)
         assertEquals(23, routes.count { it.response.event != null })
         assertEquals(setOf("A14"), routes.filter { it.response == BusinessHttpResponse.Text }.map { it.id }.toSet())
         assertEquals(setOf("G41", "G69", "G71"), routes.filter { it.response.event != null && it.method == BusinessHttpMethod.POST }.map { it.id }.toSet())
@@ -63,6 +63,29 @@ class BusinessRoutesGoldenTest {
         }
         for (unregistered in listOf("/api/invoke", "/api/events", "/rpc/v1", "/api/business/v1/models", "/agent/v1/connect")) {
             assertFalse(routes.any { it.pathTemplate == unregistered })
+        }
+    }
+
+    @Test
+    fun globalProviderToolsUseUnboundNonReplayableRoutes() {
+        for ((route, id, path) in listOf(
+            Triple(GlobalBusinessRoutes.runGlobalWebSearch, "G75", "/api/tools/web-search"),
+            Triple(GlobalBusinessRoutes.generateGlobalImage, "G76", "/api/tools/generate-image"),
+        )) {
+            assertEquals(id, route.id)
+            assertEquals(path, route.pathTemplate)
+            assertEquals(BusinessHttpMethod.POST, route.method)
+            assertEquals(BusinessAgentCliScope.None, route.agentCliScope)
+            assertEquals(BusinessRecovery.NeverReplay, route.recovery)
+            assertNull(route.legacyMethod)
+            for (caller in BusinessCaller.entries) {
+                val expected = when (caller) {
+                    BusinessCaller.EnvironmentAgent -> BusinessAuthorization.Forbidden
+                    BusinessCaller.Unauthenticated -> BusinessAuthorization.Unauthenticated
+                    else -> BusinessAuthorization.Allowed
+                }
+                assertEquals(expected, route.policy.authorizationFor(caller), "$id $caller")
+            }
         }
     }
 
@@ -106,6 +129,7 @@ class BusinessRoutesGoldenTest {
                 route.id in mcp -> BusinessPolicy.AgentCliAllowedMcp
                 route.id in envConnect -> BusinessPolicy.AgentCliAllowedEnvironmentConnect
                 route.id in envTerminal -> BusinessPolicy.AgentCliAllowedEnvironmentTerminal
+                route.id in setOf("G75", "G76") -> BusinessPolicy.AuthenticatedOperatorOrCli
                 route.id in setOf("G77", "G78") -> BusinessPolicy.AcpCliOwnSessionScoped
                 route.id == "G50" -> BusinessPolicy.CliOwnScheduleTargetScoped
                 route.id in ownGlobal || (route.family == BusinessFamily.Agent && route.id !in operatorAgent) ->
@@ -130,6 +154,7 @@ class BusinessRoutesGoldenTest {
                     BusinessPolicy.AgentCliAllowedEnvironmentTerminal,
                     BusinessPolicy.AgentCliAllowedAcpSession,
                     BusinessPolicy.AgentCliAllowedAcpSql,
+                    BusinessPolicy.AuthenticatedOperatorOrCli,
                     -> BusinessAuthorization.Allowed
                     BusinessPolicy.AgentCliOwnAgentScoped, BusinessPolicy.CliOwnScheduleTargetScoped -> BusinessAuthorization.CheckBoundAgent
                 },

@@ -7,6 +7,8 @@ import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
 import io.github.stream29.kodex.cli.settings.SessionTitleSettings
 import io.github.stream29.kodex.openai.ModelsResponse
+import io.github.stream29.kodex.openai.ImageData
+import io.github.stream29.kodex.openai.ImageResponse
 import io.github.stream29.kodex.openai.OpenAiAuthorizationCodeExchange
 import io.github.stream29.kodex.openai.OpenAiDeviceCodeAuthorization
 import io.github.stream29.kodex.openai.OpenAiDeviceCodeChallenge
@@ -17,12 +19,15 @@ import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.OpenAiResult
 import io.github.stream29.kodex.openai.OpenAiSubscriptionTokenRefresh
 import io.github.stream29.kodex.openai.OpenAiSubscriptionTokens
+import io.github.stream29.kodex.openai.SearchCommands
+import io.github.stream29.kodex.openai.SearchResponse
 import io.github.stream29.kodex.openai.client.contract.OpenAiLoginClient
 import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
 import io.github.stream29.kodex.rpc.client.RestoringRpcClient
 import io.github.stream29.kodex.rpc.contract.AgentRuntimeRpc
 import io.github.stream29.kodex.rpc.contract.GlobalRpc
 import io.github.stream29.kodex.rpc.inmemory.withInMemoryRpc
+import io.github.stream29.kodex.rpc.models.ImageGenToolArguments
 import io.github.stream29.kodex.rpc.models.OAuthChallenge
 import io.github.stream29.kodex.rpc.models.OAuthLoginEvent
 import io.github.stream29.kodex.rpc.models.OAuthTarget
@@ -43,6 +48,40 @@ import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.seconds
 
 val backendServicesPersistenceJvmTest by testSuite(compartment = { TestCompartment.RealTime }) {
+    test("global provider tools use the default or explicit search model without a session") {
+        val root = Path(SystemTemporaryDirectory, "kodex-global-tools-jvm-${Random.nextLong()}")
+        try {
+            withBackendServicesWithPersistence(
+                home = Path(root, "home"),
+                codexHome = Path(root, "codex"),
+                agentsHome = Path(root, "agents"),
+                defaults = defaultBackendSettings().copy(newSession = KodexNewSessionSettings(model = OpenAiModelId("test-default"))),
+                createLoginClient = { JvmTestLoginClient },
+                createClient = {
+                    mockOpenAiClient {
+                        listModels { OpenAiResult.Success(ModelsResponse(emptyList())) }
+                        search { request ->
+                            assertEquals("global", request.id)
+                            OpenAiResult.Success(SearchResponse(encryptedOutput = "opaque", output = request.model.value))
+                        }
+                        generateImage { OpenAiResult.Success(ImageResponse(1, listOf(ImageData("AQID")))) }
+                    }
+                },
+                openOAuthListener = { _, _, _ -> error("OAuth is not used") },
+                createPersistence = { owner, dependencies, admission ->
+                    InMemoryBackendPersistence(owner, dependencies, admission)
+                },
+            ) { services ->
+                assertEquals(SearchResponse(output = "test-default"), services.providerTools.runGlobalWebSearch(SearchCommands(), null))
+                assertEquals(SearchResponse(output = "test-explicit"), services.providerTools.runGlobalWebSearch(SearchCommands(), "test-explicit"))
+                assertEquals("AQID", services.providerTools.generateGlobalImage(ImageGenToolArguments(prompt = "landscape")).base64)
+                assertEquals(emptyList(), services.global.getSessionCatalog(includeArchived = true))
+            }
+        } finally {
+            withContext(NonCancellable) { removeJvmTestTree(root) }
+        }
+    }
+
     test("withBackendServicesWithPersistence serves GlobalRpc and AgentRuntimeRpc round-trip on JVM") {
         withTimeout(30.seconds) {
             val root = Path(SystemTemporaryDirectory, "kodex-rpc-server-jvm-${Random.nextLong()}")

@@ -164,6 +164,8 @@ public interface GlobalBusiness {
     ): EnvironmentTerminalOutputResult
     public fun awaitEnvironmentTerminals(request: EnvironmentTerminalAwaitRequest): Flow<EnvironmentTerminalAwaitState>
     public suspend fun killEnvironmentTerminal(ref: EnvironmentTerminalRef)
+    public suspend fun runGlobalWebSearch(commands: SearchCommands, model: String? = null): SearchResponse
+    public suspend fun generateGlobalImage(arguments: ImageGenToolArguments): GeneratedImagePayload
 }
 
 /**

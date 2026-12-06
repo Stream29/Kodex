@@ -23,7 +23,11 @@ import io.github.stream29.kodex.mcp.contract.McpCatalogTool
 import io.github.stream29.kodex.mcp.contract.McpManagedServerState
 import io.github.stream29.kodex.openai.CallToolResult
 import io.github.stream29.kodex.openai.ModelInfo
+import io.github.stream29.kodex.openai.OpenAiModelId
+import io.github.stream29.kodex.openai.SearchCommands
+import io.github.stream29.kodex.openai.SearchResponse
 import io.github.stream29.kodex.openai.accountusage.CodexRateLimitResetOutcome
+import io.github.stream29.kodex.openai.client.contract.OpenAiClient
 import io.github.stream29.kodex.rpc.contract.GlobalRpc
 import io.github.stream29.kodex.rpc.models.*
 import io.github.stream29.kodex.utils.coroutines.supervisorChildScope
@@ -53,9 +57,10 @@ internal class BackendGlobalRpc(
     private val effects: BackendFrontendEffects,
     private val sessions: BackendSessionManagement,
     private val persistence: BackendPersistence,
+    private val client: OpenAiClient,
     private val home: Path? = null,
     private val clock: Clock = Clock.System,
-) : GlobalRpc {
+) : GlobalRpc, GlobalProviderTools {
     // Cloud access operations belong to the authenticated transport, not the backend business graph.
     override suspend fun listDeviceTokens(): List<AccessDeviceToken> = cloudAccessUnavailable()
     override suspend fun createDeviceToken(request: CreateAccessDeviceToken): IssuedAccessDeviceToken = cloudAccessUnavailable()
@@ -125,6 +130,15 @@ internal class BackendGlobalRpc(
     }
 
     override suspend fun getSettings(): BackendSettings = observation { settings.settings.value }
+
+    override suspend fun runGlobalWebSearch(commands: SearchCommands, model: String?): SearchResponse = inBackend {
+        client.searchForCli(commands, sessionId = "global", model = model?.let(::OpenAiModelId) ?: settings.settings.value.newSession.model)
+    }
+
+    override suspend fun generateGlobalImage(arguments: ImageGenToolArguments): GeneratedImagePayload = inBackend {
+        client.generateImageForCli(arguments)
+    }
+
     override suspend fun getFrontendSettings(): CliFrontendSettings = observation { settings.unified.current.frontend }
     override fun getFrontendSettingsFlow(): Flow<CliFrontendSettings> = observation { settings.unified.frontendSettings }
     override suspend fun compareAndSetFrontendSettings(

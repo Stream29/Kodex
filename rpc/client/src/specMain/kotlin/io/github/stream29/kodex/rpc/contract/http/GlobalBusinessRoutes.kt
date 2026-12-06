@@ -16,6 +16,7 @@ import io.github.stream29.kodex.mcp.contract.McpCatalogTool
 import io.github.stream29.kodex.mcp.contract.McpManagedServerState
 import io.github.stream29.kodex.openai.CallToolResult
 import io.github.stream29.kodex.openai.ModelInfo
+import io.github.stream29.kodex.openai.SearchResponse
 import io.github.stream29.kodex.openai.accountusage.CodexRateLimitResetOutcome
 import io.github.stream29.kodex.rpc.contract.http.BusinessBudget.*
 import io.github.stream29.kodex.rpc.contract.http.BusinessPolicy.*
@@ -283,6 +284,15 @@ public object GlobalBusinessRoutes {
         errors = arrayOf(INVALID_REQUEST, INVALID_ENVIRONMENT_OR_DIRECTORY))
         .post(BusinessRequests.EnvironmentTerminalList.serializer(), ListSerializer(EnvironmentTerminalSummary.serializer()), S, response = BusinessHttpResponse.Snapshot)
 
+    public val runGlobalWebSearch: BusinessHttpRoute<Unit, BusinessRequests.GlobalWebSearch, SearchResponse> =
+        g("G75", GlobalBusiness::runGlobalWebSearch, "/tools/web-search", Global,
+            AuthenticatedOperatorOrCli, legacy = null, errors = arrayOf(PROVIDER_UNAVAILABLE, PROVIDER_FAILED))
+        .post(BusinessRequests.GlobalWebSearch.serializer(), SearchResponse.serializer(), WP)
+    public val generateGlobalImage: BusinessHttpRoute<Unit, BusinessRequests.GenerateImage, GeneratedImagePayload> =
+        g("G76", GlobalBusiness::generateGlobalImage, "/tools/generate-image", Global,
+            AuthenticatedOperatorOrCli, legacy = null,
+            errors = arrayOf(PROVIDER_UNAVAILABLE, PROVIDER_FAILED, UNSUPPORTED_IMAGE_INPUT))
+        .post(BusinessRequests.GenerateImage.serializer(), GeneratedImagePayload.serializer(), WP)
     public val createAcpSessionSchedule: BusinessHttpRoute<BusinessParameters.AcpSession, BusinessRequests.CreateSchedule, ScheduleRecord> =
         g("G77", GlobalBusiness::createAcpSessionSchedule, "/acp/sessions/{acpSessionId}/schedules", AcpSession,
         AcpCliOwnSessionScoped, BusinessAgentCliScope.PathAcpSession, legacy = null,
@@ -321,7 +331,7 @@ public object GlobalBusinessRoutes {
         spawnEnvironmentTerminal, listEnvironmentTerminals, getEnvironmentTerminalDetails,
         readEnvironmentTerminalOutput, followEnvironmentTerminalOutput, writeEnvironmentTerminal,
         awaitEnvironmentTerminals, killEnvironmentTerminal, listEnvironmentTerminalsFlow,
-        createAcpSessionSchedule, listAcpSessionSchedules,
+        runGlobalWebSearch, generateGlobalImage, createAcpSessionSchedule, listAcpSessionSchedules,
         getOAuthAttempt, observeOAuthAttempt, releasePendingOAuthAttempt,
     )
 }

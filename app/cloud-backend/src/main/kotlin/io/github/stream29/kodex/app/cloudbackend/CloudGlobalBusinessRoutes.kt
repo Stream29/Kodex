@@ -6,9 +6,11 @@ import io.github.stream29.kodex.agentsession.postgres.InvalidSessionGroupQuery
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.cli.settings.InvalidFrontendSettings
 import io.github.stream29.kodex.mcp.contract.McpOperationRejected
+import io.github.stream29.kodex.rpc.contract.http.BusinessHttpRoute
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusinessRoutes as G
 import io.github.stream29.kodex.rpc.server.BackendServices
 import io.github.stream29.kodex.rpc.server.GlobalOperationRejected
+import io.github.stream29.kodex.rpc.server.GlobalProviderTools
 import io.github.stream29.kodex.utils.rpcexception.AgentNotActive
 import io.github.stream29.kodex.utils.rpcexception.AgentNotFound
 import io.github.stream29.kodex.utils.rpcexception.CacheNonceMismatch
@@ -113,6 +115,23 @@ internal fun CloudBusinessRoutes.registerGlobalDomains(services: BackendServices
         globalOutcome { legacy.global.forkAgentHistory(p.agentId, b.untilExclusive, b.expectedCacheNonce) }
     }
     unary(G.deleteSession) { p, _ -> globalOutcome { legacy.global.deleteSession(p.rootAgentId) } }
+    registerGlobalProviderTools(services.providerTools)
+}
+
+internal fun CloudBusinessRoutes.registerGlobalProviderTools(providerTools: GlobalProviderTools) {
+    providerTool(G.runGlobalWebSearch) { body -> providerTools.runGlobalWebSearch(body.commands, body.model) }
+    providerTool(G.generateGlobalImage) { body -> providerTools.generateGlobalImage(body.arguments) }
+}
+
+private fun <B, R> CloudBusinessRoutes.providerTool(
+    spec: BusinessHttpRoute<Unit, B, R>,
+    invoke: suspend (B) -> R,
+) = unary(spec) { _, body ->
+    try {
+        invoke(body)
+    } catch (failure: Exception) {
+        throw failure.toAgentBusinessFailure(spec.domainErrors)
+    }
 }
 
 private suspend inline fun <T> globalOutcome(call: () -> T): T = try {

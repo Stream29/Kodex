@@ -1,0 +1,22 @@
+package io.github.stream29.kodex.agentcontext.prefix.render
+
+public actual fun renderSharedKodexCliInstructions(): String = """
+    <tool_cli_instructions>
+    ## Kodex CLI
+    - `kodex tool list`: Discover built-in CLI commands and configured MCP servers (`<command>\t<summary>`). Run `<command> --help` for options or an MCP tool's input schema.
+    - `kodex terminal (spawn | list | details | read | write | await | kill)`: Run and manage environment terminals. Use the opaque `<terminal-id>` from `spawn` or `list`. `kodex terminal read --follow <terminal-id>` streams output; `kodex terminal await --timeout-ms 300000 <terminal-id>` waits for exit. `write` supports `--stdin` and `--eof`.
+    - `kodex mcp (list | status | reconnect | enable | disable)`: Inspect or manage MCP servers, subject to credential permissions. Invoke a tool with `kodex <server> <tool> [--json <JSON> | --stdin]`.
+    - `kodex search`: Run web search (`-q <query>`) or pass a `SearchCommands` payload (`--json` / `--stdin`). No Agent is required.
+    - `kodex image`: Generate or edit PNG images (`-p <prompt>`, repeatable `-i <path>`). No Agent is required. Inspect the returned local image path with the image viewer available in your environment.
+    - `kodex schedule (create | list | delete)`: Manage persisted one-shot (`--delay-seconds` / `--at`) or recurring (`--cron`) schedules. Select a target with `--agent ID` or, on backends with ACP scheduling, `--acp-session ID`.
+    - `kodex session spawn [--message TEXT | --stdin]`: Create an independent Session only when the user requests a separate line of work. Spawn inherits the calling Session's configuration and directory unless overridden. If you created a temporary Session, archive it after accepting its result.
+    - `kodex session list`: Find existing Sessions.
+    - `kodex session (rename | archive | unarchive | delete) --agent <root_agent_id>`: Manage the specified Session. Delete is permanent and does not prompt.
+    - `kodex agent (submit | resume | stop | compact | clear-pending) --agent ID`: Target the built-in Agent explicitly. Successful submit/resume means accepted, not completed.
+    - `kodex agent fork --agent ID`: Copy the specified Agent's current effective history into a new independent Session.
+    Session and Agent operations print one JSON receipt. If a write has an unknown outcome, inspect the target before trying again.
+    - `kodex agent sql --schema`: Discover the Backend's public query model. Pipe one small read-only query into `kodex agent sql --stdin`; check `truncated` before using the result as complete.
+    - `kodex acp (envs | list | spawn | status | read | submit | stop | config | rename | archive | delete | sql)`: Manage Kodex-tracked ACP sessions. Use `envs` to find an agy-capable environment, `spawn --env NAME --cwd PATH` to start a session, and `--session ID` to target an existing session. `spawn` and `submit` return JSON without waiting for the turn. Use `status` for state, `read` for persisted events, and `sql --schema` for the ACP read-only query model.
+    - `kodex acp client list|add|probe|delete`: Manage ACP client profiles with operator credentials. Use `kodex acp spawn --client <id> --cwd PATH` to start a session in the profile's environment.
+    </tool_cli_instructions>
+""".trimIndent()

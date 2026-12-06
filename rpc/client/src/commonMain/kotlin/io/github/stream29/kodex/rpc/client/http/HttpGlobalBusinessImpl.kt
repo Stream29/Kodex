@@ -5,6 +5,7 @@ import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.app.settings.contract.CloudOpenAiCredentialSummary
 import io.github.stream29.kodex.env.protocol.EnvironmentId
+import io.github.stream29.kodex.openai.SearchCommands
 import io.github.stream29.kodex.rpc.contract.http.BusinessHttpRoute
 import io.github.stream29.kodex.rpc.contract.http.BusinessParameters as P
 import io.github.stream29.kodex.rpc.contract.http.BusinessRequests as B
@@ -177,4 +178,10 @@ private class HttpGlobalBusiness(
 
     override suspend fun killEnvironmentTerminal(ref: EnvironmentTerminalRef) =
         http.unary(G.killEnvironmentTerminal, P.Terminal(ref), Unit)
+
+    override suspend fun runGlobalWebSearch(commands: SearchCommands, model: String?) =
+        call(G.runGlobalWebSearch, B.GlobalWebSearch(commands, model))
+
+    override suspend fun generateGlobalImage(arguments: ImageGenToolArguments) =
+        call(G.generateGlobalImage, B.GenerateImage(arguments))
 }

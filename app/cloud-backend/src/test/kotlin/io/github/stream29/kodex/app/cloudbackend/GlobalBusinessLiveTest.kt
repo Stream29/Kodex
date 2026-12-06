@@ -375,6 +375,7 @@ val globalBusinessLiveTest by testSuite(
                             val cliAllowed = setOf(
                                 "G17", "G18", "G29", "G30", "G35", "G36", "G43", "G48", "G49", "G50", "G51", "G52", "G62",
                                 "G63", "G64", "G65", "G66", "G67", "G68", "G69", "G70", "G71",
+                                "G75", "G76",
                             )
                             for (route in every) {
                                 val method = if (route.method == BusinessHttpMethod.GET) HttpMethod.Get else HttpMethod.Post

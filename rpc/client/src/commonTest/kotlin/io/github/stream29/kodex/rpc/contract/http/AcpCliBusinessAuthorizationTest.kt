@@ -7,7 +7,7 @@ import kotlin.test.assertTrue
 val acpCliBusinessAuthorizationTest by testSuite {
     test("ACP CLI admission is separate from Operator and built-in Agent CLI admission") {
         val caller = BusinessCaller.AcpCli
-        val expectedAllowed = setOf("G29", "G30", "G35", "G36", "G51", "G52") +
+        val expectedAllowed = setOf("G29", "G30", "G35", "G36", "G51", "G52", "G75", "G76") +
             (63..71).map { "G$it" } +
             (1..16).filter { it != 3 }.map { "P${it.toString().padStart(2, '0')}" }
         val decisions = BusinessRoutes.all.associate { it.id to it.authorizationFor(caller) }

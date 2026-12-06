@@ -142,6 +142,29 @@ class AcpSessionServiceTest {
     }
 
     @Test
+    fun appendsTheSamePromptOnNewAndDetachedResumeUnlessDisabled() = runTest {
+        for (enabled in listOf(true, false)) {
+            val provider = FakeAcpBridgeProvider(advertisePromptAppend = true)
+            AcpSessionService(
+                backgroundScope, InMemoryAcpStore(), InMemoryAcpHotStateBacking(), provider,
+                enableWatchdog = false, injectKodexSystemPrompt = enabled,
+            ).use { service ->
+                val sid = service.spawnSession(environmentId = "env-1", provider = AcpProvider.Agy, cwd = "/work").sessionId
+                val first = checkNotNull(provider.lastTransport)
+                provider.online = false
+                service.onEnvironmentDisconnected("env-1", 1L)
+                provider.generation = 2L
+                provider.online = true
+                service.setConfigOption(sid, "model", "quality")
+                val second = checkNotNull(provider.lastTransport)
+                val expected = if (enabled) renderAcpSystemPromptAppend() else null
+                assertEquals(listOf("session/new" to expected), first.sessionOpenPrompts)
+                assertEquals(listOf("session/resume" to expected), second.sessionOpenPrompts)
+            }
+        }
+    }
+
+    @Test
     fun catalogNonceInvalidatesOnCrudMetadataTurnAndConnectivityChanges() = runTest {
         val provider = FakeAcpBridgeProvider()
         AcpSessionService(backgroundScope, InMemoryAcpStore(), InMemoryAcpHotStateBacking(), provider, enableWatchdog = false)
@@ -827,6 +850,7 @@ private class FakeAcpBridgeProvider(
     private val failResume: Boolean = false,
     private val blockFirstBridgeOnly: Boolean = false,
     private val resumeGate: CompletableDeferred<Unit>? = null,
+    private val advertisePromptAppend: Boolean = false,
 ) : AcpEnvironmentBridgeProvider {
     val transports = CopyOnWriteArrayList<FakeAcpTransport>()
     val launches = CopyOnWriteArrayList<Pair<String?, List<String>>>()
@@ -856,7 +880,7 @@ private class FakeAcpBridgeProvider(
     ): Pair<Long, AcpTransport> {
         val gate = promptBlockGate.takeIf { !blockFirstBridgeOnly || transports.isEmpty() }
         val transport = FakeAcpTransport(emitAskQuestionOnFirstPrompt, gate, command != null, failResume, resumeGate,
-            "ext-sess-${if (command == null) sessionId?.value ?: 1 else 1}", failNew)
+            "ext-sess-${if (command == null) sessionId?.value ?: 1 else 1}", failNew, advertisePromptAppend)
         launches += command to args
         sessionIds += sessionId
         transports += transport
@@ -872,6 +896,7 @@ private class FakeAcpTransport(
     private val resumeGate: CompletableDeferred<Unit>? = null,
     private var externalSessionId: String = "ext-sess-1",
     private val failNew: Boolean = false,
+    private val advertisePromptAppend: Boolean = false,
 ) : AcpTransport {
     private val incoming = Channel<String>(Channel.UNLIMITED)
     private val closed = AtomicBoolean(false)
@@ -879,6 +904,7 @@ private class FakeAcpTransport(
     val setConfigCalls = CopyOnWriteArrayList<Pair<String, String>>()
     val methods = CopyOnWriteArrayList<String>()
     val newDirectories = CopyOnWriteArrayList<String>()
+    val sessionOpenPrompts = CopyOnWriteArrayList<Pair<String, String?>>()
     override val bridgeId: String = UUID.randomUUID().toString()
     private var activePromptId: Int? = null
     private var model = "fast"
@@ -908,12 +934,20 @@ private class FakeAcpTransport(
                         buildJsonObject {
                             put("jsonrpc", "2.0")
                             put("id", id)
-                            put("result", buildJsonObject { put("protocolVersion", 1) })
+                            put("result", buildJsonObject {
+                                put("protocolVersion", 1)
+                                if (advertisePromptAppend) {
+                                    put("_meta", AcpContractJson.parseToJsonElement("""{"antigravity":{"systemPrompt":{"append":true}}}"""))
+                                }
+                            })
                         },
                     )
                 }
             }
             "session/new", "session/resume", "session/load" -> {
+                val prompt = params?.get("_meta")?.jsonObject?.get("antigravity")?.jsonObject
+                    ?.get("systemPrompt")?.jsonObject?.get("append")?.jsonPrimitive?.content
+                sessionOpenPrompts += method to prompt
                 if (method == "session/new") newDirectories += params!!.getValue("cwd").jsonPrimitive.content
                 else externalSessionId = params!!.getValue("sessionId").jsonPrimitive.content
                 if (method == "session/resume") resumeGate?.await()

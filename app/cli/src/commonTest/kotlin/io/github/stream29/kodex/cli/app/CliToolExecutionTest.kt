@@ -36,6 +36,7 @@ import io.github.stream29.kodex.openai.CallToolResult
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.ModelInfo
 import io.github.stream29.kodex.openai.OpenAiModelId
+import io.github.stream29.kodex.openai.SearchCommands
 import io.github.stream29.kodex.openai.SearchResponse
 import io.github.stream29.kodex.rpc.client.RestoringRpcClient
 import io.github.stream29.kodex.rpc.contract.GlobalRpc
@@ -49,6 +50,9 @@ import io.github.stream29.kodex.rpc.models.AgentSqlQueryResult
 import io.github.stream29.kodex.rpc.models.AgentSqlResultJson
 import io.github.stream29.kodex.rpc.models.EnvironmentConnectCommand as RpcEnvironmentConnectCommand
 import io.github.stream29.kodex.rpc.models.EnvironmentConnectRequest
+import io.github.stream29.kodex.rpc.models.GeneratedImagePayload
+import io.github.stream29.kodex.rpc.models.GeneratedImageArtifact
+import io.github.stream29.kodex.rpc.models.ImageGenToolArguments
 import io.github.stream29.kodex.rpc.models.SessionSpawnRequest
 import io.github.stream29.kodex.rpc.models.SessionSpawnRejection
 import io.github.stream29.kodex.rpc.models.SessionSpawnResult
@@ -891,6 +895,81 @@ val cliToolExecutionTest by testSuite(compartment = { TestCompartment.RealTime }
                 SystemCoroutineFileSystem.delete(path, mustExist = false)
             }
             removeTree(root)
+        }
+    }
+
+    test("search and image run globally without an Agent and preserve explicit and inherited targets") {
+        val home = Path(SystemTemporaryDirectory, "kodex-cli-global-tools-${Random.nextLong().toULong()}")
+        try {
+            withFakeBackendServices(home = home) { backend ->
+                withInMemoryRpc(backend::register) { raw ->
+                    val base = RpcServices(RestoringRpcClient(raw)).asFrontendBusiness()
+                    val calls = mutableListOf<String>()
+                    val services = object : FrontendBusiness by base {
+                        override val global = object : GlobalBusiness by base.global {
+                            override suspend fun runGlobalWebSearch(commands: SearchCommands, model: String?): SearchResponse {
+                                assertEquals(null, model)
+                                calls += "global search"
+                                return SearchResponse(output = "result for ${commands.searchQuery?.single()?.q}")
+                            }
+
+                            override suspend fun generateGlobalImage(arguments: ImageGenToolArguments): GeneratedImagePayload {
+                                assertEquals("landscape", arguments.prompt)
+                                calls += "global image"
+                                return GeneratedImagePayload(base64 = "AQID", mimeType = "image/png")
+                            }
+                        }
+                        override val agent = object : AgentBusiness by base.agent {
+                            override suspend fun keepAgentAlive(agentId: AgentId) {
+                                calls += "activate ${agentId.value}"
+                            }
+
+                            override suspend fun runWebSearch(agentId: AgentId, commands: SearchCommands): SearchResponse {
+                                calls += "search ${agentId.value}"
+                                return SearchResponse(output = "agent result")
+                            }
+
+                            override suspend fun generateImage(agentId: AgentId, arguments: ImageGenToolArguments): GeneratedImagePayload {
+                                calls += "image ${agentId.value}"
+                                return GeneratedImagePayload(base64 = "BAUG", mimeType = "image/png")
+                            }
+                        }
+                    }
+                    suspend fun run(vararg args: String, inheritedId: String? = null): String {
+                        val output = mutableListOf<String>()
+                        assertEquals(0, dispatchCli(args.toList(), output = { msg, _ -> error(msg) }) { leaf ->
+                            executeCliToolCommand(
+                                assertIs<KodexToolLeafCommand>(leaf), services,
+                                env = { key ->
+                                    when (key) {
+                                        KodexHomeEnvironmentVariable -> home.toString()
+                                        KodexAgentIdEnvironmentVariable -> inheritedId
+                                        else -> null
+                                    }
+                                },
+                                writeStdout = output::add,
+                            )
+                        })
+                        return output.single()
+                    }
+                    suspend fun checkImage(json: String, directory: String, expected: List<Byte>) {
+                        val artifact = CliToolJson.decodeFromString(GeneratedImageArtifact.serializer(), json)
+                        val path = Path(artifact.path)
+                        assertEquals(Path(home, "media", "generated", directory), path.parent)
+                        assertEquals("image/png", artifact.mimeType)
+                        assertEquals(expected, SystemCoroutineFileSystem.readBytes(path, maxByteCount = 16L).toList())
+                    }
+                    assertEquals("result for kotlin", run("search", "-q", "kotlin"))
+                    checkImage(run("image", "-p", "landscape"), "global", listOf(1, 2, 3))
+                    assertEquals("agent result", run("search", "--agent", "7", "-q", "kotlin", inheritedId = "8"))
+                    checkImage(run("image", "--agent", "7", "-p", "landscape", inheritedId = "8"), "7", listOf(4, 5, 6))
+                    checkImage(run("image", "-p", "landscape", inheritedId = "8"), "8", listOf(4, 5, 6))
+                    assertEquals(listOf("global search", "global image", "activate 7", "search 7",
+                        "activate 7", "image 7", "activate 8", "image 8"), calls)
+                }
+            }
+        } finally {
+            fakeDeleteTestDirectory(home)
         }
     }
 

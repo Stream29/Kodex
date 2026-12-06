@@ -352,10 +352,16 @@ private fun McpAuthenticationState.describeForCli(): String = when (this) {
 internal fun resolveTargetAgentId(
     options: AgentTargetOptions,
     env: (String) -> String? = ::environmentVariable,
-): AgentId {
+): AgentId = resolveOptionalTargetAgentId(options, env)
+    ?: error("Missing target Agent ID: pass --agent <id> or set $KodexAgentIdEnvironmentVariable.")
+
+private fun resolveOptionalTargetAgentId(
+    options: AgentTargetOptions,
+    env: (String) -> String?,
+): AgentId? {
     options.agentId?.let { return it }
     val raw = env(KodexAgentIdEnvironmentVariable)?.trim()?.takeIf { it.isNotEmpty() }
-        ?: error("Missing target Agent ID: pass --agent <id> or set $KodexAgentIdEnvironmentVariable.")
+        ?: return null
     return parseAgentEnvironmentId(raw)
 }
 
@@ -556,23 +562,28 @@ internal suspend fun executeCliToolCommand(
         is SessionAgentOperation -> return executeSessionAgentOperation(command, services, writeStdout, now, env, readStdin, backendUrl)
         is AgentSqlCommand -> return executeAgentSql(command, services, readStdin, writeStdout)
         is SearchCommand -> {
-            val agentId = resolveTargetAgentId(command.agent, env)
+            val agentId = resolveOptionalTargetAgentId(command.agent, env)
             val commands = command.resolveCommands().resolve(SearchCommands.serializer(), readStdin)
-            services.agent.keepAgentAlive(agentId)
-            val response = services.agent.runWebSearch(agentId, commands)
+            val response = if (agentId == null) {
+                services.global.runGlobalWebSearch(commands)
+            } else {
+                services.agent.keepAgentAlive(agentId)
+                services.agent.runWebSearch(agentId, commands)
+            }
             writeStdout(response.output)
         }
         is ImageCommand -> {
-            val agentId = resolveTargetAgentId(command.agent, env)
-            services.agent.keepAgentAlive(agentId)
-            val referencedImages = readLocalReferencedImages(command.referencedImagePaths.orEmpty())
-            val payload = services.agent.generateImage(
-                agentId,
-                ImageGenToolArguments(
-                    prompt = command.prompt,
-                    referencedImages = referencedImages,
-                ),
+            val agentId = resolveOptionalTargetAgentId(command.agent, env)
+            val arguments = ImageGenToolArguments(
+                prompt = command.prompt,
+                referencedImages = readLocalReferencedImages(command.referencedImagePaths),
             )
+            val payload = if (agentId == null) {
+                services.global.generateGlobalImage(arguments)
+            } else {
+                services.agent.keepAgentAlive(agentId)
+                services.agent.generateImage(agentId, arguments)
+            }
             val savedPath = persistGeneratedImageLocally(
                 mediaRoot = resolveCliMediaRoot(env),
                 agentId = agentId,
@@ -1240,7 +1251,7 @@ private suspend fun readLocalReferencedImages(paths: List<String>): List<Referen
 
 private suspend fun persistGeneratedImageLocally(
     mediaRoot: Path,
-    agentId: AgentId,
+    agentId: AgentId?,
     base64: String,
     mimeType: String,
 ): Path {
@@ -1255,7 +1266,7 @@ private suspend fun persistGeneratedImageLocally(
         "image/gif" -> "gif"
         else -> "png"
     }
-    val dir = Path(mediaRoot, "media", "generated", agentId.value.toString())
+    val dir = Path(mediaRoot, "media", "generated", agentId?.value?.toString() ?: "global")
     SystemCoroutineFileSystem.createDirectories(dir)
     val outPath = Path(dir, "${Uuid.generateV7()}.$ext")
     SystemCoroutineFileSystem.writeBytes(outPath, bytes)

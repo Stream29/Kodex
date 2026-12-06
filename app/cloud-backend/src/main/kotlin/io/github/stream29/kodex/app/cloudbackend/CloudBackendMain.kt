@@ -324,6 +324,10 @@ internal class ServeCommand(
         envvar = "KODEX_TURN_WAKEUP_PREFETCH",
         help = "Redis Streams TurnWakeupWorker prefetch concurrency",
     ).int().default(CloudBackendServerConfig.DefaultTurnWakeupPrefetch)
+    private val injectKodexSystemPrompt: Boolean by option(
+        "--inject-kodex-system-prompt",
+        help = "Append Kodex CLI guidance on supported ACP clients.",
+    ).flag("--no-inject-kodex-system-prompt", default = true)
 
     override fun run() {
         val tls = when {
@@ -355,6 +359,7 @@ internal class ServeCommand(
             turnClaimTtlMs = turnClaimTtlMs,
             turnWatchdogIntervalMs = turnWatchdogIntervalMs,
             turnWakeupPrefetch = turnWakeupPrefetch,
+            injectKodexSystemPrompt = injectKodexSystemPrompt,
         )
         validateTransportConfig(serverConfig)
 

@@ -171,6 +171,7 @@ public suspend fun <R> withCloudBackendServer(
         store = acpStore,
         hotState = redisAcpState ?: InMemoryAcpHotStateBacking(),
         envProvider = acpEnvironments,
+        injectKodexSystemPrompt = config.injectKodexSystemPrompt,
         onStopEvent = acpEvents::publish,
         onDeleteSession = { services.deleteAcpSessionSchedules(ScheduleTarget.AcpSession(it)) },
     )

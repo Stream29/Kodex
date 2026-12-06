@@ -377,9 +377,11 @@ internal suspend fun <R> withBackendServicesCore(
                     persistence = activePersistence,
                     home = home,
                     clock = clock,
+                    client = api,
                 )
                 val services = BackendServices(
                     backendGlobal = service,
+                    providerTools = service,
                     runtime = runtime,
                     eventBus = eventBus,
                     schedules = activePersistence.scheduleRepository,
@@ -437,6 +439,7 @@ internal suspend fun <R> withBackendServicesCore(
  */
 public class BackendServices internal constructor(
     private val backendGlobal: BackendGlobalRpc,
+    public val providerTools: GlobalProviderTools,
     public val runtime: AgentRuntimeRpc,
     internal val eventBus: AgentEventBus,
     internal val schedules: ScheduleRepository,

@@ -111,10 +111,12 @@ public class AcpSessionService(
     private val idleDetachTimeoutMs: Long = 300_000L,
     private val watchdogIntervalMs: Long = 3_000L,
     private val enableWatchdog: Boolean = true,
+    injectKodexSystemPrompt: Boolean = true,
     private val onStopEvent: suspend (AcpStopEvent, Set<Int>) -> Unit = { _, _ -> },
     private val onDeleteSession: suspend (AcpSessionId) -> Unit = {},
 ) : AcpEnvironmentCommandRouter, AutoCloseable {
     private val scope = CoroutineScope(scope.coroutineContext + SupervisorJob(scope.coroutineContext[Job]))
+    private val systemPromptAppend = if (injectKodexSystemPrompt) renderAcpSystemPromptAppend() else null
 
     private class EnvGateway(
         val environmentId: String,
@@ -363,7 +365,7 @@ public class AcpSessionService(
         var registered = false
         val stored = try {
             val gw = openGateway(sid, targetId, client?.command, client?.args.orEmpty())
-            val opened = gw.bridge.newSession(cwd)
+            val opened = gw.bridge.newSession(cwd, systemPromptAppend)
             var currentConfig = opened.configOptions
             for ((cfgId, value) in mergedOverrides) {
                 try {
@@ -782,7 +784,7 @@ public class AcpSessionService(
         }
         if (existing != null) return existing.await()
         try {
-            val resumed = gw.bridge.resumeSession(stored.externalSessionId, stored.cwd)
+            val resumed = gw.bridge.resumeSession(stored.externalSessionId, stored.cwd, systemPromptAppend)
             sessionMutex(sid).withLock {
                 check(store.getSession(sid) != null) { "ACP session was deleted." }
                 val snap = hotState.getSnapshot(sid)

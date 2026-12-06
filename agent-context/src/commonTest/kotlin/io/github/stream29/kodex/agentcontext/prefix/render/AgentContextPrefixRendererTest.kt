@@ -129,8 +129,21 @@ val agentContextPrefixRendererTest by testSuite {
             assertContains(instructions, "kodex acp client list|add|probe|delete")
             assertContains(instructions, "kodex acp spawn --client <id> --cwd PATH")
             assertContains(instructions, "`--session ID`")
-            assertContains(instructions, "Instead of polling, call `await_event`")
+            assertContains(instructions, "instead of polling, call `await_event`")
             assertContains(instructions, """{"events":[{"type":"acp_session_stopped","acp_session_id":123}]}""")
+        }
+    }
+
+    test("shares the complete terminal CLI without confusing its IDs with model tool IDs") {
+        val shared = renderSharedKodexCliInstructions()
+        assertContains(shared, "kodex terminal (spawn | list | details | read | write | await | kill)")
+        assertContains(shared, "kodex terminal read --follow <terminal-id>")
+        assertContains(shared, "kodex terminal await --timeout-ms 300000 <terminal-id>")
+        for (mode in RequestUserInputMode.entries) {
+            val instructions = renderToolCliInstructions(mode)
+            assertEquals(shared + "\n\n" + renderBuiltInSessionRuntimeInstructions(mode), instructions)
+            assertContains(instructions, "`terminal_exited` is for an integer process ID returned by `exec_command`")
+            assertFalse(instructions.contains("\"session_id\":123"))
         }
     }
 

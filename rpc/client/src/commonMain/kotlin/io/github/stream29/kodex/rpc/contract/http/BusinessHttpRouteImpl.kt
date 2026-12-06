@@ -23,6 +23,7 @@ public actual fun BusinessPolicy.authorizationFor(caller: BusinessCaller): Busin
         BusinessPolicy.AgentCliAllowedEnvironmentTerminal,
         BusinessPolicy.AgentCliAllowedAcpSession,
         BusinessPolicy.AgentCliAllowedAcpSql,
+        BusinessPolicy.AuthenticatedOperatorOrCli,
         -> BusinessAuthorization.Allowed
         BusinessPolicy.AgentCliOwnAgentScoped, BusinessPolicy.CliOwnScheduleTargetScoped -> BusinessAuthorization.CheckBoundAgent
     }
@@ -32,6 +33,7 @@ public actual fun BusinessPolicy.authorizationFor(caller: BusinessCaller): Busin
         BusinessPolicy.AgentCliAllowedEnvironmentTerminal,
         BusinessPolicy.AgentCliAllowedAcpSession,
         BusinessPolicy.AgentCliAllowedAcpSql,
+        BusinessPolicy.AuthenticatedOperatorOrCli,
         -> BusinessAuthorization.Allowed
         BusinessPolicy.AcpCliOwnSessionScoped, BusinessPolicy.CliOwnScheduleTargetScoped ->
             BusinessAuthorization.CheckBoundAcpSession

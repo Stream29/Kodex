@@ -419,7 +419,7 @@ public class ScheduleDeleteCommand : KodexToolLeafCommand(
 
 public class SearchCommand : KodexAgentToolCommand(
     "search",
-    "Execute web search or page inspection commands via the backend.",
+    "Execute web search or page inspection via the backend; no Agent required.",
 ) {
     public val queries: List<String> by option("-q", "--query", metavar = "QUERY", help = "Web search query (repeatable).").multiple()
     public val domains: List<String> by option("--domain", metavar = "DOMAIN", help = "Domain filter for -q/--query (repeatable).").multiple()
@@ -454,14 +454,14 @@ public class SearchCommand : KodexAgentToolCommand(
 
 public class ImageCommand : KodexAgentToolCommand(
     "image",
-    "Generate or edit a PNG image via the backend and print its saved path (inspect with read_media).",
+    "Generate or edit a PNG image via the backend and print its local path; no Agent required.",
 ) {
     public val prompt: String by option("-p", "--prompt", metavar = "PROMPT", help = "Image generation or edit prompt.").required()
     public val referencedImagePaths: List<String> by option(
         "-i",
         "--image",
         metavar = "PATH",
-        help = "Local reference image path for editing (repeatable; relative paths resolve against Agent cwd).",
+        help = "Local reference image path for editing (repeatable; relative paths resolve against the current directory).",
     ).multiple()
 }
 

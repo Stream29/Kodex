@@ -38,7 +38,7 @@ internal class CloudCommandAdmission(
     private val namespace: String,
     // Fixture may prevent the HTTP waiter from learning a real Lua result. Never passed wire data.
     private val awaitReceipt: suspend (Long?) -> Long? = { it },
-) {
+) : BusinessCommandAdmission {
     private val connectionLock = Mutex()
     @Volatile private var connection: StatefulRedisConnection<String, String>? = null
 
@@ -47,7 +47,7 @@ internal class CloudCommandAdmission(
             connection ?: checkNotNull(redis).connectStrings().also { connection = it }
         }
 
-    suspend fun requireFirst(header: List<String>?) {
+    override suspend fun requireFirst(header: List<String>?) {
         val nonce = header?.singleOrNull() ?: rejectBusiness(BusinessErrorCode.INVALID_REQUEST)
         val issued = noncePattern.matchEntire(nonce)?.groupValues?.get(1)?.toLongOrNull()
             ?: rejectBusiness(BusinessErrorCode.INVALID_REQUEST)

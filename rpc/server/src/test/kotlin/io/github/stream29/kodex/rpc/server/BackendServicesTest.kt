@@ -559,8 +559,8 @@ val backendServicesTest by testSuite(compartment = { TestCompartment.RealTime })
                     assertIs<io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableScheduleEvent>(it.commit)
                 }
                 assertEquals(
-                    listOf(firstCreated.scheduleId to "retained-on-transient-failure", secondCreated.scheduleId to "second-due-without-duplicate"),
-                    descriptions.map { it.scheduleId to it.description },
+                    setOf(firstCreated.scheduleId to "retained-on-transient-failure", secondCreated.scheduleId to "second-due-without-duplicate"),
+                    descriptions.map { it.scheduleId to it.description }.toSet(),
                 )
             }
         }

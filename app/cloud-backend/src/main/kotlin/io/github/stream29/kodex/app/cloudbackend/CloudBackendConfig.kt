@@ -70,6 +70,7 @@ public data class CloudBackendServerConfig(
     public val authReverifyIntervalMs: Long = DefaultAuthReverifyIntervalMs,
     public val commandAdmissionNamespace: String = "default",
     public val acpInMemory: Boolean = false,
+    public val injectKodexSystemPrompt: Boolean = true,
 ) {
     init {
         require(host.isNotBlank()) { "Bind host must not be blank." }

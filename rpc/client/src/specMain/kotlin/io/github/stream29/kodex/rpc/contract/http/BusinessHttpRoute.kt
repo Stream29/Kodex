@@ -19,7 +19,7 @@ public enum class BusinessHttpResponse(public val status: Int, public val event:
 /** Admission is separate from transport credentials and the domain's object/lifecycle validation. */
 public enum class BusinessPolicy {
     OperatorOnly, OperatorBearerSqlOnly, AgentCliAllowedReadOnly, AgentCliAllowedMcp, AgentCliAllowedEnvironmentConnect, AgentCliAllowedEnvironmentTerminal, AgentCliOwnAgentScoped, AgentCliAllowedAcpSession, AgentCliAllowedAcpSql,
-    AcpCliOwnSessionScoped, CliOwnScheduleTargetScoped,
+    AcpCliOwnSessionScoped, CliOwnScheduleTargetScoped, AuthenticatedOperatorOrCli,
 }
 
 /** Identities *after* authentication (including same-origin/CSRF checks for Cookie requests). */

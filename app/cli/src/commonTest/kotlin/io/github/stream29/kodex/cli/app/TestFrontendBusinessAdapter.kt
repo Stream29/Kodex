@@ -67,6 +67,10 @@ internal fun RpcServices.asFrontendBusiness(): FrontendBusiness {
 private fun GlobalRpc.asGlobalBusiness(): GlobalBusiness {
     val rpc = this
     return object : GlobalBusiness {
+        override suspend fun runGlobalWebSearch(commands: SearchCommands, model: String?): SearchResponse =
+            error("Unexpected global search in legacy test adapter")
+        override suspend fun generateGlobalImage(arguments: ImageGenToolArguments): GeneratedImagePayload =
+            error("Unexpected global image generation in legacy test adapter")
         override suspend fun listDeviceTokens(): List<AccessDeviceToken> = mapLegacy { rpc.listDeviceTokens() }
         override suspend fun createDeviceToken(request: CreateAccessDeviceToken): IssuedAccessDeviceToken = mapLegacy { rpc.createDeviceToken(request) }
         override suspend fun revokeDeviceToken(id: String): Boolean = mapLegacy { rpc.revokeDeviceToken(id) }

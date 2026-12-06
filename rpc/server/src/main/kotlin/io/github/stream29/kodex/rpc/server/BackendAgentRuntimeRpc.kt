@@ -29,7 +29,6 @@ import io.github.stream29.kodex.openai.ResponsesStreamEvent
 import io.github.stream29.kodex.openai.SearchCommands
 import io.github.stream29.kodex.openai.SearchResponse
 import io.github.stream29.kodex.openai.client.contract.OpenAiClient
-import io.github.stream29.kodex.openai.getOrThrow
 import io.github.stream29.kodex.rpc.contract.AgentRuntimeRpc
 import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
 import io.github.stream29.kodex.rpc.models.AgentStateValue
@@ -39,12 +38,8 @@ import io.github.stream29.kodex.rpc.models.Notification
 import io.github.stream29.kodex.rpc.models.SubagentSpawnRejection
 import io.github.stream29.kodex.rpc.models.SubagentSpawnRequest
 import io.github.stream29.kodex.rpc.models.SubagentSpawnResult
-import io.github.stream29.kodex.tool.imagegeneration.ImageGenerationToolClient
-import io.github.stream29.kodex.tool.imagegeneration.ImagePayloadInputRejected
-import io.github.stream29.kodex.tool.imagegeneration.ImagePayloadProviderFailed
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
-import io.github.stream29.kodex.tool.webrun.WebRunToolClient
 import io.github.stream29.kodex.utils.coroutines.supervisorChildScope
 import io.github.stream29.kodex.utils.rpcexception.AgentRunFailureReported
 import io.github.stream29.kodex.agentstorage.contract.ext.AskUserAlreadyAnswered
@@ -413,11 +408,11 @@ internal class BackendAgentRuntimeRpc(
         command(agentId) {
             val openAi = client ?: throw AgentProviderUnavailable("OpenAiClient is not configured on BackendAgentRuntimeRpc.")
             val currentSettings = runtime.storage.getSettingsAt(runtime.storage.latestIndex())
-            WebRunToolClient(
-                client = openAi,
+            openAi.searchForCli(
+                commands,
                 sessionId = currentSettings.threadId.ifEmpty { currentSettings.firstWindowId.ifEmpty { "agent:${session.rootAgentId}" } },
-                modelProvider = { currentSettings.model },
-            ).run(commands).getOrThrow().copy(encryptedOutput = null)
+                model = currentSettings.model,
+            )
         }
 
     override suspend fun generateImage(
@@ -426,13 +421,7 @@ internal class BackendAgentRuntimeRpc(
     ): GeneratedImagePayload =
         command(agentId) {
             val openAi = client ?: throw AgentProviderUnavailable("OpenAiClient is not configured on BackendAgentRuntimeRpc.")
-            try {
-                ImageGenerationToolClient(client = openAi).generatePayload(arguments)
-            } catch (failure: ImagePayloadInputRejected) {
-                throw AgentImageInputUnsupported(failure.message.orEmpty())
-            } catch (failure: ImagePayloadProviderFailed) {
-                throw AgentProviderFailed(failure.message.orEmpty())
-            }
+            openAi.generateImageForCli(arguments)
         }
 
     override suspend fun resume(agentId: AgentId): Unit = command(agentId) {

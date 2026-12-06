@@ -70,6 +70,14 @@ internal fun rejectBusiness(code: BusinessErrorCode): Nothing = throw BusinessRe
 
 internal data class BusinessLegacyServices(val global: GlobalRpc, val agent: AgentRuntimeRpc)
 
+internal fun interface BusinessAuthenticator {
+    suspend fun authenticate(call: RoutingCall): CloudBusinessIdentity
+}
+
+internal fun interface BusinessCommandAdmission {
+    suspend fun requireFirst(header: List<String>?)
+}
+
 internal class CloudBusinessCall(
     private val observation: BusinessObservation,
     val identity: CloudBusinessIdentity,
@@ -86,9 +94,9 @@ internal class CloudBusinessCall(
  * handlers. No dispatch by operation name, request-supplied policy, or default handler.
  */
 internal fun Route.installCloudBusinessRoutes(
-    authentication: CloudBusinessAuthentication,
+    authentication: BusinessAuthenticator,
     subscriptions: CloudBusinessSubscriptions,
-    commandAdmission: CloudCommandAdmission,
+    commandAdmission: BusinessCommandAdmission,
     legacy: (RoutingCall, CloudBusinessIdentity) -> BusinessLegacyServices,
     timing: BusinessIoTiming = BusinessIoTiming(),
     observe: (BusinessObservationEvent) -> Unit = ::logBusinessObservation,
@@ -101,9 +109,9 @@ internal fun Route.installCloudBusinessRoutes(
 
 internal class CloudBusinessRoutes(
     private val root: Route,
-    private val authentication: CloudBusinessAuthentication,
+    private val authentication: BusinessAuthenticator,
     private val subscriptions: CloudBusinessSubscriptions,
-    private val commandAdmission: CloudCommandAdmission,
+    private val commandAdmission: BusinessCommandAdmission,
     private val legacy: (RoutingCall, CloudBusinessIdentity) -> BusinessLegacyServices,
     private val timing: BusinessIoTiming,
     private val observe: (BusinessObservationEvent) -> Unit,

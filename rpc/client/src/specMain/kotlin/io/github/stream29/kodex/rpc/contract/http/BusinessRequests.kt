@@ -91,6 +91,7 @@ public object BusinessRequests {
     @Serializable public data class SubmitAnswer(public val response: RequestUserInputResponse)
     @Serializable public data class CreateAsk(public val arguments: RequestUserInputArgs)
     @Serializable public data class WebSearch(public val commands: SearchCommands)
+    @Serializable public data class GlobalWebSearch(public val commands: SearchCommands, public val model: String? = null)
     @Serializable public data class GenerateImage(public val arguments: ImageGenToolArguments)
     @Serializable public data class EnvironmentTerminalList(
         public val environmentName: String? = null,
