@@ -65,7 +65,11 @@ import kotlin.time.Duration
 import kotlin.time.TimeMark
 import kotlin.time.TimeSource
 
-internal class BusinessRejected(val code: BusinessErrorCode, val effect: BusinessEffect? = null) : Exception()
+internal class BusinessRejected(
+    val code: BusinessErrorCode,
+    val effect: BusinessEffect? = null,
+    val sseLimit: BusinessSseLimitReason? = null,
+) : Exception()
 
 internal fun rejectBusiness(code: BusinessErrorCode): Nothing = throw BusinessRejected(code, BusinessEffect.NotApplied)
 
@@ -418,7 +422,7 @@ internal data class BusinessIoTiming(
     val write: Duration = BusinessSseWriteTimeout,
 )
 
-internal enum class BusinessStage { Auth, BoundAuthorization, Admission, Handler, Daemon, FirstSse, End }
+internal enum class BusinessStage { Auth, BoundAuthorization, Admission, Handler, Daemon, FirstSse, SseTerminalWrite, End }
 internal enum class BusinessOutcome { Ok, Error, Timeout, Revoked, Expired, SlowWriter, Eof, Cancelled }
 
 internal data class BusinessObservationEvent(
@@ -430,6 +434,7 @@ internal data class BusinessObservationEvent(
     val elapsedMs: Long,
     val status: Int?,
     val code: BusinessErrorCode?,
+    val sseLimit: BusinessSseLimitReason? = null,
 )
 
 private val businessLogger = KotlinLogging.logger {}
@@ -437,7 +442,8 @@ private val businessLogger = KotlinLogging.logger {}
 internal fun logBusinessObservation(event: BusinessObservationEvent) {
     businessLogger.info {
         "business operation=${event.operation} route=${event.route} requestId=${event.requestId} " +
-            "stage=${event.stage} outcome=${event.outcome} elapsedMs=${event.elapsedMs} status=${event.status} code=${event.code}"
+            "stage=${event.stage} outcome=${event.outcome} elapsedMs=${event.elapsedMs} status=${event.status} code=${event.code}" +
+            (event.sseLimit?.let { " sseLimit=$it" } ?: "")
     }
 }
 
@@ -470,17 +476,25 @@ internal class BusinessObservation(
 
     fun firstFrame() = record(BusinessStage.FirstSse, BusinessOutcome.Ok, start, 200)
 
-    fun finish(outcome: BusinessOutcome, status: Int?, code: BusinessErrorCode? = null) {
+    fun finish(outcome: BusinessOutcome, status: Int?, code: BusinessErrorCode? = null, sseLimit: BusinessSseLimitReason? = null) {
         if (!terminal) {
             terminal = true
-            record(BusinessStage.End, outcome, start, status, code)
+            record(BusinessStage.End, outcome, start, status, code, sseLimit)
         }
     }
 
     fun error(failure: Exception, committedStatus: Int? = null): BusinessError {
         val error = classifyBusinessFailure(failure)
-        finish(outcome(failure, error.code), committedStatus ?: error.code.status, error.code)
+        finish(outcome(failure, error.code), committedStatus ?: error.code.status, error.code, (failure as? BusinessRejected)?.sseLimit)
         return error
+    }
+
+    fun terminalWriteLimited(reason: BusinessSseLimitReason) {
+        val slow = reason == BusinessSseLimitReason.SlowWriter
+        record(
+            BusinessStage.SseTerminalWrite, if (slow) BusinessOutcome.SlowWriter else BusinessOutcome.Error,
+            start, 200, if (slow) BusinessErrorCode.DEADLINE_EXCEEDED else BusinessErrorCode.BUSY, reason,
+        )
     }
 
     private fun outcome(failure: Exception, code: BusinessErrorCode): BusinessOutcome = when {
@@ -503,7 +517,10 @@ internal class BusinessObservation(
         return BusinessError(code, requestId, effect)
     }
 
-    private fun record(stage: BusinessStage, outcome: BusinessOutcome, since: TimeMark, status: Int? = null, code: BusinessErrorCode? = null) {
-        observe(BusinessObservationEvent(spec.id, spec.pathTemplate, requestId, stage, outcome, since.elapsedNow().inWholeMilliseconds, status, code))
+    private fun record(
+        stage: BusinessStage, outcome: BusinessOutcome, since: TimeMark,
+        status: Int? = null, code: BusinessErrorCode? = null, sseLimit: BusinessSseLimitReason? = null,
+    ) {
+        observe(BusinessObservationEvent(spec.id, spec.pathTemplate, requestId, stage, outcome, since.elapsedNow().inWholeMilliseconds, status, code, sseLimit))
     }
 }

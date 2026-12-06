@@ -301,6 +301,15 @@ tasks.register<JavaExec>("frontendHttpFixture") {
     javaLauncher.set(javaToolchains.launcherFor { languageVersion.set(JavaLanguageVersion.of(25)) })
 }
 
+tasks.register<JavaExec>("localSseCapacity") {
+    group = "verification"
+    description = "Measures bounded SSE capacity against isolated, in-memory loopback Netty listeners."
+    classpath = sourceSets.test.get().runtimeClasspath
+    mainClass.set("io.github.stream29.kodex.app.cloudbackend.LocalSseCapacityMain")
+    javaLauncher.set(javaToolchains.launcherFor { languageVersion.set(JavaLanguageVersion.of(25)) })
+    jvmArgs("-Xmx384m", "-XX:MaxDirectMemorySize=128m", "-XX:ActiveProcessorCount=4")
+}
+
 private fun ShadowJar.configureCloudBackendFatJar(classifier: String) {
     archiveBaseName.set("kodex-cloud-backend")
     archiveClassifier.set(classifier)

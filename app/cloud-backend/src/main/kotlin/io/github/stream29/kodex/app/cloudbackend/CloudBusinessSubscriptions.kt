@@ -1,9 +1,8 @@
 package io.github.stream29.kodex.app.cloudbackend
 
+import io.github.stream29.kodex.backend.http.BusinessEffect
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.BusinessSseInFlightBytes
-import io.github.stream29.kodex.backend.http.BusinessSseMaxPerCredential
-import io.github.stream29.kodex.backend.http.BusinessSseMaxPerInstance
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -19,7 +18,6 @@ import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
-import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.time.Clock
 import kotlin.time.Duration
@@ -32,23 +30,49 @@ internal enum class BusinessSubscriptionEnd(val code: BusinessErrorCode) {
     Stopping(BusinessErrorCode.UNAVAILABLE),
 }
 
+internal enum class BusinessSseLimitReason { CredentialFull, InstanceFull, FrameBudget, SlowWriter }
+
+/** Current usage and lifetime high-water marks. Pending includes admission through the first write. */
+internal data class BusinessSseCapacity(
+    val pending: Int,
+    val open: Int,
+    val inFlightBytes: Int,
+    val peakPending: Int,
+    val peakOpen: Int,
+    val peakTotal: Int,
+    val peakInFlightBytes: Int,
+)
+
 /**
  * A registry of response readers, not a publisher. Local revocation signals exact readers; missed
- * signals are repaired by an authoritative check per active credential. No body/handler takes
- * this lock, and no I/O runs under it.
+ * signals are repaired by an authoritative check per active credential. No I/O runs under
+ * either accounting lock; frame reservations do not contend with lease revocation.
  */
 internal class CloudBusinessSubscriptions(
     private val owner: CoroutineScope,
+    config: CloudBackendServerConfig,
     private val clock: Clock = Clock.System,
-    private val perCredential: Int = BusinessSseMaxPerCredential,
-    private val perInstance: Int = BusinessSseMaxPerInstance,
     private val frameBudget: Int = BusinessSseInFlightBytes,
 ) {
+    private val perCredential = config.sseMaxPerCredential
+    private val perInstance = config.sseMaxPerInstance
     private val lock = Any()
+    private val frameLock = Any()
     private val groups = mutableMapOf<BusinessCredentialKey, Group>()
-    private val inFlightBytes = AtomicInteger()
-    private var count = 0
+    private var inFlightBytes = 0
+    private var pending = 0
+    private var open = 0
+    private var peakPending = 0
+    private var peakOpen = 0
+    private var peakTotal = 0
+    private var peakInFlightBytes = 0
     private var stopping = false
+
+    fun snapshot(): BusinessSseCapacity = synchronized(lock) {
+        synchronized(frameLock) {
+            BusinessSseCapacity(pending, open, inFlightBytes, peakPending, peakOpen, peakTotal, peakInFlightBytes)
+        }
+    }
 
     private class Group(val credential: BusinessCredential) {
         val leases = mutableSetOf<Lease>()
@@ -56,8 +80,22 @@ internal class CloudBusinessSubscriptions(
         var expiry: Job? = null
     }
 
-    internal class Lease(private val credential: BusinessCredential, private val clock: Clock) {
+    internal inner class Lease(private val credential: BusinessCredential) {
         val ended = CompletableDeferred<BusinessSubscriptionEnd>()
+        private var opened = false
+
+        fun firstFrameWritten() = synchronized(lock) {
+            check(!opened)
+            opened = true
+            pending--
+            open++
+            peakOpen = maxOf(peakOpen, open)
+        }
+
+        // Called exactly once, while removing this lease under the registry lock.
+        fun releaseCapacity() {
+            if (opened) open-- else pending--
+        }
 
         suspend fun ensureActive() {
             // A delayed timer or an in-flight database check must not extend the known expiry.
@@ -83,16 +121,22 @@ internal class CloudBusinessSubscriptions(
     }
 
     suspend fun <T> registered(credential: BusinessCredential, wait: Duration, use: suspend (Lease) -> T): T {
-        val lease = Lease(credential, clock)
+        val lease = Lease(credential)
         val group = synchronized(lock) {
             if (stopping) rejectBusiness(BusinessErrorCode.UNAVAILABLE)
             val existing = groups[credential.key]
-            if (count >= perInstance || (existing?.leases?.size ?: 0) >= perCredential) {
-                rejectBusiness(BusinessErrorCode.BUSY)
+            // When both limits are full, report the instance-wide bottleneck.
+            val limit = when {
+                pending + open >= perInstance -> BusinessSseLimitReason.InstanceFull
+                (existing?.leases?.size ?: 0) >= perCredential -> BusinessSseLimitReason.CredentialFull
+                else -> null
             }
+            if (limit != null) throw BusinessRejected(BusinessErrorCode.BUSY, BusinessEffect.NotApplied, limit)
             val group = existing ?: Group(credential).also { groups[credential.key] = it }
             group.leases.add(lease)
-            count++
+            pending++
+            peakPending = maxOf(peakPending, pending)
+            peakTotal = maxOf(peakTotal, pending + open)
             if (existing == null) {
                 credential.expiresAt?.let { expiry ->
                     group.expiry = owner.launch {
@@ -112,7 +156,7 @@ internal class CloudBusinessSubscriptions(
             return use(lease)
         } finally {
             synchronized(lock) {
-                if (group.leases.remove(lease)) count--
+                if (group.leases.remove(lease)) lease.releaseCapacity()
                 if (group.leases.isEmpty()) {
                     groups.remove(credential.key, group)
                     group.expiry?.cancel()
@@ -185,14 +229,16 @@ internal class CloudBusinessSubscriptions(
 
     /** Non-suspending quota admission; no one waits on a different client's write. */
     fun reserveFrame(size: Int): AutoCloseable {
-        while (true) {
-            val used = inFlightBytes.get()
-            if (size > frameBudget - used) throw BusinessRejected(BusinessErrorCode.BUSY)
-            if (inFlightBytes.compareAndSet(used, used + size)) break
+        synchronized(frameLock) {
+            if (size > frameBudget - inFlightBytes) {
+                throw BusinessRejected(BusinessErrorCode.BUSY, sseLimit = BusinessSseLimitReason.FrameBudget)
+            }
+            inFlightBytes += size
+            peakInFlightBytes = maxOf(peakInFlightBytes, inFlightBytes)
         }
         val released = AtomicBoolean()
         return AutoCloseable {
-            if (released.compareAndSet(false, true)) inFlightBytes.addAndGet(-size)
+            if (released.compareAndSet(false, true)) synchronized(frameLock) { inFlightBytes -= size }
         }
     }
 }

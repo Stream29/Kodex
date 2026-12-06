@@ -645,7 +645,7 @@ private suspend fun withOAuthServerOnFixture(
     val passwordAuth = CloudPasswordAuth(adminStore, null)
     val hub = EnvironmentConnectionHub(fixture.tokens, serverConfig.environmentHub, { "" }, agentCliRegistry = fixture.registry)
     val passkeyAuth = CloudPasskeyAuth(adminStore, CloudPasskeyStore(fixture.database), fixture.tokens, hub.backendInstanceId)
-    val subscriptions = CloudBusinessSubscriptions(this, clock)
+    val subscriptions = CloudBusinessSubscriptions(this, serverConfig, clock)
     val access = CloudAccessOperationsImpl(
         fixture.tokens, passkeyAuth.store, adminStore, passwordAuth, "oauth-fixture", subscriptions::revokeDevice,
     )

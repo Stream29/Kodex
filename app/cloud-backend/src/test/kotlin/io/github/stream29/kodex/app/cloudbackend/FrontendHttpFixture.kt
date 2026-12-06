@@ -121,6 +121,8 @@ internal class FrontendHttpFixture(
     val liveHost = AtomicReference<AgentCliHostKey?>(host)
     val cli = registry.issue(host)
     val observations = ConcurrentLinkedQueue<BusinessObservationEvent>()
+    lateinit var subscriptions: CloudBusinessSubscriptions
+        internal set
     private class SubmitAttempt(val requestId: String?, val nonceDigest: String?)
     private val submitAttempts = ConcurrentLinkedQueue<SubmitAttempt>()
     private val nonCommandNonceHeaders = AtomicInteger()
@@ -454,8 +456,9 @@ private fun Application.installFixtureFaults(fixture: FrontendHttpFixture) {
 internal suspend fun <R> withFrontendHttpFixture(
     recheckInterval: Duration = 15.seconds,
     timing: BusinessIoTiming = BusinessIoTiming(),
-    perCredential: Int = io.github.stream29.kodex.backend.http.BusinessSseMaxPerCredential,
-    perInstance: Int = io.github.stream29.kodex.backend.http.BusinessSseMaxPerInstance,
+    perCredential: Int = CloudBackendServerConfig.DefaultSseMaxPerCredential,
+    perInstance: Int = CloudBackendServerConfig.DefaultSseMaxPerInstance,
+    frameBudget: Int = io.github.stream29.kodex.backend.http.BusinessSseInFlightBytes,
     listen: Boolean = true,
     tls: Boolean = false,
     clock: Clock = Clock.System,
@@ -498,14 +501,20 @@ internal suspend fun <R> withFrontendHttpFixture(
                 Files.createDirectory(temp.resolve("目录"))
                 val web = Files.createDirectory(temp.resolve("web"))
                 Files.writeString(web.resolve("index.html"), "<!doctype html><title>FHP wire fixture</title>")
-                val tlsConfig = if (tls) fixtureTls(temp, fixture) else null
-                val server = CloudBackendServerConfig(host = "127.0.0.1", port = 0, insecureHttp = !tls, tls = tlsConfig, staticDir = web.toString())
+                val fixtureTls = if (tls) fixtureTls(temp) else null
+                fixture.tlsClientContext = fixtureTls?.clientContext
+                val tlsConfig = fixtureTls?.config
+                val server = CloudBackendServerConfig(
+                    host = "127.0.0.1", port = 0, insecureHttp = !tls, tls = tlsConfig, staticDir = web.toString(),
+                    sseMaxPerCredential = perCredential, sseMaxPerInstance = perInstance,
+                )
                 val keyStore = tlsConfig?.let(::loadPemKeyStore)
                 val proxies = validateTransportConfig(server)
                 val adminStore = CloudAdminStore(db)
                 adminStore.initialize("fixture", AdminPasswordHash.hash(FixturePassword.toCharArray()))
                 val password = CloudPasswordAuth(adminStore, null)
-                val subscriptions = CloudBusinessSubscriptions(serviceScope, clock, perCredential, perInstance)
+                val subscriptions = CloudBusinessSubscriptions(serviceScope, server, clock, frameBudget)
+                fixture.subscriptions = subscriptions
                 fixture.recheckNow = { subscriptions.reverifyActive() }
                 val authentication = CloudBusinessAuthentication(server, proxies, db, tokenStore, registry) { key ->
                     fixture.revocationChecks.incrementAndGet()
@@ -531,7 +540,7 @@ internal suspend fun <R> withFrontendHttpFixture(
                     routing {
                         installCloudHttpRoutes(server, proxies, db, tokenStore, registry, adminStore, password, passkey,
                             CloudDeviceAuth(), hub, CloudOAuthCallbackHub(), subscriptions::revokeBrowser, { true }, { true })
-                        installCloudBusinessRoutes(authentication, subscriptions, admission, legacy = { _, _ -> error("Fixture uses explicit handlers") },
+                        installCloudBusinessRoutes(authentication::authenticate, subscriptions, admission, legacy = { _, _ -> error("Fixture uses explicit handlers") },
                             timing, { observation ->
                                 logBusinessObservation(observation)
                                 fixture.observations.add(observation)
@@ -587,7 +596,9 @@ internal suspend fun <R> withFrontendHttpFixture(
     }
 }
 
-private fun fixtureTls(temp: Path, fixture: FrontendHttpFixture): CloudTlsConfig {
+internal data class FixtureTls(val config: CloudTlsConfig, val clientContext: SSLContext)
+
+internal fun fixtureTls(temp: Path): FixtureTls {
     val cert = temp.resolve("fixture.crt")
     val key = temp.resolve("fixture.key")
     val process = ProcessBuilder(
@@ -602,8 +613,8 @@ private fun fixtureTls(temp: Path, fixture: FrontendHttpFixture): CloudTlsConfig
     val certificate = Files.newInputStream(cert).use { CertificateFactory.getInstance("X.509").generateCertificate(it) }
     val trust = KeyStore.getInstance("PKCS12").apply { load(null, null); setCertificateEntry("fixture", certificate) }
     val tmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm()).apply { init(trust) }
-    fixture.tlsClientContext = SSLContext.getInstance("TLS").apply { init(null, tmf.trustManagers, null) }
-    return CloudTlsConfig(certificatePath = cert.toString(), privateKeyPath = key.toString())
+    val context = SSLContext.getInstance("TLS").apply { init(null, tmf.trustManagers, null) }
+    return FixtureTls(CloudTlsConfig(certificatePath = cert.toString(), privateKeyPath = key.toString()), context)
 }
 
 /** Run through :app-cloud-backend:frontendHttpFixture. Credentials go only to a private temporary manifest. */

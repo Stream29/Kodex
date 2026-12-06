@@ -176,7 +176,7 @@ public suspend fun <R> withCloudBackendServer(
         onDeleteSession = { services.deleteAcpSessionSchedules(ScheduleTarget.AcpSession(it)) },
     )
     activeHub.acpSessions = acpSessions
-    val businessSubscriptions = CloudBusinessSubscriptions(backgroundScope)
+    val businessSubscriptions = CloudBusinessSubscriptions(backgroundScope, config)
     activeHub.acpCliRegistry.onRevoked = businessSubscriptions::revokeAcpCli
     val businessAuthentication = CloudBusinessAuthentication(
         config, trustedProxies, database, tokenStore, effectiveRegistry,
@@ -278,7 +278,7 @@ public suspend fun <R> withCloudBackendServer(
                 cliAssets = cliAssetService,
             )
 
-            installCloudBusinessRoutes(businessAuthentication, businessSubscriptions, commandAdmission, legacy = { call, identity ->
+            installCloudBusinessRoutes(businessAuthentication::authenticate, businessSubscriptions, commandAdmission, legacy = { call, identity ->
                 val caller = identity.rpcCaller()
                 BusinessLegacyServices(
                     global = services.authorizedGlobal(
@@ -353,6 +353,7 @@ public suspend fun <R> withCloudBackendServer(
             while (isActive) {
                 delay(15.seconds)
                 businessSubscriptions.reverifyActive()
+                serverLogger.debug { "business SSE capacity ${businessSubscriptions.snapshot()}" }
             }
         }
         environmentTerminalStore?.let {

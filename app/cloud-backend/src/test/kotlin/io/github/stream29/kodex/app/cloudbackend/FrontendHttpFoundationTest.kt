@@ -59,6 +59,7 @@ import io.ktor.utils.io.ByteWriteChannel
 import io.ktor.utils.io.readLineStrict
 import io.ktor.utils.io.writeFully
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -806,36 +807,104 @@ val frontendHttpFoundationTest by testSuite(
         }
     }
 
-    test("SSE slow writer is bounded without blocking short reads; quotas are per credential") {
-        withFrontendHttpFixture(timing = BusinessIoTiming(keepalive = 150.milliseconds, write = 400.milliseconds), perCredential = 1) { f ->
+    test("SSE credential N/N+1 returns 429 while another credential opens; disconnect frees a slot") {
+        withFrontendHttpFixture(perCredential = 2, perInstance = 4) { f ->
             HttpClient(CIO).use { client ->
                 val bearer = f.operator.plaintextToken
-                assertTrue(f.control("slow-state"))
-                withContext(Dispatchers.IO) {
-                    val port = URI.create(f.baseUrl).port
-                    Socket().use { socket ->
-                        socket.receiveBufferSize = 1024
-                        socket.connect(InetSocketAddress("127.0.0.1", port))
-                        socket.getOutputStream().write(("GET $statePath/changes HTTP/1.1\r\nHost: 127.0.0.1:$port\r\n" +
-                            "Authorization: Bearer $bearer\r\n\r\n").encodeToByteArray())
-                        socket.getOutputStream().flush()
-                        // Never read this socket. The first real 12 MiB response opens a TCP flow
-                        // control window and fails its bounded write without blocking short calls.
-                        eventually { f.observations.any { it.operation == "A13" && it.stage == BusinessStage.Handler } }
-                        val rejection = f.http(client, modelsPath, bearer = bearer)
-                        assertError(BusinessErrorCode.BUSY, rejection)
-                        withTimeout(3.seconds) {
+                val other = f.tokens.createToken("fixture-other-credential").plaintextToken
+                coroutineScope {
+                    val same = List(2) { holdModels(f, client, bearer) }
+                    same.forEach { withTimeout(5.seconds) { it.second.await() } }
+                    f.expectSseBusy(client, bearer, BusinessSseLimitReason.CredentialFull)
+                    val unrelated = holdModels(f, client, other)
+                    withTimeout(5.seconds) { unrelated.second.await() }
+                    same.first().first.cancelAndJoin()
+                    eventually { f.subscriptions.snapshot().open == 2 }
+                    val replacement = holdModels(f, client, bearer)
+                    withTimeout(5.seconds) { replacement.second.await() }
+                    (same + unrelated + replacement).forEach { it.first.cancelAndJoin() }
+                    eventually { f.subscriptions.isIdle() }
+                }
+            }
+        }
+    }
+
+    test("SSE instance N/N+1 returns 429 while unary calls remain usable; disconnect frees a slot") {
+        withFrontendHttpFixture(perCredential = 2, perInstance = 3) { f ->
+            HttpClient(CIO).use { client ->
+                val bearers = listOf(f.operator.plaintextToken) +
+                    List(3) { f.tokens.createToken("fixture-instance-$it").plaintextToken }
+                coroutineScope {
+                    val streams = bearers.take(3).map { holdModels(f, client, it) }
+                    streams.forEach { withTimeout(5.seconds) { it.second.await() } }
+                    f.expectSseBusy(client, bearers.last(), BusinessSseLimitReason.InstanceFull)
+                    assertEquals(200, f.http(client, "/api/models", bearer = bearers.last()).status.value)
+                    streams.first().first.cancelAndJoin()
+                    eventually { f.subscriptions.snapshot().open == 2 }
+                    val replacement = holdModels(f, client, bearers.last())
+                    withTimeout(5.seconds) { replacement.second.await() }
+                    (streams + replacement).forEach { it.first.cancelAndJoin() }
+                    eventually { f.subscriptions.isIdle() }
+                }
+            }
+        }
+    }
+
+    test("SSE encoded-frame budget can be exhausted and reclaimed independently of the stream caps") {
+        val budget = 1024
+        withFrontendHttpFixture(frameBudget = budget, perCredential = 2, perInstance = 4) { f ->
+            HttpClient(CIO).use { client ->
+                val bearer = f.operator.plaintextToken
+                // Stand in for an encoded frame whose write is still in progress. Avoid relying
+                // on kernel buffering to hit this particular budget boundary.
+                f.subscriptions.reserveFrame(budget).use {
+                    f.expectSseBusy(client, bearer, BusinessSseLimitReason.FrameBudget)
+                    assertEquals(0, f.subscriptions.snapshot().open)
+                    assertEquals(budget, f.subscriptions.snapshot().inFlightBytes)
+                }
+                coroutineScope {
+                    val reopened = holdModels(f, client, bearer)
+                    withTimeout(5.seconds) { reopened.second.await() }
+                    reopened.first.cancelAndJoin()
+                }
+                eventually { f.subscriptions.isIdle() }
+                assertEquals(budget, f.subscriptions.snapshot().peakInFlightBytes)
+            }
+        }
+    }
+
+    test("SSE real HTTP/1.1 slow reader loses only its stream") {
+        withFrontendHttpFixture(timing = BusinessIoTiming(keepalive = 150.milliseconds, write = 800.milliseconds)) { f ->
+            HttpClient(CIO).use { client ->
+                val bearer = f.operator.plaintextToken
+                client.prepareGet(f.baseUrl + modelsPath) { bearerAuth(bearer) }.execute { good ->
+                    val source = good.bodyAsChannel()
+                    source.nextFrame(BusinessSseEvent.Snapshot, GlobalBusinessRoutes.getModelsFlow.responseSerializer)
+                    assertTrue(f.control("slow-state"))
+                    withContext(Dispatchers.IO) {
+                        val port = URI.create(f.baseUrl).port
+                        Socket().use { socket ->
+                            socket.receiveBufferSize = 1024
+                            socket.connect(InetSocketAddress("127.0.0.1", port), 2_000)
+                            socket.getOutputStream().write(("GET $statePath/changes HTTP/1.1\r\nHost: 127.0.0.1:$port\r\n" +
+                                "Authorization: Bearer $bearer\r\n\r\n").encodeToByteArray())
+                            socket.getOutputStream().flush()
+                            // Do not consume the 12 MiB response on this connection.
+                            eventually { f.subscriptions.snapshot().inFlightBytes > 0 }
                             assertEquals(200, f.http(client, "/api/models", bearer = bearer).status.value)
-                            assertEquals(200, f.http(client, validatePath, HttpMethod.Post, bearer = bearer,
-                                json = body(DirectoryQuery.serializer(), DirectoryQuery(".", "."))).status.value)
-                        }
-                        eventually(10.seconds) { f.observations.any { it.operation == "A13" && it.outcome == BusinessOutcome.SlowWriter } }
-                        assertTrue(f.control("restore-text"))
-                        client.prepareGet(f.baseUrl + "$statePath/changes") { bearerAuth(bearer) }.execute { result ->
-                            assertIs<BusinessSseFrame.Value<AgentStateSnapshot>>(result.bodyAsChannel().nextFrame(BusinessSseEvent.Snapshot, stateSerializer))
+                            eventually(10.seconds) {
+                                f.observations.any { it.operation == "A13" && it.sseLimit == BusinessSseLimitReason.SlowWriter }
+                            }
+                            eventually { f.subscriptions.snapshot().let { it.open == 1 && it.pending == 0 && it.inFlightBytes == 0 } }
+                            withTimeout(3.seconds) { assertEquals(": keepalive", source.readLineStrict()) }
+                            assertTrue(f.control("restore-text"))
+                            client.prepareGet(f.baseUrl + "$statePath/changes") { bearerAuth(bearer) }.execute { result ->
+                                assertIs<BusinessSseFrame.Value<AgentStateSnapshot>>(result.bodyAsChannel().nextFrame(BusinessSseEvent.Snapshot, stateSerializer))
+                            }
                         }
                     }
                 }
+                eventually { f.subscriptions.isIdle() }
             }
         }
     }
@@ -904,4 +973,28 @@ private fun chunked(text: String) = object : OutgoingContent.WriteChannelContent
 
 private suspend fun eventually(timeout: kotlin.time.Duration = 4.seconds, done: () -> Boolean) = withTimeout(timeout) {
     while (!done()) delay(10.milliseconds)
+}
+
+internal fun CloudBusinessSubscriptions.isIdle(): Boolean =
+    snapshot().let { it.pending == 0 && it.open == 0 && it.inFlightBytes == 0 }
+
+private fun CoroutineScope.holdModels(f: FrontendHttpFixture, client: HttpClient, bearer: String) =
+    CompletableDeferred<Unit>().let { ready ->
+        launch {
+            client.prepareGet(f.baseUrl + modelsPath) { bearerAuth(bearer) }.execute { stream ->
+                assertEquals(200, stream.status.value)
+                assertIs<BusinessSseFrame.Value<*>>(
+                    stream.bodyAsChannel().nextFrame(BusinessSseEvent.Snapshot, GlobalBusinessRoutes.getModelsFlow.responseSerializer),
+                )
+                ready.complete(Unit)
+                awaitCancellation()
+            }
+        } to ready
+    }
+
+private suspend fun FrontendHttpFixture.expectSseBusy(client: HttpClient, bearer: String, reason: BusinessSseLimitReason) {
+    val response = http(client, modelsPath, bearer = bearer)
+    assertError(BusinessErrorCode.BUSY, response)
+    assertFalse(response.headers[HttpHeaders.ContentType].orEmpty().startsWith("text/event-stream"))
+    assertTrue(observations.any { it.requestId == response.headers[HttpHeaders.XRequestId] && it.sseLimit == reason })
 }

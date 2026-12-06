@@ -71,8 +71,13 @@ public data class CloudBackendServerConfig(
     public val commandAdmissionNamespace: String = "default",
     public val acpInMemory: Boolean = false,
     public val injectKodexSystemPrompt: Boolean = true,
+    public val sseMaxPerCredential: Int = DefaultSseMaxPerCredential,
+    public val sseMaxPerInstance: Int = DefaultSseMaxPerInstance,
 ) {
     init {
+        require(sseMaxPerCredential > 0 && sseMaxPerCredential <= sseMaxPerInstance) {
+            "SSE limits must satisfy 0 < sseMaxPerCredential <= sseMaxPerInstance."
+        }
         require(host.isNotBlank()) { "Bind host must not be blank." }
         require(port in 0..65535) { "Bind port must be in 0..65535: $port" }
         require(sessionTtlSeconds > 0L) { "sessionTtlSeconds must be positive: $sessionTtlSeconds" }
@@ -97,6 +102,8 @@ public data class CloudBackendServerConfig(
         public const val DefaultTurnWatchdogIntervalMs: Long = 1_000L
         public const val DefaultTurnWakeupPrefetch: Int = 8
         public const val DefaultAuthReverifyIntervalMs: Long = 5_000L
+        public const val DefaultSseMaxPerCredential: Int = 64
+        public const val DefaultSseMaxPerInstance: Int = 256
     }
 }
 

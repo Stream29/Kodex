@@ -1,0 +1,258 @@
+package io.github.stream29.kodex.app.cloudbackend
+
+import io.github.stream29.kodex.acp.contract.AcpSessionStateValue
+import io.github.stream29.kodex.acp.contract.AcpSessionStreamEvent
+import io.github.stream29.kodex.backend.http.BusinessError
+import io.github.stream29.kodex.backend.http.BusinessErrorCode
+import io.github.stream29.kodex.backend.http.BusinessJson
+import io.github.stream29.kodex.backend.http.BusinessSseInFlightBytes
+import io.github.stream29.kodex.backend.http.BusinessSseKeepalive
+import io.github.stream29.kodex.rpc.contract.http.AcpBusinessRoutes
+import io.github.stream29.kodex.rpc.contract.http.AgentBusinessRoutes
+import io.github.stream29.kodex.rpc.contract.http.BusinessCaller
+import io.github.stream29.kodex.rpc.contract.http.GlobalBusinessRoutes
+import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
+import io.github.stream29.kodex.rpc.models.OutputPresentation
+import io.ktor.server.engine.embeddedServer
+import io.ktor.server.engine.sslConnector
+import io.ktor.server.netty.Netty
+import io.ktor.server.netty.NettyApplicationCall
+import io.ktor.server.routing.RoutingCall
+import io.ktor.server.routing.routing
+import io.netty.handler.codec.http2.Http2FrameCodec
+import io.netty.handler.codec.http2.Http2StreamChannel
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.future.await
+import kotlinx.coroutines.runInterruptible
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
+import kotlinx.serialization.json.JsonPrimitive
+import java.io.InputStream
+import java.net.ProxySelector
+import java.net.URI
+import java.net.http.HttpClient
+import java.net.http.HttpRequest
+import java.net.http.HttpResponse
+import java.nio.file.Files
+import java.nio.file.Path
+import java.time.Duration as JavaDuration
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.atomic.AtomicInteger
+import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.time.Duration
+import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.Duration.Companion.seconds
+
+internal const val localModels = "/api/models/changes"
+internal const val localUnary = "/api/models"
+internal const val localState = "/api/agents/37/state/changes"
+internal val localAgentText = "/api/agents/37/outputs/$FixtureNonce/parts/${FixtureTextKey.value}?offset=0"
+internal const val localAcp = "/api/acp/sessions/37/events/stream?afterSeq=-1"
+internal const val localAcpText = "/api/acp/text/AAAAAAAAAAAAAAAAAAAAAA/follow"
+internal const val localSidebar = "/api/session-groups/changes"
+internal const val localGroup = "/api/session-groups/entries/changes"
+internal const val localAcpCatalog = "/api/acp/catalog/changes"
+
+internal class LocalBusinessSseFixture(
+    val subscriptions: CloudBusinessSubscriptions,
+    private val verifyDelay: Duration,
+) {
+    lateinit var url: String
+    val observations = ConcurrentLinkedQueue<BusinessObservationEvent>()
+    val checks = AtomicInteger()
+    val connections = ConcurrentHashMap.newKeySet<String>()
+    val trackedConnections = ConcurrentHashMap<String, String>()
+    val http2Settings = ConcurrentHashMap.newKeySet<String>()
+    val tick = MutableStateFlow(0L)
+    val trigger = CompletableDeferred<Unit>()
+    val waitingForFirst = CompletableDeferred<Unit>()
+    private val credentials = (0..7).associate { id ->
+        "$id" to sseTestCredential("$id") { checks.incrementAndGet(); delay(verifyDelay); true }
+    }
+    private val largeState by lazy { localSnapshot(512 * 1024) }
+    private val floodState by lazy { localSnapshot(1024 * 1024) }
+
+    suspend fun authenticate(call: RoutingCall): CloudBusinessIdentity {
+        val channel = (call.pipelineCall.engineCall as NettyApplicationCall).context.channel()
+        val connection = if (channel is Http2StreamChannel) channel.parent() else channel
+        val id = connection.id().asLongText()
+        connections += id
+        call.request.headers["X-Fixture-Track"]?.let { trackedConnections[it] = id }
+        val key = credentials[call.request.headers["X-Fixture-Credential"]] ?: rejectBusiness(BusinessErrorCode.UNAUTHENTICATED)
+        return CloudBusinessIdentity(BusinessCaller.OperatorBearer, key)
+    }
+
+    fun register(routes: CloudBusinessRoutes) = with(routes) {
+        unary(GlobalBusinessRoutes.getModels) { _, _ -> emptyList() }
+        stream(GlobalBusinessRoutes.getModelsFlow) { _, _ -> flow { emit(emptyList()); awaitCancellation() } }
+        stream(GlobalBusinessRoutes.getSessionGroupsNonceFlow) { _, _ -> tick }
+        stream(GlobalBusinessRoutes.getSessionGroupNonceFlow) { _, _ -> tick }
+        stream(AcpBusinessRoutes.streamCatalogNonce) { _, _ -> tick }
+        stream(AcpBusinessRoutes.streamSession) { _, _ ->
+            flow { tick.collect { emit(AcpSessionStreamEvent.StateChanged(AcpSessionStateValue.Idle, true, it.toInt(), 0)) } }
+        }
+        stream(AcpBusinessRoutes.followText) { _, _ -> flow { emit("a中🙂"); emit("\r\n终") } }
+        stream(AgentBusinessRoutes.followText) { _, _ ->
+            flow { tick.collect { emit("输出 $it 🙂") } }
+        }
+        stream(AgentBusinessRoutes.getStateFlow) { p, _ ->
+            flow {
+                when (p.agentId.value) {
+                    38 -> throw BusinessRejected(BusinessErrorCode.AGENT_NOT_ACTIVE)
+                    39 -> {
+                        emit(AgentStateSnapshot.AssistantMessage)
+                        throw BusinessRejected(BusinessErrorCode.AGENT_NOT_ACTIVE)
+                    }
+                    40 -> {
+                        waitingForFirst.complete(Unit)
+                        trigger.await()
+                        emit(AgentStateSnapshot.AssistantMessage)
+                    }
+                    41 -> emit(largeState)
+                    42 -> {
+                        emit(AgentStateSnapshot.AssistantMessage)
+                        trigger.await()
+                        // Exceed the transport's window/buffering, not the per-frame size limit.
+                        repeat(24) { emit(floodState) }
+                    }
+                    43 -> {
+                        emit(AgentStateSnapshot.AssistantMessage)
+                        trigger.await()
+                        emit(largeState)
+                    }
+                    else -> tick.collect { emit(if (it % 2 == 0L) AgentStateSnapshot.AssistantMessage else AgentStateSnapshot.UserMessage) }
+                }
+                awaitCancellation()
+            }
+        }
+    }
+}
+
+private fun localSnapshot(size: Int) = AgentStateSnapshot.ActiveOutput.Unknown(
+    FixtureNonce, OutputPresentation.Unknown(OutputPresentation.UnknownDiagnostic(JsonPrimitive("s".repeat(size)))), emptyList(),
+)
+
+internal suspend fun <T> withLocalBusinessSse(
+    version: HttpClient.Version,
+    config: CloudBackendServerConfig = CloudBackendServerConfig(),
+    timing: BusinessIoTiming = BusinessIoTiming(),
+    verifyDelay: Duration = Duration.ZERO,
+    frameBudget: Int = BusinessSseInFlightBytes,
+    block: suspend (LocalBusinessSseFixture, HttpClient) -> T,
+): T = coroutineScope {
+    val temp = Files.createTempDirectory(Files.createDirectories(Path.of("build")), "isolated-sse-")
+    try {
+        val tls = fixtureTls(temp)
+        val keys = loadPemKeyStore(tls.config)
+        val subscriptions = CloudBusinessSubscriptions(this, config, frameBudget = frameBudget)
+        val fixture = LocalBusinessSseFixture(subscriptions, verifyDelay)
+        val engine = embeddedServer(Netty, configure = {
+            connectionGroupSize = 1
+            workerGroupSize = 2
+            callGroupSize = 2
+            enableHttp2 = version == HttpClient.Version.HTTP_2
+            channelPipelineConfig = {
+                captureBusinessHttp2Head()
+                get(Http2FrameCodec::class.java)?.decoder()?.localSettings()?.let {
+                    fixture.http2Settings += "maxConcurrentStreams=${it.maxConcurrentStreams() ?: "unset"}"
+                }
+            }
+            sslConnector(keys.keyStore, keys.keyAlias, { keys.keyStorePassword }, { keys.privateKeyPassword }) {
+                host = "127.0.0.1"
+                port = 0
+            }
+        }) {
+            routing {
+                installCloudBusinessRoutes(
+                    fixture::authenticate, subscriptions, CloudCommandAdmission(null, "local-sse"),
+                    legacy = { _, _ -> error("Local SSE fixture uses only in-memory handlers") },
+                    timing = timing, observe = { fixture.observations.add(it) }, register = fixture::register,
+                )
+            }
+        }
+        try {
+            engine.startSuspend(wait = false)
+            fixture.url = "https://127.0.0.1:${engine.engine.resolvedConnectors().single().port}"
+            val client = HttpClient.newBuilder().version(version).sslContext(tls.clientContext)
+                .proxy(ProxySelector.of(null)).connectTimeout(JavaDuration.ofSeconds(3)).build()
+            try {
+                block(fixture, client)
+            } finally {
+                client.shutdownNow()
+            }
+        } finally {
+            withContext(NonCancellable) {
+                subscriptions.stop()
+                engine.stopSuspend(gracePeriodMillis = 0, timeoutMillis = 2_000)
+            }
+        }
+    } finally {
+        temp.toFile().deleteRecursively()
+    }
+}
+
+internal suspend fun HttpClient.openLocal(
+    fixture: LocalBusinessSseFixture,
+    path: String,
+    credential: Int = 0,
+    track: String? = null,
+): LocalSseReply {
+    val request = HttpRequest.newBuilder(URI.create(fixture.url + path)).timeout(JavaDuration.ofSeconds(8))
+        .header("X-Fixture-Credential", "$credential")
+    track?.let { request.header("X-Fixture-Track", it) }
+    if (path == localGroup) {
+        request.header("Content-Type", "application/json")
+            .POST(HttpRequest.BodyPublishers.ofString("""{"cwd":"fixture","environmentId":"fixture"}"""))
+    }
+    return LocalSseReply(sendAsync(request.build(), HttpResponse.BodyHandlers.ofInputStream()).await())
+}
+
+internal class LocalSseReply(val response: HttpResponse<InputStream>) : AutoCloseable {
+    private val input = response.body().bufferedReader()
+    val status get() = response.statusCode()
+
+    /** Null on EOF; unlike a line reader alone this never delivers a partial SSE frame. */
+    suspend fun nextFrame(): String? = withTimeout(8.seconds) {
+        runInterruptible(Dispatchers.IO) {
+            val frame = StringBuilder()
+            while (true) {
+                val line = input.readLine() ?: break
+                frame.append(line).append('\n')
+                if (line.isEmpty()) return@runInterruptible frame.toString()
+            }
+            null
+        }
+    }
+
+    suspend fun nextEvent(): String = withTimeout(8.seconds) {
+        var frame = nextFrame()
+        while (frame == BusinessSseKeepalive) frame = nextFrame()
+        checkNotNull(frame) { "Stream ended before the next complete event" }
+    }
+
+    suspend fun checkHeadError(code: BusinessErrorCode) {
+        assertEquals(code.status, status)
+        assertFalse(response.headers().firstValue("Content-Type").orElse("").startsWith("text/event-stream"))
+        assertEquals("no-store", response.headers().firstValue("Cache-Control").orElse(""))
+        val error = BusinessJson.decode(BusinessError.serializer(), body())
+        assertEquals(code, error.code)
+        assertEquals(response.headers().firstValue("X-Request-ID").orElseThrow(), error.requestId)
+    }
+
+    suspend fun body(): String = withTimeout(8.seconds) { runInterruptible(Dispatchers.IO) { input.readText() } }
+    override fun close() = input.close()
+}
+
+internal suspend fun awaitSseState(timeout: Duration = 4.seconds, done: () -> Boolean) = withTimeout(timeout) {
+    while (!done()) delay(10.milliseconds)
+}

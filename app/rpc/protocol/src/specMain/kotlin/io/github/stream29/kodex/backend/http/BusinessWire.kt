@@ -130,8 +130,6 @@ public sealed interface BusinessSseFrame<out T> {
 }
 
 public const val BusinessSseKeepalive: String = ": keepalive\n\n"
-public const val BusinessSseMaxPerCredential: Int = 64
-public const val BusinessSseMaxPerInstance: Int = 256
 public const val BusinessSseInFlightBytes: Int = 128 * 1024 * 1024
 public const val BusinessSseMaxConsecutiveFailures: Int = 5
 public val BusinessSseKeepaliveInterval: Duration = 15.seconds

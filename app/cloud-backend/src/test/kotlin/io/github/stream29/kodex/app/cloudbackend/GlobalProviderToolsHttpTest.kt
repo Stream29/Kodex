@@ -49,7 +49,7 @@ val globalProviderToolsHttpTest by testSuite(compartment = { TestCompartment.Rea
         val cliHost = AgentCliHostKey(AgentId(42), "current", EnvironmentId("dev"), ConnectionGeneration(1L))
         val acpHost = AcpCliHostKey(AcpSessionId(7), "bridge", EnvironmentId("dev"), ConnectionGeneration(1L))
         coroutineScope {
-            val subscriptions = CloudBusinessSubscriptions(this)
+            val subscriptions = CloudBusinessSubscriptions(this, CloudBackendServerConfig())
             try {
                 testApplication {
                     application {

@@ -91,7 +91,7 @@ internal suspend fun withGlobalBusinessLiveFixture(block: suspend GlobalLiveFixt
                 val password = CloudPasswordAuth(admin, null)
                 val hub = cloud.environmentHub
                 val passkey = CloudPasskeyAuth(admin, CloudPasskeyStore(database), tokens, cloud.backendInstanceId)
-                val subscriptions = CloudBusinessSubscriptions(this)
+                val subscriptions = CloudBusinessSubscriptions(this, config)
                 val detachEnvTokens = hub.addEnvironmentTokenRevocationListener { ids ->
                     for (tokenId in ids) subscriptions.revokeDevice(tokenId)
                 }
@@ -149,7 +149,7 @@ internal suspend fun withGlobalBusinessLiveFixture(block: suspend GlobalLiveFixt
                     routing {
                         installCloudHttpRoutes(config, proxies, database, tokens, registry, admin, password, passkey,
                             CloudDeviceAuth(), hub, CloudOAuthCallbackHub(), subscriptions::revokeBrowser, { true }, { true })
-                        installCloudBusinessRoutes(authentication, subscriptions, admission, legacy = { _, identity ->
+                        installCloudBusinessRoutes(authentication::authenticate, subscriptions, admission, legacy = { _, identity ->
                             val caller = identity.rpcCaller()
                             BusinessLegacyServices(
                                 services.authorizedGlobal(caller, access.takeIf { caller is RpcCallerIdentity.Operator || caller is RpcCallerIdentity.AgentCli }),

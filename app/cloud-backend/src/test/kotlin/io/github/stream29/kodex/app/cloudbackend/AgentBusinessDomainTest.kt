@@ -266,7 +266,7 @@ private suspend fun withRealAgentHttp(
                     )
                     val observations = ConcurrentLinkedQueue<BusinessObservationEvent>()
                     val drop = AtomicReference<String?>()
-                    val subscriptions = CloudBusinessSubscriptions(this)
+                    val subscriptions = CloudBusinessSubscriptions(this, cfg)
                     val hub = cloud.environmentHub
                     val auth = CloudBusinessAuthentication(cfg, validateTransportConfig(cfg), f.database, f.tokens, registry) { host ->
                         val owner = services.sessionRepository.openSessions.value[host.agentId]
@@ -294,7 +294,7 @@ private suspend fun withRealAgentHttp(
                         }
                         routing {
                             installCloudBusinessRoutes(
-                                auth, subscriptions, CloudCommandAdmission(f.redis, prefix),
+                                auth::authenticate, subscriptions, CloudCommandAdmission(f.redis, prefix),
                                 legacy = { _, identity -> identity.rpcCaller().let {
                                     BusinessLegacyServices(services.authorizedGlobal(it), services.authorizedRuntime(it))
                                 } },

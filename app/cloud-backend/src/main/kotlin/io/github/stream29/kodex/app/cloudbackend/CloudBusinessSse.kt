@@ -94,6 +94,7 @@ internal suspend fun <P, B, R> RoutingCall.writeBusinessStream(
                     }
                     if (first) {
                         first = false
+                        lease.firstFrameWritten()
                         observation.firstFrame()
                     }
                 }
@@ -120,7 +121,7 @@ internal suspend fun <P, B, R> RoutingCall.writeBusinessStream(
                     channel.cancel(failure)
                     abortBusinessTransport()
                 } catch (failure: BusinessSlowWriter) {
-                    observation.finish(BusinessOutcome.SlowWriter, 200, BusinessErrorCode.DEADLINE_EXCEEDED)
+                    observation.finish(BusinessOutcome.SlowWriter, 200, BusinessErrorCode.DEADLINE_EXCEEDED, BusinessSseLimitReason.SlowWriter)
                     channel.cancel(failure)
                     abortBusinessTransport()
                 } catch (failure: CancellationException) {
@@ -141,6 +142,10 @@ internal suspend fun <P, B, R> RoutingCall.writeBusinessStream(
                         channel.cancel(cancelled)
                         throw cancelled
                     } catch (writeFailure: Exception) {
+                        when (writeFailure) {
+                            is BusinessSlowWriter -> observation.terminalWriteLimited(BusinessSseLimitReason.SlowWriter)
+                            is BusinessRejected -> writeFailure.sseLimit?.let(observation::terminalWriteLimited)
+                        }
                         channel.cancel(writeFailure)
                         abortBusinessTransport()
                     }

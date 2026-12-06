@@ -236,7 +236,7 @@ internal class UserResetPasswordCommand : AdminPasswordCommand(name = "reset-pas
     }
 }
 
-internal class ServeCommand(
+internal open class ServeCommand(
     private val createClient: (OpenAiAuthStore) -> ModelClient = { OpenAiClient(it) },
 ) : PostgresCliCommand(name = "serve") {
     override fun help(context: Context): String = "Start the Kodex Cloud JVM Backend server."
@@ -294,6 +294,16 @@ internal class ServeCommand(
         envvar = "KODEX_SESSION_TTL_SECONDS",
         help = "Browser cookie session TTL in seconds",
     ).long().default(CloudBackendServerConfig.DefaultBrowserSessionTtlSeconds)
+    private val sseMaxPerCredential: Int by option(
+        "--sse-max-per-credential",
+        envvar = "KODEX_SSE_MAX_PER_CREDENTIAL",
+        help = "Maximum concurrent SSE streams per credential (positive and no greater than the instance limit)",
+    ).int().default(CloudBackendServerConfig.DefaultSseMaxPerCredential)
+    private val sseMaxPerInstance: Int by option(
+        "--sse-max-per-instance",
+        envvar = "KODEX_SSE_MAX_PER_INSTANCE",
+        help = "Maximum concurrent SSE streams per backend instance",
+    ).int().default(CloudBackendServerConfig.DefaultSseMaxPerInstance)
     private val turnKeyPrefix: String by option(
         "--turn-key-prefix",
         envvar = "KODEX_TURN_KEY_PREFIX",
@@ -360,9 +370,14 @@ internal class ServeCommand(
             turnWatchdogIntervalMs = turnWatchdogIntervalMs,
             turnWakeupPrefetch = turnWakeupPrefetch,
             injectKodexSystemPrompt = injectKodexSystemPrompt,
+            sseMaxPerCredential = sseMaxPerCredential,
+            sseMaxPerInstance = sseMaxPerInstance,
         )
         validateTransportConfig(serverConfig)
+        serve(serverConfig)
+    }
 
+    protected open fun serve(serverConfig: CloudBackendServerConfig) {
         val redisConnectionConfig = RedisConnectionConfig(
             uri = redisUri,
             password = redisPassword,
@@ -374,8 +389,9 @@ internal class ServeCommand(
         val wakeupStreamKey = "${serverConfig.turnKeyPrefix.trimEnd(':')}:wakeups"
 
         cliLogger.info {
-            "Starting kodex-cloud-backend host=$host port=$port tls=${tls != null} " +
+            "Starting kodex-cloud-backend host=$host port=$port tls=${serverConfig.tls != null} " +
                 "trustedProxies=${serverConfig.trustedProxies.size} insecureHttp=$insecureHttp " +
+                "sseMaxPerCredential=${serverConfig.sseMaxPerCredential} sseMaxPerInstance=${serverConfig.sseMaxPerInstance} " +
                 "pg=$pgHost:$pgPort/$pgDatabase redis=$redisConnectionConfig " +
                 "turnKeyPrefix=${serverConfig.turnKeyPrefix} wakeupStreamKey=$wakeupStreamKey"
         }
@@ -414,7 +430,7 @@ internal class ServeCommand(
                             runBlocking {
                                 turnStore.reconcileLegacyStateOnStartup()
                                 val effectiveBase = publicBaseUrl?.trimEnd('/') ?: run {
-                                    val scheme = if (tls != null) "https" else "http"
+                                    val scheme = if (serverConfig.tls != null) "https" else "http"
                                     "$scheme://$host:$port"
                                 }
                                 val agentCliRegistry = AgentCliCredentialRegistry()

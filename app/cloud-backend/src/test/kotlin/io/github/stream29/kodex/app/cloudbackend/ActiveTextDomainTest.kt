@@ -845,7 +845,7 @@ private suspend fun withRealActiveTextHttp(
                             executor,
                         )
                         val tearPathPrefix = AtomicReference<String?>(null)
-                        val subscriptions = CloudBusinessSubscriptions(this)
+                        val subscriptions = CloudBusinessSubscriptions(this, cfg)
                         val hub = cloud.environmentHub
                         val auth = CloudBusinessAuthentication(cfg, validateTransportConfig(cfg), f.database, f.tokens, registry) { host ->
                             val owner = services.sessionRepository.openSessions.value[host.agentId]
@@ -890,7 +890,7 @@ private suspend fun withRealActiveTextHttp(
                             }
                             routing {
                                 installCloudBusinessRoutes(
-                                    auth,
+                                    auth::authenticate,
                                     subscriptions,
                                     CloudCommandAdmission(f.redis, prefix),
                                     legacy = { _, identity ->

@@ -80,6 +80,34 @@ Existing session bindings are preserved. If any historical sessions referenced t
 retired built-in environment, bind them to the appropriate daemon before expecting
 those sessions to execute; the backend does not infer or rewrite their bindings.
 
+### SSE stream limits
+
+| `serve` option | Environment variable | Default |
+| --- | --- | ---: |
+| `--sse-max-per-credential` | `KODEX_SSE_MAX_PER_CREDENTIAL` | 64 |
+| `--sse-max-per-instance` | `KODEX_SSE_MAX_PER_INSTANCE` | 256 |
+
+- These startup settings count HTTP SSE streams, not TCP connections. They must satisfy
+  `0 < per-credential <= per-instance`. A stream takes a slot before its authorization recheck
+  and holds it until cleanup. Full quotas return the existing `429 BUSY` before SSE headers,
+  without queuing, evicting existing streams, or limiting ordinary requests.
+- The wire contract and client retry policy are unchanged. The independent 128 MiB budget
+  covers reserved encoded frames, not heap, temporary serialization, or transport buffers.
+  The default slow-write timeout is still 15 seconds.
+- Business logs distinguish `CredentialFull`, `InstanceFull`, `FrameBudget`, and `SlowWriter`
+  via `sseLimit`. With `KODEX_LOG_LEVEL=DEBUG`, the periodic capacity snapshot reports current
+  pending/first-frame-written streams and reserved bytes, plus lifetime high-water marks.
+  It contains no credential or resource IDs. If both stream quotas are full, the reason is
+  `InstanceFull`.
+- To revert an explicit limit change, restore the previous values (or remove both overrides
+  to restore `64/256`) on the next authorized restart. Budget for client reconnects during restart.
+
+The opt-in Gradle task `:app-cloud-backend:localSseCapacity` compares `64/256` with `96/320`
+over direct TLS on ephemeral loopback ports. For a fresh JVM per case, pass
+`--args='HTTP_2 96/320'` (protocol: `HTTP_1_1` or `HTTP_2`, limits: `64/256` or `96/320`).
+It does not connect to PostgreSQL, Redis, or an upstream service. Its short, synthetic
+load does not establish capacity through a production proxy or browser.
+
 ### Option A: Direct TLS (HTTPS + WSS terminated by Netty)
 
 ```bash

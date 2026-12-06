@@ -1,0 +1,149 @@
+package io.github.stream29.kodex.app.cloudbackend
+
+import de.infix.testBalloon.framework.core.TestCompartment
+import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.backend.http.BusinessErrorCode
+import io.github.stream29.kodex.backend.http.BusinessSse
+import io.github.stream29.kodex.backend.http.BusinessSseEvent
+import io.github.stream29.kodex.backend.http.BusinessSseFrame
+import io.github.stream29.kodex.backend.http.BusinessSseKeepalive
+import io.github.stream29.kodex.rpc.contract.http.AgentBusinessRoutes
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.withTimeout
+import java.net.http.HttpClient
+import kotlin.test.assertEquals
+import kotlin.test.assertIs
+import kotlin.test.assertNotNull
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
+import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.Duration.Companion.seconds
+
+private fun state(id: Int) = "/api/agents/$id/state/changes"
+
+private suspend fun LocalSseReply.checkStateTerminal(code: BusinessErrorCode) {
+    val frame = BusinessSse.decodeFrame(
+        nextEvent().encodeToByteArray(), BusinessSseEvent.Snapshot, AgentBusinessRoutes.getStateFlow.responseSerializer,
+    )
+    assertEquals(code, assertIs<BusinessSseFrame.Error>(frame).error.code)
+    assertNull(nextFrame())
+}
+
+val localBusinessSseTest by testSuite(compartment = { TestCompartment.RealTime }) {
+    test("real HTTP SSE credential and instance BUSY remain head errors and release on disconnect") {
+        val config = CloudBackendServerConfig(sseMaxPerCredential = 1, sseMaxPerInstance = 2)
+        withLocalBusinessSse(HttpClient.Version.HTTP_2, config) { fixture, client ->
+            client.openLocal(fixture, localModels, 0).use { first ->
+                assertEquals(HttpClient.Version.HTTP_2, first.response.version())
+                assertEquals("event: snapshot\ndata: []\n\n", first.nextEvent())
+                client.openLocal(fixture, localModels, 0).use { it.checkHeadError(BusinessErrorCode.BUSY) }
+                assertTrue(fixture.observations.any { it.sseLimit == BusinessSseLimitReason.CredentialFull && it.status == 429 })
+                client.openLocal(fixture, localModels, 1).use { second ->
+                    assertEquals("event: snapshot\ndata: []\n\n", second.nextEvent())
+                    client.openLocal(fixture, localModels, 2).use { it.checkHeadError(BusinessErrorCode.BUSY) }
+                    assertTrue(fixture.observations.any { it.sseLimit == BusinessSseLimitReason.InstanceFull && it.status == 429 })
+                    client.openLocal(fixture, localUnary, 2).use {
+                        assertEquals(200, it.status)
+                        assertEquals("[]", it.body())
+                    }
+                }
+                awaitSseState { fixture.subscriptions.snapshot().open == 1 }
+                client.openLocal(fixture, localModels, 2).use { assertEquals("event: snapshot\ndata: []\n\n", it.nextEvent()) }
+            }
+            awaitSseState { fixture.subscriptions.isIdle() }
+            assertEquals(2, fixture.subscriptions.snapshot().peakTotal)
+        }
+    }
+
+    test("first-frame failure, late error and P22 finite EOF all release SSE capacity") {
+        withLocalBusinessSse(HttpClient.Version.HTTP_1_1) { fixture, client ->
+            client.openLocal(fixture, state(38)).use { it.checkHeadError(BusinessErrorCode.AGENT_NOT_ACTIVE) }
+            awaitSseState { fixture.subscriptions.isIdle() }
+            client.openLocal(fixture, state(39)).use {
+                assertEquals(200, it.status)
+                assertTrue(it.nextEvent().startsWith("event: snapshot\n"))
+                it.checkStateTerminal(BusinessErrorCode.AGENT_NOT_ACTIVE)
+            }
+            client.openLocal(fixture, localAcpText).use {
+                assertEquals(200, it.status)
+                assertEquals(BusinessSseKeepalive, it.nextFrame())
+                assertEquals("event: snapshot\ndata: \"a中🙂\"\n\n", it.nextFrame())
+                assertEquals("event: snapshot\ndata: \"\\r\\n终\"\n\n", it.nextFrame())
+                assertNull(it.nextFrame())
+            }
+            awaitSseState { fixture.subscriptions.isIdle() }
+            assertTrue(fixture.observations.any { it.operation == "P22" && it.outcome == BusinessOutcome.Eof })
+        }
+    }
+
+    test("encoded frame budget reports BUSY before headers and as a terminal SSE error after headers") {
+        withLocalBusinessSse(HttpClient.Version.HTTP_1_1, frameBudget = 1024) { fixture, client ->
+            client.openLocal(fixture, state(41)).use { it.checkHeadError(BusinessErrorCode.BUSY) }
+            awaitSseState { fixture.subscriptions.isIdle() }
+            client.openLocal(fixture, state(43)).use {
+                assertEquals(200, it.status)
+                assertTrue(it.nextEvent().startsWith("event: snapshot\n"))
+                fixture.trigger.complete(Unit)
+                it.checkStateTerminal(BusinessErrorCode.BUSY)
+            }
+            awaitSseState { fixture.subscriptions.isIdle() }
+            assertEquals(listOf(429, 200), fixture.observations.filter { it.sseLimit == BusinessSseLimitReason.FrameBudget }.map { it.status })
+            assertTrue(fixture.subscriptions.snapshot().peakInFlightBytes in 1..1024)
+            client.openLocal(fixture, localModels).use { assertEquals("event: snapshot\ndata: []\n\n", it.nextEvent()) }
+            awaitSseState { fixture.subscriptions.isIdle() }
+        }
+    }
+
+    test("revoke before first snapshot releases pending; stop ends the remaining healthy stream") {
+        withLocalBusinessSse(HttpClient.Version.HTTP_2) { fixture, client ->
+            coroutineScope {
+                client.openLocal(fixture, localState, credential = 1).use { healthy ->
+                    assertTrue(healthy.nextEvent().startsWith("event: snapshot\n"))
+                    val pending = async { client.openLocal(fixture, state(40)).use { it.checkHeadError(BusinessErrorCode.UNAUTHENTICATED) } }
+                    withTimeout(3.seconds) { fixture.waitingForFirst.await() }
+                    assertEquals(1, fixture.subscriptions.snapshot().pending)
+                    fixture.subscriptions.revokeDevice("0")
+                    pending.await()
+                    assertEquals(0, fixture.subscriptions.snapshot().pending)
+                    fixture.subscriptions.stop()
+                    healthy.checkStateTerminal(BusinessErrorCode.UNAVAILABLE)
+                }
+            }
+            awaitSseState { fixture.subscriptions.isIdle() }
+        }
+    }
+
+    for (version in HttpClient.Version.entries) {
+        test("real $version slow reader times out without ending the healthy stream") {
+            val timing = BusinessIoTiming(keepalive = 150.milliseconds, write = 800.milliseconds)
+            withLocalBusinessSse(version, timing = timing) { fixture, client ->
+                client.openLocal(fixture, localSidebar, track = "healthy").use { healthy ->
+                    assertEquals(version, healthy.response.version())
+                    assertEquals("event: snapshot\ndata: \"0\"\n\n", healthy.nextEvent())
+                    client.openLocal(fixture, state(42), track = "slow").use { slow ->
+                        assertEquals(version, slow.response.version())
+                        assertEquals(200, slow.status)
+                        val healthyConnection = assertNotNull(fixture.trackedConnections["healthy"])
+                        val slowConnection = assertNotNull(fixture.trackedConnections["slow"])
+                        assertEquals(version == HttpClient.Version.HTTP_2, healthyConnection == slowConnection)
+                        fixture.trigger.complete(Unit)
+                        // Never consume slow.body(); this is real TCP/HTTP2 flow control.
+                        awaitSseState { fixture.subscriptions.snapshot().inFlightBytes >= 1024 * 1024 }
+                        client.openLocal(fixture, localUnary).use { assertEquals("[]", it.body()) }
+                        awaitSseState(12.seconds) { fixture.observations.any { it.sseLimit == BusinessSseLimitReason.SlowWriter } }
+                        awaitSseState { fixture.subscriptions.snapshot().let { it.open == 1 && it.pending == 0 && it.inFlightBytes == 0 } }
+                        fixture.tick.value = 1
+                        assertEquals("event: snapshot\ndata: \"1\"\n\n", healthy.nextEvent())
+                        client.openLocal(fixture, localUnary, track = "unary").use {
+                            assertEquals(200, it.status)
+                            assertEquals("[]", it.body())
+                        }
+                        if (version == HttpClient.Version.HTTP_2) assertEquals(healthyConnection, fixture.trackedConnections["unary"])
+                    }
+                }
+                awaitSseState { fixture.subscriptions.isIdle() }
+            }
+        }
+    }
+}
