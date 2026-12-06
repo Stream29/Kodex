@@ -36,10 +36,11 @@ import kotlin.coroutines.resume
 
 @Composable
 internal fun rememberComposeApplicationPopupRenderer(
+    browserSession: BrowserSessionDisplay? = null,
     openExternalUrl: suspend (String) -> Boolean,
 ): ApplicationPopupRenderer {
     val open = rememberUpdatedState(openExternalUrl)
-    val settings = rememberComposeSettingsRootRenderer()
+    val settings = rememberComposeSettingsRootRenderer(browserSession)
     val directory = rememberComposeDirectoryPickerRenderer()
     return remember(open, settings, directory) { ComposeApplicationPopups(open, settings, directory) }
 }

@@ -351,9 +351,7 @@ private class ComposeAgentStatusRenderer : AgentStatusRenderer {
 
     @Composable
     override fun Settings(onOpen: () -> Unit) {
-        CompactTextButton(
-            onClick = onOpen,
-        ) { MaterialText("Settings") }
+        SettingsEntry(onOpen, Modifier.semantics { contentDescription = "Session settings" })
     }
 }
 

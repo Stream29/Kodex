@@ -6,7 +6,6 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.HorizontalDivider
@@ -21,12 +20,15 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.ComposeViewport
 import io.github.stream29.kodex.app.ui.*
+import io.github.stream29.kodex.app.ui.compose.BrowserSessionDisplay
+import io.github.stream29.kodex.app.ui.compose.BrowserSignOutAction
 import io.github.stream29.kodex.app.ui.compose.ComposeApplicationScreen
 import io.github.stream29.kodex.backend.BackendBusinessProtocol
-import io.github.stream29.kodex.cli.app.KodexApplication
 import io.github.stream29.kodex.cli.app.httpFrontendServices
 import io.github.stream29.kodex.cli.app.withFrontendApplication
+import io.github.stream29.kodex.cli.settings.SettingsHostCapabilities
 import io.github.stream29.kodex.rpc.browser.CloudSessionException
+import io.github.stream29.kodex.rpc.browser.CloudSessionStatus
 import io.github.stream29.kodex.rpc.browser.fetchCloudSession
 import io.github.stream29.kodex.rpc.browser.withCloudBrowserBusinessClient
 import io.github.stream29.kodex.rpc.local.BackendConnectionState
@@ -34,6 +36,7 @@ import kotlinx.browser.document
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.await
 import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import org.w3c.dom.HTMLElement
 import kotlin.js.Promise
@@ -47,37 +50,78 @@ private enum class CloudAuthPhase {
 
 public actual fun main(args: Array<String>) {
     val app = document.getElementById("kodex-app") as HTMLElement
-    ComposeViewport(app) { WithBrowserComponentRenderers { UiTheme { CloudBrowserApplication() } } }
+    ComposeViewport(app) {
+        val host = remember { BrowserCloudHost(browserBaseUrl()) }
+        WithBrowserComponentRenderers { UiTheme { CloudBrowserApplication(host) } }
+    }
+}
+
+internal interface CloudBrowserHost {
+    fun isHostManaged(): Boolean
+    suspend fun fetchSession(): CloudSessionStatus
+    suspend fun withWorkspace(status: CloudSessionStatus, show: suspend (CloudWorkspace) -> Unit)
+    suspend fun signOut()
+    suspend fun waitForSignIn()
+    fun reloadPage()
+}
+
+internal class CloudWorkspace(
+    val connectionState: StateFlow<BackendConnectionState>,
+    val connectionFailureReason: StateFlow<String?>,
+    val content: @Composable (SettingsHostCapabilities, BrowserSessionDisplay) -> Unit,
+)
+
+private class BrowserCloudHost(private val baseUrl: String) : CloudBrowserHost {
+    override fun isHostManaged() = isBrowserHostManaged()
+    override suspend fun fetchSession() = fetchCloudSession(baseUrl)
+    override suspend fun withWorkspace(status: CloudSessionStatus, show: suspend (CloudWorkspace) -> Unit) {
+        withCloudBrowserBusinessClient { http ->
+            withFrontendApplication(httpFrontendServices(http), backendUrl = status.backendUrl) { app ->
+                show(CloudWorkspace(app.connectionState, app.connectionFailureReason) { capabilities, session ->
+                    ComposeApplicationScreen(
+                        app.viewModel, app.newLineKey, app.sidebarSettings, app.reportUnhandledError,
+                        // OAuth already belongs to the backend; the dialog presents the exact URL.
+                        openExternalUrl = { false },
+                        capabilities = capabilities,
+                        browserSession = session,
+                    )
+                })
+            }
+        }
+    }
+    override suspend fun signOut() { signOutBrowserSession().await() }
+    override suspend fun waitForSignIn() { waitForBrowserSignIn().await() }
+    override fun reloadPage() = reloadBrowserPage()
 }
 
 @Composable
-private fun CloudBrowserApplication() {
-    val baseUrl = remember { browserBaseUrl() }
+internal fun CloudBrowserApplication(host: CloudBrowserHost) {
     val scope = rememberCoroutineScope()
     var phase by remember { mutableStateOf(CloudAuthPhase.CheckingSession) }
     var retry by remember { mutableStateOf(0) }
     var tokenLabel by remember { mutableStateOf<String?>(null) }
-    var hostManagedAuth by remember { mutableStateOf(isBrowserHostManaged()) }
+    var hostManagedAuth by remember { mutableStateOf(host.isHostManaged()) }
     var signingOut by remember { mutableStateOf(false) }
-    var application by remember { mutableStateOf<KodexApplication?>(null) }
+    var signOutFailure by remember { mutableStateOf<String?>(null) }
+    var application by remember { mutableStateOf<CloudWorkspace?>(null) }
     var message by remember { mutableStateOf<String?>(null) }
 
     LaunchedEffect(retry) {
         message = null
         phase = CloudAuthPhase.CheckingSession
         try {
-            var status = fetchCloudSession(baseUrl)
+            var status = host.fetchSession()
             while (true) {
-                hostManagedAuth = hostManagedAuth || status.hostManagedAuth || isBrowserHostManaged()
+                hostManagedAuth = hostManagedAuth || status.hostManagedAuth || host.isHostManaged()
                 if (!status.authenticated) {
                     if (hostManagedAuth) {
                         phase = CloudAuthPhase.Unavailable
                         break
                     }
                     phase = CloudAuthPhase.BrowserSignIn
-                    waitForBrowserSignIn().await()
+                    host.waitForSignIn()
                     phase = CloudAuthPhase.CheckingSession
-                    status = fetchCloudSession(baseUrl)
+                    status = host.fetchSession()
                     continue
                 }
                 if (status.businessProtocol != BackendBusinessProtocol) {
@@ -86,15 +130,16 @@ private fun CloudBrowserApplication() {
                     break
                 }
 
+                signingOut = false
+                signOutFailure = null
                 tokenLabel = status.tokenLabel
                 phase = CloudAuthPhase.Authenticated
                 val connectionFailure = try {
-                    withCloudBrowserBusinessClient { http ->
-                        withFrontendApplication(httpFrontendServices(http), backendUrl = status.backendUrl) { app ->
-                            application = app
-                            awaitCancellation()
-                        }
+                    host.withWorkspace(status) { app ->
+                        application = app
+                        awaitCancellation()
                     }
+                    null
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (failure: Exception) {
@@ -110,7 +155,7 @@ private fun CloudBrowserApplication() {
                 // Distinguish expiry/revocation from a protocol mismatch or failed transport.
                 // The failed client/application scopes have closed before handing back to the DOM.
                 if (!hostManagedAuth) {
-                    status = fetchCloudSession(baseUrl)
+                    status = host.fetchSession()
                     if (!status.authenticated) continue
                 }
                 message = connectionFailure ?: "Could not connect to the cloud backend."
@@ -129,18 +174,18 @@ private fun CloudBrowserApplication() {
     }
 
     fun signOut() {
-        if (hostManagedAuth || signingOut) return
+        if (hostManagedAuth || signingOut || phase != CloudAuthPhase.Authenticated || application == null) return
         signingOut = true
+        signOutFailure = null
         scope.launch {
             try {
-                signOutBrowserSession().await()
-                // Restart the application lifetime to close RPC before displaying browser sign-in.
+                host.signOut()
+                // Keep the action disabled until the workspace unmounts and hands back to sign-in.
                 retry++
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Throwable) {
-                message = "Sign-out request failed."
-            } finally {
+                signOutFailure = "Sign-out request failed."
                 signingOut = false
             }
         }
@@ -158,49 +203,13 @@ private fun CloudBrowserApplication() {
         val viewportHeight = maxHeight
         val colors = MaterialTheme.colorScheme
         Column(Modifier.fillMaxSize()) {
-            Surface(color = colors.surfaceContainer) {
-                Column(Modifier.fillMaxWidth()) {
-                    Row(
-                        Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 3.dp),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Text("Kodex", style = MaterialTheme.typography.titleSmall)
-                        Spacer(Modifier.weight(1f))
-                        if (phase == CloudAuthPhase.Authenticated) {
-                            connectionState?.let { state ->
-                                Row(
-                                    horizontalArrangement = Arrangement.spacedBy(5.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                ) {
-                                    Box(
-                                        Modifier.size(6.dp).background(
-                                            when (state) {
-                                                BackendConnectionState.Connected -> colors.primary
-                                                BackendConnectionState.Failed -> colors.error
-                                                else -> colors.outline
-                                            },
-                                            CircleShape,
-                                        ),
-                                    )
-                                    Text(
-                                        tokenLabel?.takeIf { it.isNotBlank() }?.let { "$it · $state" } ?: "$state",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = colors.onSurfaceVariant,
-                                    )
-                                }
-                            }
-                            if (!hostManagedAuth) {
-                                UiAction(
-                                    label = if (signingOut) "Signing out…" else "Sign out",
-                                    onClick = { signOut() },
-                                    enabled = !signingOut,
-                                )
-                            }
-                        }
-                    }
-                    HorizontalDivider(color = colors.outlineVariant)
-                }
+            if (app == null) {
+                Text(
+                    "Kodex",
+                    Modifier.fillMaxWidth().background(colors.surfaceContainer).padding(horizontal = 12.dp, vertical = 3.dp),
+                    style = MaterialTheme.typography.titleSmall,
+                )
+                HorizontalDivider(color = colors.outlineVariant)
             }
             if (isDisconnected || bannerMessage != null) {
                 Surface(
@@ -235,7 +244,7 @@ private fun CloudBrowserApplication() {
                             if (isDisconnected && !hostManagedAuth) {
                                 UiAction(
                                     label = "刷新页面",
-                                    onClick = { reloadBrowserPage() },
+                                    onClick = host::reloadPage,
                                     role = UiActionRole.Primary,
                                 )
                             }
@@ -256,14 +265,15 @@ private fun CloudBrowserApplication() {
             val authenticatedApp = app
             when {
                 authenticatedApp != null -> {
-                    val backendState by authenticatedApp.connectionState.collectAsState()
                     Box(Modifier.weight(1f).fillMaxWidth()) {
-                        ComposeApplicationScreen(
-                            authenticatedApp.viewModel, authenticatedApp.newLineKey, authenticatedApp.sidebarSettings,
-                            authenticatedApp.reportUnhandledError,
-                            // OAuth already belongs to the backend; the dialog presents the exact URL.
-                            openExternalUrl = { false },
-                            capabilities = backendState.settingsCapabilities(),
+                        authenticatedApp.content(
+                            checkNotNull(connectionState).settingsCapabilities(),
+                            BrowserSessionDisplay(
+                                label = tokenLabel,
+                                signOut = if (hostManagedAuth) null else BrowserSignOutAction(
+                                    signingOut, signOutFailure, ::signOut,
+                                ),
+                            ),
                         )
                     }
                 }

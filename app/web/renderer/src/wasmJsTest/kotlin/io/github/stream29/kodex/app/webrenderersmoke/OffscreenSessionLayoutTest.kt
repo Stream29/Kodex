@@ -133,7 +133,7 @@ val offscreenSessionLayoutTest by testSuite {
             val body = scene.layoutDescription("Session surface").boundsInWindow
             val tokens = scene.text("123t").boundsInWindow
             val resume = scene.text("Resume").boundsInWindow
-            val settings = scene.text("Settings").boundsInWindow
+            val settings = scene.layoutDescription("Session settings").boundsInWindow
             val model = scene.layoutDescription("Runtime model: test-model max fast").boundsInWindow
             val questions = scene.layoutDescription("Questions: ask user").boundsInWindow
             val directory = scene.layoutDescription("Working directory: /opaque/project").boundsInWindow

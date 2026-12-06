@@ -133,7 +133,7 @@ internal fun ComposeDaemonOnboarding(
         null -> Unit
     }
     Text("Then run `kodex daemon run` on that machine and keep it running. The session editor will appear once a daemon is online.")
-    CompactTextButton(onClick = onOpenSettings) { Text("Settings") }
+    SettingsEntry(onOpenSettings)
 }
 
 @JsFun(

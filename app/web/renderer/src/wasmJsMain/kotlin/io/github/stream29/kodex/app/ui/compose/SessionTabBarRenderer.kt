@@ -3,6 +3,7 @@
 package io.github.stream29.kodex.app.ui.compose
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.MutatePriority
@@ -13,7 +14,6 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.key.*
 import androidx.compose.ui.input.pointer.*
 import androidx.compose.ui.layout.boundsInWindow
@@ -29,6 +29,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.LayoutDirection
 import io.github.stream29.kodex.acp.contract.AcpSessionStateValue
 import io.github.stream29.kodex.app.application.contract.ApplicationNavigationState
@@ -42,6 +43,8 @@ import io.github.stream29.kodex.cli.app.ApplicationTabMenuTarget
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 
 @Composable
@@ -52,6 +55,7 @@ internal fun ComposeApplicationTabBar(
     command: (suspend () -> Unit) -> Unit,
     onOpenBuiltInMenu: (ApplicationTabMenuTarget) -> Unit,
     onOpenAcpMenu: (ApplicationAcpTabMenuTarget) -> Unit,
+    onOpenSettings: () -> Unit,
 ) {
     val serial = remember { TabSerial() }
     val builtInPresentations = builtIn.state.tabs.iterator()
@@ -80,35 +84,59 @@ internal fun ComposeApplicationTabBar(
             viewModel.navigation.value.tabs.any { it === target }
         }
 
-    SessionTabBarContent(
-        state,
-        object : SessionTabBarCallbacks {
-            override fun select(identity: SessionTabIdentity) {
-                when (val target = resolve(identity)) {
-                    is ApplicationTab.BuiltInAgent -> command { viewModel.selectTab(target.tab) }
-                    is ApplicationTab.AcpSession -> command { viewModel.selectAcpTab(target.tab) }
+    WorkspaceTopBar(onOpenSettings) { tabMaximum ->
+        SessionTabBarContent(
+            state,
+            object : SessionTabBarCallbacks {
+                override fun select(identity: SessionTabIdentity) {
+                    when (val target = resolve(identity)) {
+                        is ApplicationTab.BuiltInAgent -> command { viewModel.selectTab(target.tab) }
+                        is ApplicationTab.AcpSession -> command { viewModel.selectAcpTab(target.tab) }
+                        null -> Unit
+                    }
+                }
+            },
+            rememberComposeSessionTabBarRenderer(tabMaximum),
+            onOpenTabMenu = { request ->
+                when (val target = resolve(request.identity)) {
+                    is ApplicationTab.BuiltInAgent -> onOpenBuiltInMenu(ApplicationTabMenuTarget(target.tab, request.label, request.placement))
+                    is ApplicationTab.AcpSession -> onOpenAcpMenu(ApplicationAcpTabMenuTarget(target.tab, request.label, request.placement))
                     null -> Unit
                 }
+            },
+        )
+    }
+}
+
+@Composable
+internal fun WorkspaceTopBar(
+    onOpenSettings: () -> Unit,
+    tabs: @Composable (Dp) -> Unit,
+) {
+    Column(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surfaceContainer)
+        .semantics { contentDescription = "Workspace top bar" }) {
+        BoxWithConstraints(Modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = 4.dp)) {
+            val showTitle = maxWidth >= 372.dp
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                if (showTitle) {
+                    Text("Kodex", style = MaterialTheme.typography.titleSmall, maxLines = 1)
+                }
+                BoxWithConstraints(Modifier.weight(1f)) { tabs(minOf(maxWidth, MaximumTabWidth)) }
+                SettingsEntry(onOpenSettings, Modifier.semantics { contentDescription = "Global settings" })
             }
-        },
-        rememberComposeSessionTabBarRenderer(),
-        onOpenTabMenu = { request ->
-            when (val target = resolve(request.identity)) {
-                is ApplicationTab.BuiltInAgent -> onOpenBuiltInMenu(ApplicationTabMenuTarget(target.tab, request.label, request.placement))
-                is ApplicationTab.AcpSession -> onOpenAcpMenu(ApplicationAcpTabMenuTarget(target.tab, request.label, request.placement))
-                null -> Unit
-            }
-        },
-    )
+        }
+        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+    }
 }
 
 private class TabSerial(var next: Int = 0)
+private val MaximumTabWidth = 260.dp
 
 @Composable
-internal fun rememberComposeSessionTabBarRenderer(): SessionTabBarRenderer =
-    remember { ComposeSessionTabBarRenderer() }
+internal fun rememberComposeSessionTabBarRenderer(tabMaximum: Dp = MaximumTabWidth): SessionTabBarRenderer =
+    remember(tabMaximum) { ComposeSessionTabBarRenderer(tabMaximum) }
 
-private class ComposeSessionTabBarRenderer : SessionTabBarRenderer {
+private class ComposeSessionTabBarRenderer(private val tabMaximum: Dp) : SessionTabBarRenderer {
     @Composable
     override fun Frame(
         state: SessionTabBarState, sessions: (@Composable () -> Unit)?,
@@ -125,10 +153,33 @@ private class ComposeSessionTabBarRenderer : SessionTabBarRenderer {
         val wheelPending = remember(wheelInput) { WheelPending() }
         fun clearWheelInput() { wheelPending.clear(wheelInput) }
         DisposableEffect(wheelInput) { onDispose { wheelInput.cancel() } }
-        LaunchedEffect(wheelInput, state.selected, identities, density, layoutDirection) {
-            clearWheelInput()
-            val index = identities.indexOf(state.selected)
-            if (index >= 0) scroll.scrollToItem(index)
+        var previousSelection by remember { mutableStateOf<SessionTabIdentity?>(null) }
+        val selectedIndex = identities.indexOf(state.selected)
+        LaunchedEffect(scroll, state.selected, selectedIndex, density, layoutDirection) {
+            if (previousSelection != state.selected) {
+                previousSelection = state.selected
+                // A new selection supersedes wheel ticks buffered before that selection.
+                val interrupted = wheelPending.active
+                wheelPending.interrupt(wheelInput)
+                interrupted?.join()
+            }
+            if (selectedIndex < 0) return@LaunchedEffect
+            snapshotFlow { scroll.layoutInfo.viewportSize.width }.collectLatest { viewportWidth ->
+                if (viewportWidth == 0) return@collectLatest
+                // A resize can land mid-gesture. Reveal once after it finishes, not on every scroll.
+                snapshotFlow { !scroll.isScrollInProgress && wheelPending.forward + wheelPending.backward == 0 }.first { it }
+                val layout = scroll.layoutInfo
+                val item = layout.visibleItemsInfo.firstOrNull { it.key == state.selected }
+                val offset = when {
+                    item == null || item.offset < layout.viewportStartOffset -> 0
+                    item.offset + item.size > layout.viewportEndOffset -> minOf(0, item.size - viewportWidth)
+                    else -> return@collectLatest
+                }
+                // Schedule a new measure rather than forcing it from the current layout's notification.
+                scroll.requestScrollToItem(selectedIndex, offset)
+            }
+        }
+        LaunchedEffect(wheelInput) {
             for (delta in wheelInput) {
                 // A gesture or selection can cancel an individual scroll without killing
                 // the receiver; queued input from that interrupted gesture is discarded.
@@ -163,7 +214,9 @@ private class ComposeSessionTabBarRenderer : SessionTabBarRenderer {
                     return@onPreviewKeyEvent false
                 wheelPending.interrupt(wheelInput)
                 scope.launch {
-                    scroll.scrollBy(direction * (scroll.layoutInfo.viewportEndOffset - scroll.layoutInfo.viewportStartOffset).toFloat())
+                    scroll.scroll(MutatePriority.UserInput) {
+                        scrollBy(direction * (scroll.layoutInfo.viewportEndOffset - scroll.layoutInfo.viewportStartOffset).toFloat())
+                    }
                 }
                 true
             }, verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -237,7 +290,7 @@ private class ComposeSessionTabBarRenderer : SessionTabBarRenderer {
                 if (selected) colors.outline.copy(alpha = 0.45f) else colors.outlineVariant.copy(alpha = 0.65f),
             ),
             contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-            modifier = Modifier.widthIn(max = 260.dp).onGloballyPositioned { origin.bounds = it.boundsInWindow() }
+            modifier = Modifier.widthIn(max = tabMaximum).onGloballyPositioned { origin.bounds = it.boundsInWindow() }
                 .semantics {
                     this[SemanticsProperties.ContentDescription] = listOf(tab.label, "Session tab: ${tab.identity.value}")
                     role = Role.Tab
@@ -267,9 +320,9 @@ private class ComposeSessionTabBarRenderer : SessionTabBarRenderer {
 
 private class WheelPending {
     var active: Job? = null
-    var forward = 0
+    var forward by mutableIntStateOf(0)
         private set
-    var backward = 0
+    var backward by mutableIntStateOf(0)
         private set
 
     fun add(delta: Float) {

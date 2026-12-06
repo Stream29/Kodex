@@ -7,6 +7,18 @@ import io.github.stream29.kodex.cli.settings.NewLineKey
 import io.github.stream29.kodex.cli.settings.SettingsHostCapabilities
 import kotlinx.coroutines.flow.StateFlow
 
+/** Host-owned browser session display; a null [signOut] means authentication is host-managed. */
+public data class BrowserSessionDisplay(
+    val label: String?,
+    val signOut: BrowserSignOutAction?,
+)
+
+public data class BrowserSignOutAction(
+    val pending: Boolean,
+    val failure: String?,
+    val request: () -> Unit,
+)
+
 /**
  * Graphical root over the shared application composition. Mount inside UiTheme and a finite
  * Compose UI surface. Borrows all owners; unmount does not shut down the Application/backend.
@@ -22,4 +34,5 @@ public expect fun ComposeApplicationScreen(
     onOperationFailure: (Throwable) -> Unit,
     openExternalUrl: suspend (String) -> Boolean,
     capabilities: SettingsHostCapabilities = SettingsHostCapabilities(),
+    browserSession: BrowserSessionDisplay? = null,
 ): Unit

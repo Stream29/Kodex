@@ -127,6 +127,7 @@ val offscreenAcpTest by testSuite {
                 command = { work -> scope.launch { work() } },
                 onOpenBuiltInMenu = { overlays.openMenu(ApplicationOverlayMenu.Tab(it)) },
                 onOpenAcpMenu = { overlays.openMenu(ApplicationOverlayMenu.AcpTab(it)) },
+                onOpenSettings = {},
             )
             ApplicationMenusContent(
                 app, navigation, null, null, null, rememberComposeApplicationMenuRenderer(),
@@ -865,7 +866,7 @@ private class AcpWebBusiness : AcpBusiness {
     override suspend fun getAcpSqlSchema() = unexpected()
 }
 
-private class AcpTabProbe : AcpSessionTabViewModel {
+internal class AcpTabProbe : AcpSessionTabViewModel {
     override val sessionId = AcpSessionId(1)
     override val state = MutableStateFlow(AcpSessionTabState(session = AcpSessionSummary(
         sessionId, AcpProvider.Agy, "daemon", "/project", "Example", online = true,

@@ -168,9 +168,7 @@ private fun NewAcpSessionFooter(
                                 if (choosing) onBrowseWorkingDirectory()
                             }
                         } else if (!state.loading) {
-                            CompactTextButton(onClick = onOpenSettings) {
-                                Text("Configure ACP in Settings", maxLines = 1)
-                            }
+                            SettingsEntry(onOpenSettings, label = "Configure ACP in Settings")
                         }
                         if (state.probingOptions) {
                             status.Text("Loading options…")

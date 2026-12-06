@@ -39,7 +39,7 @@ import io.github.stream29.kodex.cli.settings.*
 import io.github.stream29.kodex.cli.workingdirectory.WorkingDirectoryContent
 
 @Composable
-internal fun rememberComposeSettingsRootRenderer(): SettingsRootRenderer {
+internal fun rememberComposeSettingsRootRenderer(browserSession: BrowserSessionDisplay? = null): SettingsRootRenderer {
     val fields = SettingsPageFields(
         rememberComposeSettingsRenderer(), rememberComposeSettingsRenderer(), rememberComposeSettingsRenderer(),
         rememberComposeSettingsRenderer(), rememberComposeSettingsRenderer(),
@@ -49,8 +49,9 @@ internal fun rememberComposeSettingsRootRenderer(): SettingsRootRenderer {
     val environments = rememberComposeEnvironmentDialogRenderer()
     val directory = rememberComposeDirectoryPickerRenderer()
     val access = rememberComposeAccessSettingsRenderer()
-    return remember(fields, hooks, mcp, environments, directory, access) {
-        ComposeSettingsRoot(fields, hooks, mcp, environments, directory, access)
+    val session = rememberUpdatedState(browserSession)
+    return remember(fields, hooks, mcp, environments, directory, access, session) {
+        ComposeSettingsRoot(fields, hooks, mcp, environments, directory, access, session)
     }
 }
 
@@ -61,6 +62,7 @@ private class ComposeSettingsRoot(
     override val environments: EnvironmentDialogRenderer,
     private val directory: DirectoryPickerRenderer,
     override val access: AccessSettingsRenderer,
+    private val browserSession: State<BrowserSessionDisplay?>,
 ) : SettingsRootRenderer {
     override val frontendErrorHooksLabel: String = "Frontend errors"
 
@@ -145,7 +147,13 @@ private class ComposeSettingsRoot(
                                         .onSizeChanged { pageHeight = it.height.coerceAtLeast(1) }
                                         .verticalScroll(pageScroll).padding(12.dp),
                                     verticalArrangement = Arrangement.spacedBy(8.dp),
-                                ) { banner(); content() }
+                                ) {
+                                    banner()
+                                    if (selectedPage == SettingsPage.Access) {
+                                        browserSession.value?.let { BrowserSessionSection(it) }
+                                    }
+                                    content()
+                                }
                             }
                         }
                         if (wide) {
@@ -220,6 +228,33 @@ private class ComposeSettingsRoot(
     @Composable
     override fun Directory(viewModel: WorkingDirectoryViewModel, onDismiss: () -> Unit) {
         WorkingDirectoryContent(viewModel, directory, onDismiss, onSelected = {})
+    }
+}
+
+@Composable
+private fun BrowserSessionSection(session: BrowserSessionDisplay) {
+    val label = session.label?.takeIf { it.isNotBlank() }
+    val action = session.signOut
+    if (label == null && action == null) return
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(10.dp),
+        color = MaterialTheme.colorScheme.surfaceContainer,
+    ) {
+        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            UiText(if (action == null) "Host session" else "Browser session", UiTextRole.Title)
+            if (label != null) UiText(label, UiTextRole.Supporting)
+            if (action != null) {
+                action.failure?.let { UiText(it, UiTextRole.Error) }
+                UiActions {
+                    UiAction(
+                        label = if (action.pending) "Signing out…" else "Sign out",
+                        onClick = action.request,
+                        enabled = !action.pending,
+                    )
+                }
+            }
+        }
     }
 }
 

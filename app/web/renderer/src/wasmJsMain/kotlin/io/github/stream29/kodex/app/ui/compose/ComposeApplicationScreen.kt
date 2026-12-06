@@ -49,10 +49,11 @@ public actual fun ComposeApplicationScreen(
     onOperationFailure: (Throwable) -> Unit,
     openExternalUrl: suspend (String) -> Boolean,
     capabilities: SettingsHostCapabilities,
+    browserSession: BrowserSessionDisplay?,
 ) {
     CompositionLocalProvider(LocalGraphicalHostCapabilities provides capabilities) {
         key(GraphicalRootOwnerKey(viewModel), GraphicalRootOwnerKey(sidebarSettings)) {
-            GraphicalApplication(viewModel, newLineKey, sidebarSettings, onOperationFailure, openExternalUrl)
+            GraphicalApplication(viewModel, newLineKey, sidebarSettings, onOperationFailure, openExternalUrl, browserSession)
         }
     }
 }
@@ -64,6 +65,7 @@ private fun GraphicalApplication(
     sidebarSettings: SidebarSettingsViewModel,
     onOperationFailure: (Throwable) -> Unit,
     openExternalUrl: suspend (String) -> Boolean,
+    browserSession: BrowserSessionDisplay?,
 ) {
     val frame = collectApplicationFrame(viewModel)
     val currentNewLineKey = newLineKey.collectAsState().value
@@ -89,6 +91,8 @@ private fun GraphicalApplication(
     val composerFocus = key(GraphicalRootOwnerKey(frame.selectedAgent)) { rememberUiEditorFocusHandle() }
     val report by rememberUpdatedState(onOperationFailure)
     val scope = rememberCoroutineScope()
+    val settingsFocus = remember { SettingsEntryFocus() }
+    settingsFocus.RestoreOnClose(frame.popup)
     var rightMounted by remember { mutableStateOf(false) }
     val leftRailFocus = remember { FocusRequester() }
     val rightRailFocus = remember { FocusRequester() }
@@ -102,6 +106,17 @@ private fun GraphicalApplication(
             try { block() }
             catch (cancelled: CancellationException) { throw cancelled }
             catch (failure: Throwable) { report(failure) }
+        }
+    }
+    fun openSettings(
+        afterOpen: suspend (ApplicationPopupState.Settings) -> Unit = {},
+        open: suspend () -> ApplicationPopupState.Settings?,
+    ) {
+        val entry = settingsFocus.invokingEntry
+        command {
+            val popup = open() ?: return@command
+            settingsFocus.opened(popup, entry)
+            afterOpen(popup)
         }
     }
     fun focusRail(side: ToolWindowSide) {
@@ -135,24 +150,21 @@ private fun GraphicalApplication(
                 overlays.menu == null && popupForFocus.value == ApplicationPopupState.Closed
             },
             LocalHistoryIndexNavigation provides indexNavigation,
+            LocalSettingsEntryFocus provides settingsFocus,
         ) {
         Box(Modifier.fillMaxSize()) {
             Column(Modifier.fillMaxSize()) {
-                Column(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surfaceContainer)) {
-                    Box(Modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = 4.dp)) {
-                        ComposeApplicationTabBar(
-                            viewModel, frame.navigation, frame.tabs,
-                            command = { command(it) },
-                            onOpenBuiltInMenu = { overlays.openMenu(ApplicationOverlayMenu.Tab(it)) },
-                            onOpenAcpMenu = {
-                                if (viewModel.popup.value == ApplicationPopupState.Closed) {
-                                    overlays.openMenu(ApplicationOverlayMenu.AcpTab(it))
-                                }
-                            },
-                        )
-                    }
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                }
+                ComposeApplicationTabBar(
+                    viewModel, frame.navigation, frame.tabs,
+                    command = { command(it) },
+                    onOpenBuiltInMenu = { overlays.openMenu(ApplicationOverlayMenu.Tab(it)) },
+                    onOpenAcpMenu = {
+                        if (viewModel.popup.value == ApplicationPopupState.Closed) {
+                            overlays.openMenu(ApplicationOverlayMenu.AcpTab(it))
+                        }
+                    },
+                    onOpenSettings = { openSettings { viewModel.openSettingsPopup(null, SettingsPage.General) } },
+                )
                 BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
                     val railWidth = minOf(40.dp, maxWidth / 4f)
                     val viewportPixels = with(density) { maxWidth.toPx() }
@@ -329,26 +341,27 @@ private fun GraphicalApplication(
                         }
                         Box(Modifier.weight(1f).fillMaxHeight().semantics { contentDescription = "Session surface" }) {
                             if (selectedAcp != null) {
-                                ComposeAcpSession(
-                                    selectedAcp.tab, acpScrollStates.getOrPut(selectedAcp) { LazyListState() },
-                                    currentNewLineKey,
-                                    onOpenSettings = { command { viewModel.openSettingsPopup(null, SettingsPage.Acp) } },
-                                )
+                                key(GraphicalRootOwnerKey(selectedAcp.tab)) {
+                                    ComposeAcpSession(
+                                        selectedAcp.tab, acpScrollStates.getOrPut(selectedAcp) { LazyListState() },
+                                        currentNewLineKey,
+                                        onOpenSettings = { openSettings { viewModel.openSettingsPopup(null, SettingsPage.Acp) } },
+                                    )
+                                }
                             } else if (frame.navigation.selection == ApplicationTabSelection.NewAcpSession) {
                                 viewModel.newAcpSession?.let { draft ->
                                     ComposeNewAcpSession(
                                         draft, currentNewLineKey,
                                         onBrowseWorkingDirectory = { command { viewModel.openNewAcpWorkingDirectoryPopup() } },
                                         onOpenSettings = {
-                                            command {
-                                                val settings = viewModel.openSettingsPopup(null, SettingsPage.Acp)
+                                            openSettings(afterOpen = { settings ->
                                                 viewModel.popup.first {
                                                     it !== settings && (it !is ApplicationPopupState.Login || it.returnTo !== settings)
                                                 }
                                                 if (viewModel.navigation.value.selection == ApplicationTabSelection.NewAcpSession) {
                                                     draft.refresh()
                                                 }
-                                            }
+                                            }) { viewModel.openSettingsPopup(null, SettingsPage.Acp) }
                                         },
                                     )
                                 }
@@ -360,7 +373,7 @@ private fun GraphicalApplication(
                                         newLineKey = currentNewLineKey,
                                         onSubmit = submit,
                                         onBrowseWorkingDirectory = { actions.browseWorkingDirectory(draft) },
-                                        onOpenSettings = { actions.openSettings(null) },
+                                        onOpenSettings = { openSettings { viewModel.openSettingsPopup(null, SettingsPage.NewSession) } },
                                         onSelectEnvironment = { envId -> command { draft.selectEnvironment(envId) } },
                                     )
                                 },
@@ -403,7 +416,7 @@ private fun GraphicalApplication(
                                         AgentPageContent(
                                             agent, currentNewLineKey, renderer,
                                             { actions.browseAgentWorkingDirectory(pageTarget) },
-                                            { actions.openAgentSettings(pageTarget) },
+                                            { openSettings { viewModel.openAgentSettingsPopup(pageTarget) } },
                                         )
                                     }, status = { Text(it, Modifier.padding(16.dp)) })
                                 },
@@ -524,7 +537,7 @@ private fun GraphicalApplication(
                 }
             }
             ApplicationPopupContent(
-                viewModel, frame.popup, rememberComposeApplicationPopupRenderer(openExternalUrl),
+                viewModel, frame.popup, rememberComposeApplicationPopupRenderer(browserSession, openExternalUrl),
                 onOperationFailure, openExternalUrl,
             )
         }
