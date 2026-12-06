@@ -413,7 +413,6 @@ public interface GlobalRpc {
 
     /**
      * Updates at least one supplied field. A new trigger is resolved using the backend clock and time zone.
-     * Scoped CLI callers can edit only a schedule whose stored target matches their binding.
      */
     public suspend fun updateSchedule(
         scheduleId: Long,

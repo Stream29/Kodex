@@ -13,7 +13,6 @@ import io.github.stream29.kodex.openai.SearchResponse
 import io.github.stream29.kodex.rpc.client.http.httpGlobalBusiness
 import io.github.stream29.kodex.rpc.client.http.httpOAuthAttemptBusiness
 import io.github.stream29.kodex.rpc.client.http.withBearerBusinessHttpClient
-import io.github.stream29.kodex.rpc.contract.http.BusinessCaller
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusinessRoutes
 import io.github.stream29.kodex.rpc.models.GeneratedImagePayload
 import io.github.stream29.kodex.rpc.models.ImageGenToolArguments
@@ -59,8 +58,16 @@ val globalProviderToolsHttpTest by testSuite(compartment = { TestCompartment.Rea
                                     when (call.request.headers[HttpHeaders.Authorization]) {
                                         "Bearer operator" -> CloudBusinessIdentity(BusinessCaller.OperatorBearer)
                                         "Bearer browser-fixture" -> CloudBusinessIdentity(BusinessCaller.OperatorCookie)
-                                        "Bearer cli" -> CloudBusinessIdentity(BusinessCaller.AgentCli, host = cliHost)
-                                        "Bearer acp" -> CloudBusinessIdentity(BusinessCaller.AcpCli, acpHost = acpHost)
+                                        "Bearer cli" -> CloudBusinessIdentity(
+                                            BusinessCaller.AgentCli,
+                                            BusinessCredential(BusinessCredentialKey.AgentCli("fixture-cli"), null, null) { true },
+                                            host = cliHost,
+                                        )
+                                        "Bearer acp" -> CloudBusinessIdentity(
+                                            BusinessCaller.AcpCli,
+                                            BusinessCredential(BusinessCredentialKey.AcpCli("fixture-acp"), null, null) { true },
+                                            acpHost = acpHost,
+                                        )
                                         "Bearer env" -> CloudBusinessIdentity(BusinessCaller.EnvironmentAgent)
                                         else -> CloudBusinessIdentity(BusinessCaller.Unauthenticated)
                                     }

@@ -180,24 +180,16 @@ val oauthDomainTest by testSuite(
                     g.getAuthenticationFlow().first { it is SettingsAuthenticationState.Authenticated }
                 }
 
-                // Restricted AgentCLI cannot access any OAuth or credential route (OperatorOnly).
-                fix.business(fix.fixture.cli.plaintextToken) { restricted ->
-                    fix.assertUnconfirmed { restricted.startOAuthAttempt(target) }
-                    fix.assertReported(BusinessErrorCode.FORBIDDEN) {
-                        restricted.getOAuthAttempt(AttemptRef("AAAAAAAAAAAAAAAAAAAAAA"))
+                fix.business(fix.fixture.cli.plaintextToken) { cli ->
+                    val missing = AttemptRef("AAAAAAAAAAAAAAAAAAAAAA")
+                    fix.assertReported(BusinessErrorCode.OAUTH_RESULT_UNAVAILABLE) {
+                        cli.getOAuthAttempt(missing)
                     }
-                    fix.assertReported(BusinessErrorCode.FORBIDDEN) {
-                        restricted.observeOAuthAttempt(AttemptRef("AAAAAAAAAAAAAAAAAAAAAA")).first()
+                    fix.assertReported(BusinessErrorCode.OAUTH_RESULT_UNAVAILABLE) {
+                        cli.observeOAuthAttempt(missing).first()
                     }
-                    fix.assertUnconfirmed {
-                        restricted.releasePendingOAuthAttempt(AttemptRef("AAAAAAAAAAAAAAAAAAAAAA"))
-                    }
-                    fix.assertUnconfirmed {
-                        restricted.cancelOAuthAttempt(AttemptRef("AAAAAAAAAAAAAAAAAAAAAA"))
-                    }
-                    fix.assertReported(BusinessErrorCode.FORBIDDEN) { restricted.listOpenAiCredentials() }
-                    fix.assertUnconfirmed { restricted.renameOpenAiCredential(createdId, "hack") }
-                    fix.assertUnconfirmed { restricted.removeAuthentication(createdId) }
+                    assertEquals("work-primary", cli.listOpenAiCredentials().single { it.id == createdId }.label)
+                    assertEquals("cli-renamed", cli.renameOpenAiCredential(createdId, "cli-renamed").label)
                 }
             }
         }
@@ -720,11 +712,10 @@ private suspend fun withOAuthServerOnFixture(
                         authentication = authentication,
                         subscriptions = subscriptions,
                         commandAdmission = admission,
-                        legacy = { _, identity ->
-                            val caller = identity.rpcCaller()
+                        legacy = { _, _ ->
                             BusinessLegacyServices(
-                                global = services.authorizedGlobal(caller, access),
-                                agent = services.authorizedRuntime(caller),
+                                global = services.globalWithAccess(access),
+                                agent = services.runtime,
                             )
                         },
                     ) {

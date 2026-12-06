@@ -73,7 +73,7 @@ import io.github.stream29.kodex.rpc.contract.http.AcpBusinessRoutes as P
 import io.github.stream29.kodex.rpc.contract.http.AgentBusinessRoutes as A
 import io.github.stream29.kodex.rpc.contract.http.BusinessHttpMethod
 import io.github.stream29.kodex.rpc.contract.http.BusinessParameters
-import io.github.stream29.kodex.rpc.contract.http.BusinessPolicy
+import io.github.stream29.kodex.rpc.models.EnvironmentConnectRequest
 import io.github.stream29.kodex.rpc.contract.http.BusinessRequests
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusinessRoutes as G
 import io.github.stream29.kodex.rpc.contract.http.decodeValue
@@ -306,7 +306,7 @@ val cloudAcpIntegrationTest by testSuite(
                                     val secondToken = secondBridge.scopedToken(url, secondAcp.sessionId)
                                     assertTrue(secondToken != acpCli)
                                     verifyAcpCliBusinessAuth(
-                                        http, it, url, acpCli, secondToken, cli, session.sessionId, secondAcp.sessionId, agentId,
+                                        it, url, acpCli, secondToken, cli, session.sessionId, secondAcp.sessionId, agentId,
                                     )
                                     assertEquals(403, http.get("$url/api/v1/auth/session") { bearerAuth(acpCli) }.status.value)
                                     assertNull(session.clientConfigId)
@@ -509,51 +509,30 @@ private fun FrameMessage.AcpBridgeOpen.scopedToken(url: String, sessionId: AcpSe
 }
 
 private suspend fun verifyAcpCliBusinessAuth(
-    rawHttp: HttpClient, operator: BusinessHttpClient, url: String, bearer: String, otherBearer: String,
+    operator: BusinessHttpClient, url: String, bearer: String, otherBearer: String,
     agentBearer: String, own: AcpSessionId, other: AcpSessionId, agentId: AgentId,
 ) {
-    // NeverReplay hides definitive-looking 403s from the CLI client: an intermediary could have
-    // replayed the command after admission. Assert the exact HTTP status on the wire here.
-    suspend fun deniedWrite(path: String, body: String, token: String = bearer) {
-        rawHttp.prepareRequest(url + path) {
-            method = HttpMethod.Post
-            bearerAuth(token)
-            header("X-Kodex-Protocol", BackendBusinessProtocol)
-            header(BusinessCommandNonceHeader, "${System.currentTimeMillis()}.${UUID.randomUUID()}")
-            contentType(ContentType.Application.Json)
-            setBody(body)
-        }.execute { response ->
-            assertEquals(403, response.status.value, path)
-            assertEquals(BusinessErrorCode.FORBIDDEN, BusinessJson.decode(BusinessError.serializer(), response.bodyAsText()).code)
-        }
-    }
     withBearerBusinessHttpClient(url, bearer, { config -> HttpClient(CIO) { config(this) } }) { http ->
         assertTrue(http.unary(G.getEnvironments, Unit, Unit).any { it.environmentId == acpTestEnv })
         http.unary(G.listMcpTools, Unit, Unit)
         assertTrue(http.unary(G.listEnvironmentTerminals, Unit, BusinessRequests.EnvironmentTerminalList()).isEmpty())
         assertEquals(own, httpAcpBusiness(http).getSession(own).sessionId)
-        assertAcpCliError(BusinessErrorCode.FORBIDDEN) { http.unary(G.listDeviceTokens, Unit, Unit) }
-        assertAcpCliError(BusinessErrorCode.FORBIDDEN) { http.unary(G.getSettings, Unit, Unit) }
-        assertAcpCliError(BusinessErrorCode.FORBIDDEN) { http.unary(G.getModels, Unit, Unit) }
-        deniedWrite(P.upsertConfig.pathTemplate, """{"provider":"agy","defaults":{}}""")
-        assertAcpCliError(BusinessErrorCode.FORBIDDEN) { http.unary(P.listClientConfigs, Unit, Unit) }
-        assertAcpCliError(BusinessErrorCode.FORBIDDEN) { http.unary(A.getState, BusinessParameters.Agent(agentId), Unit) }
-        assertAcpCliError(BusinessErrorCode.FORBIDDEN) { http.unary(G.listSchedules, BusinessParameters.Agent(agentId), Unit) }
+        assertEquals(operator.unary(G.listDeviceTokens, Unit, Unit), http.unary(G.listDeviceTokens, Unit, Unit))
+        assertEquals(operator.unary(G.getSettings, Unit, Unit), http.unary(G.getSettings, Unit, Unit))
+        assertEquals(operator.unary(G.getModels, Unit, Unit), http.unary(G.getModels, Unit, Unit))
+        assertEquals(operator.unary(P.listClientConfigs, Unit, Unit), http.unary(P.listClientConfigs, Unit, Unit))
+        assertEquals(operator.unary(G.getAgentSqlSchema, Unit, Unit), http.unary(G.getAgentSqlSchema, Unit, Unit))
+        val connect = http.unary(G.createEnvironmentConnectCommand, Unit, EnvironmentConnectRequest("acp-cli-fixture"))
+        assertEquals("acp-cli-fixture", connect.displayName)
+        val agent = BusinessParameters.Agent(agentId)
+        assertEquals(operator.unary(A.getState, agent, Unit), http.unary(A.getState, agent, Unit))
+        assertEquals(operator.unary(G.listSchedules, agent, Unit), http.unary(G.listSchedules, agent, Unit))
 
         val ownPath = BusinessParameters.AcpSession(own)
         val otherPath = BusinessParameters.AcpSession(other)
         val range = BusinessRequests.CountAcpCommits(0, Int.MAX_VALUE, AcpCommitType.IndexTypes)
         assertEquals(0, http.unary(P.countCommitsIn, ownPath, range))
-        assertAcpCliError(BusinessErrorCode.FORBIDDEN) { http.unary(P.countCommitsIn, otherPath, range) }
-        assertAcpCliError(BusinessErrorCode.FORBIDDEN) { httpAcpBusiness(http).awaitAcpAskUserAnswer(other, 1) }
-        deniedWrite(
-            P.createAcpAskUser.pathTemplate.replace("{acpSessionId}", other.value.toString()),
-            """{"arguments":{"questions":[{"id":"q","header":"Choice","question":"Proceed?"}]}}""",
-        )
-        deniedWrite(
-            P.submitAcpAskUserAnswer.pathTemplate.replace("{acpSessionId}", own.value.toString()).replace("{askId}", "1"),
-            """{"answers":{"answers":{"q":{"answers":["Yes"]}}}}""",
-        )
+        assertEquals(operator.unary(P.countCommitsIn, otherPath, range), http.unary(P.countCommitsIn, otherPath, range))
         val create = BusinessRequests.CreateSchedule(ScheduleTriggerSpec.DelaySeconds(3600), "test credential")
         val created = http.unary(G.createAcpSessionSchedule, ownPath, create)
         assertEquals(ScheduleTarget.AcpSession(own), created.target)
@@ -568,7 +547,7 @@ private suspend fun verifyAcpCliBusinessAuth(
         assertEquals("work", entry.sessionName)
         assertEquals("/work", entry.cwd)
         assertEquals(acpTestEnv.value, entry.environmentId)
-        assertAcpCliError(BusinessErrorCode.FORBIDDEN) { http.unary(G.listAllSchedules, Unit, Unit) }
+        assertTrue(http.unary(G.listAllSchedules, Unit, Unit).any { it == entry })
         coroutineScope {
             val name = "renamed ACP schedule session"
             val initialSnapshot = CompletableDeferred<Unit>()
@@ -583,23 +562,20 @@ private suspend fun verifyAcpCliBusinessAuth(
             renamed.await()
             acp.renameSession(own, "work")
         }
-        assertAcpCliError(BusinessErrorCode.FORBIDDEN) { http.unary(G.listAcpSessionSchedules, otherPath, Unit) }
-        deniedWrite(
-            G.createAcpSessionSchedule.pathTemplate.replace("{acpSessionId}", other.value.toString()),
-            BusinessJson.encode(BusinessRequests.CreateSchedule.serializer(), create),
-        )
+        assertTrue(http.unary(G.listAcpSessionSchedules, otherPath, Unit).isEmpty())
+        val crossTarget = http.unary(G.createAcpSessionSchedule, otherPath, create)
+        assertEquals(ScheduleTarget.AcpSession(other), crossTarget.target)
+        assertTrue(http.unary(G.deleteSchedule, Unit, BusinessRequests.DeleteSchedule(crossTarget.scheduleId)))
         val edit = BusinessRequests.UpdateSchedule(schedule.scheduleId, description = "edited by ACP")
-        val editBody = BusinessJson.encode(BusinessRequests.UpdateSchedule.serializer(), edit)
-        deniedWrite(G.updateSchedule.pathTemplate, editBody, otherBearer)
-        deniedWrite(G.updateSchedule.pathTemplate, editBody, agentBearer)
-        val updated = http.unary(G.updateSchedule, Unit, edit)
+        val updated = withBearerBusinessHttpClient(url, otherBearer, { config -> HttpClient(CIO) { config(this) } }) {
+            it.unary(G.updateSchedule, Unit, edit)
+        }
         assertEquals(schedule.copy(description = "edited by ACP"), updated)
         assertEquals(updated, http.unary(G.listAcpSessionSchedules, ownPath, Unit).single())
         val delete = BusinessRequests.DeleteSchedule(schedule.scheduleId)
-        val deleteBody = BusinessJson.encode(BusinessRequests.DeleteSchedule.serializer(), delete)
-        deniedWrite(G.deleteSchedule.pathTemplate, deleteBody, otherBearer)
-        deniedWrite(G.deleteSchedule.pathTemplate, deleteBody, agentBearer)
-        assertTrue(http.unary(G.deleteSchedule, Unit, delete))
+        withBearerBusinessHttpClient(url, agentBearer, { config -> HttpClient(CIO) { config(this) } }) {
+            assertTrue(it.unary(G.deleteSchedule, Unit, delete))
+        }
         assertTrue(operator.unary(G.listAllSchedules, Unit, Unit).none { it.record.scheduleId == schedule.scheduleId })
     }
 }
@@ -659,8 +635,6 @@ private suspend fun verifyAcpRouteAuth(
         for ((role, bearer) in listOf("operator" to operator, "cookie" to null, "cli" to agentCli, "environment" to environment)) {
             val error = when {
                 role == "environment" -> BusinessErrorCode.FORBIDDEN
-                role == "cli" && route.policy in setOf(BusinessPolicy.OperatorOnly, BusinessPolicy.AcpCliOwnSessionScoped) ->
-                    BusinessErrorCode.FORBIDDEN
                 role == "cookie" && sql -> BusinessErrorCode.SQL_REQUIRES_OPERATOR_BEARER
                 else -> expected
             }

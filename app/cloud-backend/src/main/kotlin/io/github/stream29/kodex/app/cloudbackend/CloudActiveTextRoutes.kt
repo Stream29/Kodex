@@ -1,9 +1,7 @@
 package io.github.stream29.kodex.app.cloudbackend
 
-import io.github.stream29.kodex.backend.http.BusinessEffect
 import io.github.stream29.kodex.backend.http.BusinessErrorCode.*
 import io.github.stream29.kodex.rpc.contract.http.AgentBusinessRoutes as A
-import io.github.stream29.kodex.rpc.contract.http.BusinessCaller
 import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
 import io.github.stream29.kodex.rpc.models.OutputPart
 import io.github.stream29.kodex.rpc.models.TextKey
@@ -38,9 +36,6 @@ internal fun CloudBusinessRoutes.registerActiveTextDomains(
 
     unary(A.getState) { p, _ ->
         try {
-            if (identity.caller == BusinessCaller.AgentCli && identity.credential?.verify?.invoke() != true) {
-                throw BusinessRejected(UNAUTHENTICATED, BusinessEffect.NotApplied)
-            }
             activeRuntime.getStateSnapshot(p.agentId)
         } catch (failure: Exception) {
             throw failure.toAgentBusinessFailure(A.getState.domainErrors)

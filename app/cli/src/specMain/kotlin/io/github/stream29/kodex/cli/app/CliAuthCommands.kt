@@ -9,7 +9,7 @@ import com.github.ajalt.clikt.parameters.options.option
 /** Operator commands for managing Cloud Backend OpenAI OAuth credentials (`kodex auth ...`). */
 public class AuthCommand : KodexGroupCommand(
     "auth",
-    "Manage stored OpenAI OAuth credentials (requires Operator access).",
+    "Manage stored OpenAI OAuth credentials.",
     AuthListCommand(),
     AuthLoginCommand(),
     AuthUseCommand(),

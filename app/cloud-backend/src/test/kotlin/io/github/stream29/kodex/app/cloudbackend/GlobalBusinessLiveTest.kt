@@ -330,7 +330,7 @@ val globalBusinessLiveTest by testSuite(
         }
     }
 
-    test("G29-G33 G43 G46-G52: exact role matrix, SQL, stored schedule owner, MCP projection and individual cancellation") {
+    test("G29-G33 G43 G46-G52: user CLI parity, SQL, cross-agent schedules and individual MCP cancellation") {
         withTimeout(75.seconds) {
             withGlobalBusinessLiveFixture {
                 withGlobalMcpTestPeer { peer ->
@@ -375,17 +375,11 @@ val globalBusinessLiveTest by testSuite(
                             // G79 is covered by its own HTTP fixture with both CLI identities.
                             val every = GlobalBusinessRoutes.all.filter { it.id.startsWith('G') && it.id !in setOf("G25", "G27", "G79") }
                             assertEquals(75, every.size)
-                            val cliAllowed = setOf(
-                                "G17", "G18", "G29", "G30", "G35", "G36", "G43", "G48", "G49", "G50", "G51", "G52", "G62",
-                                "G63", "G64", "G65", "G66", "G67", "G68", "G70", "G71",
-                                "G74", "G75", "G76",
-                            )
                             for (route in every) {
                                 val method = if (route.method == BusinessHttpMethod.GET) HttpMethod.Get else HttpMethod.Post
                                 val path = route.pathTemplate.replace(Regex("\\{[^}]+}"), owner.value.toString())
                                 assertError(BusinessErrorCode.UNAUTHENTICATED, request(path, method))
                                 assertError(BusinessErrorCode.FORBIDDEN, request(path, method, bearer = a.credential))
-                                if (route.id !in cliAllowed) assertError(BusinessErrorCode.FORBIDDEN, request(path, method, bearer = cli.plaintextToken))
                             }
                             assertEquals(404, request("/api/oauth/attempts", HttpMethod.Post, bearer = operator).status.value)
                             val missingAcp = AcpSessionId(Int.MAX_VALUE)
@@ -403,12 +397,11 @@ val globalBusinessLiveTest by testSuite(
                                 assertEquals("live-cli-paired", cliConnect.displayName)
                                 val one = restricted.getMcpServers()
                                 assertEquals(one, restricted.getMcpServersFlow().first())
+                                assertEquals(g.getMcpServers(), one)
+                                assertEquals(g.getAgentSqlSchema(), restricted.getAgentSqlSchema())
                                 assertEquals("fixture-stdio-not-spawned", one.single { it.serverName == "fixture-stdio" }.stdioCommand)
-                                val remote = one.single { it.serverName == "fixture-http" }
-                                assertNull(remote.streamableHttpUrl)
-                                assertTrue(remote.headerNames.isEmpty())
                                 assertTrue(restricted.isRootAgent(owner))
-                                reported(BusinessErrorCode.FORBIDDEN) { restricted.isRootAgent(other) }
+                                assertTrue(restricted.isRootAgent(other))
                                 val created = restricted.createSchedule(owner, ScheduleTriggerSpec.DelaySeconds(600), "fixture own")
                                 val foreign = g.createSchedule(other, ScheduleTriggerSpec.DelaySeconds(600), "fixture other")
                                 val ownRecord = restricted.listSchedules(owner).single()
@@ -417,21 +410,11 @@ val globalBusinessLiveTest by testSuite(
                                 assertEquals(owner, ownRecord.agentId)
                                 // PostgreSQL timestamptz rounds to microseconds; the original create receipt uses Clock.
                                 assertTrue(kotlin.math.abs((created.triggerAt - ownRecord.triggerAt).inWholeNanoseconds) <= 1_000)
-                                assertEquals(foreign.scheduleId, g.listSchedules(other).single().scheduleId)
-                                reported(BusinessErrorCode.FORBIDDEN) { restricted.listSchedules(other) }
-                                val authorizedNonce = nonce()
-                                assertError(BusinessErrorCode.FORBIDDEN,
-                                    request("/api/schedules/delete", HttpMethod.Post, bearer = cli.plaintextToken,
-                                        body = """{"scheduleId":"${foreign.scheduleId}"}""", nonce = authorizedNonce))
-                                val ownedDelete = request("/api/schedules/delete", HttpMethod.Post, bearer = cli.plaintextToken,
-                                    body = """{"scheduleId":"${created.scheduleId}"}""", nonce = authorizedNonce)
-                                assertEquals(200, ownedDelete.status.value)
-                                assertEquals("true", ownedDelete.bodyAsText())
-                                assertFalse(g.deleteSchedule(created.scheduleId)) // Typed client path too, known missing.
-                                assertError(BusinessErrorCode.FORBIDDEN,
-                                    request("/api/schedules/delete", HttpMethod.Post, bearer = cli.plaintextToken,
-                                        body = """{"scheduleId":"${created.scheduleId}"}""", nonce = nonce()))
-                                assertEquals(foreign.scheduleId, g.listSchedules(other).single().scheduleId)
+                                assertEquals(foreign.scheduleId, restricted.listSchedules(other).single().scheduleId)
+                                assertTrue(restricted.deleteSchedule(foreign.scheduleId))
+                                assertTrue(g.listSchedules(other).isEmpty())
+                                assertTrue(restricted.deleteSchedule(created.scheduleId))
+                                assertFalse(restricted.deleteSchedule(created.scheduleId))
                                 reported(BusinessErrorCode.INVALID_SCHEDULE) { g.createSchedule(owner, ScheduleTriggerSpec.Cron("invalid"), "") }
                                 reported(BusinessErrorCode.AGENT_NOT_FOUND) { g.createSchedule(missing, ScheduleTriggerSpec.DelaySeconds(600), "") }
 

@@ -21,7 +21,6 @@ import io.github.stream29.kodex.rpc.contract.http.GlobalBusiness
 import io.github.stream29.kodex.rpc.models.AttemptRef
 import io.github.stream29.kodex.rpc.models.OAuthTarget
 import io.github.stream29.kodex.rpc.server.BackendServices
-import io.github.stream29.kodex.rpc.server.RpcCallerIdentity
 import io.github.stream29.kodex.utils.redis.RedisConnectionConfig
 import io.github.stream29.kodex.utils.redis.SharedRedisClient
 import io.ktor.client.HttpClient
@@ -149,11 +148,9 @@ internal suspend fun withGlobalBusinessLiveFixture(block: suspend GlobalLiveFixt
                     routing {
                         installCloudHttpRoutes(config, proxies, database, tokens, registry, admin, password, passkey,
                             CloudDeviceAuth(), hub, CloudOAuthCallbackHub(), subscriptions::revokeBrowser, { true }, { true })
-                        installCloudBusinessRoutes(authentication::authenticate, subscriptions, admission, legacy = { _, identity ->
-                            val caller = identity.rpcCaller()
+                        installCloudBusinessRoutes(authentication::authenticate, subscriptions, admission, legacy = { _, _ ->
                             BusinessLegacyServices(
-                                services.authorizedGlobal(caller, access.takeIf { caller is RpcCallerIdentity.Operator || caller is RpcCallerIdentity.AgentCli }),
-                                services.authorizedRuntime(caller),
+                                services.globalWithAccess(access), services.runtime,
                             )
                         }, observe = { event ->
                             observations.add(event)

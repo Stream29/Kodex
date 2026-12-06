@@ -8,68 +8,6 @@ import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 
-public actual fun BusinessPolicy.authorizationFor(caller: BusinessCaller): BusinessAuthorization = when (caller) {
-    BusinessCaller.Unauthenticated -> BusinessAuthorization.Unauthenticated
-    BusinessCaller.EnvironmentAgent -> BusinessAuthorization.Forbidden
-    BusinessCaller.OperatorBearer -> BusinessAuthorization.Allowed
-    BusinessCaller.OperatorCookie -> if (this == BusinessPolicy.OperatorBearerSqlOnly || this == BusinessPolicy.AgentCliAllowedAcpSql)
-        BusinessAuthorization.SqlRequiresOperatorBearer else BusinessAuthorization.Allowed
-    BusinessCaller.AgentCli -> when (this) {
-        BusinessPolicy.OperatorOnly, BusinessPolicy.OperatorBearerSqlOnly, BusinessPolicy.AcpCliOwnSessionScoped ->
-            BusinessAuthorization.Forbidden
-        BusinessPolicy.AgentCliAllowedReadOnly,
-        BusinessPolicy.AgentCliAllowedMcp,
-        BusinessPolicy.AgentCliAllowedEnvironmentConnect,
-        BusinessPolicy.AgentCliAllowedEnvironmentTerminal,
-        BusinessPolicy.AgentCliAllowedAcpSession,
-        BusinessPolicy.AgentCliAllowedAcpSql,
-        BusinessPolicy.AuthenticatedOperatorOrCli,
-        BusinessPolicy.CliAllowedEventAwait,
-        -> BusinessAuthorization.Allowed
-        BusinessPolicy.AgentCliOwnAgentScoped, BusinessPolicy.CliOwnScheduleTargetScoped -> BusinessAuthorization.CheckBoundAgent
-    }
-    BusinessCaller.AcpCli -> when (this) {
-        BusinessPolicy.AgentCliAllowedReadOnly,
-        BusinessPolicy.AgentCliAllowedMcp,
-        BusinessPolicy.AgentCliAllowedEnvironmentTerminal,
-        BusinessPolicy.AgentCliAllowedAcpSession,
-        BusinessPolicy.AgentCliAllowedAcpSql,
-        BusinessPolicy.AuthenticatedOperatorOrCli,
-        BusinessPolicy.CliAllowedEventAwait,
-        -> BusinessAuthorization.Allowed
-        BusinessPolicy.AcpCliOwnSessionScoped, BusinessPolicy.CliOwnScheduleTargetScoped ->
-            BusinessAuthorization.CheckBoundAcpSession
-        BusinessPolicy.OperatorOnly,
-        BusinessPolicy.OperatorBearerSqlOnly,
-        BusinessPolicy.AgentCliAllowedEnvironmentConnect,
-        BusinessPolicy.AgentCliOwnAgentScoped,
-        -> BusinessAuthorization.Forbidden
-    }
-}
-
-public actual fun BusinessHttpRoute<*, *, *>.authorizationFor(caller: BusinessCaller): BusinessAuthorization {
-    if (caller == BusinessCaller.AcpCli) {
-        // The legacy Agent CLI groups include capabilities not delegated to ACP processes.
-        val authorized = when (policy) {
-            BusinessPolicy.AgentCliAllowedReadOnly ->
-                this === GlobalBusinessRoutes.getEnvironments || this === GlobalBusinessRoutes.getEnvironmentsFlow
-            BusinessPolicy.AgentCliAllowedAcpSession -> this in acpCliSessionRoutes
-            else -> true
-        }
-        if (!authorized) return BusinessAuthorization.Forbidden
-    }
-    return policy.authorizationFor(caller)
-}
-
-private val acpCliSessionRoutes: Set<BusinessHttpRoute<*, *, *>> by lazy {
-    AcpBusinessRoutes.run {
-        setOf(
-            listEnvironments, listConfigs, listSessions, spawnSession, getSession, readEvents, streamSession,
-            submitPrompt, stopSession, setSessionConfig, renameSession, setArchived, deleteSession,
-        )
-    }
-}
-
 public actual fun <P> BusinessUrl<P>.decode(path: Map<String, List<String>>, query: Map<String, List<String>>): P {
     val fields = urlFields(this.path, path) + urlFields(this.query, query)
     val json = if (fields.isEmpty()) "{}" else JsonObject(fields).toString()

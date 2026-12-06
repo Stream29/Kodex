@@ -16,7 +16,7 @@ public enum class CliHookTargetScope { Backend, Frontend }
 /** Operator-only commands for managing notification hooks bound to client-agent environments. */
 public class HookCommand : KodexGroupCommand(
     "hook",
-    "Manage notification hooks bound to client-agent environments (requires Operator access).",
+    "Manage notification hooks bound to client-agent environments.",
     HookListCommand(),
     HookAddCommand(),
     HookRemoveCommand(),

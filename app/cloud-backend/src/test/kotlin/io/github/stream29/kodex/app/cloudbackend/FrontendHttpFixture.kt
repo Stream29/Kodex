@@ -17,7 +17,6 @@ import io.github.stream29.kodex.env.protocol.ConnectionGeneration
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.TokenRole
 import io.github.stream29.kodex.rpc.contract.http.AgentBusinessRoutes
-import io.github.stream29.kodex.rpc.contract.http.BusinessCaller
 import io.github.stream29.kodex.rpc.contract.http.BusinessParameters
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusinessRoutes
 import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
@@ -333,12 +332,13 @@ internal class FrontendHttpFixture(
         unary(GlobalBusinessRoutes.revokeDeviceToken) { _, input -> access.revokeDeviceToken(input.id) }
         unary(GlobalBusinessRoutes.changeAccessPassword) { _, input -> access.changeAccessPassword(input) }
         unary(GlobalBusinessRoutes.logoutAllBrowserSessions) { _, _ -> access.logoutAllBrowserSessions() }
-        deleteSchedule(schedules::get, schedules::delete)
+        unary(GlobalBusinessRoutes.deleteSchedule) { _, input -> schedules.delete(input.scheduleId) }
         unary(GlobalBusinessRoutes.listAllSchedules) { _, _ -> readManagedSchedules() }
         stream(GlobalBusinessRoutes.getSchedulesFlow) { _, _ ->
             schedules.changesNonce.map { readManagedSchedules() }.distinctUntilChanged()
         }
-        updateSchedule(schedules::get) { id, trigger, description ->
+        unary(GlobalBusinessRoutes.updateSchedule) { _, input ->
+            val (id, trigger, description) = input
             if (trigger == null && description == null) throw BusinessRejected(BusinessErrorCode.INVALID_SCHEDULE)
             schedules.update(id) { record ->
                 val now = Clock.System.now()

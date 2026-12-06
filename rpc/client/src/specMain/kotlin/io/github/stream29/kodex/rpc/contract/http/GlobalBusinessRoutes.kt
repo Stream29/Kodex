@@ -20,7 +20,6 @@ import io.github.stream29.kodex.openai.ModelInfo
 import io.github.stream29.kodex.openai.SearchResponse
 import io.github.stream29.kodex.openai.accountusage.CodexRateLimitResetOutcome
 import io.github.stream29.kodex.rpc.contract.http.BusinessBudget.*
-import io.github.stream29.kodex.rpc.contract.http.BusinessPolicy.*
 import io.github.stream29.kodex.rpc.contract.http.BusinessScope.*
 import io.github.stream29.kodex.rpc.models.*
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventsRequest
@@ -84,10 +83,10 @@ public object GlobalBusinessRoutes {
         Settings, errors = arrayOf(INVALID_SETTINGS))
         .post(BusinessRequests.CompareAndSet.serializer(BackendSettings.serializer()), Boolean.serializer(), WX)
     public val getModels: BusinessHttpRoute<Unit, Unit, List<ModelInfo>> =
-        g("G17", GlobalBusiness::getModels, "/models", Global, AgentCliAllowedReadOnly)
+        g("G17", GlobalBusiness::getModels, "/models", Global)
         .get(ListSerializer(ModelInfo.serializer()), QX)
     public val getModelsFlow: BusinessHttpRoute<Unit, Unit, List<ModelInfo>> =
-        g("G18", GlobalBusiness::getModelsFlow, "/models/changes", Global, AgentCliAllowedReadOnly)
+        g("G18", GlobalBusiness::getModelsFlow, "/models/changes", Global)
         .watch(noUrl, ListSerializer(ModelInfo.serializer()))
     public val getAuthentication: BusinessHttpRoute<Unit, Unit, SettingsAuthenticationState> =
         g("G19", GlobalBusiness::getAuthentication, "/accounts/authentication", Account)
@@ -122,10 +121,10 @@ public object GlobalBusinessRoutes {
         g("G28", GlobalBusiness::removeAuthentication, "/accounts/authentication/remove", Account)
         .command(noUrl, BusinessRequests.RemoveAuthentication.serializer(), W)
     public val getMcpServers: BusinessHttpRoute<Unit, Unit, List<McpManagedServerState>> =
-        g("G29", GlobalBusiness::getMcpServers, "/mcp/servers", Global, AgentCliAllowedMcp)
+        g("G29", GlobalBusiness::getMcpServers, "/mcp/servers", Global)
         .get(ListSerializer(McpManagedServerState.serializer()), QX)
     public val getMcpServersFlow: BusinessHttpRoute<Unit, Unit, List<McpManagedServerState>> =
-        g("G30", GlobalBusiness::getMcpServersFlow, "/mcp/servers/changes", Global, AgentCliAllowedMcp)
+        g("G30", GlobalBusiness::getMcpServersFlow, "/mcp/servers/changes", Global)
         .watch(noUrl, ListSerializer(McpManagedServerState.serializer()))
     public val setMcpServerEnabled: BusinessHttpRoute<Unit, BusinessRequests.McpEnabled, McpManagedServerState> =
         g("G31", GlobalBusiness::setMcpServerEnabled, "/mcp/servers/set-enabled", McpServer,
@@ -143,10 +142,10 @@ public object GlobalBusinessRoutes {
         g("G34", GlobalBusiness::getSessionCatalog, "/sessions/catalog", Global)
         .get(catalogUrl, ListSerializer(SessionCatalogEntry.serializer()), QX)
     public val getEnvironments: BusinessHttpRoute<Unit, Unit, List<EnvironmentDescriptor>> =
-        g("G35", GlobalBusiness::getEnvironments, "/environments", Global, AgentCliAllowedReadOnly)
+        g("G35", GlobalBusiness::getEnvironments, "/environments", Global)
         .get(ListSerializer(EnvironmentDescriptor.serializer()), Q)
     public val getEnvironmentsFlow: BusinessHttpRoute<Unit, Unit, List<EnvironmentDescriptor>> =
-        g("G36", GlobalBusiness::getEnvironmentsFlow, "/environments/changes", Global, AgentCliAllowedReadOnly)
+        g("G36", GlobalBusiness::getEnvironmentsFlow, "/environments/changes", Global)
         .watch(noUrl, ListSerializer(EnvironmentDescriptor.serializer()))
     public val revokeEnvironment: BusinessHttpRoute<Unit, BusinessRequests.RevokeEnvironment, Boolean> =
         g("G37", GlobalBusiness::revokeEnvironment, "/environments/revoke", Environment)
@@ -157,7 +156,7 @@ public object GlobalBusinessRoutes {
         .post(BusinessRequests.RenameEnvironment.serializer(), EnvironmentDescriptor.serializer(), W)
     public val createEnvironmentConnectCommand: BusinessHttpRoute<Unit, EnvironmentConnectRequest, EnvironmentConnectCommand> =
         g("G62", GlobalBusiness::createEnvironmentConnectCommand, "/environments/connect-command", Environment,
-        AgentCliAllowedEnvironmentConnect, errors = arrayOf(INVALID_REQUEST))
+        errors = arrayOf(INVALID_REQUEST))
         .post(EnvironmentConnectRequest.serializer(), EnvironmentConnectCommand.serializer(), W)
     public val getSessionEnvironmentId: BusinessHttpRoute<BusinessParameters.Agent, Unit, String> =
         g("G38", GlobalBusiness::getSessionEnvironmentId, "/agents/{agentId}/environment",
@@ -176,8 +175,7 @@ public object GlobalBusinessRoutes {
         g("G42", GlobalBusiness::listSessionsInGroup, "/session-groups/entries/query", SessionGroup)
         .post(BusinessRequests.SessionGroupQuery.serializer(), SessionGroupPage.serializer(), QX)
     public val isRootAgent: BusinessHttpRoute<BusinessParameters.Agent, Unit, Boolean> =
-        g("G43", GlobalBusiness::isRootAgent, "/agents/{agentId}/is-root", PersistentAgent,
-        AgentCliOwnAgentScoped, BusinessAgentCliScope.PathAgent)
+        g("G43", GlobalBusiness::isRootAgent, "/agents/{agentId}/is-root", PersistentAgent)
         .get(agentUrl, Boolean.serializer(), Q)
     public val createSession: BusinessHttpRoute<Unit, BusinessRequests.CreateSession, AgentId> =
         g("G44", GlobalBusiness::createSession, "/sessions", Directory,
@@ -187,28 +185,26 @@ public object GlobalBusinessRoutes {
         g("G45", GlobalBusiness::spawnSession, "/sessions/spawn", SpawnSource)
         .post(SessionSpawnRequest.serializer(), SessionSpawnResult.serializer(), W)
     public val queryAgentSql: BusinessHttpRoute<Unit, BusinessRequests.QuerySql, AgentSqlQueryResult> =
-        g("G46", GlobalBusiness::queryAgentSql, "/agent-sql/query", Global, OperatorBearerSqlOnly)
+        g("G46", GlobalBusiness::queryAgentSql, "/agent-sql/query", Global, requiresBearer = true)
         .post(BusinessRequests.QuerySql.serializer(), AgentSqlQueryResult.serializer(), QS, response = BusinessHttpResponse.SqlJson)
     public val getAgentSqlSchema: BusinessHttpRoute<Unit, Unit, AgentSqlSchemaResult> =
-        g("G47", GlobalBusiness::getAgentSqlSchema, "/agent-sql/schema", Global, OperatorBearerSqlOnly)
+        g("G47", GlobalBusiness::getAgentSqlSchema, "/agent-sql/schema", Global, requiresBearer = true)
         .get(AgentSqlSchemaResult.serializer(), Q)
     public val createSchedule: BusinessHttpRoute<BusinessParameters.Agent, BusinessRequests.CreateSchedule, ScheduleRecord> =
         g("G48", GlobalBusiness::createSchedule, "/agents/{agentId}/schedules", PersistentAgent,
-        AgentCliOwnAgentScoped, BusinessAgentCliScope.PathAgent, errors = arrayOf(AGENT_NOT_FOUND, INVALID_SCHEDULE))
+        errors = arrayOf(AGENT_NOT_FOUND, INVALID_SCHEDULE))
         .post(agentUrl, BusinessRequests.CreateSchedule.serializer(), ScheduleRecord.serializer(), W)
     public val listSchedules: BusinessHttpRoute<BusinessParameters.Agent, Unit, List<ScheduleRecord>> =
-        g("G49", GlobalBusiness::listSchedules, "/agents/{agentId}/schedules", PersistentAgent,
-        AgentCliOwnAgentScoped, BusinessAgentCliScope.PathAgent)
+        g("G49", GlobalBusiness::listSchedules, "/agents/{agentId}/schedules", PersistentAgent)
         .get(agentUrl, ListSerializer(ScheduleRecord.serializer()), Q)
     public val deleteSchedule: BusinessHttpRoute<Unit, BusinessRequests.DeleteSchedule, Boolean> =
-        g("G50", GlobalBusiness::deleteSchedule, "/schedules/delete", BusinessScope.ScheduleRecord,
-        CliOwnScheduleTargetScoped, BusinessAgentCliScope.StoredScheduleTarget)
+        g("G50", GlobalBusiness::deleteSchedule, "/schedules/delete", BusinessScope.ScheduleRecord)
         .post(BusinessRequests.DeleteSchedule.serializer(), Boolean.serializer(), W)
     public val listMcpTools: BusinessHttpRoute<Unit, Unit, List<McpCatalogTool>> =
-        g("G51", GlobalBusiness::listMcpTools, "/mcp/tools", Global, AgentCliAllowedMcp)
+        g("G51", GlobalBusiness::listMcpTools, "/mcp/tools", Global)
         .get(ListSerializer(McpCatalogTool.serializer()), QX)
     public val callMcpTool: BusinessHttpRoute<Unit, BusinessRequests.CallMcp, CallToolResult> =
-        g("G52", GlobalBusiness::callMcpTool, "/mcp/tools/call", McpTool, AgentCliAllowedMcp,
+        g("G52", GlobalBusiness::callMcpTool, "/mcp/tools/call", McpTool,
         errors = arrayOf(MCP_SERVER_NOT_FOUND, MCP_SERVER_DISABLED, MCP_TOOL_NOT_FOUND))
         .post(BusinessRequests.CallMcp.serializer(), CallToolResult.serializer(), WM)
     public val archiveSession: BusinessHttpRoute<BusinessParameters.Root, Unit, Unit> =
@@ -242,42 +238,42 @@ public object GlobalBusinessRoutes {
 
     public val spawnEnvironmentTerminal: BusinessHttpRoute<Unit, EnvironmentTerminalSpawnRequest, EnvironmentTerminalOutputResult> =
         g("G63", GlobalBusiness::spawnEnvironmentTerminal, "/environments/terminals/spawn", EnvironmentTerminal,
-        AgentCliAllowedEnvironmentTerminal, legacy = null,
+        legacy = null,
         errors = arrayOf(INVALID_REQUEST, INVALID_ENVIRONMENT_OR_DIRECTORY, UNAVAILABLE))
         .post(EnvironmentTerminalSpawnRequest.serializer(), EnvironmentTerminalOutputResult.serializer(), WL)
     public val listEnvironmentTerminals: BusinessHttpRoute<Unit, BusinessRequests.EnvironmentTerminalList, List<EnvironmentTerminalSummary>> =
         g("G64", GlobalBusiness::listEnvironmentTerminals, "/environments/terminals/list", EnvironmentTerminal,
-        AgentCliAllowedEnvironmentTerminal, legacy = null,
+        legacy = null,
         errors = arrayOf(INVALID_REQUEST, INVALID_ENVIRONMENT_OR_DIRECTORY))
         .post(BusinessRequests.EnvironmentTerminalList.serializer(), ListSerializer(EnvironmentTerminalSummary.serializer()), Q)
     public val getEnvironmentTerminalDetails: BusinessHttpRoute<BusinessParameters.Terminal, Unit, EnvironmentTerminalSummary> =
         g("G65", GlobalBusiness::getEnvironmentTerminalDetails, "/environments/terminals/{ref}", EnvironmentTerminal,
-        AgentCliAllowedEnvironmentTerminal, legacy = null,
+        legacy = null,
         errors = arrayOf(INVALID_REQUEST, SHELL_NOT_REGISTERED))
         .get(terminalUrl, EnvironmentTerminalSummary.serializer(), Q)
     public val readEnvironmentTerminalOutput: BusinessHttpRoute<BusinessParameters.Terminal, BusinessRequests.EnvironmentTerminalRead, StdoutSlice> =
         g("G66", GlobalBusiness::readEnvironmentTerminalOutput, "/environments/terminals/{ref}/output", EnvironmentTerminal,
-        AgentCliAllowedEnvironmentTerminal, legacy = null,
+        legacy = null,
         errors = arrayOf(INVALID_REQUEST, SHELL_NOT_REGISTERED, OUTPUT_NOT_RETAINED, OFFSET_OUT_OF_RANGE))
         .post(terminalUrl, BusinessRequests.EnvironmentTerminalRead.serializer(), StdoutSlice.serializer(), Q)
     public val followEnvironmentTerminalOutput: BusinessHttpRoute<BusinessParameters.TerminalFollow, Unit, EnvironmentTerminalFollowChunk> =
         g("G67", GlobalBusiness::followEnvironmentTerminalOutput, "/environments/terminals/{ref}/output/follow", EnvironmentTerminal,
-        AgentCliAllowedEnvironmentTerminal, legacy = null,
+        legacy = null,
         errors = arrayOf(INVALID_REQUEST, SHELL_NOT_REGISTERED, OUTPUT_NOT_RETAINED, OFFSET_OUT_OF_RANGE))
         .watch(terminalFollowUrl, EnvironmentTerminalFollowChunk.serializer())
     public val writeEnvironmentTerminal: BusinessHttpRoute<BusinessParameters.Terminal, EnvironmentTerminalWriteRequest, EnvironmentTerminalOutputResult> =
         g("G68", GlobalBusiness::writeEnvironmentTerminal, "/environments/terminals/{ref}/write", EnvironmentTerminal,
-        AgentCliAllowedEnvironmentTerminal, legacy = null,
+        legacy = null,
         errors = arrayOf(INVALID_REQUEST, SHELL_NOT_REGISTERED, SHELL_STDIN_CLOSED, UNAVAILABLE))
         .post(terminalUrl, EnvironmentTerminalWriteRequest.serializer(), EnvironmentTerminalOutputResult.serializer(), WL)
     public val killEnvironmentTerminal: BusinessHttpRoute<BusinessParameters.Terminal, Unit, Unit> =
         g("G70", GlobalBusiness::killEnvironmentTerminal, "/environments/terminals/{ref}/kill", EnvironmentTerminal,
-        AgentCliAllowedEnvironmentTerminal, legacy = null,
+        legacy = null,
         errors = arrayOf(INVALID_REQUEST, SHELL_NOT_REGISTERED, UNAVAILABLE))
         .command(terminalUrl, W)
     public val listEnvironmentTerminalsFlow: BusinessHttpRoute<Unit, BusinessRequests.EnvironmentTerminalList, List<EnvironmentTerminalSummary>> =
         g("G71", GlobalBusiness::listEnvironmentTerminalsFlow, "/environments/terminals/list/changes", EnvironmentTerminal,
-        AgentCliAllowedEnvironmentTerminal, legacy = null,
+        legacy = null,
         errors = arrayOf(INVALID_REQUEST, INVALID_ENVIRONMENT_OR_DIRECTORY))
         .post(BusinessRequests.EnvironmentTerminalList.serializer(), ListSerializer(EnvironmentTerminalSummary.serializer()), S, response = BusinessHttpResponse.Snapshot)
 
@@ -291,32 +287,31 @@ public object GlobalBusinessRoutes {
     public val getSchedulesFlow: BusinessHttpRoute<Unit, Unit, List<ManagedScheduleEntry>> get() = getSchedule
     public val updateSchedule: BusinessHttpRoute<Unit, BusinessRequests.UpdateSchedule, ScheduleRecord> =
         g("G74", GlobalBusiness::updateSchedule, "/schedules/update", BusinessScope.ScheduleRecord,
-        CliOwnScheduleTargetScoped, BusinessAgentCliScope.StoredScheduleTarget,
         errors = arrayOf(SCHEDULE_NOT_FOUND, INVALID_SCHEDULE))
         .post(BusinessRequests.UpdateSchedule.serializer(), ScheduleRecord.serializer(), W)
 
     public val runGlobalWebSearch: BusinessHttpRoute<Unit, BusinessRequests.GlobalWebSearch, SearchResponse> =
         g("G75", GlobalBusiness::runGlobalWebSearch, "/tools/web-search", Global,
-            AuthenticatedOperatorOrCli, legacy = null, errors = arrayOf(PROVIDER_UNAVAILABLE, PROVIDER_FAILED))
+            legacy = null, errors = arrayOf(PROVIDER_UNAVAILABLE, PROVIDER_FAILED))
         .post(BusinessRequests.GlobalWebSearch.serializer(), SearchResponse.serializer(), WP)
     public val generateGlobalImage: BusinessHttpRoute<Unit, BusinessRequests.GenerateImage, GeneratedImagePayload> =
         g("G76", GlobalBusiness::generateGlobalImage, "/tools/generate-image", Global,
-            AuthenticatedOperatorOrCli, legacy = null,
+            legacy = null,
             errors = arrayOf(PROVIDER_UNAVAILABLE, PROVIDER_FAILED, UNSUPPORTED_IMAGE_INPUT))
         .post(BusinessRequests.GenerateImage.serializer(), GeneratedImagePayload.serializer(), WP)
     public val createAcpSessionSchedule: BusinessHttpRoute<BusinessParameters.AcpSession, BusinessRequests.CreateSchedule, ScheduleRecord> =
         g("G77", GlobalBusiness::createAcpSessionSchedule, "/acp/sessions/{acpSessionId}/schedules", AcpSession,
-        AcpCliOwnSessionScoped, BusinessAgentCliScope.PathAcpSession, legacy = null,
+        legacy = null,
         errors = arrayOf(SESSION_NOT_FOUND, INVALID_SCHEDULE))
         .post(acpSessionUrl, BusinessRequests.CreateSchedule.serializer(), ScheduleRecord.serializer(), W)
     public val listAcpSessionSchedules: BusinessHttpRoute<BusinessParameters.AcpSession, Unit, List<ScheduleRecord>> =
         g("G78", GlobalBusiness::listAcpSessionSchedules, "/acp/sessions/{acpSessionId}/schedules", AcpSession,
-        AcpCliOwnSessionScoped, BusinessAgentCliScope.PathAcpSession, legacy = null,
+        legacy = null,
         errors = arrayOf(SESSION_NOT_FOUND))
         .get(acpSessionUrl, ListSerializer(ScheduleRecord.serializer()), Q)
 
     public val awaitEvents: BusinessHttpRoute<Unit, AwaitEventsRequest, AwaitEventsResult> =
-        g("G79", GlobalBusiness::awaitEvents, "/events/await", Global, CliAllowedEventAwait, legacy = null,
+        g("G79", GlobalBusiness::awaitEvents, "/events/await", Global, legacy = null,
         errors = arrayOf(SHELL_NOT_REGISTERED, SESSION_NOT_FOUND, AGENT_NOT_FOUND, ASK_NOT_FOUND))
         .post(noUrl, AwaitEventsRequest.serializer(), AwaitEventsResult.serializer(), S,
             recovery = BusinessRecovery.SingleSnapshot, response = BusinessHttpResponse.Snapshot)
@@ -359,8 +354,7 @@ private fun g(
     function: KFunction<*>,
     path: String,
     scope: BusinessScope,
-    policy: BusinessPolicy = OperatorOnly,
-    cli: BusinessAgentCliScope = BusinessAgentCliScope.None,
+    requiresBearer: Boolean = false,
     legacy: String? = function.name,
     vararg errors: BusinessErrorCode,
-): BusinessOperation = BusinessOperation(BusinessFamily.Global, id, function.name, path, scope, policy, cli, errors.toSet(), legacy)
+): BusinessOperation = BusinessOperation(BusinessFamily.Global, id, function.name, path, scope, errors.toSet(), legacy, requiresBearer)

@@ -8,7 +8,6 @@ import io.github.stream29.kodex.backend.http.BusinessErrorCode.*
 import io.github.stream29.kodex.openai.OpenAiResponseResultException
 import io.github.stream29.kodex.openai.client.OpenAiAuthenticationUnavailable
 import io.github.stream29.kodex.rpc.contract.http.AgentBusinessRoutes as A
-import io.github.stream29.kodex.rpc.contract.http.BusinessCaller
 import io.github.stream29.kodex.rpc.contract.http.BusinessHttpRoute
 import io.github.stream29.kodex.rpc.contract.http.BusinessRecovery
 import io.github.stream29.kodex.rpc.server.AgentAskDisabled
@@ -19,7 +18,6 @@ import io.github.stream29.kodex.rpc.server.AgentProviderFailed
 import io.github.stream29.kodex.rpc.server.AgentProviderUnavailable
 import io.github.stream29.kodex.rpc.server.AgentTurnBusy
 import io.github.stream29.kodex.rpc.server.AgentWorkingDirectoryInvalid
-import io.github.stream29.kodex.rpc.server.RpcAuthorizationDeniedException
 import io.github.stream29.kodex.utils.rpcexception.AgentCompleted
 import io.github.stream29.kodex.utils.rpcexception.AgentNotActive
 import io.github.stream29.kodex.utils.rpcexception.AgentNotFound
@@ -31,7 +29,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
 
-/** Reuse the authorized, non-owning view of the same service graph as the legacy entry.
+/** Reuse the same domain services after HTTP authentication.
  * A12–A14 are deliberately unregistered here; 07 composes its own real-state/preview routes. */
 internal fun CloudBusinessRoutes.registerAgentDomains(
     workspaceService: CloudAgentWorkspaceService? = null,
@@ -39,8 +37,17 @@ internal fun CloudBusinessRoutes.registerAgentDomains(
     agentUnary(A.submit) { p, b -> legacy.agent.submit(p.agentId, b.content, b.expectedInvocationId) }
     agentUnary(A.cancelRunningTurn) { p, _ -> legacy.agent.cancelRunningTurn(p.agentId) }
 
-    agentUnary(A.spawnSubagent) { _, b -> legacy.agent.spawnSubagent(b) }
-    agentUnary(A.completeAgent) { p, b -> legacy.agent.completeAgent(p.agentId, b.expectedInvocationId) }
+    agentUnary(A.spawnSubagent) { _, b ->
+        val host = identity.host
+        val request = if (host?.agentId == b.source.agentId && b.source.invocationId.isBlank()) {
+            b.copy(source = b.source.copy(invocationId = host.invocationId))
+        } else b
+        legacy.agent.spawnSubagent(request)
+    }
+    agentUnary(A.completeAgent) { p, b ->
+        val defaultInvocation = identity.host?.takeIf { it.agentId == p.agentId }?.invocationId
+        legacy.agent.completeAgent(p.agentId, b.expectedInvocationId ?: defaultInvocation)
+    }
     agentUnary(A.keepAgentAlive) { p, _ -> legacy.agent.keepAgentAlive(p.agentId) }
 
     agentUnary(A.getCacheNonce) { p, _ -> legacy.agent.getCacheNonce(p.agentId) }
@@ -87,16 +94,11 @@ private fun <P, B, R> CloudBusinessRoutes.agentUnary(
     handle: suspend CloudBusinessCall.(P, B) -> R,
 ) = unary(spec) { p, b ->
     try {
-        // Admission may suspend after authentication. Recheck the *same* CLI credential and
-        // live host before it can enter a domain operation; never replace it with a new host.
-        if (identity.caller == BusinessCaller.AgentCli && identity.credential?.verify?.invoke() != true) {
-            throw BusinessRejected(UNAUTHENTICATED, BusinessEffect.Unknown)
-        }
         handle(p, b)
     } catch (failure: Exception) {
         val mapped = failure.toAgentBusinessFailure(spec.domainErrors)
         if (mapped === failure && spec.recovery == BusinessRecovery.NeverReplay &&
-            failure !is CancellationException && failure !is RpcAuthorizationDeniedException &&
+            failure !is CancellationException &&
             failure !is PostgresFailure && failure !is BusinessRejected) {
             throw BusinessRejected(INTERNAL, BusinessEffect.Unknown)
         }

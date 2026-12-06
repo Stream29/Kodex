@@ -11,10 +11,9 @@ internal data class BusinessOperation(
     val businessMethod: String,
     val path: String,
     val scope: BusinessScope,
-    val policy: BusinessPolicy,
-    val agentCliScope: BusinessAgentCliScope,
     val errors: Set<BusinessErrorCode>,
     val legacy: String? = businessMethod,
+    val requiresBearer: Boolean = false,
 )
 
 internal val noUrl = BusinessUrl(Unit.serializer())
@@ -71,7 +70,7 @@ internal fun <P, B, R> BusinessOperation.route(
     recovery: BusinessRecovery = budget.recovery,
 ): BusinessHttpRoute<P, B, R> = BusinessHttpRoute(
     family, id, method, path, url, body, result, response, businessMethod, legacy,
-    policy, scope, agentCliScope, budget, wait, recovery, errors,
+    scope, requiresBearer, budget, wait, recovery, errors,
 )
 
 internal fun <P, R> BusinessOperation.get(

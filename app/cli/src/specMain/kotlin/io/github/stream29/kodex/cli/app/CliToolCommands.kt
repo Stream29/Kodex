@@ -462,7 +462,7 @@ public class ScheduleListCommand : ScheduleTargetCommand(
     "list",
     "List active persisted schedules for an Agent or ACP session.",
 ) {
-    public val all: Boolean by option("--all", help = "List the active schedule catalog (requires Operator access).").flag()
+    public val all: Boolean by option("--all", help = "List the active schedule catalog.").flag()
 
     public override fun validate() {
         super.validate()
@@ -571,7 +571,7 @@ public class McpStatusCommand : KodexToolLeafCommand(
 
 public class McpAddCommand : KodexToolLeafCommand(
     "add",
-    "Add a Streamable HTTP or Stdio MCP server to backend settings (requires Operator access).",
+    "Add a Streamable HTTP or Stdio MCP server to backend settings.",
 ) {
     public val serverName: String by argument(
         "server",
@@ -663,7 +663,7 @@ public class McpAddCommand : KodexToolLeafCommand(
 
 public class McpRemoveCommand : KodexToolLeafCommand(
     "remove",
-    "Remove a configured MCP server and any embedded credentials from backend settings (requires Operator access).",
+    "Remove a configured MCP server and any embedded credentials from backend settings.",
 ) {
     public val serverName: String by argument("server", help = "Configured MCP server name.")
 }
@@ -697,14 +697,14 @@ public class McpDisableCommand : McpSetEnabledCommand(
 
 public class McpLoginCommand : KodexToolLeafCommand(
     "login",
-    "Authenticate a configured Streamable HTTP MCP server using OAuth (requires Operator access).",
+    "Authenticate a configured Streamable HTTP MCP server using OAuth.",
 ) {
     public val serverName: String by argument("server", help = "Configured OAuth MCP server name.")
 }
 
 public class McpLogoutCommand : KodexToolLeafCommand(
     "logout",
-    "Clear stored OAuth credentials from a configured MCP server and close its connection (requires Operator access).",
+    "Clear stored OAuth credentials from a configured MCP server and close its connection.",
 ) {
     public val serverName: String by argument("server", help = "Configured MCP server name.")
 }

@@ -34,7 +34,6 @@ import io.ktor.server.application.isHandled
 import io.ktor.server.auth.Authentication
 import io.ktor.server.auth.authentication
 import io.ktor.server.auth.bearer
-import io.ktor.server.auth.session
 import io.ktor.server.plugins.BadRequestException
 import io.ktor.server.plugins.ContentTransformationException
 import io.ktor.server.plugins.PayloadTooLargeException
@@ -79,8 +78,6 @@ internal const val CloudSessionCookieName: String = "kodex_session"
 internal const val MaxJsonBodyBytes: Int = 16_384
 
 internal const val AgentBearerAuth: String = "agent-bearer"
-internal const val FrontendBearerAuth: String = "frontend-bearer"
-internal const val FrontendSessionAuth: String = "frontend-session"
 
 private val AcpCliRegistryKey = AttributeKey<AcpCliCredentialRegistry>("AcpCliCredentialRegistry")
 
@@ -127,7 +124,6 @@ internal data class AuthenticatedPrincipal(
     val role: TokenRole,
     val boundEnvironmentId: EnvironmentId?,
     val viaCookie: Boolean,
-    val allowAgentSql: Boolean,
     val sessionId: String? = null,
     val agentCliCredential: ActiveAgentCliCredential? = null,
     val acpCliCredential: ActiveAcpCliCredential? = null,
@@ -321,85 +317,6 @@ internal fun Application.installCloudSecurityAndAuthPlugins(
             }
         }
 
-        bearer(FrontendBearerAuth) {
-            authHeader { call -> call.singleAuthHeaderOrNull() }
-            skipWhen { call -> call.request.headers[HttpHeaders.Authorization] == null }
-            authenticate { credential ->
-                val rawToken = credential.token.trim()
-                if (rawToken.isEmpty()) {
-                    return@authenticate rejectAuth(HttpStatusCode.Unauthorized, "Invalid or revoked device token.")
-                }
-                if (rawToken.startsWith(AcpCliTokenPrefix)) {
-                    return@authenticate if (acpCliRegistry?.verify(rawToken) == null) {
-                        rejectAuth(HttpStatusCode.Unauthorized, "Invalid or revoked device token.")
-                    } else {
-                        rejectAuth(HttpStatusCode.Forbidden, "Token role ${TokenRole.AcpCli} is not permitted on frontend APIs.")
-                    }
-                }
-                agentCliRegistry.verify(rawToken)?.let { activeCli ->
-                    return@authenticate AuthenticatedPrincipal(
-                        tokenId = activeCli.credentialId,
-                        label = null,
-                        role = TokenRole.AgentCli,
-                        boundEnvironmentId = activeCli.hostKey.environmentId,
-                        viaCookie = false,
-                        allowAgentSql = false,
-                        agentCliCredential = activeCli,
-                    )
-                }
-                val tokenContext = withContext(database.ioDispatcher) { tokenStore.verifyTokenContext(rawToken) }
-                if (tokenContext == null || tokenContext.revoked) {
-                    return@authenticate rejectAuth(HttpStatusCode.Unauthorized, "Invalid or revoked device token.")
-                }
-                if (tokenContext.role != TokenRole.FrontendClient) {
-                    return@authenticate rejectAuth(
-                        HttpStatusCode.Forbidden,
-                        "Token role ${tokenContext.role} is not permitted on frontend APIs.",
-                    )
-                }
-                AuthenticatedPrincipal(
-                    tokenId = tokenContext.tokenId,
-                    label = null,
-                    role = tokenContext.role,
-                    boundEnvironmentId = tokenContext.boundEnvironmentId,
-                    viaCookie = false,
-                    allowAgentSql = true,
-                )
-            }
-        }
-
-        session<CloudSessionCookie>(FrontendSessionAuth) {
-            skipWhen { call -> call.isHandled || call.request.headers[HttpHeaders.Authorization] != null }
-            validate { sessionCookie ->
-                val sessionId = sessionCookie.sessionId.trim()
-                if (sessionId.isEmpty()) return@validate null
-                val originHeaders = request.headers.getAll(HttpHeaders.Origin)
-                if (originHeaders != null && originHeaders.size > 1) {
-                    return@validate rejectAuth(HttpStatusCode.Forbidden, "Cross-origin request rejected.")
-                }
-                val origin = originHeaders?.singleOrNull()
-                val effectiveOrigin = resolveEffectiveOrigin(this, config, trustedProxies)
-                if (origin != null && !originsMatch(origin, effectiveOrigin.origin)) {
-                    return@validate rejectAuth(HttpStatusCode.Forbidden, "Cross-origin request rejected.")
-                }
-                val record = withContext(database.ioDispatcher) { tokenStore.verifyBrowserSession(sessionId) }
-                    ?: return@validate null
-                AuthenticatedPrincipal(
-                    tokenId = record.token?.tokenId,
-                    label = record.token?.label,
-                    role = TokenRole.FrontendClient,
-                    boundEnvironmentId = null,
-                    viaCookie = true,
-                    allowAgentSql = false,
-                    sessionId = sessionId,
-                )
-            }
-            challenge {
-                if (!call.isHandled) {
-                    call.respondNoStore(HttpStatusCode.Unauthorized, CloudErrorResponse("Authentication required."))
-                }
-            }
-        }
     }
 }
 
@@ -518,7 +435,6 @@ internal suspend fun ApplicationCall.resolveOptionalSessionPrincipal(
                 role = TokenRole.AcpCli,
                 boundEnvironmentId = activeCli.hostKey.environmentId,
                 viaCookie = false,
-                allowAgentSql = false,
                 acpCliCredential = activeCli,
                 expiresAt = activeCli.expiresAt,
             )
@@ -530,7 +446,6 @@ internal suspend fun ApplicationCall.resolveOptionalSessionPrincipal(
                 role = TokenRole.AgentCli,
                 boundEnvironmentId = activeCli.hostKey.environmentId,
                 viaCookie = false,
-                allowAgentSql = false,
                 agentCliCredential = activeCli,
                 expiresAt = activeCli.expiresAt,
             )
@@ -543,7 +458,6 @@ internal suspend fun ApplicationCall.resolveOptionalSessionPrincipal(
                 role = it.role,
                 boundEnvironmentId = it.boundEnvironmentId,
                 viaCookie = false,
-                allowAgentSql = it.role == TokenRole.FrontendClient,
                 expiresAt = it.expiresAt,
             )
         }
@@ -559,7 +473,6 @@ internal suspend fun ApplicationCall.resolveOptionalSessionPrincipal(
                 role = TokenRole.FrontendClient,
                 boundEnvironmentId = null,
                 viaCookie = true,
-                allowAgentSql = false,
                 sessionId = sessionCookie,
                 expiresAt = minOf(it.expiresAt, it.token?.expiresAt ?: it.expiresAt),
             )

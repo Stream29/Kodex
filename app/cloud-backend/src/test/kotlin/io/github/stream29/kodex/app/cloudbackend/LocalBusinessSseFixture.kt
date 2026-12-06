@@ -9,7 +9,6 @@ import io.github.stream29.kodex.backend.http.BusinessSseInFlightBytes
 import io.github.stream29.kodex.backend.http.BusinessSseKeepalive
 import io.github.stream29.kodex.rpc.contract.http.AcpBusinessRoutes
 import io.github.stream29.kodex.rpc.contract.http.AgentBusinessRoutes
-import io.github.stream29.kodex.rpc.contract.http.BusinessCaller
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusinessRoutes
 import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
 import io.github.stream29.kodex.rpc.models.OutputPresentation

@@ -141,7 +141,7 @@ public interface GlobalBusiness {
     public suspend fun listAllSchedules(): List<ManagedScheduleEntry>
     /** Emits the initial Operator catalog and subsequent distinct full snapshots. */
     public fun getSchedulesFlow(): Flow<List<ManagedScheduleEntry>>
-    /** Updates the supplied fields without changing the target, which must match any scoped CLI binding. */
+    /** Updates the supplied fields without changing the target. */
     public suspend fun updateSchedule(
         scheduleId: Long,
         trigger: ScheduleTriggerSpec? = null,

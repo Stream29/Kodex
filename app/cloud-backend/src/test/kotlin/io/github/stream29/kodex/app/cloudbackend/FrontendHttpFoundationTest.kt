@@ -137,14 +137,13 @@ val frontendHttpFoundationTest by testSuite(
                 assertError(BusinessErrorCode.UNAUTHENTICATED, f.http(client, statePath))
                 assertEquals(200, f.http(client, "/api/models", bearer = f.cli.plaintextToken).status.value)
                 assertEquals(200, f.http(client, "/api/mcp/servers", bearer = f.cli.plaintextToken).status.value)
-                assertError(BusinessErrorCode.FORBIDDEN, f.http(client, validatePath, HttpMethod.Post, bearer = f.cli.plaintextToken, json = directory))
+                assertEquals(200, f.http(client, validatePath, HttpMethod.Post, bearer = f.cli.plaintextToken, json = directory).status.value)
 
                 val sql = body(BusinessRequests.QuerySql.serializer(), BusinessRequests.QuerySql("SELECT count(*) AS n FROM agents"))
                 assertError(BusinessErrorCode.SQL_REQUIRES_OPERATOR_BEARER,
                     f.http(client, sqlPath, HttpMethod.Post, cookie = browser, origin = f.baseUrl, csrf = true, json = sql))
                 assertError(BusinessErrorCode.SQL_REQUIRES_OPERATOR_BEARER,
                     f.http(client, "/api/agent-sql/schema", cookie = browser, origin = f.baseUrl))
-                assertError(BusinessErrorCode.FORBIDDEN, f.http(client, sqlPath, HttpMethod.Post, bearer = f.cli.plaintextToken, json = sql))
                 assertError(BusinessErrorCode.FORBIDDEN, f.http(client, sqlPath, HttpMethod.Post, bearer = f.environment.plaintextToken, json = sql))
                 // Same Cloud identity used by the authenticated loopback relay upstream. The relay's
                 // actual loopback auth/forwarding is FHP-08, not simulated as trustworthy headers.
@@ -152,7 +151,8 @@ val frontendHttpFoundationTest by testSuite(
                 val upstream = f.http(client, sqlPath, HttpMethod.Post, bearer = f.operator.plaintextToken, json = sql) {
                     header(HttpHeaders.Origin, "http://127.0.0.1:9998")
                 }
-                for (reply in listOf(direct, upstream)) {
+                val process = f.http(client, sqlPath, HttpMethod.Post, bearer = f.cli.plaintextToken, json = sql)
+                for (reply in listOf(direct, upstream, process)) {
                     assertEquals(200, reply.status.value)
                     val json = reply.bodyAsText()
                     val parsed = GlobalBusinessRoutes.queryAgentSql.decodeValue(json.encodeToByteArray())
@@ -165,29 +165,24 @@ val frontendHttpFoundationTest by testSuite(
         }
     }
 
-    test("A01 A02 A12 bind exact Agent and live invocation, never an Operator") {
+    test("Agent CLI authenticates its live host without rewriting explicit targets and invocations") {
         withFrontendHttpFixture { f ->
             HttpClient(CIO).use { client ->
                 val cli = f.cli.plaintextToken
                 val complete = "/api/agents/${FixtureAgent.value}/complete"
                 assertEquals(200, f.http(client, statePath, bearer = cli).status.value)
-                assertError(BusinessErrorCode.FORBIDDEN, f.http(client, "/api/agents/38/state", bearer = cli))
-                assertError(BusinessErrorCode.FORBIDDEN, f.http(client, submitPath, HttpMethod.Post, bearer = cli, json = """{"content":[]}"""))
-                assertError(BusinessErrorCode.FORBIDDEN, f.http(client, complete, HttpMethod.Post, bearer = cli, json = """{"expectedInvocationId":"stale"}"""))
-                assertNull(f.boundInvocation.get())
-                assertEquals(204, f.http(client, complete, HttpMethod.Post, bearer = cli, json = "{}", commandNonce = newNonce()).status.value)
-                assertEquals(f.host.invocationId, f.boundInvocation.get())
-                val source = SessionSpawnSource(FixtureAgent, "")
+                assertError(BusinessErrorCode.AGENT_NOT_FOUND, f.http(client, "/api/agents/38/state", bearer = cli))
+                assertEquals(204, f.http(client, submitPath, HttpMethod.Post, bearer = cli, json = """{"content":[]}""", commandNonce = newNonce()).status.value)
+                assertEquals(204, f.http(client, complete, HttpMethod.Post, bearer = cli, json = """{"expectedInvocationId":"explicit"}""",
+                    commandNonce = newNonce()).status.value)
+                assertEquals("explicit", f.boundInvocation.get())
+                val source = SessionSpawnSource(AgentId(38), "cross-agent")
                 val spawn = SubagentSpawnRequest(source, "fixture message", "child")
                 val spawnPath = "/api/subagents/spawn"
-                for (invalid in listOf(source.copy(invocationId = "other"), source.copy(agentId = AgentId(38)))) {
-                    assertError(BusinessErrorCode.FORBIDDEN, f.http(client, spawnPath, HttpMethod.Post, bearer = cli,
-                        json = body(SubagentSpawnRequest.serializer(), spawn.copy(source = invalid))))
-                }
                 f.boundInvocation.set(null)
                 assertEquals(200, f.http(client, spawnPath, HttpMethod.Post, bearer = cli, json = body(SubagentSpawnRequest.serializer(), spawn),
                     commandNonce = newNonce()).status.value)
-                assertEquals(f.host.invocationId, f.boundInvocation.get())
+                assertEquals(source.invocationId, f.boundInvocation.get())
                 val wrongEnv = f.registry.issue(f.host.copy(environmentId = io.github.stream29.kodex.env.protocol.EnvironmentId("other")))
                 assertError(BusinessErrorCode.UNAUTHENTICATED, f.http(client, "/api/models", bearer = wrongEnv.plaintextToken))
                 f.liveHost.set(f.host.copy(invocationId = "replaced"))
@@ -387,7 +382,7 @@ val frontendHttpFoundationTest by testSuite(
         }
     }
 
-    test("D1 auth and validation precede Redis, including scoped G50 stored ownership") {
+    test("D1 auth and validation precede Redis; CLI can delete any stored schedule") {
         withFrontendHttpFixture { f ->
             HttpClient(CIO).use { client ->
                 val nonce = newNonce()
@@ -397,7 +392,7 @@ val frontendHttpFoundationTest by testSuite(
                 suspend fun submit(token: String? = bearer, n: String? = nonce, payload: String = nonEmptySubmit) =
                     f.http(client, submitPath, HttpMethod.Post, bearer = token, json = payload, commandNonce = n)
                 assertUnconfirmed(BusinessErrorCode.UNAUTHENTICATED, submit(null, null))
-                assertUnconfirmed(BusinessErrorCode.FORBIDDEN, submit(cli))
+                assertUnconfirmed(BusinessErrorCode.FORBIDDEN, submit(f.environment.plaintextToken))
                 assertUnconfirmed(BusinessErrorCode.INVALID_REQUEST, submit(payload = "{}"))
                 assertUnconfirmed(BusinessErrorCode.INVALID_REQUEST, submit(n = null))
                 for (bad in listOf(nonce.uppercase(), "${nonce.substringBefore('.')}.00000000-0000-1000-8000-000000000000",
@@ -414,23 +409,23 @@ val frontendHttpFoundationTest by testSuite(
                 val own = f.schedules.create(FixtureAgent, Clock.System.now() + 60.seconds, null, "fixture", Clock.System.now())
                 suspend fun delete(id: Long, n: String?) = f.http(client, path, HttpMethod.Post, bearer = cli,
                     commandNonce = n, json = body(BusinessRequests.DeleteSchedule.serializer(), BusinessRequests.DeleteSchedule(id)))
-                assertUnconfirmed(BusinessErrorCode.FORBIDDEN, delete(other.scheduleId, nonce))
-                assertUnconfirmed(BusinessErrorCode.FORBIDDEN, delete(Long.MAX_VALUE, null))
+                assertUnconfirmed(BusinessErrorCode.INVALID_REQUEST, delete(Long.MAX_VALUE, null))
                 f.redis.connectStrings().use { redis ->
                     assertEquals(0L, redis.async().exists(commandAdmissionKey(f.admissionNamespace, nonce)).awaitRedisCancellable())
                 }
-                assertEquals("true", delete(own.scheduleId, nonce).bodyAsText())
-                assertEquals(listOf(other.scheduleId), f.schedules.list(AgentId(38)).map { it.scheduleId })
-                assertUnconfirmed(BusinessErrorCode.FORBIDDEN, delete(own.scheduleId, nonce))
+                assertEquals("true", delete(other.scheduleId, nonce).bodyAsText())
+                assertTrue(f.schedules.list(AgentId(38)).isEmpty())
+                assertEquals("true", delete(own.scheduleId, newNonce()).bodyAsText())
+                assertEquals("false", delete(own.scheduleId, newNonce()).bodyAsText())
                 assertUnconfirmed(BusinessErrorCode.COMMAND_ATTEMPT_UNCONFIRMED, submit())
                 assertEquals(0, f.accepted.get())
-                assertEquals(1, f.observations.count { it.stage == BusinessStage.Handler && it.operation == "G50" })
+                assertEquals(3, f.observations.count { it.stage == BusinessStage.Handler && it.operation == "G50" })
                 assertTrue(f.observations.none { nonce in it.toString() })
             }
         }
     }
 
-    test("G72 G73 G74 authorize catalog reads and stored schedule edits") {
+    test("G72 G73 G74 share catalog reads and schedule edits between user Bearers") {
         withFrontendHttpFixture { f ->
             HttpClient(CIO).use { client ->
                 val operator = f.operator.plaintextToken
@@ -442,27 +437,17 @@ val frontendHttpFoundationTest by testSuite(
                 val own = f.schedules.create(FixtureAgent, now + 120.seconds, null, "own", now)
                 val other = f.schedules.create(AgentId(38), now + 60.seconds, null, "other", now)
 
-                assertError(BusinessErrorCode.FORBIDDEN, f.http(client, catalogPath, bearer = cli))
-                assertError(BusinessErrorCode.FORBIDDEN, f.http(client, changesPath, bearer = cli))
-                val catalog = f.http(client, catalogPath, bearer = operator)
+                val catalog = f.http(client, catalogPath, bearer = cli)
                 assertEquals(200, catalog.status.value)
                 val expectedIds = listOf(other.scheduleId, own.scheduleId)
                 assertEquals(expectedIds, GlobalBusinessRoutes.listAllSchedules.decodeValue(catalog.bodyAsText().encodeToByteArray())
                     .map { it.record.scheduleId })
 
-                val deniedNonce = newNonce()
                 suspend fun edit(token: String, update: BusinessRequests.UpdateSchedule, nonce: String = newNonce()) =
                     f.http(client, "$catalogPath/update", HttpMethod.Post, bearer = token, commandNonce = nonce,
                         json = body(BusinessRequests.UpdateSchedule.serializer(), update))
-                assertUnconfirmed(BusinessErrorCode.FORBIDDEN,
-                    edit(cli, BusinessRequests.UpdateSchedule(other.scheduleId, description = "denied"), deniedNonce))
-                assertUnconfirmed(BusinessErrorCode.FORBIDDEN,
-                    edit(cli, BusinessRequests.UpdateSchedule(Long.MAX_VALUE, description = "denied")))
-                f.redis.connectStrings().use { redis ->
-                    assertEquals(0L, redis.async().exists(commandAdmissionKey(f.admissionNamespace, deniedNonce)).awaitRedisCancellable())
-                }
                 assertError(BusinessErrorCode.SCHEDULE_NOT_FOUND,
-                    edit(operator, BusinessRequests.UpdateSchedule(Long.MAX_VALUE, description = "missing")))
+                    edit(cli, BusinessRequests.UpdateSchedule(Long.MAX_VALUE, description = "missing")))
                 assertError(BusinessErrorCode.INVALID_SCHEDULE,
                     edit(operator, BusinessRequests.UpdateSchedule(own.scheduleId)))
                 assertError(BusinessErrorCode.INVALID_SCHEDULE,
@@ -470,17 +455,17 @@ val frontendHttpFoundationTest by testSuite(
                 assertError(BusinessErrorCode.INVALID_SCHEDULE,
                     edit(operator, BusinessRequests.UpdateSchedule(own.scheduleId, trigger = ScheduleTriggerSpec.Cron(" "))))
 
-                client.prepareGet(f.baseUrl + changesPath) { bearerAuth(operator) }.execute { response ->
+                client.prepareGet(f.baseUrl + changesPath) { bearerAuth(cli) }.execute { response ->
                     assertEquals(200, response.status.value)
                     val source = response.bodyAsChannel()
                     val serializer = GlobalBusinessRoutes.getSchedulesFlow.responseSerializer
                     val initial = assertIs<BusinessSseFrame.Value<List<ManagedScheduleEntry>>>(source.nextFrame(BusinessSseEvent.Snapshot, serializer))
                     assertEquals(expectedIds, initial.value.map { it.record.scheduleId })
-                    val ownEdit = edit(cli, BusinessRequests.UpdateSchedule(own.scheduleId, description = "cli edit"), deniedNonce)
-                    assertEquals(200, ownEdit.status.value)
-                    assertEquals("cli edit", GlobalBusinessRoutes.updateSchedule.decodeValue(ownEdit.bodyAsText().encodeToByteArray()).description)
+                    val cliEdit = edit(cli, BusinessRequests.UpdateSchedule(other.scheduleId, description = "cli edit"))
+                    assertEquals(200, cliEdit.status.value)
+                    assertEquals("cli edit", GlobalBusinessRoutes.updateSchedule.decodeValue(cliEdit.bodyAsText().encodeToByteArray()).description)
                     val changed = assertIs<BusinessSseFrame.Value<List<ManagedScheduleEntry>>>(source.nextFrame(BusinessSseEvent.Snapshot, serializer))
-                    assertEquals("cli edit", changed.value.single { it.record.scheduleId == own.scheduleId }.record.description)
+                    assertEquals("cli edit", changed.value.single { it.record.scheduleId == other.scheduleId }.record.description)
                     val otherEdit = edit(operator, BusinessRequests.UpdateSchedule(other.scheduleId, description = "operator edit"))
                     assertEquals(200, otherEdit.status.value)
                     assertEquals("operator edit", GlobalBusinessRoutes.updateSchedule.decodeValue(otherEdit.bodyAsText().encodeToByteArray()).description)

@@ -25,7 +25,6 @@ import io.github.stream29.kodex.env.protocol.AgentConnectWebSocketPath
 import io.github.stream29.kodex.env.protocol.EnvironmentControlJson
 import io.github.stream29.kodex.rpc.server.BackendServices
 import io.github.stream29.kodex.rpc.server.CloudAccessOperations
-import io.github.stream29.kodex.rpc.server.RpcCallerIdentity
 import io.github.stream29.kodex.utils.coroutines.cancelAndJoin
 import io.github.stream29.kodex.utils.coroutines.supervisorChildScope
 import io.github.stream29.kodex.utils.redis.RedisPubSubBus
@@ -284,15 +283,8 @@ public suspend fun <R> withCloudBackendServer(
                 cliAssets = cliAssetService,
             )
 
-            installCloudBusinessRoutes(businessAuthentication::authenticate, businessSubscriptions, commandAdmission, legacy = { call, identity ->
-                val caller = identity.rpcCaller()
-                BusinessLegacyServices(
-                    global = services.authorizedGlobal(
-                        caller,
-                        if (caller is RpcCallerIdentity.Operator || caller is RpcCallerIdentity.AgentCli) cloudAccess(call) else null,
-                    ),
-                    agent = services.authorizedRuntime(caller),
-                )
+            installCloudBusinessRoutes(businessAuthentication::authenticate, businessSubscriptions, commandAdmission, legacy = { call, _ ->
+                BusinessLegacyServices(services.globalWithAccess(cloudAccess(call)), services.runtime)
             }) {
                 registerGlobalDomains(services, acpSessions)
                 registerAgentDomains(CloudAgentWorkspaceService(services, environmentBridge, database))

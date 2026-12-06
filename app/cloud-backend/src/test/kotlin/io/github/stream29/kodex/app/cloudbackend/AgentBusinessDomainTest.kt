@@ -63,7 +63,6 @@ import io.github.stream29.kodex.rpc.client.http.withBearerBusinessHttpClient
 import io.github.stream29.kodex.rpc.contract.http.AgentBusiness
 import io.github.stream29.kodex.rpc.contract.http.AgentBusinessRoutes
 import io.github.stream29.kodex.rpc.contract.http.BusinessHttpMethod
-import io.github.stream29.kodex.rpc.contract.http.BusinessPolicy
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusiness
 import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
 import io.github.stream29.kodex.rpc.models.AgentWorkspaceRejection
@@ -78,6 +77,7 @@ import io.github.stream29.kodex.rpc.models.OAuthAttemptStarted
 import io.github.stream29.kodex.rpc.models.OAuthAttemptState
 import io.github.stream29.kodex.rpc.models.OAuthTarget
 import io.github.stream29.kodex.rpc.models.SessionSpawnSource
+import io.github.stream29.kodex.rpc.models.SubagentSpawnRejection
 import io.github.stream29.kodex.rpc.models.SubagentSpawnRequest
 import io.github.stream29.kodex.rpc.models.SubagentSpawnResult
 import io.github.stream29.kodex.rpc.models.TextKey
@@ -295,9 +295,7 @@ private suspend fun withRealAgentHttp(
                         routing {
                             installCloudBusinessRoutes(
                                 auth::authenticate, subscriptions, CloudCommandAdmission(f.redis, prefix),
-                                legacy = { _, identity -> identity.rpcCaller().let {
-                                    BusinessLegacyServices(services.authorizedGlobal(it), services.authorizedRuntime(it))
-                                } },
+                                legacy = { _, _ -> BusinessLegacyServices(services.global, services.runtime) },
                                 observe = {
                                     logBusinessObservation(it)
                                     observations.add(it)
@@ -349,44 +347,24 @@ private fun finalResponse(text: String): Flow<ResponsesStreamEvent> = flow {
 }
 
 val agentBusinessDomainTest by testSuite(compartment = { TestCompartment.RealTime }) {
-    test("28 canonical registrations deny unauthenticated, EnvironmentAgent and wrong Agent CLI; A12-A14 absent") {
+    test("28 canonical registrations deny unauthenticated and EnvironmentAgent; A12-A14 absent") {
         withRealAgentHttp { f ->
-            val own = f.root()
             val peer = f.root()
-            val cli = f.cli(own)
             val shipped = AgentBusinessRoutes.all.filterNot { it.id in setOf("A12", "A13", "A14") }
             val ops = mutableSetOf<String>()
-            val validBodies = mapOf(
-                "A01" to """{"source":{"agentId":${peer.value},"invocationId":""},"message":"test","name":"test"}""",
-                "A02" to "{}",
-                "A08" to """{"cacheNonce":"0","fromInclusive":0,"toInclusive":0}""",
-                "A09" to """{"cacheNonce":"0","fromInclusive":0,"toInclusive":0}""",
-                "A10" to """{"cacheNonce":"0","fromInclusive":0,"toInclusive":0}""",
-                "A19" to """{"arguments":{"questions":[]}}""",
-                "A20" to """{"commands":{}}""",
-                "A21" to """{"arguments":{"prompt":"test"}}""",
-            )
             HttpClient(CIO).use { client ->
                 for (route in AgentBusinessRoutes.all) {
                     val path = route.pathTemplate.replace("{agentId}", peer.value.toString())
                         .replace("{askId}", "1").replace("{nonce}", "1").replace("{textKey}", "AAAAAAAAAAAAAAAAAAAAAA")
-                    suspend fun status(bearer: String?, body: String? = null) = client.request(f.url + path) {
+                    suspend fun status(bearer: String?) = client.request(f.url + path) {
                         method = if (route.method == BusinessHttpMethod.GET) HttpMethod.Get else HttpMethod.Post
                         bearer?.let { bearerAuth(it) }
-                        body?.let {
-                            header(HttpHeaders.ContentType, ContentType.Application.Json)
-                            setBody(it)
-                        }
                     }.status
                     if (route !in shipped) {
                         assertEquals(HttpStatusCode.NotFound, status(f.operator), route.id)
                     } else {
                         assertEquals(HttpStatusCode.Unauthorized, status(null), route.id)
                         assertEquals(HttpStatusCode.Forbidden, status(f.fixture.environment.plaintextToken), route.id)
-                        val cliBody = if (route.policy == BusinessPolicy.AgentCliOwnAgentScoped && route.requestSerializer != null) {
-                            validBodies.getValue(route.id)
-                        } else null
-                        assertEquals(HttpStatusCode.Forbidden, status(cli, cliBody), "${route.id}: wrong agent / operator-only")
                         ops += route.id
                     }
                 }
@@ -539,7 +517,7 @@ val agentBusinessDomainTest by testSuite(compartment = { TestCompartment.RealTim
         }
     }
 
-    test("history nonce and window, settings false, AskId rejection, inactive owner and scoped CLI") {
+    test("history nonce and window, settings false, AskId rejection, inactive owner and cross-agent CLI") {
         withRealAgentHttp { f ->
             val id = f.root()
             val other = f.root(askMode = RequestUserInputMode.NoQuestion)
@@ -581,8 +559,7 @@ val agentBusinessDomainTest by testSuite(compartment = { TestCompartment.RealTim
                 }
                 f.business(cli) { own ->
                     assertEquals(a.getCacheNonce(id), own.getCacheNonce(id))
-                    rejected(FORBIDDEN) { own.getCacheNonce(other) }
-                    unconfirmed { own.submit(id, listOf(ContentItem.InputText("not operator"))) }
+                    assertEquals(a.getCacheNonce(other), own.getCacheNonce(other))
                     val entry = own.createAskUser(id, questions)
                     assertEquals(entry.askId, assertIs<Notification.AskUserCreated>(askCreated.await()).entry.askId)
                     a.submitAskUserAnswer(id, entry.askId, answer)
@@ -710,8 +687,10 @@ val agentBusinessDomainTest by testSuite(compartment = { TestCompartment.RealTim
             val parent = f.root()
             val request = SubagentSpawnRequest(SessionSpawnSource(parent, ""), "delegate", "child")
             val child = f.business(f.cli(parent)) { a ->
-                unconfirmed { a.spawnSubagent(request.copy(source = request.source.copy(invocationId = "forged"))) }
-                assertTrue(f.observations.any { it.operation == "A01" && it.code == FORBIDDEN })
+                assertEquals(
+                    SubagentSpawnResult.Rejected(SubagentSpawnRejection.InvalidSource),
+                    a.spawnSubagent(request.copy(source = request.source.copy(invocationId = "stale"))),
+                )
                 assertIs<SubagentSpawnResult.Created>(a.spawnSubagent(request)).agentId
             }
             f.business { op ->
@@ -725,8 +704,7 @@ val agentBusinessDomainTest by testSuite(compartment = { TestCompartment.RealTim
                         control.events.any { it is StableSubagentCompletedEvent }) error("isolated notice failure")
                 }
                 f.business(f.cli(child)) { own ->
-                    unconfirmed { own.completeAgent(child, "forged") }
-                    assertTrue(f.observations.any { it.operation == "A02" && it.code == FORBIDDEN })
+                    rejected(AGENT_NOT_ACTIVE, BusinessEffect.NotApplied) { own.completeAgent(child, "stale") }
                     rejected(SUBAGENT_NOTICE_FAILED, BusinessEffect.Partial) { own.completeAgent(child) }
                 }
                 assertTrue(assertNotNull(f.repo.getAgentRecord(child)).completed)
@@ -824,7 +802,9 @@ val agentBusinessDomainTest by testSuite(compartment = { TestCompartment.RealTim
                 rejected(UNSUPPORTED_IMAGE_INPUT, BusinessEffect.NotApplied) {
                     a.generateImage(id, ImageGenToolArguments(prompt = "isolated", referencedImagePaths = listOf("/never-read")))
                 }
-                unconfirmed { a.runWebSearch(AgentId(Int.MAX_VALUE), SearchCommands()) }
+                rejected(AGENT_NOT_FOUND, BusinessEffect.NotApplied) {
+                    a.runWebSearch(AgentId(Int.MAX_VALUE), SearchCommands())
+                }
             }
         }
     }
@@ -917,20 +897,21 @@ val agentBusinessDomainTest by testSuite(compartment = { TestCompartment.RealTim
         }
     }
 
-    test("A35/A36 workspace HTTP endpoints reject NotDirectory, block AgentCli, and recover from dropped ACK without replay") {
+    test("A35/A36 Agent CLI can inspect workspace; invalid directories and dropped ACK preserve semantics") {
         withRealAgentHttp { f ->
             val id = f.root()
             val validDir = Files.createDirectory(f.fixture.root.resolve("ws-target")).toRealPath().toString()
             val missingDir = f.fixture.root.resolve("ws-missing").toString()
             f.business(f.cli(id)) { cli ->
-                rejected(FORBIDDEN) { cli.getWorkspace(id) }
-                unconfirmed {
+                val before = cli.getWorkspace(id)
+                assertEquals(
+                    AgentWorkspaceUpdateResult.Rejected(AgentWorkspaceRejection.NotDirectory),
                     cli.compareAndSetWorkspace(
                         id,
-                        AgentWorkspaceSnapshot(testEnvironment.value, f.fixture.root.toString()),
-                        AgentWorkspaceSnapshot(testEnvironment.value, validDir),
-                    )
-                }
+                        before,
+                        AgentWorkspaceSnapshot(testEnvironment.value, missingDir),
+                    ),
+                )
             }
             f.business { a ->
                 val initial = a.getWorkspace(id)
@@ -942,7 +923,7 @@ val agentBusinessDomainTest by testSuite(compartment = { TestCompartment.RealTim
                 )
                 assertEquals(AgentWorkspaceUpdateResult.Rejected(AgentWorkspaceRejection.NotDirectory), badResult)
                 assertEquals(initial, a.getWorkspace(id))
-                assertEquals(1, f.observations.count { it.operation == "A36" && it.stage == BusinessStage.Handler && it.outcome == BusinessOutcome.Ok })
+                assertEquals(2, f.observations.count { it.operation == "A36" && it.stage == BusinessStage.Handler && it.outcome == BusinessOutcome.Ok })
 
                 f.dropReply.set("/api/agents/${id.value}/workspace/compare-and-set")
                 unconfirmed {
@@ -954,7 +935,7 @@ val agentBusinessDomainTest by testSuite(compartment = { TestCompartment.RealTim
                 }
                 assertNull(f.dropReply.get(), "dropped ACK fault must be consumed")
                 assertEquals(AgentWorkspaceSnapshot(testEnvironment.value, validDir), a.getWorkspace(id))
-                assertEquals(2, f.observations.count { it.operation == "A36" && it.stage == BusinessStage.Handler && it.outcome == BusinessOutcome.Ok })
+                assertEquals(3, f.observations.count { it.operation == "A36" && it.stage == BusinessStage.Handler && it.outcome == BusinessOutcome.Ok })
             }
         }
     }

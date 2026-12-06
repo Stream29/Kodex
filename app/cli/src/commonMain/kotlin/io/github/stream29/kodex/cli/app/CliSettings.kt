@@ -44,7 +44,7 @@ internal suspend fun readSettings(rpc: GlobalBusiness, writeStderr: (String) -> 
     } catch (failure: Throwable) {
         if (failure is CancellationException || failure is Error) throw failure
         currentCoroutineContext().ensureActive()
-        writeStderr("Could not read backend settings. Check the backend connection and use an Operator credential.")
+        writeStderr("Could not read backend settings. Check the backend connection and credentials.")
         null
     }
 
@@ -63,7 +63,7 @@ internal suspend fun commitBackendSettingsUpdate(
         // RPC errors can contain configuration values, and a transport failure does not imply no write.
         writeStderr(
             "The backend did not confirm the settings update. Check that the settings pass backend validation " +
-                "and that you have Operator access. Use 'kodex settings get' to verify the current settings before retrying.",
+                "and that your credentials are valid. Use 'kodex settings get' to verify the current settings before retrying.",
         )
         return false
     }

@@ -485,31 +485,18 @@ public class BackendServices internal constructor(
     /** Closes all open Sessions (draining accepted operations) before network teardown. */
     public suspend fun shutdownSessions(): Unit = persistence.shutdownSessions()
 
-    public fun register(server: RpcServer): Unit =
-        register(server, RpcCallerIdentity.Operator(allowAgentSql = false))
-
-    /** [allowAgentSql] must reflect server-side connection admission, not a client claim. */
-    public fun register(server: RpcServer, allowAgentSql: Boolean): Unit =
-        register(server, RpcCallerIdentity.Operator(allowAgentSql = allowAgentSql))
-
-    /**
-     * Registers authorization-wrapped [GlobalRpc] and [AgentRuntimeRpc] enforcing the explicit
-     * default-deny policy for [caller].
-     */
-    public fun register(server: RpcServer, caller: RpcCallerIdentity, cloudAccess: CloudAccessOperations? = null) {
-        val authorizedGlobal = authorizedGlobal(caller, cloudAccess)
-        val authorizedRuntime = authorizedRuntime(caller)
-        server.registerService(GlobalRpc::class) { authorizedGlobal }
-        server.registerService(AgentRuntimeRpc::class) { authorizedRuntime }
+    public fun register(server: RpcServer) {
+        // This in-memory RPC registration does not authenticate a Bearer credential.
+        val localGlobal = object : GlobalRpc by global {
+            override suspend fun queryAgentSql(sql: String): Nothing = throw BackendLocalCredentialRequired()
+            override suspend fun getAgentSqlSchema(): Nothing = throw BackendLocalCredentialRequired()
+        }
+        server.registerService(GlobalRpc::class) { localGlobal }
+        server.registerService(AgentRuntimeRpc::class) { runtime }
     }
 
-    /** Non-owning authorization adapter, shared by explicit HTTP handlers and the old RPC registration. */
-    public fun authorizedGlobal(caller: RpcCallerIdentity, cloudAccess: CloudAccessOperations? = null): GlobalRpc =
-        AuthorizedGlobalRpc(global, caller, schedules, cloudAccess)
-
-    /** Non-owning authorization adapter; callers must already authenticate the supplied identity. */
-    public fun authorizedRuntime(caller: RpcCallerIdentity): AgentRuntimeRpc =
-        AuthorizedAgentRuntimeRpc(runtime, caller)
+    /** Supplies cloud-only operations to the authenticated HTTP entry point. */
+    public fun globalWithAccess(access: CloudAccessOperations): GlobalRpc = CloudGlobalRpc(global, access)
 }
 
 /** Projects [IndexedAgentStopEvent]s emitted by a Session repository into RPC [Notification]s. */

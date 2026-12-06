@@ -12,7 +12,6 @@ import io.github.stream29.kodex.env.protocol.EnvironmentOperationResult
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.env.protocol.RemoteCallState
 import io.github.stream29.kodex.env.protocol.normalizeOptionalEnvironmentDisplayName
-import io.github.stream29.kodex.rpc.contract.http.BusinessCaller
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusinessRoutes as G
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalOutputResult
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalStatus
@@ -36,14 +35,7 @@ internal fun CloudBusinessRoutes.registerEnvironmentTerminalDomains(
     hub: EnvironmentConnectionHub,
     terminalStore: EnvironmentTerminalStore,
 ) {
-    suspend fun CloudBusinessCall.verifyAgentCliLive() {
-        if (identity.caller == BusinessCaller.AgentCli && identity.credential?.verify?.invoke() != true) {
-            rejectBusiness(UNAUTHENTICATED)
-        }
-    }
-
     unary(G.spawnEnvironmentTerminal) { _, body ->
-        verifyAgentCliLive()
         if (body.command.isBlank() || body.yieldTimeMs < 0L || (body.ttlSeconds != null && body.ttlSeconds!! <= 0L)) {
             rejectBusiness(INVALID_REQUEST)
         }
@@ -93,24 +85,20 @@ internal fun CloudBusinessRoutes.registerEnvironmentTerminalDomains(
     }
 
     unary(G.listEnvironmentTerminals) { _, body ->
-        verifyAgentCliLive()
         val envId = body.environmentName?.let { resolveEnvironmentDescriptor(hub, it, identity, requireOnline = false).environmentId }
         terminalStore.list(envId, body.agentId)
     }
 
     stream(G.listEnvironmentTerminalsFlow) { _, body ->
-        verifyAgentCliLive()
         val envId = body.environmentName?.let { resolveEnvironmentDescriptor(hub, it, identity, requireOnline = false).environmentId }
         terminalStore.observeList(envId, body.agentId)
     }
 
     unary(G.getEnvironmentTerminalDetails) { p, _ ->
-        verifyAgentCliLive()
         terminalStore.get(p.ref) ?: rejectBusiness(SHELL_NOT_REGISTERED)
     }
 
     unary(G.readEnvironmentTerminalOutput) { p, body ->
-        verifyAgentCliLive()
         when (val res = terminalStore.readOutput(p.ref, body.offset, body.limit)) {
             ReadTerminalResult.NotFound -> rejectBusiness(SHELL_NOT_REGISTERED)
             ReadTerminalResult.NotRetained -> rejectBusiness(OUTPUT_NOT_RETAINED)
@@ -120,7 +108,6 @@ internal fun CloudBusinessRoutes.registerEnvironmentTerminalDomains(
     }
 
     stream(G.followEnvironmentTerminalOutput) { p, _ ->
-        verifyAgentCliLive()
         when (terminalStore.readOutput(p.ref, p.offset, 0u)) {
             ReadTerminalResult.NotFound -> rejectBusiness(SHELL_NOT_REGISTERED)
             ReadTerminalResult.NotRetained -> rejectBusiness(OUTPUT_NOT_RETAINED)
@@ -131,7 +118,6 @@ internal fun CloudBusinessRoutes.registerEnvironmentTerminalDomains(
     }
 
     unary(G.writeEnvironmentTerminal) { p, body ->
-        verifyAgentCliLive()
         if (body.yieldTimeMs < 0L) rejectBusiness(INVALID_REQUEST)
         val summary = terminalStore.get(p.ref) ?: rejectBusiness(SHELL_NOT_REGISTERED)
         if (summary.status != EnvironmentTerminalStatus.Running) rejectBusiness(SHELL_STDIN_CLOSED)
@@ -166,7 +152,6 @@ internal fun CloudBusinessRoutes.registerEnvironmentTerminalDomains(
     }
 
     unary(G.killEnvironmentTerminal) { p, _ ->
-        verifyAgentCliLive()
         val summary = terminalStore.get(p.ref) ?: rejectBusiness(SHELL_NOT_REGISTERED)
         if (summary.status != EnvironmentTerminalStatus.Running) return@unary
         val envId = EnvironmentId(summary.environmentId)

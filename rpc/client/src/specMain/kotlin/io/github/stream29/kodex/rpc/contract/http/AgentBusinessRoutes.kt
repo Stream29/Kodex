@@ -8,7 +8,6 @@ import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.BusinessErrorCode.*
 import io.github.stream29.kodex.openai.SearchResponse
 import io.github.stream29.kodex.rpc.contract.http.BusinessBudget.*
-import io.github.stream29.kodex.rpc.contract.http.BusinessPolicy.*
 import io.github.stream29.kodex.rpc.contract.http.BusinessScope.*
 import io.github.stream29.kodex.rpc.models.*
 import kotlinx.serialization.builtins.ListSerializer
@@ -23,12 +22,11 @@ private val pendingSteer = ListSerializer(AgentCommit.Steerable.serializer())
 /** Runtime HTTP registrations. Active output is text only, separate from state and history. */
 public object AgentBusinessRoutes {
     public val spawnSubagent: BusinessHttpRoute<Unit, SubagentSpawnRequest, SubagentSpawnResult> =
-        a("A01", AgentBusiness::spawnSubagent, "/subagents/spawn", SpawnSource,
-        cli = BusinessAgentCliScope.SpawnSourceAndInvocation)
+        a("A01", AgentBusiness::spawnSubagent, "/subagents/spawn", SpawnSource)
         .post(SubagentSpawnRequest.serializer(), SubagentSpawnResult.serializer(), W)
     public val completeAgent: BusinessHttpRoute<BusinessParameters.Agent, BusinessRequests.CompleteAgent, Unit> =
         a("A02", AgentBusiness::completeAgent, "/agents/{agentId}/complete", AgentInvocation,
-        cli = BusinessAgentCliScope.PathAgentAndInvocation, errors = arrayOf(*active, SUBAGENT_NOTICE_FAILED))
+        errors = arrayOf(*active, SUBAGENT_NOTICE_FAILED))
         .command(agentUrl, BusinessRequests.CompleteAgent.serializer(), W)
     public val keepAgentAlive: BusinessHttpRoute<BusinessParameters.Agent, Unit, Unit> =
         a("A03", AgentBusiness::keepAgentAlive, "/agents/{agentId}/keep-alive", PersistentAgent,
@@ -56,7 +54,7 @@ public object AgentBusinessRoutes {
         errors = history).post(agentUrl, BusinessRequests.HistoryPage.serializer(), ListSerializer(IndexedAgentCommit.serializer()), QX)
     public val compareAndSetSettings: BusinessHttpRoute<BusinessParameters.Agent, BusinessRequests.CompareAndSet<KodexAgentSettings>, Boolean> =
         a("A11", AgentBusiness::compareAndSetSettings,
-        "/agents/{agentId}/settings/compare-and-set", ActiveAgent, OperatorOnly,
+        "/agents/{agentId}/settings/compare-and-set", ActiveAgent,
         errors = arrayOf(*active, INVALID_ENVIRONMENT_OR_DIRECTORY, INVALID_SETTINGS))
         .post(agentUrl, BusinessRequests.CompareAndSet.serializer(KodexAgentSettings.serializer()), Boolean.serializer(), WX)
     public val getState: BusinessHttpRoute<BusinessParameters.Agent, Unit, AgentStateSnapshot> =
@@ -71,11 +69,11 @@ public object AgentBusinessRoutes {
         errors = arrayOf(*active, OUTPUT_NOT_CURRENT, OUTPUT_NOT_RETAINED, OFFSET_OUT_OF_RANGE, OFFSET_NOT_UTF8_BOUNDARY))
         .get(outputUrl, String.serializer(), T, BusinessHttpResponse.Text)
     public val submit: BusinessHttpRoute<BusinessParameters.Agent, BusinessRequests.Submit, Unit> =
-        a("A15", AgentBusiness::submit, "/agents/{agentId}/messages", AgentInvocation, OperatorOnly,
+        a("A15", AgentBusiness::submit, "/agents/{agentId}/messages", AgentInvocation,
         errors = arrayOf(*active, AGENT_COMPLETED)).command(agentUrl, BusinessRequests.Submit.serializer(), WX)
     public val submitAskUserAnswer: BusinessHttpRoute<BusinessParameters.Ask, BusinessRequests.SubmitAnswer, Unit> =
         a("A16", AgentBusiness::submitAskUserAnswer, "/agents/{agentId}/asks/{askId}/answer",
-        Ask, OperatorOnly, errors = arrayOf(AGENT_NOT_FOUND, ASK_NOT_FOUND, ASK_ALREADY_ANSWERED))
+        Ask, errors = arrayOf(AGENT_NOT_FOUND, ASK_NOT_FOUND, ASK_ALREADY_ANSWERED))
         .command(askUrl, BusinessRequests.SubmitAnswer.serializer(), WX)
     public val getPendingSteer: BusinessHttpRoute<BusinessParameters.Agent, Unit, List<AgentCommit.Steerable>> =
         a("A17", AgentBusiness::getPendingSteer, "/agents/{agentId}/pending-steer", PersistentAgent,
@@ -94,20 +92,20 @@ public object AgentBusinessRoutes {
         errors = arrayOf(*provider, UNSUPPORTED_IMAGE_INPUT))
         .post(agentUrl, BusinessRequests.GenerateImage.serializer(), GeneratedImagePayload.serializer(), WP)
     public val resume: BusinessHttpRoute<BusinessParameters.Agent, Unit, Unit> =
-        a("A22", AgentBusiness::resume, "/agents/{agentId}/turn/resume", CurrentTurn, OperatorOnly,
+        a("A22", AgentBusiness::resume, "/agents/{agentId}/turn/resume", CurrentTurn,
         errors = arrayOf(*active, TURN_BUSY, AGENT_COMPLETED, AGENT_RUN_FAILURE_REPORTED)).command(agentUrl, WL)
     public val requestResume: BusinessHttpRoute<BusinessParameters.Agent, Unit, Boolean> =
         a("A23", AgentBusiness::requestResume, "/agents/{agentId}/turn/request-resume", CurrentTurn,
-        OperatorOnly, errors = arrayOf(AGENT_NOT_FOUND, AGENT_COMPLETED)).post(agentUrl, Boolean.serializer(), W)
+        errors = arrayOf(AGENT_NOT_FOUND, AGENT_COMPLETED)).post(agentUrl, Boolean.serializer(), W)
     public val forcedCompact: BusinessHttpRoute<BusinessParameters.Agent, Unit, Int> =
         a("A24", AgentBusiness::forcedCompact, "/agents/{agentId}/turn/compact", CurrentTurn,
-        OperatorOnly, errors = arrayOf(AGENT_NOT_FOUND, TURN_BUSY)).post(agentUrl, Int.serializer(), WL)
+        errors = arrayOf(AGENT_NOT_FOUND, TURN_BUSY)).post(agentUrl, Int.serializer(), WL)
     public val clearPending: BusinessHttpRoute<BusinessParameters.Agent, Unit, Int> =
         a("A25", AgentBusiness::clearPending, "/agents/{agentId}/pending-tools/clear", PersistentAgent,
-        OperatorOnly, errors = arrayOf(AGENT_NOT_FOUND, TURN_BUSY)).post(agentUrl, Int.serializer(), WL)
+        errors = arrayOf(AGENT_NOT_FOUND, TURN_BUSY)).post(agentUrl, Int.serializer(), WL)
     public val revertHistory: BusinessHttpRoute<BusinessParameters.Agent, BusinessRequests.HistoryBoundary, Unit> =
         a("A26", AgentBusiness::revertHistory, "/agents/{agentId}/history/revert", HistoryWindow,
-        OperatorOnly, errors = arrayOf(AGENT_NOT_FOUND, TURN_BUSY, CACHE_NONCE_MISMATCH, INVALID_HISTORY_BOUNDARY))
+        errors = arrayOf(AGENT_NOT_FOUND, TURN_BUSY, CACHE_NONCE_MISMATCH, INVALID_HISTORY_BOUNDARY))
         .command(agentUrl, BusinessRequests.HistoryBoundary.serializer(), W)
     public val getRunningTurn: BusinessHttpRoute<BusinessParameters.Agent, Unit, Boolean> =
         a("A32", AgentBusiness::getRunningTurn, "/agents/{agentId}/turn/running", CurrentTurn,
@@ -117,14 +115,14 @@ public object AgentBusinessRoutes {
         CurrentTurn, errors = active).watch(agentUrl, Boolean.serializer())
     public val cancelRunningTurn: BusinessHttpRoute<BusinessParameters.Agent, Unit, Unit> =
         a("A34", AgentBusiness::cancelRunningTurn, "/agents/{agentId}/turn/stop", CurrentTurn,
-        OperatorOnly, errors = arrayOf(AGENT_NOT_FOUND)).command(agentUrl, W)
+        errors = arrayOf(AGENT_NOT_FOUND)).command(agentUrl, W)
     public val getWorkspace: BusinessHttpRoute<BusinessParameters.Agent, Unit, AgentWorkspaceSnapshot> =
         a("A35", AgentBusiness::getWorkspace, "/agents/{agentId}/workspace", PersistentAgent,
-        OperatorOnly, legacy = null, errors = arrayOf(AGENT_NOT_FOUND))
+        legacy = null, errors = arrayOf(AGENT_NOT_FOUND))
         .get(agentUrl, AgentWorkspaceSnapshot.serializer(), Q)
     public val compareAndSetWorkspace: BusinessHttpRoute<BusinessParameters.Agent, BusinessRequests.CompareAndSet<AgentWorkspaceSnapshot>, AgentWorkspaceUpdateResult> =
         a("A36", AgentBusiness::compareAndSetWorkspace, "/agents/{agentId}/workspace/compare-and-set", ActiveAgent,
-        OperatorOnly, legacy = null, errors = active)
+        legacy = null, errors = active)
         .post(agentUrl, BusinessRequests.CompareAndSet.serializer(AgentWorkspaceSnapshot.serializer()), AgentWorkspaceUpdateResult.serializer(), W)
 
     public val all: List<BusinessHttpRoute<*, *, *>> = listOf(
@@ -141,8 +139,6 @@ private fun a(
     function: KFunction<*>,
     path: String,
     scope: BusinessScope,
-    policy: BusinessPolicy = AgentCliOwnAgentScoped,
-    cli: BusinessAgentCliScope = if (policy == AgentCliOwnAgentScoped) BusinessAgentCliScope.PathAgent else BusinessAgentCliScope.None,
     legacy: String? = function.name,
     vararg errors: BusinessErrorCode,
-): BusinessOperation = BusinessOperation(BusinessFamily.Agent, id, function.name, path, scope, policy, cli, errors.toSet(), legacy)
+): BusinessOperation = BusinessOperation(BusinessFamily.Agent, id, function.name, path, scope, errors.toSet(), legacy)

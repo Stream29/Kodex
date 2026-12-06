@@ -6,8 +6,6 @@ import io.github.stream29.kodex.backend.BackendBusinessProtocol
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.env.protocol.TokenRole
 import io.github.stream29.kodex.env.protocol.EnvironmentId
-import io.github.stream29.kodex.rpc.contract.http.BusinessCaller
-import io.github.stream29.kodex.rpc.server.RpcCallerIdentity
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpMethod
 import io.ktor.server.request.httpMethod
@@ -16,6 +14,8 @@ import kotlinx.coroutines.withContext
 import kotlin.time.Instant
 
 internal const val BusinessCsrfHeader = "X-Kodex-Protocol"
+
+internal enum class BusinessCaller { OperatorBearer, OperatorCookie, AgentCli, AcpCli, EnvironmentAgent, Unauthenticated }
 
 /** A Cloud upstream request is never classified by a desktop page's loopback cookie. */
 internal class CloudBusinessAuthentication(
@@ -139,16 +139,12 @@ internal class CloudBusinessIdentity(
     val acpSessionId: AcpSessionId? get() = acpHost?.sessionId
     val boundEnvironmentId: EnvironmentId? get() = host?.environmentId ?: acpHost?.environmentId
 
-    fun rpcCaller(): RpcCallerIdentity = when (caller) {
-        BusinessCaller.OperatorBearer -> RpcCallerIdentity.Operator(allowAgentSql = true)
-        BusinessCaller.OperatorCookie -> RpcCallerIdentity.Operator(allowAgentSql = false)
-        BusinessCaller.AgentCli -> requireNotNull(host).let {
-            RpcCallerIdentity.AgentCli(it.agentId, it.invocationId, it.environmentId.value)
+    suspend fun recheckProcessCredential() {
+        if ((caller == BusinessCaller.AgentCli || caller == BusinessCaller.AcpCli) &&
+            credential?.verify?.invoke() != true
+        ) {
+            rejectBusiness(BusinessErrorCode.UNAUTHENTICATED)
         }
-        BusinessCaller.AcpCli -> requireNotNull(acpHost).let {
-            RpcCallerIdentity.AcpCli(it.sessionId, it.environmentId.value)
-        }
-        else -> error("No frontend service identity")
     }
 }
 

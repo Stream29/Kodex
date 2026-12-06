@@ -92,11 +92,11 @@ internal fun CloudBusinessRoutes.registerGlobalDomains(services: BackendServices
     unary(G.getAgentSqlSchema) { _, _ -> legacy.global.getAgentSqlSchema() }
     unary(G.createSchedule) { p, b -> globalOutcome { legacy.global.createSchedule(p.agentId, b.trigger, b.description) } }
     unary(G.listSchedules) { p, _ -> legacy.global.listSchedules(p.agentId) }
-    deleteSchedule(services::getSchedule, services.global::deleteSchedule)
+    unary(G.deleteSchedule) { _, b -> legacy.global.deleteSchedule(b.scheduleId) }
     unary(G.listAllSchedules) { _, _ -> legacy.global.listAllSchedules() }
     stream(G.getSchedulesFlow) { _, _ -> legacy.global.getSchedulesFlow() }
-    updateSchedule(services::getSchedule) { scheduleId, trigger, description ->
-        globalOutcome { services.global.updateSchedule(scheduleId, trigger, description) }
+    unary(G.updateSchedule) { _, b ->
+        globalOutcome { legacy.global.updateSchedule(b.scheduleId, b.trigger, b.description) }
     }
     if (acpSessions != null) {
         unary(G.createAcpSessionSchedule) { p, b ->

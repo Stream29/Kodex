@@ -586,7 +586,7 @@ val activeTextDomainTest by testSuite(
         }
     }
 
-    test("TEXT-03b slow reader isolated from short requests and AgentCli own-agent scope") {
+    test("TEXT-03b slow reader isolated from short requests, including cross-agent CLI reads") {
         val holdStream = CompletableDeferred<Unit>()
         withRealActiveTextHttp(
             createClient = {
@@ -637,11 +637,9 @@ val activeTextDomainTest by testSuite(
                         }
                         assertIs<DirectoryListResult.Directories>(dirResult)
 
-                        // AgentCli own-agent scope succeeds on id and is FORBIDDEN on other!
-                        f.business(cliToken) { own ->
-                            assertEquals(snap, own.getState(id))
-                            val forbidden = assertFailsWith<BusinessCallException> { own.getState(other) }
-                            assertEquals(BusinessErrorCode.FORBIDDEN, assertIs<BusinessCallFailure.Reported>(forbidden.failure).error.code)
+                        f.business(cliToken) { cli ->
+                            assertEquals(snap, cli.getState(id))
+                            assertEquals(a.getState(other), cli.getState(other))
                         }
                     }
                 }
@@ -893,10 +891,8 @@ private suspend fun withRealActiveTextHttp(
                                     auth::authenticate,
                                     subscriptions,
                                     CloudCommandAdmission(f.redis, prefix),
-                                    legacy = { _, identity ->
-                                        identity.rpcCaller().let {
-                                            BusinessLegacyServices(services.authorizedGlobal(it), services.authorizedRuntime(it))
-                                        }
+                                    legacy = { _, _ ->
+                                        BusinessLegacyServices(services.global, services.runtime)
                                     },
                                 ) {
                                     registerAgentDomains()

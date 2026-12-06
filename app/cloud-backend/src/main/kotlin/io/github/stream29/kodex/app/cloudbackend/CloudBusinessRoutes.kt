@@ -1,10 +1,6 @@
 package io.github.stream29.kodex.app.cloudbackend
 
 import io.github.oshai.kotlinlogging.KotlinLogging
-import io.github.stream29.kodex.agentschedule.contract.ScheduleRecord
-import io.github.stream29.kodex.agentschedule.contract.ScheduleTarget
-import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
-import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.postgres.PostgresFailure
 import io.github.stream29.kodex.backend.http.BusinessCacheControl
 import io.github.stream29.kodex.backend.http.BusinessCommandNonceHeader
@@ -18,23 +14,15 @@ import io.github.stream29.kodex.backend.http.BusinessSseWriteTimeout
 import io.github.stream29.kodex.backend.http.BusinessUtf8
 import io.github.stream29.kodex.rpc.contract.AgentRuntimeRpc
 import io.github.stream29.kodex.rpc.contract.GlobalRpc
-import io.github.stream29.kodex.rpc.contract.http.BusinessAgentCliScope
-import io.github.stream29.kodex.rpc.contract.http.BusinessAuthorization
-import io.github.stream29.kodex.rpc.contract.http.BusinessCaller
 import io.github.stream29.kodex.rpc.contract.http.BusinessFrontendErrorMaxTextBytes
 import io.github.stream29.kodex.rpc.contract.http.BusinessHttpMethod
 import io.github.stream29.kodex.rpc.contract.http.BusinessHttpResponse
 import io.github.stream29.kodex.rpc.contract.http.BusinessHttpRoute
-import io.github.stream29.kodex.rpc.contract.http.BusinessParameters
 import io.github.stream29.kodex.rpc.contract.http.BusinessRecovery
 import io.github.stream29.kodex.rpc.contract.http.BusinessRequests
 import io.github.stream29.kodex.rpc.contract.http.BusinessRoutes
-import io.github.stream29.kodex.rpc.contract.http.GlobalBusinessRoutes
-import io.github.stream29.kodex.rpc.contract.http.authorizationFor
 import io.github.stream29.kodex.rpc.contract.http.decode
 import io.github.stream29.kodex.rpc.contract.http.encodeValue
-import io.github.stream29.kodex.rpc.models.SubagentSpawnRequest
-import io.github.stream29.kodex.rpc.server.RpcAuthorizationDeniedException
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpMethod
@@ -96,7 +84,7 @@ internal class CloudBusinessCall(
 
 /**
  * Composition-root extension point. Each domain registers constants one by one and supplies typed
- * handlers. No dispatch by operation name, request-supplied policy, or default handler.
+ * handlers. No dispatch by operation name or default handler.
  */
 internal fun Route.installCloudBusinessRoutes(
     authentication: BusinessAuthenticator,
@@ -128,66 +116,18 @@ internal class CloudBusinessRoutes(
      * boundary for accepted commands. Directory, SQL and MCP reads can see cancellation directly.
      */
     fun <P, B, R> unary(spec: BusinessHttpRoute<P, B, R>, handle: suspend CloudBusinessCall.(P, B) -> R) {
-        require(spec.response.event == null && spec.agentCliScope != BusinessAgentCliScope.StoredScheduleTarget)
-        registerUnary(spec, handle = handle)
-    }
-
-    fun deleteSchedule(
-        get: suspend (Long) -> ScheduleRecord?,
-        deleteAuthorized: suspend (Long) -> Boolean,
-    ) = registerUnary(GlobalBusinessRoutes.deleteSchedule, authorize = {
-        requireOwnedSchedule(it.scheduleId, get)
-    }) { _, input ->
-        deleteAuthorized(input.scheduleId)
-    }
-
-    fun updateSchedule(
-        get: suspend (Long) -> ScheduleRecord?,
-        updateAuthorized: suspend (Long, ScheduleTriggerSpec?, String?) -> ScheduleRecord,
-    ) = registerUnary(GlobalBusinessRoutes.updateSchedule, authorize = {
-        requireOwnedSchedule(it.scheduleId, get)
-    }) { _, input ->
-        updateAuthorized(input.scheduleId, input.trigger, input.description)
-    }
-
-    /**
-     * Check the stored target before command admission. Schedule IDs are never reused and
-     * targets are immutable, so a concurrent deletion cannot change ownership.
-     */
-    private suspend fun CloudBusinessCall.requireOwnedSchedule(
-        scheduleId: Long,
-        get: suspend (Long) -> ScheduleRecord?,
-    ) {
-        val target = when (identity.caller) {
-            BusinessCaller.AgentCli -> ScheduleTarget.BuiltInAgent(
-                identity.host?.agentId ?: rejectBusiness(BusinessErrorCode.FORBIDDEN),
-            )
-            BusinessCaller.AcpCli -> ScheduleTarget.AcpSession(
-                identity.acpSessionId ?: rejectBusiness(BusinessErrorCode.FORBIDDEN),
-            )
-            BusinessCaller.OperatorBearer, BusinessCaller.OperatorCookie -> return
-            else -> rejectBusiness(BusinessErrorCode.FORBIDDEN)
-        }
-        if (get(scheduleId)?.target != target) {
-            rejectBusiness(BusinessErrorCode.FORBIDDEN)
-        }
-    }
-
-    private fun <P, B, R> registerUnary(
-        spec: BusinessHttpRoute<P, B, R>,
-        authorize: (suspend CloudBusinessCall.(B) -> Unit)? = null,
-        handle: suspend CloudBusinessCall.(P, B) -> R,
-    ) {
+        require(spec.response.event == null)
         endpoint(spec) { observation ->
             val finished = withTimeoutOrNull(spec.wait) {
                 val (context, parameters, body) = prepare(spec, observation)
-                if (authorize != null) observation.measure(BusinessStage.BoundAuthorization) { context.authorize(body) }
                 if (spec.recovery == BusinessRecovery.NeverReplay) {
                     observation.measure(BusinessStage.Admission) {
                         commandAdmission.requireFirst(request.headers.getAll(BusinessCommandNonceHeader))
                         observation.commandAdmitted()
                     }
                 }
+                // A process credential can expire or lose its host while decoding or admitting a command.
+                context.identity.recheckProcessCredential()
                 val value = observation.measure(BusinessStage.Handler) { context.handle(parameters, body) }
                 if (spec.response == BusinessHttpResponse.NoContent) {
                     respond(HttpStatusCode.NoContent)
@@ -209,7 +149,7 @@ internal class CloudBusinessRoutes(
      * Use the owner's existing cold/bounded view. This layer adds no conflation or event bus.
      */
     fun <P, B, R> stream(spec: BusinessHttpRoute<P, B, R>, open: suspend CloudBusinessCall.(P, B) -> Flow<R>) {
-        require(spec.response.event != null && spec.agentCliScope != BusinessAgentCliScope.StoredScheduleTarget)
+        require(spec.response.event != null)
         endpoint(spec) { observation ->
             val prepared = withTimeoutOrNull(observation.remaining(spec.wait)) { prepare(spec, observation) }
                 ?: throw BusinessRejected(BusinessErrorCode.DEADLINE_EXCEEDED)
@@ -262,19 +202,17 @@ internal class CloudBusinessRoutes(
         spec: BusinessHttpRoute<P, B, R>,
         observation: BusinessObservation,
     ): Triple<CloudBusinessCall, P, B> {
-        val (identity, permission) = observation.measure(BusinessStage.Auth) {
+        val identity = observation.measure(BusinessStage.Auth) {
             val identity = authentication.authenticate(this)
-            val permission = spec.authorizationFor(identity.caller)
-            when (permission) {
-                BusinessAuthorization.Allowed,
-                BusinessAuthorization.CheckBoundAgent,
-                BusinessAuthorization.CheckBoundAcpSession,
-                -> Unit
-                BusinessAuthorization.Unauthenticated -> rejectBusiness(BusinessErrorCode.UNAUTHENTICATED)
-                BusinessAuthorization.Forbidden -> rejectBusiness(BusinessErrorCode.FORBIDDEN)
-                BusinessAuthorization.SqlRequiresOperatorBearer -> rejectBusiness(BusinessErrorCode.SQL_REQUIRES_OPERATOR_BEARER)
+            when (identity.caller) {
+                BusinessCaller.Unauthenticated -> rejectBusiness(BusinessErrorCode.UNAUTHENTICATED)
+                BusinessCaller.EnvironmentAgent -> rejectBusiness(BusinessErrorCode.FORBIDDEN)
+                BusinessCaller.OperatorCookie -> if (spec.requiresBearer) {
+                    rejectBusiness(BusinessErrorCode.SQL_REQUIRES_OPERATOR_BEARER)
+                }
+                BusinessCaller.OperatorBearer, BusinessCaller.AgentCli, BusinessCaller.AcpCli -> Unit
             }
-            identity to permission
+            identity
         }
         if (request.uri.encodeToByteArray().size > BusinessMaxUrlBytes) rejectBusiness(BusinessErrorCode.REQUEST_TOO_LARGE)
         val parameters = decodeRequest {
@@ -284,64 +222,7 @@ internal class CloudBusinessRoutes(
         if (body is BusinessRequests.FrontendError &&
             body.message?.let { BusinessUtf8.byteCount(it) > BusinessFrontendErrorMaxTextBytes.toUInt() } == true
         ) rejectBusiness(BusinessErrorCode.REQUEST_TOO_LARGE)
-        val bound = when {
-            // The dedicated G50/G74 registrations authorize the stored target before admission.
-            spec.agentCliScope == BusinessAgentCliScope.StoredScheduleTarget -> body
-            permission == BusinessAuthorization.CheckBoundAcpSession ->
-                observation.measure(BusinessStage.BoundAuthorization) {
-                    val target = when (parameters) {
-                        is BusinessParameters.AcpSession -> parameters.acpSessionId
-                        is BusinessParameters.AcpAsk -> parameters.acpSessionId
-                        else -> null
-                    }
-                    if (spec.agentCliScope != BusinessAgentCliScope.PathAcpSession || target == null ||
-                        target != identity.acpSessionId
-                    ) rejectBusiness(BusinessErrorCode.FORBIDDEN)
-                    body
-                }
-            permission == BusinessAuthorization.CheckBoundAgent ->
-                observation.measure(BusinessStage.BoundAuthorization) {
-                    bind(spec, parameters, body, identity.host ?: rejectBusiness(BusinessErrorCode.FORBIDDEN))
-                }
-            else -> body
-        }
-        return Triple(CloudBusinessCall(observation, identity) { legacy(this, identity) }, parameters, bound)
-    }
-
-    @Suppress("UNCHECKED_CAST") // The special bodies are fixed by the checked, canonical route specifications.
-    private fun <P, B, R> bind(spec: BusinessHttpRoute<P, B, R>, p: P, body: B, host: AgentCliHostKey): B {
-        fun requireOwn(agentId: AgentId) {
-            if (agentId != host.agentId) rejectBusiness(BusinessErrorCode.FORBIDDEN)
-        }
-        return when (spec.agentCliScope) {
-            BusinessAgentCliScope.PathAgent -> {
-                requireOwn(when (p) {
-                    is BusinessParameters.Agent -> p.agentId
-                    is BusinessParameters.Ask -> p.agentId
-                    is BusinessParameters.Output -> p.agentId
-                    else -> rejectBusiness(BusinessErrorCode.FORBIDDEN)
-                })
-                body
-            }
-            BusinessAgentCliScope.PathAgentAndInvocation -> {
-                requireOwn((p as BusinessParameters.Agent).agentId)
-                val input = body as BusinessRequests.CompleteAgent
-                if (input.expectedInvocationId != null && input.expectedInvocationId != host.invocationId) {
-                    rejectBusiness(BusinessErrorCode.FORBIDDEN)
-                }
-                input.copy(expectedInvocationId = host.invocationId) as B
-            }
-            BusinessAgentCliScope.SpawnSourceAndInvocation -> {
-                val input = body as SubagentSpawnRequest
-                requireOwn(input.source.agentId)
-                if (input.source.invocationId.isNotBlank() && input.source.invocationId != host.invocationId) {
-                    rejectBusiness(BusinessErrorCode.FORBIDDEN)
-                }
-                input.copy(source = input.source.copy(agentId = host.agentId, invocationId = host.invocationId)) as B
-            }
-            BusinessAgentCliScope.StoredScheduleTarget -> error("Stored schedule authorization requires a dedicated registration")
-            BusinessAgentCliScope.PathAcpSession, BusinessAgentCliScope.None -> rejectBusiness(BusinessErrorCode.FORBIDDEN)
-        }
+        return Triple(CloudBusinessCall(observation, identity) { legacy(this, identity) }, parameters, body)
     }
 }
 
@@ -426,7 +307,7 @@ internal data class BusinessIoTiming(
     val write: Duration = BusinessSseWriteTimeout,
 )
 
-internal enum class BusinessStage { Auth, BoundAuthorization, Admission, Handler, Daemon, FirstSse, SseTerminalWrite, End }
+internal enum class BusinessStage { Auth, Admission, Handler, Daemon, FirstSse, SseTerminalWrite, End }
 internal enum class BusinessOutcome { Ok, Error, Timeout, Revoked, Expired, SlowWriter, Eof, Cancelled }
 
 internal data class BusinessObservationEvent(
@@ -512,7 +393,6 @@ internal class BusinessObservation(
         val code = when (failure) {
             is BusinessRejected -> failure.code
             is BusinessSubscriptionStopped -> failure.reason.code
-            is RpcAuthorizationDeniedException -> BusinessErrorCode.FORBIDDEN
             is PostgresFailure -> BusinessErrorCode.UNAVAILABLE
             else -> BusinessErrorCode.INTERNAL
         }

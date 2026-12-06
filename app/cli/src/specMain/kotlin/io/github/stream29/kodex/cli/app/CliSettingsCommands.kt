@@ -11,7 +11,7 @@ import com.github.ajalt.clikt.parameters.options.switch
 /** Operator-only commands for reading or replacing the complete backend settings snapshot. */
 public class SettingsCommand : KodexGroupCommand(
     "settings",
-    "Read or replace backend settings (requires Operator access).",
+    "Read or replace backend settings.",
     SettingsGetCommand(),
     SettingsSetCommand(),
     isToolGroup = true,

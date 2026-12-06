@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.rpc.server
 
+import io.github.stream29.kodex.rpc.contract.GlobalRpc
 import io.github.stream29.kodex.rpc.models.AccessDeviceToken
 import io.github.stream29.kodex.rpc.models.AccessPasskey
 import io.github.stream29.kodex.rpc.models.AccessPasswordChangeResult
@@ -22,3 +23,20 @@ public interface CloudAccessOperations {
 }
 
 internal fun cloudAccessUnavailable(): Nothing = error("Cloud access management is not available on this connection.")
+
+internal class CloudGlobalRpc(
+    global: GlobalRpc,
+    private val access: CloudAccessOperations,
+) : GlobalRpc by global {
+    override suspend fun listDeviceTokens(): List<AccessDeviceToken> = access.listDeviceTokens()
+    override suspend fun createDeviceToken(request: CreateAccessDeviceToken): IssuedAccessDeviceToken =
+        access.createDeviceToken(request)
+    override suspend fun revokeDeviceToken(id: String): Boolean = access.revokeDeviceToken(id)
+    override suspend fun createEnvironmentConnectCommand(request: EnvironmentConnectRequest): EnvironmentConnectCommand =
+        access.createEnvironmentConnectCommand(request)
+    override suspend fun listPasskeys(): List<AccessPasskey> = access.listPasskeys()
+    override suspend fun deletePasskey(id: String): Boolean = access.deletePasskey(id)
+    override suspend fun changeAccessPassword(request: ChangeAccessPassword): AccessPasswordChangeResult =
+        access.changeAccessPassword(request)
+    override suspend fun logoutAllBrowserSessions(): Unit = access.logoutAllBrowserSessions()
+}
