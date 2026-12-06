@@ -67,4 +67,15 @@ public data class ApplicationNavigationState(
     /** Session management is available only on a root Agent's Session handle. */
     public val selectedSession: PersistedSessionViewModel?
         get() = selectedTab as? PersistedSessionViewModel
+
+    /** Resolves a selected Agent's session through its direct parent chain. */
+    public val selectedRootAgentId: AgentId?
+        get() {
+            var current = selectedTab?.agentId ?: return null
+            val visited = mutableSetOf<AgentId>()
+            while (visited.add(current)) {
+                current = parentAgentIds[current] ?: return current
+            }
+            return null
+        }
 }

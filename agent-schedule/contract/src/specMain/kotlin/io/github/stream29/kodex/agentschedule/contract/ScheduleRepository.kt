@@ -28,13 +28,10 @@ public sealed interface ScheduleTriggerSpec {
         }
     }
 
+    /** Validated by the backend when resolving the trigger, including blank expressions. */
     @Serializable
     @SerialName("cron")
-    public data class Cron(public val expression: String) : ScheduleTriggerSpec {
-        init {
-            require(expression.isNotBlank()) { "Schedule cron expression must not be blank." }
-        }
-    }
+    public data class Cron(public val expression: String) : ScheduleTriggerSpec
 }
 
 /**
@@ -48,6 +45,9 @@ public sealed interface ScheduleTriggerSpec {
 public interface ScheduleRepository {
     /** Earliest [ScheduleRecord.triggerAt] across all persisted schedules, or `null` when empty. */
     public val nextTriggerAt: StateFlow<Instant?>
+
+    /** Monotonic invalidation signal published after each successful schedule mutation. */
+    public val changesNonce: StateFlow<Long>
 
     /**
      * Creates and persists a one-shot (`cron == null`) or recurring 5-field cron schedule
@@ -80,6 +80,28 @@ public interface ScheduleRepository {
 
     /** Returns the schedule with [scheduleId], or `null` if it does not exist. */
     public suspend fun get(scheduleId: Long): ScheduleRecord?
+
+    /** Lists all active schedules ordered ascending by `(triggerAt, scheduleId)`. */
+    public suspend fun listAll(): List<ScheduleRecord>
+
+    /**
+     * Replaces the trigger and description, returning the persisted record or `null` if missing.
+     *
+     * @throws IllegalArgumentException if [cron] is non-null and not a valid 5-field cron expression.
+     */
+    public suspend fun update(
+        scheduleId: Long,
+        triggerAt: Instant,
+        cron: String?,
+        description: String,
+    ): ScheduleRecord? = update(scheduleId) { it.copy(triggerAt = triggerAt, cron = cron, description = description) }
+
+    /**
+     * Atomically derives an edit from the current record, so omitted fields cannot overwrite a
+     * concurrent edit or a trigger advance. Only the trigger and description are persisted.
+     * [edit] must be side-effect-free and is not called if the schedule is missing.
+     */
+    public suspend fun update(scheduleId: Long, edit: (ScheduleRecord) -> ScheduleRecord): ScheduleRecord?
 
     /** Lists all schedules with `triggerAt <= now`, ordered ascending by `(triggerAt, scheduleId)`. */
     public suspend fun listDue(now: Instant): List<ScheduleRecord>

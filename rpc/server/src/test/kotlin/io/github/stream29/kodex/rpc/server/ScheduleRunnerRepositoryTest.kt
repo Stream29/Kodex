@@ -2,13 +2,19 @@ package io.github.stream29.kodex.rpc.server
 
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.acp.contract.AcpSessionId
 import io.github.stream29.kodex.agenteventbus.AgentEventBus
+import io.github.stream29.kodex.agentschedule.contract.ManagedScheduleEntry
+import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
+import io.github.stream29.kodex.agentschedule.contract.ScheduleTarget
+import io.github.stream29.kodex.agentsession.inmemory.InMemoryAcpScheduleSession
 import io.github.stream29.kodex.agentsession.inmemory.InMemoryScheduleRepository
 import io.github.stream29.kodex.agentsession.test.testKodexAgentDependencies
 import io.github.stream29.kodex.agentstate.contract.KodexAgentStateValue
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.contract.ext.initialize
+import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.MessageRole
 import io.github.stream29.kodex.openai.OpenAiModelId
@@ -17,18 +23,90 @@ import io.github.stream29.kodex.openai.ResponseItem
 import io.github.stream29.kodex.openai.ResponsesStreamEvent
 import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
 import kotlin.time.Clock
+import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.Instant
 
 internal val scheduleRunnerRepositoryTest by testSuite(compartment = { TestCompartment.RealTime }) {
+    test("managed ACP schedules use their own session metadata and keep their target on edit") {
+        testKodexAgentDependencies(mockOpenAiClient { }, Clock.System).use { dependencies ->
+            val id = AcpSessionId(7)
+            val target = ScheduleTarget.AcpSession(id)
+            val metadata = InMemoryAcpScheduleSession("ACP workspace", "/acp/work", "acp-env")
+            val backend = InMemoryBackendPersistence(this, dependencies, acpSessions = mapOf(id to metadata))
+            try {
+                val schedules = backend.scheduleRepository
+                val original = schedules.create(target, Clock.System.now() + 60.seconds, description = "before")
+                val updated = schedules.update(original.scheduleId) { it.copy(description = "after") }
+                assertEquals(original.copy(description = "after"), updated)
+                assertEquals(
+                    ManagedScheduleEntry(
+                        checkNotNull(updated),
+                        sessionName = metadata.title,
+                        cwd = metadata.cwd,
+                        environmentId = metadata.environmentId,
+                    ),
+                    backend.listManagedSchedules().single(),
+                )
+                assertTrue(schedules.delete(original.scheduleId))
+                assertTrue(backend.listManagedSchedules().isEmpty())
+                schedules.create(target, original.triggerAt, description = "delete with session")
+                val beforeCascade = schedules.changesNonce.value
+                schedules.deleteForAcpSession(id)
+                assertTrue(schedules.changesNonce.value > beforeCascade)
+                assertTrue(backend.listManagedSchedules().isEmpty())
+            } finally {
+                backend.closeAndDrain()
+            }
+        }
+    }
+
+    test("managed catalog observes session rename and cascade without repeating unchanged snapshots") {
+        lateinit var persistence: InMemoryBackendPersistence
+        withServices(onPersistenceCreated = { persistence = it }) { services, _ ->
+            val global = services.global
+            val root = global.createSession(".", FixtureDaemonId)
+            val child = persistence.createChild(root).agentId
+            val storage = services.sessionRepository.open(root).storage
+            val initialSettings = storage.getSettingsAt(storage.latestIndex())
+            val updates = Channel<List<ManagedScheduleEntry>>(Channel.UNLIMITED)
+            val observer = launch { global.getSchedulesFlow().collect { updates.send(it) } }
+            try {
+                assertTrue(updates.receive().isEmpty())
+                val saved = global.createSchedule(child, ScheduleTriggerSpec.DelaySeconds(3_600), "fixture")
+                assertEquals(
+                    ManagedScheduleEntry(saved, root, initialSettings.name, initialSettings.cwd, FixtureDaemonId, true),
+                    updates.receive().single(),
+                )
+                global.createSession(".", FixtureDaemonId)
+                assertNull(withTimeoutOrNull(200.milliseconds) { updates.receive() })
+                assertTrue(services.runtime.compareAndSetSettings(root, initialSettings, initialSettings.copy(name = "renamed")))
+                val renamed = updates.receive().single()
+                assertEquals("renamed", renamed.sessionName)
+                assertEquals(saved, renamed.record)
+                assertTrue(global.deleteSession(root))
+                assertTrue(updates.receive().isEmpty())
+                assertTrue(global.listAllSchedules().isEmpty())
+            } finally {
+                observer.cancelAndJoin()
+            }
+        }
+    }
+
     test("a failed due-row read retries the repository and delivers once after repair") {
         withTimeout(15.seconds) {
             val due = Instant.parse("2026-11-18T00:00:00Z")

@@ -14,19 +14,22 @@ import kotlin.test.assertEquals
 import kotlin.test.assertTrue
 
 val toolWindowBarTest by testSuite {
-    test("keeps both left tools and adapts labels to narrow terminals") {
-        assertEquals(
-            listOf("[Sessions]", "[ACP Sessions]", "[History]", "[Terminal]"),
-            toolWindowBarButtons(43, null, null).map { it.label },
+    test("shows Schedules at each width tier and never exceeds terminal width") {
+        val tiers = mapOf(
+            54 to listOf("[Sessions]", "[ACP Sessions]", "[Schedules]", "[History]", "[Terminal]"),
+            53 to listOf("[Sessions]", "[ACP]", "[Sched]", "[History]", "[Terminal]"),
+            40 to listOf("[Sess]", "[ACP]", "[Sch]", "[Idx]", "[Term]"),
+            26 to listOf("[S]", "[A]", "[C]", "[H]", "[T]"),
+            14 to listOf("S", "A", "C", "H", "T"),
         )
-        assertEquals(
-            listOf("[Sess]", "[ACP]", "[Idx]", "[Term]"),
-            toolWindowBarButtons(39, null, null).map { it.label },
-        )
-        for (columns in 0..50) {
-            val buttons = toolWindowBarButtons(columns, ToolWindowId.Sessions, ToolWindowId.TerminalSessions)
+        for ((columns, labels) in tiers) {
+            assertEquals(labels, toolWindowBarButtons(columns, null, null).map { it.label })
+        }
+        for (columns in 0..55) {
+            val buttons = toolWindowBarButtons(columns, ToolWindowId.Schedules, ToolWindowId.TerminalSessions)
             assertTrue(buttons.sumOf { it.label.length } <= columns, "columns=$columns, buttons=$buttons")
-            if (columns >= 4) assertEquals(ToolWindowId.entries.toSet(), buttons.map { it.id }.toSet())
+            if (columns >= 1) assertTrue(buttons.any { it.id == ToolWindowId.Schedules }, "columns=$columns")
+            if (columns >= 5) assertEquals(ToolWindowId.entries.toSet(), buttons.map { it.id }.toSet())
         }
         assertEquals(
             ToolWindowId.AcpSessions, toolWindowBarButtons(1, ToolWindowId.AcpSessions, null).single().id,
@@ -61,13 +64,19 @@ val toolWindowBarTest by testSuite {
             sendMouseEvent(MouseEvent(7, 0, MouseEvent.Type.Press, MouseEvent.Button.Left))
             sendMouseEvent(MouseEvent(7, 0, MouseEvent.Type.Release))
             awaitSnapshot()
+            sendMouseEvent(MouseEvent(12, 0, MouseEvent.Type.Press, MouseEvent.Button.Left))
+            sendMouseEvent(MouseEvent(12, 0, MouseEvent.Type.Release))
+            awaitSnapshot()
             sendMouseEvent(MouseEvent(38, 0, MouseEvent.Type.Press, MouseEvent.Button.Left))
             sendMouseEvent(MouseEvent(38, 0, MouseEvent.Type.Release))
             awaitSnapshot()
             sendKeyEvent(KeyboardEvent(codepoint = 13))
             awaitSnapshot()
             assertEquals(
-                listOf(ToolWindowId.Sessions, ToolWindowId.AcpSessions, ToolWindowId.TerminalSessions, ToolWindowId.TerminalSessions),
+                listOf(
+                    ToolWindowId.Sessions, ToolWindowId.AcpSessions, ToolWindowId.Schedules,
+                    ToolWindowId.TerminalSessions, ToolWindowId.TerminalSessions,
+                ),
                 toggles,
             )
         }

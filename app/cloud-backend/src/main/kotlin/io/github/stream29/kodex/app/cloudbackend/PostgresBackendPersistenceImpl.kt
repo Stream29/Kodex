@@ -4,8 +4,11 @@ package io.github.stream29.kodex.app.cloudbackend
 
 import io.github.stream29.kodex.agenteventbus.AgentEventBus
 import io.github.stream29.kodex.agentruntime.contract.AcpAwaitRegistrarContext
+import io.github.stream29.kodex.agentschedule.contract.ManagedScheduleEntry
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRepository
+import io.github.stream29.kodex.agentschedule.contract.ScheduleTarget
 import io.github.stream29.kodex.agentschedule.postgres.PostgresScheduleRepository
+import io.github.stream29.kodex.agentschedule.postgres.decodeScheduleRow
 import io.github.stream29.kodex.agentsession.contract.KodexAgentDependencies
 import io.github.stream29.kodex.agentsession.contract.KodexAgentSession
 import io.github.stream29.kodex.agentsession.contract.KodexSessionRepository
@@ -15,7 +18,10 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.contract.StorageFrontier
+import io.github.stream29.kodex.agentstorage.postgres.AgentsTable
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
+import io.github.stream29.kodex.agentstorage.postgres.SchedulesTable
+import io.github.stream29.kodex.agentstorage.postgres.SessionCatalogViewTable
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.rpc.models.DirectoryListResult
@@ -31,14 +37,30 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import org.jetbrains.exposed.v1.core.JoinType
+import org.jetbrains.exposed.v1.core.SortOrder
+import org.jetbrains.exposed.v1.core.Table
+import org.jetbrains.exposed.v1.jdbc.selectAll
+
+/** Read-only projection; the ACP store owns this table and its migrations. */
+private object AcpScheduleSessions : Table("acp_sessions") {
+    val id = integer("acp_session_id")
+    val title = text("title")
+    val cwd = text("cwd")
+    val environmentId = text("environment_id")
+}
 
 /** Creates a PostgreSQL-backed [BackendPersistence] borrowing caller-owned [database]. */
 public suspend fun createPostgresBackendPersistence(
@@ -171,6 +193,56 @@ internal class PostgresBackendPersistence(
                 hasUnarchived = group.hasUnarchived,
                 environmentId = group.environmentId,
             )
+        }
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    override val scheduleSessionMetadataChanges: Flow<Unit>
+        get() = combine(
+            sessionGroupsNonce,
+            environmentBridge.hubs.flatMapLatest { hub -> hub?.acpSessions?.streamCatalogNonce() ?: flowOf(0L) },
+        ) { _, _ -> }
+
+    override suspend fun listManagedSchedules(): List<ManagedScheduleEntry> {
+        ensureAdmission()
+        return database.suspendTransaction(dispatcher) {
+            val builtInJoin = SchedulesTable
+                .join(AgentsTable, JoinType.LEFT, SchedulesTable.agentId, AgentsTable.agentId)
+                .join(SessionCatalogViewTable, JoinType.LEFT, AgentsTable.rootAgentId, SessionCatalogViewTable.rootAgentId)
+            // Persistence is also used without the cloud ACP service, which owns schema initialization.
+            val acpTablePresent = exec("SELECT to_regclass('acp_sessions') IS NOT NULL") { rows ->
+                rows.next() && rows.getBoolean(1)
+            } == true
+            val catalog = if (acpTablePresent) {
+                builtInJoin.join(AcpScheduleSessions, JoinType.LEFT, SchedulesTable.acpSessionId, AcpScheduleSessions.id)
+            } else {
+                builtInJoin
+            }
+            catalog
+                .selectAll()
+                .orderBy(SchedulesTable.triggerAt to SortOrder.ASC_NULLS_LAST, SchedulesTable.scheduleId to SortOrder.ASC)
+                .map { row ->
+                    val record = decodeScheduleRow(row)
+                    when (val target = record.target) {
+                        is ScheduleTarget.BuiltInAgent -> {
+                            val rootId = row.getOrNull(AgentsTable.rootAgentId)?.let(::AgentId) ?: target.agentId
+                            ManagedScheduleEntry(
+                                record = record,
+                                rootAgentId = rootId,
+                                sessionName = row.getOrNull(SessionCatalogViewTable.name),
+                                cwd = row.getOrNull(SessionCatalogViewTable.cwd),
+                                environmentId = row.getOrNull(SessionCatalogViewTable.environmentId).orEmpty(),
+                                isSubagent = rootId != target.agentId,
+                            )
+                        }
+                        is ScheduleTarget.AcpSession -> ManagedScheduleEntry(
+                            record = record,
+                            sessionName = row.getOrNull(AcpScheduleSessions.title),
+                            cwd = row.getOrNull(AcpScheduleSessions.cwd),
+                            environmentId = row.getOrNull(AcpScheduleSessions.environmentId).orEmpty(),
+                        )
+                    }
+                }
         }
     }
 

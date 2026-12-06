@@ -7,6 +7,10 @@ import io.github.stream29.kodex.agentruntime.contract.AgentRuntime
 import io.github.stream29.kodex.agentruntime.contract.AgentStopEvent
 import io.github.stream29.kodex.agentruntime.contract.PendingAwaitDeadline
 import io.github.stream29.kodex.agentruntime.impl.buildMasterAgentRuntime
+import io.github.stream29.kodex.acp.contract.AcpSessionId
+import io.github.stream29.kodex.agentschedule.contract.ManagedScheduleEntry
+import io.github.stream29.kodex.agentschedule.contract.ScheduleRepository
+import io.github.stream29.kodex.agentschedule.contract.ScheduleTarget
 import io.github.stream29.kodex.agentsession.contract.AgentForkCacheNonceMismatch
 import io.github.stream29.kodex.agentsession.contract.AgentForkCopy
 import io.github.stream29.kodex.agentsession.contract.DefaultKodexSessionRenewalInterval
@@ -148,6 +152,44 @@ public class InMemoryKodexSessionRepository internal constructor(
                 remoteRunning = rootAgentId in activeTurnIds,
                 updateArchived = { updated -> updateArchived(rootAgentId, updated) },
             )
+        }
+    }
+
+    /** Joins schedules with fixture session metadata without opening agents. */
+    public suspend fun listManagedSchedules(
+        schedules: ScheduleRepository,
+        acpSessions: Map<AcpSessionId, InMemoryAcpScheduleSession> = emptyMap(),
+    ): List<ManagedScheduleEntry> {
+        val records = schedules.listAll()
+        return entriesMutex.withLock {
+            requireOpen()
+            records.map { record ->
+                val target = record.target
+                if (target is ScheduleTarget.AcpSession) {
+                    val session = acpSessions[target.acpSessionId]
+                    return@map ManagedScheduleEntry(
+                        record = record,
+                        sessionName = session?.title,
+                        cwd = session?.cwd,
+                        environmentId = session?.environmentId.orEmpty(),
+                    )
+                }
+                val agentId = (target as ScheduleTarget.BuiltInAgent).agentId
+                val rootId = sessions[agentId]?.rootAgentId ?: agentId
+                val root = sessions[rootId]
+                val settings = root?.storage?.let { storage ->
+                    val latest = storage.latestIndex()
+                    if (latest >= 0) storage.getSettingsAtOrNull(latest) else null
+                }
+                ManagedScheduleEntry(
+                    record = record,
+                    rootAgentId = rootId,
+                    sessionName = settings?.name,
+                    cwd = settings?.cwd,
+                    environmentId = root?.environmentId.orEmpty(),
+                    isSubagent = rootId != agentId,
+                )
+            }
         }
     }
 

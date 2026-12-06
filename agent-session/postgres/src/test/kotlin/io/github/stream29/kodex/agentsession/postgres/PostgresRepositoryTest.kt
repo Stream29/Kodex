@@ -389,7 +389,8 @@ val postgresRepositoryTest by testSuite(compartment = { TestCompartment.RealTime
                     val repository = PostgresKodexSessionRepository(
                         database = db,
                         dependencies = dependencies,
-                        sessionTtl = 40.milliseconds,
+                        // Leave enough time for the initial PG write under a parallel build.
+                        sessionTtl = 500.milliseconds,
                     )
                     try {
                         val agentId = repository.create(TestDaemonId)

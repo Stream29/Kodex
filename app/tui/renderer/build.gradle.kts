@@ -9,6 +9,7 @@ kotlin {
     sourceSets {
         named("specMain").dependencies {
             api(project(":app-component-application-view"))
+            api(project(":app-component-schedules-viewmodel"))
             api(project(":app-component-session-catalog-view"))
             api(project(":app-tui-components"))
             api(libs.mosaic.runtime)
@@ -17,8 +18,10 @@ kotlin {
             implementation(project(":app-component-acp-view"))
             implementation(project(":app-component-widgets"))
             implementation(project(":app-component-path-picker-view"))
+            implementation(project(":app-component-schedules-view"))
             implementation(project(":app-component-settings-view"))
             implementation(project(":app-tui-components"))
+            implementation(project(":agent-schedule-contract"))
             implementation(project(":utils-external-url"))
             implementation(project(":utils-terminal-text"))
             implementation(libs.kotlinx.datetime)

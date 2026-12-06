@@ -103,6 +103,7 @@ val settingsLoginLifetimeTest by testSuite(compartment = { TestCompartment.RealT
         withSettingsApplication { app ->
             val root = object : ApplicationViewModel by app.viewModel {
                 override val sessionCatalog = null
+                override val schedulesCatalog = null
             }
             val draft = root.newSession
             draft.composer.update("draft kept", 3)
@@ -129,16 +130,39 @@ val settingsLoginLifetimeTest by testSuite(compartment = { TestCompartment.RealT
                 assertEquals(ToolWindowId.Sessions, switched.activeLeft)
                 assertEquals(initialWidths.rightWidth, switched.rightWidth)
 
-                clickText(terminal, "[—]")
+                clickText(terminal, "[Schedules]")
+                val schedules = awaitRootText("Schedules unavailable")
+                assertTrue("Terminal sessions" in schedules, schedules)
+                val schedulesWidths = app.sidebarSettings.state.value
+                assertEquals(ToolWindowId.Schedules, schedulesWidths.activeLeft)
+                assertEquals(ToolWindowId.TerminalSessions, schedulesWidths.activeRight)
+                assertEquals(initialWidths.leftWidth, schedulesWidths.leftWidth)
+                assertEquals(initialWidths.rightWidth, schedulesWidths.rightWidth)
+
+                clickText(schedules, "[—]")
                 awaitRootCondition { app.sidebarSettings.state.value.activeRight == null }
-                assertEquals(ToolWindowId.Sessions, app.sidebarSettings.state.value.activeLeft)
-                clickText(awaitRootText("[Sessions]"), "[Sessions]")
+                assertEquals(ToolWindowId.Schedules, app.sidebarSettings.state.value.activeLeft)
+                clickText(awaitRootText("[Schedules]"), "[Schedules]")
                 awaitRootCondition { app.sidebarSettings.state.value.activeLeft == null }
 
                 assertSame(draft, root.newSession)
                 assertEquals(ApplicationTabSelection.NewSession, root.navigation.value.selection)
                 assertEquals("draft kept", draft.composer.state.value.text)
                 assertEquals(3, draft.composer.state.value.cursorOffset)
+            }
+        }
+    }
+
+    test("Schedules rail opens the live application catalog") {
+        withSettingsApplication { app ->
+            runSettingsRootTest {
+                state.size.value = Terminal.Size(120, 40)
+                setContentAndSnapshot { SessionTreeCliScreen(app.viewModel, app.newLineKey, app.sidebarSettings) }
+                clickText(awaitRootText("[Schedules]"), "[Schedules]")
+                val catalog = awaitRootText("No schedules")
+                assertFalse("Schedules unavailable" in catalog, catalog)
+                assertEquals(ToolWindowId.Schedules, app.sidebarSettings.state.value.activeLeft)
+                assertFalse(requireNotNull(app.viewModel.schedulesCatalog).state.value.loading)
             }
         }
     }

@@ -59,6 +59,7 @@ import io.github.stream29.kodex.openai.Response
 import io.github.stream29.kodex.openai.ResponseItem
 import io.github.stream29.kodex.openai.ResponsesStreamEvent
 import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
+import io.github.stream29.kodex.rpc.client.http.BusinessHttpClient
 import io.github.stream29.kodex.rpc.client.http.httpAcpBusiness
 import io.github.stream29.kodex.rpc.client.http.withBearerBusinessHttpClient
 import io.github.stream29.kodex.rpc.contract.http.AcpBusinessRoutes as P
@@ -94,8 +95,10 @@ import io.ktor.utils.io.readLineStrict
 import io.ktor.websocket.Frame
 import io.ktor.websocket.readText
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOf
@@ -280,7 +283,9 @@ val cloudAcpIntegrationTest by testSuite(
                                     val secondBridge = peer.defaultOpens.receive()
                                     val secondToken = secondBridge.scopedToken(url, secondAcp.sessionId)
                                     assertTrue(secondToken != acpCli)
-                                    verifyAcpCliBusinessAuth(http, url, acpCli, secondToken, session.sessionId, secondAcp.sessionId, agentId)
+                                    verifyAcpCliBusinessAuth(
+                                        http, it, url, acpCli, secondToken, cli, session.sessionId, secondAcp.sessionId, agentId,
+                                    )
                                     assertEquals(403, http.get("$url/api/v1/auth/session") { bearerAuth(acpCli) }.status.value)
                                     assertNull(session.clientConfigId)
 
@@ -436,7 +441,8 @@ private fun FrameMessage.AcpBridgeOpen.scopedToken(url: String, sessionId: AcpSe
 }
 
 private suspend fun verifyAcpCliBusinessAuth(
-    rawHttp: HttpClient, url: String, bearer: String, otherBearer: String, own: AcpSessionId, other: AcpSessionId, agentId: AgentId,
+    rawHttp: HttpClient, operator: BusinessHttpClient, url: String, bearer: String, otherBearer: String,
+    agentBearer: String, own: AcpSessionId, other: AcpSessionId, agentId: AgentId,
 ) {
     // NeverReplay hides definitive-looking 403s from the CLI client: an intermediary could have
     // replayed the command after admission. Assert the exact HTTP status on the wire here.
@@ -469,17 +475,52 @@ private suspend fun verifyAcpCliBusinessAuth(
         val ownPath = BusinessParameters.AcpSession(own)
         val otherPath = BusinessParameters.AcpSession(other)
         val create = BusinessRequests.CreateSchedule(ScheduleTriggerSpec.DelaySeconds(3600), "test credential")
-        val schedule = http.unary(G.createAcpSessionSchedule, ownPath, create)
-        assertEquals(ScheduleTarget.AcpSession(own), schedule.target)
-        assertEquals(listOf(schedule.scheduleId), http.unary(G.listAcpSessionSchedules, ownPath, Unit).map { it.scheduleId })
+        val created = http.unary(G.createAcpSessionSchedule, ownPath, create)
+        assertEquals(ScheduleTarget.AcpSession(own), created.target)
+        // Creation returns the input instants; PostgreSQL stores them at microsecond precision.
+        val schedule = http.unary(G.listAcpSessionSchedules, ownPath, Unit).single()
+        assertEquals(created.scheduleId, schedule.scheduleId)
+        assertEquals(created.target, schedule.target)
+        assertEquals(created.description, schedule.description)
+        val entry = operator.unary(G.listAllSchedules, Unit, Unit).single { it.record.scheduleId == schedule.scheduleId }
+        assertEquals(schedule, entry.record)
+        assertNull(entry.rootAgentId)
+        assertEquals("work", entry.sessionName)
+        assertEquals("/work", entry.cwd)
+        assertEquals(acpTestEnv.value, entry.environmentId)
+        assertAcpCliError(BusinessErrorCode.FORBIDDEN) { http.unary(G.listAllSchedules, Unit, Unit) }
+        coroutineScope {
+            val name = "renamed ACP schedule session"
+            val initialSnapshot = CompletableDeferred<Unit>()
+            val renamed = async {
+                operator.snapshots(G.getSchedulesFlow, Unit, Unit)
+                    .onEach { initialSnapshot.complete(Unit) }
+                    .first { snapshot -> snapshot.any { it.record == schedule && it.sessionName == name } }
+            }
+            initialSnapshot.await()
+            val acp = httpAcpBusiness(operator)
+            assertEquals(name, acp.renameSession(own, name).title)
+            renamed.await()
+            acp.renameSession(own, "work")
+        }
         assertAcpCliError(BusinessErrorCode.FORBIDDEN) { http.unary(G.listAcpSessionSchedules, otherPath, Unit) }
         deniedWrite(
             G.createAcpSessionSchedule.pathTemplate.replace("{acpSessionId}", other.value.toString()),
             BusinessJson.encode(BusinessRequests.CreateSchedule.serializer(), create),
         )
+        val edit = BusinessRequests.UpdateSchedule(schedule.scheduleId, description = "edited by ACP")
+        val editBody = BusinessJson.encode(BusinessRequests.UpdateSchedule.serializer(), edit)
+        deniedWrite(G.updateSchedule.pathTemplate, editBody, otherBearer)
+        deniedWrite(G.updateSchedule.pathTemplate, editBody, agentBearer)
+        val updated = http.unary(G.updateSchedule, Unit, edit)
+        assertEquals(schedule.copy(description = "edited by ACP"), updated)
+        assertEquals(updated, http.unary(G.listAcpSessionSchedules, ownPath, Unit).single())
         val delete = BusinessRequests.DeleteSchedule(schedule.scheduleId)
-        deniedWrite(G.deleteSchedule.pathTemplate, BusinessJson.encode(BusinessRequests.DeleteSchedule.serializer(), delete), otherBearer)
+        val deleteBody = BusinessJson.encode(BusinessRequests.DeleteSchedule.serializer(), delete)
+        deniedWrite(G.deleteSchedule.pathTemplate, deleteBody, otherBearer)
+        deniedWrite(G.deleteSchedule.pathTemplate, deleteBody, agentBearer)
         assertTrue(http.unary(G.deleteSchedule, Unit, delete))
+        assertTrue(operator.unary(G.listAllSchedules, Unit, Unit).none { it.record.scheduleId == schedule.scheduleId })
     }
 }
 

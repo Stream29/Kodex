@@ -59,6 +59,34 @@ what happened before retrying. `session delete --session ID` is permanent and
 does not ask for confirmation. Run `kodex session --help`, `kodex agent --help`
 and `kodex ask answer --help` for the full argument list.
 
+### Schedules
+
+```sh
+kodex schedule create --agent 12 --delay-seconds 300 --description 'Check the build'
+kodex schedule list --agent 12
+kodex schedule list --acp-session 7
+kodex schedule list --all
+kodex schedule update 42 --cron '0 9 * * 1-5' --description 'Weekday reminder'
+kodex schedule delete 42
+```
+
+`schedule list --all` requires Operator access and returns built-in and ACP
+schedules with session metadata. It cannot be combined with `--agent` or
+`--acp-session`. For `create` and `list`, choose a target with one of those flags
+or use the current target from `KODEX_AGENT_ID` or `KODEX_ACP_SESSION_ID`.
+An Operator may edit or delete any schedule; a scoped CLI credential may only
+edit or delete schedules for its bound Agent or ACP session. `schedule update`
+needs at least one field and leaves omitted fields unchanged. Use exactly one of `--at`
+(an ISO-8601 instant), `--delay-seconds` (a positive number of seconds), and
+`--cron` to replace the trigger. Five-field cron expressions are evaluated in
+the **backend's system time zone**.
+
+The **Schedules** tool window on the left in Web/App and TUI shows upcoming
+schedules grouped by session, with a current-session filter. Open an entry to
+jump to its target, or use its menu to edit the trigger or description or to
+delete with confirmation. Displayed trigger times use the viewer's local time
+zone. Create new schedules from the CLI.
+
 ### Read-only SQL
 
 ```sh

@@ -1,0 +1,74 @@
+package io.github.stream29.kodex.app.schedules
+
+import io.github.stream29.kodex.agentschedule.contract.ManagedScheduleEntry
+import io.github.stream29.kodex.agentschedule.contract.ScheduleRecord
+import io.github.stream29.kodex.agentschedule.contract.ScheduleTarget
+import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
+import io.github.stream29.kodex.agentschedule.contract.nextCronTriggerAt
+import kotlinx.datetime.TimeZone
+import kotlinx.datetime.toLocalDateTime
+import kotlin.time.Clock
+import kotlin.time.Instant
+
+public actual fun ScheduleEditDraft.Companion.from(record: ScheduleRecord): ScheduleEditDraft = ScheduleEditDraft(
+    description = record.description,
+    mode = if (record.cron == null) ScheduleEditMode.At else ScheduleEditMode.Cron,
+    at = record.triggerAt.toString(),
+    delaySeconds = "",
+    cron = record.cron.orEmpty(),
+)
+
+public actual fun ScheduleEditDraft.validationError(): String? =
+    try {
+        parseTrigger()
+        null
+    } catch (failure: IllegalArgumentException) {
+        failure.message ?: "Invalid schedule trigger."
+    }
+
+public actual fun ScheduleEditDraft.changesFrom(record: ScheduleRecord): ScheduleEditChanges {
+    val trigger = parseTrigger().takeUnless {
+        when (it) {
+            is ScheduleTriggerSpec.At -> record.cron == null && it.triggerAt == record.triggerAt
+            is ScheduleTriggerSpec.Cron -> it.expression == record.cron
+            is ScheduleTriggerSpec.DelaySeconds -> false
+        }
+    }
+    return ScheduleEditChanges(trigger, description.takeUnless { it == record.description })
+}
+
+private fun ScheduleEditDraft.parseTrigger(): ScheduleTriggerSpec = when (mode) {
+    ScheduleEditMode.At -> ScheduleTriggerSpec.At(
+        Instant.parseOrNull(at.trim())
+            ?: throw IllegalArgumentException("Enter an ISO-8601 instant with a time zone (e.g. 2030-05-01T12:00:00Z)."),
+    )
+    ScheduleEditMode.DelaySeconds -> ScheduleTriggerSpec.DelaySeconds(
+        delaySeconds.trim().toLongOrNull()?.takeIf { it > 0 }
+            ?: throw IllegalArgumentException("Enter a positive whole number of seconds."),
+    )
+    ScheduleEditMode.Cron -> ScheduleTriggerSpec.Cron(cron.trim()).also {
+        // Validate the expression, not the next due time; only the backend chooses the cron time zone.
+        nextCronTriggerAt(it.expression, Clock.System.now(), TimeZone.UTC)
+    }
+}
+
+public actual fun scheduleTriggerTimeLabel(instant: Instant): String =
+    instant.toLocalDateTime(TimeZone.currentSystemDefault()).toString().replace('T', ' ')
+
+public actual fun ScheduleSessionGroup.sessionLabel(): String {
+    val name = sessionName?.takeIf { it.isNotBlank() }
+    return when (val session = key) {
+        is ScheduleSessionKey.BuiltIn -> name ?: "Session #${session.rootAgentId.value}"
+        is ScheduleSessionKey.Acp -> name?.let { "ACP: $it" } ?: "ACP session #${session.sessionId.value}"
+    }
+}
+
+public actual fun ManagedScheduleEntry.subagentLabel(): String? = when (val target = record.target) {
+    is ScheduleTarget.BuiltInAgent -> if (isSubagent) "Agent #${target.agentId.value}" else null
+    is ScheduleTarget.AcpSession -> null
+}
+
+public actual fun ManagedScheduleEntry.openTargetLabel(): String = when (record.target) {
+    is ScheduleTarget.BuiltInAgent -> "Open agent"
+    is ScheduleTarget.AcpSession -> "Open ACP session"
+}

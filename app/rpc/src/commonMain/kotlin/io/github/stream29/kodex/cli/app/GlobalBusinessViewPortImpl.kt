@@ -84,6 +84,10 @@ private class GlobalBusinessViewPort(private val g: GlobalBusiness) : GlobalRpc 
         knownRejection { g.createSchedule(agentId, trigger, description) }
     override suspend fun listSchedules(agentId: AgentId) = g.listSchedules(agentId)
     override suspend fun deleteSchedule(scheduleId: Long) = g.deleteSchedule(scheduleId)
+    override suspend fun listAllSchedules() = g.listAllSchedules()
+    override fun getSchedulesFlow() = g.getSchedulesFlow()
+    override suspend fun updateSchedule(scheduleId: Long, trigger: ScheduleTriggerSpec?, description: String?) =
+        g.updateSchedule(scheduleId, trigger, description)
     override suspend fun listMcpTools() = g.listMcpTools()
     override suspend fun callMcpTool(serverName: String, toolName: String, arguments: JsonObject) =
         g.callMcpTool(serverName, toolName, arguments)

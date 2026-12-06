@@ -4,6 +4,7 @@ import io.github.stream29.kodex.app.application.contract.ApplicationSessionCatal
 import io.github.stream29.kodex.app.application.contract.ApplicationViewModel
 import io.github.stream29.kodex.app.application.contract.SidebarSettingsViewModel
 import io.github.stream29.kodex.app.pathpicker.contract.DirectoryPickerViewModel
+import io.github.stream29.kodex.app.schedules.SchedulesCatalogPort
 import io.github.stream29.kodex.app.session.contract.NewSessionViewModelFactory
 import io.github.stream29.kodex.app.session.contract.PersistedSessionViewModelRegistry
 import io.github.stream29.kodex.app.settings.contract.OpenAiLoginViewModelFactory
@@ -69,4 +70,5 @@ public class FrontendApplicationBinding(
     public val reportFrontendError: suspend (String?) -> FrontendErrorAdmission,
     /** Optional on legacy and injected hosts; HTTP hosts use the same client as other domains. */
     public val acp: AcpBusiness? = null,
+    public val schedules: SchedulesCatalogPort? = null,
 )

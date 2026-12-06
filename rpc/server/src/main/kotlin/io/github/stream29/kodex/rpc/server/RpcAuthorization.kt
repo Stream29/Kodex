@@ -4,6 +4,7 @@ package io.github.stream29.kodex.rpc.server
 
 import io.github.stream29.kodex.acp.contract.AcpSessionId
 import io.github.stream29.kodex.agentcontext.contract.ContextPathEvaluation
+import io.github.stream29.kodex.agentschedule.contract.ManagedScheduleEntry
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRecord
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRepository
 import io.github.stream29.kodex.agentschedule.contract.ScheduleTarget
@@ -118,6 +119,9 @@ public enum class RpcMethodPolicy {
 
     /** Permitted for `Operator`, and for `AgentCli` strictly scoped to `(boundAgentId, boundInvocationId)`. */
     AgentCliOwnAgentScoped,
+
+    /** Permitted for `Operator` and for either CLI only when the stored schedule target matches its binding. */
+    CliOwnScheduleTargetScoped,
 }
 
 /** Exhaustive default-deny classification of every method on [GlobalRpc]. */
@@ -176,7 +180,10 @@ public val GlobalRpcAuthorizationMatrix: Map<String, RpcMethodPolicy> = mapOf(
     "getAgentSqlSchema" to RpcMethodPolicy.OperatorBearerSqlOnly,
     "createSchedule" to RpcMethodPolicy.AgentCliOwnAgentScoped,
     "listSchedules" to RpcMethodPolicy.AgentCliOwnAgentScoped,
-    "deleteSchedule" to RpcMethodPolicy.AgentCliOwnAgentScoped,
+    "deleteSchedule" to RpcMethodPolicy.CliOwnScheduleTargetScoped,
+    "listAllSchedules" to RpcMethodPolicy.OperatorOnly,
+    "getSchedulesFlow" to RpcMethodPolicy.OperatorOnly,
+    "updateSchedule" to RpcMethodPolicy.CliOwnScheduleTargetScoped,
     "listMcpTools" to RpcMethodPolicy.AgentCliAllowedMcp,
     "callMcpTool" to RpcMethodPolicy.AgentCliAllowedMcp,
     "archiveSession" to RpcMethodPolicy.OperatorOnly,
@@ -519,14 +526,35 @@ internal class AuthorizedGlobalRpc(
         return delegate.listSchedules(agentId)
     }
 
+    override suspend fun listAllSchedules(): List<ManagedScheduleEntry> {
+        requireOperator("listAllSchedules")
+        return delegate.listAllSchedules()
+    }
+
+    override fun getSchedulesFlow(): Flow<List<ManagedScheduleEntry>> =
+        if (caller is RpcCallerIdentity.Operator) delegate.getSchedulesFlow() else deniedFlow("GlobalRpc.getSchedulesFlow")
+
+    override suspend fun updateSchedule(
+        scheduleId: Long,
+        trigger: ScheduleTriggerSpec?,
+        description: String?,
+    ): ScheduleRecord {
+        requireOwnedSchedule(scheduleId, "updateSchedule")
+        return delegate.updateSchedule(scheduleId, trigger, description)
+    }
+
     override suspend fun deleteSchedule(scheduleId: Long): Boolean {
+        requireOwnedSchedule(scheduleId, "deleteSchedule")
+        return delegate.deleteSchedule(scheduleId)
+    }
+
+    private suspend fun requireOwnedSchedule(scheduleId: Long, method: String) {
         val target = when (caller) {
             is RpcCallerIdentity.AgentCli -> ScheduleTarget.BuiltInAgent(caller.boundAgentId)
             is RpcCallerIdentity.AcpCli -> ScheduleTarget.AcpSession(caller.boundAcpSessionId)
-            is RpcCallerIdentity.Operator -> null
+            is RpcCallerIdentity.Operator -> return
         }
-        if (target != null && schedules.get(scheduleId)?.target != target) denyCli("GlobalRpc.deleteSchedule")
-        return delegate.deleteSchedule(scheduleId)
+        if (schedules.get(scheduleId)?.target != target) denyCli("GlobalRpc.$method")
     }
 
     override suspend fun listMcpTools(): List<McpCatalogTool> = delegate.listMcpTools()

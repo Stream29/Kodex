@@ -19,7 +19,7 @@ import io.github.stream29.kodex.utils.rpcexception.SessionNotFound
 
 /**
  * Ordinary calls use the caller's legacy service. ACP schedules use the owning services directly
- * after HTTP route authorization, as does G50 after checking the stored target.
+ * after HTTP route authorization, as do G50 and G74 after checking the stored target.
  */
 internal fun CloudBusinessRoutes.registerGlobalDomains(services: BackendServices, acpSessions: AcpSessionService?) {
     // Selection never waits for the independently cancellable enumeration request.
@@ -93,6 +93,11 @@ internal fun CloudBusinessRoutes.registerGlobalDomains(services: BackendServices
     unary(G.createSchedule) { p, b -> globalOutcome { legacy.global.createSchedule(p.agentId, b.trigger, b.description) } }
     unary(G.listSchedules) { p, _ -> legacy.global.listSchedules(p.agentId) }
     deleteSchedule(services::getSchedule, services.global::deleteSchedule)
+    unary(G.listAllSchedules) { _, _ -> legacy.global.listAllSchedules() }
+    stream(G.getSchedulesFlow) { _, _ -> legacy.global.getSchedulesFlow() }
+    updateSchedule(services::getSchedule) { scheduleId, trigger, description ->
+        globalOutcome { services.global.updateSchedule(scheduleId, trigger, description) }
+    }
     if (acpSessions != null) {
         unary(G.createAcpSessionSchedule) { p, b ->
             val target = ScheduleTarget.AcpSession(p.acpSessionId)

@@ -48,6 +48,7 @@ import io.github.stream29.kodex.cli.components.TuiPopupHost
 import io.github.stream29.kodex.cli.components.TuiPopupMenuItem
 import io.github.stream29.kodex.cli.components.TuiTheme
 import io.github.stream29.kodex.cli.components.tuiColorSchemeFor
+import io.github.stream29.kodex.cli.schedules.rememberMosaicSchedulesCatalog
 import io.github.stream29.kodex.cli.sessioncatalog.SessionGroupsContent
 import io.github.stream29.kodex.cli.sessioncatalog.rememberMosaicSessionGroupsRenderer
 import io.github.stream29.kodex.cli.sessiontabbar.MosaicApplicationTabBar
@@ -94,7 +95,7 @@ public actual fun SessionTreeCliScreen(
     val rightContent = when (activeRight) {
         ToolWindowId.HistoryIndex -> SidebarContent.HistoryIndex
         ToolWindowId.TerminalSessions -> SidebarContent.TerminalSessions
-        null, ToolWindowId.Sessions, ToolWindowId.AcpSessions -> SidebarContent.None
+        null, ToolWindowId.Sessions, ToolWindowId.AcpSessions, ToolWindowId.Schedules -> SidebarContent.None
     }
     val overlays = rememberApplicationOverlays(selectedAgent, SidebarContent.None, rightContent, popup)
     val historyRenderStates = rememberHistoryRenderStates(tabStates)
@@ -239,6 +240,9 @@ public actual fun SessionTreeCliScreen(
             val groupsRenderer = rememberMosaicSessionGroupsRenderer(
                 columns = (leftSidebarColumns - SessionSidebarSplitterColumns).coerceAtLeast(0),
             )
+            val schedulesRenderer = if (leftPanelVisible && activeLeft == ToolWindowId.Schedules) {
+                viewModel.schedulesCatalog?.let { rememberMosaicSchedulesCatalog(it) }
+            } else null
             Column(modifier = Modifier.width(columns).height(rows)) {
                 MosaicApplicationTabBar(
                     viewModel = viewModel,
@@ -324,6 +328,9 @@ public actual fun SessionTreeCliScreen(
                                     val catalog = viewModel.acpCatalog
                                     if (catalog == null) Text("ACP Sessions unavailable", Modifier.width(panelColumns))
                                     else MosaicAcpCatalog(catalog, selectedAcpTab?.sessionId, panelColumns)
+                                } else if (leftPanelVisible && activeLeft == ToolWindowId.Schedules) {
+                                    if (schedulesRenderer == null) Text("Schedules unavailable", Modifier.width(panelColumns))
+                                    else schedulesRenderer.Content(panelColumns)
                                 } else if (leftPanelVisible && activeLeft == ToolWindowId.Sessions) {
                                     val catalog = viewModel.sessionCatalog
                                     if (catalog == null) Text("Sessions unavailable", Modifier.width(panelColumns))
@@ -550,6 +557,7 @@ public actual fun SessionTreeCliScreen(
                 onOperationFailure = onOperationFailure,
             )
             groupsRenderer.Overlays()
+            schedulesRenderer?.Overlays()
             ApplicationMenusContent(
                 viewModel = viewModel,
                 navigation = navigation,

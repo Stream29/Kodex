@@ -53,18 +53,20 @@ public class PostgresScheduleRepository internal constructor(
     private val requireAccess: () -> Unit,
     initialNextTriggerAt: Instant?,
 ) : ScheduleRepository {
-    /** Serializes schedule deletion against durable scheduler trigger handoff. */
+    /** Serializes edits and deletion against durable scheduler trigger handoff and settlement. */
     private val handoffMutex = Mutex()
-    /** Serializes PG schedule mutations with canonical `nextTriggerAt` projection publication. */
+    /** Serializes PG schedule mutations with publication of the trigger projection and changes nonce. */
     private val projectionMutex = Mutex()
     private val mutableNextTriggerAt: MutableStateFlow<Instant?> = MutableStateFlow(initialNextTriggerAt)
+    private val mutableChangesNonce = MutableStateFlow(0L)
 
     public override val nextTriggerAt: StateFlow<Instant?> =
         mutableNextTriggerAt.asStateFlow()
+    public override val changesNonce: StateFlow<Long> = mutableChangesNonce.asStateFlow()
 
     /**
-     * Executes [block] serialized against [delete], ensuring schedule deletion wins before durable
-     * trigger handoff and never races with it.
+     * Executes [block] serialized against [delete] and [update]. The runner holds this across both
+     * durable handoff and conditional PG settlement.
      */
     public suspend fun <T> withHandoffLock(block: suspend () -> T): T =
         handoffMutex.withLock { block() }
@@ -84,11 +86,16 @@ public class PostgresScheduleRepository internal constructor(
                     block()?.let { it to queryEarliestTrigger() }
                 }
                 update?.let { (result, earliest) ->
-                    mutableNextTriggerAt.value = earliest
+                    publishChange(earliest)
                     result
                 }
             }
         }
+    }
+
+    private fun publishChange(earliest: Instant?) {
+        mutableNextTriggerAt.value = earliest
+        mutableChangesNonce.value += 1L
     }
 
     public override suspend fun create(
@@ -147,13 +154,28 @@ public class PostgresScheduleRepository internal constructor(
             .map(::decodeScheduleRow)
     }
 
-    public override suspend fun get(scheduleId: Long): ScheduleRecord? = read {
-        SchedulesTable
-            .selectAll()
-            .where { SchedulesTable.scheduleId eq scheduleId }
-            .singleOrNull()
-            ?.let(::decodeScheduleRow)
+    public override suspend fun listAll(): List<ScheduleRecord> = read {
+        SchedulesTable.selectAll()
+            .orderBy(SchedulesTable.triggerAt to SortOrder.ASC_NULLS_LAST, SchedulesTable.scheduleId to SortOrder.ASC)
+            .map(::decodeScheduleRow)
     }
+
+    public override suspend fun get(scheduleId: Long): ScheduleRecord? = read { findSchedule(scheduleId) }
+
+    public override suspend fun update(scheduleId: Long, edit: (ScheduleRecord) -> ScheduleRecord): ScheduleRecord? =
+        handoffMutex.withLock {
+            write {
+                val current = findSchedule(scheduleId) ?: return@write null
+                val updated = edit(current)
+                val normalizedCron = updated.cron?.trim()?.also { nextCronTriggerAt(it, current.createdAt) }
+                val count = SchedulesTable.update({ SchedulesTable.scheduleId eq scheduleId }) {
+                    it[triggerAt] = updated.triggerAt
+                    it[cron] = normalizedCron
+                    it[description] = updated.description
+                }
+                if (count == 0) null else findSchedule(scheduleId)
+            }
+        }
 
     public override suspend fun listDue(now: Instant): List<ScheduleRecord> = read {
         SchedulesTable
@@ -248,7 +270,7 @@ public class PostgresScheduleRepository internal constructor(
                         requireAccess()
                         queryEarliestTrigger()
                     }
-                    mutableNextTriggerAt.value = earliest
+                    publishChange(earliest)
                     return
                 } catch (cancellation: CancellationException) {
                     throw cancellation
@@ -323,7 +345,14 @@ private fun JdbcTransaction.queryEarliestTrigger(): Instant? =
         .firstOrNull()
         ?.getOrNull(SchedulesTable.triggerAt)
 
-private fun decodeScheduleRow(row: ResultRow): ScheduleRecord = ScheduleRecord(
+private fun findSchedule(scheduleId: Long): ScheduleRecord? =
+    SchedulesTable.selectAll()
+        .where { SchedulesTable.scheduleId eq scheduleId }
+        .singleOrNull()
+        ?.let(::decodeScheduleRow)
+
+/** Decodes a schedule row, including rows from a query joining the target's session metadata. */
+public fun decodeScheduleRow(row: ResultRow): ScheduleRecord = ScheduleRecord(
     scheduleId = row[SchedulesTable.scheduleId],
     target = when (val type = row[SchedulesTable.targetType]) {
         SchedulesTable.AgentTargetType -> ScheduleTarget.BuiltInAgent(AgentId(checkNotNull(row[SchedulesTable.agentId])))

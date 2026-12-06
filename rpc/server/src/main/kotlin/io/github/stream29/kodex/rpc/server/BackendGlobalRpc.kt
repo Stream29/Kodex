@@ -3,6 +3,7 @@
 package io.github.stream29.kodex.rpc.server
 
 import io.github.stream29.kodex.agentcontext.contract.ContextPathEvaluation
+import io.github.stream29.kodex.agentschedule.contract.ManagedScheduleEntry
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRecord
 import io.github.stream29.kodex.agentschedule.contract.ScheduleTarget
 import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
@@ -38,6 +39,8 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.flow
 import kotlinx.io.files.Path
@@ -312,7 +315,44 @@ internal class BackendGlobalRpc(
         description: String,
     ): ScheduleRecord {
         val now = clock.now()
-        val (triggerAt, cron) = when (trigger) {
+        val (triggerAt, cron) = resolveScheduleTrigger(trigger, now)
+        return persistence.scheduleRepository.create(target, triggerAt, cron, description, now)
+    }
+
+    override suspend fun listSchedules(agentId: AgentId): List<ScheduleRecord> = inBackend {
+        persistence.scheduleRepository.list(agentId)
+    }
+
+    override suspend fun listAllSchedules(): List<ManagedScheduleEntry> {
+        ensureAdmission()
+        return persistence.listManagedSchedules()
+    }
+
+    override fun getSchedulesFlow(): Flow<List<ManagedScheduleEntry>> =
+        combine(persistence.scheduleRepository.changesNonce, persistence.scheduleSessionMetadataChanges) { _, _ ->
+            listAllSchedules()
+        }.distinctUntilChanged()
+
+    override suspend fun updateSchedule(
+        scheduleId: Long,
+        trigger: ScheduleTriggerSpec?,
+        description: String?,
+    ): ScheduleRecord = inBackend {
+        if (trigger == null && description == null) {
+            throw globalRejection(BusinessErrorCode.INVALID_SCHEDULE, "Specify a trigger or a description.")
+        }
+        persistence.scheduleRepository.update(scheduleId) { existing ->
+            val resolved = trigger?.let { resolveScheduleTrigger(it, clock.now()) }
+            existing.copy(
+                triggerAt = resolved?.first ?: existing.triggerAt,
+                cron = if (resolved != null) resolved.second else existing.cron,
+                description = description ?: existing.description,
+            )
+        } ?: throw globalRejection(BusinessErrorCode.SCHEDULE_NOT_FOUND, "Schedule $scheduleId not found.")
+    }
+
+    private fun resolveScheduleTrigger(trigger: ScheduleTriggerSpec, now: Instant): Pair<Instant, String?> =
+        when (trigger) {
             is ScheduleTriggerSpec.At -> trigger.triggerAt to null
             is ScheduleTriggerSpec.DelaySeconds -> (now + trigger.seconds.seconds) to null
             is ScheduleTriggerSpec.Cron -> {
@@ -326,12 +366,6 @@ internal class BackendGlobalRpc(
                 next to trigger.expression
             }
         }
-        return persistence.scheduleRepository.create(target, triggerAt, cron, description, now)
-    }
-
-    override suspend fun listSchedules(agentId: AgentId): List<ScheduleRecord> = inBackend {
-        persistence.scheduleRepository.list(agentId)
-    }
 
     override suspend fun deleteSchedule(scheduleId: Long): Boolean = inBackend {
         persistence.scheduleRepository.delete(scheduleId)

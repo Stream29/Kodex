@@ -4,6 +4,8 @@ package io.github.stream29.kodex.rpc.server
 
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.acp.contract.AcpSessionId
+import io.github.stream29.kodex.agentschedule.contract.ScheduleTarget
 import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
@@ -56,6 +58,10 @@ val rpcAuthorizationMatrixTest by testSuite(compartment = { TestCompartment.Real
         val extra = classified - actual
         assertTrue(missing.isEmpty(), "Unclassified GlobalRpc methods (default-deny violation): $missing")
         assertTrue(extra.isEmpty(), "Stale entries in GlobalRpcAuthorizationMatrix: $extra")
+        assertEquals(RpcMethodPolicy.OperatorOnly, GlobalRpcAuthorizationMatrix["listAllSchedules"])
+        assertEquals(RpcMethodPolicy.OperatorOnly, GlobalRpcAuthorizationMatrix["getSchedulesFlow"])
+        assertEquals(RpcMethodPolicy.CliOwnScheduleTargetScoped, GlobalRpcAuthorizationMatrix["updateSchedule"])
+        assertEquals(RpcMethodPolicy.CliOwnScheduleTargetScoped, GlobalRpcAuthorizationMatrix["deleteSchedule"])
     }
 
     test("AgentRuntimeRpcAuthorizationMatrix exhaustively covers every declared AgentRuntimeRpc method") {
@@ -65,6 +71,38 @@ val rpcAuthorizationMatrixTest by testSuite(compartment = { TestCompartment.Real
         val extra = classified - actual
         assertTrue(missing.isEmpty(), "Unclassified AgentRuntimeRpc methods (default-deny violation): $missing")
         assertTrue(extra.isEmpty(), "Stale entries in AgentRuntimeRpcAuthorizationMatrix: $extra")
+    }
+
+    test("Schedule update and delete require the exact stored target for either CLI identity") {
+        withServices { services, _ ->
+            val trigger = Instant.parse("2100-01-01T00:00:00Z")
+            val agentId = AgentId(10)
+            val acpSessionId = AcpSessionId(10)
+            val builtIn = services.schedules.create(agentId, trigger, description = "built-in")
+            val acp = services.schedules.create(ScheduleTarget.AcpSession(acpSessionId), trigger, description = "ACP")
+            val otherAcp = services.schedules.create(ScheduleTarget.AcpSession(AcpSessionId(11)), trigger, description = "other ACP")
+            val agentGlobal = services.authorizedGlobal(RpcCallerIdentity.AgentCli(agentId, "inv-10", FixtureDaemonId))
+            val acpGlobal = services.authorizedGlobal(RpcCallerIdentity.AcpCli(acpSessionId, FixtureDaemonId))
+            val operator = services.authorizedGlobal(RpcCallerIdentity.Operator(allowAgentSql = true))
+
+            assertFailsWith<RpcAuthorizationDeniedException> { acpGlobal.listAllSchedules() }
+            assertFailsWith<RpcAuthorizationDeniedException> { acpGlobal.getSchedulesFlow().first() }
+            for ((caller, ids) in listOf(
+                agentGlobal to listOf(acp.scheduleId, otherAcp.scheduleId, Long.MAX_VALUE),
+                acpGlobal to listOf(builtIn.scheduleId, otherAcp.scheduleId, Long.MAX_VALUE),
+            )) {
+                for (id in ids) {
+                    assertFailsWith<RpcAuthorizationDeniedException> { caller.updateSchedule(id, description = "denied") }
+                    assertFailsWith<RpcAuthorizationDeniedException> { caller.deleteSchedule(id) }
+                }
+            }
+            assertEquals(listOf(builtIn, acp, otherAcp), services.schedules.listAll())
+            assertEquals(acp.copy(description = "ACP edit"), acpGlobal.updateSchedule(acp.scheduleId, description = "ACP edit"))
+            assertEquals(otherAcp.copy(description = "operator edit"), operator.updateSchedule(otherAcp.scheduleId, description = "operator edit"))
+            assertTrue(acpGlobal.deleteSchedule(acp.scheduleId))
+            assertTrue(operator.deleteSchedule(otherAcp.scheduleId))
+            assertEquals(listOf(builtIn), services.schedules.listAll())
+        }
     }
 
     test("AgentCli is denied operator-only and cross-agent operations and receives redacted MCP states") {
@@ -185,6 +223,15 @@ val rpcAuthorizationMatrixTest by testSuite(compartment = { TestCompartment.Real
             val trigger = Instant.parse("2100-01-01T00:00:00Z")
             val own = services.schedules.create(AgentId(10), trigger, description = "own")
             val other = services.schedules.create(AgentId(99), trigger, description = "other")
+            assertFailsWith<RpcAuthorizationDeniedException> { agentGlobal.listAllSchedules() }
+            assertFailsWith<RpcAuthorizationDeniedException> { agentGlobal.getSchedulesFlow().first() }
+            assertEquals(listOf(own, other), cookieGlobal.listAllSchedules().map { it.record })
+            assertEquals(cookieGlobal.listAllSchedules(), cookieGlobal.getSchedulesFlow().first())
+            assertFailsWith<RpcAuthorizationDeniedException> {
+                agentGlobal.updateSchedule(other.scheduleId, description = "not authorized")
+            }
+            assertEquals(own.copy(description = "edited"), agentGlobal.updateSchedule(own.scheduleId, description = "edited"))
+            assertEquals(other, cookieGlobal.updateSchedule(other.scheduleId, description = other.description))
             assertFailsWith<RpcAuthorizationDeniedException> { agentGlobal.deleteSchedule(other.scheduleId) }
             assertTrue(agentGlobal.deleteSchedule(own.scheduleId))
             assertFailsWith<RpcAuthorizationDeniedException> { agentGlobal.deleteSchedule(own.scheduleId) }

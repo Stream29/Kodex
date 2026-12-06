@@ -17,6 +17,10 @@ val sidebarSettingsViewModelTest by testSuite {
             vm.state.first { it.activeRight == ToolWindowId.TerminalSessions }
             vm.toggle(ToolWindowId.Sessions)
             vm.state.first { it.activeLeft == ToolWindowId.Sessions }
+            vm.toggle(ToolWindowId.Schedules)
+            vm.state.first { it.activeLeft == ToolWindowId.Schedules && it.activeRight == ToolWindowId.TerminalSessions }
+            val schedules = UnifiedSettingsStore.open(home, defaultBackendSettings()).frontendSettings.value.sidebars
+            assertEquals(ToolWindowId.Schedules, schedules.activeLeft)
             vm.collapse(ToolWindowSide.Left)
             vm.resizeLeft(19)
             vm.resizeRight(17)

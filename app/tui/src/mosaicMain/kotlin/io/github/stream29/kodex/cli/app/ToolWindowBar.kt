@@ -74,24 +74,31 @@ internal fun toolWindowBarButtons(
     activeRight: ToolWindowId?,
 ): List<ToolWindowBarItem> {
     val labels = when {
-        columns >= 43 -> listOf("[Sessions]", "[ACP Sessions]", "[History]", "[Terminal]")
-        columns >= 40 -> listOf("[Sessions]", "[ACP]", "[History]", "[Terminal]")
-        columns >= 22 -> listOf("[Sess]", "[ACP]", "[Idx]", "[Term]")
-        columns >= 12 -> listOf("[S]", "[A]", "[H]", "[T]")
-        else -> listOf("S", "A", "H", "T")
+        columns >= 54 -> listOf("[Sessions]", "[ACP Sessions]", "[Schedules]", "[History]", "[Terminal]")
+        columns >= 41 -> listOf("[Sessions]", "[ACP]", "[Sched]", "[History]", "[Terminal]")
+        columns >= 27 -> listOf("[Sess]", "[ACP]", "[Sch]", "[Idx]", "[Term]")
+        columns >= 15 -> listOf("[S]", "[A]", "[C]", "[H]", "[T]")
+        else -> listOf("S", "A", "C", "H", "T")
     }
-    val sessions = ToolWindowBarItem(ToolWindowId.Sessions, labels[0])
-    val acp = ToolWindowBarItem(ToolWindowId.AcpSessions, labels[1])
-    val history = ToolWindowBarItem(ToolWindowId.HistoryIndex, labels[2])
-    val terminal = ToolWindowBarItem(ToolWindowId.TerminalSessions, labels[3])
-    val activeLeftButton = if (activeLeft == acp.id) acp else sessions
-    val activeRightButton = if (activeRight == terminal.id) terminal else history
+    val left = listOf(
+        ToolWindowBarItem(ToolWindowId.Sessions, labels[0]),
+        ToolWindowBarItem(ToolWindowId.AcpSessions, labels[1]),
+        ToolWindowBarItem(ToolWindowId.Schedules, labels[2]),
+    )
+    val right = listOf(
+        ToolWindowBarItem(ToolWindowId.HistoryIndex, labels[3]),
+        ToolWindowBarItem(ToolWindowId.TerminalSessions, labels[4]),
+    )
+    val activeLeftButton = left.firstOrNull { it.id == activeLeft } ?: left.first()
+    val activeRightButton = right.firstOrNull { it.id == activeRight } ?: right.first()
     return when {
         columns <= 0 -> emptyList()
         columns == 1 && activeLeft == null && activeRight != null -> listOf(activeRightButton)
         columns == 1 -> listOf(activeLeftButton)
         columns == 2 -> listOf(activeLeftButton, activeRightButton)
-        columns == 3 -> listOf(sessions, acp, activeRightButton)
-        else -> listOf(sessions, acp, history, terminal)
+        columns == 3 -> left.filter { it == activeLeftButton || it == left.first { it != activeLeftButton } } +
+            activeRightButton
+        columns == 4 -> left + activeRightButton
+        else -> left + right
     }
 }

@@ -196,6 +196,69 @@ val postgresScheduleRepositoryTest by testSuite {
         }
     }
 
+    test("ordered catalog and atomic edits preserve identity and publish changes only after successful writes") {
+        runTest {
+            withIsolatedSchedulePostgres { db ->
+                db.transaction {
+                    for (id in 7..8) {
+                        AgentsTable.insert {
+                            it[agentId] = id
+                            it[rootAgentId] = id
+                        }
+                    }
+                }
+                val repo = backgroundScope.PostgresScheduleRepository(db, StandardTestDispatcher(testScheduler))
+                val created = Instant.parse("2026-11-15T10:00:00Z")
+                val earlier = Instant.parse("2026-11-15T10:05:00Z")
+                val later = Instant.parse("2026-11-15T10:10:00Z")
+                assertEquals(0L, repo.changesNonce.value)
+                val edited = repo.create(AgentId(7), later, null, "original", created)
+                val tied = repo.create(AgentId(8), later, null, "tied", created)
+                val first = repo.create(AgentId(8), earlier, null, "first", created)
+                assertEquals(listOf(first, edited, tied), repo.listAll())
+                assertEquals(edited, repo.get(edited.scheduleId))
+                assertEquals(3L, repo.changesNonce.value)
+
+                val cron = assertNotNull(repo.update(edited.scheduleId, earlier, " */5 * * * * ", "recurring"))
+                assertEquals(edited.copy(triggerAt = earlier, cron = "*/5 * * * *", description = "recurring"), cron)
+                assertEquals(listOf(cron, first, tied), repo.listAll())
+                assertEquals(4L, repo.changesNonce.value)
+
+                // An edit waiting for handoff settlement must preserve the advanced trigger.
+                val descriptionOnly = repo.withHandoffLock {
+                    val pending = async { repo.update(cron.scheduleId) { it.copy(description = "") } }
+                    runCurrent()
+                    assertFalse(pending.isCompleted)
+                    assertFalse(repo.advanceIfAt(cron.scheduleId, later, later))
+                    assertEquals(4L, repo.changesNonce.value)
+                    assertTrue(repo.advanceIfAt(cron.scheduleId, earlier, later))
+                    pending
+                }
+                val renamed = assertNotNull(descriptionOnly.await())
+                assertEquals(cron.copy(triggerAt = later, description = ""), renamed)
+                assertEquals(6L, repo.changesNonce.value)
+
+                assertFailsWith<IllegalArgumentException> { repo.update(edited.scheduleId, later, "bad cron", "rejected") }
+                assertNull(repo.update(Long.MAX_VALUE, later, null, "absent"))
+                assertNull(repo.get(Long.MAX_VALUE))
+                assertFalse(repo.deleteIfAt(edited.scheduleId, earlier))
+                assertEquals(renamed, repo.get(edited.scheduleId))
+                assertEquals(6L, repo.changesNonce.value)
+
+                assertEquals(
+                    renamed.copy(triggerAt = earlier, cron = null),
+                    repo.update(edited.scheduleId, earlier, null, renamed.description),
+                )
+                assertTrue(repo.advance(edited.scheduleId, later))
+                assertTrue(repo.delete(edited.scheduleId))
+                assertTrue(repo.deleteIfAt(first.scheduleId, earlier))
+                assertEquals(10L, repo.changesNonce.value)
+                assertEquals(later, repo.nextTriggerAt.value)
+                assertEquals(listOf(tied), repo.listAll())
+            }
+        }
+    }
+
     test("deleteForSessionInTransaction and FK ON DELETE CASCADE remove root and child agent schedules cleanly") {
         runTest {
             withIsolatedSchedulePostgres { db ->
@@ -280,6 +343,7 @@ val postgresScheduleRepositoryTest by testSuite {
                 assertFailsWith<PostgresFailure> { repo.create(AgentId(7), first, null, "rollback", first) }
                 runCurrent()
                 assertNull(repo.nextTriggerAt.value)
+                assertEquals(0L, repo.changesNonce.value)
                 assertTrue(repo.list(AgentId(7)).isEmpty())
 
                 db.transaction { exec("DROP TRIGGER reject_insert ON schedules") }
@@ -289,6 +353,7 @@ val postgresScheduleRepositoryTest by testSuite {
 
                 db.transaction { exec("CREATE TRIGGER reject_update AFTER UPDATE ON schedules FOR EACH ROW EXECUTE FUNCTION reject_sched_fn()") }
                 assertFailsWith<PostgresFailure> { repo.advance(saved.scheduleId, changed) }
+                assertFailsWith<PostgresFailure> { repo.update(saved.scheduleId, changed, null, "rollback") }
                 runCurrent()
                 assertEquals(first, repo.nextTriggerAt.value)
 
@@ -297,6 +362,7 @@ val postgresScheduleRepositoryTest by testSuite {
                 runCurrent()
                 assertEquals(first, repo.nextTriggerAt.value)
                 assertEquals(listOf(saved), repo.list(AgentId(7)))
+                assertEquals(1L, repo.changesNonce.value)
             }
         }
     }
@@ -322,11 +388,14 @@ val postgresScheduleRepositoryTest by testSuite {
                     }
                 }
                 assertEquals(first, writer.nextTriggerAt.value)
+                assertEquals(1L, writer.changesNonce.value)
 
                 val afterCommit = db.transaction { writer.deleteForSessionInTransaction(this, AgentId(7)) }
                 assertEquals(first, writer.nextTriggerAt.value, "Do not mutate before after-commit runs")
+                assertEquals(1L, writer.changesNonce.value)
                 afterCommit()
                 assertNull(writer.nextTriggerAt.value, "Local projection updates synchronously after commit")
+                assertEquals(2L, writer.changesNonce.value)
             }
         }
     }

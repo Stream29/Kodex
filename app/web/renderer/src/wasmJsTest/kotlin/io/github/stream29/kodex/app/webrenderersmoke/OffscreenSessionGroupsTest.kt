@@ -164,6 +164,7 @@ val offscreenSessionGroupsTest by testSuite {
             val controls = mapOf(
                 "Sessions" to ToolWindowId.Sessions,
                 "ACP Sessions" to ToolWindowId.AcpSessions,
+                "Schedules" to ToolWindowId.Schedules,
                 "History Index" to ToolWindowId.HistoryIndex,
                 "Terminal" to ToolWindowId.TerminalSessions,
             )
@@ -205,6 +206,7 @@ val offscreenSessionGroupsTest by testSuite {
                 }
                 assertTrue(scene.control("Sessions").boundsInWindow.right <= 40)
                 assertTrue(scene.control("ACP Sessions").boundsInWindow.right <= 40)
+                assertTrue(scene.control("Schedules").boundsInWindow.right <= 40)
                 assertTrue(scene.control("History Index").boundsInWindow.left >= 200)
                 scene.clickDescription("Sessions")
                 expectSelection("Click Sessions", ToolWindowId.Sessions, null)
@@ -214,6 +216,8 @@ val offscreenSessionGroupsTest by testSuite {
                 expectSelection("Enter on History Index", ToolWindowId.Sessions, ToolWindowId.HistoryIndex)
                 scene.clickDescription("ACP Sessions")
                 expectSelection("Click ACP Sessions", ToolWindowId.AcpSessions, ToolWindowId.HistoryIndex)
+                scene.clickDescription("Schedules")
+                expectSelection("Click Schedules", ToolWindowId.Schedules, ToolWindowId.HistoryIndex)
                 scene.clickDescription("Sessions")
                 expectSelection("Return to Sessions", ToolWindowId.Sessions, ToolWindowId.HistoryIndex)
                 scene.clickDescription("Terminal")

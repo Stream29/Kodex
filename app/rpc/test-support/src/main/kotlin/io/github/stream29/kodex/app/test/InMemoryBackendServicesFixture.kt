@@ -2,8 +2,11 @@
 
 package io.github.stream29.kodex.app.test
 
+import io.github.stream29.kodex.acp.contract.AcpSessionId
+import io.github.stream29.kodex.agentsession.inmemory.InMemoryAcpScheduleSession
 import com.sun.net.httpserver.HttpServer
 import io.github.stream29.kodex.agenteventbus.AgentEventBus
+import io.github.stream29.kodex.agentschedule.contract.ManagedScheduleEntry
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRecord
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRepository
 import io.github.stream29.kodex.agentschedule.contract.nextCronTriggerAt
@@ -89,10 +92,12 @@ public fun createInMemoryBackendPersistence(
     owner: CoroutineScope,
     dependencies: KodexAgentDependencies,
     checkAdmission: () -> Unit = {},
+    acpSessions: Map<AcpSessionId, InMemoryAcpScheduleSession> = emptyMap(),
 ): BackendPersistence = TestInMemoryBackendPersistence(
     owner = owner,
     dependencies = dependencies,
     checkAdmission = checkAdmission,
+    acpSessions = acpSessions,
 )
 
 /** Runs [withBackendServicesWithPersistence] backed by an in-memory [BackendPersistence]. */
@@ -220,6 +225,7 @@ private class TestInMemoryBackendPersistence(
     private val dependencies: KodexAgentDependencies,
     private val checkAdmission: () -> Unit,
     additionalDaemons: List<String> = emptyList(),
+    private val acpSessions: Map<AcpSessionId, InMemoryAcpScheduleSession> = emptyMap(),
 ) : BackendPersistence {
     private val daemons = (listOf(TestDaemonId) + additionalDaemons).map { id ->
         EnvironmentDescriptor(
@@ -260,6 +266,11 @@ private class TestInMemoryBackendPersistence(
     )
 
     override val sessionRepository: KodexSessionRepository = sessions
+
+    override suspend fun listManagedSchedules(): List<ManagedScheduleEntry> {
+        ensureAdmission()
+        return sessions.listManagedSchedules(scheduleRepository, acpSessions)
+    }
 
     override fun ensureAdmission() {
         persistenceScope.ensureActive()

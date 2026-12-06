@@ -15,7 +15,9 @@ public enum class ToolWindowId(public val side: ToolWindowSide) {
     @SerialName("terminal_sessions")
     TerminalSessions(ToolWindowSide.Right),
     @SerialName("acp_sessions")
-    AcpSessions(ToolWindowSide.Left);
+    AcpSessions(ToolWindowSide.Left),
+    @SerialName("schedules")
+    Schedules(ToolWindowSide.Left);
 
     /** Clicking the active tool closes its own side; selecting another leaves that side open. */
     public fun toggle(current: ToolWindowId?): ToolWindowId? {

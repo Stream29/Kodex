@@ -5,6 +5,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.app.acp.AcpCatalogViewModel
 import io.github.stream29.kodex.app.acp.AcpSessionTabViewModel
 import io.github.stream29.kodex.app.acp.NewAcpSessionViewModel
+import io.github.stream29.kodex.app.schedules.SchedulesCatalogViewModel
 import io.github.stream29.kodex.app.agent.contract.AgentSettingsViewModel
 import io.github.stream29.kodex.app.agent.contract.AgentViewModel
 import io.github.stream29.kodex.app.agent.contract.AgentLifecycleState
@@ -60,6 +61,8 @@ public interface ApplicationViewModel : AutoCloseable {
     public val sessionCatalog: SessionGroupsViewModel? get() = null
     /** Stable ACP catalog when the host supplies ACP access. */
     public val acpCatalog: AcpCatalogViewModel? get() = null
+    /** Lazily owned global schedules catalog when the host supplies a schedules port. */
+    public val schedulesCatalog: SchedulesCatalogViewModel? get() = null
     /** Stable ACP creation draft, separate from both persisted tabs and [newSession]. */
     public val newAcpSession: NewAcpSessionViewModel? get() = null
     /** The exclusive overlay; children are borrowed by its renderer. */

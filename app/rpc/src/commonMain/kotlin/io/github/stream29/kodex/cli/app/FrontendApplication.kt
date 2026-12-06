@@ -3,6 +3,7 @@
 package io.github.stream29.kodex.cli.app
 
 import io.github.oshai.kotlinlogging.KotlinLogging
+import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
@@ -12,6 +13,7 @@ import io.github.stream29.kodex.app.application.contract.*
 import io.github.stream29.kodex.app.pathpicker.contract.DirectoryPickerDependencies
 import io.github.stream29.kodex.app.pathpicker.contract.DirectoryPickerViewModel
 import io.github.stream29.kodex.app.pathpicker.createDirectoryPickerViewModel
+import io.github.stream29.kodex.app.schedules.SchedulesCatalogPort
 import io.github.stream29.kodex.app.session.contract.NewSessionViewModelArguments
 import io.github.stream29.kodex.app.settings.contract.*
 import io.github.stream29.kodex.app.settings.createOpenAiLoginViewModel
@@ -29,6 +31,7 @@ import io.github.stream29.kodex.rpc.client.http.httpAgentBusiness
 import io.github.stream29.kodex.rpc.client.http.httpAgentPreview
 import io.github.stream29.kodex.rpc.client.http.httpGlobalBusiness
 import io.github.stream29.kodex.rpc.client.http.httpOAuthAttemptBusiness
+import io.github.stream29.kodex.rpc.contract.GlobalRpc
 import io.github.stream29.kodex.rpc.contract.http.AcpBusiness
 import io.github.stream29.kodex.rpc.contract.http.AgentBusiness
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusiness
@@ -106,8 +109,20 @@ public actual fun httpFrontendServices(client: BusinessHttpClient): FrontendAppl
             recentEnvironment = domains.recentEnvironment,
             reportFrontendError = global::reportFrontendError,
             acp = acp,
+            schedules = RpcSchedulesCatalog(globalBusinessViewPort(global)),
         )
     }
+
+private class RpcSchedulesCatalog(private val global: GlobalRpc) : SchedulesCatalogPort {
+    override suspend fun listAllSchedules() = global.listAllSchedules()
+    override fun getSchedulesFlow() = global.getSchedulesFlow()
+    override suspend fun updateSchedule(scheduleId: Long, trigger: ScheduleTriggerSpec?, description: String?) {
+        global.updateSchedule(scheduleId, trigger, description)
+    }
+    override suspend fun deleteSchedule(scheduleId: Long) {
+        global.deleteSchedule(scheduleId)
+    }
+}
 
 private suspend fun renameHttpRootSession(
     global: GlobalBusiness,
@@ -259,6 +274,7 @@ private fun legacyFrontendServices(connection: FrontendRpcConnection): FrontendA
             sidebarSettings = createSidebarSettingsViewModel(settings, frontendScope, applicationWidth != null),
             recentEnvironment = recentEnvironment.orEmpty(),
             reportFrontendError = services.global::reportFrontendError,
+            schedules = RpcSchedulesCatalog(services.global),
         )
     }
 
@@ -294,6 +310,7 @@ private suspend fun <R> assembleFrontendApplication(
             CoroutineScope(frontendScope.coroutineContext + CoroutineExceptionHandler { _, error -> reportUnhandledError(error) }),
             sessionGroups = binding.sessionGroups,
             acpBusiness = binding.acp,
+            schedules = binding.schedules,
         )
         application = root
         frontendScope.launch(start = CoroutineStart.UNDISPATCHED) {

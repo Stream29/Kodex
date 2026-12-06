@@ -21,5 +21,8 @@ kotlin {
         commonTest.dependencies {
             implementation(libs.kotlinx.serialization.json)
         }
+        wasmJsTest.dependencies {
+            implementation(npm("@js-joda/timezone", "2.19.0"))
+        }
     }
 }

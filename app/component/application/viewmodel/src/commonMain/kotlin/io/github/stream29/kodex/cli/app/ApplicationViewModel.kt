@@ -3,6 +3,7 @@ package io.github.stream29.kodex.cli.app
 import io.github.stream29.kodex.acp.contract.AcpEnvironmentSummary
 import io.github.stream29.kodex.acp.contract.AcpSessionId
 import io.github.stream29.kodex.acp.contract.AcpSessionStateValue
+import io.github.stream29.kodex.agentschedule.contract.ScheduleTarget
 import io.github.stream29.kodex.app.application.contract.AcpSessionDeleteViewModel
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.app.acp.AcpSessionTabViewModel
@@ -27,6 +28,10 @@ import io.github.stream29.kodex.app.sessionrename.contract.SessionRenameViewMode
 import io.github.stream29.kodex.app.application.contract.RenameSessionPopupViewModel
 import io.github.stream29.kodex.app.pathpicker.contract.DirectoryPickerLoadState
 import io.github.stream29.kodex.app.pathpicker.contract.DirectoryPickerViewModel
+import io.github.stream29.kodex.app.schedules.ScheduleCatalogFocus
+import io.github.stream29.kodex.app.schedules.ScheduleSessionKey
+import io.github.stream29.kodex.app.schedules.SchedulesCatalogPort
+import io.github.stream29.kodex.app.schedules.createSchedulesCatalogViewModel
 import io.github.stream29.kodex.app.workingdirectory.createWorkingDirectoryViewModel
 import io.github.stream29.kodex.app.workingdirectory.createWorkspaceDirectoryViewModel
 import io.github.stream29.kodex.app.workingdirectory.contract.WorkingDirectoryDependencies
@@ -56,6 +61,8 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
@@ -69,10 +76,11 @@ public actual fun createApplicationViewModel(
     ownerScope: CoroutineScope,
     sessionGroups: ApplicationSessionCatalog?,
     acpBusiness: AcpBusiness?,
+    schedules: SchedulesCatalogPort?,
 ): ApplicationViewModel = ApplicationViewModelImpl(
     sessions, newSessionFactory,
     settingsFactory, loginFactory, { path, _ -> createDirectoryPicker(path) }, newSessionArguments,
-    ownerScope, sessionGroups, acpBusiness,
+    ownerScope, sessionGroups, acpBusiness, schedules,
 )
 
 public actual fun createApplicationViewModel(
@@ -85,10 +93,11 @@ public actual fun createApplicationViewModel(
     ownerScope: CoroutineScope,
     sessionGroups: ApplicationSessionCatalog?,
     acpBusiness: AcpBusiness?,
+    schedules: SchedulesCatalogPort?,
 ): ApplicationViewModel = ApplicationViewModelImpl(
     sessions, newSessionFactory,
     settingsFactory, loginFactory, createDirectoryPicker, newSessionArguments,
-    ownerScope, sessionGroups, acpBusiness,
+    ownerScope, sessionGroups, acpBusiness, schedules,
 )
 
 /**
@@ -108,6 +117,7 @@ internal class ApplicationViewModelImpl(
     ownerScope: CoroutineScope,
     private val sessionGroups: ApplicationSessionCatalog? = null,
     private val acpBusiness: AcpBusiness? = null,
+    private val schedules: SchedulesCatalogPort? = null,
 ) : ApplicationViewModel {
     constructor(
         sessions: PersistedSessionViewModelRegistry,
@@ -201,6 +211,24 @@ internal class ApplicationViewModelImpl(
     }
     override val acpCatalog get() = lazyAcpCatalog.value
     override val newAcpSession get() = lazyNewAcpSession.value
+
+    private val lazySchedules = lazy {
+        schedules?.takeUnless { closed.value }?.let { port ->
+            createSchedulesCatalogViewModel(
+                commands, port,
+                onOpenSession = { id -> commands.launch { openSession(id) } },
+                onOpenAgent = { id -> commands.launch { openAgent(id) } },
+                onOpenAcpSession = { id -> commands.launch { openAcpSession(id) } },
+            ).also { catalog ->
+                catalog.setFocus(navigation.value.scheduleFocus())
+                commands.launch {
+                    navigation.map { it.scheduleFocus() }.distinctUntilChanged()
+                        .collect(catalog::setFocus)
+                }
+            }
+        }
+    }
+    override val schedulesCatalog get() = lazySchedules.value
 
     private val mutableNavigation = MutableStateFlow(
         ApplicationNavigationState(
@@ -1004,6 +1032,7 @@ internal class ApplicationViewModelImpl(
         if (lazyCatalog.isInitialized()) lazyCatalog.value?.close()
         if (lazyAcpCatalog.isInitialized()) acpCatalog?.close()
         if (lazyNewAcpSession.isInitialized()) newAcpSession?.close()
+        if (lazySchedules.isInitialized()) lazySchedules.value?.close()
         (mutablePopup.value as? ApplicationPopupState.Open)?.let(::closePopupChild)
         mutablePopup.value = ApplicationPopupState.Closed
         newSession.close()
@@ -1038,6 +1067,18 @@ internal class ApplicationViewModelImpl(
         commandOwner.ensureActive()
     }
 }
+
+private fun ApplicationNavigationState.scheduleFocus(): ScheduleCatalogFocus? =
+    when (val selected = selectedApplicationTab) {
+        is ApplicationTab.BuiltInAgent -> selectedRootAgentId?.let { rootAgentId ->
+            ScheduleCatalogFocus(ScheduleSessionKey.BuiltIn(rootAgentId), ScheduleTarget.BuiltInAgent(selected.tab.agentId))
+        }
+        is ApplicationTab.AcpSession -> {
+            val sessionId = selected.tab.sessionId
+            ScheduleCatalogFocus(ScheduleSessionKey.Acp(sessionId), ScheduleTarget.AcpSession(sessionId))
+        }
+        null -> null
+    }
 
 private class ApplicationSessionRenameAdapter(
     override val target: PersistedSessionViewModel,

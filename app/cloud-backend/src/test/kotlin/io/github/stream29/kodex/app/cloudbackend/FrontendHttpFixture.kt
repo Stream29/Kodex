@@ -1,5 +1,8 @@
 package io.github.stream29.kodex.app.cloudbackend
 
+import io.github.stream29.kodex.agentschedule.contract.ManagedScheduleEntry
+import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
+import io.github.stream29.kodex.agentschedule.contract.nextCronTriggerAt
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.postgres.PostgresConfig
 import io.github.stream29.kodex.agentstorage.postgres.PostgresCredentials
@@ -64,8 +67,10 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
@@ -327,7 +332,32 @@ internal class FrontendHttpFixture(
         unary(GlobalBusinessRoutes.changeAccessPassword) { _, input -> access.changeAccessPassword(input) }
         unary(GlobalBusinessRoutes.logoutAllBrowserSessions) { _, _ -> access.logoutAllBrowserSessions() }
         deleteSchedule(schedules::get, schedules::delete)
+        unary(GlobalBusinessRoutes.listAllSchedules) { _, _ -> readManagedSchedules() }
+        stream(GlobalBusinessRoutes.getSchedulesFlow) { _, _ ->
+            schedules.changesNonce.map { readManagedSchedules() }.distinctUntilChanged()
+        }
+        updateSchedule(schedules::get) { id, trigger, description ->
+            if (trigger == null && description == null) throw BusinessRejected(BusinessErrorCode.INVALID_SCHEDULE)
+            schedules.update(id) { record ->
+                val now = Clock.System.now()
+                val at = when (trigger) {
+                    null -> record.triggerAt
+                    is ScheduleTriggerSpec.At -> trigger.triggerAt
+                    is ScheduleTriggerSpec.DelaySeconds -> now + trigger.seconds.seconds
+                    is ScheduleTriggerSpec.Cron -> try {
+                        nextCronTriggerAt(trigger.expression, now)
+                    } catch (_: IllegalArgumentException) {
+                        throw BusinessRejected(BusinessErrorCode.INVALID_SCHEDULE)
+                    }
+                }
+                val cron = if (trigger == null) record.cron else (trigger as? ScheduleTriggerSpec.Cron)?.expression
+                record.copy(triggerAt = at, cron = cron, description = description ?: record.description)
+            } ?: throw BusinessRejected(BusinessErrorCode.SCHEDULE_NOT_FOUND)
+        }
     }
+
+    private suspend fun readManagedSchedules(): List<ManagedScheduleEntry> =
+        schedules.listAll().map { ManagedScheduleEntry(it, it.agentId) }
 
     private fun requireAgent(id: AgentId) {
         if (id != FixtureAgent) throw BusinessRejected(BusinessErrorCode.AGENT_NOT_FOUND)

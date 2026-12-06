@@ -118,6 +118,10 @@ private class HttpGlobalBusiness(
     override suspend fun listAcpSessionSchedules(acpSessionId: AcpSessionId) =
         http.unary(G.listAcpSessionSchedules, P.AcpSession(acpSessionId), Unit)
     override suspend fun deleteSchedule(scheduleId: Long) = call(G.deleteSchedule, B.DeleteSchedule(scheduleId))
+    override suspend fun listAllSchedules() = call(G.listAllSchedules)
+    override fun getSchedulesFlow() = watch(G.getSchedule)
+    override suspend fun updateSchedule(scheduleId: Long, trigger: ScheduleTriggerSpec?, description: String?) =
+        call(G.updateSchedule, B.UpdateSchedule(scheduleId, trigger, description))
 
     override suspend fun archiveSession(rootAgentId: AgentId) = http.unary(G.archiveSession, P.Root(rootAgentId), Unit)
     override suspend fun unarchiveSession(rootAgentId: AgentId) = http.unary(G.unarchiveSession, P.Root(rootAgentId), Unit)

@@ -49,7 +49,7 @@ public sealed interface CliPayloadInput<out T> {
     public data object Stdin : CliPayloadInput<Nothing>
 }
 
-/** Validated trigger specification for `kodex schedule create`. */
+/** Validated trigger specification for `kodex schedule create` and `update`. */
 public sealed interface CliScheduleTrigger {
     public data class DelaySeconds(public val seconds: Long) : CliScheduleTrigger {
         init {
@@ -375,9 +375,10 @@ public class AskGetCommand : KodexAgentToolCommand(
 
 public class ScheduleCommand : KodexGroupCommand(
     "schedule",
-    "Create, list, or delete persisted one-shot and recurring cron schedules.",
+    "Create, list, update, or delete persisted one-shot and recurring cron schedules.",
     ScheduleCreateCommand(),
     ScheduleListCommand(),
+    ScheduleUpdateCommand(),
     ScheduleDeleteCommand(),
     isToolGroup = true,
 )
@@ -395,20 +396,46 @@ public class ScheduleCreateCommand : ScheduleTargetCommand(
     "Create a persisted one-shot (--delay-seconds / --at) or recurring (--cron) schedule.",
 ) {
     public val description: String by option("--description", "-d", metavar = "TEXT", help = "Reminder description.").required()
-    public val trigger: CliScheduleTrigger by mutuallyExclusiveOptions(
+    public val trigger: CliScheduleTrigger by scheduleTriggerOptions().required()
+}
+
+private fun ParameterHolder.scheduleTriggerOptions(): MutuallyExclusiveOptions<CliScheduleTrigger, CliScheduleTrigger?> =
+    mutuallyExclusiveOptions(
         option("--delay-seconds", metavar = "SECONDS", help = "One-shot delay in positive seconds.")
             .long().convert { CliScheduleTrigger.DelaySeconds(it) },
         option("--at", metavar = "INSTANT", help = "One-shot ISO-8601 trigger instant.")
             .convert { CliScheduleTrigger.At(Instant.parse(it)) },
-        option("--cron", metavar = "EXPR", help = "Recurring 5-field UTC cron expression.")
+        option("--cron", metavar = "EXPR", help = "Recurring 5-field cron expression in the backend time zone.")
             .convert { CliScheduleTrigger.Cron(it.trim()) },
-    ).single().required()
-}
+    ).single()
 
 public class ScheduleListCommand : ScheduleTargetCommand(
     "list",
     "List active persisted schedules for an Agent or ACP session.",
-)
+) {
+    public val all: Boolean by option("--all", help = "List the active schedule catalog (requires Operator access).").flag()
+
+    public override fun validate() {
+        super.validate()
+        if (all && agent.agentId != null) throw UsageError("--all and --agent cannot be used together.")
+        if (all && acpSessionId != null) throw UsageError("--all and --acp-session cannot be used together.")
+    }
+}
+
+public class ScheduleUpdateCommand : KodexToolLeafCommand(
+    "update",
+    "Update a schedule's description or replace its one-shot/cron trigger by schedule ID.",
+) {
+    public val scheduleId: Long by argument("schedule-id", help = "Schedule ID to update.").long()
+    public val description: String? by option("--description", "-d", metavar = "TEXT", help = "New reminder description.")
+    public val trigger: CliScheduleTrigger? by scheduleTriggerOptions()
+
+    public override fun validate() {
+        if (description == null && trigger == null) {
+            throw UsageError("Provide --description or one of --delay-seconds, --at, and --cron.")
+        }
+    }
+}
 
 public class ScheduleDeleteCommand : KodexToolLeafCommand(
     "delete",

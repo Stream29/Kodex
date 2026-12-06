@@ -77,15 +77,14 @@ internal fun launchCloudScheduleRunner(
                 hadDeliveryFailure = true
                 break
             }
-            val receiptKey = "${record.scheduleId}:${record.triggerAt.toEpochMilliseconds()}"
             val target = record.target
             val acp = if (target is ScheduleTarget.AcpSession) acpSessions() else null
-            val handoffSucceeded = try {
+            try {
                 schedules.withHandoffLock {
-                    if (!schedules.existsAt(record.scheduleId, record.triggerAt)) {
-                        // Schedule was deleted before durable handoff; deletion wins.
-                        return@withHandoffLock false
-                    }
+                    // An edit can change the description/cron without moving this occurrence.
+                    val current = schedules.get(record.scheduleId)
+                        ?.takeIf { it.triggerAt == record.triggerAt } ?: return@withHandoffLock
+                    val receiptKey = "${current.scheduleId}:${current.triggerAt.toEpochMilliseconds()}"
                     val targetExists = when (target) {
                         is ScheduleTarget.BuiltInAgent -> {
                             if (sessions.getAgentRecord(target.agentId) == null) {
@@ -97,7 +96,7 @@ internal fun launchCloudScheduleRunner(
                                     control = TurnControl.Steer(
                                         commandId = "schedule:$receiptKey",
                                         targetEpoch = null,
-                                        events = listOf(StableScheduleEvent(record.scheduleId, record.description)),
+                                        events = listOf(StableScheduleEvent(current.scheduleId, current.description)),
                                     ),
                                 )
                                 true
@@ -105,59 +104,44 @@ internal fun launchCloudScheduleRunner(
                         }
                         is ScheduleTarget.AcpSession ->
                             checkNotNull(acp) { "ACP session service is not ready." }.deliverSystemEvent(
-                                target.acpSessionId, receiptKey, record.scheduleId, record.description,
+                                target.acpSessionId, receiptKey, current.scheduleId, current.description,
                             )
                     }
                     if (!targetExists) {
                         runnerLogger.warn {
-                            "Dropping orphan schedule ${record.scheduleId} for missing target $target."
+                            "Dropping orphan schedule ${current.scheduleId} for missing target $target."
                         }
-                        schedules.deleteIfAt(record.scheduleId, record.triggerAt)
+                        schedules.deleteIfAt(current.scheduleId, current.triggerAt)
+                        return@withHandoffLock
                     }
-                    targetExists
+                    // Keep the lock through settlement so a partial edit sees the advanced row
+                    // (or a missing one-shot). Keep the receipt when settlement fails for dedup.
+                    withContext(NonCancellable) {
+                        val nextAt = current.cron?.let { cron ->
+                            runCatching { nextCronTriggerAt(cron, maxOf(fireTime, current.triggerAt)) }.getOrNull()
+                        }
+                        if (nextAt == null) {
+                            schedules.deleteIfAt(current.scheduleId, current.triggerAt)
+                        } else {
+                            schedules.advanceIfAt(current.scheduleId, current.triggerAt, nextAt)
+                        }
+                        runCatching {
+                            when (target) {
+                                is ScheduleTarget.BuiltInAgent ->
+                                    sessions.turnStore.clearScheduleTriggerReceipt(target.agentId, receiptKey)
+                                is ScheduleTarget.AcpSession ->
+                                    checkNotNull(acp).clearSystemEventReceipt(target.acpSessionId, receiptKey)
+                            }
+                        }
+                    }
                 }
             } catch (cancellation: CancellationException) {
                 throw cancellation
             } catch (failure: Exception) {
                 runnerLogger.warn(failure) {
-                    "Failed durable handoff for schedule ${record.scheduleId} (target $target); will retry."
+                    "Failed to hand off or settle schedule ${record.scheduleId} (target $target); will retry."
                 }
                 hadDeliveryFailure = true
-                false
-            }
-            if (!handoffSucceeded) continue
-
-            // Settle in PG conditionally by (scheduleId, triggerAt) under projectionMutex,
-            // then clean up the Redis dedup receipt.
-            withContext(NonCancellable) {
-                try {
-                    val cronExpr = record.cron
-                    val nextAt = if (cronExpr == null) {
-                        null
-                    } else {
-                        runCatching { nextCronTriggerAt(cronExpr, maxOf(fireTime, record.triggerAt)) }.getOrNull()
-                    }
-                    if (nextAt == null) {
-                        schedules.deleteIfAt(record.scheduleId, record.triggerAt)
-                    } else {
-                        schedules.advanceIfAt(record.scheduleId, record.triggerAt, nextAt)
-                    }
-                    runCatching {
-                        when (target) {
-                            is ScheduleTarget.BuiltInAgent ->
-                                sessions.turnStore.clearScheduleTriggerReceipt(target.agentId, receiptKey)
-                            is ScheduleTarget.AcpSession ->
-                                checkNotNull(acp).clearSystemEventReceipt(target.acpSessionId, receiptKey)
-                        }
-                    }
-                } catch (cancellation: CancellationException) {
-                    throw cancellation
-                } catch (settlementFailure: Exception) {
-                    runnerLogger.warn(settlementFailure) {
-                        "Failed to settle schedule ${record.scheduleId} in PG after durable handoff; receipt retained for dedup."
-                    }
-                    hadDeliveryFailure = true
-                }
             }
         }
         if (hadDeliveryFailure) {

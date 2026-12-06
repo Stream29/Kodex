@@ -13,7 +13,7 @@ val acpCliBusinessAuthorizationTest by testSuite {
         val decisions = BusinessRoutes.all.associate { it.id to it.authorizationFor(caller) }
         assertEquals(expectedAllowed, decisions.filterValues { it == BusinessAuthorization.Allowed }.keys)
         assertEquals(
-            setOf("G50", "G77", "G78"),
+            setOf("G50", "G74", "G77", "G78"),
             decisions.filterValues { it == BusinessAuthorization.CheckBoundAcpSession }.keys,
         )
         assertTrue(BusinessRoutes.all.filter { it.policy == BusinessPolicy.OperatorOnly }.all {

@@ -2,6 +2,7 @@
 
 package io.github.stream29.kodex.cli.app
 
+import io.github.stream29.kodex.agentschedule.contract.ManagedScheduleEntry
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRecord
 import io.github.stream29.kodex.agentschedule.contract.ScheduleTarget
 import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
@@ -391,6 +392,12 @@ internal fun resolveScheduleTarget(command: ScheduleTargetCommand, env: (String)
     }
 }
 
+private fun CliScheduleTrigger.toScheduleTriggerSpec(): ScheduleTriggerSpec = when (this) {
+    is CliScheduleTrigger.DelaySeconds -> ScheduleTriggerSpec.DelaySeconds(seconds)
+    is CliScheduleTrigger.At -> ScheduleTriggerSpec.At(triggerAt)
+    is CliScheduleTrigger.Cron -> ScheduleTriggerSpec.Cron(expression)
+}
+
 private fun McpManagedServerState.toolListSummary(): String = description.ifBlank {
     val status = if (!enabled) {
         "disabled"
@@ -530,24 +537,30 @@ internal suspend fun executeCliToolCommand(
             writeStdout(CliToolJson.encodeToString(AskUserEntry.serializer(), entry))
         }
         is ScheduleCreateCommand -> {
-            val target = resolveScheduleTarget(command, env)
-            val triggerSpec = when (val trigger = command.trigger) {
-                is CliScheduleTrigger.DelaySeconds -> ScheduleTriggerSpec.DelaySeconds(trigger.seconds)
-                is CliScheduleTrigger.At -> ScheduleTriggerSpec.At(trigger.triggerAt)
-                is CliScheduleTrigger.Cron -> ScheduleTriggerSpec.Cron(trigger.expression)
-            }
-            val created = when (target) {
+            val triggerSpec = command.trigger.toScheduleTriggerSpec()
+            val created = when (val target = resolveScheduleTarget(command, env)) {
                 is ScheduleTarget.BuiltInAgent -> services.global.createSchedule(target.agentId, triggerSpec, command.description)
                 is ScheduleTarget.AcpSession -> services.global.createAcpSessionSchedule(target.acpSessionId, triggerSpec, command.description)
             }
             writeStdout(CliToolJson.encodeToString(ScheduleRecord.serializer(), created))
         }
         is ScheduleListCommand -> {
-            val records = when (val target = resolveScheduleTarget(command, env)) {
-                is ScheduleTarget.BuiltInAgent -> services.global.listSchedules(target.agentId)
-                is ScheduleTarget.AcpSession -> services.global.listAcpSessionSchedules(target.acpSessionId)
+            if (command.all) {
+                val records = services.global.listAllSchedules()
+                writeStdout(CliToolJson.encodeToString(ListSerializer(ManagedScheduleEntry.serializer()), records))
+            } else {
+                val records = when (val target = resolveScheduleTarget(command, env)) {
+                    is ScheduleTarget.BuiltInAgent -> services.global.listSchedules(target.agentId)
+                    is ScheduleTarget.AcpSession -> services.global.listAcpSessionSchedules(target.acpSessionId)
+                }
+                writeStdout(CliToolJson.encodeToString(ListSerializer(ScheduleRecord.serializer()), records))
             }
-            writeStdout(CliToolJson.encodeToString(ListSerializer(ScheduleRecord.serializer()), records))
+        }
+        is ScheduleUpdateCommand -> {
+            val updated = services.global.updateSchedule(
+                command.scheduleId, command.trigger?.toScheduleTriggerSpec(), command.description,
+            )
+            writeStdout(CliToolJson.encodeToString(ScheduleRecord.serializer(), updated))
         }
         is ScheduleDeleteCommand -> {
             val deleted = services.global.deleteSchedule(command.scheduleId)

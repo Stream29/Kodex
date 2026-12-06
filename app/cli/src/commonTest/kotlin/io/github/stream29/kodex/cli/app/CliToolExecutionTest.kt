@@ -4,7 +4,9 @@ package io.github.stream29.kodex.cli.app
 
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.agentschedule.contract.ManagedScheduleEntry
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRecord
+import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
@@ -77,6 +79,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
@@ -1082,7 +1085,7 @@ val cliToolExecutionTest by testSuite(compartment = { TestCompartment.RealTime }
                     )
                     assertEquals(createdAsk, askSingle)
 
-                    // 3. `kodex schedule create`, `kodex schedule list`, `kodex schedule delete`
+                    // 3. Scoped listing keeps its wire shape; global listing enriches rows and edits preserve omitted fields.
                     val createdSchedule = CliToolJson.decodeFromString(
                         ScheduleRecord.serializer(),
                         runCli(listOf("schedule", "create", "-d", "Check build", "--delay-seconds", "60")).single(),
@@ -1094,6 +1097,28 @@ val cliToolExecutionTest by testSuite(compartment = { TestCompartment.RealTime }
                         runCli(listOf("schedule", "list")).single(),
                     )
                     assertEquals(listOf(createdSchedule), schedules)
+                    suspend fun update(vararg options: String): ScheduleRecord =
+                        CliToolJson.decodeFromString(
+                            ScheduleRecord.serializer(),
+                            runCli(listOf("schedule", "update", createdSchedule.scheduleId.toString()) + options).single(),
+                        )
+                    assertEquals(createdSchedule.copy(description = "Renamed"), update("-d", "Renamed"))
+                    val cron = update("--cron", "0 8 * * *", "--description", "Daily")
+                    assertEquals("0 8 * * *", cron.cron)
+                    assertEquals("Daily", cron.description)
+                    val at = update("--at", fixedNow.toString())
+                    assertEquals(cron.copy(triggerAt = fixedNow, cron = null), at)
+                    val delayed = update("--delay-seconds", "20")
+                    assertTrue(delayed.triggerAt > delayed.createdAt)
+                    assertNull(delayed.cron)
+                    assertEquals("Daily", delayed.description)
+                    val foreign = services.global.createSchedule(
+                        archived, ScheduleTriggerSpec.At(delayed.triggerAt + 1.seconds), "Other session",
+                    )
+                    val all = CliToolJson.decodeFromString(
+                        ListSerializer(ManagedScheduleEntry.serializer()), runCli(listOf("schedule", "list", "--all")).single(),
+                    )
+                    assertEquals(listOf(delayed to rootId, foreign to archived), all.map { it.record to it.rootAgentId })
                     runCli(listOf("schedule", "delete", createdSchedule.scheduleId.toString()))
                     assertTrue(
                         CliToolJson.decodeFromString(
@@ -1113,6 +1138,7 @@ val cliToolExecutionTest by testSuite(compartment = { TestCompartment.RealTime }
                     assertTrue(toolLines.any { it.startsWith("kodex terminal list\t") })
                     assertTrue(toolLines.any { it.startsWith("kodex ask create\t") })
                     assertTrue(toolLines.any { it.startsWith("kodex schedule create\t") })
+                    assertTrue(toolLines.any { it.startsWith("kodex schedule update\t") })
                     assertTrue(toolLines.any { it.startsWith("kodex session list\t") })
                     assertTrue(toolLines.any { it.startsWith("kodex agent status\t") })
                     assertTrue(toolLines.any { it.startsWith("kodex agent fork\t") })

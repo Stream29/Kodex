@@ -21,6 +21,7 @@ kotlin {
             implementation(project(":app-component-acp-viewmodel"))
             implementation(project(":app-component-acp-view"))
             implementation(project(":app-component-path-picker-view"))
+            implementation(project(":app-component-schedules-view"))
             implementation(project(":app-component-session-catalog-view"))
             implementation(project(":utils-external-url"))
             implementation(libs.multiplatform.markdown.core)

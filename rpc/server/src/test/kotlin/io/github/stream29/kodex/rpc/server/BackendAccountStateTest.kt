@@ -22,8 +22,10 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeout
 import kotlin.test.*
 import kotlin.time.Clock
+import kotlin.time.Duration.Companion.seconds
 import kotlin.time.Instant
 
 val backendAccountStateTest by testSuite(compartment = { TestCompartment.RealTime }) {
@@ -111,6 +113,14 @@ val backendAccountStateTest by testSuite(compartment = { TestCompartment.RealTim
                 getCodexTokenUsageProfile { OpenAiResult.Success(CodexTokenUsageProfile()) }
                 consumeCodexRateLimitResetCredit { _, _ ->
                     auth.activeId.value = "cred-2"
+                    // The selected ID changes before the store publishes the new account. Return
+                    // the response only after the switch, otherwise the reset's own refresh can
+                    // enter the deliberately stalled account-two fetch under its operation lock.
+                    withTimeout(5.seconds) {
+                        auth.store.state.first {
+                            (it as? OpenAiAuthState.Authenticated)?.credentials?.accountId == "account-two"
+                        }
+                    }
                     OpenAiResult.Success(CodexRateLimitResetConsumeResponse(CodexRateLimitResetConsumeCode.Reset))
                 }
             }
@@ -118,7 +128,7 @@ val backendAccountStateTest by testSuite(compartment = { TestCompartment.RealTim
             try {
                 state.accountUsage.first { it is SettingsAccountUsageState.Available }
                 assertEquals(CodexRateLimitResetOutcome.Reset, state.consumeUsageReset("chosen"))
-                secondFetch.await()
+                withTimeout(5.seconds) { secondFetch.await() }
                 val loading = state.accountUsage.first { it is SettingsAccountUsageState.Loading }
                 assertNull(assertIs<SettingsAccountUsageState.Loading>(loading).previous)
             } finally {

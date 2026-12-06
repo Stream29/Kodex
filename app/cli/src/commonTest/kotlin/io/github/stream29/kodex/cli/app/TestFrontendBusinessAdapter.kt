@@ -151,6 +151,10 @@ private fun GlobalRpc.asGlobalBusiness(): GlobalBusiness {
         override suspend fun listAcpSessionSchedules(acpSessionId: AcpSessionId): List<ScheduleRecord> =
             error("ACP schedules require the HTTP business service")
         override suspend fun deleteSchedule(scheduleId: Long): Boolean = mapLegacy { rpc.deleteSchedule(scheduleId) }
+        override suspend fun listAllSchedules() = mapLegacy { rpc.listAllSchedules() }
+        override fun getSchedulesFlow() = rpc.getSchedulesFlow().mapLegacyFlow()
+        override suspend fun updateSchedule(scheduleId: Long, trigger: ScheduleTriggerSpec?, description: String?) =
+            mapLegacy { rpc.updateSchedule(scheduleId, trigger, description) }
         override suspend fun listMcpTools(): List<McpCatalogTool> = mapLegacy { rpc.listMcpTools() }
         override suspend fun callMcpTool(serverName: String, toolName: String, arguments: JsonObject): CallToolResult =
             mapLegacy { rpc.callMcpTool(serverName, toolName, arguments) }

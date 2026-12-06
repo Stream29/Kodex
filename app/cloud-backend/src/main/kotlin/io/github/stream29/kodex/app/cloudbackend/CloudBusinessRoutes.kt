@@ -3,6 +3,7 @@ package io.github.stream29.kodex.app.cloudbackend
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRecord
 import io.github.stream29.kodex.agentschedule.contract.ScheduleTarget
+import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.postgres.PostgresFailure
 import io.github.stream29.kodex.backend.http.BusinessCacheControl
@@ -127,14 +128,32 @@ internal class CloudBusinessRoutes(
         registerUnary(spec, handle = handle)
     }
 
-    /**
-     * Check the stored target before admitting a CLI delete. Schedule IDs are never reused and
-     * targets are immutable; a concurrent deletion can only make this delete return false.
-     */
     fun deleteSchedule(
         get: suspend (Long) -> ScheduleRecord?,
         deleteAuthorized: suspend (Long) -> Boolean,
-    ) = registerUnary(GlobalBusinessRoutes.deleteSchedule, authorize = { input ->
+    ) = registerUnary(GlobalBusinessRoutes.deleteSchedule, authorize = {
+        requireOwnedSchedule(it.scheduleId, get)
+    }) { _, input ->
+        deleteAuthorized(input.scheduleId)
+    }
+
+    fun updateSchedule(
+        get: suspend (Long) -> ScheduleRecord?,
+        updateAuthorized: suspend (Long, ScheduleTriggerSpec?, String?) -> ScheduleRecord,
+    ) = registerUnary(GlobalBusinessRoutes.updateSchedule, authorize = {
+        requireOwnedSchedule(it.scheduleId, get)
+    }) { _, input ->
+        updateAuthorized(input.scheduleId, input.trigger, input.description)
+    }
+
+    /**
+     * Check the stored target before command admission. Schedule IDs are never reused and
+     * targets are immutable, so a concurrent deletion cannot change ownership.
+     */
+    private suspend fun CloudBusinessCall.requireOwnedSchedule(
+        scheduleId: Long,
+        get: suspend (Long) -> ScheduleRecord?,
+    ) {
         val target = when (identity.caller) {
             BusinessCaller.AgentCli -> ScheduleTarget.BuiltInAgent(
                 identity.host?.agentId ?: rejectBusiness(BusinessErrorCode.FORBIDDEN),
@@ -142,14 +161,12 @@ internal class CloudBusinessRoutes(
             BusinessCaller.AcpCli -> ScheduleTarget.AcpSession(
                 identity.acpSessionId ?: rejectBusiness(BusinessErrorCode.FORBIDDEN),
             )
-            BusinessCaller.OperatorBearer, BusinessCaller.OperatorCookie -> null
+            BusinessCaller.OperatorBearer, BusinessCaller.OperatorCookie -> return
             else -> rejectBusiness(BusinessErrorCode.FORBIDDEN)
         }
-        if (target != null && get(input.scheduleId)?.target != target) {
+        if (get(scheduleId)?.target != target) {
             rejectBusiness(BusinessErrorCode.FORBIDDEN)
         }
-    }) { _, input ->
-        deleteAuthorized(input.scheduleId)
     }
 
     private fun <P, B, R> registerUnary(
@@ -264,7 +281,7 @@ internal class CloudBusinessRoutes(
             body.message?.let { BusinessUtf8.byteCount(it) > BusinessFrontendErrorMaxTextBytes.toUInt() } == true
         ) rejectBusiness(BusinessErrorCode.REQUEST_TOO_LARGE)
         val bound = when {
-            // The dedicated G50 registration authorizes the stored target before admission.
+            // The dedicated G50/G74 registrations authorize the stored target before admission.
             spec.agentCliScope == BusinessAgentCliScope.StoredScheduleTarget -> body
             permission == BusinessAuthorization.CheckBoundAcpSession ->
                 observation.measure(BusinessStage.BoundAuthorization) {
@@ -314,8 +331,7 @@ internal class CloudBusinessRoutes(
                 }
                 input.copy(source = input.source.copy(agentId = host.agentId, invocationId = host.invocationId)) as B
             }
-            // Only the dedicated deleteSchedule registration can perform stored ownership checks.
-            BusinessAgentCliScope.StoredScheduleTarget -> error("Stored schedule authorization requires G50")
+            BusinessAgentCliScope.StoredScheduleTarget -> error("Stored schedule authorization requires a dedicated registration")
             BusinessAgentCliScope.PathAcpSession, BusinessAgentCliScope.None -> rejectBusiness(BusinessErrorCode.FORBIDDEN)
         }
     }

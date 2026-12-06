@@ -196,6 +196,10 @@ moduleTree("app") {
         moduleTree("runtime-configuration") {
             module("viewmodel")
         }
+        moduleTree("schedules") {
+            module("view")
+            module("viewmodel")
+        }
         moduleTree("session") {
             module("contract")
         }

@@ -1,6 +1,7 @@
 package io.github.stream29.kodex.rpc.contract.http
 
 import io.github.stream29.kodex.agentcontext.contract.ContextPathEvaluation
+import io.github.stream29.kodex.agentschedule.contract.ManagedScheduleEntry
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRecord
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionCatalogEntry
@@ -284,6 +285,20 @@ public object GlobalBusinessRoutes {
         errors = arrayOf(INVALID_REQUEST, INVALID_ENVIRONMENT_OR_DIRECTORY))
         .post(BusinessRequests.EnvironmentTerminalList.serializer(), ListSerializer(EnvironmentTerminalSummary.serializer()), S, response = BusinessHttpResponse.Snapshot)
 
+    public val listAllSchedules: BusinessHttpRoute<Unit, Unit, List<ManagedScheduleEntry>> =
+        g("G72", GlobalBusiness::listAllSchedules, "/schedules", Global)
+        .get(ListSerializer(ManagedScheduleEntry.serializer()), Q)
+    /** Full catalog snapshots, rather than a lookup by schedule ID. */
+    public val getSchedule: BusinessHttpRoute<Unit, Unit, List<ManagedScheduleEntry>> =
+        g("G73", GlobalBusiness::getSchedulesFlow, "/schedules/changes", Global)
+        .watch(noUrl, ListSerializer(ManagedScheduleEntry.serializer()))
+    public val getSchedulesFlow: BusinessHttpRoute<Unit, Unit, List<ManagedScheduleEntry>> get() = getSchedule
+    public val updateSchedule: BusinessHttpRoute<Unit, BusinessRequests.UpdateSchedule, ScheduleRecord> =
+        g("G74", GlobalBusiness::updateSchedule, "/schedules/update", BusinessScope.ScheduleRecord,
+        CliOwnScheduleTargetScoped, BusinessAgentCliScope.StoredScheduleTarget,
+        errors = arrayOf(SCHEDULE_NOT_FOUND, INVALID_SCHEDULE))
+        .post(BusinessRequests.UpdateSchedule.serializer(), ScheduleRecord.serializer(), W)
+
     public val runGlobalWebSearch: BusinessHttpRoute<Unit, BusinessRequests.GlobalWebSearch, SearchResponse> =
         g("G75", GlobalBusiness::runGlobalWebSearch, "/tools/web-search", Global,
             AuthenticatedOperatorOrCli, legacy = null, errors = arrayOf(PROVIDER_UNAVAILABLE, PROVIDER_FAILED))
@@ -331,6 +346,7 @@ public object GlobalBusinessRoutes {
         spawnEnvironmentTerminal, listEnvironmentTerminals, getEnvironmentTerminalDetails,
         readEnvironmentTerminalOutput, followEnvironmentTerminalOutput, writeEnvironmentTerminal,
         awaitEnvironmentTerminals, killEnvironmentTerminal, listEnvironmentTerminalsFlow,
+        listAllSchedules, getSchedule, updateSchedule,
         runGlobalWebSearch, generateGlobalImage, createAcpSessionSchedule, listAcpSessionSchedules,
         getOAuthAttempt, observeOAuthAttempt, releasePendingOAuthAttempt,
     )

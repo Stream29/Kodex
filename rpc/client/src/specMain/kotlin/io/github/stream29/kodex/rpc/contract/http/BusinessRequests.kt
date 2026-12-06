@@ -67,6 +67,11 @@ public object BusinessRequests {
     @Serializable public data class QuerySql(public val sql: String)
     @Serializable public data class CreateSchedule(public val trigger: ScheduleTriggerSpec, public val description: String)
     @Serializable public data class DeleteSchedule(public val scheduleId: Long)
+    @Serializable public data class UpdateSchedule(
+        public val scheduleId: Long,
+        public val trigger: ScheduleTriggerSpec? = null,
+        public val description: String? = null,
+    )
     @Serializable public data class CallMcp(
         public val serverName: String, public val toolName: String, public val arguments: JsonObject = JsonObject(emptyMap()),
     )

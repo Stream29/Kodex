@@ -4,7 +4,12 @@ import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.TestConfig
 import de.infix.testBalloon.framework.core.disable
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.agentschedule.contract.ManagedScheduleEntry
+import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
+import io.github.stream29.kodex.agentschedule.postgres.PostgresScheduleRepository
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableScheduleEvent
+import io.github.stream29.kodex.agentturn.redis.RedisTurnStore
 import io.github.stream29.kodex.backend.BackendBusinessProtocol
 import io.github.stream29.kodex.backend.http.BusinessCommandNonceHeader
 import io.github.stream29.kodex.backend.http.BusinessEffect
@@ -16,6 +21,9 @@ import io.github.stream29.kodex.backend.http.BusinessSseEvent
 import io.github.stream29.kodex.backend.http.BusinessSseFrame
 import io.github.stream29.kodex.backend.http.BusinessUtf8
 import io.github.stream29.kodex.openai.ContentItem
+import io.github.stream29.kodex.openai.ModelsResponse
+import io.github.stream29.kodex.openai.OpenAiResult
+import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
 import io.github.stream29.kodex.rpc.contract.http.AgentBusinessRoutes
 import io.github.stream29.kodex.rpc.contract.http.BusinessRequests
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusinessRoutes
@@ -27,6 +35,8 @@ import io.github.stream29.kodex.rpc.models.DirectoryQuery
 import io.github.stream29.kodex.rpc.models.DirectoryValidationResult
 import io.github.stream29.kodex.rpc.models.SessionSpawnSource
 import io.github.stream29.kodex.rpc.models.SubagentSpawnRequest
+import io.github.stream29.kodex.rpc.server.BackendPersistence
+import io.github.stream29.kodex.rpc.server.withBackendServicesWithPersistence
 import io.github.stream29.kodex.utils.redis.awaitRedisCancellable
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.cio.CIO
@@ -54,11 +64,13 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import kotlinx.io.files.Path
 import kotlinx.serialization.KSerializer
 import kotlinx.serialization.builtins.serializer
 import kotlinx.serialization.json.Json
@@ -84,6 +96,7 @@ import kotlin.test.assertTrue
 import kotlin.time.Clock
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
+import kotlin.time.Instant
 import kotlin.time.TimeSource
 
 private val statePath = "/api/agents/${FixtureAgent.value}/state"
@@ -412,6 +425,168 @@ val frontendHttpFoundationTest by testSuite(
                 assertEquals(0, f.accepted.get())
                 assertEquals(1, f.observations.count { it.stage == BusinessStage.Handler && it.operation == "G50" })
                 assertTrue(f.observations.none { nonce in it.toString() })
+            }
+        }
+    }
+
+    test("G72 G73 G74 authorize catalog reads and stored schedule edits") {
+        withFrontendHttpFixture { f ->
+            HttpClient(CIO).use { client ->
+                val operator = f.operator.plaintextToken
+                val cli = f.cli.plaintextToken
+                val catalogPath = "/api/schedules"
+                val changesPath = "$catalogPath/changes"
+                f.database.transaction { exec("INSERT INTO agents (agent_id, root_agent_id) VALUES (37, 37), (38, 38)") }
+                val now = Clock.System.now()
+                val own = f.schedules.create(FixtureAgent, now + 120.seconds, null, "own", now)
+                val other = f.schedules.create(AgentId(38), now + 60.seconds, null, "other", now)
+
+                assertError(BusinessErrorCode.FORBIDDEN, f.http(client, catalogPath, bearer = cli))
+                assertError(BusinessErrorCode.FORBIDDEN, f.http(client, changesPath, bearer = cli))
+                val catalog = f.http(client, catalogPath, bearer = operator)
+                assertEquals(200, catalog.status.value)
+                val expectedIds = listOf(other.scheduleId, own.scheduleId)
+                assertEquals(expectedIds, GlobalBusinessRoutes.listAllSchedules.decodeValue(catalog.bodyAsText().encodeToByteArray())
+                    .map { it.record.scheduleId })
+
+                val deniedNonce = newNonce()
+                suspend fun edit(token: String, update: BusinessRequests.UpdateSchedule, nonce: String = newNonce()) =
+                    f.http(client, "$catalogPath/update", HttpMethod.Post, bearer = token, commandNonce = nonce,
+                        json = body(BusinessRequests.UpdateSchedule.serializer(), update))
+                assertUnconfirmed(BusinessErrorCode.FORBIDDEN,
+                    edit(cli, BusinessRequests.UpdateSchedule(other.scheduleId, description = "denied"), deniedNonce))
+                assertUnconfirmed(BusinessErrorCode.FORBIDDEN,
+                    edit(cli, BusinessRequests.UpdateSchedule(Long.MAX_VALUE, description = "denied")))
+                f.redis.connectStrings().use { redis ->
+                    assertEquals(0L, redis.async().exists(commandAdmissionKey(f.admissionNamespace, deniedNonce)).awaitRedisCancellable())
+                }
+                assertError(BusinessErrorCode.SCHEDULE_NOT_FOUND,
+                    edit(operator, BusinessRequests.UpdateSchedule(Long.MAX_VALUE, description = "missing")))
+                assertError(BusinessErrorCode.INVALID_SCHEDULE,
+                    edit(operator, BusinessRequests.UpdateSchedule(own.scheduleId)))
+                assertError(BusinessErrorCode.INVALID_SCHEDULE,
+                    edit(operator, BusinessRequests.UpdateSchedule(own.scheduleId, trigger = ScheduleTriggerSpec.Cron("invalid"))))
+                assertError(BusinessErrorCode.INVALID_SCHEDULE,
+                    edit(operator, BusinessRequests.UpdateSchedule(own.scheduleId, trigger = ScheduleTriggerSpec.Cron(" "))))
+
+                client.prepareGet(f.baseUrl + changesPath) { bearerAuth(operator) }.execute { response ->
+                    assertEquals(200, response.status.value)
+                    val source = response.bodyAsChannel()
+                    val serializer = GlobalBusinessRoutes.getSchedulesFlow.responseSerializer
+                    val initial = assertIs<BusinessSseFrame.Value<List<ManagedScheduleEntry>>>(source.nextFrame(BusinessSseEvent.Snapshot, serializer))
+                    assertEquals(expectedIds, initial.value.map { it.record.scheduleId })
+                    val ownEdit = edit(cli, BusinessRequests.UpdateSchedule(own.scheduleId, description = "cli edit"), deniedNonce)
+                    assertEquals(200, ownEdit.status.value)
+                    assertEquals("cli edit", GlobalBusinessRoutes.updateSchedule.decodeValue(ownEdit.bodyAsText().encodeToByteArray()).description)
+                    val changed = assertIs<BusinessSseFrame.Value<List<ManagedScheduleEntry>>>(source.nextFrame(BusinessSseEvent.Snapshot, serializer))
+                    assertEquals("cli edit", changed.value.single { it.record.scheduleId == own.scheduleId }.record.description)
+                    val otherEdit = edit(operator, BusinessRequests.UpdateSchedule(other.scheduleId, description = "operator edit"))
+                    assertEquals(200, otherEdit.status.value)
+                    assertEquals("operator edit", GlobalBusinessRoutes.updateSchedule.decodeValue(otherEdit.bodyAsText().encodeToByteArray()).description)
+                }
+            }
+        }
+    }
+
+    test("production G73 publishes joined PG snapshots and edited triggers hand off exactly once to Redis") {
+        withTimeout(30.seconds) {
+            withFrontendHttpFixture(listen = false) { f ->
+                val namespace = "schedule-e2e-${UUID.randomUUID()}"
+                val prefix = "kodex:test:$namespace"
+                val now = Instant.parse("2030-01-01T00:00:10Z")
+                val oauth = CloudOAuthCallbackHub()
+                RedisTurnStore(client = f.redis, keyPrefix = prefix, wakeupStreamKey = "$prefix:wakeups").use { turns ->
+                    lateinit var persistence: BackendPersistence
+                    withBackendServicesWithPersistence(
+                        home = Path(f.root.toString(), "schedule-home"),
+                        codexHome = Path(f.root.toString(), "schedule-codex"),
+                        agentsHome = Path(f.root.toString(), "schedule-agents"),
+                        clock = object : Clock { override fun now(): Instant = now },
+                        turnStore = turns,
+                        createClient = { mockOpenAiClient { listModels { OpenAiResult.Success(ModelsResponse(emptyList())) } } },
+                        openOAuthListener = { _, _, _ -> error("OAuth not used in the schedule test") },
+                        createPersistence = { owner, deps, admission ->
+                            createPostgresBackendPersistence(owner, f.database, deps, admission).also { persistence = it }
+                        },
+                    ) { services ->
+                        val rootId = services.sessionRepository.create("schedule-fixture")
+                        val childId = persistence.createChild(rootId).agentId
+                        f.database.transaction {
+                            exec("UPDATE session_catalog_view SET name = 'Test session', cwd = '/fixture/work' WHERE root_agent_id = ${rootId.value}")
+                        }
+                        withCloudBackendServer(
+                            config = CloudBackendServerConfig(
+                                host = "127.0.0.1",
+                                port = 0,
+                                insecureHttp = true,
+                                turnKeyPrefix = prefix,
+                                commandAdmissionNamespace = namespace,
+                            ),
+                            database = f.database,
+                            tokenStore = f.tokens,
+                            services = services,
+                            oauthCallbackHub = oauth,
+                            checkRedisReady = { f.redis.ping() },
+                            enableTurnWakeupWorker = false,
+                            enableTurnWatchdog = false,
+                            sharedRedis = f.redis,
+                        ) { cloud ->
+                            val scheduleRepository = persistence.scheduleRepository as PostgresScheduleRepository
+                            withTestBearerBusiness("http://127.0.0.1:${cloud.boundPort}", f.operator.plaintextToken) { ports ->
+                                val global = ports.global
+                                val snapshots = Channel<List<ManagedScheduleEntry>>(Channel.UNLIMITED)
+                                val observer = launch { global.getSchedulesFlow().collect { snapshots.send(it) } }
+                                try {
+                                    assertTrue(snapshots.receive().isEmpty())
+                                    val future = global.createSchedule(childId, ScheduleTriggerSpec.At(now + 3_600.seconds), "old description")
+                                    val entry = snapshots.receive().single()
+                                    assertEquals(
+                                        ManagedScheduleEntry(future, rootId, "Test session", "/fixture/work", "schedule-fixture", isSubagent = true),
+                                        entry,
+                                    )
+                                    assertEquals(listOf(entry), global.listAllSchedules())
+                                    assertTrue(turns.listPendingSteers(childId).isEmpty())
+
+                                    val renamed = global.updateSchedule(future.scheduleId, description = "updated description")
+                                    assertEquals(future.copy(description = "updated description"), renamed)
+                                    assertEquals(renamed, snapshots.receive().single().record)
+                                    val cron = global.updateSchedule(future.scheduleId, trigger = ScheduleTriggerSpec.Cron("* * * * *"))
+                                    assertEquals("* * * * *", cron.cron)
+                                    assertEquals(renamed.description, cron.description)
+                                    assertEquals(cron, snapshots.receive().single().record)
+                                    // Shortening the trigger wakes the runner promptly; converting to one-shot deletes it.
+                                    val dueOneShot = global.updateSchedule(future.scheduleId, trigger = ScheduleTriggerSpec.At(now))
+                                    assertNull(dueOneShot.cron)
+                                    var afterFire = snapshots.receive()
+                                    if (afterFire.isNotEmpty()) afterFire = snapshots.receive()
+                                    assertTrue(afterFire.isEmpty())
+                                    assertEquals(
+                                        listOf(StableScheduleEvent(future.scheduleId, "updated description")),
+                                        turns.listPendingSteers(childId),
+                                    )
+
+                                    // Observe a due recurring record, then its runner advancement after Redis handoff.
+                                    val recurring = scheduleRepository.withHandoffLock {
+                                        val saved = scheduleRepository.create(rootId, now, "* * * * *", "recurring", now)
+                                        val due = snapshots.receive().single()
+                                        assertFalse(due.isSubagent)
+                                        assertEquals(saved, due.record)
+                                        saved
+                                    }
+                                    val advanced = snapshots.receive().single()
+                                    assertEquals(recurring.scheduleId, advanced.record.scheduleId)
+                                    assertTrue(advanced.record.triggerAt > now)
+                                    assertTrue(global.deleteSchedule(recurring.scheduleId))
+                                    assertTrue(snapshots.receive().isEmpty())
+                                    assertEquals(listOf(StableScheduleEvent(recurring.scheduleId, "recurring")), turns.listPendingSteers(rootId))
+                                    assertEquals(1, turns.listPendingSteers(childId).size)
+                                } finally {
+                                    observer.cancelAndJoin()
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
     }

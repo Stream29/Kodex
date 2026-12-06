@@ -242,6 +242,15 @@ private fun GraphicalApplication(
                                 }
                                 return@Box
                             }
+                            if (configuration.activeLeft == ToolWindowId.Schedules) {
+                                val catalog = viewModel.schedulesCatalog
+                                if (catalog != null) {
+                                    ComposeSchedulesCatalog(catalog, leftControlInset)
+                                } else {
+                                    Text("Schedules unavailable", Modifier.padding(8.dp), style = MaterialTheme.typography.bodySmall)
+                                }
+                                return@Box
+                            }
                             val catalog = viewModel.sessionCatalog
                             if (catalog != null) {
                                 val focus = frame.selectedAgent?.let { agent ->

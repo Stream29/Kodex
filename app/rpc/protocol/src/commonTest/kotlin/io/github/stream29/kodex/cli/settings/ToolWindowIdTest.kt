@@ -8,23 +8,25 @@ import kotlin.test.assertNull
 
 class ToolWindowIdTest {
     @Test
-    fun acpSessionsSharesTheLeftSideAndKeepsExistingJsonNames() {
+    fun leftToolsShareTheirSideAndKeepExistingJsonNames() {
         val names = mapOf(
             ToolWindowId.Sessions to "sessions",
             ToolWindowId.HistoryIndex to "history_index",
             ToolWindowId.TerminalSessions to "terminal_sessions",
             ToolWindowId.AcpSessions to "acp_sessions",
+            ToolWindowId.Schedules to "schedules",
         )
         for ((id, name) in names) {
             val encoded = "\"$name\""
             assertEquals(encoded, Json.encodeToString(id))
             assertEquals(id, Json.decodeFromString<ToolWindowId>(encoded))
         }
-        val acp = ToolWindowId.AcpSessions
-        assertEquals(ToolWindowSide.Left, acp.side)
-        assertEquals(acp, acp.toggle(ToolWindowId.Sessions))
-        assertEquals(ToolWindowId.Sessions, ToolWindowId.Sessions.toggle(acp))
-        assertNull(acp.toggle(acp))
-        assertFailsWith<IllegalArgumentException> { acp.toggle(ToolWindowId.HistoryIndex) }
+        for (id in listOf(ToolWindowId.AcpSessions, ToolWindowId.Schedules)) {
+            assertEquals(ToolWindowSide.Left, id.side)
+            assertEquals(id, id.toggle(ToolWindowId.Sessions))
+            assertEquals(ToolWindowId.Sessions, ToolWindowId.Sessions.toggle(id))
+            assertNull(id.toggle(id))
+            assertFailsWith<IllegalArgumentException> { id.toggle(ToolWindowId.HistoryIndex) }
+        }
     }
 }

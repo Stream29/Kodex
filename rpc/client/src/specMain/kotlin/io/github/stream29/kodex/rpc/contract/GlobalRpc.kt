@@ -2,6 +2,7 @@
 
 package io.github.stream29.kodex.rpc.contract
 
+import io.github.stream29.kodex.agentschedule.contract.ManagedScheduleEntry
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRecord
 import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
@@ -403,6 +404,22 @@ public interface GlobalRpc {
 
     /** Deletes schedule [scheduleId], returning `true` if it existed (`kodex schedule delete`). */
     public suspend fun deleteSchedule(scheduleId: Long): Boolean
+
+    /** Operator-only catalog of active schedules in trigger-time order, enriched with session metadata. */
+    public suspend fun listAllSchedules(): List<ManagedScheduleEntry>
+
+    /** Emits the Operator catalog and distinct snapshots after schedule or session changes. */
+    public fun getSchedulesFlow(): Flow<List<ManagedScheduleEntry>>
+
+    /**
+     * Updates at least one supplied field. A new trigger is resolved using the backend clock and time zone.
+     * Scoped CLI callers can edit only a schedule whose stored target matches their binding.
+     */
+    public suspend fun updateSchedule(
+        scheduleId: Long,
+        trigger: ScheduleTriggerSpec? = null,
+        description: String? = null,
+    ): ScheduleRecord
 
     /**
      * Lists published MCP tools across all enabled MCP clients (`kodex tool list`,

@@ -2,6 +2,7 @@ package io.github.stream29.kodex.cli.app
 
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.acp.contract.AcpSessionId
+import io.github.stream29.kodex.agentschedule.contract.ManagedScheduleEntry
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRecord
 import io.github.stream29.kodex.agentschedule.contract.ScheduleTarget
 import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
@@ -96,6 +97,34 @@ val cliScheduleTest by testSuite {
         }
         assertTrue(http.calls.isEmpty())
     }
+
+    test("list --all selects the Operator catalog without resolving an inherited target") {
+        val http = ScheduleHttp()
+        assertTrue(http.runSchedule("list", "--all", env = both).jsonArray.isEmpty())
+        assertEquals(Triple("G72", Unit, Unit), http.calls.single())
+    }
+
+    test("update and delete use the same schedule ID routes for Agent and ACP targets") {
+        val http = ScheduleHttp()
+        for ((id, env, targetField) in listOf(
+            Triple(12L, agentOnly, "agent_id"),
+            Triple(13L, acpOnly, "acp_session_id"),
+        )) {
+            val updated = http.runSchedule("update", id.toString(), "-d", "new reminder", env = env).jsonObject
+            assertEquals(JsonPrimitive(id), updated["schedule_id"])
+            assertEquals(JsonPrimitive(7), updated[targetField])
+            assertEquals(JsonPrimitive("new reminder"), updated["description"])
+            assertEquals(
+                Triple("G74", Unit, BusinessRequests.UpdateSchedule(id, description = "new reminder")),
+                http.calls.last(),
+            )
+
+            val deleted = http.runSchedule("delete", id.toString(), env = env).jsonObject
+            assertEquals(JsonPrimitive(id), deleted["schedule_id"])
+            assertEquals(JsonPrimitive(true), deleted["deleted"])
+            assertEquals(Triple("G50", Unit, BusinessRequests.DeleteSchedule(id)), http.calls.last())
+        }
+    }
 }
 
 private suspend fun ScheduleHttp.runSchedule(vararg arguments: String, env: Map<String, String>) =
@@ -108,7 +137,7 @@ private suspend fun ScheduleHttp.runSchedule(vararg arguments: String, env: Map<
             arguments = listOf("schedule") + arguments,
             output = { message, _ -> error("Unexpected parser output: $message") },
             withMcpDomains = { _, _ -> error("Schedule must not use dynamic MCP discovery") },
-            execute = { executeCliToolCommand(assertIs<ScheduleTargetCommand>(it), services, env::get, writeStdout = { stdout += it }) },
+            execute = { executeCliToolCommand(assertIs<KodexToolLeafCommand>(it), services, env::get, writeStdout = { stdout += it }) },
         )
         assertEquals(0, exit)
         Json.parseToJsonElement(stdout.single())
@@ -119,20 +148,42 @@ private class ScheduleHttp : BusinessHttpClient {
     private val createdAt = Instant.parse("2026-12-06T00:00:00Z")
     private val triggerAt = Instant.parse("2026-12-06T00:00:10Z")
 
+    private fun schedule(target: ScheduleTarget, description: String = "wake"): ScheduleRecord {
+        val id = when (target) {
+            is ScheduleTarget.BuiltInAgent -> 12L
+            is ScheduleTarget.AcpSession -> 13L
+        }
+        return ScheduleRecord(id, target, triggerAt, description = description, createdAt = createdAt)
+    }
+
     override suspend fun <P, B, R> unary(
         route: BusinessHttpRoute<P, B, R>, parameters: P, body: B, mayRetry: () -> Boolean,
     ): R {
         calls += Triple(route.id, parameters, body)
-        val target = when (route.id) {
-            G.createSchedule.id, G.listSchedules.id ->
-                ScheduleTarget.BuiltInAgent(assertIs<BusinessParameters.Agent>(parameters).agentId)
-            G.createAcpSessionSchedule.id, G.listAcpSessionSchedules.id ->
-                ScheduleTarget.AcpSession(assertIs<BusinessParameters.AcpSession>(parameters).acpSessionId)
+        val result = when (route.id) {
+            G.createSchedule.id, G.listSchedules.id -> {
+                val record = schedule(ScheduleTarget.BuiltInAgent(assertIs<BusinessParameters.Agent>(parameters).agentId))
+                if (body is BusinessRequests.CreateSchedule) record else listOf(record)
+            }
+            G.createAcpSessionSchedule.id, G.listAcpSessionSchedules.id -> {
+                val record = schedule(ScheduleTarget.AcpSession(assertIs<BusinessParameters.AcpSession>(parameters).acpSessionId))
+                if (body is BusinessRequests.CreateSchedule) record else listOf(record)
+            }
+            G.listAllSchedules.id -> emptyList<ManagedScheduleEntry>()
+            G.updateSchedule.id -> {
+                val update = assertIs<BusinessRequests.UpdateSchedule>(body)
+                val target = when (update.scheduleId) {
+                    12L -> ScheduleTarget.BuiltInAgent(AgentId(7))
+                    13L -> ScheduleTarget.AcpSession(AcpSessionId(7))
+                    else -> error("Unexpected schedule ID: ${update.scheduleId}")
+                }
+                schedule(target, description = checkNotNull(update.description))
+            }
+            G.deleteSchedule.id -> true
             else -> error("Unexpected route: ${route.id}")
         }
-        val record = ScheduleRecord(12, target, triggerAt, description = "wake", createdAt = createdAt)
-        @Suppress("UNCHECKED_CAST") // The four schedule route descriptors fix the result type.
-        return (if (body is BusinessRequests.CreateSchedule) record else listOf(record)) as R
+        @Suppress("UNCHECKED_CAST") // The route descriptor fixes the result type.
+        return result as R
     }
 
     override fun <P, B, R> snapshots(route: BusinessHttpRoute<P, B, R>, parameters: P, body: B): Flow<R> =

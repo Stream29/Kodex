@@ -1,12 +1,14 @@
 package io.github.stream29.kodex.rpc.contract.http
 
 import io.github.stream29.kodex.acp.contract.AcpSessionId
+import io.github.stream29.kodex.agentschedule.contract.ManagedScheduleEntry
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRecord
 import io.github.stream29.kodex.agentschedule.contract.ScheduleTarget
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.backend.http.BusinessJson
+import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.rpc.models.AgentSqlError
 import io.github.stream29.kodex.rpc.models.AgentSqlDiagnostic
 import io.github.stream29.kodex.rpc.models.AgentSqlQueryResult
@@ -30,17 +32,17 @@ class BusinessRoutesGoldenTest {
     @Test
     fun coversEachNumberedOperationAndOnlyOAuthExtensions() {
         val routes = BusinessRoutes.all
-        assertEquals(132, routes.size)
-        val expectedIds = ((1..71) + (75..78)).map { "G" + it.toString().padStart(2, '0') } +
+        assertEquals(135, routes.size)
+        val expectedIds = (1..78).map { "G" + it.toString().padStart(2, '0') } +
             ((1..26) + (32..36)).map { "A" + it.toString().padStart(2, '0') } +
             (1..23).map { "P" + it.toString().padStart(2, '0') } +
             listOf("OA-GET", "OA-SSE", "OA-REL")
         assertEquals(expectedIds.toSet(), routes.map { it.id }.toSet())
-        assertEquals(91, routes.mapNotNull { row -> row.legacyMethod?.let { row.family to it } }.toSet().size)
-        assertEquals(132, routes.map { it.family to it.businessMethod }.toSet().size)
-        assertEquals(264, routes.flatMap { listOf(it.positiveTestId, it.negativeTestId) }.toSet().size)
-        assertEquals(132, routes.map { it.method to it.pathTemplate }.toSet().size)
-        assertEquals(23, routes.count { it.response.event != null })
+        assertEquals(94, routes.mapNotNull { row -> row.legacyMethod?.let { row.family to it } }.toSet().size)
+        assertEquals(135, routes.map { it.family to it.businessMethod }.toSet().size)
+        assertEquals(270, routes.flatMap { listOf(it.positiveTestId, it.negativeTestId) }.toSet().size)
+        assertEquals(135, routes.map { it.method to it.pathTemplate }.toSet().size)
+        assertEquals(24, routes.count { it.response.event != null })
         assertEquals(setOf("A14"), routes.filter { it.response == BusinessHttpResponse.Text }.map { it.id }.toSet())
         assertEquals(setOf("G41", "G69", "G71"), routes.filter { it.response.event != null && it.method == BusinessHttpMethod.POST }.map { it.id }.toSet())
         for (row in routes) {
@@ -119,6 +121,7 @@ class BusinessRoutesGoldenTest {
         val envConnect = setOf("G62")
         val envTerminal = setOf("G63", "G64", "G65", "G66", "G67", "G68", "G69", "G70", "G71")
         val ownGlobal = setOf("G43", "G48", "G49")
+        val ownSchedule = setOf("G50", "G74")
         val operatorAgent = setOf("A11", "A15", "A16", "A22", "A23", "A24", "A25", "A26", "A34", "A35", "A36")
         for (route in BusinessRoutes.all) {
             val expected = when {
@@ -131,7 +134,7 @@ class BusinessRoutesGoldenTest {
                 route.id in envTerminal -> BusinessPolicy.AgentCliAllowedEnvironmentTerminal
                 route.id in setOf("G75", "G76") -> BusinessPolicy.AuthenticatedOperatorOrCli
                 route.id in setOf("G77", "G78") -> BusinessPolicy.AcpCliOwnSessionScoped
-                route.id == "G50" -> BusinessPolicy.CliOwnScheduleTargetScoped
+                route.id in ownSchedule -> BusinessPolicy.CliOwnScheduleTargetScoped
                 route.id in ownGlobal || (route.family == BusinessFamily.Agent && route.id !in operatorAgent) ->
                     BusinessPolicy.AgentCliOwnAgentScoped
                 else -> BusinessPolicy.OperatorOnly
@@ -203,10 +206,40 @@ class BusinessRoutesGoldenTest {
                     }
                 }
             }
-            assertEquals(BusinessAgentCliScope.StoredScheduleTarget, deleteSchedule.agentCliScope)
-            assertEquals(BusinessAuthorization.CheckBoundAgent, deleteSchedule.authorizationFor(BusinessCaller.AgentCli))
-            assertEquals(BusinessAuthorization.CheckBoundAcpSession, deleteSchedule.authorizationFor(BusinessCaller.AcpCli))
+            val catalogWire = """[{"record":$acpWire}]"""
+            for (route in listOf(listAllSchedules, getSchedulesFlow)) {
+                assertEquals(listOf(ManagedScheduleEntry(record)), BusinessJson.decode(route.responseSerializer, catalogWire))
+                assertEquals(BusinessAuthorization.Forbidden, route.authorizationFor(BusinessCaller.AgentCli))
+                assertEquals(BusinessAuthorization.Forbidden, route.authorizationFor(BusinessCaller.AcpCli))
+            }
+            for (route in listOf(deleteSchedule, updateSchedule)) {
+                assertEquals(BusinessAgentCliScope.StoredScheduleTarget, route.agentCliScope)
+                assertEquals(BusinessAuthorization.CheckBoundAgent, route.authorizationFor(BusinessCaller.AgentCli))
+                assertEquals(BusinessAuthorization.CheckBoundAcpSession, route.authorizationFor(BusinessCaller.AcpCli))
+            }
         }
+    }
+
+    @Test
+    fun globalSchedulesHaveStablePathsAndPartialEditWireFormat() {
+        val list = GlobalBusinessRoutes.listAllSchedules
+        val changes = GlobalBusinessRoutes.getSchedule
+        val update = GlobalBusinessRoutes.updateSchedule
+        assertEquals(listOf("G72", "G73", "G74"), listOf(list.id, changes.id, update.id))
+        assertEquals("/schedules", list.relativePath)
+        assertEquals("/schedules/changes", changes.relativePath)
+        assertEquals("/schedules/update", update.relativePath)
+        assertEquals(BusinessHttpMethod.GET, changes.method)
+        assertNotNull(changes.response.event)
+        assertEquals(setOf(BusinessErrorCode.INVALID_SCHEDULE, BusinessErrorCode.SCHEDULE_NOT_FOUND), update.domainErrors)
+        val serializer = assertNotNull(update.requestSerializer)
+        val descriptionOnly = """{"scheduleId":"9007199254740993","description":""}"""
+        val edit = BusinessRequests.UpdateSchedule(9_007_199_254_740_993L, description = "")
+        assertEquals(edit, BusinessJson.decode(serializer, descriptionOnly))
+        assertEquals(
+            """{"scheduleId":"9007199254740993","trigger":null,"description":""}""",
+            BusinessJson.encode(serializer, edit),
+        )
     }
 
     @Test

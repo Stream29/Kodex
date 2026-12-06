@@ -12,6 +12,7 @@ import io.github.stream29.kodex.acp.contract.AcpSessionSummary
 import io.github.stream29.kodex.acp.contract.AcpSourceConfig
 import io.github.stream29.kodex.acp.contract.AcpSubmitResult
 import io.github.stream29.kodex.agentcontext.contract.ContextPathEvaluation
+import io.github.stream29.kodex.agentschedule.contract.ManagedScheduleEntry
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRecord
 import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
@@ -129,6 +130,16 @@ public interface GlobalBusiness {
     ): ScheduleRecord
     public suspend fun listAcpSessionSchedules(acpSessionId: AcpSessionId): List<ScheduleRecord>
     public suspend fun deleteSchedule(scheduleId: Long): Boolean
+    /** Operator catalog of active schedules across all sessions. */
+    public suspend fun listAllSchedules(): List<ManagedScheduleEntry>
+    /** Emits the initial Operator catalog and subsequent distinct full snapshots. */
+    public fun getSchedulesFlow(): Flow<List<ManagedScheduleEntry>>
+    /** Updates the supplied fields without changing the target, which must match any scoped CLI binding. */
+    public suspend fun updateSchedule(
+        scheduleId: Long,
+        trigger: ScheduleTriggerSpec? = null,
+        description: String? = null,
+    ): ScheduleRecord
     public suspend fun listMcpTools(): List<McpCatalogTool>
     /** Cancellation affects this invocation, not shared MCP clients or already effected work. */
     public suspend fun callMcpTool(

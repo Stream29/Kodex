@@ -3,12 +3,17 @@ package io.github.stream29.kodex.cli.app
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.acp.contract.*
+import io.github.stream29.kodex.agentschedule.contract.ManagedScheduleEntry
+import io.github.stream29.kodex.agentschedule.contract.ScheduleRecord
+import io.github.stream29.kodex.agentschedule.contract.ScheduleTarget
+import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
 import io.github.stream29.kodex.app.application.contract.ApplicationPopupState
 import io.github.stream29.kodex.app.application.contract.ApplicationViewModel
 import io.github.stream29.kodex.app.application.contract.ApplicationTab
 import io.github.stream29.kodex.app.application.contract.ApplicationTabSelection
 import io.github.stream29.kodex.app.pathpicker.contract.*
 import io.github.stream29.kodex.app.pathpicker.createDirectoryPickerViewModel
+import io.github.stream29.kodex.app.schedules.SchedulesCatalogPort
 import io.github.stream29.kodex.app.session.contract.NewSessionViewModelArguments
 import io.github.stream29.kodex.app.test.withRpcFrontend
 import io.github.stream29.kodex.app.workingdirectory.contract.WorkspaceDirectoryViewModel
@@ -174,6 +179,60 @@ val applicationAcpNavigationTest by testSuite(compartment = { TestCompartment.Re
                 assertFalse(vm.closeAcpTab(acpTab))
                 assertTrue(vm.selectAcpTab(reopened))
                 assertSame(reopened, assertIs<ApplicationTab.AcpSession>(vm.navigation.value.selectedApplicationTab).tab)
+            } finally {
+                vm.shutdown()
+            }
+        }
+    }
+
+    test("schedule navigation selects the correct tab kind and tracks current-session filtering") {
+        withRpcFrontend {
+            create("Earlier built-in session")
+            val rootId = create("Built-in").rootAgentId
+            val acpId = AcpSessionId(rootId.value)
+            val now = Instant.fromEpochSeconds(0)
+            val builtIn = ManagedScheduleEntry(
+                ScheduleRecord(1, ScheduleTarget.BuiltInAgent(rootId), now, description = "Built-in", createdAt = now),
+                rootAgentId = rootId,
+            )
+            val acp = ManagedScheduleEntry(
+                ScheduleRecord(2, ScheduleTarget.AcpSession(acpId), now, description = "ACP", createdAt = now),
+            )
+            val schedules = object : SchedulesCatalogPort {
+                private val entries = MutableStateFlow(listOf(builtIn, acp))
+                override suspend fun listAllSchedules() = entries.value
+                override fun getSchedulesFlow() = entries
+                override suspend fun updateSchedule(scheduleId: Long, trigger: ScheduleTriggerSpec?, description: String?) =
+                    error("Unexpected schedule update")
+                override suspend fun deleteSchedule(scheduleId: Long) = error("Unexpected schedule deletion")
+            }
+            val vm = createApplicationViewModel(
+                sessions, drafts, { error("Unused Settings") }, { error("Unused Login") },
+                { _, _ -> error("Unused picker") }, NewSessionViewModelArguments(root.toString()), this,
+                acpBusiness = NavigationAcpBusiness(acpId), schedules = schedules,
+            )
+            try {
+                val builtInTab = vm.openSession(rootId)
+                val catalog = assertNotNull(vm.schedulesCatalog)
+                catalog.setFilterCurrentSessionOnly(true)
+                val builtInState = catalog.state.first { !it.loading }
+                assertEquals(listOf(builtIn), builtInState.groups.single().items)
+                assertEquals(builtIn.record.target, builtInState.focus?.target)
+
+                catalog.setFilterCurrentSessionOnly(false)
+                catalog.openTarget(acp)
+                val acpNavigation = vm.navigation.first { it.selectedApplicationTab is ApplicationTab.AcpSession }
+                assertEquals(acpId, assertIs<ApplicationTab.AcpSession>(acpNavigation.selectedApplicationTab).tab.sessionId)
+                catalog.setFilterCurrentSessionOnly(true)
+                val acpState = catalog.state.first { it.focus?.target == acp.record.target }
+                assertEquals(listOf(acp), acpState.groups.single().items)
+
+                assertTrue(vm.selectTab(builtInTab))
+                val back = catalog.state.first { it.focus?.target == builtIn.record.target }
+                assertEquals(listOf(builtIn), back.groups.single().items)
+
+                vm.openNewAcpSession()
+                assertTrue(catalog.state.first { it.focus == null }.groups.isEmpty())
             } finally {
                 vm.shutdown()
             }

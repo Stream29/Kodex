@@ -56,7 +56,7 @@ public enum class BusinessAgentCliScope {
     PathAgentAndInvocation,
     /** Exact AcpSessionId from the typed path. */
     PathAcpSession,
-    /** G50: check the trusted schedule target for either CLI identity. */
+    /** G50 and G74: check the trusted schedule target for either CLI identity. */
     StoredScheduleTarget,
 }
 

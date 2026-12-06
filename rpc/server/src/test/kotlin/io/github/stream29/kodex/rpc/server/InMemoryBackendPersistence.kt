@@ -2,8 +2,11 @@
 
 package io.github.stream29.kodex.rpc.server
 
+import io.github.stream29.kodex.acp.contract.AcpSessionId
+import io.github.stream29.kodex.agentsession.inmemory.InMemoryAcpScheduleSession
 import io.github.stream29.kodex.agenteventbus.AgentEventBus
 import io.github.stream29.kodex.agentruntime.contract.AgentStopEvent
+import io.github.stream29.kodex.agentschedule.contract.ManagedScheduleEntry
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRecord
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRepository
 import io.github.stream29.kodex.agentschedule.contract.nextCronTriggerAt
@@ -83,6 +86,7 @@ internal class InMemoryBackendPersistence(
     override val scheduleRepository: InMemoryScheduleRepository = InMemoryScheduleRepository(),
     sessionTtl: Duration = DefaultKodexSessionTtl,
     override val agentSql: BackendAgentSqlService? = null,
+    private val acpSessions: Map<AcpSessionId, InMemoryAcpScheduleSession> = emptyMap(),
 ) : BackendPersistence {
     private val persistenceScope: CoroutineScope =
         CoroutineScope(owner.coroutineContext.minusKey(Job) + SupervisorJob())
@@ -235,6 +239,11 @@ internal class InMemoryBackendPersistence(
                 .thenBy { it.environmentId }
                 .thenBy { it.cwd ?: "" },
         )
+    }
+
+    override suspend fun listManagedSchedules(): List<ManagedScheduleEntry> {
+        ensureAdmission()
+        return sessions.listManagedSchedules(scheduleRepository, acpSessions)
     }
 
     override suspend fun listSessionsInGroup(

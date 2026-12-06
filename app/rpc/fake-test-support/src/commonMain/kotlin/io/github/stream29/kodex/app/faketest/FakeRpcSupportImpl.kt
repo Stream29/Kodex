@@ -6,6 +6,7 @@ package io.github.stream29.kodex.app.faketest
 import io.github.stream29.kodex.agentcontext.contract.AgentContextSourceSettings
 import io.github.stream29.kodex.agentcontext.contract.ContextPathComparison
 import io.github.stream29.kodex.agentcontext.contract.ContextPathEvaluation
+import io.github.stream29.kodex.agentschedule.contract.ManagedScheduleEntry
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRecord
 import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
 import io.github.stream29.kodex.agentschedule.contract.nextCronTriggerAt
@@ -133,6 +134,8 @@ import kotlinx.coroutines.flow.FlowCollector
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
@@ -149,6 +152,7 @@ import kotlinx.rpc.registerService
 import kotlinx.serialization.json.JsonObject
 import kotlin.random.Random
 import kotlin.time.Clock
+import kotlin.time.Duration.Companion.seconds
 import kotlin.time.Instant
 
 public actual fun fakeDefaultBackendSettings(model: OpenAiModelId): BackendSettings = BackendSettings(
@@ -222,6 +226,7 @@ public actual class FakeBackendServices internal constructor(
     private var nextScheduleId = 1L
     private val agents = linkedMapOf<AgentId, FakeAgent>()
     private val schedules = linkedMapOf<Long, ScheduleRecord>()
+    private val schedulesNonce = MutableStateFlow(0L)
 
     private val backendSettings = MutableStateFlow(defaults)
     private val frontendSettings = MutableStateFlow(CliFrontendSettings())
@@ -652,11 +657,7 @@ public actual class FakeBackendServices internal constructor(
         ): ScheduleRecord = mutex.withLock {
             if (agentId !in agents) throw AgentNotFound()
             val now = Clock.System.now()
-            val (triggerAt, cron) = when (trigger) {
-                is ScheduleTriggerSpec.At -> trigger.triggerAt to null
-                is ScheduleTriggerSpec.DelaySeconds -> (now + kotlin.time.Duration.parse("${trigger.seconds}s")) to null
-                is ScheduleTriggerSpec.Cron -> nextCronTriggerAt(trigger.expression, now) to trigger.expression
-            }
+            val (triggerAt, cron) = resolveTrigger(trigger, now)
             val record = ScheduleRecord(
                 scheduleId = nextScheduleId++,
                 agentId = agentId,
@@ -666,15 +667,57 @@ public actual class FakeBackendServices internal constructor(
                 createdAt = now,
             )
             schedules[record.scheduleId] = record
+            schedulesNonce.update { it + 1 }
             record
         }
+
+        private fun resolveTrigger(trigger: ScheduleTriggerSpec, now: Instant): Pair<Instant, String?> =
+            when (trigger) {
+                is ScheduleTriggerSpec.At -> trigger.triggerAt to null
+                is ScheduleTriggerSpec.DelaySeconds -> (now + trigger.seconds.seconds) to null
+                is ScheduleTriggerSpec.Cron -> nextCronTriggerAt(trigger.expression, now) to trigger.expression
+            }
 
         override suspend fun listSchedules(agentId: AgentId): List<ScheduleRecord> = mutex.withLock {
             schedules.values.filter { it.agentId == agentId }.sortedBy { it.triggerAt }
         }
 
         override suspend fun deleteSchedule(scheduleId: Long): Boolean = mutex.withLock {
-            schedules.remove(scheduleId) != null
+            if (schedules.remove(scheduleId) == null) return@withLock false
+            schedulesNonce.update { it + 1 }
+            true
+        }
+
+        override suspend fun listAllSchedules(): List<ManagedScheduleEntry> = mutex.withLock {
+            schedules.values.sortedWith(compareBy({ it.triggerAt }, { it.scheduleId })).map { record ->
+                val agentId = record.agentId ?: return@map ManagedScheduleEntry(record)
+                val rootId = agents[agentId]?.rootAgentId ?: agentId
+                val root = agents[rootId]
+                val settings = root?.storage?.let { storage ->
+                    storage.latestIndex().takeIf { it >= 0 }?.let { storage.getSettingsAtOrNull(it) }
+                }
+                ManagedScheduleEntry(
+                    record, rootId, settings?.name?.takeIf(String::isNotBlank), settings?.cwd,
+                    root?.environmentId.orEmpty(), rootId != agentId,
+                )
+            }
+        }
+
+        override fun getSchedulesFlow(): Flow<List<ManagedScheduleEntry>> =
+            combine(schedulesNonce, groupsNonce) { _, _ -> listAllSchedules() }.distinctUntilChanged()
+
+        override suspend fun updateSchedule(
+            scheduleId: Long,
+            trigger: ScheduleTriggerSpec?,
+            description: String?,
+        ): ScheduleRecord = mutex.withLock {
+            require(trigger != null || description != null) { "Supply a trigger or description." }
+            val existing = requireNotNull(schedules[scheduleId]) { "Schedule $scheduleId not found." }
+            val (triggerAt, cron) = trigger?.let { resolveTrigger(it, Clock.System.now()) } ?: (existing.triggerAt to existing.cron)
+            existing.copy(triggerAt = triggerAt, cron = cron, description = description ?: existing.description).also {
+                schedules[scheduleId] = it
+                schedulesNonce.update { nonce -> nonce + 1 }
+            }
         }
 
         override suspend fun listMcpTools(): List<McpCatalogTool> = emptyList()
@@ -751,6 +794,8 @@ public actual class FakeBackendServices internal constructor(
             val existing = mutex.withLock {
                 val agent = agents[rootAgentId] ?: return@withLock null
                 if (agent.agentId != agent.rootAgentId) throw SessionNotFound()
+                val targetIds = agents.values.filter { it.rootAgentId == rootAgentId }.mapTo(mutableSetOf()) { it.agentId }
+                if (schedules.values.removeAll { it.agentId in targetIds }) schedulesNonce.update { it + 1 }
                 agents.remove(rootAgentId)
             } ?: return false
             existing.turnJob?.cancelAndJoin()
