@@ -73,6 +73,9 @@ public interface AcpStore : AcpConfigStore {
         options: List<AcpConfigOption>,
     ): AcpClientConfig?
 
+    /** Reserves an ID from the identity sequence without publishing a partially created session. */
+    public suspend fun allocateSessionId(): AcpSessionId
+
     public suspend fun createSession(
         environmentId: String,
         externalSessionId: String,
@@ -82,6 +85,7 @@ public interface AcpStore : AcpConfigStore {
         initialConfig: List<AcpConfigOption> = emptyList(),
         initialUsage: AcpContextUsage? = null,
         clientConfig: AcpClientConfig? = null,
+        sessionId: AcpSessionId? = null,
     ): StoredAcpSession
 
     public suspend fun getSession(sessionId: AcpSessionId): StoredAcpSession?
@@ -111,6 +115,8 @@ public interface AcpStore : AcpConfigStore {
         payloadJson: String,
         createdAt: Instant = Clock.System.now(),
     ): AcpRecord
+    public suspend fun hasScheduleFailure(sessionId: AcpSessionId, receipt: String): Boolean
+    public suspend fun appendScheduleFailure(sessionId: AcpSessionId, receipt: String, payloadJson: String): AcpRecord?
 
     public suspend fun latestSeq(sessionId: AcpSessionId): Int
 
@@ -174,7 +180,10 @@ internal fun isInterruptedTail(recordsNewestFirst: List<AcpRecord>): Boolean {
             AcpEventType.UsageUpdate, AcpEventType.SessionInfoUpdate, AcpEventType.ConfigOptionUpdate,
             AcpEventType.AvailableCommandsUpdate -> false
             // A transport loss is a diagnostic, not proof the remote turn completed.
-            AcpEventType.Error -> (record.parsePayload()?.get("interrupted") as? JsonPrimitive)?.booleanOrNull != true
+            AcpEventType.Error -> record.parsePayload().let { payload ->
+                payload?.containsKey("schedule_id") != true &&
+                    (payload?.get("interrupted") as? JsonPrimitive)?.booleanOrNull != true
+            }
             else -> true
         }
     } ?: return false
@@ -256,6 +265,8 @@ public object PostgresAcpSchema {
             PRIMARY KEY (acp_session_id, seq)
         )
         """.trimIndent(),
+        "ALTER TABLE acp_session_events ADD COLUMN IF NOT EXISTS schedule_receipt TEXT",
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_acp_events_schedule_receipt ON acp_session_events(acp_session_id, schedule_receipt) WHERE schedule_receipt IS NOT NULL",
         "CREATE INDEX IF NOT EXISTS idx_acp_session_events_session_type_seq ON acp_session_events(acp_session_id, type, seq DESC)",
     )
 
@@ -433,6 +444,17 @@ public class PostgresAcpStore(
             AcpSourceConfig(provider, defaults, now)
         }
 
+    override suspend fun allocateSessionId(): AcpSessionId = withContext(Dispatchers.IO) {
+        dataSource.connection.use { conn ->
+            conn.createStatement().use { stmt ->
+                stmt.executeQuery("SELECT nextval(pg_get_serial_sequence('acp_sessions', 'acp_session_id'))").use { rs ->
+                    check(rs.next())
+                    AcpSessionId(rs.getInt(1))
+                }
+            }
+        }
+    }
+
     override suspend fun createSession(
         environmentId: String,
         externalSessionId: String,
@@ -442,7 +464,9 @@ public class PostgresAcpStore(
         initialConfig: List<AcpConfigOption>,
         initialUsage: AcpContextUsage?,
         clientConfig: AcpClientConfig?,
+        sessionId: AcpSessionId?,
     ): StoredAcpSession = withContext(Dispatchers.IO) {
+        val id = sessionId ?: allocateSessionId()
         val now = Clock.System.now()
         val configJson = AcpContractJson.encodeToString(configListSerializer, initialConfig)
         val usageJson = initialUsage?.let { AcpContractJson.encodeToString(AcpContextUsage.serializer(), it) }
@@ -461,9 +485,9 @@ public class PostgresAcpStore(
                 INSERT INTO acp_sessions(
                     environment_id, external_session_id, provider, cwd, title, archived,
                     last_config_json, last_usage_json, created_at, updated_at,
-                    client_config_id, client_launch_json, client_external_session_id
+                    client_config_id, client_launch_json, client_external_session_id, acp_session_id
                 )
-                VALUES (?, ?, ?, ?, ?, FALSE, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, FALSE, ?, ?, ?, ?, ?, ?, ?, ?)
                 RETURNING acp_session_id
                 """.trimIndent(),
             ).use { ps ->
@@ -479,6 +503,7 @@ public class PostgresAcpStore(
                 ps.setString(10, clientConfig?.id)
                 ps.setString(11, argv?.let { AcpContractJson.encodeToString(stringListSerializer, it) })
                 ps.setString(12, externalSessionId.takeIf { clientConfig != null })
+                ps.setInt(13, id.value)
                 ps.executeQuery().use { rs ->
                     rs.next()
                     StoredAcpSession(
@@ -616,31 +641,60 @@ public class PostgresAcpStore(
         type: AcpEventType,
         payloadJson: String,
         createdAt: Instant,
-    ): AcpRecord = withContext(Dispatchers.IO) {
+    ): AcpRecord = checkNotNull(appendEvent(sessionId, type, payloadJson, createdAt, receipt = null))
+
+    override suspend fun hasScheduleFailure(sessionId: AcpSessionId, receipt: String): Boolean =
+        withContext(Dispatchers.IO) {
+            dataSource.connection.use { conn ->
+                conn.prepareStatement("SELECT 1 FROM acp_session_events WHERE acp_session_id = ? AND schedule_receipt = ?").use { ps ->
+                    ps.setInt(1, sessionId.value)
+                    ps.setString(2, receipt)
+                    ps.executeQuery().use { it.next() }
+                }
+            }
+        }
+
+    override suspend fun appendScheduleFailure(sessionId: AcpSessionId, receipt: String, payloadJson: String): AcpRecord? =
+        appendEvent(sessionId, AcpEventType.Error, payloadJson, Clock.System.now(), receipt)
+
+    private suspend fun appendEvent(
+        sessionId: AcpSessionId,
+        type: AcpEventType,
+        payloadJson: String,
+        createdAt: Instant,
+        receipt: String?,
+    ): AcpRecord? = withContext(Dispatchers.IO) {
         dataSource.connection.use { conn ->
             val prevAutoCommit = conn.autoCommit
             conn.autoCommit = false
             try {
                 // Row lock on parent session guarantees strictly monotonic seq without gaps.
+                conn.prepareStatement("SELECT 1 FROM acp_sessions WHERE acp_session_id = ? FOR UPDATE").use { ps ->
+                    ps.setInt(1, sessionId.value)
+                    ps.executeQuery().use { check(it.next()) { "ACP session ${sessionId.value} does not exist." } }
+                }
                 val nextSeq = conn.prepareStatement(
-                    "SELECT COALESCE((SELECT MAX(seq) FROM acp_session_events WHERE acp_session_id = ?), -1) + 1 FROM acp_sessions WHERE acp_session_id = ? FOR UPDATE",
+                    "SELECT COALESCE(MAX(seq), -1) + 1 FROM acp_session_events WHERE acp_session_id = ?",
                 ).use { ps ->
                     ps.setInt(1, sessionId.value)
-                    ps.setInt(2, sessionId.value)
-                    ps.executeQuery().use { rs ->
-                        check(rs.next()) { "ACP session ${sessionId.value} does not exist." }
-                        rs.getInt(1)
-                    }
+                    ps.executeQuery().use { rs -> rs.next(); rs.getInt(1) }
                 }
-                conn.prepareStatement(
-                    "INSERT INTO acp_session_events(acp_session_id, seq, type, created_at, payload_json) VALUES (?, ?, ?, ?, ?)",
+                val inserted = conn.prepareStatement(
+                    """INSERT INTO acp_session_events(acp_session_id, seq, type, created_at, payload_json, schedule_receipt)
+                        VALUES (?, ?, ?, ?, ?, ?)
+                        ON CONFLICT (acp_session_id, schedule_receipt) WHERE schedule_receipt IS NOT NULL DO NOTHING""",
                 ).use { ps ->
                     ps.setInt(1, sessionId.value)
                     ps.setInt(2, nextSeq)
                     ps.setString(3, type.wireName)
                     ps.setTimestamp(4, Timestamp(createdAt.toEpochMilliseconds()))
                     ps.setString(5, payloadJson)
+                    ps.setString(6, receipt)
                     ps.executeUpdate()
+                }
+                if (inserted == 0) {
+                    conn.rollback()
+                    return@withContext null
                 }
                 conn.prepareStatement("UPDATE acp_sessions SET updated_at = ? WHERE acp_session_id = ?").use { ps ->
                     ps.setTimestamp(1, Timestamp(createdAt.toEpochMilliseconds()))
@@ -797,6 +851,7 @@ public class InMemoryAcpStore : AcpStore {
     private val clientConfigs = linkedMapOf<String, AcpClientConfig>()
     private val sessions = linkedMapOf<AcpSessionId, StoredAcpSession>()
     private val events = linkedMapOf<AcpSessionId, MutableList<AcpRecord>>()
+    private val scheduleFailures = mutableMapOf<AcpSessionId, MutableSet<String>>()
 
     override suspend fun listClientConfigs(): List<AcpClientConfig> = mutex.withLock {
         clientConfigs.values.sortedWith(compareBy({ it.name }, { it.id }))
@@ -848,6 +903,8 @@ public class InMemoryAcpStore : AcpStore {
             cfg
         }
 
+    override suspend fun allocateSessionId(): AcpSessionId = mutex.withLock { AcpSessionId(nextId++) }
+
     override suspend fun createSession(
         environmentId: String,
         externalSessionId: String,
@@ -857,9 +914,11 @@ public class InMemoryAcpStore : AcpStore {
         initialConfig: List<AcpConfigOption>,
         initialUsage: AcpContextUsage?,
         clientConfig: AcpClientConfig?,
+        sessionId: AcpSessionId?,
     ): StoredAcpSession = mutex.withLock {
         val now = Clock.System.now()
-        val id = AcpSessionId(nextId++)
+        val id = sessionId ?: AcpSessionId(nextId++)
+        check(id !in sessions) { "ACP session ID is already registered." }
         val stored = StoredAcpSession(
             sessionId = id,
             environmentId = environmentId,
@@ -923,6 +982,7 @@ public class InMemoryAcpStore : AcpStore {
 
     override suspend fun deleteSession(sessionId: AcpSessionId): Boolean = mutex.withLock {
         events.remove(sessionId)
+        scheduleFailures.remove(sessionId)
         sessions.remove(sessionId) != null
     }
 
@@ -931,13 +991,26 @@ public class InMemoryAcpStore : AcpStore {
         type: AcpEventType,
         payloadJson: String,
         createdAt: Instant,
-    ): AcpRecord = mutex.withLock {
+    ): AcpRecord = mutex.withLock { appendEventLocked(sessionId, type, payloadJson, createdAt) }
+
+    override suspend fun hasScheduleFailure(sessionId: AcpSessionId, receipt: String): Boolean =
+        mutex.withLock { scheduleFailures[sessionId]?.contains(receipt) == true }
+
+    override suspend fun appendScheduleFailure(sessionId: AcpSessionId, receipt: String, payloadJson: String): AcpRecord? =
+        mutex.withLock {
+            if (!scheduleFailures.getOrPut(sessionId) { mutableSetOf() }.add(receipt)) return@withLock null
+            appendEventLocked(sessionId, AcpEventType.Error, payloadJson, Clock.System.now())
+        }
+
+    private fun appendEventLocked(
+        sessionId: AcpSessionId, type: AcpEventType, payloadJson: String, createdAt: Instant,
+    ): AcpRecord {
         val current = sessions[sessionId] ?: error("ACP session ${sessionId.value} does not exist.")
         val list = events.getOrPut(sessionId) { mutableListOf() }
         val record = AcpRecord(seq = list.size, type = type, createdAt = createdAt, payloadJson = payloadJson)
         list += record
         sessions[sessionId] = current.copy(updatedAt = createdAt)
-        record
+        return record
     }
 
     override suspend fun latestSeq(sessionId: AcpSessionId): Int = mutex.withLock {

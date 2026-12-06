@@ -2,6 +2,7 @@
 
 package io.github.stream29.kodex.agentschedule.contract
 
+import io.github.stream29.kodex.acp.contract.AcpSessionId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.datetime.TimeZone
@@ -40,9 +41,9 @@ public sealed interface ScheduleTriggerSpec {
  * Persistence repository for external one-shot timers and recurring cron schedules.
  *
  * Schedule rows live outside `agent_commits` and are unaffected by conversation `revert`
- * or `fork`. Callers consuming due schedules via [listDue] must durably deliver the event
- * to `AgentEventBus.submitScheduleTrigger` before calling [delete] (for `cron == null`)
- * or [advance] (for `cron != null`) so triggers are not lost across crashes.
+ * or `fork`. Callers consuming due schedules via [listDue] must durably deliver or record
+ * the outcome for the target before calling [delete] (for `cron == null`) or [advance]
+ * (for `cron != null`) so triggers are not lost across crashes.
  */
 public interface ScheduleRepository {
     /** Earliest [ScheduleRecord.triggerAt] across all persisted schedules, or `null` when empty. */
@@ -50,20 +51,35 @@ public interface ScheduleRepository {
 
     /**
      * Creates and persists a one-shot (`cron == null`) or recurring 5-field cron schedule
-     * targeting [agentId], updating [nextTriggerAt].
+     * targeting [target], updating [nextTriggerAt].
      *
      * @throws IllegalArgumentException if [cron] is non-null and not a valid 5-field cron expression.
      */
     public suspend fun create(
-        agentId: AgentId,
+        target: ScheduleTarget,
         triggerAt: Instant,
         cron: String? = null,
         description: String,
         createdAt: Instant = Clock.System.now(),
     ): ScheduleRecord
 
-    /** Lists active schedules targeting [agentId], ordered ascending by `(triggerAt, scheduleId)`. */
-    public suspend fun list(agentId: AgentId): List<ScheduleRecord>
+    /** Creates a schedule targeting a built-in agent. */
+    public suspend fun create(
+        agentId: AgentId,
+        triggerAt: Instant,
+        cron: String? = null,
+        description: String,
+        createdAt: Instant = Clock.System.now(),
+    ): ScheduleRecord = create(ScheduleTarget.BuiltInAgent(agentId), triggerAt, cron, description, createdAt)
+
+    /** Lists active schedules targeting [target], ordered ascending by `(triggerAt, scheduleId)`. */
+    public suspend fun list(target: ScheduleTarget): List<ScheduleRecord>
+
+    /** Lists active schedules targeting a built-in agent. */
+    public suspend fun list(agentId: AgentId): List<ScheduleRecord> = list(ScheduleTarget.BuiltInAgent(agentId))
+
+    /** Returns the schedule with [scheduleId], or `null` if it does not exist. */
+    public suspend fun get(scheduleId: Long): ScheduleRecord?
 
     /** Lists all schedules with `triggerAt <= now`, ordered ascending by `(triggerAt, scheduleId)`. */
     public suspend fun listDue(now: Instant): List<ScheduleRecord>
@@ -79,6 +95,9 @@ public interface ScheduleRepository {
 
     /** Deletes [scheduleId], returning `true` if it existed. */
     public suspend fun delete(scheduleId: Long): Boolean
+
+    /** Removes all schedules for the ACP session while its deletion is serialized by the session service. */
+    public suspend fun deleteForAcpSession(acpSessionId: AcpSessionId)
 }
 
 /**

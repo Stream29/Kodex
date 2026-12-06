@@ -2,6 +2,7 @@ package io.github.stream29.kodex.cli.app
 
 import io.github.stream29.kodex.acp.contract.AcpPromptPart
 import io.github.stream29.kodex.acp.contract.AcpProvider
+import io.github.stream29.kodex.acp.contract.AcpSessionId
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.rpc.contract.http.FrontendBusiness
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusiness
@@ -18,13 +19,28 @@ private val AcpCliJson = Json(CliToolJson) {
     namingStrategy = JsonNamingStrategy.SnakeCase
 }
 
+internal const val KodexAcpSessionIdEnvironmentVariable = "KODEX_ACP_SESSION_ID"
+
+internal fun parseAcpSessionEnvironmentId(raw: String): AcpSessionId {
+    val id = raw.toIntOrNull()?.takeIf { it > 0 }
+        ?: error("Invalid $KodexAcpSessionIdEnvironmentVariable '$raw': expected a positive integer.")
+    return AcpSessionId(id)
+}
+
+private fun resolveAcpSessionId(explicit: AcpSessionId?, env: (String) -> String?): AcpSessionId =
+    explicit ?: env(KodexAcpSessionIdEnvironmentVariable)?.trim()?.takeIf { it.isNotEmpty() }
+        ?.let(::parseAcpSessionEnvironmentId)
+        ?: error("Missing target ACP session ID: pass --session <id> or set $KodexAcpSessionIdEnvironmentVariable.")
+
 internal suspend fun executeAcpCommand(
     command: AcpToolCommand,
     services: FrontendBusiness,
+    env: (String) -> String?,
     readStdin: () -> String,
     writeStdout: (String) -> Unit,
 ): Int {
     val business = services.acp
+    fun AcpSessionTargetCommand.targetId() = resolveAcpSessionId(sessionId, env)
     fun CliPayloadInput<String>.promptParts(): List<AcpPromptPart> {
         val text = readText(readStdin)
         require(text.isNotBlank()) { "Message must not be blank." }
@@ -44,22 +60,23 @@ internal suspend fun executeAcpCommand(
                 clientConfigId = command.clientConfigId,
             ),
         )
-        is AcpStatusCommand -> AcpCliJson.encodeToString(business.getSession(command.sessionId))
+        is AcpStatusCommand -> AcpCliJson.encodeToString(business.getSession(command.targetId()))
         is AcpReadCommand -> AcpCliJson.encodeToString(
-            business.readEvents(command.sessionId, command.afterSeq, command.beforeSeq, command.limit, command.view),
+            business.readEvents(command.targetId(), command.afterSeq, command.beforeSeq, command.limit, command.view),
         )
-        is AcpSubmitCommand -> AcpCliJson.encodeToString(business.submitPrompt(command.sessionId, command.message.promptParts()))
+        is AcpSubmitCommand -> AcpCliJson.encodeToString(business.submitPrompt(command.targetId(), command.message.promptParts()))
         is AcpStopCommand -> {
-            business.stopSession(command.sessionId)
+            val sessionId = command.targetId()
+            business.stopSession(sessionId)
             buildJsonObject {
-                put("session_id", command.sessionId.value)
+                put("session_id", sessionId.value)
                 put("stop_requested", true)
             }.toString()
         }
         is AcpConfigCommand -> {
-            val sessionId = command.sessionId
             when {
-                sessionId != null -> {
+                !command.defaults -> {
+                    val sessionId = resolveAcpSessionId(command.sessionId, env)
                     val (key, value) = command.settings.single()
                     AcpCliJson.encodeToString(business.setSessionConfig(sessionId, key, value))
                 }
@@ -71,8 +88,8 @@ internal suspend fun executeAcpCommand(
                 )
             }
         }
-        is AcpRenameCommand -> AcpCliJson.encodeToString(business.renameSession(command.sessionId, command.title))
-        is AcpArchiveCommand -> AcpCliJson.encodeToString(business.setArchived(command.sessionId, !command.unarchive))
+        is AcpRenameCommand -> AcpCliJson.encodeToString(business.renameSession(command.targetId(), command.title))
+        is AcpArchiveCommand -> AcpCliJson.encodeToString(business.setArchived(command.targetId(), !command.unarchive))
         is AcpDeleteCommand -> {
             val deleted = business.deleteSession(command.sessionId)
             buildJsonObject {

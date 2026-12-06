@@ -129,6 +129,7 @@ internal class CloudBusinessSubscriptions(
     fun revokeDevice(tokenId: String) = endMatching { it.parentDeviceId == tokenId }
 
     fun revokeAgentCli(ids: Set<String>) = endMatching { (it.key as? BusinessCredentialKey.AgentCli)?.credentialId in ids }
+    fun revokeAcpCli(id: String) = endMatching { it.key == BusinessCredentialKey.AcpCli(id) }
 
     private fun endMatching(predicate: (BusinessCredential) -> Boolean) {
         synchronized(lock) {

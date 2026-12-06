@@ -19,20 +19,24 @@ public enum class BusinessHttpResponse(public val status: Int, public val event:
 /** Admission is separate from transport credentials and the domain's object/lifecycle validation. */
 public enum class BusinessPolicy {
     OperatorOnly, OperatorBearerSqlOnly, AgentCliAllowedReadOnly, AgentCliAllowedMcp, AgentCliAllowedEnvironmentConnect, AgentCliAllowedEnvironmentTerminal, AgentCliOwnAgentScoped, AgentCliAllowedAcpSession, AgentCliAllowedAcpSql,
+    AcpCliOwnSessionScoped, CliOwnScheduleTargetScoped,
 }
 
 /** Identities *after* authentication (including same-origin/CSRF checks for Cookie requests). */
-public enum class BusinessCaller { OperatorBearer, OperatorCookie, AgentCli, EnvironmentAgent, Unauthenticated }
+public enum class BusinessCaller { OperatorBearer, OperatorCookie, AgentCli, AcpCli, EnvironmentAgent, Unauthenticated }
 
 public enum class BusinessAuthorization {
-    Allowed, CheckBoundAgent, Unauthenticated, Forbidden, SqlRequiresOperatorBearer,
+    Allowed, CheckBoundAgent, CheckBoundAcpSession, Unauthenticated, Forbidden, SqlRequiresOperatorBearer,
 }
 
 /**
  * Desktop authenticated relay forwards as OperatorBearer; never classify the upstream call by the
- * downstream loopback Cookie. CheckBoundAgent is not authorization to run a handler.
+ * downstream loopback Cookie. A CheckBound result is not authorization to run a handler.
  */
 public expect fun BusinessPolicy.authorizationFor(caller: BusinessCaller): BusinessAuthorization
+
+/** Route-level admission for policy groups shared with the built-in Agent CLI. */
+public expect fun BusinessHttpRoute<*, *, *>.authorizationFor(caller: BusinessCaller): BusinessAuthorization
 
 /** Business object used by the existing owner, independent of the caller's ACL. */
 public enum class BusinessScope {
@@ -41,7 +45,7 @@ public enum class BusinessScope {
     CurrentTurn, ActiveOutput, Ask, McpServer, McpTool, ScheduleRecord, AcpConfig, AcpSession,
 }
 
-/** Target evidence required for a *live* bound Agent CLI, never supplied by an Operator Cookie. */
+/** Target evidence required for a *live* bound CLI, never supplied by an Operator Cookie. */
 public enum class BusinessAgentCliScope {
     None,
     /** Exact AgentId from the typed path, never another Agent in the same tree. */
@@ -50,8 +54,10 @@ public enum class BusinessAgentCliScope {
     SpawnSourceAndInvocation,
     /** A02: verify path Agent and any non-null invocation, then inject the binding. */
     PathAgentAndInvocation,
-    /** G50: check trusted record ownership and prevent a replacement at deletion. */
-    StoredScheduleAgent,
+    /** Exact AcpSessionId from the typed path. */
+    PathAcpSession,
+    /** G50: check the trusted schedule target for either CLI identity. */
+    StoredScheduleTarget,
 }
 
 public enum class BusinessRecovery {

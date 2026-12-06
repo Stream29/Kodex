@@ -3,7 +3,9 @@
 package io.github.stream29.kodex.app.cloudbackend
 
 import io.github.oshai.kotlinlogging.KotlinLogging
+import io.github.stream29.kodex.acp.backend.AcpSessionService
 import io.github.stream29.kodex.agenteventbus.AgentEventBus
+import io.github.stream29.kodex.agentschedule.contract.ScheduleTarget
 import io.github.stream29.kodex.agentschedule.contract.nextCronTriggerAt
 import io.github.stream29.kodex.agentschedule.postgres.PostgresScheduleRepository
 import io.github.stream29.kodex.agentsession.postgres.PostgresKodexSessionRepository
@@ -38,6 +40,7 @@ internal fun launchCloudScheduleRunner(
     scope: CoroutineScope,
     schedules: PostgresScheduleRepository,
     sessions: PostgresKodexSessionRepository,
+    acpSessions: () -> AcpSessionService?,
     clock: Clock,
     isStopping: () -> Boolean,
     ensureOpen: () -> Unit,
@@ -75,35 +78,49 @@ internal fun launchCloudScheduleRunner(
                 break
             }
             val receiptKey = "${record.scheduleId}:${record.triggerAt.toEpochMilliseconds()}"
+            val target = record.target
+            val acp = if (target is ScheduleTarget.AcpSession) acpSessions() else null
             val handoffSucceeded = try {
                 schedules.withHandoffLock {
                     if (!schedules.existsAt(record.scheduleId, record.triggerAt)) {
                         // Schedule was deleted before durable handoff; deletion wins.
                         return@withHandoffLock false
                     }
-                    if (sessions.getAgentRecord(record.agentId) == null) {
+                    val targetExists = when (target) {
+                        is ScheduleTarget.BuiltInAgent -> {
+                            if (sessions.getAgentRecord(target.agentId) == null) {
+                                false
+                            } else {
+                                sessions.turnStore.enqueueScheduleTriggerIfNotRecorded(
+                                    agentId = target.agentId,
+                                    receiptKey = receiptKey,
+                                    control = TurnControl.Steer(
+                                        commandId = "schedule:$receiptKey",
+                                        targetEpoch = null,
+                                        events = listOf(StableScheduleEvent(record.scheduleId, record.description)),
+                                    ),
+                                )
+                                true
+                            }
+                        }
+                        is ScheduleTarget.AcpSession ->
+                            checkNotNull(acp) { "ACP session service is not ready." }.deliverSystemEvent(
+                                target.acpSessionId, receiptKey, record.scheduleId, record.description,
+                            )
+                    }
+                    if (!targetExists) {
                         runnerLogger.warn {
-                            "Dropping orphan schedule ${record.scheduleId} for missing agent ${record.agentId}."
+                            "Dropping orphan schedule ${record.scheduleId} for missing target $target."
                         }
                         schedules.deleteIfAt(record.scheduleId, record.triggerAt)
-                        return@withHandoffLock false
                     }
-                    sessions.turnStore.enqueueScheduleTriggerIfNotRecorded(
-                        agentId = record.agentId,
-                        receiptKey = receiptKey,
-                        control = TurnControl.Steer(
-                            commandId = "schedule:$receiptKey",
-                            targetEpoch = null,
-                            events = listOf(StableScheduleEvent(record.scheduleId, record.description)),
-                        ),
-                    )
-                    true
+                    targetExists
                 }
             } catch (cancellation: CancellationException) {
                 throw cancellation
             } catch (failure: Exception) {
                 runnerLogger.warn(failure) {
-                    "Failed durable handoff for schedule ${record.scheduleId} (agent ${record.agentId}); will retry."
+                    "Failed durable handoff for schedule ${record.scheduleId} (target $target); will retry."
                 }
                 hadDeliveryFailure = true
                 false
@@ -126,7 +143,12 @@ internal fun launchCloudScheduleRunner(
                         schedules.advanceIfAt(record.scheduleId, record.triggerAt, nextAt)
                     }
                     runCatching {
-                        sessions.turnStore.clearScheduleTriggerReceipt(record.agentId, receiptKey)
+                        when (target) {
+                            is ScheduleTarget.BuiltInAgent ->
+                                sessions.turnStore.clearScheduleTriggerReceipt(target.agentId, receiptKey)
+                            is ScheduleTarget.AcpSession ->
+                                checkNotNull(acp).clearSystemEventReceipt(target.acpSessionId, receiptKey)
+                        }
                     }
                 } catch (cancellation: CancellationException) {
                     throw cancellation

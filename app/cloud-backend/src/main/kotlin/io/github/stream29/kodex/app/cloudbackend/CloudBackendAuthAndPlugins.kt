@@ -62,6 +62,7 @@ import io.ktor.server.sessions.Sessions
 import io.ktor.server.sessions.cookie
 import io.ktor.server.sessions.get
 import io.ktor.server.sessions.sessions
+import io.ktor.util.AttributeKey
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.EncodeDefault
@@ -80,6 +81,11 @@ internal const val MaxJsonBodyBytes: Int = 16_384
 internal const val AgentBearerAuth: String = "agent-bearer"
 internal const val FrontendBearerAuth: String = "frontend-bearer"
 internal const val FrontendSessionAuth: String = "frontend-session"
+
+private val AcpCliRegistryKey = AttributeKey<AcpCliCredentialRegistry>("AcpCliCredentialRegistry")
+
+internal val ApplicationCall.acpCliRegistry: AcpCliCredentialRegistry?
+    get() = application.attributes.getOrNull(AcpCliRegistryKey)
 
 internal val ApplicationWasm: ContentType = ContentType("application", "wasm")
 
@@ -124,6 +130,7 @@ internal data class AuthenticatedPrincipal(
     val allowAgentSql: Boolean,
     val sessionId: String? = null,
     val agentCliCredential: ActiveAgentCliCredential? = null,
+    val acpCliCredential: ActiveAcpCliCredential? = null,
     val expiresAt: Instant? = null,
 )
 
@@ -249,7 +256,9 @@ internal fun Application.installCloudSecurityAndAuthPlugins(
     database: PostgresDatabase,
     tokenStore: PostgresDeviceTokenStore,
     agentCliRegistry: AgentCliCredentialRegistry,
+    acpCliRegistry: AcpCliCredentialRegistry? = null,
 ) {
+    acpCliRegistry?.let { attributes.put(AcpCliRegistryKey, it) }
     install(DefaultHeaders) {
         header("X-Content-Type-Options", "nosniff")
     }
@@ -274,6 +283,16 @@ internal fun Application.installCloudSecurityAndAuthPlugins(
                 val rawToken = credential.token.trim()
                 if (rawToken.isEmpty()) {
                     return@authenticate rejectAuth(HttpStatusCode.Unauthorized, "EnvironmentAgent Bearer token is required.")
+                }
+                if (rawToken.startsWith(AcpCliTokenPrefix)) {
+                    return@authenticate if (acpCliRegistry?.verify(rawToken) == null) {
+                        rejectAuth(HttpStatusCode.Unauthorized, "Invalid or revoked EnvironmentAgent token.")
+                    } else {
+                        rejectAuth(
+                            HttpStatusCode.Forbidden,
+                            "Token role ${TokenRole.AcpCli} is forbidden on $AgentConnectWebSocketPath.",
+                        )
+                    }
                 }
                 if (agentCliRegistry.verify(rawToken) != null) {
                     return@authenticate rejectAuth(
@@ -302,6 +321,13 @@ internal fun Application.installCloudSecurityAndAuthPlugins(
                 val rawToken = credential.token.trim()
                 if (rawToken.isEmpty()) {
                     return@authenticate rejectAuth(HttpStatusCode.Unauthorized, "Invalid or revoked device token.")
+                }
+                if (rawToken.startsWith(AcpCliTokenPrefix)) {
+                    return@authenticate if (acpCliRegistry?.verify(rawToken) == null) {
+                        rejectAuth(HttpStatusCode.Unauthorized, "Invalid or revoked device token.")
+                    } else {
+                        rejectAuth(HttpStatusCode.Forbidden, "Token role ${TokenRole.AcpCli} is not permitted on frontend APIs.")
+                    }
                 }
                 agentCliRegistry.verify(rawToken)?.let { activeCli ->
                     return@authenticate AuthenticatedPrincipal(
@@ -467,6 +493,19 @@ internal suspend fun ApplicationCall.resolveOptionalSessionPrincipal(
         ?.blob
         ?.trim()
     if (!bearer.isNullOrEmpty()) {
+        if (bearer.startsWith(AcpCliTokenPrefix)) {
+            val activeCli = acpCliRegistry?.verify(bearer) ?: return null
+            return AuthenticatedPrincipal(
+                tokenId = activeCli.credentialId,
+                label = null,
+                role = TokenRole.AcpCli,
+                boundEnvironmentId = activeCli.hostKey.environmentId,
+                viaCookie = false,
+                allowAgentSql = false,
+                acpCliCredential = activeCli,
+                expiresAt = activeCli.expiresAt,
+            )
+        }
         agentCliRegistry.verify(bearer)?.let { activeCli ->
             return AuthenticatedPrincipal(
                 tokenId = activeCli.credentialId,

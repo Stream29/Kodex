@@ -159,7 +159,7 @@ internal suspend fun withGlobalBusinessLiveFixture(block: suspend GlobalLiveFixt
                             observations.add(event)
                             logBusinessObservation(event)
                         }) {
-                            registerGlobalDomains(services.global)
+                            registerGlobalDomains(services, checkNotNull(hub.acpSessions))
                             registerEnvironmentTerminalDomains(hub, envTerminalStore)
                         }
                     }

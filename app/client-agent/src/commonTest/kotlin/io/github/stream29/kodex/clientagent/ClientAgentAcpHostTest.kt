@@ -88,8 +88,8 @@ class ClientAgentAcpHostTest {
         try {
             host.attachSession(gen) { outgoing.send(it) }
             for (frame in listOf(
-                EnvironmentControlFrame.AcpBridgeOpen(gen, "custom", "/opt/ACP Client", args),
-                EnvironmentControlFrame.AcpBridgeOpen(gen, "legacy"),
+                EnvironmentControlFrame.AcpBridgeOpen(gen, "custom", "/opt/ACP Client", args, mapOf("KODEX_ACP_SESSION_ID" to "17")),
+                EnvironmentControlFrame.AcpBridgeOpen(gen, "legacy", environment = mapOf("KODEX_ACP_SESSION_ID" to "18")),
                 EnvironmentControlFrame.AcpBridgeOpen(gen, "blank", " ", listOf("ignored")),
             )) {
                 host.handleOpen(frame)
@@ -97,6 +97,11 @@ class ClientAgentAcpHostTest {
                 val expected = if (frame.bridgeId == "custom") ProcessCommand("/opt/ACP Client", args) else defaultAgyAcpProcessCommand()
                 assertEquals(expected.executable, actual.executable)
                 assertEquals(expected.arguments, actual.arguments)
+                assertEquals(
+                    frame.environment + ("KODEX_AGENT_TOKEN" to "") +
+                        if (frame.environment.isEmpty()) emptyMap() else mapOf("KODEX_AGENT_ID" to ""),
+                    actual.environment,
+                )
                 assertEquals(
                     EnvironmentControlFrame.AcpBridgeStatePush(gen, frame.bridgeId, AcpBridgeState.Ready),
                     withTimeout(5_000) { outgoing.receive() },
@@ -122,7 +127,6 @@ class ClientAgentAcpHostTest {
         val host = ClientAgentAcpHost(
             daemonScope = this,
             processClient = fakeClient,
-            disconnectRetentionMillis = 0L,
         )
         val gen = ConnectionGeneration(1L)
         host.attachSession(gen) { frame -> outgoing.send(frame) }
@@ -142,5 +146,35 @@ class ClientAgentAcpHostTest {
         assertEquals(0, (exited.state as AcpBridgeState.Exited).exitCode)
 
         host.shutdownAndJoin()
+    }
+
+    @Test
+    fun `closing a bridge while process start is pending still closes the late process`() = runBlocking {
+        val starting = CompletableDeferred<Unit>()
+        val finishStarting = CompletableDeferred<Unit>()
+        val process = EchoProcessSession()
+        val fakeClient = object : ProcessClient {
+            override val coroutineContext: CoroutineContext = this@runBlocking.coroutineContext
+            override suspend fun start(command: ProcessCommand): ProcessSession {
+                starting.complete(Unit)
+                finishStarting.await()
+                return process
+            }
+            override fun close() = Unit
+        }
+        val host = ClientAgentAcpHost(this, fakeClient)
+        val gen = ConnectionGeneration(1)
+        var ready = false
+        try {
+            host.attachSession(gen) { ready = true }
+            host.handleOpen(EnvironmentControlFrame.AcpBridgeOpen(gen, "pending"))
+            withTimeout(5_000) { starting.await() }
+            host.handleClose(EnvironmentControlFrame.AcpBridgeClose(gen, "pending"))
+            finishStarting.complete(Unit)
+            withTimeout(5_000) { process.exitCode.await() }
+            assertTrue(!ready)
+        } finally {
+            host.shutdownAndJoin()
+        }
     }
 }

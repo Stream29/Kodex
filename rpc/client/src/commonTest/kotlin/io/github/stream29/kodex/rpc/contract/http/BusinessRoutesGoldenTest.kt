@@ -1,5 +1,8 @@
 package io.github.stream29.kodex.rpc.contract.http
 
+import io.github.stream29.kodex.acp.contract.AcpSessionId
+import io.github.stream29.kodex.agentschedule.contract.ScheduleRecord
+import io.github.stream29.kodex.agentschedule.contract.ScheduleTarget
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
@@ -21,21 +24,22 @@ import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlin.time.Instant
 
 class BusinessRoutesGoldenTest {
     @Test
     fun coversEachNumberedOperationAndOnlyOAuthExtensions() {
         val routes = BusinessRoutes.all
-        assertEquals(128, routes.size)
-        val expectedIds = (1..71).map { "G" + it.toString().padStart(2, '0') } +
+        assertEquals(130, routes.size)
+        val expectedIds = ((1..71) + (77..78)).map { "G" + it.toString().padStart(2, '0') } +
             ((1..26) + (32..36)).map { "A" + it.toString().padStart(2, '0') } +
             (1..23).map { "P" + it.toString().padStart(2, '0') } +
             listOf("OA-GET", "OA-SSE", "OA-REL")
         assertEquals(expectedIds.toSet(), routes.map { it.id }.toSet())
         assertEquals(91, routes.mapNotNull { row -> row.legacyMethod?.let { row.family to it } }.toSet().size)
-        assertEquals(128, routes.map { it.family to it.businessMethod }.toSet().size)
-        assertEquals(256, routes.flatMap { listOf(it.positiveTestId, it.negativeTestId) }.toSet().size)
-        assertEquals(128, routes.map { it.method to it.pathTemplate }.toSet().size)
+        assertEquals(130, routes.map { it.family to it.businessMethod }.toSet().size)
+        assertEquals(260, routes.flatMap { listOf(it.positiveTestId, it.negativeTestId) }.toSet().size)
+        assertEquals(130, routes.map { it.method to it.pathTemplate }.toSet().size)
         assertEquals(23, routes.count { it.response.event != null })
         assertEquals(setOf("A14"), routes.filter { it.response == BusinessHttpResponse.Text }.map { it.id }.toSet())
         assertEquals(setOf("G41", "G69", "G71"), routes.filter { it.response.event != null && it.method == BusinessHttpMethod.POST }.map { it.id }.toSet())
@@ -47,7 +51,15 @@ class BusinessRoutesGoldenTest {
             if (row.method == BusinessHttpMethod.GET) assertNull(row.requestSerializer, row.id)
             if (row.requestSerializer == null) assertEquals(0, row.requestBytes, row.id)
             if (row.response.event != null) assertNotNull(row.budget.streamIdleTimeout, row.id)
-            assertEquals(row.policy == BusinessPolicy.AgentCliOwnAgentScoped, row.agentCliScope != BusinessAgentCliScope.None, row.id)
+            assertEquals(
+                row.policy in setOf(
+                    BusinessPolicy.AgentCliOwnAgentScoped,
+                    BusinessPolicy.AcpCliOwnSessionScoped,
+                    BusinessPolicy.CliOwnScheduleTargetScoped,
+                ),
+                row.agentCliScope != BusinessAgentCliScope.None,
+                row.id,
+            )
         }
         for (unregistered in listOf("/api/invoke", "/api/events", "/rpc/v1", "/api/business/v1/models", "/agent/v1/connect")) {
             assertFalse(routes.any { it.pathTemplate == unregistered })
@@ -83,7 +95,7 @@ class BusinessRoutesGoldenTest {
         val mcp = setOf("G29", "G30", "G51", "G52")
         val envConnect = setOf("G62")
         val envTerminal = setOf("G63", "G64", "G65", "G66", "G67", "G68", "G69", "G70", "G71")
-        val ownGlobal = setOf("G43", "G48", "G49", "G50")
+        val ownGlobal = setOf("G43", "G48", "G49")
         val operatorAgent = setOf("A11", "A15", "A16", "A22", "A23", "A24", "A25", "A26", "A34", "A35", "A36")
         for (route in BusinessRoutes.all) {
             val expected = when {
@@ -94,6 +106,8 @@ class BusinessRoutesGoldenTest {
                 route.id in mcp -> BusinessPolicy.AgentCliAllowedMcp
                 route.id in envConnect -> BusinessPolicy.AgentCliAllowedEnvironmentConnect
                 route.id in envTerminal -> BusinessPolicy.AgentCliAllowedEnvironmentTerminal
+                route.id in setOf("G77", "G78") -> BusinessPolicy.AcpCliOwnSessionScoped
+                route.id == "G50" -> BusinessPolicy.CliOwnScheduleTargetScoped
                 route.id in ownGlobal || (route.family == BusinessFamily.Agent && route.id !in operatorAgent) ->
                     BusinessPolicy.AgentCliOwnAgentScoped
                 else -> BusinessPolicy.OperatorOnly
@@ -108,7 +122,8 @@ class BusinessRoutesGoldenTest {
             )
             assertEquals(
                 when (expected) {
-                    BusinessPolicy.OperatorOnly, BusinessPolicy.OperatorBearerSqlOnly -> BusinessAuthorization.Forbidden
+                    BusinessPolicy.OperatorOnly, BusinessPolicy.OperatorBearerSqlOnly, BusinessPolicy.AcpCliOwnSessionScoped ->
+                        BusinessAuthorization.Forbidden
                     BusinessPolicy.AgentCliAllowedReadOnly,
                     BusinessPolicy.AgentCliAllowedMcp,
                     BusinessPolicy.AgentCliAllowedEnvironmentConnect,
@@ -116,7 +131,7 @@ class BusinessRoutesGoldenTest {
                     BusinessPolicy.AgentCliAllowedAcpSession,
                     BusinessPolicy.AgentCliAllowedAcpSql,
                     -> BusinessAuthorization.Allowed
-                    BusinessPolicy.AgentCliOwnAgentScoped -> BusinessAuthorization.CheckBoundAgent
+                    BusinessPolicy.AgentCliOwnAgentScoped, BusinessPolicy.CliOwnScheduleTargetScoped -> BusinessAuthorization.CheckBoundAgent
                 },
                 route.policy.authorizationFor(BusinessCaller.AgentCli),
             )
@@ -124,11 +139,48 @@ class BusinessRoutesGoldenTest {
                 val scope = when (route.id) {
                     "A01" -> BusinessAgentCliScope.SpawnSourceAndInvocation
                     "A02" -> BusinessAgentCliScope.PathAgentAndInvocation
-                    "G50" -> BusinessAgentCliScope.StoredScheduleAgent
                     else -> BusinessAgentCliScope.PathAgent
                 }
                 assertEquals(scope, route.agentCliScope)
             }
+        }
+    }
+
+    @Test
+    fun scheduleRoutesRetainLegacyWireAndBindAcpTargetsSeparately() {
+        val createdAt = Instant.parse("2026-12-06T00:00:00Z")
+        val triggerAt = Instant.parse("2026-12-06T00:01:00Z")
+        val legacy = ScheduleRecord(9_007_199_254_740_997L, AgentId(7), triggerAt, null, "wake", createdAt)
+        val legacyWire = """{"schedule_id":"9007199254740997","agent_id":7,"trigger_at":"2026-12-06T00:01:00Z","cron":null,"description":"wake","created_at":"2026-12-06T00:00:00Z"}"""
+        with(GlobalBusinessRoutes) {
+            assertEquals(legacyWire, BusinessJson.encode(createSchedule.responseSerializer, legacy))
+            assertEquals("[$legacyWire]", BusinessJson.encode(listSchedules.responseSerializer, listOf(legacy)))
+            assertEquals(legacy, BusinessJson.decode(createSchedule.responseSerializer, legacyWire))
+            assertEquals(BusinessAuthorization.Forbidden, createSchedule.authorizationFor(BusinessCaller.AcpCli))
+            assertEquals(BusinessAuthorization.Forbidden, listSchedules.authorizationFor(BusinessCaller.AcpCli))
+
+            val sessionId = AcpSessionId(7)
+            val record = legacy.copy(target = ScheduleTarget.AcpSession(sessionId))
+            val acpWire = """{"schedule_id":"9007199254740997","trigger_at":"2026-12-06T00:01:00Z","cron":null,"description":"wake","created_at":"2026-12-06T00:00:00Z","acp_session_id":7}"""
+            assertEquals(acpWire, BusinessJson.encode(createAcpSessionSchedule.responseSerializer, record))
+            assertEquals(listOf(record), BusinessJson.decode(listAcpSessionSchedules.responseSerializer, "[$acpWire]"))
+            for (route in listOf(createAcpSessionSchedule, listAcpSessionSchedules)) {
+                assertEquals("/acp/sessions/{acpSessionId}/schedules", route.relativePath)
+                assertEquals(BusinessAgentCliScope.PathAcpSession, route.agentCliScope)
+                assertEquals(BusinessAuthorization.CheckBoundAcpSession, route.authorizationFor(BusinessCaller.AcpCli))
+                assertEquals(
+                    BusinessParameters.AcpSession(sessionId),
+                    route.url.decode(mapOf("acpSessionId" to listOf("7")), emptyMap()),
+                )
+                for (bad in listOf(listOf("0"), listOf("2147483648"), listOf("7", "8"))) {
+                    assertFailsWith<SerializationException> {
+                        route.url.decode(mapOf("acpSessionId" to bad), emptyMap())
+                    }
+                }
+            }
+            assertEquals(BusinessAgentCliScope.StoredScheduleTarget, deleteSchedule.agentCliScope)
+            assertEquals(BusinessAuthorization.CheckBoundAgent, deleteSchedule.authorizationFor(BusinessCaller.AgentCli))
+            assertEquals(BusinessAuthorization.CheckBoundAcpSession, deleteSchedule.authorizationFor(BusinessCaller.AcpCli))
         }
     }
 

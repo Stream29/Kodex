@@ -326,7 +326,7 @@ internal class FrontendHttpFixture(
         unary(GlobalBusinessRoutes.revokeDeviceToken) { _, input -> access.revokeDeviceToken(input.id) }
         unary(GlobalBusinessRoutes.changeAccessPassword) { _, input -> access.changeAccessPassword(input) }
         unary(GlobalBusinessRoutes.logoutAllBrowserSessions) { _, _ -> access.logoutAllBrowserSessions() }
-        deleteSchedule(schedules::list, schedules::delete)
+        deleteSchedule(schedules::get, schedules::delete)
     }
 
     private fun requireAgent(id: AgentId) {

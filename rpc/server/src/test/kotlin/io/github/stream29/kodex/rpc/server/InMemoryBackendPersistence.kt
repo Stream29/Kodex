@@ -372,6 +372,7 @@ internal class InMemoryBackendPersistence(
                 }
                 var hadDeliveryFailure = false
                 for (record in due) {
+                    val agentId = checkNotNull(record.agentId) { "This fixture only delivers built-in schedules." }
                     ensureOpen()
                     if (!scheduleAdmissionOpen()) {
                         hadDeliveryFailure = true
@@ -381,7 +382,7 @@ internal class InMemoryBackendPersistence(
                         var retryNeeded = false
                         val delivered = try {
                             eventBus.submitScheduleTrigger(
-                                agentId = record.agentId,
+                                agentId = agentId,
                                 scheduleId = record.scheduleId,
                                 description = record.description,
                             )
@@ -390,7 +391,7 @@ internal class InMemoryBackendPersistence(
                             throw cancellation
                         } catch (deliveryFailure: Exception) {
                             val targetMissing = try {
-                                sessions.getAgentRecord(record.agentId) == null
+                                sessions.getAgentRecord(agentId) == null
                             } catch (cancellation: CancellationException) {
                                 throw cancellation
                             } catch (_: Exception) {

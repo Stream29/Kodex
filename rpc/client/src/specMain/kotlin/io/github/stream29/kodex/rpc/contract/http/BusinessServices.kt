@@ -122,6 +122,12 @@ public interface GlobalBusiness {
     public suspend fun getAgentSqlSchema(): AgentSqlSchemaResult
     public suspend fun createSchedule(agentId: AgentId, trigger: ScheduleTriggerSpec, description: String): ScheduleRecord
     public suspend fun listSchedules(agentId: AgentId): List<ScheduleRecord>
+    public suspend fun createAcpSessionSchedule(
+        acpSessionId: AcpSessionId,
+        trigger: ScheduleTriggerSpec,
+        description: String,
+    ): ScheduleRecord
+    public suspend fun listAcpSessionSchedules(acpSessionId: AcpSessionId): List<ScheduleRecord>
     public suspend fun deleteSchedule(scheduleId: Long): Boolean
     public suspend fun listMcpTools(): List<McpCatalogTool>
     /** Cancellation affects this invocation, not shared MCP clients or already effected work. */

@@ -59,6 +59,11 @@ public class EnvironmentConnectionHub(
     private val admissionLocks: ConcurrentHashMap<EnvironmentId, Mutex> = ConcurrentHashMap()
     private val lastAssignedGenerations: MutableMap<EnvironmentId, ConnectionGeneration> = mutableMapOf()
     internal val liveSessions: MutableMap<EnvironmentId, LiveAgentSession> = mutableMapOf()
+    internal val acpCliRegistry = AcpCliCredentialRegistry(stateLock, clock, config.agentCliTokenTtlSeconds) { host ->
+        val live = liveSessions[host.environmentId]
+        val bridge = live?.acpBridges?.get(host.bridgeId)
+        live?.generation == host.connectionGeneration && bridge != null && bridge.hostKey == host && bridge.isOpen
+    }
     internal val stdioMcp = EnvironmentStdioMcpControl(stateLock, liveSessions)
     internal val terminalCallStates: LinkedHashMap<ExecutionCallId, RemoteCallState> = LinkedHashMap()
     private val lastHeartbeatPersistMs: ConcurrentHashMap<EnvironmentId, Long> = ConcurrentHashMap()
@@ -102,7 +107,6 @@ public class EnvironmentConnectionHub(
         notifyDaemon: Boolean,
     ) {
         if (!bridge.end(message, notifyDaemon)) return
-        synchronized(stateLock) { live.acpBridges.remove(bridge.bridgeId, bridge) }
         // Do not block the WebSocket reader while other bridges await replies on this connection.
         live.wsSession.launch {
             notifyAcpDisconnected(live, bridge.bridgeId)
@@ -457,6 +461,9 @@ public class EnvironmentConnectionHub(
                 }
             }
         }
+        // End each transport before the first suspendable cleanup so its bearer and streams are
+        // revoked even if the disconnect handler is cancelled or terminal cleanup stalls.
+        for (bridge in acpBridges) bridge.end(message, notifyDaemon = false)
         // Mark all managed terminals on this connection unavailable BEFORE completing call deferreds
         // (never forging exitCode = -1, releasing stale residency immediately).
         for (terminal in detachedTerminals) {
@@ -474,7 +481,6 @@ public class EnvironmentConnectionHub(
             handle.deferred.complete(failedState)
         }
         if (shouldClose) {
-            for (bridge in acpBridges) bridge.end(message, notifyDaemon = false)
             withContext(NonCancellable) { notifyAcpDisconnected(live) }
             closeLiveSession(
                 live = live,

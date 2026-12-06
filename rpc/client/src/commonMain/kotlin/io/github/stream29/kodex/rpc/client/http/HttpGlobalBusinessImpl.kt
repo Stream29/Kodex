@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.rpc.client.http
 
+import io.github.stream29.kodex.acp.contract.AcpSessionId
 import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.app.settings.contract.CloudOpenAiCredentialSummary
@@ -111,6 +112,10 @@ private class HttpGlobalBusiness(
     override suspend fun createSchedule(agentId: AgentId, trigger: ScheduleTriggerSpec, description: String) =
         http.unary(G.createSchedule, P.Agent(agentId), B.CreateSchedule(trigger, description))
     override suspend fun listSchedules(agentId: AgentId) = http.unary(G.listSchedules, P.Agent(agentId), Unit)
+    override suspend fun createAcpSessionSchedule(acpSessionId: AcpSessionId, trigger: ScheduleTriggerSpec, description: String) =
+        http.unary(G.createAcpSessionSchedule, P.AcpSession(acpSessionId), B.CreateSchedule(trigger, description))
+    override suspend fun listAcpSessionSchedules(acpSessionId: AcpSessionId) =
+        http.unary(G.listAcpSessionSchedules, P.AcpSession(acpSessionId), Unit)
     override suspend fun deleteSchedule(scheduleId: Long) = call(G.deleteSchedule, B.DeleteSchedule(scheduleId))
 
     override suspend fun archiveSession(rootAgentId: AgentId) = http.unary(G.archiveSession, P.Root(rootAgentId), Unit)

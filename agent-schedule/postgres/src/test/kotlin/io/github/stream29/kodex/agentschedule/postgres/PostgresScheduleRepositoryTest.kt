@@ -3,16 +3,19 @@
 package io.github.stream29.kodex.agentschedule.postgres
 
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.acp.contract.AcpSessionId
+import io.github.stream29.kodex.agentschedule.contract.ScheduleTarget
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.postgres.AgentsTable
 import io.github.stream29.kodex.agentstorage.postgres.PostgresChannelBinding
 import io.github.stream29.kodex.agentstorage.postgres.PostgresConfig
 import io.github.stream29.kodex.agentstorage.postgres.PostgresCredentials
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
+import io.github.stream29.kodex.agentstorage.postgres.PostgresErrorKind
 import io.github.stream29.kodex.agentstorage.postgres.PostgresFailure
 import io.github.stream29.kodex.agentstorage.postgres.PostgresPoolConfig
 import io.github.stream29.kodex.agentstorage.postgres.PostgresSslMode
-import io.github.stream29.kodex.agentstorage.postgres.SchedulesTable
+import io.github.stream29.kodex.agentstorage.postgres.ensureKodexPostgresSchema
 import io.github.stream29.kodex.agentstorage.postgres.initializeKodexPostgresSchema
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -78,6 +81,70 @@ private suspend fun <T> withIsolatedSchedulePostgres(block: suspend (PostgresDat
 }
 
 val postgresScheduleRepositoryTest by testSuite {
+    test("legacy schedules migrate in place and ACP schedules share the due queue without sharing ownership") {
+        runTest {
+            withIsolatedSchedulePostgres { db ->
+                db.transaction {
+                    AgentsTable.insert {
+                        it[agentId] = 7
+                        it[rootAgentId] = 7
+                    }
+                    exec(
+                        """
+                        ALTER TABLE schedules
+                            DROP CONSTRAINT schedules_target_check,
+                            DROP COLUMN target_type,
+                            DROP COLUMN acp_session_id,
+                            ALTER COLUMN agent_id SET NOT NULL
+                        """.trimIndent(),
+                    )
+                    exec("INSERT INTO schedules (agent_id, trigger_at, description, created_at) VALUES (7, to_timestamp(20), 'legacy', to_timestamp(0))")
+                }
+                ensureKodexPostgresSchema(db)
+                ensureKodexPostgresSchema(db)
+
+                val repo = backgroundScope.PostgresScheduleRepository(db)
+                val agent = ScheduleTarget.BuiltInAgent(AgentId(7))
+                val acp = ScheduleTarget.AcpSession(AcpSessionId(7))
+                val created = Instant.fromEpochSeconds(0)
+                val early = Instant.fromEpochSeconds(10)
+                val late = Instant.fromEpochSeconds(20)
+                val legacy = repo.list(AgentId(7)).single()
+                assertEquals(1L, legacy.scheduleId)
+                assertEquals(agent, legacy.target)
+                assertEquals(late, legacy.triggerAt)
+
+                val acpSchedule = repo.create(acp, early, description = "ACP", createdAt = created)
+                assertEquals(2L, acpSchedule.scheduleId)
+                assertEquals(acpSchedule, repo.get(acpSchedule.scheduleId))
+                assertEquals(listOf(legacy), repo.list(agent))
+                assertEquals(listOf(acpSchedule), repo.list(acp))
+                assertEquals(listOf(acpSchedule, legacy), repo.listDue(late))
+                assertEquals(early, repo.nextTriggerAt.value)
+
+                for (values in listOf("7, 'agent', 7", "NULL, 'agent', NULL", "7, 'acp_session', NULL", "NULL, 'unknown', 7")) {
+                    val failure = assertFailsWith<PostgresFailure> {
+                        db.transaction {
+                            exec(
+                                "INSERT INTO schedules (agent_id, target_type, acp_session_id, description, created_at) " +
+                                    "VALUES ($values, 'invalid', to_timestamp(0))",
+                            )
+                        }
+                    }
+                    assertEquals(PostgresErrorKind.CheckViolation, failure.kind)
+                }
+
+                db.transaction { AgentsTable.deleteWhere { agentId eq 7 } }
+                assertNull(repo.get(legacy.scheduleId))
+                assertEquals(listOf(acpSchedule), repo.list(acp))
+                repo.deleteForAcpSession(acp.acpSessionId)
+                repo.deleteForAcpSession(acp.acpSessionId)
+                assertNull(repo.get(acpSchedule.scheduleId))
+                assertNull(repo.nextTriggerAt.value)
+            }
+        }
+    }
+
     test("persists schedules in PostgreSQL, preserves sub-second TIMESTAMPTZ ordering, and reloads earliest trigger on reopen") {
         runTest {
             withIsolatedSchedulePostgres { db ->

@@ -233,6 +233,7 @@ internal class PostgresBackendPersistence(
             scope = persistenceScope,
             schedules = schedules,
             sessions = sessions,
+            acpSessions = { environmentBridge.currentHub()?.acpSessions },
             clock = dependencies.clock,
             isStopping = { stopping },
             ensureOpen = ::ensureOpen,

@@ -75,6 +75,10 @@ public interface AcpHotStateBacking {
     ): Int
 
     public suspend fun enqueuePrompt(sessionId: AcpSessionId, prompt: QueuedAcpPrompt): Int
+    /** Atomically records the schedule receipt and enqueues the input, at most once. */
+    public suspend fun enqueueSchedulePrompt(sessionId: AcpSessionId, receipt: String, prompt: QueuedAcpPrompt): Boolean
+    public suspend fun hasScheduleReceipt(sessionId: AcpSessionId, receipt: String): Boolean
+    public suspend fun clearScheduleReceipt(sessionId: AcpSessionId, receipt: String)
     public suspend fun peekNextPrompt(sessionId: AcpSessionId): QueuedAcpPrompt?
     public suspend fun popNextPrompt(sessionId: AcpSessionId): QueuedAcpPrompt?
     public suspend fun queueSize(sessionId: AcpSessionId): Int
@@ -117,6 +121,7 @@ public class RedisAcpHotStateBacking(
 
     private fun stateKey(sid: AcpSessionId): String = "$prefix:{${sid.value}}:state"
     private fun queueKey(sid: AcpSessionId): String = "$prefix:{${sid.value}}:queue"
+    private fun scheduleReceiptsKey(sid: AcpSessionId): String = "$prefix:{${sid.value}}:schedule-receipts"
     private fun waitersKey(sid: AcpSessionId): String = "$prefix:{${sid.value}}:waiters"
     private fun envGenKey(envId: String, gen: Long): String = "$prefix:envgen:$envId:$gen"
     private fun pubChannel(sid: AcpSessionId): String = "$prefix:{${sid.value}}:pub"
@@ -243,6 +248,27 @@ public class RedisAcpHotStateBacking(
             publishSignal(sessionId, snap.latestSeq, snap.state, newSize)
         }
         return newSize
+    }
+
+    override suspend fun enqueueSchedulePrompt(sessionId: AcpSessionId, receipt: String, prompt: QueuedAcpPrompt): Boolean {
+        val raw = AcpContractJson.encodeToString(QueuedAcpPrompt.serializer(), prompt)
+        val size = cmd().eval<Long>(
+            """
+            if redis.call('SADD', KEYS[1], ARGV[1]) == 0 then return 0 end
+            return redis.call('RPUSH', KEYS[2], ARGV[2])
+            """.trimIndent(),
+            ScriptOutputType.INTEGER, arrayOf(scheduleReceiptsKey(sessionId), queueKey(sessionId)), receipt, raw,
+        ).await().toInt()
+        if (size == 0) return false
+        getSnapshot(sessionId)?.let { publishSignal(sessionId, it.latestSeq, it.state, size) }
+        return true
+    }
+
+    override suspend fun hasScheduleReceipt(sessionId: AcpSessionId, receipt: String): Boolean =
+        cmd().sismember(scheduleReceiptsKey(sessionId), receipt).await()
+
+    override suspend fun clearScheduleReceipt(sessionId: AcpSessionId, receipt: String) {
+        cmd().srem(scheduleReceiptsKey(sessionId), receipt).await()
     }
 
     override suspend fun popNextPrompt(sessionId: AcpSessionId): QueuedAcpPrompt? {
@@ -513,6 +539,26 @@ public class InMemoryAcpHotStateBacking : AcpHotStateBacking {
             pubFlow.tryEmit(AcpPubSignal(sessionId, snap.latestSeq, snap.state, size))
         }
         return size
+    }
+
+    private val scheduleReceipts = mutableSetOf<Pair<AcpSessionId, String>>()
+
+    override suspend fun enqueueSchedulePrompt(sessionId: AcpSessionId, receipt: String, prompt: QueuedAcpPrompt): Boolean {
+        val (size, snap) = mutex.withLock {
+            if (!scheduleReceipts.add(sessionId to receipt)) return false
+            val queue = queues.getOrPut(sessionId) { ArrayDeque() }
+            queue.addLast(prompt)
+            queue.size to states[sessionId]
+        }
+        snap?.let { pubFlow.tryEmit(AcpPubSignal(sessionId, it.latestSeq, it.state, size)) }
+        return true
+    }
+
+    override suspend fun hasScheduleReceipt(sessionId: AcpSessionId, receipt: String): Boolean =
+        mutex.withLock { sessionId to receipt in scheduleReceipts }
+
+    override suspend fun clearScheduleReceipt(sessionId: AcpSessionId, receipt: String) {
+        mutex.withLock { scheduleReceipts.remove(sessionId to receipt) }
     }
 
     override suspend fun popNextPrompt(sessionId: AcpSessionId): QueuedAcpPrompt? = mutex.withLock {

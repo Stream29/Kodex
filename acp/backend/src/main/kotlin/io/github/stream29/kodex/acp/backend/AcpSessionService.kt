@@ -81,6 +81,7 @@ public interface AcpEnvironmentBridgeProvider {
         environmentId: String,
         command: String? = null,
         args: List<String> = emptyList(),
+        sessionId: AcpSessionId? = null,
     ): Pair<Long, AcpTransport>
 }
 
@@ -100,7 +101,7 @@ public data class AcpEnvironmentDescriptor(
  * - Detach preserves `:queue`; explicit stop/delete clears it
  * - `AwaitingAnswer` pauses `:queue`, direct answers bypass `:queue`, PG-tail restores `AwaitingAnswer`
  * - Level-triggered `:waiters` wakeup callback + Notification Hook callback
- * - Bridge reuse per environment and launch command + JVM local idle TTL reaper
+ * - One bridge per attached session, closed by the local idle TTL reaper
  */
 public class AcpSessionService(
     scope: CoroutineScope,
@@ -111,25 +112,25 @@ public class AcpSessionService(
     private val watchdogIntervalMs: Long = 3_000L,
     private val enableWatchdog: Boolean = true,
     private val onStopEvent: suspend (AcpStopEvent, Set<Int>) -> Unit = { _, _ -> },
+    private val onDeleteSession: suspend (AcpSessionId) -> Unit = {},
 ) : AcpEnvironmentCommandRouter, AutoCloseable {
     private val scope = CoroutineScope(scope.coroutineContext + SupervisorJob(scope.coroutineContext[Job]))
 
-    private data class GatewayKey(val environmentId: String, val command: String? = null, val args: List<String> = emptyList())
-
     private class EnvGateway(
+        val environmentId: String,
         val generation: Long,
         val bridgeId: String,
         val bridge: AcpV1Bridge,
-    )
+    ) {
+        @Volatile var externalSessionId: String? = null
+    }
 
-    private val gatewayMutex = Mutex()
-    private val gateways = ConcurrentHashMap<GatewayKey, EnvGateway>()
+    private val gateways = ConcurrentHashMap<AcpSessionId, EnvGateway>()
 
     private val sessionMutexes = ConcurrentHashMap<AcpSessionId, Mutex>()
     private val attachWaiters = ConcurrentHashMap<AcpSessionId, CompletableDeferred<Unit>>()
     private val activeTurnJobs = ConcurrentHashMap<AcpSessionId, Job>()
     private val idleReapJobs = ConcurrentHashMap<AcpSessionId, Job>()
-    private val externalToInternal = ConcurrentHashMap<Pair<String, String>, AcpSessionId>()
     private val catalogNonce = MutableStateFlow(1L)
     private val recovering = ConcurrentHashMap.newKeySet<AcpSessionId>()
     private val prewarming = ConcurrentHashMap.newKeySet<AcpSessionId>()
@@ -302,12 +303,8 @@ public class AcpSessionService(
             throw IllegalStateException("Cannot delete ACP session ${sessionId.value} while Running; stop it first.")
         }
         idleReapJobs.remove(sessionId)?.cancel()
-        val stored = store.getSession(sessionId)
-        if (stored != null) {
-            val gw = attachedGateway(stored)
-            if (gw != null) externalToInternal.remove(gw.bridgeId to stored.externalSessionId)
-            gw?.bridge?.closeSession(stored.externalSessionId)
-        }
+        closeGateway(sessionId)
+        onDeleteSession(sessionId)
         if (snap == null) {
             hotState.clearQueue(sessionId)
         } else {
@@ -319,6 +316,20 @@ public class AcpSessionService(
                 catalogChanged()
             }
         }
+    }
+
+    /** Serializes an external reference creation with deletion of its ACP session. */
+    public suspend fun <T : Any> withExistingSession(sessionId: AcpSessionId, block: suspend () -> T): T? =
+        sessionMutex(sessionId).withLock {
+            if (store.getSession(sessionId) == null) null else block()
+        }
+
+    public suspend fun detachSession(sessionId: AcpSessionId): Unit = sessionMutex(sessionId).withLock {
+        val snap = hotState.getSnapshot(sessionId) ?: return@withLock
+        check(snap.state !is AcpSessionStateValue.Running) { "Stop the ACP turn before detaching." }
+        idleReapJobs.remove(sessionId)?.cancel()
+        closeGateway(sessionId)
+        commitState(sessionId, snap.detached(store.latestSeq(sessionId), AcpDetachReason.ExplicitlyClosed))
     }
 
     // --- Spawn / Submit / Stop / Config (AcpEnvironmentCommandRouter) ---
@@ -347,10 +358,12 @@ public class AcpSessionService(
             putAll(configOverrides)
             if (isAgy) put("mode", "accept-edits")
         }
-        val gw = ensureGateway(GatewayKey(targetId, client?.command, client?.args.orEmpty()))
-        val opened = gw.bridge.newSession(cwd)
+        val sid = store.allocateSessionId()
         val defaultTitle = cwd.trimEnd('/', '\\').substringAfterLast('/').substringAfterLast('\\').ifBlank { cwd }
+        var registered = false
         val stored = try {
+            val gw = openGateway(sid, targetId, client?.command, client?.args.orEmpty())
+            val opened = gw.bridge.newSession(cwd)
             var currentConfig = opened.configOptions
             for ((cfgId, value) in mergedOverrides) {
                 try {
@@ -364,35 +377,36 @@ public class AcpSessionService(
             }
             val visibleConfig = filterVisibleConfigOptions(currentConfig, isAgy)
             if (client != null && store.cacheClientConfigOptions(client, visibleConfig) != null) catalogChanged()
-            check(gw.bridge.isOpen) { "ACP bridge closed before session registration." }
-            store.createSession(
-                environmentId = targetId,
-                externalSessionId = opened.externalSessionId,
-                provider = provider,
-                cwd = cwd,
-                title = defaultTitle,
-                initialConfig = visibleConfig,
-                clientConfig = client,
-            )
+            sessionMutex(sid).withLock {
+                withContext(NonCancellable) {
+                    check(gw.bridge.isOpen) { "ACP bridge closed before session registration." }
+                    val row = store.createSession(
+                        environmentId = targetId,
+                        externalSessionId = opened.externalSessionId,
+                        provider = provider,
+                        cwd = cwd,
+                        title = defaultTitle,
+                        initialConfig = visibleConfig,
+                        clientConfig = client,
+                        sessionId = sid,
+                    )
+                    registered = true
+                    check(gw.bridge.isOpen) { "ACP bridge closed while registering the session." }
+                    gw.externalSessionId = row.externalSessionId
+                    commitState(sid, AcpHotSnapshot(AcpSessionStateValue.Idle, -1, targetId, gw.generation, gw.bridgeId))
+                    scheduleIdleReap(sid)
+                    row
+                }
+            }
         } catch (failure: Throwable) {
             withContext(NonCancellable) {
-                runCatching { gw.bridge.closeSession(opened.externalSessionId, timeoutMs = 2_000) }
+                closeGateway(sid)
+                if (registered) {
+                    runCatching { deleteSession(sid) }.onFailure { failure.addSuppressed(it) }
+                }
             }
             throw failure
         }
-        externalToInternal[gw.bridgeId to opened.externalSessionId] = stored.sessionId
-
-        commitState(
-            sessionId = stored.sessionId,
-            snapshot = AcpHotSnapshot(
-                state = AcpSessionStateValue.Idle,
-                latestSeq = -1,
-                environmentId = targetId,
-                generation = gw.generation,
-                bridgeId = gw.bridgeId,
-            ),
-        )
-        scheduleIdleReap(stored.sessionId)
 
         if (!initialParts.isNullOrEmpty()) {
             submitPrompt(stored.sessionId, initialParts)
@@ -451,6 +465,68 @@ public class AcpSessionService(
         return sessionMutex(sessionId).withLock {
             submitLocked() ?: error("ACP session ${sessionId.value} failed to attach.")
         }
+    }
+
+    /** Hands a schedule occurrence to the ACP queue or records a durable failure. False means the target was deleted. */
+    public suspend fun deliverSystemEvent(
+        sessionId: AcpSessionId,
+        receiptKey: String,
+        scheduleId: Long,
+        description: String,
+    ): Boolean {
+        var failureEvent: AcpStopEvent.TurnFailed? = null
+        val prompt = QueuedAcpPrompt(
+            "schedule:$receiptKey",
+            listOf(AcpPromptPart.Text("[Scheduled event #$scheduleId]\n$description")),
+            System.currentTimeMillis(),
+        )
+        suspend fun deliverLocked(attachFailure: String? = null): Boolean? {
+            val stored = store.getSession(sessionId) ?: return false
+            if (hotState.hasScheduleReceipt(sessionId, receiptKey) || store.hasScheduleFailure(sessionId, receiptKey)) return true
+            val reason = when {
+                !stored.isOnline(envProvider.resolveEnvironmentById(stored.environmentId)) -> "Target ACP environment is offline."
+                attachedGateway(stored) != null -> {
+                    if (hotState.enqueueSchedulePrompt(sessionId, receiptKey, prompt)) {
+                        catalogChanged()
+                        // Only Idle drains the queue. A scheduled input is never a direct answer.
+                        drainQueuedLocked(stored)
+                    }
+                    return true
+                }
+                else -> attachFailure ?: return null
+            }
+            val record = store.appendScheduleFailure(sessionId, receiptKey, buildJsonObject {
+                put("schedule_id", scheduleId)
+                put("description", description)
+                put("message", reason)
+            }.toString())
+            if (record != null) {
+                recordBroadcast.tryEmit(sessionId to record)
+                failureEvent = AcpStopEvent.TurnFailed(sessionId, prompt.messageId, reason)
+                val snap = hotState.getSnapshot(sessionId)
+                if (snap == null) catalogChanged() else commitState(sessionId, snap.copy(latestSeq = record.seq))
+            }
+            return true
+        }
+
+        val lock = sessionMutex(sessionId)
+        val settled = lock.withLock { deliverLocked() } ?: run {
+            val stored = store.getSession(sessionId) ?: return false
+            try {
+                withTimeoutOrNull(20_000L) { attachSession(stored); true }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                // A failed attachment is settled below, unless the session was deleted.
+            }
+            lock.withLock { checkNotNull(deliverLocked(attachFailure = "Target ACP session could not attach.")) }
+        }
+        failureEvent?.let { publishStop(StoppedTurn(it, emptySet())) }
+        return settled
+    }
+
+    public suspend fun clearSystemEventReceipt(sessionId: AcpSessionId, receiptKey: String) {
+        hotState.clearScheduleReceipt(sessionId, receiptKey)
     }
 
     override suspend fun stopSession(sessionId: AcpSessionId): AcpSessionStateValue {
@@ -623,19 +699,13 @@ public class AcpSessionService(
     }
 
     public suspend fun onEnvironmentDisconnected(environmentId: String, generation: Long, bridgeId: String? = null) {
-        val removed = gatewayMutex.withLock {
-            gateways.entries.mapNotNull { (key, gw) ->
-                gw.takeIf {
-                    key.environmentId == environmentId && it.generation == generation &&
-                        (bridgeId == null || it.bridgeId == bridgeId) && gateways.remove(key, it)
-                }
+        for ((sid, gw) in gateways) {
+            if (gw.environmentId == environmentId && gw.generation == generation &&
+                (bridgeId == null || gw.bridgeId == bridgeId) && gateways.remove(sid, gw)
+            ) {
+                gw.bridge.close()
             }
         }
-        for (gw in removed) {
-            gw.bridge.close()
-            externalToInternal.keys.removeIf { it.first == gw.bridgeId }
-        }
-        if (bridgeId != null) externalToInternal.keys.removeIf { it.first == bridgeId }
 
         catalogChanged()
         for (stored in store.listSessions(environmentId = environmentId, includeArchived = true)) {
@@ -667,7 +737,6 @@ public class AcpSessionService(
         scope.cancel()
         gateways.values.forEach { it.bridge.close() }
         gateways.clear()
-        externalToInternal.clear()
     }
 
     // --- Internal Helpers ---
@@ -678,8 +747,8 @@ public class AcpSessionService(
         if (!stored.isOnline(env)) {
             throw IllegalStateException("Environment is offline.")
         }
-        val gw = ensureGateway(stored.gatewayKey())
         val waiter = CompletableDeferred<Unit>()
+        lateinit var gw: EnvGateway
         val existing = sessionMutex(sid).withLock {
             check(store.getSession(sid) != null) { "ACP session was deleted." }
             attachWaiters[sid]?.let { return@withLock it }
@@ -689,8 +758,23 @@ public class AcpSessionService(
                 check(snap.state !is AcpSessionStateValue.Running) { "ACP turn is still being recovered." }
                 commitState(sid, snap.detached(store.latestSeq(sid)))
             }
-            check(hotState.tryBeginAttach(sid, stored.environmentId, gw.generation, gw.bridgeId, store.latestSeq(sid))) {
-                "ACP session is already attaching."
+            closeGateway(sid)
+            gw = openGateway(sid, stored.environmentId, stored.clientCommand, stored.clientArgs)
+            try {
+                check(hotState.tryBeginAttach(sid, stored.environmentId, gw.generation, gw.bridgeId, store.latestSeq(sid))) {
+                    "ACP session is already attaching."
+                }
+            } catch (failure: Throwable) {
+                closeGateway(sid, gw.bridgeId)
+                withContext(NonCancellable) {
+                    runCatching {
+                        val snap = hotState.getSnapshot(sid)
+                        if (snap?.state == AcpSessionStateValue.Attaching && snap.bridgeId == gw.bridgeId) {
+                            commitState(sid, snap.detached(store.latestSeq(sid)))
+                        }
+                    }.onFailure { failure.addSuppressed(it) }
+                }
+                throw failure
             }
             attachWaiters[sid] = waiter
             catalogChanged()
@@ -705,7 +789,7 @@ public class AcpSessionService(
                 check(snap?.state == AcpSessionStateValue.Attaching && snap.bridgeId == gw.bridgeId &&
                     gw.bridge.isOpen && stored.isOnline(envProvider.resolveEnvironmentById(stored.environmentId))
                 ) { "ACP bridge disconnected while attaching." }
-                externalToInternal[gw.bridgeId to stored.externalSessionId] = sid
+                gw.externalSessionId = stored.externalSessionId
                 if (resumed.configOptions.isNotEmpty()) {
                     store.updateSessionSnapshots(sid, lastConfig = resumed.configOptions)
                 }
@@ -720,7 +804,8 @@ public class AcpSessionService(
                 }
             }
             waiter.complete(Unit)
-        } catch (ex: Exception) {
+        } catch (ex: Throwable) {
+            closeGateway(sid, gw.bridgeId)
             waiter.completeExceptionally(ex)
             withContext(NonCancellable) {
                 sessionMutex(sid).withLock {
@@ -827,7 +912,6 @@ public class AcpSessionService(
                     if (interrupted && gw.bridge.isOpen && scope.isActive) {
                         withTimeoutOrNull(2_000L) { gw.bridge.cancel(stored.externalSessionId) }
                     }
-                    externalToInternal.remove(gw.bridgeId to stored.externalSessionId, sid)
                     flushText(sid, buffer)
                     stopped = clearZombieLocked(
                         stored, snap, running, ex.message ?: "ACP turn failed",
@@ -854,8 +938,9 @@ public class AcpSessionService(
         }
     }
 
-    private suspend fun handleBridgeUpdate(bridgeId: String, update: AcpV1SessionUpdate) {
-        val sid = externalToInternal[bridgeId to update.externalSessionId] ?: return
+    private suspend fun handleBridgeUpdate(sid: AcpSessionId, bridgeId: String, update: AcpV1SessionUpdate) {
+        val gw = gateways[sid] ?: return
+        if (gw.bridgeId != bridgeId || gw.externalSessionId != update.externalSessionId) return
         if (activeBuffers[sid] == null) return
         sessionMutex(sid).withLock {
             val buffer = activeBuffers[sid] ?: return
@@ -1000,7 +1085,7 @@ public class AcpSessionService(
         autoContinuation: Boolean = false,
     ): StoppedTurn {
         val sid = stored.sessionId
-        snap.bridgeId?.let { externalToInternal.remove(it to stored.externalSessionId, sid) }
+        snap.bridgeId?.let { closeGateway(sid, it) }
         val terminal = appendRecord(sid, AcpEventType.Error, buildJsonObject {
             put("message", message)
             if (interrupted && running.phase != AcpRunningPhase.Cancelling) put("interrupted", true)
@@ -1092,6 +1177,7 @@ public class AcpSessionService(
                 lastAutoResumeSeq[sid] = seq
                 val current = hotState.getSnapshot(sid)
                 if (current != null && current.state !is AcpSessionStateValue.Detached) {
+                    closeGateway(sid)
                     commitState(sid, current.detached(seq))
                 }
                 RecoveryIntent(interruptedSeq = seq)
@@ -1116,27 +1202,30 @@ public class AcpSessionService(
         }
     }
 
-    private fun StoredAcpSession.gatewayKey() = GatewayKey(environmentId, clientCommand, clientArgs)
-
     private fun StoredAcpSession.isOnline(env: AcpEnvironmentDescriptor?): Boolean =
         env?.online == true && (clientConfigId != null || env.agyAcp)
 
     private suspend fun attachedGateway(stored: StoredAcpSession): EnvGateway? {
         val bridgeId = hotState.getSnapshot(stored.sessionId)?.bridgeId ?: return null
-        return gateways[stored.gatewayKey()]?.takeIf { it.bridgeId == bridgeId && it.bridge.isOpen }
+        return gateways[stored.sessionId]?.takeIf { it.bridgeId == bridgeId && it.bridge.isOpen }
     }
 
-    private suspend fun ensureGateway(key: GatewayKey): EnvGateway = gatewayMutex.withLock {
-        val existing = gateways[key]
-        if (existing != null && existing.bridge.isOpen) return@withLock existing
-        val (generation, transport) = envProvider.openTransport(key.environmentId, key.command, key.args)
+    private fun closeGateway(sid: AcpSessionId, bridgeId: String? = null) {
+        val gw = gateways[sid] ?: return
+        if ((bridgeId == null || gw.bridgeId == bridgeId) && gateways.remove(sid, gw)) gw.bridge.close()
+    }
+
+    private suspend fun openGateway(
+        sid: AcpSessionId, environmentId: String, command: String?, args: List<String>,
+    ): EnvGateway {
+        val (generation, transport) = envProvider.openTransport(environmentId, command, args, sid)
         val bridgeId = transport.bridgeId ?: "acp-${UUID.randomUUID()}"
         val bridge = AcpV1Bridge(
             scope = scope,
             transport = transport,
             onSessionUpdate = { update ->
                 try {
-                    handleBridgeUpdate(bridgeId, update)
+                    handleBridgeUpdate(sid, bridgeId, update)
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (failure: Exception) {
@@ -1144,15 +1233,16 @@ public class AcpSessionService(
                 }
             },
         )
-        try {
-            bridge.ensureInitialized()
-        } catch (failure: Throwable) {
+        val gw = EnvGateway(environmentId, generation, bridgeId, bridge)
+        if (gateways.putIfAbsent(sid, gw) != null) {
             bridge.close()
-            throw failure
+            error("ACP session already owns a bridge.")
         }
-        val gw = EnvGateway(generation, bridgeId, bridge)
-        gateways[key] = gw
-        gw
+        if (!scope.isActive) {
+            closeGateway(sid, bridgeId)
+            throw CancellationException("ACP session service is closed.")
+        }
+        return gw
     }
 
     private fun scheduleIdleReap(sessionId: AcpSessionId) {
@@ -1168,9 +1258,8 @@ public class AcpSessionService(
                     activeTurnJobs[sessionId]?.isActive != true
                 ) {
                     val stored = store.getSession(sessionId) ?: return@withLock
-                    val gw = attachedGateway(stored)
-                    gw?.bridge?.closeSession(stored.externalSessionId)
-                    if (gw != null) externalToInternal.remove(gw.bridgeId to stored.externalSessionId)
+                    val gw = gateways[sessionId]
+                    closeGateway(sessionId)
                     commitState(
                         sessionId = sessionId,
                         snapshot = AcpHotSnapshot(

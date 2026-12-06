@@ -86,7 +86,7 @@ private fun DeviceTokenRecord.accessInfo(): AccessDeviceToken = AccessDeviceToke
     role = when (role) {
         TokenRole.FrontendClient -> AccessDeviceRole.Frontend
         TokenRole.EnvironmentAgent -> AccessDeviceRole.Agent
-        TokenRole.AgentCli -> error("Agent CLI credentials are not durable device tokens.")
+        TokenRole.AgentCli, TokenRole.AcpCli -> error("CLI credentials are not durable device tokens.")
     },
     environmentId = boundEnvironmentId?.value,
     createdAt = createdAt,

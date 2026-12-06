@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.cli.app
 
+import io.github.stream29.kodex.acp.contract.AcpSessionId
 import io.github.stream29.kodex.agentcontext.contract.ContextPathEvaluation
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRecord
 import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
@@ -138,6 +139,13 @@ private fun GlobalRpc.asGlobalBusiness(): GlobalBusiness {
         override suspend fun createSchedule(agentId: AgentId, trigger: ScheduleTriggerSpec, description: String): ScheduleRecord =
             mapLegacy { rpc.createSchedule(agentId, trigger, description) }
         override suspend fun listSchedules(agentId: AgentId): List<ScheduleRecord> = mapLegacy { rpc.listSchedules(agentId) }
+        override suspend fun createAcpSessionSchedule(
+            acpSessionId: AcpSessionId,
+            trigger: ScheduleTriggerSpec,
+            description: String,
+        ): ScheduleRecord = error("ACP schedules require the HTTP business service")
+        override suspend fun listAcpSessionSchedules(acpSessionId: AcpSessionId): List<ScheduleRecord> =
+            error("ACP schedules require the HTTP business service")
         override suspend fun deleteSchedule(scheduleId: Long): Boolean = mapLegacy { rpc.deleteSchedule(scheduleId) }
         override suspend fun listMcpTools(): List<McpCatalogTool> = mapLegacy { rpc.listMcpTools() }
         override suspend fun callMcpTool(serverName: String, toolName: String, arguments: JsonObject): CallToolResult =

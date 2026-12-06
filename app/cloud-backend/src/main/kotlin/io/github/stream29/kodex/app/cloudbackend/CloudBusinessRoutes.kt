@@ -2,6 +2,7 @@ package io.github.stream29.kodex.app.cloudbackend
 
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRecord
+import io.github.stream29.kodex.agentschedule.contract.ScheduleTarget
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.postgres.PostgresFailure
 import io.github.stream29.kodex.backend.http.BusinessCacheControl
@@ -114,22 +115,30 @@ internal class CloudBusinessRoutes(
      * boundary for accepted commands. Directory, SQL and MCP reads can see cancellation directly.
      */
     fun <P, B, R> unary(spec: BusinessHttpRoute<P, B, R>, handle: suspend CloudBusinessCall.(P, B) -> R) {
-        require(spec.response.event == null && spec.agentCliScope != BusinessAgentCliScope.StoredScheduleAgent)
+        require(spec.response.event == null && spec.agentCliScope != BusinessAgentCliScope.StoredScheduleTarget)
         registerUnary(spec, handle = handle)
     }
 
     /**
-     * G50 uses the original repository list-by-bound-Agent then delete-by-ID boundary. The Cloud
-     * schedule IDs are never reused and ownership is immutable; the record may be gone by delete.
-     * Supply the underlying services, not an adapter that repeats authorization after admission.
+     * Check the stored target before admitting a CLI delete. Schedule IDs are never reused and
+     * targets are immutable; a concurrent deletion can only make this delete return false.
      */
     fun deleteSchedule(
-        listOwned: suspend (AgentId) -> List<ScheduleRecord>,
+        get: suspend (Long) -> ScheduleRecord?,
         deleteAuthorized: suspend (Long) -> Boolean,
     ) = registerUnary(GlobalBusinessRoutes.deleteSchedule, authorize = { input ->
-        if (identity.caller == BusinessCaller.AgentCli) {
-            val host = checkNotNull(identity.host)
-            if (listOwned(host.agentId).none { it.scheduleId == input.scheduleId }) rejectBusiness(BusinessErrorCode.FORBIDDEN)
+        val target = when (identity.caller) {
+            BusinessCaller.AgentCli -> ScheduleTarget.BuiltInAgent(
+                identity.host?.agentId ?: rejectBusiness(BusinessErrorCode.FORBIDDEN),
+            )
+            BusinessCaller.AcpCli -> ScheduleTarget.AcpSession(
+                identity.acpSessionId ?: rejectBusiness(BusinessErrorCode.FORBIDDEN),
+            )
+            BusinessCaller.OperatorBearer, BusinessCaller.OperatorCookie -> null
+            else -> rejectBusiness(BusinessErrorCode.FORBIDDEN)
+        }
+        if (target != null && get(input.scheduleId)?.target != target) {
+            rejectBusiness(BusinessErrorCode.FORBIDDEN)
         }
     }) { _, input ->
         deleteAuthorized(input.scheduleId)
@@ -171,7 +180,7 @@ internal class CloudBusinessRoutes(
      * Use the owner's existing cold/bounded view. This layer adds no conflation or event bus.
      */
     fun <P, B, R> stream(spec: BusinessHttpRoute<P, B, R>, open: suspend CloudBusinessCall.(P, B) -> Flow<R>) {
-        require(spec.response.event != null && spec.agentCliScope != BusinessAgentCliScope.StoredScheduleAgent)
+        require(spec.response.event != null && spec.agentCliScope != BusinessAgentCliScope.StoredScheduleTarget)
         endpoint(spec) { observation ->
             val prepared = withTimeoutOrNull(observation.remaining(spec.wait)) { prepare(spec, observation) }
                 ?: throw BusinessRejected(BusinessErrorCode.DEADLINE_EXCEEDED)
@@ -226,9 +235,12 @@ internal class CloudBusinessRoutes(
     ): Triple<CloudBusinessCall, P, B> {
         val (identity, permission) = observation.measure(BusinessStage.Auth) {
             val identity = authentication.authenticate(this)
-            val permission = spec.policy.authorizationFor(identity.caller)
+            val permission = spec.authorizationFor(identity.caller)
             when (permission) {
-                BusinessAuthorization.Allowed, BusinessAuthorization.CheckBoundAgent -> Unit
+                BusinessAuthorization.Allowed,
+                BusinessAuthorization.CheckBoundAgent,
+                BusinessAuthorization.CheckBoundAcpSession,
+                -> Unit
                 BusinessAuthorization.Unauthenticated -> rejectBusiness(BusinessErrorCode.UNAUTHENTICATED)
                 BusinessAuthorization.Forbidden -> rejectBusiness(BusinessErrorCode.FORBIDDEN)
                 BusinessAuthorization.SqlRequiresOperatorBearer -> rejectBusiness(BusinessErrorCode.SQL_REQUIRES_OPERATOR_BEARER)
@@ -243,11 +255,23 @@ internal class CloudBusinessRoutes(
         if (body is BusinessRequests.FrontendError &&
             body.message?.let { BusinessUtf8.byteCount(it) > BusinessFrontendErrorMaxTextBytes.toUInt() } == true
         ) rejectBusiness(BusinessErrorCode.REQUEST_TOO_LARGE)
-        val bound = if (permission == BusinessAuthorization.CheckBoundAgent &&
-            spec.agentCliScope != BusinessAgentCliScope.StoredScheduleAgent
-        ) {
-            observation.measure(BusinessStage.BoundAuthorization) { bind(spec, parameters, body, checkNotNull(identity.host)) }
-        } else body
+        val bound = when {
+            // The dedicated G50 registration authorizes the stored target before admission.
+            spec.agentCliScope == BusinessAgentCliScope.StoredScheduleTarget -> body
+            permission == BusinessAuthorization.CheckBoundAcpSession ->
+                observation.measure(BusinessStage.BoundAuthorization) {
+                    val target = (parameters as? BusinessParameters.AcpSession)?.acpSessionId
+                    if (spec.agentCliScope != BusinessAgentCliScope.PathAcpSession || target == null ||
+                        target != identity.acpSessionId
+                    ) rejectBusiness(BusinessErrorCode.FORBIDDEN)
+                    body
+                }
+            permission == BusinessAuthorization.CheckBoundAgent ->
+                observation.measure(BusinessStage.BoundAuthorization) {
+                    bind(spec, parameters, body, identity.host ?: rejectBusiness(BusinessErrorCode.FORBIDDEN))
+                }
+            else -> body
+        }
         return Triple(CloudBusinessCall(observation, identity) { legacy(this, identity) }, parameters, bound)
     }
 
@@ -283,8 +307,8 @@ internal class CloudBusinessRoutes(
                 input.copy(source = input.source.copy(agentId = host.agentId, invocationId = host.invocationId)) as B
             }
             // Only the dedicated deleteSchedule registration can perform stored ownership checks.
-            BusinessAgentCliScope.StoredScheduleAgent -> error("Stored schedule authorization requires G50")
-            BusinessAgentCliScope.None -> rejectBusiness(BusinessErrorCode.FORBIDDEN)
+            BusinessAgentCliScope.StoredScheduleTarget -> error("Stored schedule authorization requires G50")
+            BusinessAgentCliScope.PathAcpSession, BusinessAgentCliScope.None -> rejectBusiness(BusinessErrorCode.FORBIDDEN)
         }
     }
 }

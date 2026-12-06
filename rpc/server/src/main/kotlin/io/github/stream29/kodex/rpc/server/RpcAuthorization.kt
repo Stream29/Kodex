@@ -2,9 +2,11 @@
 
 package io.github.stream29.kodex.rpc.server
 
+import io.github.stream29.kodex.acp.contract.AcpSessionId
 import io.github.stream29.kodex.agentcontext.contract.ContextPathEvaluation
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRecord
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRepository
+import io.github.stream29.kodex.agentschedule.contract.ScheduleTarget
 import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
@@ -67,7 +69,7 @@ import io.github.stream29.kodex.rpc.models.CreateAccessDeviceToken
 import io.github.stream29.kodex.rpc.models.IssuedAccessDeviceToken
 
 /**
- * Authenticated caller identity for a `/rpc/v1` connection.
+ * Authenticated caller identity for RPC service adapters.
  */
 public sealed interface RpcCallerIdentity {
     /** Full operator (`FrontendClient`) authenticated via Bearer token or browser session cookie. */
@@ -82,6 +84,12 @@ public sealed interface RpcCallerIdentity {
     public data class AgentCli(
         public val boundAgentId: AgentId,
         public val boundInvocationId: String,
+        public val boundEnvironmentId: String,
+    ) : RpcCallerIdentity
+
+    /** A scoped credential whose exact live ACP bridge was verified before dispatch. */
+    public data class AcpCli(
+        public val boundAcpSessionId: AcpSessionId,
         public val boundEnvironmentId: String,
     ) : RpcCallerIdentity
 }
@@ -222,9 +230,10 @@ internal fun McpManagedServerState.redactForAgentCli(): McpManagedServerState = 
     streamableHttpUrl = null,
 )
 
-private fun <T> deniedFlow(method: String): Flow<T> = flow {
-    throw RpcAuthorizationDeniedException("AgentCli credentials are not authorized to call $method.")
-}
+private fun denyCli(method: String): Nothing =
+    throw RpcAuthorizationDeniedException("CLI credentials are not authorized to call $method.")
+
+private fun <T> deniedFlow(method: String): Flow<T> = flow { denyCli(method) }
 
 internal class AuthorizedGlobalRpc(
     private val delegate: GlobalRpc,
@@ -246,8 +255,10 @@ internal class AuthorizedGlobalRpc(
 
     override suspend fun createEnvironmentConnectCommand(
         request: io.github.stream29.kodex.rpc.models.EnvironmentConnectRequest,
-    ): io.github.stream29.kodex.rpc.models.EnvironmentConnectCommand =
-        (cloudAccess ?: cloudAccessUnavailable()).createEnvironmentConnectCommand(request)
+    ): io.github.stream29.kodex.rpc.models.EnvironmentConnectCommand {
+        if (caller is RpcCallerIdentity.AcpCli) denyCli("GlobalRpc.createEnvironmentConnectCommand")
+        return (cloudAccess ?: cloudAccessUnavailable()).createEnvironmentConnectCommand(request)
+    }
 
     override suspend fun listPasskeys(): List<AccessPasskey> = accessFor("listPasskeys").listPasskeys()
 
@@ -259,9 +270,7 @@ internal class AuthorizedGlobalRpc(
     override suspend fun logoutAllBrowserSessions() = accessFor("logoutAllBrowserSessions").logoutAllBrowserSessions()
 
     private fun requireOperator(method: String) {
-        if (caller !is RpcCallerIdentity.Operator) {
-            throw RpcAuthorizationDeniedException("AgentCli credentials are not authorized to call GlobalRpc.$method.")
-        }
+        if (caller !is RpcCallerIdentity.Operator) denyCli("GlobalRpc.$method")
     }
 
     private fun requireOperatorSql(method: String) {
@@ -269,13 +278,12 @@ internal class AuthorizedGlobalRpc(
             is RpcCallerIdentity.Operator -> {
                 if (!caller.allowAgentSql) throw BackendLocalCredentialRequired()
             }
-            is RpcCallerIdentity.AgentCli -> {
-                throw RpcAuthorizationDeniedException("AgentCli credentials are not authorized to call GlobalRpc.$method.")
-            }
+            is RpcCallerIdentity.AgentCli, is RpcCallerIdentity.AcpCli -> denyCli("GlobalRpc.$method")
         }
     }
 
     private fun requireOwnAgent(method: String, targetAgentId: AgentId) {
+        if (caller is RpcCallerIdentity.AcpCli) denyCli("GlobalRpc.$method")
         if (caller is RpcCallerIdentity.AgentCli && targetAgentId != caller.boundAgentId) {
             throw RpcAuthorizationDeniedException(
                 "AgentCli credential bound to Agent ${caller.boundAgentId} is not authorized to call GlobalRpc.$method on Agent $targetAgentId.",
@@ -324,9 +332,13 @@ internal class AuthorizedGlobalRpc(
         return delegate.compareAndSetSettings(expect, update)
     }
 
-    override suspend fun getModels(): List<ModelInfo> = delegate.getModels()
+    override suspend fun getModels(): List<ModelInfo> {
+        if (caller is RpcCallerIdentity.AcpCli) denyCli("GlobalRpc.getModels")
+        return delegate.getModels()
+    }
 
-    override fun getModelsFlow(): Flow<List<ModelInfo>> = delegate.getModelsFlow()
+    override fun getModelsFlow(): Flow<List<ModelInfo>> =
+        if (caller is RpcCallerIdentity.AcpCli) deniedFlow("GlobalRpc.getModelsFlow") else delegate.getModelsFlow()
 
     override suspend fun getAuthentication(): SettingsAuthenticationState {
         requireOperator("getAuthentication")
@@ -390,12 +402,12 @@ internal class AuthorizedGlobalRpc(
 
     override suspend fun getMcpServers(): List<McpManagedServerState> {
         val list = delegate.getMcpServers()
-        return if (caller is RpcCallerIdentity.AgentCli) list.map(McpManagedServerState::redactForAgentCli) else list
+        return if (caller is RpcCallerIdentity.Operator) list else list.map(McpManagedServerState::redactForAgentCli)
     }
 
     override fun getMcpServersFlow(): Flow<List<McpManagedServerState>> {
         val upstream = delegate.getMcpServersFlow()
-        return if (caller is RpcCallerIdentity.AgentCli) {
+        return if (caller !is RpcCallerIdentity.Operator) {
             upstream.map { list -> list.map(McpManagedServerState::redactForAgentCli) }
         } else {
             upstream
@@ -508,14 +520,12 @@ internal class AuthorizedGlobalRpc(
     }
 
     override suspend fun deleteSchedule(scheduleId: Long): Boolean {
-        if (caller is RpcCallerIdentity.AgentCli) {
-            val ownSchedules = schedules.list(caller.boundAgentId)
-            if (ownSchedules.none { it.scheduleId == scheduleId }) {
-                throw RpcAuthorizationDeniedException(
-                    "AgentCli credential bound to Agent ${caller.boundAgentId} is not authorized to delete schedule $scheduleId.",
-                )
-            }
+        val target = when (caller) {
+            is RpcCallerIdentity.AgentCli -> ScheduleTarget.BuiltInAgent(caller.boundAgentId)
+            is RpcCallerIdentity.AcpCli -> ScheduleTarget.AcpSession(caller.boundAcpSessionId)
+            is RpcCallerIdentity.Operator -> null
         }
+        if (target != null && schedules.get(scheduleId)?.target != target) denyCli("GlobalRpc.deleteSchedule")
         return delegate.deleteSchedule(scheduleId)
     }
 
@@ -558,12 +568,11 @@ internal class AuthorizedAgentRuntimeRpc(
     private val caller: RpcCallerIdentity,
 ) : AgentRuntimeRpc {
     private fun requireOperator(method: String) {
-        if (caller !is RpcCallerIdentity.Operator) {
-            throw RpcAuthorizationDeniedException("AgentCli credentials are not authorized to call AgentRuntimeRpc.$method.")
-        }
+        if (caller !is RpcCallerIdentity.Operator) denyCli("AgentRuntimeRpc.$method")
     }
 
     private fun requireOwnAgent(method: String, targetAgentId: AgentId) {
+        if (caller is RpcCallerIdentity.AcpCli) denyCli("AgentRuntimeRpc.$method")
         if (caller is RpcCallerIdentity.AgentCli && targetAgentId != caller.boundAgentId) {
             throw RpcAuthorizationDeniedException(
                 "AgentCli credential bound to Agent ${caller.boundAgentId} is not authorized to call AgentRuntimeRpc.$method on Agent $targetAgentId.",
@@ -572,6 +581,7 @@ internal class AuthorizedAgentRuntimeRpc(
     }
 
     private fun <T> ownAgentFlow(method: String, targetAgentId: AgentId, upstream: () -> Flow<T>): Flow<T> {
+        if (caller is RpcCallerIdentity.AcpCli) return deniedFlow("AgentRuntimeRpc.$method")
         if (caller is RpcCallerIdentity.AgentCli && targetAgentId != caller.boundAgentId) {
             return flow {
                 throw RpcAuthorizationDeniedException(
@@ -583,8 +593,8 @@ internal class AuthorizedAgentRuntimeRpc(
     }
 
     override suspend fun spawnSubagent(request: SubagentSpawnRequest): SubagentSpawnResult {
+        requireOwnAgent("spawnSubagent", request.source.agentId)
         if (caller is RpcCallerIdentity.AgentCli) {
-            requireOwnAgent("spawnSubagent", request.source.agentId)
             val providedInv = request.source.invocationId
             if (providedInv.isNotBlank() && providedInv != caller.boundInvocationId) {
                 throw RpcAuthorizationDeniedException(
@@ -603,8 +613,8 @@ internal class AuthorizedAgentRuntimeRpc(
     }
 
     override suspend fun completeAgent(agentId: AgentId, expectedInvocationId: String?) {
+        requireOwnAgent("completeAgent", agentId)
         if (caller is RpcCallerIdentity.AgentCli) {
-            requireOwnAgent("completeAgent", agentId)
             if (expectedInvocationId != null && expectedInvocationId != caller.boundInvocationId) {
                 throw RpcAuthorizationDeniedException(
                     "AgentCli credential bound to invocation '${caller.boundInvocationId}' cannot impersonate invocation '$expectedInvocationId'.",

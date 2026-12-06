@@ -3,6 +3,7 @@ package io.github.stream29.kodex.app.cloudbackend
 import io.github.stream29.kodex.acp.backend.AcpEnvironmentBridgeProvider
 import io.github.stream29.kodex.acp.backend.AcpEnvironmentDescriptor
 import io.github.stream29.kodex.acp.backend.AcpStreamLineDecoder
+import io.github.stream29.kodex.acp.contract.AcpSessionId
 import io.github.stream29.kodex.acp.contract.AcpTransport
 import io.github.stream29.kodex.env.protocol.EnvironmentControlFrame
 import io.github.stream29.kodex.env.protocol.EnvironmentControlJson
@@ -22,7 +23,10 @@ import java.util.Base64
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 
-internal class HubAcpEnvironmentBridgeProvider(private val hub: EnvironmentConnectionHub) : AcpEnvironmentBridgeProvider {
+internal class HubAcpEnvironmentBridgeProvider(
+    private val hub: EnvironmentConnectionHub,
+    private val backendUrlProvider: () -> String = hub.backendUrlProvider,
+) : AcpEnvironmentBridgeProvider {
     override fun listAcpEnvironments(): List<AcpEnvironmentDescriptor> = hub.listEnvironments().map { env ->
         val generation = hub.activeGeneration(env.environmentId)
         AcpEnvironmentDescriptor(
@@ -43,8 +47,13 @@ internal class HubAcpEnvironmentBridgeProvider(private val hub: EnvironmentConne
     override fun resolveEnvironmentById(environmentId: String): AcpEnvironmentDescriptor? =
         listAcpEnvironments().firstOrNull { it.environmentId == environmentId }
 
-    override suspend fun openTransport(environmentId: String, command: String?, args: List<String>): Pair<Long, AcpTransport> {
-        val (live, transport) = synchronized(hub.stateLock) {
+    override suspend fun openTransport(
+        environmentId: String,
+        command: String?,
+        args: List<String>,
+        sessionId: AcpSessionId?,
+    ): Pair<Long, AcpTransport> {
+        val (live, transport, environment) = synchronized(hub.stateLock) {
             val live = hub.liveSessions[EnvironmentId(environmentId)]?.takeIf { !it.closed }
                 ?: error("The ACP environment is no longer available.")
             if (command.isNullOrBlank()) {
@@ -52,15 +61,33 @@ internal class HubAcpEnvironmentBridgeProvider(private val hub: EnvironmentConne
             } else {
                 check(live.supportsAcpClientProfiles) { "The environment daemon must be upgraded to use ACP client profiles." }
             }
-            val transport = EnvironmentAcpTransport(live) { closed ->
+            val sessionWithCredentials = sessionId?.takeIf { live.supportsAcpBridgeEnvironment }
+            val transport = EnvironmentAcpTransport(live, sessionWithCredentials) { closed ->
                 synchronized(hub.stateLock) { live.acpBridges.remove(closed.bridgeId, closed) }
+                closed.hostKey?.let(hub.acpCliRegistry::revoke)
             }
             live.acpBridges[transport.bridgeId] = transport
-            live to transport
+            try {
+                val environment = transport.hostKey?.let { host ->
+                    val backendUrl = backendUrlProvider().trim()
+                    check(backendUrl.isNotEmpty()) { "The ACP backend URL is not available." }
+                    mapOf(
+                        "KODEX_ACP_SESSION_ID" to host.sessionId.value.toString(),
+                        "KODEX_BACKEND_URL" to backendUrl,
+                        "KODEX_BACKEND_TOKEN" to hub.acpCliRegistry.issue(host),
+                    )
+                }.orEmpty()
+                Triple(live, transport, environment)
+            } catch (failure: Throwable) {
+                transport.end("Failed to prepare ACP bridge", notifyDaemon = false)
+                throw failure
+            }
         }
         try {
             val ready = withTimeoutOrNull(10_000) {
-                live.outgoing.send(EnvironmentControlFrame.AcpBridgeOpen(live.generation, transport.bridgeId, command, args))
+                live.outgoing.send(
+                    EnvironmentControlFrame.AcpBridgeOpen(live.generation, transport.bridgeId, command, args, environment),
+                )
                 transport.awaitReady()
                 true
             }
@@ -76,9 +103,11 @@ internal class HubAcpEnvironmentBridgeProvider(private val hub: EnvironmentConne
 /** One ordered byte stream, bound to the socket and never redirected to a replacement connection. */
 internal class EnvironmentAcpTransport(
     private val live: LiveAgentSession,
+    sessionId: AcpSessionId?,
     private val release: (EnvironmentAcpTransport) -> Unit,
 ) : AcpTransport {
     override val bridgeId: String = UUID.randomUUID().toString()
+    val hostKey: AcpCliHostKey? = sessionId?.let { AcpCliHostKey(it, bridgeId, live.environmentId, live.generation) }
     private val open = AtomicBoolean(true)
     private val ready = CompletableDeferred<Unit>()
     private val bytes = Channel<ByteArray>(32)
@@ -128,6 +157,7 @@ internal class EnvironmentAcpTransport(
 
     fun end(message: String, notifyDaemon: Boolean): Boolean {
         if (!open.compareAndSet(true, false)) return false
+        release(this)
         ready.completeExceptionally(IllegalStateException(message))
         bytes.cancel()
         if (notifyDaemon && !live.closed) {
@@ -142,6 +172,6 @@ internal class EnvironmentAcpTransport(
     }
 
     override fun close() {
-        if (end("ACP bridge closed", notifyDaemon = true)) release(this)
+        end("ACP bridge closed", notifyDaemon = true)
     }
 }

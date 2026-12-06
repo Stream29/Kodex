@@ -3,6 +3,7 @@
 package io.github.stream29.kodex.cli.app
 
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRecord
+import io.github.stream29.kodex.agentschedule.contract.ScheduleTarget
 import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
@@ -355,10 +356,33 @@ internal fun resolveTargetAgentId(
     options.agentId?.let { return it }
     val raw = env(KodexAgentIdEnvironmentVariable)?.trim()?.takeIf { it.isNotEmpty() }
         ?: error("Missing target Agent ID: pass --agent <id> or set $KodexAgentIdEnvironmentVariable.")
+    return parseAgentEnvironmentId(raw)
+}
+
+private fun parseAgentEnvironmentId(raw: String): AgentId {
     val parsed = raw.toIntOrNull()
         ?: error("Invalid $KodexAgentIdEnvironmentVariable '$raw': expected a non-negative integer.")
     require(parsed >= 0) { "Invalid $KodexAgentIdEnvironmentVariable '$raw': Agent ID must be non-negative." }
     return AgentId(parsed)
+}
+
+internal fun resolveScheduleTarget(command: ScheduleTargetCommand, env: (String) -> String?): ScheduleTarget {
+    command.agent.agentId?.let { return ScheduleTarget.BuiltInAgent(it) }
+    command.acpSessionId?.let { return ScheduleTarget.AcpSession(it) }
+    val agentId = env(KodexAgentIdEnvironmentVariable)?.trim()?.takeIf { it.isNotEmpty() }
+    val acpSessionId = env(KodexAcpSessionIdEnvironmentVariable)?.trim()?.takeIf { it.isNotEmpty() }
+    return when {
+        agentId != null && acpSessionId != null -> error(
+            "Both $KodexAgentIdEnvironmentVariable and $KodexAcpSessionIdEnvironmentVariable are set: " +
+                "pass --agent <id> or --acp-session <id>.",
+        )
+        agentId != null -> ScheduleTarget.BuiltInAgent(parseAgentEnvironmentId(agentId))
+        acpSessionId != null -> ScheduleTarget.AcpSession(parseAcpSessionEnvironmentId(acpSessionId))
+        else -> error(
+            "Missing schedule target: pass --agent <id> or --acp-session <id>, " +
+                "or set $KodexAgentIdEnvironmentVariable or $KodexAcpSessionIdEnvironmentVariable.",
+        )
+    }
 }
 
 private fun McpManagedServerState.toolListSummary(): String = description.ifBlank {
@@ -399,7 +423,7 @@ internal suspend fun executeCliToolCommand(
     writeStderr: (String) -> Unit = { printCliMessage(it, true) },
 ): Int {
     when (command) {
-        is AcpToolCommand -> return executeAcpCommand(command, services, readStdin, writeStdout)
+        is AcpToolCommand -> return executeAcpCommand(command, services, env, readStdin, writeStdout)
         is TerminalSpawnCommand -> {
             val result = services.global.spawnEnvironmentTerminal(
                 EnvironmentTerminalSpawnRequest(
@@ -500,22 +524,23 @@ internal suspend fun executeCliToolCommand(
             writeStdout(CliToolJson.encodeToString(AskUserEntry.serializer(), entry))
         }
         is ScheduleCreateCommand -> {
-            val agentId = resolveTargetAgentId(command.agent, env)
+            val target = resolveScheduleTarget(command, env)
             val triggerSpec = when (val trigger = command.trigger) {
                 is CliScheduleTrigger.DelaySeconds -> ScheduleTriggerSpec.DelaySeconds(trigger.seconds)
                 is CliScheduleTrigger.At -> ScheduleTriggerSpec.At(trigger.triggerAt)
                 is CliScheduleTrigger.Cron -> ScheduleTriggerSpec.Cron(trigger.expression)
             }
-            val created = services.global.createSchedule(
-                agentId = agentId,
-                trigger = triggerSpec,
-                description = command.description,
-            )
+            val created = when (target) {
+                is ScheduleTarget.BuiltInAgent -> services.global.createSchedule(target.agentId, triggerSpec, command.description)
+                is ScheduleTarget.AcpSession -> services.global.createAcpSessionSchedule(target.acpSessionId, triggerSpec, command.description)
+            }
             writeStdout(CliToolJson.encodeToString(ScheduleRecord.serializer(), created))
         }
         is ScheduleListCommand -> {
-            val agentId = resolveTargetAgentId(command.agent, env)
-            val records = services.global.listSchedules(agentId)
+            val records = when (val target = resolveScheduleTarget(command, env)) {
+                is ScheduleTarget.BuiltInAgent -> services.global.listSchedules(target.agentId)
+                is ScheduleTarget.AcpSession -> services.global.listAcpSessionSchedules(target.acpSessionId)
+            }
             writeStdout(CliToolJson.encodeToString(ListSerializer(ScheduleRecord.serializer()), records))
         }
         is ScheduleDeleteCommand -> {

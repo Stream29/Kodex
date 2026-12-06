@@ -1,11 +1,13 @@
 package io.github.stream29.kodex.app.cloudbackend
 
+import io.github.stream29.kodex.acp.backend.AcpSessionService
+import io.github.stream29.kodex.agentschedule.contract.ScheduleTarget
 import io.github.stream29.kodex.agentsession.postgres.InvalidSessionGroupQuery
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.cli.settings.InvalidFrontendSettings
 import io.github.stream29.kodex.mcp.contract.McpOperationRejected
-import io.github.stream29.kodex.rpc.contract.GlobalRpc
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusinessRoutes as G
+import io.github.stream29.kodex.rpc.server.BackendServices
 import io.github.stream29.kodex.rpc.server.GlobalOperationRejected
 import io.github.stream29.kodex.utils.rpcexception.AgentNotActive
 import io.github.stream29.kodex.utils.rpcexception.AgentNotFound
@@ -14,11 +16,10 @@ import io.github.stream29.kodex.utils.rpcexception.SessionHasRunningSubagents
 import io.github.stream29.kodex.utils.rpcexception.SessionNotFound
 
 /**
- * Registers the 55 non-attempt global routes. Ordinary calls use the original authorized global
- * service (including Access and the caller-specific MCP projection). [globalOwner] is the original
- * service before per-caller decoration, for the G50 stored-record authorization boundary only.
+ * Ordinary calls use the caller's legacy service. ACP schedules use the owning services directly
+ * after HTTP route authorization, as does G50 after checking the stored target.
  */
-internal fun CloudBusinessRoutes.registerGlobalDomains(globalOwner: GlobalRpc) {
+internal fun CloudBusinessRoutes.registerGlobalDomains(services: BackendServices, acpSessions: AcpSessionService?) {
     // Selection never waits for the independently cancellable enumeration request.
     unary(G.validateDirectory) { _, query -> daemon { legacy.global.validateDirectory(query) } }
     unary(G.listDirectories) { _, query -> daemon { legacy.global.listDirectories(query) } }
@@ -89,7 +90,21 @@ internal fun CloudBusinessRoutes.registerGlobalDomains(globalOwner: GlobalRpc) {
     unary(G.getAgentSqlSchema) { _, _ -> legacy.global.getAgentSqlSchema() }
     unary(G.createSchedule) { p, b -> globalOutcome { legacy.global.createSchedule(p.agentId, b.trigger, b.description) } }
     unary(G.listSchedules) { p, _ -> legacy.global.listSchedules(p.agentId) }
-    deleteSchedule(globalOwner::listSchedules, globalOwner::deleteSchedule)
+    deleteSchedule(services::getSchedule, services.global::deleteSchedule)
+    if (acpSessions != null) {
+        unary(G.createAcpSessionSchedule) { p, b ->
+            val target = ScheduleTarget.AcpSession(p.acpSessionId)
+            globalOutcome {
+                services.createAcpSessionSchedule(target, b.trigger, b.description) { create ->
+                    acpSessions.withExistingSession(p.acpSessionId, create)
+                }
+            }
+        }
+        unary(G.listAcpSessionSchedules) { p, _ ->
+            acpSessions.getSessionSummary(p.acpSessionId) ?: rejectBusiness(BusinessErrorCode.SESSION_NOT_FOUND)
+            services.listAcpSessionSchedules(ScheduleTarget.AcpSession(p.acpSessionId))
+        }
+    }
 
     unary(G.archiveSession) { p, _ -> globalOutcome { legacy.global.archiveSession(p.rootAgentId) } }
     unary(G.unarchiveSession) { p, _ -> globalOutcome { legacy.global.unarchiveSession(p.rootAgentId) } }

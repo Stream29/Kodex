@@ -2,8 +2,10 @@
 
 package io.github.stream29.kodex.agentsession.inmemory
 
+import io.github.stream29.kodex.acp.contract.AcpSessionId
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRecord
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRepository
+import io.github.stream29.kodex.agentschedule.contract.ScheduleTarget
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -23,7 +25,7 @@ public class InMemoryScheduleRepository(
     public override val nextTriggerAt: StateFlow<Instant?> = mutableNextTriggerAt.asStateFlow()
 
     public override suspend fun create(
-        agentId: AgentId,
+        target: ScheduleTarget,
         triggerAt: Instant,
         cron: String?,
         description: String,
@@ -31,7 +33,7 @@ public class InMemoryScheduleRepository(
     ): ScheduleRecord = mutex.withLock {
         val record = ScheduleRecord(
             scheduleId = nextId++,
-            agentId = agentId,
+            target = target,
             triggerAt = triggerAt,
             cron = cron,
             description = description,
@@ -42,9 +44,11 @@ public class InMemoryScheduleRepository(
         record
     }
 
-    public override suspend fun list(agentId: AgentId): List<ScheduleRecord> = mutex.withLock {
-        records.values.filter { it.agentId == agentId }.sortedBy { it.triggerAt }
+    public override suspend fun list(target: ScheduleTarget): List<ScheduleRecord> = mutex.withLock {
+        records.values.filter { it.target == target }.sortedBy { it.triggerAt }
     }
+
+    public override suspend fun get(scheduleId: Long): ScheduleRecord? = mutex.withLock { records[scheduleId] }
 
     public override suspend fun listDue(now: Instant): List<ScheduleRecord> {
         beforeListDue()
@@ -66,6 +70,13 @@ public class InMemoryScheduleRepository(
         val removed = records.remove(scheduleId) != null
         if (removed) recomputeNextLocked()
         removed
+    }
+
+    public override suspend fun deleteForAcpSession(acpSessionId: AcpSessionId) {
+        val target = ScheduleTarget.AcpSession(acpSessionId)
+        mutex.withLock {
+            if (records.values.removeAll { it.target == target }) recomputeNextLocked()
+        }
     }
 
     public suspend fun deleteForAgents(agentIds: Set<AgentId>) {

@@ -38,6 +38,7 @@ import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
@@ -55,6 +56,91 @@ import kotlin.test.assertTrue
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class AcpSessionServiceTest {
+    @Test
+    fun simultaneousSessionsOwnSeparateBridgesAndFailedSpawnClosesItsBridge() = runTest {
+        val provider = FakeAcpBridgeProvider()
+        val store = InMemoryAcpStore()
+        AcpSessionService(backgroundScope, store, InMemoryAcpHotStateBacking(), provider, enableWatchdog = false).use { service ->
+            val a = async { service.spawnSession(environmentId = "env-1", provider = AcpProvider.Agy, cwd = "/a").sessionId }
+            val b = async { service.spawnSession(environmentId = "env-1", provider = AcpProvider.Agy, cwd = "/b").sessionId }
+            val first = a.await()
+            val second = b.await()
+            val bySession = provider.sessionIds.zip(provider.transports).toMap()
+            assertEquals(setOf(first, second), bySession.keys)
+            service.submitPrompt(first, listOf(AcpPromptPart.Text("only A")))
+            service.submitPrompt(second, listOf(AcpPromptPart.Text("only B")))
+            runCurrent()
+            assertEquals(listOf("only A"), bySession[first]?.promptsReceived.orEmpty().toList())
+            assertEquals(listOf("only B"), bySession[second]?.promptsReceived.orEmpty().toList())
+            service.detachSession(first)
+            assertFalse(checkNotNull(bySession[first]).isOpen)
+            assertTrue(checkNotNull(bySession[second]).isOpen)
+
+            provider.failNew = true
+            assertFailsWith<AcpRpcException> { service.spawnSession(environmentId = "env-1", provider = AcpProvider.Agy, cwd = "/failed") }
+            assertFalse(checkNotNull(provider.lastTransport).isOpen)
+            assertEquals(setOf(first, second), store.listSessions().map { it.sessionId }.toSet())
+        }
+    }
+
+    @Test
+    fun scheduleQueuesDuringRunningAndAwaitingAnswerAndCannotAnswerTheQuestion() = runTest {
+        val gate = CompletableDeferred<Unit>()
+        val provider = FakeAcpBridgeProvider(emitAskQuestionOnFirstPrompt = true, promptBlockGate = gate)
+        val hot = InMemoryAcpHotStateBacking()
+        AcpSessionService(backgroundScope, InMemoryAcpStore(), hot, provider, enableWatchdog = false).use { service ->
+            val sid = service.spawnSession(environmentId = "env-1", provider = AcpProvider.Agy, cwd = "/work").sessionId
+            service.submitPrompt(sid, listOf(AcpPromptPart.Text("ask")))
+            runCurrent()
+            assertTrue(service.deliverSystemEvent(sid, "first", 1, "due while running"))
+            assertEquals(1, hot.queueSize(sid))
+            gate.complete(Unit)
+            runCurrent()
+            assertIs<AcpSessionStateValue.AwaitingAnswer>(service.getSessionSummary(sid)?.state)
+            assertTrue(service.deliverSystemEvent(sid, "second", 2, "due while awaiting"))
+            assertTrue(service.deliverSystemEvent(sid, "second", 2, "duplicate"))
+            runCurrent()
+            assertEquals(2, hot.queueSize(sid))
+            assertEquals(listOf("ask"), provider.lastTransport?.promptsReceived.orEmpty().toList())
+
+            service.submitPrompt(sid, listOf(AcpPromptPart.Text("human answer")))
+            runCurrent()
+            assertEquals(listOf("ask", "human answer", "[Scheduled event #1]\ndue while running", "[Scheduled event #2]\ndue while awaiting"),
+                provider.lastTransport?.promptsReceived.orEmpty().toList())
+        }
+    }
+
+    @Test
+    fun scheduleAttachesOnlineButSettlesOfflineOnceAndReportsDeletedTarget() = runTest {
+        val provider = FakeAcpBridgeProvider()
+        val stopEvents = mutableListOf<AcpStopEvent>()
+        val deleted = mutableListOf<AcpSessionId>()
+        AcpSessionService(
+            backgroundScope, InMemoryAcpStore(), InMemoryAcpHotStateBacking(), provider,
+            enableWatchdog = false, onStopEvent = { event, _ -> stopEvents += event }, onDeleteSession = { deleted += it },
+        ).use { service ->
+            val sid = service.spawnSession(environmentId = "env-1", provider = AcpProvider.Agy, cwd = "/work").sessionId
+            service.detachSession(sid)
+            assertTrue(service.deliverSystemEvent(sid, "online", 1, "wake"))
+            runCurrent()
+            assertEquals(2, provider.transports.size)
+            assertEquals(listOf("[Scheduled event #1]\nwake"), provider.lastTransport?.promptsReceived.orEmpty().toList())
+            service.detachSession(sid)
+            provider.online = false
+            assertTrue(service.deliverSystemEvent(sid, "offline", 2, "offline occurrence"))
+            assertTrue(service.deliverSystemEvent(sid, "offline", 2, "offline duplicate"))
+            val error = service.readEvents(sid).records.single { it.type == AcpEventType.Error }
+            assertTrue("\"schedule_id\":2" in error.payloadJson)
+            assertTrue("offline occurrence" in error.payloadJson)
+            assertEquals(1, stopEvents.filterIsInstance<AcpStopEvent.TurnFailed>().size)
+            assertEquals(2, provider.transports.size)
+
+            assertTrue(service.deleteSession(sid))
+            assertEquals(listOf(sid), deleted)
+            assertFalse(service.deliverSystemEvent(sid, "missing", 3, "orphan"))
+        }
+    }
+
     @Test
     fun catalogNonceInvalidatesOnCrudMetadataTurnAndConnectivityChanges() = runTest {
         val provider = FakeAcpBridgeProvider()
@@ -166,7 +252,8 @@ class AcpSessionServiceTest {
             store.appendEvent(sid, AcpEventType.Plan, "{}")
             service.onEnvironmentConnected("env-1")
             runCurrent()
-            assertEquals(2, provider.lastTransport?.methods?.count { it == "session/resume" })
+            assertEquals(2, provider.transports.size)
+            assertTrue(provider.transports.all { !it.isOpen && it.methods.count { method -> method == "session/resume" } == 1 })
             assertEquals(tailBefore + 1, store.latestSeq(sid))
         }
     }
@@ -649,7 +736,7 @@ class AcpSessionServiceTest {
                 AcpSessionStateValue.Detached(AcpDetachReason.IdleEvicted),
                 service.getSessionSummary(sid)?.state,
             )
-            assertEquals(1, provider.lastTransport?.methods?.count { it == "session/close" })
+            assertFalse(checkNotNull(provider.lastTransport).isOpen)
 
             hot.commitState(
                 sid,
@@ -743,9 +830,11 @@ private class FakeAcpBridgeProvider(
 ) : AcpEnvironmentBridgeProvider {
     val transports = CopyOnWriteArrayList<FakeAcpTransport>()
     val launches = CopyOnWriteArrayList<Pair<String?, List<String>>>()
+    val sessionIds = CopyOnWriteArrayList<AcpSessionId?>()
     val lastTransport: FakeAcpTransport? get() = transports.lastOrNull()
     var online = true
     var generation = 1L
+    var failNew = false
     private val descriptor get() = AcpEnvironmentDescriptor(
         environmentId = "env-1",
         displayName = "dev-box",
@@ -762,10 +851,14 @@ private class FakeAcpBridgeProvider(
     override fun resolveEnvironmentById(environmentId: String): AcpEnvironmentDescriptor? =
         descriptor.takeIf { it.environmentId == environmentId }
 
-    override suspend fun openTransport(environmentId: String, command: String?, args: List<String>): Pair<Long, AcpTransport> {
+    override suspend fun openTransport(
+        environmentId: String, command: String?, args: List<String>, sessionId: AcpSessionId?,
+    ): Pair<Long, AcpTransport> {
         val gate = promptBlockGate.takeIf { !blockFirstBridgeOnly || transports.isEmpty() }
-        val transport = FakeAcpTransport(emitAskQuestionOnFirstPrompt, gate, command != null, failResume, resumeGate)
+        val transport = FakeAcpTransport(emitAskQuestionOnFirstPrompt, gate, command != null, failResume, resumeGate,
+            "ext-sess-${if (command == null) sessionId?.value ?: 1 else 1}", failNew)
         launches += command to args
+        sessionIds += sessionId
         transports += transport
         return generation to transport
     }
@@ -777,6 +870,8 @@ private class FakeAcpTransport(
     private val profile: Boolean,
     private val failResume: Boolean,
     private val resumeGate: CompletableDeferred<Unit>? = null,
+    private var externalSessionId: String = "ext-sess-1",
+    private val failNew: Boolean = false,
 ) : AcpTransport {
     private val incoming = Channel<String>(Channel.UNLIMITED)
     private val closed = AtomicBoolean(false)
@@ -820,9 +915,10 @@ private class FakeAcpTransport(
             }
             "session/new", "session/resume", "session/load" -> {
                 if (method == "session/new") newDirectories += params!!.getValue("cwd").jsonPrimitive.content
+                else externalSessionId = params!!.getValue("sessionId").jsonPrimitive.content
                 if (method == "session/resume") resumeGate?.await()
                 if (id != null) {
-                    if (method != "session/new" && failResume) {
+                    if ((method == "session/new" && failNew) || (method != "session/new" && failResume)) {
                         emitJson(AcpContractJson.parseToJsonElement(
                             """{"jsonrpc":"2.0","id":$id,"error":{"code":-32000,"message":"session not found"}}""",
                         ).jsonObject)
@@ -835,7 +931,7 @@ private class FakeAcpTransport(
                             put(
                                 "result",
                                 buildJsonObject {
-                                    put("sessionId", "ext-sess-1")
+                                    put("sessionId", externalSessionId)
                                     put("configOptions", configOptions())
                                 },
                             )
@@ -859,13 +955,17 @@ private class FakeAcpTransport(
                 }
             }
             "session/prompt" -> {
-                val promptText = params?.get("prompt")?.toString().orEmpty()
-                val extracted = Regex("\"text\":\"([^\"]*)\"").find(promptText)?.groupValues?.get(1) ?: promptText
+                val extracted = params?.get("prompt")?.jsonArray?.firstOrNull()?.jsonObject
+                    ?.get("text")?.jsonPrimitive?.content.orEmpty()
                 promptsReceived += extracted
                 val isFirst = promptsReceived.size == 1
                 if (promptBlockGate != null && isFirst) {
-                    activePromptId = id
-                    return
+                    if (emitAskQuestionOnFirstPrompt) {
+                        promptBlockGate.await()
+                    } else {
+                        activePromptId = id
+                        return
+                    }
                 }
                 emitUpdate(
                     buildJsonObject {
@@ -952,7 +1052,7 @@ private class FakeAcpTransport(
                 put(
                     "params",
                     buildJsonObject {
-                        put("sessionId", "ext-sess-1")
+                        put("sessionId", externalSessionId)
                         put("update", update)
                     },
                 )

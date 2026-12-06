@@ -1,9 +1,11 @@
 package io.github.stream29.kodex.app.cloudbackend
 
+import io.github.stream29.kodex.acp.contract.AcpSessionId
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.backend.BackendBusinessProtocol
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.env.protocol.TokenRole
+import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.rpc.contract.http.BusinessCaller
 import io.github.stream29.kodex.rpc.server.RpcCallerIdentity
 import io.ktor.http.HttpHeaders
@@ -31,6 +33,7 @@ internal class CloudBusinessAuthentication(
             ?: rejectBusiness(BusinessErrorCode.UNAUTHENTICATED)
         val sessionId = principal.sessionId
         val cli = principal.agentCliCredential
+        val acpCli = principal.acpCliCredential
         val tokenId = principal.tokenId
         return when {
             sessionId != null -> {
@@ -52,6 +55,17 @@ internal class CloudBusinessAuthentication(
                         agentCli.isActive(cli.credentialId) && isLiveHost(cli.hostKey)
                     },
                     cli.hostKey,
+                )
+            }
+            acpCli != null -> {
+                val registry = checkNotNull(call.acpCliRegistry)
+                if (!registry.isActive(acpCli)) rejectBusiness(BusinessErrorCode.UNAUTHENTICATED)
+                CloudBusinessIdentity(
+                    BusinessCaller.AcpCli,
+                    BusinessCredential(BusinessCredentialKey.AcpCli(acpCli.credentialId), null, acpCli.expiresAt) {
+                        registry.isActive(acpCli)
+                    },
+                    acpHost = acpCli.hostKey,
                 )
             }
             principal.role == TokenRole.FrontendClient && tokenId != null -> CloudBusinessIdentity(
@@ -104,12 +118,19 @@ internal class CloudBusinessIdentity(
     val caller: BusinessCaller,
     val credential: BusinessCredential? = null,
     val host: AgentCliHostKey? = null,
+    val acpHost: AcpCliHostKey? = null,
 ) {
+    val acpSessionId: AcpSessionId? get() = acpHost?.sessionId
+    val boundEnvironmentId: EnvironmentId? get() = host?.environmentId ?: acpHost?.environmentId
+
     fun rpcCaller(): RpcCallerIdentity = when (caller) {
         BusinessCaller.OperatorBearer -> RpcCallerIdentity.Operator(allowAgentSql = true)
         BusinessCaller.OperatorCookie -> RpcCallerIdentity.Operator(allowAgentSql = false)
         BusinessCaller.AgentCli -> requireNotNull(host).let {
             RpcCallerIdentity.AgentCli(it.agentId, it.invocationId, it.environmentId.value)
+        }
+        BusinessCaller.AcpCli -> requireNotNull(acpHost).let {
+            RpcCallerIdentity.AcpCli(it.sessionId, it.environmentId.value)
         }
         else -> error("No frontend service identity")
     }
@@ -119,6 +140,7 @@ internal sealed interface BusinessCredentialKey {
     data class Browser(val sessionHash: String) : BusinessCredentialKey
     data class Device(val tokenId: String) : BusinessCredentialKey
     data class AgentCli(val credentialId: String) : BusinessCredentialKey
+    data class AcpCli(val credentialId: String) : BusinessCredentialKey
 }
 
 internal class BusinessCredential(

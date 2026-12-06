@@ -33,11 +33,12 @@ internal fun CloudBusinessRoutes.registerAcpDomains(
     unary(P.spawnSession) { _, input ->
         if (input.cwd.isBlank()) rejectBusiness(INVALID_ENVIRONMENT_OR_DIRECTORY)
         val environmentName = input.environmentName
+        val boundEnvironmentId = identity.boundEnvironmentId
         val targetId = when {
             environmentName != null -> environments.resolveEnvironmentByName(environmentName)?.environmentId
                 ?: rejectBusiness(INVALID_ENVIRONMENT_OR_DIRECTORY)
             input.clientConfigId != null -> null
-            identity.host != null -> identity.host.environmentId.value
+            boundEnvironmentId != null -> boundEnvironmentId.value
             else -> environments.listAcpEnvironments().singleOrNull { it.online && it.agyAcp }?.environmentId
                 ?: rejectBusiness(INVALID_ENVIRONMENT_OR_DIRECTORY)
         }

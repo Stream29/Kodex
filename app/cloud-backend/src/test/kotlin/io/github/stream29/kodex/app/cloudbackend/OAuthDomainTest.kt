@@ -728,7 +728,7 @@ private suspend fun withOAuthServerOnFixture(
                             )
                         },
                     ) {
-                        registerGlobalDomains(services.global)
+                        registerGlobalDomains(services, acpSessions = null)
                         registerOAuthDomains(services, store)
                     }
                 }

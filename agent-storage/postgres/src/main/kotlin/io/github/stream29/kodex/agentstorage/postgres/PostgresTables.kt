@@ -77,9 +77,14 @@ public object SessionCatalogViewTable : Table("session_catalog_view") {
 
 /** Canonical Exposed table mapping for `schedules`. */
 public object SchedulesTable : Table("schedules") {
+    public const val AgentTargetType: String = "agent"
+    public const val AcpSessionTargetType: String = "acp_session"
+
     public val scheduleId: Column<Long> = long("schedule_id").autoIncrement()
-    public val agentId: Column<Int> =
-        integer("agent_id").references(AgentsTable.agentId, onDelete = ReferenceOption.CASCADE)
+    public val agentId: Column<Int?> =
+        integer("agent_id").references(AgentsTable.agentId, onDelete = ReferenceOption.CASCADE).nullable()
+    public val targetType: Column<String> = text("target_type").default(AgentTargetType)
+    public val acpSessionId: Column<Int?> = integer("acp_session_id").nullable()
     public val triggerAt: Column<Instant> = instantWithTimeZone("trigger_at")
     public val cron: Column<String?> = text("cron").nullable()
     public val description: Column<String> = text("description")

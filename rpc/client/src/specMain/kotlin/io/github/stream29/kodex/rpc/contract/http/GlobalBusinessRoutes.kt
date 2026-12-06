@@ -199,7 +199,7 @@ public object GlobalBusinessRoutes {
         .get(agentUrl, ListSerializer(ScheduleRecord.serializer()), Q)
     public val deleteSchedule: BusinessHttpRoute<Unit, BusinessRequests.DeleteSchedule, Boolean> =
         g("G50", GlobalBusiness::deleteSchedule, "/schedules/delete", BusinessScope.ScheduleRecord,
-        AgentCliOwnAgentScoped, BusinessAgentCliScope.StoredScheduleAgent)
+        CliOwnScheduleTargetScoped, BusinessAgentCliScope.StoredScheduleTarget)
         .post(BusinessRequests.DeleteSchedule.serializer(), Boolean.serializer(), W)
     public val listMcpTools: BusinessHttpRoute<Unit, Unit, List<McpCatalogTool>> =
         g("G51", GlobalBusiness::listMcpTools, "/mcp/tools", Global, AgentCliAllowedMcp)
@@ -283,6 +283,17 @@ public object GlobalBusinessRoutes {
         errors = arrayOf(INVALID_REQUEST, INVALID_ENVIRONMENT_OR_DIRECTORY))
         .post(BusinessRequests.EnvironmentTerminalList.serializer(), ListSerializer(EnvironmentTerminalSummary.serializer()), S, response = BusinessHttpResponse.Snapshot)
 
+    public val createAcpSessionSchedule: BusinessHttpRoute<BusinessParameters.AcpSession, BusinessRequests.CreateSchedule, ScheduleRecord> =
+        g("G77", GlobalBusiness::createAcpSessionSchedule, "/acp/sessions/{acpSessionId}/schedules", AcpSession,
+        AcpCliOwnSessionScoped, BusinessAgentCliScope.PathAcpSession, legacy = null,
+        errors = arrayOf(SESSION_NOT_FOUND, INVALID_SCHEDULE))
+        .post(acpSessionUrl, BusinessRequests.CreateSchedule.serializer(), ScheduleRecord.serializer(), W)
+    public val listAcpSessionSchedules: BusinessHttpRoute<BusinessParameters.AcpSession, Unit, List<ScheduleRecord>> =
+        g("G78", GlobalBusiness::listAcpSessionSchedules, "/acp/sessions/{acpSessionId}/schedules", AcpSession,
+        AcpCliOwnSessionScoped, BusinessAgentCliScope.PathAcpSession, legacy = null,
+        errors = arrayOf(SESSION_NOT_FOUND))
+        .get(acpSessionUrl, ListSerializer(ScheduleRecord.serializer()), Q)
+
     public val getOAuthAttempt: BusinessHttpRoute<BusinessParameters.Attempt, Unit, OAuthAttemptState> =
         g("OA-GET", GlobalBusiness::getOAuthAttempt, "/oauth/attempts/{ref}", OAuthAttempt,
         legacy = null, errors = arrayOf(OAUTH_RESULT_UNAVAILABLE)).get(attemptUrl, OAuthAttemptState.serializer(), Q)
@@ -310,6 +321,7 @@ public object GlobalBusinessRoutes {
         spawnEnvironmentTerminal, listEnvironmentTerminals, getEnvironmentTerminalDetails,
         readEnvironmentTerminalOutput, followEnvironmentTerminalOutput, writeEnvironmentTerminal,
         awaitEnvironmentTerminals, killEnvironmentTerminal, listEnvironmentTerminalsFlow,
+        createAcpSessionSchedule, listAcpSessionSchedules,
         getOAuthAttempt, observeOAuthAttempt, releasePendingOAuthAttempt,
     )
 }

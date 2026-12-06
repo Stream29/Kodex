@@ -8,6 +8,7 @@ import io.github.stream29.kodex.env.protocol.ConnectionGeneration
 import io.github.stream29.kodex.env.protocol.EnvironmentCallOutcome
 import io.github.stream29.kodex.env.protocol.EnvironmentControlFrame
 import io.github.stream29.kodex.env.protocol.EnvironmentAcpClientProfilesHeader
+import io.github.stream29.kodex.env.protocol.EnvironmentAcpBridgeEnvironmentHeader
 import io.github.stream29.kodex.env.protocol.EnvironmentControlJson
 import io.github.stream29.kodex.env.protocol.EnvironmentControlProtocolVersion
 import io.github.stream29.kodex.env.protocol.EnvironmentOperation
@@ -241,7 +242,10 @@ public actual class ClientAgentDaemon internal constructor(
         val socket = withTimeout(ConnectTimeoutMillis) {
             httpClient.webSocketSession(wsUrl) {
                 header(HttpHeaders.Authorization, "Bearer ${config.token}")
-                if (defaultExecutor != null) header(EnvironmentAcpClientProfilesHeader, "1")
+                if (defaultExecutor != null) {
+                    header(EnvironmentAcpClientProfilesHeader, "1")
+                    header(EnvironmentAcpBridgeEnvironmentHeader, "1")
+                }
             }
         }
         val sendMutex = Mutex()

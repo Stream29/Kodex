@@ -501,6 +501,7 @@ internal class TokenCreateCommand : PostgresCliCommand(name = "create") {
             )
             TokenRole.FrontendClient -> boundEnvironmentIdOption?.trim()?.takeIf { it.isNotEmpty() }?.let(::EnvironmentId)
             TokenRole.AgentCli -> error("AgentCli tokens are issued dynamically and cannot be created via CLI.")
+            TokenRole.AcpCli -> error("AcpCli tokens are issued dynamically and cannot be created via CLI.")
         }
         val expiresAt = expiresDays?.let { days ->
             require(days > 0L) { "--expires-days must be positive." }

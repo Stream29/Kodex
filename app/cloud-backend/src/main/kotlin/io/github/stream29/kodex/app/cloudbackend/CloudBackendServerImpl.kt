@@ -7,10 +7,12 @@ import io.github.stream29.kodex.utils.redis.SharedRedisClient
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.acp.backend.AcpSessionService
 import io.github.stream29.kodex.acp.backend.AcpSqlQueryService
+import io.github.stream29.kodex.acp.backend.DefaultAcpRedisKeyPrefix
 import io.github.stream29.kodex.acp.backend.InMemoryAcpHotStateBacking
 import io.github.stream29.kodex.acp.backend.InMemoryAcpStore
 import io.github.stream29.kodex.acp.backend.PostgresAcpStore
 import io.github.stream29.kodex.acp.backend.RedisAcpHotStateBacking
+import io.github.stream29.kodex.agentschedule.contract.ScheduleTarget
 import io.github.stream29.kodex.agenteventbus.AgentEventBus
 import io.github.stream29.kodex.agentruntime.contract.AgentResumeNotAdmittedException
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
@@ -151,8 +153,13 @@ public suspend fun <R> withCloudBackendServer(
     val backgroundScope = supervisorChildScope()
     val acpRedis = sharedRedis?.takeUnless { config.acpInMemory }
     val acpPubSub = acpRedis?.let(::RedisPubSubBus)
-    val redisAcpState = acpRedis?.let { RedisAcpHotStateBacking(it, pubSub = checkNotNull(acpPubSub)) }
-    val acpEnvironments = HubAcpEnvironmentBridgeProvider(activeHub)
+    val turnPrefix = config.turnKeyPrefix.trimEnd(':')
+    val acpPrefix = if (turnPrefix == CloudBackendServerConfig.DefaultTurnKeyPrefix) DefaultAcpRedisKeyPrefix
+        else "$turnPrefix:acp:v1"
+    val redisAcpState = acpRedis?.let { RedisAcpHotStateBacking(it, acpPrefix, pubSub = checkNotNull(acpPubSub)) }
+    val acpEnvironments = HubAcpEnvironmentBridgeProvider(activeHub) {
+        activeHub.backendUrlProvider().ifBlank { resolvedBackendUrl }
+    }
     val acpEventBus by lazy {
         environmentBridge?.agentEventBus ?: AgentEventBus(services.sessionRepository, turnStore) { agentId ->
             readCloudAgentFrontier(database, database.ioDispatcher, agentId)?.epoch
@@ -165,9 +172,11 @@ public suspend fun <R> withCloudBackendServer(
         hotState = redisAcpState ?: InMemoryAcpHotStateBacking(),
         envProvider = acpEnvironments,
         onStopEvent = acpEvents::publish,
+        onDeleteSession = { services.deleteAcpSessionSchedules(ScheduleTarget.AcpSession(it)) },
     )
     activeHub.acpSessions = acpSessions
     val businessSubscriptions = CloudBusinessSubscriptions(backgroundScope)
+    activeHub.acpCliRegistry.onRevoked = businessSubscriptions::revokeAcpCli
     val businessAuthentication = CloudBusinessAuthentication(
         config, trustedProxies, database, tokenStore, effectiveRegistry,
     ) { host ->
@@ -230,7 +239,7 @@ public suspend fun <R> withCloudBackendServer(
         installTrustedForwardedHeaders(trustedProxies)
         installCloudJsonAndStatusPages()
         installCloudCallObservabilityAndCompression()
-        installCloudSecurityAndAuthPlugins(config, trustedProxies, database, tokenStore, effectiveRegistry)
+        installCloudSecurityAndAuthPlugins(config, trustedProxies, database, tokenStore, effectiveRegistry, activeHub.acpCliRegistry)
 
         install(WebSockets) {
             maxFrameSize = 16L * 1024L * 1024L
@@ -278,7 +287,7 @@ public suspend fun <R> withCloudBackendServer(
                     agent = services.authorizedRuntime(caller),
                 )
             }) {
-                registerGlobalDomains(services.global)
+                registerGlobalDomains(services, acpSessions)
                 registerAgentDomains(CloudAgentWorkspaceService(services, environmentBridge, database))
                 registerOAuthDomains(services, oauthAttemptStore)
                 registerAcpDomains(acpSessions, acpEnvironments, acpSql)
@@ -401,6 +410,7 @@ public suspend fun <R> withCloudBackendServer(
                         turnWorkerScope?.cancelAndJoin()
                         drainSessionsOnShutdown()
                     } finally {
+                        activeHub.acpCliRegistry.onRevoked = null
                         effectiveRegistry.setRevocationListener(null)
                         effectiveRegistry.revokeAll()
                         runCatching { notificationHookDispatcher.closeAndJoin() }

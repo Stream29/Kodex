@@ -4,6 +4,7 @@ package io.github.stream29.kodex.rpc.server
 
 import io.github.stream29.kodex.agentcontext.contract.ContextPathEvaluation
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRecord
+import io.github.stream29.kodex.agentschedule.contract.ScheduleTarget
 import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
 import io.github.stream29.kodex.agentschedule.contract.nextCronTriggerAt
 import io.github.stream29.kodex.agentsession.contract.KodexSessionEntry
@@ -27,6 +28,7 @@ import io.github.stream29.kodex.rpc.contract.GlobalRpc
 import io.github.stream29.kodex.rpc.models.*
 import io.github.stream29.kodex.utils.coroutines.supervisorChildScope
 import io.github.stream29.kodex.utils.osenvironment.userHomeDirectory
+import io.github.stream29.kodex.utils.rpcexception.SessionNotFound
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.async
 import kotlinx.coroutines.currentCoroutineContext
@@ -276,29 +278,41 @@ internal class BackendGlobalRpc(
         description: String,
     ): ScheduleRecord = inBackend {
         sessions.withPersistedAgent(agentId) {
-            val now = clock.now()
-            val (triggerAt, cron) = when (trigger) {
-                is ScheduleTriggerSpec.At -> trigger.triggerAt to null
-                is ScheduleTriggerSpec.DelaySeconds -> (now + trigger.seconds.seconds) to null
-                is ScheduleTriggerSpec.Cron -> {
-                    val next = try {
-                        nextCronTriggerAt(trigger.expression, now)
-                    } catch (failure: IllegalArgumentException) {
-                        throw globalRejection(
-                            BusinessErrorCode.INVALID_SCHEDULE, failure.message ?: "Invalid schedule expression.",
-                        )
-                    }
-                    next to trigger.expression
-                }
-            }
-            persistence.scheduleRepository.create(
-                agentId = agentId,
-                triggerAt = triggerAt,
-                cron = cron,
-                description = description,
-                createdAt = now,
-            )
+            createScheduleForTarget(ScheduleTarget.BuiltInAgent(agentId), trigger, description)
         }
+    }
+
+    // ACP owns the existence check and holds its session lifecycle lock through persistence.
+    internal suspend fun createAcpSessionSchedule(
+        target: ScheduleTarget.AcpSession,
+        trigger: ScheduleTriggerSpec,
+        description: String,
+        withExistingSession: suspend (suspend () -> ScheduleRecord) -> ScheduleRecord?,
+    ): ScheduleRecord = inBackend {
+        withExistingSession { createScheduleForTarget(target, trigger, description) } ?: throw SessionNotFound()
+    }
+
+    private suspend fun createScheduleForTarget(
+        target: ScheduleTarget,
+        trigger: ScheduleTriggerSpec,
+        description: String,
+    ): ScheduleRecord {
+        val now = clock.now()
+        val (triggerAt, cron) = when (trigger) {
+            is ScheduleTriggerSpec.At -> trigger.triggerAt to null
+            is ScheduleTriggerSpec.DelaySeconds -> (now + trigger.seconds.seconds) to null
+            is ScheduleTriggerSpec.Cron -> {
+                val next = try {
+                    nextCronTriggerAt(trigger.expression, now)
+                } catch (failure: IllegalArgumentException) {
+                    throw globalRejection(
+                        BusinessErrorCode.INVALID_SCHEDULE, failure.message ?: "Invalid schedule expression.",
+                    )
+                }
+                next to trigger.expression
+            }
+        }
+        return persistence.scheduleRepository.create(target, triggerAt, cron, description, now)
     }
 
     override suspend fun listSchedules(agentId: AgentId): List<ScheduleRecord> = inBackend {

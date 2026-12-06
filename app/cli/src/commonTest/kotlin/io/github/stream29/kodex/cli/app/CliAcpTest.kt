@@ -243,6 +243,40 @@ val cliAcpTest by testSuite {
         )
     }
 
+    test("session commands fall back to KODEX_ACP_SESSION_ID but explicit options take precedence") {
+        val acp = RecordingAcp()
+        val env = mapOf(KodexAcpSessionIdEnvironmentVariable to " 7 ")
+        acp.run("status", env = env)
+        acp.run("read", env = env)
+        acp.run("submit", "--message", "hello", env = env)
+        acp.run("stop", env = env)
+        acp.run("config", "--set", "model=fast", env = env)
+        acp.run("rename", "--title", "Renamed", env = env)
+        acp.run("archive", env = env)
+        assertEquals<List<Any?>>(
+            listOf("status", "read", "submit", "stop", "setSessionConfig", "rename", "archive"),
+            acp.calls.map { it[0] },
+        )
+        assertTrue(acp.calls.all { it[1] == fixtureSessionId })
+
+        acp.run("status", "--session", "8", env = env)
+        assertEquals<List<Any?>>(listOf("status", AcpSessionId(8)), acp.calls.last())
+        acp.run("config", "--defaults", env = env)
+        assertEquals<List<Any?>>(listOf("listConfigs"), acp.calls.last())
+    }
+
+    test("missing or invalid ACP environment IDs do not invoke the service") {
+        val acp = RecordingAcp()
+        for (raw in listOf(null, "0", "-1", "abc", "2147483648")) {
+            val env = if (raw == null) emptyMap() else mapOf(KodexAcpSessionIdEnvironmentVariable to raw)
+            val failure = assertFailsWith<IllegalStateException> {
+                acp.run("config", "--set", "model=x", env = env)
+            }
+            assertContains(failure.message.orEmpty(), KodexAcpSessionIdEnvironmentVariable)
+        }
+        assertTrue(acp.calls.isEmpty())
+    }
+
     test("SQL uses ACP schema and query endpoints with a nonzero exit on query errors") {
         val acp = RecordingAcp()
         val schema = acp.run("sql", "--schema").jsonObject
@@ -266,11 +300,12 @@ val cliAcpTest by testSuite {
             listOf("read", "--session", "7", "--view", "raw"),
             listOf("read", "--session", "7", "--limit", "0"),
             listOf("submit", "--session", "7"),
-            listOf("config", "--set", "model=x"),
+            listOf("config", "--provider", "agy", "--set", "model=x"),
             listOf("config", "--session", "7", "--defaults", "--set", "model=x"),
             listOf("config", "--session", "7", "--set", "model=x", "--set", "mode=y"),
             listOf("config", "--session", "7", "--set", "model"),
             listOf("rename", "--session", "7"),
+            listOf("delete"),
             listOf("sql", "--schema", "SELECT 1"),
             listOf("client", "add", "--name", "Profile", "--command", "client"),
             listOf("client", "add", "--name", "Profile", "--env", "dev", "--command", "client", "--default", "=value"),
@@ -296,6 +331,7 @@ private suspend fun RecordingAcp.run(
     stdin: String? = null,
     expectedExit: Int = 0,
     environments: List<EnvironmentDescriptor>? = null,
+    env: Map<String, String> = emptyMap(),
 ): JsonElement {
     val stdout = mutableListOf<String>()
     val services = object : FrontendBusiness {
@@ -315,6 +351,7 @@ private suspend fun RecordingAcp.run(
         execute = {
             executeCliToolCommand(
                 assertIs<AcpToolCommand>(it), services,
+                env = env::get,
                 readStdin = { checkNotNull(stdin) { "Unexpected stdin read" } },
                 writeStdout = { stdout += it },
                 writeStderr = { error("Unexpected stderr: $it") },

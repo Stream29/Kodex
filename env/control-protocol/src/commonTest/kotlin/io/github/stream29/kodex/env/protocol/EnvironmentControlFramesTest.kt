@@ -16,14 +16,22 @@ class EnvironmentControlFramesTest {
     fun acpBridgeLaunchFieldsAreOptionalOnV4() {
         val legacy = EnvironmentControlFrame.AcpBridgeOpen(ConnectionGeneration(1L), "legacy")
         val wire = EnvironmentControlJson.encodeToString<EnvironmentControlFrame>(legacy)
-        assertTrue("\"command\"" !in wire && "\"args\"" !in wire)
+        assertTrue("\"command\"" !in wire && "\"args\"" !in wire && "\"environment\"" !in wire)
         assertEquals(legacy, EnvironmentControlJson.decodeFromString<EnvironmentControlFrame>(wire))
 
-        val custom = legacy.copy(command = "custom-client", args = listOf("acp", "two words"))
+        val custom = legacy.copy(
+            command = "custom-client",
+            args = listOf("acp", "two words"),
+            environment = mapOf("KODEX_BACKEND_TOKEN" to "test-secret", "KODEX_ACP_SESSION_ID" to "42"),
+        )
         val customWire = EnvironmentControlJson.encodeToString<EnvironmentControlFrame>(custom)
         assertTrue("\"command\":\"custom-client\"" in customWire)
         assertTrue("\"args\":[\"acp\",\"two words\"]" in customWire)
         assertEquals(custom, EnvironmentControlJson.decodeFromString<EnvironmentControlFrame>(customWire))
+        assertEquals(legacy.environment, EnvironmentControlJson.decodeFromString<EnvironmentControlFrame.AcpBridgeOpen>(
+            """{"generation":1,"bridgeId":"legacy"}""",
+        ).environment)
+        assertFalse("test-secret" in custom.toString())
     }
 
 

@@ -168,8 +168,11 @@ public class TerminalKillCommand : KodexToolLeafCommand(
     public val ref: EnvironmentTerminalRef by terminalRefArgument()
 }
 
-private fun ParameterHolder.acpSessionOption() =
-    option("--session", metavar = "ID", help = "Positive ACP session ID returned by Kodex.")
+private fun ParameterHolder.acpSessionOption(
+    name: String = "--session",
+    help: String = "Positive ACP session ID (defaults to KODEX_ACP_SESSION_ID).",
+) =
+    option(name, metavar = "ID", help = help)
         .int().convert { if (it > 0) AcpSessionId(it) else fail("Session ID must be positive.") }
 
 private fun ParameterHolder.acpProviderOption() =
@@ -260,7 +263,7 @@ public class AcpClientDeleteCommand : AcpToolCommand("delete", "Delete an ACP cl
 }
 
 public sealed class AcpSessionTargetCommand(name: String, summary: String) : AcpToolCommand(name, summary) {
-    public val sessionId: AcpSessionId by acpSessionOption().required()
+    public val sessionId: AcpSessionId? by acpSessionOption()
 }
 
 public class AcpEnvsCommand : AcpToolCommand("envs", "List online environments that support agy ACP.")
@@ -308,7 +311,7 @@ public class AcpConfigCommand : AcpToolCommand("config", "Set one session option
     ).multiple()
 
     public override fun validate() {
-        if (defaults == (sessionId != null)) throw UsageError("Specify exactly one of --session or --defaults.")
+        if (defaults && sessionId != null) throw UsageError("--session and --defaults cannot be used together.")
         if (!defaults && provider != null) throw UsageError("--provider requires --defaults.", paramName = "--provider")
         if (!defaults && settings.size != 1) throw UsageError("Session config requires exactly one --set KEY=VALUE.", paramName = "--set")
     }
@@ -323,7 +326,9 @@ public class AcpArchiveCommand : AcpSessionTargetCommand("archive", "Archive or 
     public val unarchive: Boolean by option("--unarchive", help = "Restore the session to the active catalog.").flag()
 }
 
-public class AcpDeleteCommand : AcpSessionTargetCommand("delete", "Permanently delete Kodex's session record and history without deleting remote files.")
+public class AcpDeleteCommand : AcpToolCommand("delete", "Permanently delete Kodex's session record and history without deleting remote files.") {
+    public val sessionId: AcpSessionId by acpSessionOption(help = "Positive ACP session ID returned by Kodex.").required()
+}
 
 public class AcpSqlCommand : AcpToolCommand("sql", "Query the ACP tables with read-only SQL, or describe their schema.") {
     public val schema: Boolean by option("--schema", help = "Show the ACP SQL schema without running a query.").flag()
@@ -377,7 +382,15 @@ public class ScheduleCommand : KodexGroupCommand(
     isToolGroup = true,
 )
 
-public class ScheduleCreateCommand : KodexAgentToolCommand(
+public sealed class ScheduleTargetCommand(name: String, summary: String) : KodexAgentToolCommand(name, summary) {
+    public val acpSessionId: AcpSessionId? by acpSessionOption("--acp-session")
+
+    public override fun validate() {
+        if (agent.agentId != null && acpSessionId != null) throw UsageError("--agent and --acp-session cannot be used together.")
+    }
+}
+
+public class ScheduleCreateCommand : ScheduleTargetCommand(
     "create",
     "Create a persisted one-shot (--delay-seconds / --at) or recurring (--cron) schedule.",
 ) {
@@ -392,9 +405,9 @@ public class ScheduleCreateCommand : KodexAgentToolCommand(
     ).single().required()
 }
 
-public class ScheduleListCommand : KodexAgentToolCommand(
+public class ScheduleListCommand : ScheduleTargetCommand(
     "list",
-    "List active persisted schedules targeting the Agent.",
+    "List active persisted schedules for an Agent or ACP session.",
 )
 
 public class ScheduleDeleteCommand : KodexToolLeafCommand(

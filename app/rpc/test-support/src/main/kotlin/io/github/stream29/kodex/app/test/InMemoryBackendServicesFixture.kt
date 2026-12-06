@@ -371,13 +371,14 @@ private class TestInMemoryBackendPersistence(
                     }
                     for (record in due) {
                         if (stopping) break
+                        val agentId = checkNotNull(record.agentId) { "This fixture only delivers built-in schedules." }
                         val delivered = try {
-                            eventBus.submitScheduleTrigger(record.agentId, record.scheduleId, record.description)
+                            eventBus.submitScheduleTrigger(agentId, record.scheduleId, record.description)
                             true
                         } catch (cancellation: CancellationException) {
                             throw cancellation
                         } catch (_: Exception) {
-                            if (sessions.getAgentRecord(record.agentId) == null) {
+                            if (sessions.getAgentRecord(agentId) == null) {
                                 schedules.delete(record.scheduleId)
                             }
                             false

@@ -6,7 +6,10 @@ import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.agentcontext.contract.AgentContextSourceSettings
 import io.github.stream29.kodex.agenteventbus.AgentEventBus
 import io.github.stream29.kodex.agentruntime.contract.AgentStopEvent
+import io.github.stream29.kodex.agentschedule.contract.ScheduleRecord
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRepository
+import io.github.stream29.kodex.agentschedule.contract.ScheduleTarget
+import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
 import io.github.stream29.kodex.agentsession.contract.IndexedAgentStopEvent
 import io.github.stream29.kodex.agentsession.contract.KodexAgentDependencies
 import io.github.stream29.kodex.agentsession.contract.KodexSessionRepository
@@ -376,7 +379,7 @@ internal suspend fun <R> withBackendServicesCore(
                     clock = clock,
                 )
                 val services = BackendServices(
-                    global = service,
+                    backendGlobal = service,
                     runtime = runtime,
                     eventBus = eventBus,
                     schedules = activePersistence.scheduleRepository,
@@ -433,7 +436,7 @@ internal suspend fun <R> withBackendServicesCore(
  * RPC services; call it once per shared RPC connection.
  */
 public class BackendServices internal constructor(
-    public val global: GlobalRpc,
+    private val backendGlobal: BackendGlobalRpc,
     public val runtime: AgentRuntimeRpc,
     internal val eventBus: AgentEventBus,
     internal val schedules: ScheduleRepository,
@@ -442,6 +445,25 @@ public class BackendServices internal constructor(
     private val persistence: BackendPersistence,
     public val oauthAttempts: OAuthAttemptOwner,
 ) {
+    public val global: GlobalRpc get() = backendGlobal
+
+    /** The host supplies the ACP session guard, which must preserve existence through creation. */
+    public suspend fun createAcpSessionSchedule(
+        target: ScheduleTarget.AcpSession,
+        trigger: ScheduleTriggerSpec,
+        description: String,
+        withExistingSession: suspend (suspend () -> ScheduleRecord) -> ScheduleRecord?,
+    ): ScheduleRecord = backendGlobal.createAcpSessionSchedule(target, trigger, description, withExistingSession)
+
+    public suspend fun listAcpSessionSchedules(target: ScheduleTarget.AcpSession): List<ScheduleRecord> =
+        schedules.list(target)
+
+    public suspend fun deleteAcpSessionSchedules(target: ScheduleTarget.AcpSession) {
+        schedules.deleteForAcpSession(target.acpSessionId)
+    }
+
+    public suspend fun getSchedule(scheduleId: Long): ScheduleRecord? = schedules.get(scheduleId)
+
     private val subscriptions = MutableStateFlow(0)
     internal val notificationSubscriptionCount: StateFlow<Int> = subscriptions.asStateFlow()
 

@@ -5,7 +5,9 @@ package io.github.stream29.kodex.rpc.server
 
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.acp.contract.AcpSessionId
 import io.github.stream29.kodex.agentsession.inmemory.InMemorySessionStore
+import io.github.stream29.kodex.agentschedule.contract.ScheduleTarget
 import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
@@ -155,6 +157,27 @@ val backendServicesTest by testSuite(compartment = { TestCompartment.RealTime })
                 assertFailsWith<AgentNotFound> { runtime.getLatestIndex(AgentId(91)) }
                 assertEquals(listOf(AgentId(12)), global.getSessionCatalog(true).map { it.rootAgentId })
             }
+        }
+    }
+    test("ACP schedule creation persists only inside the session guard and stays separate from Agent schedules") {
+        withServices { services, _ ->
+            val target = ScheduleTarget.AcpSession(AcpSessionId(7))
+            val trigger = ScheduleTriggerSpec.DelaySeconds(60)
+            assertFailsWith<SessionNotFound> {
+                services.createAcpSessionSchedule(target, trigger, "missing") { null }
+            }
+            assertTrue(services.listAcpSessionSchedules(target).isEmpty())
+
+            val schedule = services.createAcpSessionSchedule(target, trigger, "wake") { create ->
+                assertTrue(services.listAcpSessionSchedules(target).isEmpty())
+                val created = create()
+                assertEquals(created, services.getSchedule(created.scheduleId))
+                created
+            }
+            assertEquals(target, schedule.target)
+            assertEquals(60.seconds, schedule.triggerAt - schedule.createdAt)
+            assertEquals(listOf(schedule), services.listAcpSessionSchedules(target))
+            assertTrue(services.global.listSchedules(AgentId(target.acpSessionId.value)).isEmpty())
         }
     }
     test("real JSON path RPCs require a daemon and keep config paths lexical without acquiring a Session") {

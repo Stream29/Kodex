@@ -15,7 +15,8 @@ public actual fun BusinessPolicy.authorizationFor(caller: BusinessCaller): Busin
     BusinessCaller.OperatorCookie -> if (this == BusinessPolicy.OperatorBearerSqlOnly || this == BusinessPolicy.AgentCliAllowedAcpSql)
         BusinessAuthorization.SqlRequiresOperatorBearer else BusinessAuthorization.Allowed
     BusinessCaller.AgentCli -> when (this) {
-        BusinessPolicy.OperatorOnly, BusinessPolicy.OperatorBearerSqlOnly -> BusinessAuthorization.Forbidden
+        BusinessPolicy.OperatorOnly, BusinessPolicy.OperatorBearerSqlOnly, BusinessPolicy.AcpCliOwnSessionScoped ->
+            BusinessAuthorization.Forbidden
         BusinessPolicy.AgentCliAllowedReadOnly,
         BusinessPolicy.AgentCliAllowedMcp,
         BusinessPolicy.AgentCliAllowedEnvironmentConnect,
@@ -23,7 +24,45 @@ public actual fun BusinessPolicy.authorizationFor(caller: BusinessCaller): Busin
         BusinessPolicy.AgentCliAllowedAcpSession,
         BusinessPolicy.AgentCliAllowedAcpSql,
         -> BusinessAuthorization.Allowed
-        BusinessPolicy.AgentCliOwnAgentScoped -> BusinessAuthorization.CheckBoundAgent
+        BusinessPolicy.AgentCliOwnAgentScoped, BusinessPolicy.CliOwnScheduleTargetScoped -> BusinessAuthorization.CheckBoundAgent
+    }
+    BusinessCaller.AcpCli -> when (this) {
+        BusinessPolicy.AgentCliAllowedReadOnly,
+        BusinessPolicy.AgentCliAllowedMcp,
+        BusinessPolicy.AgentCliAllowedEnvironmentTerminal,
+        BusinessPolicy.AgentCliAllowedAcpSession,
+        BusinessPolicy.AgentCliAllowedAcpSql,
+        -> BusinessAuthorization.Allowed
+        BusinessPolicy.AcpCliOwnSessionScoped, BusinessPolicy.CliOwnScheduleTargetScoped ->
+            BusinessAuthorization.CheckBoundAcpSession
+        BusinessPolicy.OperatorOnly,
+        BusinessPolicy.OperatorBearerSqlOnly,
+        BusinessPolicy.AgentCliAllowedEnvironmentConnect,
+        BusinessPolicy.AgentCliOwnAgentScoped,
+        -> BusinessAuthorization.Forbidden
+    }
+}
+
+public actual fun BusinessHttpRoute<*, *, *>.authorizationFor(caller: BusinessCaller): BusinessAuthorization {
+    if (caller == BusinessCaller.AcpCli) {
+        // The legacy Agent CLI groups include capabilities not delegated to ACP processes.
+        val authorized = when (policy) {
+            BusinessPolicy.AgentCliAllowedReadOnly ->
+                this === GlobalBusinessRoutes.getEnvironments || this === GlobalBusinessRoutes.getEnvironmentsFlow
+            BusinessPolicy.AgentCliAllowedAcpSession -> this in acpCliSessionRoutes
+            else -> true
+        }
+        if (!authorized) return BusinessAuthorization.Forbidden
+    }
+    return policy.authorizationFor(caller)
+}
+
+private val acpCliSessionRoutes: Set<BusinessHttpRoute<*, *, *>> by lazy {
+    AcpBusinessRoutes.run {
+        setOf(
+            listEnvironments, listConfigs, listSessions, spawnSession, getSession, readEvents, streamSession,
+            submitPrompt, stopSession, setSessionConfig, renameSession, setArchived, deleteSession,
+        )
     }
 }
 

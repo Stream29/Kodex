@@ -8,6 +8,7 @@ import io.github.stream29.kodex.env.protocol.BackendInstanceId
 import io.github.stream29.kodex.env.protocol.ConnectionGeneration
 import io.github.stream29.kodex.env.protocol.DisconnectReason
 import io.github.stream29.kodex.env.protocol.EnvironmentAcpClientProfilesHeader
+import io.github.stream29.kodex.env.protocol.EnvironmentAcpBridgeEnvironmentHeader
 import io.github.stream29.kodex.env.protocol.EnvironmentCallOutcome
 import io.github.stream29.kodex.env.protocol.EnvironmentCapabilities
 import io.github.stream29.kodex.env.protocol.EnvironmentControlFrame
@@ -65,6 +66,7 @@ internal class LiveAgentSession(
     @Volatile var sessionJob: Job? = null,
     @Volatile var closed: Boolean = false,
     val supportsAcpClientProfiles: Boolean = false,
+    val supportsAcpBridgeEnvironment: Boolean = false,
 ) {
     val maxConcurrentCalls: Int = capabilities.maxConcurrentCalls
     val pendingCalls: MutableMap<ExecutionCallId, PendingCallHandle> = mutableMapOf()
@@ -189,6 +191,8 @@ internal suspend fun EnvironmentConnectionHub.runAgentWebSocketSession(
                 sessionJob = loopJob,
                 supportsAcpClientProfiles =
                     session.call.request.headers[EnvironmentAcpClientProfilesHeader] == "1",
+                supportsAcpBridgeEnvironment =
+                    session.call.request.headers[EnvironmentAcpBridgeEnvironmentHeader] == "1",
             )
             val previousSession = synchronized(stateLock) {
                 val prev = liveSessions[hello.environmentId]

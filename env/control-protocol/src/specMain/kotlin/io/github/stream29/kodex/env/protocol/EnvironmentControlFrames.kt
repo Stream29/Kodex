@@ -14,6 +14,8 @@ import kotlinx.serialization.json.JsonObject
 
 /** Opt-in WebSocket handshake header; strict v4 peers cannot accept extra hello fields. */
 public const val EnvironmentAcpClientProfilesHeader: String = "Kodex-Acp-Client-Profiles"
+/** Advertises that a v4 daemon can decode the optional ACP bridge environment field. */
+public const val EnvironmentAcpBridgeEnvironmentHeader: String = "Kodex-Acp-Bridge-Environment"
 
 /**
  * Canonical JSON codec for Backend <-> Environment Agent control frames.
@@ -220,7 +222,12 @@ public sealed interface EnvironmentControlFrame {
         public val command: String? = null,
         @EncodeDefault(EncodeDefault.Mode.NEVER)
         public val args: List<String> = emptyList(),
-    ) : EnvironmentControlFrame
+        @EncodeDefault(EncodeDefault.Mode.NEVER)
+        public val environment: Map<String, String> = emptyMap(),
+    ) : EnvironmentControlFrame {
+        override fun toString(): String =
+            "AcpBridgeOpen(generation=$generation, bridgeId=$bridgeId, environmentKeys=${environment.keys})"
+    }
 
     /** Backend request asking the Environment Agent to close an open ACP stdio bridge. */
     @Serializable

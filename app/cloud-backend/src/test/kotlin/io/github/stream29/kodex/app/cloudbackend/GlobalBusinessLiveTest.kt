@@ -4,6 +4,7 @@ import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.TestConfig
 import de.infix.testBalloon.framework.core.disable
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.acp.contract.AcpSessionId
 import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.backend.BackendBusinessProtocol
@@ -370,7 +371,7 @@ val globalBusinessLiveTest by testSuite(
                             assertTrue(g.getAgentSqlSchema().relations.isNotEmpty())
 
                             val every = GlobalBusinessRoutes.all.filter { it.id.startsWith('G') && it.id !in setOf("G25", "G27") }
-                            assertEquals(69, every.size)
+                            assertEquals(71, every.size)
                             val cliAllowed = setOf(
                                 "G17", "G18", "G29", "G30", "G35", "G36", "G43", "G48", "G49", "G50", "G51", "G52", "G62",
                                 "G63", "G64", "G65", "G66", "G67", "G68", "G69", "G70", "G71",
@@ -383,6 +384,11 @@ val globalBusinessLiveTest by testSuite(
                                 if (route.id !in cliAllowed) assertError(BusinessErrorCode.FORBIDDEN, request(path, method, bearer = cli.plaintextToken))
                             }
                             assertEquals(404, request("/api/oauth/attempts", HttpMethod.Post, bearer = operator).status.value)
+                            val missingAcp = AcpSessionId(Int.MAX_VALUE)
+                            reported(BusinessErrorCode.SESSION_NOT_FOUND) { g.listAcpSessionSchedules(missingAcp) }
+                            reported(BusinessErrorCode.SESSION_NOT_FOUND) {
+                                g.createAcpSessionSchedule(missingAcp, ScheduleTriggerSpec.DelaySeconds(600), "missing")
+                            }
 
                             business(cli.plaintextToken) { restricted ->
                                 assertEquals(g.getModels(), restricted.getModels())

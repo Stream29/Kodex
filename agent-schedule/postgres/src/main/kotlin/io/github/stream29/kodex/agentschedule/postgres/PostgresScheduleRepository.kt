@@ -3,8 +3,10 @@
 package io.github.stream29.kodex.agentschedule.postgres
 
 import io.github.oshai.kotlinlogging.KotlinLogging
+import io.github.stream29.kodex.acp.contract.AcpSessionId
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRecord
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRepository
+import io.github.stream29.kodex.agentschedule.contract.ScheduleTarget
 import io.github.stream29.kodex.agentschedule.contract.nextCronTriggerAt
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.postgres.AgentsTable
@@ -90,7 +92,7 @@ public class PostgresScheduleRepository internal constructor(
     }
 
     public override suspend fun create(
-        agentId: AgentId,
+        target: ScheduleTarget,
         triggerAt: Instant,
         cron: String?,
         description: String,
@@ -102,7 +104,16 @@ public class PostgresScheduleRepository internal constructor(
         return checkNotNull(
             write {
                 val nextId = SchedulesTable.insertReturning(listOf(SchedulesTable.scheduleId)) {
-                    it[SchedulesTable.agentId] = agentId.value
+                    when (target) {
+                        is ScheduleTarget.BuiltInAgent -> {
+                            it[SchedulesTable.targetType] = SchedulesTable.AgentTargetType
+                            it[SchedulesTable.agentId] = target.agentId.value
+                        }
+                        is ScheduleTarget.AcpSession -> {
+                            it[SchedulesTable.targetType] = SchedulesTable.AcpSessionTargetType
+                            it[SchedulesTable.acpSessionId] = target.acpSessionId.value
+                        }
+                    }
                     it[SchedulesTable.triggerAt] = triggerAt
                     it[SchedulesTable.cron] = normalizedCron
                     it[SchedulesTable.description] = description
@@ -110,7 +121,7 @@ public class PostgresScheduleRepository internal constructor(
                 }.single()[SchedulesTable.scheduleId]
                 ScheduleRecord(
                     scheduleId = nextId,
-                    agentId = agentId,
+                    target = target,
                     triggerAt = triggerAt,
                     cron = normalizedCron,
                     description = description,
@@ -120,15 +131,28 @@ public class PostgresScheduleRepository internal constructor(
         )
     }
 
-    public override suspend fun list(agentId: AgentId): List<ScheduleRecord> = read {
+    public override suspend fun list(target: ScheduleTarget): List<ScheduleRecord> = read {
         SchedulesTable
             .selectAll()
-            .where { SchedulesTable.agentId eq agentId.value }
+            .where {
+                when (target) {
+                    is ScheduleTarget.BuiltInAgent -> SchedulesTable.agentId eq target.agentId.value
+                    is ScheduleTarget.AcpSession -> SchedulesTable.acpSessionId eq target.acpSessionId.value
+                }
+            }
             .orderBy(
                 SchedulesTable.triggerAt to SortOrder.ASC_NULLS_LAST,
                 SchedulesTable.scheduleId to SortOrder.ASC,
             )
             .map(::decodeScheduleRow)
+    }
+
+    public override suspend fun get(scheduleId: Long): ScheduleRecord? = read {
+        SchedulesTable
+            .selectAll()
+            .where { SchedulesTable.scheduleId eq scheduleId }
+            .singleOrNull()
+            ?.let(::decodeScheduleRow)
     }
 
     public override suspend fun listDue(now: Instant): List<ScheduleRecord> = read {
@@ -197,6 +221,17 @@ public class PostgresScheduleRepository internal constructor(
             val deleted = SchedulesTable.deleteWhere { SchedulesTable.scheduleId eq scheduleId }
             Unit.takeIf { deleted != 0 }
         } != null
+    }
+
+    /**
+     * Removes schedules while ACP holds its session lock for deletion. Do not take [handoffMutex]:
+     * the runner holds it before entering the ACP service, which takes the session lock.
+     */
+    public override suspend fun deleteForAcpSession(acpSessionId: AcpSessionId) {
+        write {
+            val deleted = SchedulesTable.deleteWhere { SchedulesTable.acpSessionId eq acpSessionId.value }
+            Unit.takeIf { deleted != 0 }
+        }
     }
 
     /**
@@ -290,7 +325,12 @@ private fun JdbcTransaction.queryEarliestTrigger(): Instant? =
 
 private fun decodeScheduleRow(row: ResultRow): ScheduleRecord = ScheduleRecord(
     scheduleId = row[SchedulesTable.scheduleId],
-    agentId = AgentId(row[SchedulesTable.agentId]),
+    target = when (val type = row[SchedulesTable.targetType]) {
+        SchedulesTable.AgentTargetType -> ScheduleTarget.BuiltInAgent(AgentId(checkNotNull(row[SchedulesTable.agentId])))
+        SchedulesTable.AcpSessionTargetType ->
+            ScheduleTarget.AcpSession(AcpSessionId(checkNotNull(row[SchedulesTable.acpSessionId])))
+        else -> error("Unknown schedule target type '$type'.")
+    },
     triggerAt = row[SchedulesTable.triggerAt],
     cron = row[SchedulesTable.cron],
     description = row[SchedulesTable.description],
