@@ -29,6 +29,8 @@ import io.github.stream29.kodex.cli.settings.SettingsContent
 import io.github.stream29.kodex.cli.settings.SettingsRootRenderer
 import io.github.stream29.kodex.cli.workingdirectory.WorkingDirectoryContent
 import io.github.stream29.kodex.rpc.models.OpenAiOAuthTarget
+import io.github.stream29.kodex.utils.externalurl.OpenExternalUrlResult
+import io.github.stream29.kodex.utils.externalurl.openExternalUrl
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlin.coroutines.resume
 
@@ -49,7 +51,7 @@ private class ComposeApplicationPopups(
 ) : ApplicationPopupRenderer {
     @Composable
     override fun Settings(viewModel: SettingsViewModel, onClose: () -> Unit, onLogin: (OpenAiOAuthTarget) -> Unit) {
-        SettingsContent(viewModel, settings, onClose, onLogin, LocalGraphicalHostCapabilities.current)
+        SettingsContent(viewModel, withAcpSettings(settings, viewModel.acp), onClose, onLogin, LocalGraphicalHostCapabilities.current)
     }
     @Composable
     override fun Rename(viewModel: SessionRenameViewModel, onClose: () -> Unit) { settings.Rename(viewModel, onClose) }
@@ -73,6 +75,7 @@ private class ComposeApplicationPopups(
             onDismissRequest = onClose,
             openBrowser = { open.value(it) },
             copyText = { value -> copyWebLoginText(value) },
+            openDeviceLink = { url -> openExternalUrl(url) == OpenExternalUrlResult.Started },
         ) { title, dismiss, content ->
             ApplicationDialog(title, dismiss, content)
         }
@@ -100,7 +103,7 @@ private suspend fun copyWebLoginText(value: String): Boolean =
 private external fun copyWebClipboard(value: String, done: (Boolean) -> Unit)
 
 @Composable
-private fun ApplicationDialog(title: String, onClose: () -> Unit, content: @Composable () -> Unit) {
+internal fun ApplicationDialog(title: String, onClose: () -> Unit, content: @Composable () -> Unit) {
     Dialog(onDismissRequest = onClose) {
         Surface(
             modifier = Modifier.semantics { paneTitle = title },

@@ -86,15 +86,17 @@ val offscreenLoginTest by testSuite {
                 userCode = "WEB-9988",
             ),
         )
-        val launched = mutableListOf<String>()
+        val autoLaunched = mutableListOf<String>()
+        val deviceLaunched = mutableListOf<String>()
         val copied = mutableListOf<String>()
         var dismissals = 0
         val scene = OffscreenScene.create {
             OpenAiLoginContent(
                 viewModel = child,
                 onDismissRequest = { dismissals++ },
-                openBrowser = { launched += it; true },
+                openBrowser = { autoLaunched += it; false },
                 copyText = { copied += it; true },
+                openDeviceLink = { deviceLaunched += it; true },
             ) { title, _, content ->
                 UiText(title)
                 content()
@@ -104,7 +106,8 @@ val offscreenLoginTest by testSuite {
             scene.settle { scene.hasText("WEB-9988") && scene.hasText("Copy code") }
             assertTrue(scene.hasText("https://auth.openai.com/codex/device"))
             scene.click("Open link")
-            scene.settle { launched == listOf("https://auth.openai.com/codex/device") }
+            scene.settle { deviceLaunched == listOf("https://auth.openai.com/codex/device") }
+            assertTrue(autoLaunched.isEmpty(), "Automatic openBrowser must not be invoked by explicit device link clicks")
             scene.click("Copy link")
             scene.settle { copied == listOf("https://auth.openai.com/codex/device") }
             scene.click("Copy code")
@@ -115,9 +118,90 @@ val offscreenLoginTest by testSuite {
         } finally { scene.close() }
         assertTrue(child.closed)
     } }
+
+    test("device code open link failure preserves copy fallback and never echoes url or code") { offscreenTest {
+        val child = LoginRenderChild(
+            OpenAiLoginState.WaitingForDeviceCode(
+                attemptId = 7,
+                verificationUrl = "https://auth.openai.com/codex/device?token=secret",
+                userCode = "BLK-4321",
+            ),
+        )
+        val copied = mutableListOf<String>()
+        var dismissals = 0
+        val scene = OffscreenScene.create {
+            OpenAiLoginContent(
+                viewModel = child,
+                onDismissRequest = { dismissals++ },
+                openBrowser = { false },
+                copyText = { copied += it; true },
+                openDeviceLink = { false },
+            ) { title, _, content ->
+                UiText(title)
+                content()
+            }
+        }
+        try {
+            scene.settle { scene.hasText("BLK-4321") }
+            scene.click("Open link")
+            scene.settle { scene.hasText("Could not open verification link. Use Copy link below.") }
+            assertEquals(0, child.cancellations)
+            assertEquals(0, child.starts)
+            assertEquals(0, dismissals)
+            assertTrue(scene.hasText("https://auth.openai.com/codex/device?token=secret"))
+            assertTrue(scene.hasText("BLK-4321"))
+            scene.click("Copy link")
+            scene.settle { copied == listOf("https://auth.openai.com/codex/device?token=secret") && scene.hasText("Link copied.") }
+        } finally { scene.close() }
+    } }
+
+    test("device code open link rejects non-https urls and inactive or replaced attempts") { offscreenTest {
+        val deviceLaunched = mutableListOf<String>()
+        var activeAttemptId = 7L
+        val child = LoginRenderChild(
+            OpenAiLoginState.WaitingForDeviceCode(
+                attemptId = 7,
+                verificationUrl = "http://insecure.example.test/device",
+                userCode = "HTTP-1111",
+            ),
+            isAttemptActive = { it == activeAttemptId },
+        )
+        val scene = OffscreenScene.create {
+            OpenAiLoginContent(
+                viewModel = child,
+                onDismissRequest = {},
+                openBrowser = { false },
+                copyText = { true },
+                openDeviceLink = { deviceLaunched += it; true },
+            ) { title, _, content ->
+                UiText(title)
+                content()
+            }
+        }
+        try {
+            scene.settle { scene.hasText("HTTP-1111") }
+            scene.click("Open link")
+            scene.settle { scene.hasText("Could not open verification link. Use Copy link below.") }
+            assertTrue(deviceLaunched.isEmpty(), "Non-HTTPS verification URL must not reach external opener")
+
+            child.state.value = OpenAiLoginState.WaitingForDeviceCode(
+                attemptId = 7,
+                verificationUrl = "https://auth.openai.com/codex/device",
+                userCode = "ACT-2222",
+            )
+            scene.settle { scene.hasText("ACT-2222") }
+            activeAttemptId = 8L
+            scene.click("Open link")
+            scene.frame()
+            assertTrue(deviceLaunched.isEmpty(), "Stale or replaced attempt must not launch browser")
+        } finally { scene.close() }
+    } }
 }
 
-internal class LoginRenderChild(initial: OpenAiLoginState) : OpenAiLoginViewModel {
+internal class LoginRenderChild(
+    initial: OpenAiLoginState,
+    private val isAttemptActive: (Long) -> Boolean = { it == 7L },
+) : OpenAiLoginViewModel {
     override val state = MutableStateFlow(initial)
     val output = Channel<OpenAiLoginEffect>(Channel.BUFFERED)
     override val effects = output.receiveAsFlow()
@@ -129,7 +213,7 @@ internal class LoginRenderChild(initial: OpenAiLoginState) : OpenAiLoginViewMode
     override fun start() { starts++ }
     override fun retryBrowser(attemptId: Long) { retries += attemptId }
     override fun cancel() { cancellations++ }
-    override fun isActive(attemptId: Long): Boolean = !closed && attemptId == 7L
+    override fun isActive(attemptId: Long): Boolean = !closed && isAttemptActive(attemptId)
     override fun manualAuthorizationUrl(attemptId: Long): String? =
         if (isActive(attemptId) && state.value is OpenAiLoginState.BrowserOpenFailed) "https://example.invalid/transient" else null
     override fun onBrowserOpened(attemptId: Long) { reports += attemptId to true }

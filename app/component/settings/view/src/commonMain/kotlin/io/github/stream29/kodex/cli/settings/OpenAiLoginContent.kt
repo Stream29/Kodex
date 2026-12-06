@@ -12,6 +12,7 @@ import io.github.stream29.kodex.app.ui.UiProse
 import io.github.stream29.kodex.app.ui.UiText
 import io.github.stream29.kodex.app.ui.UiTextRole
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.launch
 
 @Composable
@@ -20,13 +21,16 @@ public actual fun OpenAiLoginContent(
     onDismissRequest: () -> Unit,
     openBrowser: suspend (String) -> Boolean,
     copyText: (suspend (String) -> Boolean)?,
+    openDeviceLink: (suspend (String) -> Boolean)?,
     frame: @Composable (title: String, onDismiss: () -> Unit, content: @Composable () -> Unit) -> Unit,
 ) {
     val state by viewModel.state.collectAsState()
     val currentOpenBrowser by rememberUpdatedState(openBrowser)
+    val currentOpenDeviceLink by rememberUpdatedState(openDeviceLink)
     val currentCopyText by rememberUpdatedState(copyText)
     val scope = rememberCoroutineScope()
-    var copyFeedback by remember(viewModel) { mutableStateOf<String?>(null) }
+    val deviceAttemptId = (state as? OpenAiLoginState.WaitingForDeviceCode)?.attemptId
+    var actionFeedback by remember(viewModel, deviceAttemptId) { mutableStateOf<String?>(null) }
     val dismiss = { viewModel.cancel(); onDismissRequest() }
     DisposableEffect(viewModel) { onDispose(viewModel::close) }
     LaunchedEffect(viewModel) {
@@ -72,13 +76,25 @@ public actual fun OpenAiLoginContent(
                     UiProse(current.verificationUrl, UiTextRole.Supporting)
                     UiActions {
                         UiAction("Open link", onClick = {
-                            scope.launch {
-                                try {
-                                    currentOpenBrowser(current.verificationUrl)
+                            val attemptId = current.attemptId
+                            val verificationUrl = current.verificationUrl
+                            if (!viewModel.isActive(attemptId)) return@UiAction
+                            if (!isAbsoluteHttpsUrl(verificationUrl)) {
+                                actionFeedback = "Could not open verification link. Use Copy link below."
+                                return@UiAction
+                            }
+                            val opener = currentOpenDeviceLink ?: currentOpenBrowser
+                            scope.launch(start = CoroutineStart.UNDISPATCHED) {
+                                if (!viewModel.isActive(attemptId)) return@launch
+                                val opened = try {
+                                    opener(verificationUrl)
                                 } catch (cancelled: CancellationException) {
                                     throw cancelled
                                 } catch (_: Exception) {
-                                    // Best-effort browser open.
+                                    false
+                                }
+                                if (viewModel.isActive(attemptId)) {
+                                    actionFeedback = if (opened) null else "Could not open verification link. Use Copy link below."
                                 }
                             }
                         })
@@ -87,7 +103,7 @@ public actual fun OpenAiLoginContent(
                                 val copier = currentCopyText ?: return@UiAction
                                 scope.launch {
                                     val ok = runCatching { copier(current.verificationUrl) }.getOrDefault(false)
-                                    copyFeedback = if (ok) "Link copied." else "Clipboard unavailable."
+                                    actionFeedback = if (ok) "Link copied." else "Clipboard unavailable."
                                 }
                             })
                         }
@@ -100,12 +116,12 @@ public actual fun OpenAiLoginContent(
                                 val copier = currentCopyText ?: return@UiAction
                                 scope.launch {
                                     val ok = runCatching { copier(current.userCode) }.getOrDefault(false)
-                                    copyFeedback = if (ok) "Code copied." else "Clipboard unavailable."
+                                    actionFeedback = if (ok) "Code copied." else "Clipboard unavailable."
                                 }
                             })
                         }
                     }
-                    copyFeedback?.let { feedback ->
+                    actionFeedback?.let { feedback ->
                         UiText(feedback, UiTextRole.Supporting)
                     }
                     UiText("Waiting for authorization…", UiTextRole.Supporting)
@@ -136,4 +152,28 @@ public actual fun OpenAiLoginContent(
             }
         }
     }
+}
+
+private fun isAbsoluteHttpsUrl(url: String): Boolean {
+    if (url.isEmpty() || url != url.trim()) return false
+    if (url.any { it.isWhitespace() || it.code < 0x20 || it.code == 0x7F }) return false
+    if (!url.startsWith("https://", ignoreCase = true)) return false
+    val rest = url.substring("https://".length)
+    val end = rest.indexOfAny(charArrayOf('/', '?', '#')).let { if (it < 0) rest.length else it }
+    val authority = rest.substring(0, end)
+    if (authority.isEmpty() || '@' in authority) return false
+    return if (authority.startsWith('[')) {
+        val close = authority.indexOf(']')
+        close > 1 && (close == authority.lastIndex || parsePort(authority.substring(close + 1)))
+    } else {
+        val colon = authority.indexOf(':')
+        if (colon < 0) authority != "." && authority != ".."
+        else colon > 0 && authority.substring(0, colon).let { it != "." && it != ".." } && parsePort(authority.substring(colon))
+    }
+}
+
+private fun parsePort(suffix: String): Boolean {
+    if (!suffix.startsWith(':') || suffix.length <= 1) return false
+    val port = suffix.substring(1).toIntOrNull() ?: return false
+    return port in 1..65535
 }
