@@ -52,14 +52,26 @@ internal class ApplicationOverlayStateImpl(private val scope: CoroutineScope) : 
         expected: ApplicationOverlayMenu.Shell, agent: AgentViewModel, placement: SidebarShellOutputPlacement,
     ): Boolean {
         if (popupOpen || menu !== expected || !expected.isAvailableFrom(agent)) return false
-        openMenu(ApplicationOverlayMenu.ShellOutput(expected, agent, placement))
+        openMenu(ApplicationOverlayMenu.ShellOutput(expected, agent, placement, returnToMenu = true))
         return true
     }
 
-    /** Returns false when the original entry is gone (no menu to restore). */
+    override fun openDirectShellOutput(
+        opening: ApplicationOverlayMenu.Shell, agent: AgentViewModel, placement: SidebarShellOutputPlacement,
+    ): Boolean {
+        if (popupOpen || !opening.isAvailableFrom(agent)) return false
+        openMenu(ApplicationOverlayMenu.ShellOutput(opening, agent, placement, returnToMenu = false))
+        return true
+    }
+
+    /** Returns false when the original entry is gone (no menu or row to restore). */
     override fun backFromShellOutput(expected: ApplicationOverlayMenu.ShellOutput): Boolean {
         if (menu !== expected) return false
         val original = expected.original
+        if (!expected.returnToMenu) {
+            dismissMenu(expected)
+            return original.isAvailableFrom(expected.agent)
+        }
         if (!original.isAvailableFrom(expected.agent)) {
             dismissMenu(expected)
             return false

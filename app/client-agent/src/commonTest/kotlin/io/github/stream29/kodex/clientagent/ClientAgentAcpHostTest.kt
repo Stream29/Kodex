@@ -115,7 +115,7 @@ class ClientAgentAcpHostTest {
     }
 
     @Test
-    fun `ClientAgentAcpHost opens bridge, streams chunks bidirectionally, and reports exit`() = runBlocking {
+    fun `ClientAgentAcpHost opens bridge streams chunks bidirectionally and reports exit`() = runBlocking {
         val fakeSession = EchoProcessSession()
         val fakeClient = object : ProcessClient {
             override val coroutineContext: CoroutineContext = this@runBlocking.coroutineContext

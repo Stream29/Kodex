@@ -143,6 +143,76 @@ val sessionSidebarTest by testSuite {
         }
     }
 
+    test("primary clicking a terminal session row opens read-only output directly without closing") {
+        val fixture = startRpcFrontendFixture(this)
+        try {
+            val real = requireNotNull(fixture.create().rootAgent.value)
+            val session = TestAgentShellSession(9, "echo direct", "Direct inspector")
+            val payload = "tui direct output\n".encodeToByteArray()
+            session.read = { offset, limit ->
+                val start = offset.toInt()
+                val end = minOf(payload.size, start + limit.toInt())
+                StdoutSlice(payload.copyOfRange(start, end), byteArrayOf(), 0u, offset, end.toULong(), payload.size.toULong())
+            }
+            val registry = MutableStateFlow<Map<Int, AgentShellSession>>(mapOf(9 to session))
+            val agent = object : AgentViewModel by real {
+                override val shellSessions = object : AgentShellSessionRegistry { override val activeSessions = registry }
+            }
+            var fallback = 0
+            runMosaicTest {
+                setContentAndSnapshot {
+                    io.github.stream29.kodex.app.ui.WithMosaicComponentRenderers {
+                        val state = rememberApplicationOverlays(
+                            agent, SidebarContent.None, SidebarContent.TerminalSessions, ApplicationPopupState.Closed,
+                        )
+                        TuiPopupHost(Modifier.width(44).height(12)) {
+                            SessionSidebar(
+                                side = SessionSidebarSide.Right,
+                                content = SidebarContent.TerminalSessions,
+                                selectedAgent = agent,
+                                columns = 24,
+                                rows = 12,
+                                onToggleExpanded = {},
+                                onOpenShellSessionMenu = { request ->
+                                    state.openMenu(ApplicationOverlayMenu.Shell(SessionSidebarSide.Right, mosaicShellMenu(request)))
+                                },
+                                onOpenShellSessionOutput = { request ->
+                                    val opening = mosaicShellMenu(request)
+                                    mosaicShellOutputPlacement(opening)?.let { placement ->
+                                        state.openDirectShellOutput(
+                                            ApplicationOverlayMenu.Shell(SessionSidebarSide.Right, opening),
+                                            agent,
+                                            placement,
+                                        )
+                                    }
+                                },
+                            )
+                            ApplicationSidebarOverlaysContent(
+                                state, agent, rememberMosaicSidebarOverlayRenderer(44, 12),
+                                rememberMosaicIndexOverlayRenderer(44, 12),
+                                onShellOutputFallback = { fallback++ },
+                            )
+                        }
+                    }
+                }
+                val initial = awaitSnapshotContaining("● Direct inspector")
+                assertFalse("tui direct output" in initial, initial)
+                sendMouseEvent(MouseEvent(x = 4, y = 1, type = MouseEvent.Type.Press, button = MouseEvent.Button.Left))
+                sendMouseEvent(MouseEvent(x = 4, y = 1, type = MouseEvent.Type.Release, button = MouseEvent.Button.Left))
+                val opened = awaitSnapshotContaining("tui direct output")
+                assertTrue("Dismiss" in opened, opened)
+                assertFalse("Close session" in opened, opened)
+                assertEquals(0, session.closeCount)
+                sendKeyEvent(KeyboardEvent(27))
+                val dismissed = awaitSnapshotContaining("● Direct inspector")
+                assertFalse("tui direct output" in dismissed, dismissed)
+                assertFalse("Close session" in dismissed, dismissed)
+                assertEquals(0, fallback)
+                assertEquals(0, session.closeCount)
+            }
+        } finally { fixture.closeAndJoin() }
+    }
+
     test("collapsedButtonLayoutConstantsRemainCompileTimeConstants") {
         assertEquals(3, TestCollapsedButtonColumns)
         assertEquals(1, TestCollapsedButtonRows)

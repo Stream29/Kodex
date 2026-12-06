@@ -23,6 +23,7 @@ import io.github.stream29.kodex.app.agent.contract.*
 import io.github.stream29.kodex.app.application.contract.ApplicationPopupState
 import io.github.stream29.kodex.app.history.contract.AgentHistoryViewModel
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationViewModel
+import io.github.stream29.kodex.app.ui.compose.captureComposeShellOutputPlacement
 import io.github.stream29.kodex.app.ui.compose.rememberComposeHistoryIndexRenderer
 import io.github.stream29.kodex.app.ui.compose.rememberComposeSessionSidebarRenderer
 import io.github.stream29.kodex.cli.app.*
@@ -239,9 +240,15 @@ val offscreenSidebarTest by testSuite {
         } finally { scene.close() }
     } }
 
-    test("shell row has no primary action and keyboard and semantic menus show only compact metadata and actions") { offscreenTest {
+    test("shell row primary click opens read-only output directly while menu keeps close action") { offscreenTest {
         val command = "echo first\n  echo second\n" + "complete-command ".repeat(30)
         val shell = SidebarTestShell(19, command, "Named terminal")
+        val payload = "direct output line\n".encodeToByteArray()
+        shell.read = { offset, limit ->
+            val start = offset.toInt()
+            val end = minOf(payload.size, start + limit.toInt())
+            StdoutSlice(payload.copyOfRange(start, end), byteArrayOf(), 0u, offset, end.toULong(), payload.size.toULong())
+        }
         val agent = SidebarTestAgent(MutableStateFlow(mapOf(19 to shell)))
         var overlays: ApplicationOverlayState? = null
         val scene = OffscreenScene.create(width = 320, height = 240) {
@@ -249,6 +256,11 @@ val offscreenSidebarTest by testSuite {
             overlays = state
             val renderer = rememberComposeSessionSidebarRenderer(
                 onShellHoverChanged = { origin, entered -> state.hoverChanged(ApplicationOverlayHover.Shell(SessionSidebarSide.Left, origin), entered) },
+                onOpenShellOutput = { opening ->
+                    captureComposeShellOutputPlacement(opening)?.let { placement ->
+                        state.openDirectShellOutput(ApplicationOverlayMenu.Shell(SessionSidebarSide.Left, opening), agent, placement)
+                    }
+                },
                 onOpenShellMenu = { state.openMenu(ApplicationOverlayMenu.Shell(SessionSidebarSide.Left, it)) },
             )
             Box(Modifier.fillMaxWidth().height(120.dp)) {
@@ -260,7 +272,7 @@ val offscreenSidebarTest by testSuite {
             scene.settle { scene.hasDescription("Open menu for shell session 19") }
             assertFalse(scene.hasDescription("Actions for shell session 19"))
             val row = scene.shellNodes(19).single()
-            assertNull(row.config.getOrNull(SemanticsActions.OnClick))
+            assertEquals("View output", row.config.getOrNull(SemanticsActions.OnClick)?.label)
             assertEquals("Running", row.config.getOrNull(SemanticsProperties.StateDescription))
             val summary = "Named terminal"
             assertTrue(scene.hasText(summary))
@@ -270,6 +282,22 @@ val offscreenSidebarTest by testSuite {
             assertTrue(assertNotNull(row.config.getOrNull(SemanticsActions.RequestFocus)?.action).invoke())
             scene.settle { scene.shellNodes(19).single().config.getOrNull(SemanticsProperties.Focused) == true }
             assertFalse(unfocused.contentEquals(scene.frame()), "Keyboard focus must be visible on the row.")
+
+            scene.clickDescription("Shell session 19")
+            scene.settle("primary click opens read-only output") {
+                scene.hasTerminalOutput(summary) && scene.hasText("direct output line") && scene.hasText("Dismiss")
+            }
+            assertEquals(false, assertIs<ApplicationOverlayMenu.ShellOutput>(overlays?.menu).returnToMenu)
+            assertEquals(0, shell.closeCount)
+            scene.click("Dismiss")
+            scene.settle("dismiss closes direct output without opening context menu") {
+                assertNotNull(overlays).menu == null && !scene.hasTerminalOutput(summary) && !scene.hasText("Close session")
+            }
+            assertEquals(0, shell.closeCount)
+
+            val readsBeforeMenu = shell.readCount
+            assertTrue(assertNotNull(scene.shellNodes(19).single().config.getOrNull(SemanticsActions.RequestFocus)?.action).invoke())
+            scene.settle { scene.shellNodes(19).single().config.getOrNull(SemanticsProperties.Focused) == true }
             scene.key(Key.Menu)
             scene.settle { scene.hasText("Terminal #19") && scene.hasText("View output") && scene.hasText("Close session") }
             assertFalse(scene.hasText(command))
@@ -290,7 +318,7 @@ val offscreenSidebarTest by testSuite {
             scene.settle { assertNotNull(overlays).menu == null }
             scene.key(Key.F10, shift = true)
             scene.settle { assertNotNull(overlays).menu != null && scene.hasText("Terminal #19") }
-            assertEquals(0, shell.readCount)
+            assertEquals(readsBeforeMenu, shell.readCount)
             scene.key(Key.Tab)
             scene.key(Key.Enter)
             scene.settle { shell.closeCount == 1 && assertNotNull(overlays).menu == null }

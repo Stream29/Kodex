@@ -27,7 +27,10 @@ public sealed interface ApplicationOverlayMenu {
         override val side: SessionSidebarSide, public val opening: SidebarShellMenuOpening,
     ) : Sidebar
     public class ShellOutput internal constructor(
-        public val original: Shell, public val agent: AgentViewModel, public val placement: SidebarShellOutputPlacement,
+        public val original: Shell,
+        public val agent: AgentViewModel,
+        public val placement: SidebarShellOutputPlacement,
+        public val returnToMenu: Boolean = true,
     ) : Sidebar {
         override val side: SessionSidebarSide get() = original.side
     }
@@ -64,6 +67,9 @@ public interface ApplicationOverlayState {
     public fun openMenu(opening: ApplicationOverlayMenu): Unit
     public fun openShellOutput(
         expected: ApplicationOverlayMenu.Shell, agent: AgentViewModel, placement: SidebarShellOutputPlacement,
+    ): Boolean
+    public fun openDirectShellOutput(
+        opening: ApplicationOverlayMenu.Shell, agent: AgentViewModel, placement: SidebarShellOutputPlacement,
     ): Boolean
     public fun backFromShellOutput(expected: ApplicationOverlayMenu.ShellOutput): Boolean
     public fun hoverChanged(candidate: ApplicationOverlayHover, entered: Boolean): Unit

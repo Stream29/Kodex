@@ -477,6 +477,19 @@ public actual fun SessionTreeCliScreen(
                                 acpIndexState = selectedAcpRender?.index,
                                 onToggleExpanded = { collapseWindow(ToolWindowSide.Right) },
                                 onShellSessionHoverChanged = ::updateShellSessionRowHover,
+                                onOpenShellSessionOutput = { request ->
+                                    val agent = currentSelectedAgent
+                                    val opening = mosaicShellMenu(request)
+                                    if (agent != null) {
+                                        mosaicShellOutputPlacement(opening)?.let { placement ->
+                                            overlays.openDirectShellOutput(
+                                                ApplicationOverlayMenu.Shell(SessionSidebarSide.Right, opening),
+                                                agent,
+                                                placement,
+                                            )
+                                        }
+                                    }
+                                },
                                 onOpenShellSessionMenu = { request ->
                                     overlays.openMenu(ApplicationOverlayMenu.Shell(SessionSidebarSide.Right, mosaicShellMenu(request)))
                                 },

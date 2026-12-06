@@ -218,7 +218,7 @@ val offscreenWorkspaceTopBarTest by testSuite {
 
                 scene.click("ACP · Example")
                 scene.settle { scene.hasText("ACP row 47") && scene.hasText("unsent ACP draft") }
-                scene.wheelAt(scene.text("ACP row 47").boundsInWindow.center, -710f)
+                scene.wheelAt(scene.text("ACP row 47").boundsInWindow.center, -50_000f)
                 scene.settle { !scene.hasText("ACP row 47") }
                 val anchor = (0..46).map { "ACP row $it" }.first { scene.hasText(it) && scene.text(it).boundsInWindow.height > 0f }
                 val anchorY = scene.text(anchor).boundsInWindow.top

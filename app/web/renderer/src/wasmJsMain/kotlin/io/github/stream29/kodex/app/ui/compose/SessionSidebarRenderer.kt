@@ -35,18 +35,26 @@ import kotlinx.coroutines.flow.StateFlow
 @Composable
 internal fun rememberComposeSessionSidebarRenderer(
     onShellHoverChanged: (SidebarShellInteraction, Boolean) -> Unit = { _, _ -> },
+    onOpenShellOutput: (SidebarShellMenuOpening) -> Unit = {},
     onOpenShellMenu: (SidebarShellMenuOpening) -> Unit = {},
     onIndexHoverChanged: (HistoryIndexInteraction, Boolean) -> Unit = { _, _ -> },
     onOpenIndexMenu: (HistoryIndexMenuOpening) -> Unit = {},
 ): SessionSidebarRenderer {
     val shellHover = rememberUpdatedState(onShellHoverChanged)
+    val shellOutput = rememberUpdatedState(onOpenShellOutput)
     val shellMenu = rememberUpdatedState(onOpenShellMenu)
     val indexHover = rememberUpdatedState(onIndexHoverChanged)
     val indexMenu = rememberUpdatedState(onOpenIndexMenu)
     val scope = rememberCoroutineScope()
     return remember(scope) {
-        ComposeSessionSidebarRenderer(shellHover, shellMenu, indexHover, indexMenu, RowMenuFocusRestoration(scope))
+        ComposeSessionSidebarRenderer(shellHover, shellOutput, shellMenu, indexHover, indexMenu, RowMenuFocusRestoration(scope))
     }
+}
+
+internal fun captureComposeShellOutputPlacement(opening: SidebarShellMenuOpening): SidebarShellOutputPlacement? {
+    val origin = opening.interaction as ComposeSidebarMenuPlacement
+    val bounds = origin.bounds?.takeIf { origin.isPlaced } ?: return null
+    return ComposeTerminalOutputPlacement(bounds, origin.point, origin.preferAfter, origin.fallback)
 }
 
 private class ComposeShellRowOrigin(
@@ -54,11 +62,19 @@ private class ComposeShellRowOrigin(
     override val session: AgentShellSession,
     fallback: FocusRequester?,
     private val hover: State<(SidebarShellInteraction, Boolean) -> Unit>,
+    private val openOutput: State<(SidebarShellMenuOpening) -> Unit>,
     private val menu: State<(SidebarShellMenuOpening) -> Unit>,
 ) : ComposeSidebarRowOrigin(side == SessionSidebarSide.Left, fallback), SidebarShellRowInteraction {
     override fun emitHover(hovered: Boolean) { hover.value(this, hovered) }
+    override fun emitOpenOutput() {
+        val point = openingPoint
+        openingPoint = null
+        if (isPlaced && !session.completed.value) openOutput.value(SidebarShellMenuOpening(ComposeShellMenuOrigin(this, point)))
+    }
     override fun emitMenu() {
-        if (isPlaced && !session.completed.value) menu.value(SidebarShellMenuOpening(ComposeShellMenuOrigin(this, openingPoint)))
+        val point = openingPoint
+        openingPoint = null
+        if (isPlaced && !session.completed.value) menu.value(SidebarShellMenuOpening(ComposeShellMenuOrigin(this, point)))
     }
 }
 
@@ -74,6 +90,7 @@ private class ComposeShellMenuOrigin(
 
 private class ComposeSessionSidebarRenderer(
     private val hover: State<(SidebarShellInteraction, Boolean) -> Unit>,
+    private val openOutput: State<(SidebarShellMenuOpening) -> Unit>,
     private val menu: State<(SidebarShellMenuOpening) -> Unit>,
     private val indexHover: State<(HistoryIndexInteraction, Boolean) -> Unit>,
     private val indexMenu: State<(HistoryIndexMenuOpening) -> Unit>,
@@ -124,11 +141,12 @@ private class ComposeSessionSidebarRenderer(
 
     @Composable override fun rememberShellInteraction(side: SessionSidebarSide, session: AgentShellSession): SidebarShellRowInteraction {
         val fallback = LocalRowMenuFallback.current
-        return remember(side, session, fallback) { ComposeShellRowOrigin(side, session, fallback, hover, menu) }
+        return remember(side, session, fallback) { ComposeShellRowOrigin(side, session, fallback, hover, openOutput, menu) }
     }
 
     @Composable override fun ShellRow(
-        interaction: SidebarShellRowInteraction, title: String, onHoverChanged: (Boolean) -> Unit, onOpenMenu: () -> Unit,
+        interaction: SidebarShellRowInteraction, title: String,
+        onHoverChanged: (Boolean) -> Unit, onOpenOutput: () -> Unit, onOpenMenu: () -> Unit,
     ) {
         val origin = interaction as ComposeShellRowOrigin
         SidebarPopupRow(
@@ -139,6 +157,8 @@ private class ComposeSessionSidebarRenderer(
             menuActionDescription = "Open menu for shell session ${origin.session.sessionId}",
             onHoverChanged = onHoverChanged,
             onOpenMenu = onOpenMenu,
+            onClick = onOpenOutput,
+            onClickLabel = "View output",
         )
     }
 
@@ -229,11 +249,8 @@ private class ComposeSessionSidebarRenderer(
         }
     }
 
-    override fun captureShellOutputPlacement(opening: SidebarShellMenuOpening): SidebarShellOutputPlacement? {
-        val origin = opening.interaction as ComposeSidebarMenuPlacement
-        val bounds = origin.bounds?.takeIf { origin.isPlaced } ?: return null
-        return ComposeTerminalOutputPlacement(bounds, origin.point, origin.preferAfter, origin.fallback)
-    }
+    override fun captureShellOutputPlacement(opening: SidebarShellMenuOpening): SidebarShellOutputPlacement? =
+        captureComposeShellOutputPlacement(opening)
 
     @Composable override fun ShellOutput(
         opening: ApplicationOverlayMenu.ShellOutput, output: StateFlow<TerminalOutputState>, onBack: () -> Unit,
@@ -245,7 +262,11 @@ private class ComposeSessionSidebarRenderer(
             origin.isPlaced && !origin.session.completed.value &&
                 opening.agent.shellSessions.activeSessions.value[origin.session.sessionId] === origin.session
         }
-        ComposeTerminalOutput(placement, origin.session.terminalIntentTitle(), origin.session.arguments.command, output, onBack)
+        ComposeTerminalOutput(
+            placement, origin.session.terminalIntentTitle(), origin.session.arguments.command, output,
+            dismissLabel = if (opening.returnToMenu) "Back" else "Dismiss",
+            onBack = onBack,
+        )
     }
 }
 

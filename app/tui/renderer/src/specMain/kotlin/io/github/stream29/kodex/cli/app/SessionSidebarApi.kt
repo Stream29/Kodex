@@ -54,6 +54,7 @@ public expect fun SessionSidebar(
     onHoverChanged: ((Boolean) -> Unit)? = null,
     onToggleExpanded: () -> Unit,
     onOpenShellSessionMenu: (ShellSessionMenuRequest) -> Unit,
+    onOpenShellSessionOutput: (ShellSessionMenuRequest) -> Unit = {},
     onShellSessionHoverChanged: (ShellSessionInteractionRequest, Boolean) -> Unit = { _, _ -> },
     onHistoryIndexHoverChanged: (HistoryIndexInteractionRequest, Boolean) -> Unit = { _, _ -> },
     onOpenHistoryIndexMenu: (HistoryIndexMenuRequest) -> Unit = {},

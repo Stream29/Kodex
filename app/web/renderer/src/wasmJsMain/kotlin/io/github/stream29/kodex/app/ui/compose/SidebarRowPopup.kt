@@ -3,6 +3,7 @@
 package io.github.stream29.kodex.app.ui.compose
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
@@ -68,6 +69,8 @@ internal fun SidebarPopupRow(
     onFocused: (() -> Unit)? = null,
     onHoverChanged: (Boolean) -> Unit,
     onOpenMenu: () -> Unit,
+    onClick: (() -> Unit)? = null,
+    onClickLabel: String? = null,
 ) {
     val focus = remember(origin) { FocusRequester() }
     var focused by remember(origin) { mutableStateOf(false) }
@@ -80,21 +83,21 @@ internal fun SidebarPopupRow(
     }
     Row(
         modifier = Modifier.fillMaxWidth().heightIn(min = 32.dp)
-            .background(if (focused) MaterialTheme.colorScheme.secondaryContainer else Color.Transparent)
             .onGloballyPositioned { origin.bounds = it.boundsInWindow() }
-            .semantics {
-                contentDescription = rowDescription
-                stateDescription = rowStateDescription
-            }
             .onPointerEvent(PointerEventType.Enter) {
                 hovered = true
                 onHoverChanged(true)
             }
             .onPointerEvent(PointerEventType.Exit) { hovered = false; onHoverChanged(false) }
             .onPointerEvent(PointerEventType.Press) {
-                if (it.buttons.isSecondaryPressed) {
-                    origin.openingPoint = it.changes.firstOrNull()?.position
-                    onOpenMenu()
+                when {
+                    it.buttons.isSecondaryPressed -> {
+                        origin.openingPoint = it.changes.firstOrNull()?.position
+                        onOpenMenu()
+                    }
+                    onClick != null && it.buttons.isPrimaryPressed -> {
+                        origin.openingPoint = it.changes.firstOrNull()?.position
+                    }
                 }
             }
             .onPreviewKeyEvent {
@@ -103,28 +106,41 @@ internal fun SidebarPopupRow(
                     onOpenMenu()
                     true
                 } else false
-            }
-            .onFocusChanged {
-                focused = it.isFocused
-                if (it.isFocused) onFocused?.invoke()
-            }
-            .focusRequester(focus)
-            .focusable(),
+            },
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Box(
-            Modifier.padding(start = 8.dp, end = 6.dp).size(5.dp)
-                .background(MaterialTheme.colorScheme.primary, CircleShape),
-        )
-        Text(
-            summary,
-            Modifier.weight(1f).padding(end = 8.dp),
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            fontWeight = if (boldOnHover && hovered) FontWeight.Bold else FontWeight.Normal,
-            style = MaterialTheme.typography.bodySmall,
-        )
+        Row(
+            modifier = Modifier.weight(1f).heightIn(min = 32.dp)
+                .background(if (focused) MaterialTheme.colorScheme.secondaryContainer else Color.Transparent)
+                .semantics {
+                    contentDescription = rowDescription
+                    stateDescription = rowStateDescription
+                }
+                .onFocusChanged {
+                    focused = it.isFocused
+                    if (it.isFocused) onFocused?.invoke()
+                }
+                .focusRequester(focus)
+                .then(
+                    if (onClick != null) Modifier.clickable(onClickLabel = onClickLabel, onClick = onClick)
+                    else Modifier.focusable(),
+                ),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Box(
+                Modifier.padding(start = 8.dp, end = 6.dp).size(5.dp)
+                    .background(MaterialTheme.colorScheme.primary, CircleShape),
+            )
+            Text(
+                summary,
+                Modifier.weight(1f).padding(end = 8.dp),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                fontWeight = if (boldOnHover && hovered) FontWeight.Bold else FontWeight.Normal,
+                style = MaterialTheme.typography.bodySmall,
+            )
+        }
         SemanticRowMenuAction(menuActionDescription) {
             val requested = origin.isPlaced && try { focus.requestFocus() } catch (_: IllegalStateException) { false }
             if (!requested) false else {

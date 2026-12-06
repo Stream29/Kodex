@@ -135,8 +135,15 @@ private fun GraphicalApplication(
         }
     }
     val rightSide = SessionSidebarSide.Right
+    val currentAgent by rememberUpdatedState(frame.selectedAgent)
     val rightRenderer = rememberComposeSessionSidebarRenderer(
         onShellHoverChanged = { origin, entered -> overlays.hoverChanged(ApplicationOverlayHover.Shell(rightSide, origin), entered) },
+        onOpenShellOutput = { opening ->
+            val agent = currentAgent
+            if (agent != null) captureComposeShellOutputPlacement(opening)?.let { placement ->
+                overlays.openDirectShellOutput(ApplicationOverlayMenu.Shell(rightSide, opening), agent, placement)
+            }
+        },
         onOpenShellMenu = { overlays.openMenu(ApplicationOverlayMenu.Shell(rightSide, it)) },
         onIndexHoverChanged = { origin, entered -> overlays.hoverChanged(ApplicationOverlayHover.Index(rightSide, origin), entered) },
         onOpenIndexMenu = { overlays.openMenu(ApplicationOverlayMenu.Index(rightSide, it)) },

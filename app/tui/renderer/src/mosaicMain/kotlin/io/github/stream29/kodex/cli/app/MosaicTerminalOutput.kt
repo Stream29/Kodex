@@ -102,7 +102,8 @@ internal fun BoxScope.MosaicTerminalHover(
 
 @Composable
 internal fun BoxScope.MosaicTerminalOutput(
-    columns: Int, rows: Int, title: String, command: String, output: StateFlow<TerminalOutputState>, onBack: () -> Unit,
+    columns: Int, rows: Int, title: String, command: String, output: StateFlow<TerminalOutputState>,
+    dismissLabel: String = "Back", onBack: () -> Unit,
 ) {
     val state by output.collectAsState()
     val width = (columns - 2).coerceIn(1, 84)
@@ -180,7 +181,7 @@ internal fun BoxScope.MosaicTerminalOutput(
                 back.requestFocus()
                 pausedAt = null
             }
-            TuiButton("Back", focusRequester = back, onKeyEvent = ::page, autoFocus = true, onClick = onBack)
+            TuiButton(dismissLabel, focusRequester = back, onKeyEvent = ::page, autoFocus = true, onClick = onBack)
         }
     }
 }

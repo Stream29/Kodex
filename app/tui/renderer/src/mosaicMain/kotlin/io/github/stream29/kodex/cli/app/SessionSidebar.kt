@@ -89,6 +89,7 @@ public actual fun SessionSidebar(
     onHoverChanged: ((Boolean) -> Unit)?,
     onToggleExpanded: () -> Unit,
     onOpenShellSessionMenu: (ShellSessionMenuRequest) -> Unit,
+    onOpenShellSessionOutput: (ShellSessionMenuRequest) -> Unit,
     onShellSessionHoverChanged: (ShellSessionInteractionRequest, Boolean) -> Unit,
     onHistoryIndexHoverChanged: (HistoryIndexInteractionRequest, Boolean) -> Unit,
     onOpenHistoryIndexMenu: (HistoryIndexMenuRequest) -> Unit,
@@ -132,6 +133,7 @@ public actual fun SessionSidebar(
                 rows = rows,
                 onToggleExpanded = onToggleExpanded,
                 onOpenShellSessionMenu = onOpenShellSessionMenu,
+                onOpenShellSessionOutput = onOpenShellSessionOutput,
                 onShellSessionHoverChanged = onShellSessionHoverChanged,
                 onHistoryIndexHoverChanged = onHistoryIndexHoverChanged,
                 onOpenHistoryIndexMenu = onOpenHistoryIndexMenu,
@@ -194,6 +196,7 @@ private fun SessionSidebarContent(
     rows: Int,
     onToggleExpanded: () -> Unit,
     onOpenShellSessionMenu: (ShellSessionMenuRequest) -> Unit,
+    onOpenShellSessionOutput: (ShellSessionMenuRequest) -> Unit,
     onShellSessionHoverChanged: (ShellSessionInteractionRequest, Boolean) -> Unit,
     onHistoryIndexHoverChanged: (HistoryIndexInteractionRequest, Boolean) -> Unit,
     onOpenHistoryIndexMenu: (HistoryIndexMenuRequest) -> Unit,
@@ -202,7 +205,9 @@ private fun SessionSidebarContent(
         side, content, selectedAgent,
         MosaicSessionSidebarRenderer(
             columns, rows,
-            onOpenShellSessionMenu = onOpenShellSessionMenu, onShellSessionHoverChanged = onShellSessionHoverChanged,
+            onOpenShellSessionMenu = onOpenShellSessionMenu,
+            onOpenShellSessionOutput = onOpenShellSessionOutput,
+            onShellSessionHoverChanged = onShellSessionHoverChanged,
             onHistoryIndexHoverChanged = onHistoryIndexHoverChanged, onOpenHistoryIndexMenu = onOpenHistoryIndexMenu,
             showNoAgent = selectedAgent == null && content != SidebarContent.None,
         ),
@@ -348,6 +353,9 @@ public actual fun mosaicShellHover(request: ShellSessionInteractionRequest): Sid
 
 public actual fun mosaicShellMenu(request: ShellSessionMenuRequest): SidebarShellMenuOpening =
     SidebarShellMenuOpening(MosaicSidebarShellOrigin(request.session, request.anchor, clickPosition = request.clickPosition))
+
+public actual fun mosaicShellOutputPlacement(opening: SidebarShellMenuOpening): SidebarShellOutputPlacement? =
+    if (opening.interaction.isPlaced) MosaicTerminalOutputPlacement else null
 
 @Composable
 public actual fun BoxScope.rememberMosaicSidebarOverlayRenderer(columns: Int, rows: Int): SidebarShellRenderer =
@@ -603,16 +611,19 @@ private open class MosaicSidebarShellOrigin(
 private class MosaicSidebarShellRowInteraction(
     val request: ShellSessionInteractionRequest,
     private val hover: State<(ShellSessionInteractionRequest, Boolean) -> Unit>,
+    private val openOutput: State<(ShellSessionMenuRequest) -> Unit>,
     private val menu: State<(ShellSessionMenuRequest) -> Unit>,
 ) : MosaicSidebarShellOrigin(request.session, request.anchor, request.side), SidebarShellRowInteraction {
     var openingPosition: IntOffset? = null
     override fun emitHover(hovered: Boolean) { hover.value(request, hovered) }
+    override fun emitOpenOutput() { openOutput.value(ShellSessionMenuRequest(session, anchor, openingPosition)) }
     override fun emitMenu() { menu.value(ShellSessionMenuRequest(session, anchor, openingPosition)) }
 }
 
 private class MosaicSessionSidebarRenderer(
     private val columns: Int, private val rows: Int,
     private val onOpenShellSessionMenu: (ShellSessionMenuRequest) -> Unit = {},
+    private val onOpenShellSessionOutput: (ShellSessionMenuRequest) -> Unit = {},
     private val onShellSessionHoverChanged: (ShellSessionInteractionRequest, Boolean) -> Unit = { _, _ -> },
     private val onHistoryIndexHoverChanged: (HistoryIndexInteractionRequest, Boolean) -> Unit = { _, _ -> },
     private val onOpenHistoryIndexMenu: (HistoryIndexMenuRequest) -> Unit = {},
@@ -644,16 +655,18 @@ private class MosaicSessionSidebarRenderer(
         val anchor = rememberTuiPopupAnchor()
         val request = remember(side, session, anchor) { ShellSessionInteractionRequest(side, session, anchor) }
         val hover = rememberUpdatedState(onShellSessionHoverChanged)
+        val openOutput = rememberUpdatedState(onOpenShellSessionOutput)
         val menu = rememberUpdatedState(onOpenShellSessionMenu)
-        return remember(request) { MosaicSidebarShellRowInteraction(request, hover, menu) }
+        return remember(request) { MosaicSidebarShellRowInteraction(request, hover, openOutput, menu) }
     }
     @Composable override fun ShellRow(
-        interaction: SidebarShellRowInteraction, title: String, onHoverChanged: (Boolean) -> Unit, onOpenMenu: () -> Unit,
+        interaction: SidebarShellRowInteraction, title: String,
+        onHoverChanged: (Boolean) -> Unit, onOpenOutput: () -> Unit, onOpenMenu: () -> Unit,
     ) {
         val origin = interaction as MosaicSidebarShellRowInteraction
         val summary = remember(title, columns) { shellSessionSidebarSummary(title, columns) }
         TuiPressable(
-            onClick = {},
+            onClick = { origin.openingPosition = null; onOpenOutput() },
             onSecondaryClick = { position -> origin.openingPosition = position; onOpenMenu() },
             modifier = Modifier.fillMaxWidth().tuiPopupAnchor(origin.anchor)
                 .onPointerHover(onPointerEnter = { onHoverChanged(true) }, onPointerExit = { onHoverChanged(false) }),
@@ -699,14 +712,18 @@ private class MosaicSessionSidebarRenderer(
     }
 
     override fun captureShellOutputPlacement(opening: SidebarShellMenuOpening): SidebarShellOutputPlacement? =
-        if (opening.interaction.isPlaced) MosaicTerminalOutputPlacement else null
+        mosaicShellOutputPlacement(opening)
 
     @Composable override fun ShellOutput(
         opening: ApplicationOverlayMenu.ShellOutput, output: StateFlow<TerminalOutputState>, onBack: () -> Unit,
     ) {
         with(checkNotNull(popupScope)) {
             val session = opening.original.opening.interaction.session
-            MosaicTerminalOutput(columns, rows, session.terminalIntentTitle(), session.arguments.command, output, onBack)
+            MosaicTerminalOutput(
+                columns, rows, session.terminalIntentTitle(), session.arguments.command, output,
+                dismissLabel = if (opening.returnToMenu) "Back" else "Dismiss",
+                onBack = onBack,
+            )
         }
     }
 }

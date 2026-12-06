@@ -7,6 +7,7 @@ import io.github.stream29.kodex.cli.historyindex.*
 /** Converts existing Native row geometry without introducing a second process/index target. */
 public expect fun mosaicShellHover(request: ShellSessionInteractionRequest): SidebarShellInteraction
 public expect fun mosaicShellMenu(request: ShellSessionMenuRequest): SidebarShellMenuOpening
+public expect fun mosaicShellOutputPlacement(opening: SidebarShellMenuOpening): SidebarShellOutputPlacement?
 public expect fun mosaicIndexHover(request: HistoryIndexInteractionRequest): HistoryIndexInteraction
 public expect fun mosaicIndexMenu(request: HistoryIndexMenuRequest): HistoryIndexMenuOpening
 

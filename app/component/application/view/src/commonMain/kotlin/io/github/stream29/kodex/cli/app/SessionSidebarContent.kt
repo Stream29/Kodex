@@ -51,7 +51,10 @@ public actual fun ShellSessionSidebarContent(
 ) {
     val interaction = renderer.rememberShellInteraction(side, session)
     DisposableEffect(interaction) { onDispose { interaction.emitHover(false) } }
-    renderer.ShellRow(interaction, session.terminalIntentTitle(), interaction::emitHover, interaction::emitMenu)
+    renderer.ShellRow(
+        interaction, session.terminalIntentTitle(),
+        interaction::emitHover, interaction::emitOpenOutput, interaction::emitMenu,
+    )
 }
 
 @Composable

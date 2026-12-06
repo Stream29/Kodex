@@ -45,7 +45,7 @@ internal class ComposeTerminalOutputPlacement(
 @Composable
 internal fun ComposeTerminalOutput(
     placement: ComposeTerminalOutputPlacement, title: String, command: String,
-    output: StateFlow<TerminalOutputState>, onBack: () -> Unit,
+    output: StateFlow<TerminalOutputState>, dismissLabel: String = "Back", onBack: () -> Unit,
 ) {
     val position = remember(placement) { PointerPopupPosition(placement.bounds, placement.preferAfter, placement.point) }
     EditorPopup(
@@ -133,7 +133,7 @@ internal fun ComposeTerminalOutput(
                         try { back.requestFocus() } catch (_: IllegalStateException) { }
                         follows = true
                     }
-                    CompactTextButton(onBack, Modifier.focusRequester(back)) { Text("Back") }
+                    CompactTextButton(onBack, Modifier.focusRequester(back)) { Text(dismissLabel) }
                 }
             }
         }

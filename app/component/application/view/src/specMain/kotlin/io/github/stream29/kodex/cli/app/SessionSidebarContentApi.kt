@@ -20,6 +20,7 @@ public interface SidebarShellInteraction {
 
 public interface SidebarShellRowInteraction : SidebarShellInteraction {
     public fun emitHover(hovered: Boolean)
+    public fun emitOpenOutput()
     public fun emitMenu()
 }
 
@@ -49,7 +50,7 @@ public interface SidebarShellRenderer {
     @Composable public fun rememberShellInteraction(side: SessionSidebarSide, session: AgentShellSession): SidebarShellRowInteraction
     @Composable public fun ShellRow(
         interaction: SidebarShellRowInteraction, title: String,
-        onHoverChanged: (Boolean) -> Unit, onOpenMenu: () -> Unit,
+        onHoverChanged: (Boolean) -> Unit, onOpenOutput: () -> Unit, onOpenMenu: () -> Unit,
     )
     /** Renders the preview; the shared composition owns the output read lifetime. */
     @Composable public fun ShellHover(
