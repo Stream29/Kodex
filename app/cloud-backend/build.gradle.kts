@@ -10,12 +10,14 @@ import org.gradle.api.file.DuplicatesStrategy
 import org.gradle.api.file.FileSystemOperations
 import org.gradle.api.provider.Property
 import org.gradle.api.tasks.Input
+import org.gradle.api.tasks.Classpath
 import org.gradle.api.tasks.InputFiles
 import org.gradle.api.tasks.OutputDirectory
 import org.gradle.api.tasks.PathSensitive
 import org.gradle.api.tasks.PathSensitivity
 import org.gradle.api.tasks.TaskAction
 import org.gradle.process.ExecOperations
+import org.gradle.process.CommandLineArgumentProvider
 
 plugins {
     id("kodex.jvm")
@@ -272,7 +274,18 @@ val cloudE2eEnvNames = listOf(
     "KODEX_TEST_PG_RO_PASSWORD",
 )
 
+abstract class BackendProcessClasspath : CommandLineArgumentProvider {
+    @get:Classpath
+    abstract val classpath: ConfigurableFileCollection
+
+    override fun asArguments(): Iterable<String> =
+        listOf("-Dkodex.test.backend-classpath=${classpath.asPath}")
+}
+
 tasks.withType<org.gradle.api.tasks.testing.Test>().configureEach {
+    jvmArgumentProviders.add(objects.newInstance<BackendProcessClasspath>().also {
+        it.classpath.from(classpath)
+    })
     for (envName in cloudE2eEnvNames) {
         providers.environmentVariable(envName).orNull?.let { value ->
             environment(envName, value)

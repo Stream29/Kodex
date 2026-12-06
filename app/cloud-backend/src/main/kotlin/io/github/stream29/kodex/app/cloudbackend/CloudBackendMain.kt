@@ -25,6 +25,9 @@ import io.github.stream29.kodex.agentturn.core.asTurnWakeupSource
 import io.github.stream29.kodex.agentturn.redis.RedisTurnStore
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.TokenRole
+import io.github.stream29.kodex.openai.client.OpenAiClient
+import io.github.stream29.kodex.openai.client.contract.OpenAiAuthStore
+import io.github.stream29.kodex.openai.client.contract.OpenAiClient as ModelClient
 import io.github.stream29.kodex.rpc.server.withBackendServicesWithPersistence
 import io.github.stream29.kodex.utils.redis.RedisConnectionConfig
 import io.github.stream29.kodex.utils.redis.RedisTlsConfig
@@ -40,6 +43,7 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import java.io.File
 import java.util.UUID
+import java.util.concurrent.CountDownLatch
 import kotlin.time.Clock
 import kotlin.time.Duration.Companion.days
 
@@ -57,9 +61,9 @@ public fun main(args: Array<String>) {
     buildCloudBackendCli().cliktMain(args)
 }
 
-internal fun buildCloudBackendCli(): CoreCliktCommand =
+internal fun buildCloudBackendCli(serve: ServeCommand = ServeCommand()): CoreCliktCommand =
     KodexCloudBackendCommand().subcommands(
-        ServeCommand(),
+        serve,
         UserCommand().subcommands(UserInitCommand(), UserResetPasswordCommand()),
         TokenCommand().subcommands(
             TokenCreateCommand(),
@@ -232,7 +236,9 @@ internal class UserResetPasswordCommand : AdminPasswordCommand(name = "reset-pas
     }
 }
 
-internal class ServeCommand : PostgresCliCommand(name = "serve") {
+internal class ServeCommand(
+    private val createClient: (OpenAiAuthStore) -> ModelClient = { OpenAiClient(it) },
+) : PostgresCliCommand(name = "serve") {
     override fun help(context: Context): String = "Start the Kodex Cloud JVM Backend server."
 
     private val host: String by option("--host", envvar = "KODEX_HOST", help = "Bind host").default("127.0.0.1")
@@ -369,8 +375,15 @@ internal class ServeCommand : PostgresCliCommand(name = "serve") {
                 "turnKeyPrefix=${serverConfig.turnKeyPrefix} wakeupStreamKey=$wakeupStreamKey"
         }
 
+        // Serve owns shutdown; Ktor's independent hook can disconnect tools before their turns drain.
+        System.setProperty("io.ktor.server.engine.ShutdownHook", "false")
         val shutdownSignal = CompletableDeferred<Unit>()
-        val hook = Thread { shutdownSignal.complete(Unit) }
+        val shutdownComplete = CountDownLatch(1)
+        val hook = Thread({
+            shutdownSignal.complete(Unit)
+            // The JVM may halt as soon as its hooks return, even if the server is still draining.
+            shutdownComplete.await()
+        }, "kodex-cloud-shutdown")
         Runtime.getRuntime().addShutdownHook(hook)
 
         try {
@@ -405,6 +418,8 @@ internal class ServeCommand : PostgresCliCommand(name = "serve") {
                                     sharedRedis = sharedRedis,
                                 )
                                 withBackendServicesWithPersistence(
+                                    createClient = createClient,
+                                    checkAdmission = { check(!shutdownSignal.isCompleted) { "Backend is stopping." } },
                                     turnStore = turnStore,
                                     mcpRuntime = environmentBridge.cloudMcpRuntime(tokenStore),
                                     credentialRepository = PostgresOpenAiCredentialRepository(database),
@@ -436,12 +451,12 @@ internal class ServeCommand : PostgresCliCommand(name = "serve") {
                                         agentCliRegistry = agentCliRegistry,
                                         turnStore = turnStore,
                                         turnWakeupSource = turnWakeups.asTurnWakeupSource(),
+                                        drainSessionsOnShutdown = services::shutdownSessions,
                                     ) { handle ->
                                         cliLogger.info {
                                             "kodex-cloud-backend listening on ${if (handle.isTls) "https" else "http"}://$host:${handle.boundPort}"
                                         }
                                         shutdownSignal.await()
-                                        services.shutdownSessions()
                                     }
                                 }
                             }
@@ -450,6 +465,7 @@ internal class ServeCommand : PostgresCliCommand(name = "serve") {
                 }
             }
         } finally {
+            shutdownComplete.countDown()
             runCatching { Runtime.getRuntime().removeShutdownHook(hook) }
         }
     }

@@ -104,9 +104,8 @@ public suspend fun inspectPostgresAgentSnapshot(
                 .lastOrNull()
                 ?.commit
                 ?.commitType
-            lastType == null ||
-                lastType == AgentCommitType.AssistantMessageFinal ||
-                lastType == AgentCommitType.AssistantMessageCommentary
+            // Commentary is committed mid-stream; it is not proof that the model finished.
+            lastType == null || lastType == AgentCommitType.AssistantMessageFinal
         }
     }
     return TurnAgentSnapshot(
@@ -120,20 +119,15 @@ public suspend fun inspectPostgresAgentSnapshot(
 
 internal suspend fun handleCloudTurnWakeup(
     agentId: AgentId,
-    database: PostgresDatabase,
     turnStore: TurnStore,
     sessionRepository: KodexSessionRepository,
-    dispatcher: CoroutineDispatcher = database.ioDispatcher,
 ) {
     val record = sessionRepository.getAgentRecord(agentId) ?: return
     if (record.parentAgentId != null && record.completed) return
     if (turnStore.getTurnState(agentId) != null) return
 
-    val snapshot = inspectPostgresAgentSnapshot(database, agentId, dispatcher) ?: return
-    val controls = turnStore.listControls(agentId)
-    if (!snapshot.hasNonAwaitPending && controls.isEmpty() && snapshot.isLegallyParked) {
-        return
-    }
+    // A redelivered wakeup is not itself a command. The Watchdog queues Resume for abandoned work.
+    if (turnStore.listControls(agentId).isEmpty()) return
 
     val session = sessionRepository.openAgent(agentId) ?: return
     if (session.runtime.runningTurn.value != null) return

@@ -352,6 +352,7 @@ public class PostgresKodexSessionRepository internal constructor(
                     },
                     turnStore = turnStore,
                     environmentId = boundEnvironmentId,
+                    recoverInterruptedTurns = true,
                 )
             }
             sessionScope.launch(start = CoroutineStart.UNDISPATCHED) {

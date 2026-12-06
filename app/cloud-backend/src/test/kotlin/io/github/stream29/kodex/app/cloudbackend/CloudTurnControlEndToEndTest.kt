@@ -95,10 +95,7 @@ import kotlin.test.assertTrue
 import kotlin.time.Clock
 import kotlin.time.Duration.Companion.seconds
 
-private const val PG_CONTAINER_505 = "kodex-test-pg-505"
-private const val REDIS_CONTAINER_505 = "kodex-test-redis-505"
-
-private class ManagedTwoPieceStack(
+internal class ManagedTwoPieceStack(
     val pgHost: String,
     val pgPort: Int,
     val pgDb: String,
@@ -124,14 +121,29 @@ private class ManagedTwoPieceStack(
 
     companion object {
         fun start(): ManagedTwoPieceStack {
-            val allContainers = listOf(PG_CONTAINER_505, REDIS_CONTAINER_505)
-            removeContainersQuietly(allContainers)
+            val pgPortFromEnv = System.getenv("KODEX_TEST_CLOUD_PG_PORT")?.toIntOrNull()
+            val redisUriFromEnv = System.getenv("KODEX_TEST_CLOUD_REDIS_URI")
+            if (pgPortFromEnv != null && !redisUriFromEnv.isNullOrBlank()) {
+                return ManagedTwoPieceStack(
+                    pgHost = System.getenv("KODEX_TEST_CLOUD_PG_HOST") ?: "127.0.0.1",
+                    pgPort = pgPortFromEnv,
+                    pgDb = System.getenv("KODEX_TEST_CLOUD_PG_DB") ?: "kodex_test",
+                    pgUser = System.getenv("KODEX_TEST_CLOUD_PG_USER") ?: "postgres",
+                    pgPassword = System.getenv("KODEX_TEST_CLOUD_PG_PASSWORD") ?: "postgres",
+                    redisUri = redisUriFromEnv,
+                    managedContainers = emptyList(),
+                )
+            }
+            val suffix = UUID.randomUUID().toString().take(8)
+            val pgContainer = "kodex-test-pg-turn-$suffix"
+            val redisContainer = "kodex-test-redis-turn-$suffix"
+            val allContainers = listOf(pgContainer, redisContainer)
 
             try {
                 // 1. PostgreSQL 17
                 val pgRun = execCommand(
                     "docker", "run", "-d",
-                    "--name", PG_CONTAINER_505,
+                    "--name", pgContainer,
                     "-e", "POSTGRES_USER=postgres",
                     "-e", "POSTGRES_PASSWORD=postgres",
                     "-e", "POSTGRES_DB=kodex_test",
@@ -143,27 +155,27 @@ private class ManagedTwoPieceStack(
                 // 2. Redis 7 with AOF enabled + noeviction
                 val redisRun = execCommand(
                     "docker", "run", "-d",
-                    "--name", REDIS_CONTAINER_505,
+                    "--name", redisContainer,
                     "-p", "127.0.0.1:0:6379",
                     "redis:7-alpine",
                     "redis-server", "--appendonly", "yes", "--maxmemory-policy", "noeviction",
                 )
                 check(redisRun.exitCode == 0) { "Failed to start Redis 7 container: ${redisRun.output}" }
 
-                val pgPort = mappedHostPort(PG_CONTAINER_505, "5432/tcp")
-                val redisPort = mappedHostPort(REDIS_CONTAINER_505, "6379/tcp")
+                val pgPort = mappedHostPort(pgContainer, "5432/tcp")
+                val redisPort = mappedHostPort(redisContainer, "6379/tcp")
 
                 waitUntilReady("PostgreSQL 17", maxAttempts = 60, sleepMs = 250L) {
                     val res = execCommand(
-                        "docker", "exec", PG_CONTAINER_505,
+                        "docker", "exec", pgContainer,
                         "psql", "-h", "127.0.0.1", "-U", "postgres", "-d", "kodex_test", "-c", "SELECT 1",
                     )
                     res.exitCode == 0
                 }
                 waitUntilReady("Redis 7 (AOF)", maxAttempts = 60, sleepMs = 150L) {
-                    val ping = execCommand("docker", "exec", REDIS_CONTAINER_505, "redis-cli", "ping")
+                    val ping = execCommand("docker", "exec", redisContainer, "redis-cli", "ping")
                     if (ping.exitCode != 0 || ping.output.trim() != "PONG") return@waitUntilReady false
-                    val aof = execCommand("docker", "exec", REDIS_CONTAINER_505, "redis-cli", "config", "get", "appendonly")
+                    val aof = execCommand("docker", "exec", redisContainer, "redis-cli", "config", "get", "appendonly")
                     aof.exitCode == 0 && aof.output.lines().any { it.trim().equals("yes", ignoreCase = true) }
                 }
 
@@ -203,7 +215,7 @@ private class ManagedTwoPieceStack(
 
         private fun removeContainersQuietly(names: List<String>) {
             for (name in names) {
-                runCatching { execCommand("docker", "rm", "-f", name) }
+                runCatching { execCommand("docker", "rm", "-f", "-v", name) }
             }
         }
 

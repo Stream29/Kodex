@@ -142,7 +142,7 @@ internal val LUA_FINISH_TURN = RedisLuaScript(
     """
     local turnKey, controlsKey, watchdogKey, wakeupStreamKey = KEYS[1], KEYS[2], KEYS[3], KEYS[4]
     local member, turnId, turnPubChannel, activeLeasesChannel = ARGV[1], ARGV[2], ARGV[3], ARGV[4]
-    local force, rearmDeadlineMs, maxStreamLen = ARGV[5], tonumber(ARGV[6]), tonumber(ARGV[7])
+    local mode, rearmDeadlineMs, maxStreamLen = ARGV[5], tonumber(ARGV[6]), tonumber(ARGV[7])
 
     local curTurnId = redis.call('HGET', turnKey, 'turn_id')
     if not curTurnId or curTurnId ~= turnId then return 'INVALID_TURN' end
@@ -152,16 +152,16 @@ internal val LUA_FINISH_TURN = RedisLuaScript(
     local isCancelling = (curCancelling == '1') or (legacyKind and string.sub(legacyKind, -11) == '.Cancelling')
     local pendingCount = redis.call('LLEN', controlsKey)
 
-    if force ~= '1' then
-      if isCancelling then return 'CANCELLING' end
-      if pendingCount > 0 then return 'HAS_CONTROLS' end
-    end
+    if mode ~= 'force' and isCancelling then return 'CANCELLING' end
+    if mode == 'idle' and pendingCount > 0 then return 'HAS_CONTROLS' end
 
     local prevStreamKey = redis.call('HGET', turnKey, 'stream_key')
     if prevStreamKey and prevStreamKey ~= '' then redis.call('DEL', prevStreamKey) end
     redis.call('DEL', turnKey)
 
-    if pendingCount > 0 then
+    if mode == 'recover' then
+      redis.call('ZADD', watchdogKey, rearmDeadlineMs, member)
+    elseif pendingCount > 0 then
       redis.call('ZADD', watchdogKey, rearmDeadlineMs, member)
       if wakeupStreamKey ~= '' then
         redis.call('XADD', wakeupStreamKey, 'MAXLEN', '~', maxStreamLen, '*', 'agent_id', member)
@@ -298,12 +298,21 @@ internal val LUA_CLAIM_EXPIRED_WATCHDOG = RedisLuaScript(
     local watchdogKey = KEYS[1]
     local nowMs, claimUntilMs, limit, keyPrefix, activeLeasesChannel = tonumber(ARGV[1]), tonumber(ARGV[2]), tonumber(ARGV[3]), ARGV[4], ARGV[5]
     local expired = redis.call('ZRANGEBYSCORE', watchdogKey, '-inf', nowMs, 'LIMIT', 0, limit)
+    local claimed = {}
     local evictedAny = false
     for _, member in ipairs(expired) do
-      redis.call('ZADD', watchdogKey, claimUntilMs, member)
       local base = keyPrefix .. ':{' .. member .. '}'
       local turnKey = base .. ':turn'
       local pubChannel = base .. ':turn_events'
+      local cancelling = redis.call('HGET', turnKey, 'cancelling')
+      local legacyKind = redis.call('HGET', turnKey, 'state_kind')
+      local isCancelling = (cancelling == '1') or (legacyKind and string.sub(legacyKind, -11) == '.Cancelling')
+      if isCancelling and redis.call('LLEN', base .. ':controls') == 0 then
+        redis.call('ZREM', watchdogKey, member)
+      else
+        redis.call('ZADD', watchdogKey, claimUntilMs, member)
+        table.insert(claimed, member)
+      end
       local prevStreamKey = redis.call('HGET', turnKey, 'stream_key')
       if prevStreamKey and prevStreamKey ~= '' then redis.call('DEL', prevStreamKey) end
       if redis.call('DEL', turnKey) == 1 then
@@ -314,7 +323,7 @@ internal val LUA_CLAIM_EXPIRED_WATCHDOG = RedisLuaScript(
     if evictedAny then
       redis.call('PUBLISH', activeLeasesChannel, 'changed')
     end
-    return expired
+    return claimed
     """.trimIndent(),
 )
 

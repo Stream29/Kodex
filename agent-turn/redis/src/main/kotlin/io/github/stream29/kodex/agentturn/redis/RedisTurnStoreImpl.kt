@@ -267,9 +267,14 @@ internal class RedisTurnStoreImpl(
         ) == 1L
     }
 
-    override suspend fun finishTurn(agentId: AgentId, turnId: String, force: Boolean) {
+    override suspend fun finishTurn(agentId: AgentId, turnId: String, force: Boolean) =
+        releaseTurn(agentId, turnId, if (force) "force" else "idle", nowMs() + claimTtlMs)
+
+    override suspend fun releaseTurnForRecovery(agentId: AgentId, turnId: String) =
+        releaseTurn(agentId, turnId, "recover", nowMs())
+
+    private suspend fun releaseTurn(agentId: AgentId, turnId: String, mode: String, deadlineMs: Long) {
         checkNotClosed()
-        val rearmDeadlineMs = nowMs() + claimTtlMs
         val result = evalValue(
             LUA_FINISH_TURN,
             arrayOf(
@@ -283,8 +288,8 @@ internal class RedisTurnStoreImpl(
                 turnId,
                 keys.turnPubSubChannel(agentId),
                 keys.activeLeasesPubSubChannel(),
-                if (force) "1" else "0",
-                rearmDeadlineMs.toString(),
+                mode,
+                deadlineMs.toString(),
                 RedisTurnWakeups.DEFAULT_MAX_STREAM_LENGTH.toString(),
             ),
         )

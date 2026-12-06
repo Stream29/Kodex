@@ -83,6 +83,9 @@ internal interface ResumableAgentLayer : KodexAgentState {
 
 /**
  * Builds the Agent runtime with tools supplied by the execution environment bridge.
+ *
+ * With [recoverInterruptedTurns], cancellation hands the lease back to the Watchdog unless
+ * an explicit Stop was recorded in the TurnStore. Local runtimes keep their cancellation behavior.
  */
 @OptIn(kotlin.uuid.ExperimentalUuidApi::class)
 public fun KodexAgentState.buildMasterAgentRuntime(
@@ -91,6 +94,7 @@ public fun KodexAgentState.buildMasterAgentRuntime(
     turnStore: TurnStore = this.turnStore,
     environmentId: String,
     acpAwaitRegistrar: AcpAwaitRegistrar? = coroutineContext[AcpAwaitRegistrarContext]?.registrar,
+    recoverInterruptedTurns: Boolean = false,
 ): AgentRuntime {
     val sessionLogger = RuntimeLogger.session(storage.agentId?.value)
     return try {
@@ -130,6 +134,7 @@ public fun KodexAgentState.buildMasterAgentRuntime(
                 admitTurn = admitTurn,
                 turnStore = turnStore,
                 acpAwaitRegistrar = acpAwaitRegistrar,
+                recoverInterruptedTurns = recoverInterruptedTurns,
             )
         } catch (failure: Throwable) {
             logger.error(failure) { "Agent runtime failed to open." }
@@ -168,6 +173,7 @@ private class AgentRuntimeImpl(
     private val admitTurn: suspend (() -> Unit) -> Unit,
     override val turnStore: TurnStore,
     private val acpAwaitRegistrar: AcpAwaitRegistrar?,
+    private val recoverInterruptedTurns: Boolean,
 ) : AgentRuntime, KodexAgentState by delegate {
     private val turnAgentId: AgentId = delegate.agentId ?: AgentId(0)
     private val runningTurnSlot: MutableStateFlow<Job?> = MutableStateFlow(null)
@@ -240,7 +246,8 @@ private class AgentRuntimeImpl(
         onFailureReported: (() -> Unit)? = null,
     ) {
         var completedNormally = false
-        withRunningTurn { lease ->
+        var started = false
+        withRunningTurn(onStopped = { if (started) delegate.clearPending() }) { lease ->
             val before = delegate.latestIndex.value
             val acceptedStart = isAcceptedResumeStart(before)
             if (onAccepted != null) {
@@ -248,7 +255,7 @@ private class AgentRuntimeImpl(
                 currentCoroutineContext().ensureActive()
                 onAccepted()
             }
-            var started = wake == null
+            started = wake == null
             try {
                 // Self-heal any non-PendingAwait ordinary PendingToolCall left orphaned by a prior crash
                 // without replaying side effects, preserving PendingAwait untouched.
@@ -307,12 +314,6 @@ private class AgentRuntimeImpl(
                 logger.info { "Agent turn completed." }
                 completedNormally = true
             } catch (cancellation: CancellationException) {
-                val cleanupFailure = if (started) withContext(NonCancellable) {
-                    runCatching { delegate.clearPending() }.exceptionOrNull()
-                } else null
-                if (cleanupFailure != null && cleanupFailure !== cancellation) {
-                    cancellation.addSuppressed(cleanupFailure)
-                }
                 logger.info { "Agent turn cancelled." }
                 throw cancellation
             } catch (failure: Throwable) {
@@ -598,11 +599,13 @@ private class AgentRuntimeImpl(
     }
 
     private suspend fun <T> withRunningTurn(
+        onStopped: suspend () -> Unit = {},
         block: suspend (ActiveTurnLease) -> T,
     ): T {
         val turn = currentCoroutineContext().job
         var turnId: String? = null
         var releasedTurnStore = false
+        var cancellation: CancellationException? = null
         var heartbeatJob: Job? = null
         var cancelWatcherJob: Job? = null
         var controlMirrorJob: Job? = null
@@ -686,6 +689,9 @@ private class AgentRuntimeImpl(
                 }
             }
             return block(lease)
+        } catch (cancelled: CancellationException) {
+            cancellation = cancelled
+            throw cancelled
         } finally {
             withContext(NonCancellable) {
                 heartbeatJob?.cancel()
@@ -696,11 +702,34 @@ private class AgentRuntimeImpl(
                 controlMirrorJob?.join()
                 val id = turnId
                 if (id != null && !releasedTurnStore) {
-                    runCatching { turnStore.finishTurn(turnAgentId, id, force = true) }
+                    try {
+                        finishInterruptedTurn(id, cancellation != null, onStopped)
+                    } catch (_: TurnInvalidException) {
+                        // The lease expired or was deleted. Do not mutate history under another owner.
+                    } catch (failure: Throwable) {
+                        cancellation?.takeIf { it !== failure }?.addSuppressed(failure)
+                        logger.warn(failure) { "Failed to release Agent turn $id." }
+                    }
                 }
             }
             if (turnId != null) acquiredLease.compareAndSet(turn to turnId, null)
             runningTurnSlot.compareAndSet(turn, null)
+        }
+    }
+
+    private suspend fun finishInterruptedTurn(id: String, cancelled: Boolean, onStopped: suspend () -> Unit) {
+        if (cancelled && recoverInterruptedTurns) {
+            try {
+                turnStore.releaseTurnForRecovery(turnAgentId, id)
+                return
+            } catch (_: TurnCancellingException) {
+                // Stop won the race with teardown. Retire the turn instead of scheduling recovery.
+            }
+        }
+        try {
+            if (cancelled) onStopped()
+        } finally {
+            turnStore.finishTurn(turnAgentId, id, force = true)
         }
     }
 

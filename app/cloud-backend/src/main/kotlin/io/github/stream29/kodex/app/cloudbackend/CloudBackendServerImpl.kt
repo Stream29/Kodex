@@ -67,7 +67,8 @@ private val serverLogger = KotlinLogging.logger {}
  * health/readiness probes, role-scoped device-token / cookie authentication, HTTP/SSE
  * business routes (`/api/...`), retired `/rpc/v1` stub, Environment Agent execution control
  * WebSocket (`/agent/v1/connect`), and Cloud OAuth callback endpoints, and stops it cleanly
- * when [block] completes.
+ * when [block] completes. An owning caller can use [drainSessionsOnShutdown] to cancel
+ * session-owned work after Turn workers stop, while environment connections are still available.
  */
 public suspend fun <R> withCloudBackendServer(
     config: CloudBackendServerConfig,
@@ -85,6 +86,7 @@ public suspend fun <R> withCloudBackendServer(
     enableTurnWakeupWorker: Boolean = true,
     enableTurnWatchdog: Boolean = true,
     sharedRedis: SharedRedisClient? = null,
+    drainSessionsOnShutdown: suspend () -> Unit = {},
     block: suspend CoroutineScope.(CloudBackendHandle) -> R,
 ): R = coroutineScope {
     val trustedProxies = validateTransportConfig(config)
@@ -393,13 +395,14 @@ public suspend fun <R> withCloudBackendServer(
         try {
             withContext(NonCancellable) {
                 businessSubscriptions.stop()
-                effectiveRegistry.setRevocationListener(null)
-                effectiveRegistry.revokeAll()
                 try {
                     try {
                         backgroundScope.cancelAndJoin()
                         turnWorkerScope?.cancelAndJoin()
+                        drainSessionsOnShutdown()
                     } finally {
+                        effectiveRegistry.setRevocationListener(null)
+                        effectiveRegistry.revokeAll()
                         runCatching { notificationHookDispatcher.closeAndJoin() }
                         environmentBridge?.attachTerminalStore(null)
                         activeHub.attachTerminalStore(null)
@@ -450,7 +453,6 @@ private fun startCloudTurnWorkers(
         ) { agentId ->
             handleCloudTurnWakeup(
                 agentId = agentId,
-                database = database,
                 turnStore = turnStore,
                 sessionRepository = services.sessionRepository,
             )

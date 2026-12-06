@@ -64,6 +64,13 @@ val inMemoryTurnStoreTest by testSuite(
         }
     }
 
+    test("recovery handoff is immediately claimable and respects explicit Stop") {
+        val clock = FakeClock()
+        InMemoryTurnStore(nowMs = clock::now).use { store ->
+            TurnStoreContractTests.testReleaseTurnForRecovery(store) { clock.advance(it) }
+        }
+    }
+
     test("ackControlHead, removeControlMatching, removeControlsBatch, lossless 64-bit pruneControls, clearControls") {
         val store = InMemoryTurnStore()
         try {

@@ -219,6 +219,14 @@ val redisTurnStoreIntegrationTest by testSuite(
         }
     }
 
+    test("recovery handoff is immediately claimable and respects explicit Stop") {
+        val redis = redisFixture()
+        val now = AtomicLong(1_000_000L)
+        RedisTurnStore(RedisTurnStoreConfig(uri = redis.uri, keyPrefix = uniquePrefix()), nowMs = now::get).use { store ->
+            TurnStoreContractTests.testReleaseTurnForRecovery(store) { now.addAndGet(it) }
+        }
+    }
+
     test("ackControlHead, removeControlMatching, removeControlsBatch, lossless 64-bit pruneControls, clearControls") {
         val redis = redisFixture()
         val store = RedisTurnStore(RedisTurnStoreConfig(uri = redis.uri, keyPrefix = uniquePrefix()))

@@ -23,7 +23,7 @@ import kotlin.time.Duration.Companion.seconds
 /** Real control transport with a virtual execution environment; no host directory or shell. */
 internal suspend fun <R> withTrackOneCloudTestDaemon(
     backendUrl: String,
-    handle: CloudBackendHandle,
+    handle: CloudBackendHandle?,
     daemonId: EnvironmentId,
     token: String,
     acceptsDirectory: (String) -> Boolean = { it.startsWith("/") },
@@ -61,7 +61,7 @@ internal suspend fun <R> withTrackOneCloudTestDaemon(
             environmentId = daemonId,
             token = token,
             displayName = "Cloud test daemon ${daemonId.value}",
-            expectedBackendInstanceId = handle.backendInstanceId,
+            expectedBackendInstanceId = handle?.backendInstanceId,
             allowInsecureLoopback = backendUrl.startsWith("http://"),
         ),
         executor = executor,
@@ -72,7 +72,7 @@ internal suspend fun <R> withTrackOneCloudTestDaemon(
         withTimeout(15.seconds) {
             val state = daemon.state.first { it is ClientAgentSessionState.Connected || it is ClientAgentSessionState.Rejected }
             check(state is ClientAgentSessionState.Connected) { "Fixture daemon $daemonId could not connect: $state" }
-            handle.environmentHub.environments.first { descriptors ->
+            handle?.environmentHub?.environments?.first { descriptors ->
                 descriptors.any { it.environmentId == daemonId && it.status == EnvironmentStatus.Online }
             }
         }

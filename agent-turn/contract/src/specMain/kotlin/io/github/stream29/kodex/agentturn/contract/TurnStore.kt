@@ -123,6 +123,15 @@ public interface TurnStore : AutoCloseable {
         force: Boolean = false,
     )
 
+    /**
+     * Releases [turnId] and makes its Watchdog entry immediately claimable, even without controls.
+     * The Watchdog decides from durable state whether to resume; this operation queues no command.
+     *
+     * @throws TurnInvalidException if [turnId] does not own the active Turn.
+     * @throws TurnCancellingException if an explicit Stop already marked the lease as cancelling.
+     */
+    public suspend fun releaseTurnForRecovery(agentId: AgentId, turnId: String)
+
     /** Returns the head (oldest) control command without removing it, or `null` if empty. */
     public suspend fun peekControl(agentId: AgentId): TurnControlEnvelope?
 
@@ -194,7 +203,8 @@ public interface TurnStore : AutoCloseable {
 
     /**
      * Atomically claims up to [limit] expired Watchdog entries, extends their score to `now + claimTtl`,
-     * evicts their dead Turn keys, and publishes idle & active-lease updates.
+     * evicts their dead Turn keys, and publishes idle & active-lease updates. Expired cancelling
+     * leases with no queued controls are removed without a recovery claim.
      */
     public suspend fun claimExpiredWatchdog(limit: Int = 64): List<WatchdogEntry>
 

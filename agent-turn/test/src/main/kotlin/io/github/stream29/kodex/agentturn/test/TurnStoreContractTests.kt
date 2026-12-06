@@ -194,6 +194,45 @@ public object TurnStoreContractTests {
         assertTrueCheck(claimed.any { it.agentId == agent }, "re-armed agent claimed by watchdog")
     }
 
+    public suspend fun testReleaseTurnForRecovery(store: TurnStore, advanceMs: suspend (Long) -> Unit) {
+        val interrupted = AgentId(113)
+        val stopped = AgentId(114)
+        val stoppedWithControls = AgentId(115)
+        val active = AgentId(116)
+        store.startTurn(interrupted, "interrupted")
+        store.startTurn(stopped, "stopped")
+        store.startTurn(stoppedWithControls, "stopped-with-controls")
+        store.startTurn(active, "replacement")
+
+        assertThrows<TurnInvalidException>("stale release cannot hand back a replacement lease") {
+            store.releaseTurnForRecovery(active, "stale")
+        }
+        store.signalCancel(stopped, "stopped")
+        assertThrows<TurnCancellingException>("stop wins over recovery release") {
+            store.releaseTurnForRecovery(stopped, "stopped")
+        }
+        store.signalCancel(stoppedWithControls, "stopped-with-controls")
+        val next = userSteer("next", "queued next input")
+        store.enqueueControl(stoppedWithControls, next)
+
+        store.releaseTurnForRecovery(interrupted, "interrupted")
+        assertEq(null, store.getTurnState(interrupted), "interrupted lease is released")
+        assertTrueCheck(store.listControls(interrupted).isEmpty(), "handoff queues no command")
+        val immediate = store.claimExpiredWatchdog().single()
+        assertEq(interrupted, immediate.agentId, "handoff can be claimed before original lease expiry")
+        assertTrueCheck(store.removeWatchdogIfClaimed(immediate), "immediate claim is valid")
+        assertEq(TurnLeaseState("replacement", false), store.getTurnState(active), "replacement still owns lease")
+
+        advanceMs(15_000)
+        assertEq(
+            setOf(active, stoppedWithControls),
+            store.claimExpiredWatchdog().map { it.agentId }.toSet(),
+            "an expired Stop is not recovered, but separately queued input is retained",
+        )
+        assertEq(null, store.getTurnState(stopped), "expired Stop lease is evicted")
+        assertEq(listOf(next), store.listControls(stoppedWithControls).map { it.control }, "queued work survives")
+    }
+
     public suspend fun testControlQueueAckRemoveBatchPruneClear(store: TurnStore) {
         val agent = AgentId(108)
         val largeEpochLow = 9_007_199_254_740_992L // 2^53

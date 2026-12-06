@@ -282,7 +282,15 @@ public class InMemoryTurnStore(
         true
     }
 
-    public override suspend fun finishTurn(agentId: AgentId, turnId: String, force: Boolean) {
+    public override suspend fun finishTurn(agentId: AgentId, turnId: String, force: Boolean): Unit =
+        releaseTurn(agentId, turnId, if (force) ReleaseMode.Force else ReleaseMode.Idle)
+
+    public override suspend fun releaseTurnForRecovery(agentId: AgentId, turnId: String): Unit =
+        releaseTurn(agentId, turnId, ReleaseMode.Recover)
+
+    private enum class ReleaseMode { Idle, Force, Recover }
+
+    private suspend fun releaseTurn(agentId: AgentId, turnId: String, mode: ReleaseMode) {
         var shouldWakeup = false
         mutex.withLock {
             checkNotClosed()
@@ -291,18 +299,16 @@ public class InMemoryTurnStore(
             if (active == null || active.turnId != turnId) {
                 throw TurnInvalidException("Turn $turnId is not active for agent ${agentId.value}")
             }
-            if (!force) {
-                if (active.cancelling) {
-                    throw TurnCancellingException("Turn $turnId is cancelling for agent ${agentId.value}")
-                }
-                if (slot.controls.isNotEmpty()) {
-                    throw TurnHasPendingControlsException(
-                        "Pending control commands remain for agent ${agentId.value}",
-                    )
-                }
+            if (mode != ReleaseMode.Force && active.cancelling) {
+                throw TurnCancellingException("Turn $turnId is cancelling for agent ${agentId.value}")
+            }
+            if (mode == ReleaseMode.Idle && slot.controls.isNotEmpty()) {
+                throw TurnHasPendingControlsException("Pending control commands remain for agent ${agentId.value}")
             }
             slot.activeTurn = null
-            if (slot.controls.isNotEmpty()) {
+            if (mode == ReleaseMode.Recover) {
+                watchdog[agentId] = nowMs()
+            } else if (slot.controls.isNotEmpty()) {
                 watchdog[agentId] = nowMs() + claimTtlMs
                 shouldWakeup = true
             } else {
@@ -443,14 +449,19 @@ public class InMemoryTurnStore(
             var anyEvicted = false
             val claimed = ArrayList<WatchdogEntry>(expiredIds.size)
             for (agentId in expiredIds) {
-                watchdog[agentId] = claimUntil
                 val slot = agents[agentId]
-                if (slot?.activeTurn != null) {
+                val active = slot?.activeTurn
+                if (active != null) {
                     slot.activeTurn = null
                     slot.notifyTurnState(null)
                     anyEvicted = true
                 }
-                claimed.add(WatchdogEntry(agentId = agentId, expectedDeadlineMs = claimUntil))
+                if (active?.cancelling == true && slot.controls.isEmpty()) {
+                    watchdog.remove(agentId)
+                } else {
+                    watchdog[agentId] = claimUntil
+                    claimed.add(WatchdogEntry(agentId = agentId, expectedDeadlineMs = claimUntil))
+                }
             }
             if (anyEvicted) {
                 notifyActiveAgentsLocked()
