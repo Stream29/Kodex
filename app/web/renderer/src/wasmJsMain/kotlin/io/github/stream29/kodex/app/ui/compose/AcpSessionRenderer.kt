@@ -26,6 +26,12 @@ import io.github.stream29.kodex.cli.settings.NewLineKey
 
 internal class ComposeAcpSessionState(val history: LazyListState = LazyListState()) {
     val rawAssistantRows = mutableStateMapOf<Int, Boolean>()
+    /**
+     * Last settled content height per commit row. Assistant Markdown fills in after composition, so a
+     * row recomposed on tab return is briefly empty; without a height floor the lazy list would
+     * normalize the retained scroll offset against those empty rows and jump to the latest edge.
+     */
+    val rowHeights = HashMap<Int, Int>()
     val index = LazyListState()
     var indexFollowsLatest by mutableStateOf(true)
 }

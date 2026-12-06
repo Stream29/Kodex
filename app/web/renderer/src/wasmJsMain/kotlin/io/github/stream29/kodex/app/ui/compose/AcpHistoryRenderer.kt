@@ -19,11 +19,14 @@ import androidx.compose.ui.input.key.*
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import io.github.stream29.kodex.acp.contract.AcpSessionStateValue
 import io.github.stream29.kodex.app.acp.*
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlin.time.Duration
@@ -197,9 +200,11 @@ internal fun ComposeAcpHistory(
             items(window.size, key = { requireNotNull(window.peek(it)).commitIndex }) { position ->
                 val item = window[position] ?: return@items
                 val older = if (position + 1 < window.size) window.peek(position + 1) else null
-                Box(Modifier.padding(bottom = 8.dp).semantics { contentDescription = "ACP history entry ${item.commitIndex}" }) {
-                    AcpHistoryRow(item, state, older?.let { (item.createdAt - it.createdAt).coerceAtLeast(Duration.ZERO) },
-                        suppressAssistantHeading = older is AcpHistoryItem.Assistant)
+                AcpRowHeightFloor(item.commitIndex, state) {
+                    Box(Modifier.padding(bottom = 8.dp).semantics { contentDescription = "ACP history entry ${item.commitIndex}" }) {
+                        AcpHistoryRow(item, state, older?.let { (item.createdAt - it.createdAt).coerceAtLeast(Duration.ZERO) },
+                            suppressAssistantHeading = older is AcpHistoryItem.Assistant)
+                    }
                 }
             }
         }
@@ -219,6 +224,32 @@ internal fun ComposeAcpHistory(
         }
     }
 }
+
+/**
+ * Keeps a recomposed row at its last settled height until its asynchronous content (Markdown) has
+ * filled in, or briefly gives up, so retained scroll offsets survive leaving and re-entering the page.
+ */
+@Composable
+private fun AcpRowHeightFloor(commitIndex: Int, state: ComposeAcpSessionState, content: @Composable () -> Unit) {
+    val saved = remember(commitIndex) { state.rowHeights[commitIndex] }
+    var holding by remember(commitIndex) { mutableStateOf(saved != null) }
+    LaunchedEffect(commitIndex, holding) {
+        if (holding) {
+            delay(AcpRowHeightHoldMillis)
+            holding = false
+        }
+    }
+    val floor = if (holding) with(LocalDensity.current) { (saved ?: 0).toDp() } else 0.dp
+    Box(Modifier.heightIn(min = floor)) {
+        Box(Modifier.onSizeChanged { size ->
+            if (holding) {
+                if (size.height >= (saved ?: 0)) holding = false
+            } else state.rowHeights[commitIndex] = size.height
+        }) { content() }
+    }
+}
+
+private const val AcpRowHeightHoldMillis = 600L
 
 private data class AcpMeasuredAnchor(val key: Any, val height: Int)
 
