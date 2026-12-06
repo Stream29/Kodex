@@ -240,7 +240,7 @@ dependencies {
     implementation(libs.ktor.server.websockets)
     implementation(libs.postgresql)
     implementation(libs.hikaricp)
-    runtimeOnly(libs.logback.classic)
+    implementation(libs.logback.classic)
     testImplementation(project(":agent-session-test"))
     testImplementation(project(":agent-turn-in-memory"))
     testImplementation(project(":app-client-agent"))
