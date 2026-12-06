@@ -87,6 +87,27 @@ jump to its target, or use its menu to edit the trigger or description or to
 delete with confirmation. Displayed trigger times use the viewer's local time
 zone. Create new schedules from the CLI.
 
+### Wait for an event
+
+```sh
+kodex event await --json '{"events":[{"type":"acp_session_stopped","acp_session_id":12},{"type":"timeout","duration_ms":300000}]}'
+```
+
+The command waits for any listed condition. Supported targets are a terminal
+(`terminal_id`, the `ref` returned by `kodex terminal spawn`), an ACP turn
+(`acp_session_id`, optionally `expected_turn_id`), a built-in Agent (`agent_id`,
+optionally `expected_cache_nonce`), and a user answer (`agent_id` and `ask_id`).
+An `expected_cache_nonce` requires a newer cache epoch as well as a stopped Agent.
+Already-satisfied conditions return immediately. Use `--stdin` to pass the same
+JSON from a pipe. Without a `timeout` event the wait has no deadline.
+
+Both a triggered event and a timeout exit with code `0`. Inspect `triggered` and
+`timed_out` in the JSON result. If the stream disconnects, the CLI can reconnect
+without resetting the deadline. Terminal commands continue to handle starting,
+inspecting, writing to and stopping processes; use `event await` to wait.
+Built-in Agents should call the model tool `await_event` instead, so they release
+their running turn while parked.
+
 ### Read-only SQL
 
 ```sh

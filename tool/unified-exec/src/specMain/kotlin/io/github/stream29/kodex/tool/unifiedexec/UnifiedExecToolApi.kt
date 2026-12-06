@@ -12,7 +12,7 @@ public object UnifiedExecTools {
     public const val ExecCommandName: String = "exec_command"
 
     public const val ExecCommandDescription: String =
-        "Runs a command in a PTY, returning output or a session ID for ongoing interaction."
+        "Runs a command in a PTY, returning output and terminal_id if the command is still running."
 
     public val execCommandSpec: ResponsesApiTool
         get() = UnifiedExecToolImplementation.execCommandSpec

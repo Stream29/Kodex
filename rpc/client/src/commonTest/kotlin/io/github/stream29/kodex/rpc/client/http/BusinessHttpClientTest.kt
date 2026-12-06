@@ -9,11 +9,14 @@ import io.github.stream29.kodex.rpc.contract.http.BusinessRequests
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusinessRoutes
 import io.github.stream29.kodex.rpc.contract.http.encodeValue
 import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
+import io.github.stream29.kodex.rpc.models.AwaitEventsResult
 import io.github.stream29.kodex.rpc.models.AttemptRef
 import io.github.stream29.kodex.rpc.models.DirectoryQuery
 import io.github.stream29.kodex.rpc.models.DirectoryValidationResult
 import io.github.stream29.kodex.rpc.models.OAuthAttemptState
 import io.github.stream29.kodex.rpc.models.TextKey
+import io.github.stream29.kodex.tool.awaitevent.AwaitEventsRequest
+import io.github.stream29.kodex.tool.awaitevent.CliAwaitEventInput
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.flow.first
@@ -25,6 +28,7 @@ import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlin.time.Instant
 
 class BusinessHttpClientTest {
     private val id = BusinessParameters.Agent(AgentId(37))
@@ -52,6 +56,31 @@ class BusinessHttpClientTest {
         assertEquals(42L, acp.streamCatalogNonce().first())
         assertEquals(listOf("héllo", "!"), acp.followText(output.textKey.value).toList())
         assertEquals(emptyList(), acp.followText(output.textKey.value).toList())
+        assertTrue(script.replies.all { it.closed })
+    }
+
+    @Test fun eventWaitStopsAtOneSnapshotWithoutInternalRetryAndDistinguishesInterruptedStreams() = runTest {
+        val route = GlobalBusinessRoutes.awaitEvents
+        val body = AwaitEventsRequest(listOf(CliAwaitEventInput.Timeout(5000)))
+        val result = AwaitEventsResult(emptyList(), true, Instant.fromEpochSeconds(10))
+        val snapshot = BusinessSse.frame(BusinessSseEvent.Snapshot, route.responseSerializer, result)
+        val script = Script { n, req ->
+            assertEquals("/api/events/await", req.target)
+            when (n) {
+                0 -> reply(req, BusinessSseKeepalive + snapshot.dropLast(1), contentType = BusinessSseContentType, split = 1)
+                1 -> errorReply(req, BusinessErrorCode.ASK_NOT_FOUND)
+                2 -> reply(req, BusinessSseKeepalive + snapshot + "unread content", contentType = BusinessSseContentType, split = 1)
+                else -> error("Should not reconnect internally")
+            }
+        }
+        assertEquals(BusinessCallFailure.Transient, assertFailsWith<BusinessCallException> {
+            script.http.snapshots(route, Unit, body).toList()
+        }.failure)
+        assertEquals(1, script.seen.size)
+        assertEquals(BusinessErrorCode.ASK_NOT_FOUND, assertIs<BusinessCallFailure.Reported>(
+            assertFailsWith<BusinessCallException> { script.http.snapshots(route, Unit, body).toList() }.failure,
+        ).error.code)
+        assertEquals(listOf(result), script.http.snapshots(route, Unit, body).toList())
         assertTrue(script.replies.all { it.closed })
     }
 

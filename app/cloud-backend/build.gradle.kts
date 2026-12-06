@@ -201,6 +201,7 @@ dependencies {
     implementation(project(":rpc-client"))
     implementation(project(":rpc-models"))
     implementation(project(":tool-apply-patch"))
+    implementation(project(":tool-await-event"))
     implementation(project(":tool-core"))
     implementation(project(":tool-plan"))
     implementation(project(":tool-read-media"))

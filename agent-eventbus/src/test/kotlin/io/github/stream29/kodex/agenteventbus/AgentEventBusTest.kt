@@ -17,6 +17,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAwaitEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAwait
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableScheduleEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTerminalExitedEvent
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
 import io.github.stream29.kodex.agentstorage.contract.ext.initialize
 import io.github.stream29.kodex.agentstorage.contract.getAskUsersAt
@@ -32,11 +33,13 @@ import io.github.stream29.kodex.openai.jsoncodec.OpenAiJsonCodec
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventArguments
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventInput
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventTools
+import io.github.stream29.kodex.tool.awaitevent.AwaitEventTrigger
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputAnswer
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputQuestion
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 import io.github.stream29.kodex.tool.unifiedexec.ExecCommandArguments
+import io.github.stream29.kodex.tool.unifiedexec.EnvironmentTerminalRef
 import io.github.stream29.kodex.tool.unifiedexec.UnifiedExecClient
 import io.github.stream29.kodex.tool.unifiedexec.UnifiedExecMinimumYieldTimeMillis
 import io.github.stream29.kodex.tool.unifiedexec.UnifiedExecOutput
@@ -218,7 +221,10 @@ val agentEventBusTest by testSuite(
                                     callId = "await_bad",
                                     arguments = OpenAiJsonCodec.encodeToString(
                                         AwaitEventArguments.serializer(),
-                                        AwaitEventArguments(listOf(AwaitEventInput.TerminalExited(99999)), name = "Wait for missing terminal"),
+                                        AwaitEventArguments(
+                                            listOf(AwaitEventInput.TerminalExited(terminalId = FakeTerminalId)),
+                                            name = "Wait for missing terminal",
+                                        ),
                                     ),
                                 ),
                             ),
@@ -274,16 +280,15 @@ val agentEventBusDaemonTerminalTest by testSuite(
     testConfig = TestConfig.testScope(isEnabled = false, timeout = 30.seconds),
 ) {
     for (alreadyExited in listOf(false, true)) {
-        test("duplicate terminal IDs count as one target; exit already observed=$alreadyExited") {
+        test("opaque terminal-only waits allow duplicates and handle an already observed exit=$alreadyExited") {
             val scope = CoroutineScope(currentCoroutineContext() + SupervisorJob())
             try {
-                var terminalId = -1
                 var requests = 0
                 val client = mockOpenAiClient {
                     createResponse {
                         if (++requests == 1) {
                             val input = AwaitEventArguments(
-                                List(2) { AwaitEventInput.TerminalExited(terminalId) }, name = "Wait for terminal exit",
+                                List(2) { AwaitEventInput.TerminalExited(terminalId = FakeTerminalId) }, name = "Wait for terminal exit",
                             )
                             flowOf(
                                 ResponsesStreamEvent.OutputItemDone(0, ResponseItem.FunctionCall(
@@ -308,74 +313,60 @@ val agentEventBusDaemonTerminalTest by testSuite(
                 val session = repository.open(repository.create())
                 val runtime = session.runtime
                 runtime.modify { it.initialize(KodexAgentSettings(OpenAiModelId("test-model"))) }
-                terminalId = assertNotNull(runtime.unifiedExecToolClient.execCommand(ExecCommandArguments(
+                val exec = runtime.unifiedExecToolClient.execCommand(ExecCommandArguments(
                     command = "fixture wait for input", name = "Wait for fixture input", yieldTimeMillis = UnifiedExecMinimumYieldTimeMillis,
-                )).sessionId)
+                ))
+                assertEquals(FakeTerminalId, exec.terminalId)
+                val process = runtime.unifiedExecToolClient.activeSessions.value.values.single()
                 if (alreadyExited) {
-                    val process = runtime.unifiedExecToolClient.activeSessions.value.getValue(terminalId)
                     process.writeStdin("complete\n", closeInput = true)
                     withTimeout(5.seconds) { process.exitCode.first { it != null } }
                 }
                 runtime.appendUserMessage(listOf(ContentItem.InputText("wait")))
                 runtime.resume()
+                if (!alreadyExited) {
+                    assertIs<KodexAgentStateValue.ToolPending>(runtime.state.value)
+                    assertNull(runtime.runningTurn.value)
+                    process.writeStdin("complete\n", closeInput = true)
+                    withTimeout(5.seconds) {
+                        runtime.state.first { it == KodexAgentStateValue.AssistantMessage }
+                        runtime.runningTurn.first { it == null }
+                    }
+                }
                 assertEquals(KodexAgentStateValue.AssistantMessage, runtime.state.value)
                 assertEquals(2, requests)
                 val result = session.storage.getCommitsIn(0..runtime.latestIndex.value, AgentCommitType.WorkTypes)
                     .map { it.commit }.filterIsInstance<StableAwait>().single().result
-                if (alreadyExited) {
-                    assertIs<StableAwaitEventResult.Output>(result)
-                } else {
-                    assertTrue("Add a timeout event" in assertIs<StableAwaitEventResult.Failure>(result).message)
-                }
+                assertEquals(
+                    listOf(AwaitEventTrigger.TerminalExited(FakeTerminalId, AwaitEventTrigger.TerminalExited.Status.Exited, 0)),
+                    assertIs<StableAwaitEventResult.Output>(result).value.triggered,
+                )
             } finally {
                 scope.cancelAndJoin()
             }
         }
     }
 
-    test("watched background terminal exit automatically wakes parked await_event with StableTerminalExitedEvent") {
+    test("a persisted integer terminal wait still wakes with StableTerminalExitedEvent") {
         val scope = CoroutineScope(currentCoroutineContext() + SupervisorJob())
         try {
-            var watchedSessionId: Int? = null
-            var requestCount = 0
             val client = mockOpenAiClient {
                 createResponse { _ ->
-                    requestCount += 1
-                    if (requestCount == 1) {
-                        flowOf(
-                            ResponsesStreamEvent.OutputItemDone(
-                                outputIndex = 0,
-                                item = ResponseItem.FunctionCall(
-                                    name = AwaitEventTools.Name,
-                                    callId = "await_term",
-                                    arguments = OpenAiJsonCodec.encodeToString(
-                                        AwaitEventArguments.serializer(),
-                                        AwaitEventArguments(listOf(
-                                            AwaitEventInput.TerminalExited(requireNotNull(watchedSessionId)),
-                                            AwaitEventInput.UserMessage,
-                                        ), name = "Wait for the worker or a message"),
-                                    ),
-                                ),
+                    flowOf(
+                        ResponsesStreamEvent.OutputItemDone(
+                            outputIndex = 0,
+                            item = ResponseItem.Message(
+                                role = MessageRole.Assistant,
+                                content = listOf(ContentItem.OutputText("Terminal exited cleanly.")),
                             ),
-                            ResponsesStreamEvent.Completed(Response(id = "resp_1", endTurn = false)),
-                        )
-                    } else {
-                        flowOf(
-                            ResponsesStreamEvent.OutputItemDone(
-                                outputIndex = 0,
-                                item = ResponseItem.Message(
-                                    role = MessageRole.Assistant,
-                                    content = listOf(ContentItem.OutputText("Terminal exited cleanly.")),
-                                ),
-                            ),
-                            ResponsesStreamEvent.Completed(Response(id = "resp_2", endTurn = true)),
-                        )
-                    }
+                        ),
+                        ResponsesStreamEvent.Completed(Response(id = "resp_2", endTurn = true)),
+                    )
                 }
             }
 
             val repository = scope.InMemoryKodexSessionRepository(testKodexAgentDependencies(client, execClient = FakeDaemonTerminalClient()))
-            val bus = AgentEventBus(repository)
+            AgentEventBus(repository)
             val agentId = repository.create()
             val session = repository.open(agentId)
             session.runtime.modify { storage ->
@@ -390,16 +381,19 @@ val agentEventBusDaemonTerminalTest by testSuite(
                 ),
             )
             val termId = assertNotNull(execOut.sessionId)
-            watchedSessionId = termId
-
-            bus.submitUserMessage(agentId, listOf(ContentItem.InputText("Wait for worker.")))
-            withTimeout(5.seconds) {
-                session.runtime.state.first { state ->
-                    state is KodexAgentStateValue.ToolPending &&
-                        state.events.any { it is PendingAwait }
-                }
-                session.runtime.runningTurn.first { it == null }
+            session.runtime.appendUserMessage(listOf(ContentItem.InputText("Wait for worker.")))
+            session.runtime.modify { storage ->
+                storage.commit(UnstableSnapshot(listOf(PendingAwait(
+                    callId = "await_term",
+                    arguments = AwaitEventArguments(
+                        listOf(AwaitEventInput.TerminalExited(termId), AwaitEventInput.UserMessage),
+                        name = "Wait for the worker or a message",
+                    ),
+                ))))
             }
+            session.runtime.resume()
+            assertIs<KodexAgentStateValue.ToolPending>(session.runtime.state.value)
+            assertNull(session.runtime.runningTurn.value)
 
             val proc = assertNotNull(session.runtime.unifiedExecToolClient.activeSessions.value[termId])
             proc.writeStdin("finish\n", closeInput = true)
@@ -423,12 +417,15 @@ val agentEventBusDaemonTerminalTest by testSuite(
     }
 }
 
+private val FakeTerminalId = EnvironmentTerminalRef("AAAAAAAAAAAAAAAAAAAAAQ")
+
 private class FakeDaemonTerminalClient : UnifiedExecClient {
     override val activeSessions = MutableStateFlow<Map<Int, UnifiedExecProcessSession>>(emptyMap())
 
     override suspend fun execCommand(arguments: ExecCommandArguments): UnifiedExecOutput {
         val session = object : UnifiedExecProcessSession {
             override val sessionId = 41
+            override val terminalId = FakeTerminalId
             override val registrationNonce = "daemon-terminal-41"
             override val cwd = Path("/daemon/work")
             override val arguments = arguments
@@ -444,7 +441,10 @@ private class FakeDaemonTerminalClient : UnifiedExecClient {
             override fun close() { exitCode.value = 0 }
         }
         activeSessions.value = mapOf(session.sessionId to session)
-        return UnifiedExecOutput("fake-chunk", 0.0, sessionId = session.sessionId, originalTokenCount = 0, output = "")
+        return UnifiedExecOutput(
+            "fake-chunk", 0.0, sessionId = session.sessionId, originalTokenCount = 0, output = "",
+            terminalId = session.terminalId,
+        )
     }
 
     override fun close() {

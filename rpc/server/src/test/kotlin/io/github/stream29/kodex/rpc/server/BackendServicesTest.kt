@@ -558,6 +558,7 @@ val backendServicesTest by testSuite(compartment = { TestCompartment.RealTime })
                 val descriptions = scheduleCommits.map {
                     assertIs<io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableScheduleEvent>(it.commit)
                 }
+                // The second entry may be delivered before the failed entry is retried.
                 assertEquals(
                     setOf(firstCreated.scheduleId to "retained-on-transient-failure", secondCreated.scheduleId to "second-due-without-duplicate"),
                     descriptions.map { it.scheduleId to it.description }.toSet(),

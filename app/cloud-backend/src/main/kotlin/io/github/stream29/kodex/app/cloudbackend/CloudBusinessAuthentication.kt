@@ -21,15 +21,31 @@ internal const val BusinessCsrfHeader = "X-Kodex-Protocol"
 internal class CloudBusinessAuthentication(
     private val config: CloudBackendServerConfig,
     private val proxies: TrustedProxyAllowlist,
-    private val database: PostgresDatabase,
-    private val tokens: PostgresDeviceTokenStore,
     private val agentCli: AgentCliCredentialRegistry,
+    private val resolvePrincipal: suspend (RoutingCall) -> AuthenticatedPrincipal?,
+    private val isBrowserActive: suspend (String) -> Boolean,
+    private val isTokenActive: suspend (String) -> Boolean,
     private val isLiveHost: suspend (AgentCliHostKey) -> Boolean,
 ) : BusinessAuthenticator {
+    constructor(
+        config: CloudBackendServerConfig,
+        proxies: TrustedProxyAllowlist,
+        database: PostgresDatabase,
+        tokens: PostgresDeviceTokenStore,
+        agentCli: AgentCliCredentialRegistry,
+        isLiveHost: suspend (AgentCliHostKey) -> Boolean,
+    ) : this(
+        config, proxies, agentCli,
+        { it.resolveOptionalSessionPrincipal(database, tokens, agentCli) },
+        { id -> withContext(database.ioDispatcher) { tokens.verifyBrowserSession(id) != null } },
+        { id -> withContext(database.ioDispatcher) { tokens.isTokenActive(id) } },
+        isLiveHost,
+    )
+
     override suspend fun authenticate(call: RoutingCall): CloudBusinessIdentity {
         // This is also the identity reader used by the existing auth facade. It does not fall back
         // when any Authorization header was present, including duplicate/malformed values.
-        val principal = call.resolveOptionalSessionPrincipal(database, tokens, agentCli)
+        val principal = resolvePrincipal(call)
             ?: rejectBusiness(BusinessErrorCode.UNAUTHENTICATED)
         val sessionId = principal.sessionId
         val cli = principal.agentCliCredential
@@ -42,7 +58,7 @@ internal class CloudBusinessAuthentication(
                     BusinessCaller.OperatorCookie,
                     BusinessCredential(
                         BusinessCredentialKey.Browser(sha256Hex(sessionId)), tokenId, principal.expiresAt,
-                    ) { withContext(database.ioDispatcher) { tokens.verifyBrowserSession(sessionId) != null } },
+                    ) { isBrowserActive(sessionId) },
                 )
             }
             cli != null -> {
@@ -71,7 +87,7 @@ internal class CloudBusinessAuthentication(
             principal.role == TokenRole.FrontendClient && tokenId != null -> CloudBusinessIdentity(
                 BusinessCaller.OperatorBearer,
                 BusinessCredential(BusinessCredentialKey.Device(tokenId), tokenId, principal.expiresAt) {
-                    withContext(database.ioDispatcher) { tokens.isTokenActive(tokenId) }
+                    isTokenActive(tokenId)
                 },
             )
             principal.role == TokenRole.EnvironmentAgent -> CloudBusinessIdentity(BusinessCaller.EnvironmentAgent)

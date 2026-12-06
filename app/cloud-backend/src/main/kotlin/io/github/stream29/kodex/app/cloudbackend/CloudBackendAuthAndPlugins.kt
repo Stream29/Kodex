@@ -250,18 +250,11 @@ internal fun Application.installCloudCallObservabilityAndCompression() {
     }
 }
 
-internal fun Application.installCloudSecurityAndAuthPlugins(
+internal fun Application.installCloudSessionCredentials(
     config: CloudBackendServerConfig,
-    trustedProxies: TrustedProxyAllowlist,
-    database: PostgresDatabase,
-    tokenStore: PostgresDeviceTokenStore,
-    agentCliRegistry: AgentCliCredentialRegistry,
-    acpCliRegistry: AcpCliCredentialRegistry? = null,
+    acpCliRegistry: AcpCliCredentialRegistry?,
 ) {
     acpCliRegistry?.let { attributes.put(AcpCliRegistryKey, it) }
-    install(DefaultHeaders) {
-        header("X-Content-Type-Options", "nosniff")
-    }
     install(Sessions) {
         cookie<CloudSessionCookie>(CloudSessionCookieName) {
             serializer = object : SessionSerializer<CloudSessionCookie> {
@@ -276,6 +269,20 @@ internal fun Application.installCloudSecurityAndAuthPlugins(
             cookie.extensions["SameSite"] = "Strict"
         }
     }
+}
+
+internal fun Application.installCloudSecurityAndAuthPlugins(
+    config: CloudBackendServerConfig,
+    trustedProxies: TrustedProxyAllowlist,
+    database: PostgresDatabase,
+    tokenStore: PostgresDeviceTokenStore,
+    agentCliRegistry: AgentCliCredentialRegistry,
+    acpCliRegistry: AcpCliCredentialRegistry? = null,
+) {
+    install(DefaultHeaders) {
+        header("X-Content-Type-Options", "nosniff")
+    }
+    installCloudSessionCredentials(config, acpCliRegistry)
     install(Authentication) {
         bearer(AgentBearerAuth) {
             authHeader { call -> call.singleAuthHeaderOrNull() }
@@ -487,6 +494,16 @@ internal suspend fun ApplicationCall.resolveOptionalSessionPrincipal(
     database: PostgresDatabase,
     tokenStore: PostgresDeviceTokenStore,
     agentCliRegistry: AgentCliCredentialRegistry,
+): AuthenticatedPrincipal? = resolveOptionalSessionPrincipal(
+    agentCliRegistry,
+    verifyDevice = { token -> withContext(database.ioDispatcher) { tokenStore.verifyDeviceToken(token) } },
+    verifyBrowser = { id -> withContext(database.ioDispatcher) { tokenStore.verifyBrowserSession(id) } },
+)
+
+internal suspend fun ApplicationCall.resolveOptionalSessionPrincipal(
+    agentCliRegistry: AgentCliCredentialRegistry,
+    verifyDevice: suspend (String) -> DeviceTokenRecord?,
+    verifyBrowser: suspend (String) -> VerifiedBrowserSession?,
 ): AuthenticatedPrincipal? {
     val bearer = (singleAuthHeaderOrNull() as? HttpAuthHeader.Single)
         ?.takeIf { it.authScheme.equals("Bearer", ignoreCase = true) }
@@ -518,7 +535,7 @@ internal suspend fun ApplicationCall.resolveOptionalSessionPrincipal(
                 expiresAt = activeCli.expiresAt,
             )
         }
-        val record = withContext(database.ioDispatcher) { tokenStore.verifyDeviceToken(bearer) }
+        val record = verifyDevice(bearer)
         return record?.let {
             AuthenticatedPrincipal(
                 tokenId = it.tokenId,
@@ -534,7 +551,7 @@ internal suspend fun ApplicationCall.resolveOptionalSessionPrincipal(
     if (request.headers[HttpHeaders.Authorization] != null) return null
     val sessionCookie = sessions.get<CloudSessionCookie>()?.sessionId?.trim()
     if (!sessionCookie.isNullOrEmpty()) {
-        val record = withContext(database.ioDispatcher) { tokenStore.verifyBrowserSession(sessionCookie) }
+        val record = verifyBrowser(sessionCookie)
         return record?.let {
             AuthenticatedPrincipal(
                 tokenId = it.token?.tokenId,

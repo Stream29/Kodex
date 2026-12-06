@@ -8,7 +8,6 @@ import com.github.ajalt.clikt.core.UsageError
 import com.github.ajalt.clikt.parameters.arguments.argument
 import com.github.ajalt.clikt.parameters.arguments.check
 import com.github.ajalt.clikt.parameters.arguments.convert
-import com.github.ajalt.clikt.parameters.arguments.multiple
 import com.github.ajalt.clikt.parameters.arguments.optional
 import com.github.ajalt.clikt.parameters.groups.MutuallyExclusiveOptions
 import com.github.ajalt.clikt.parameters.groups.default
@@ -32,11 +31,13 @@ import com.github.ajalt.clikt.parameters.types.ulong
 import io.github.stream29.kodex.acp.contract.AcpProvider
 import io.github.stream29.kodex.acp.contract.AcpReadView
 import io.github.stream29.kodex.acp.contract.AcpSessionId
+import io.github.stream29.kodex.backend.http.BusinessJson
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.mcp.contract.McpCatalogTool
 import io.github.stream29.kodex.openai.SearchCommands
 import io.github.stream29.kodex.openai.SearchQuery
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef
+import io.github.stream29.kodex.tool.awaitevent.AwaitEventsRequest
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import kotlin.time.Instant
 import kotlinx.schema.json.ObjectPropertyDefinition
@@ -71,9 +72,15 @@ public sealed interface CliScheduleTrigger {
 private fun <T : Any> ParameterHolder.jsonPayloadOptions(
     serializer: KSerializer<T>,
     jsonHelp: String,
+): MutuallyExclusiveOptions<CliPayloadInput<T>, CliPayloadInput<T>?> =
+    jsonPayloadOptions(jsonHelp) { CliToolJson.decodeFromString(serializer, it) }
+
+private fun <T : Any> ParameterHolder.jsonPayloadOptions(
+    jsonHelp: String,
+    decode: (String) -> T,
 ): MutuallyExclusiveOptions<CliPayloadInput<T>, CliPayloadInput<T>?> = mutuallyExclusiveOptions(
     option("--json", metavar = "JSON", help = jsonHelp)
-        .convert { CliPayloadInput.Inline(CliToolJson.decodeFromString(serializer, it)) },
+        .convert { CliPayloadInput.Inline(decode(it)) },
     option(help = "Read JSON payload from standard input.")
         .switch("--stdin" to CliPayloadInput.Stdin),
 ).single()
@@ -86,13 +93,12 @@ private fun KodexToolLeafCommand.terminalRefArgument(help: String = "Opaque envi
 
 public class TerminalCommand : KodexGroupCommand(
     "terminal",
-    "Spawn, inspect, follow, await, write to, or terminate environment shell sessions.",
+    "Spawn, inspect, follow, write to, or terminate environment shell sessions.",
     TerminalSpawnCommand(),
     TerminalListCommand(),
     TerminalDetailsCommand(),
     TerminalReadCommand(),
     TerminalWriteCommand(),
-    TerminalAwaitCommand(),
     TerminalKillCommand(),
     isToolGroup = true,
 )
@@ -153,19 +159,47 @@ public class TerminalWriteCommand : KodexToolLeafCommand(
     }
 }
 
-public class TerminalAwaitCommand : KodexToolLeafCommand(
-    "await",
-    "Wait via SSE until one or more environment terminals exit or disconnect.",
-) {
-    public val refs: List<EnvironmentTerminalRef> by terminalRefArgument("One or more opaque environment terminal references.").multiple(required = true)
-    public val timeoutMs: Long by option("--timeout-ms", metavar = "MS", help = "Maximum milliseconds to wait before returning timed_out state (default 300000).").long().default(300_000L).check("timeout-ms must be between 0 and 900000.") { it in 0L..900_000L }
-}
-
 public class TerminalKillCommand : KodexToolLeafCommand(
     "kill",
     "Request termination of a background environment terminal.",
 ) {
     public val ref: EnvironmentTerminalRef by terminalRefArgument()
+}
+
+public class EventCommand : KodexGroupCommand(
+    "event",
+    "Wait for events across terminals, ACP sessions, Agents, and user questions.",
+    EventAwaitCommand(),
+    isToolGroup = true,
+)
+
+internal fun decodeCliAwaitEvents(input: String): AwaitEventsRequest =
+    BusinessJson.decode(AwaitEventsRequest.serializer(), input)
+
+public class EventAwaitCommand : KodexToolLeafCommand(
+    "await",
+    "Wait until any listed event is satisfied or the optional timeout expires.",
+) {
+    public val arguments: CliPayloadInput<AwaitEventsRequest> by jsonPayloadOptions(
+        "JSON object with a nonempty events array. See examples below.",
+        ::decodeCliAwaitEvents,
+    ).required()
+
+    override fun helpEpilog(context: Context): String = """
+        Each event has a type and the following fields:
+          terminal_exited: terminal_id (opaque 128-bit base64url string)
+          acp_session_stopped: acp_session_id, optional expected_turn_id
+          agent_stopped: agent_id, optional expected_cache_nonce (require an advanced cache epoch)
+          ask_user_answered: agent_id, ask_id
+          timeout: duration_ms (positive JSON integer); the shortest timeout wins
+        IDs other than terminal_id and expected_turn_id are JSON integers. Unknown fields are rejected.
+        Omit timeout to wait without a deadline. The command prints one JSON result, including on timeout.
+
+        Example:
+          kodex event await --json '{"events":[{"type":"terminal_exited","terminal_id":"AAAAAAAAAAAAAAAAAAAAAA"},{"type":"timeout","duration_ms":300000}]}'
+        To read the same JSON from a file:
+          kodex event await --stdin < events.json
+    """.trimIndent()
 }
 
 private fun ParameterHolder.acpSessionOption(

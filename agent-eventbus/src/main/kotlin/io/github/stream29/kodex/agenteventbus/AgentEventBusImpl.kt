@@ -201,7 +201,7 @@ private class RepositoryAgentEventBus(
             } else {
                 val watched = buildMap {
                     for (pending in snapshot.awaitEvents) {
-                        for (id in pending.arguments.terminalIds) if (id !in this) put(id, pending)
+                        for (id in pending.arguments.legacyTerminalIds) if (id !in this) put(id, pending)
                     }
                 }
                 val missing = watched.entries.firstOrNull { (id, _) -> id !in snapshot.activeSessions }

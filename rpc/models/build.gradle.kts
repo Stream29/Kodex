@@ -11,6 +11,7 @@ kotlin {
     sourceSets {
         named("specMain") {
             dependencies {
+                api(project(":acp-contract"))
                 api(project(":app-rpc-protocol"))
                 api(project(":agent-storage-clean-models"))
                 api(project(":agent-context-settings"))

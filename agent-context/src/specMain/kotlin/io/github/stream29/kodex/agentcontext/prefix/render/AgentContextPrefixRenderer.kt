@@ -8,7 +8,8 @@ import io.github.stream29.kodex.openai.ResponseItem
  *
  * Emits Developer-role sections for the flat `kodex <domain> <action>` CLI toolset
  * (filtered by [AgentContextPrefix.requestUserInputMode] so `NoQuestion` omits `kodex ask`
- * and disallows asking the user), `kodex tool list`, `read_media`, `await_event`, and
+ * and disallows asking the user), including `kodex event await` and when to prefer the
+ * model tool `await_event`, plus `read_media` and
  * [AgentContextPrefix.availableSkills], followed by contextual User-role sections for
  * `AGENTS.md` and `<environment_context>`.
  *

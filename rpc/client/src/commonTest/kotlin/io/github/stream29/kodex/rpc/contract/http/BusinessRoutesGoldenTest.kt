@@ -17,6 +17,8 @@ import io.github.stream29.kodex.rpc.models.DirectoryQuery
 import io.github.stream29.kodex.rpc.models.DirectoryQueryFailure
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef
 import io.github.stream29.kodex.rpc.models.TextKey
+import io.github.stream29.kodex.tool.awaitevent.AwaitEventsRequest
+import io.github.stream29.kodex.tool.awaitevent.CliAwaitEventInput
 import io.github.stream29.kodex.utils.shellclient.StdoutSlice
 import kotlinx.serialization.SerializationException
 import kotlin.test.Test
@@ -33,7 +35,7 @@ class BusinessRoutesGoldenTest {
     fun coversEachNumberedOperationAndOnlyOAuthExtensions() {
         val routes = BusinessRoutes.all
         assertEquals(135, routes.size)
-        val expectedIds = (1..78).map { "G" + it.toString().padStart(2, '0') } +
+        val expectedIds = ((1..68) + (70..79)).map { "G" + it.toString().padStart(2, '0') } +
             ((1..26) + (32..36)).map { "A" + it.toString().padStart(2, '0') } +
             (1..23).map { "P" + it.toString().padStart(2, '0') } +
             listOf("OA-GET", "OA-SSE", "OA-REL")
@@ -44,7 +46,11 @@ class BusinessRoutesGoldenTest {
         assertEquals(135, routes.map { it.method to it.pathTemplate }.toSet().size)
         assertEquals(24, routes.count { it.response.event != null })
         assertEquals(setOf("A14"), routes.filter { it.response == BusinessHttpResponse.Text }.map { it.id }.toSet())
-        assertEquals(setOf("G41", "G69", "G71"), routes.filter { it.response.event != null && it.method == BusinessHttpMethod.POST }.map { it.id }.toSet())
+        assertEquals(setOf("G41", "G71", "G79"), routes.filter { it.response.event != null && it.method == BusinessHttpMethod.POST }.map { it.id }.toSet())
+        val await = GlobalBusinessRoutes.awaitEvents
+        assertEquals("/api/events/await", await.pathTemplate)
+        assertEquals(BusinessHttpResponse.Snapshot, await.response)
+        assertEquals(BusinessRecovery.SingleSnapshot, await.recovery)
         for (row in routes) {
             assertTrue(row.pathTemplate.startsWith("/api/"), row.id)
             assertEquals("0.10.1", row.businessProtocol, row.id)
@@ -92,6 +98,25 @@ class BusinessRoutesGoldenTest {
     }
 
     @Test
+    fun awaitEventBodyPreservesStrictNumericJsonAcrossBusinessTransport() {
+        val serializer = assertNotNull(GlobalBusinessRoutes.awaitEvents.requestSerializer)
+        val body = """{"events":[{"type":"agent_stopped","agent_id":0,"expected_cache_nonce":9007199254740997},{"type":"timeout","duration_ms":1000}]}"""
+        val request = AwaitEventsRequest(listOf(
+            CliAwaitEventInput.AgentStopped(0, 9_007_199_254_740_997L), CliAwaitEventInput.Timeout(1000),
+        ))
+        assertEquals(request, BusinessJson.decode(serializer, body))
+        assertEquals(body, BusinessJson.encode(serializer, request))
+        for (invalid in listOf(
+            body.replace("9007199254740997", "\"9007199254740997\""),
+            body.replace("1000", "\"1000\""),
+            body.replace("1000", "1000,\"duration_ms\":2000"),
+            body.replace("1000", "1000,\"unknown\":1"),
+        )) {
+            assertFailsWith<SerializationException> { BusinessJson.decode(serializer, invalid) }
+        }
+    }
+
+    @Test
     fun acpClientProfileRoutesAndSpawnAreWireCompatible() {
         val routes = AcpBusinessRoutes.all.slice(16..19)
         assertEquals(listOf("P17", "P18", "P19", "P20"), routes.map { it.id })
@@ -119,7 +144,7 @@ class BusinessRoutesGoldenTest {
         val readOnly = setOf("G17", "G18", "G35", "G36")
         val mcp = setOf("G29", "G30", "G51", "G52")
         val envConnect = setOf("G62")
-        val envTerminal = setOf("G63", "G64", "G65", "G66", "G67", "G68", "G69", "G70", "G71")
+        val envTerminal = setOf("G63", "G64", "G65", "G66", "G67", "G68", "G70", "G71")
         val ownGlobal = setOf("G43", "G48", "G49")
         val ownSchedule = setOf("G50", "G74")
         val operatorAgent = setOf("A11", "A15", "A16", "A22", "A23", "A24", "A25", "A26", "A34", "A35", "A36")
@@ -132,9 +157,11 @@ class BusinessRoutesGoldenTest {
                 route.id in mcp -> BusinessPolicy.AgentCliAllowedMcp
                 route.id in envConnect -> BusinessPolicy.AgentCliAllowedEnvironmentConnect
                 route.id in envTerminal -> BusinessPolicy.AgentCliAllowedEnvironmentTerminal
+                route.id in setOf("G72", "G73") -> BusinessPolicy.OperatorOnly
+                route.id in ownSchedule -> BusinessPolicy.CliOwnScheduleTargetScoped
                 route.id in setOf("G75", "G76") -> BusinessPolicy.AuthenticatedOperatorOrCli
                 route.id in setOf("G77", "G78") -> BusinessPolicy.AcpCliOwnSessionScoped
-                route.id in ownSchedule -> BusinessPolicy.CliOwnScheduleTargetScoped
+                route.id == "G79" -> BusinessPolicy.CliAllowedEventAwait
                 route.id in ownGlobal || (route.family == BusinessFamily.Agent && route.id !in operatorAgent) ->
                     BusinessPolicy.AgentCliOwnAgentScoped
                 else -> BusinessPolicy.OperatorOnly
@@ -158,11 +185,21 @@ class BusinessRoutesGoldenTest {
                     BusinessPolicy.AgentCliAllowedAcpSession,
                     BusinessPolicy.AgentCliAllowedAcpSql,
                     BusinessPolicy.AuthenticatedOperatorOrCli,
+                    BusinessPolicy.CliAllowedEventAwait,
                     -> BusinessAuthorization.Allowed
                     BusinessPolicy.AgentCliOwnAgentScoped, BusinessPolicy.CliOwnScheduleTargetScoped -> BusinessAuthorization.CheckBoundAgent
                 },
                 route.policy.authorizationFor(BusinessCaller.AgentCli),
             )
+            val acpDecision = when (route.id) {
+                "G72", "G73" -> BusinessAuthorization.Forbidden
+                "G74", "G77", "G78" -> BusinessAuthorization.CheckBoundAcpSession
+                "G75", "G76", "G79" -> BusinessAuthorization.Allowed
+                else -> null
+            }
+            if (acpDecision != null) {
+                assertEquals(acpDecision, route.authorizationFor(BusinessCaller.AcpCli), route.id)
+            }
             if (expected == BusinessPolicy.AgentCliOwnAgentScoped) {
                 val scope = when (route.id) {
                     "A01" -> BusinessAgentCliScope.SpawnSourceAndInvocation

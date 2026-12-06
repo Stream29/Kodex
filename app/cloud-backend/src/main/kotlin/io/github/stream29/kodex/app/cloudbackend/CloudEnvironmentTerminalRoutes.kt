@@ -165,13 +165,6 @@ internal fun CloudBusinessRoutes.registerEnvironmentTerminalDomains(
         out.toTerminalResult(latest, nextOffset, out.output.encodeToByteArray().size)
     }
 
-    stream(G.awaitEnvironmentTerminals) { _, body ->
-        verifyAgentCliLive()
-        if (body.refs.isEmpty() || body.refs.size > 64 || body.timeoutMs !in 0L..900_000L) rejectBusiness(INVALID_REQUEST)
-        for (ref in body.refs.distinct()) terminalStore.get(ref) ?: rejectBusiness(SHELL_NOT_REGISTERED)
-        terminalStore.awaitTerminals(body.refs, body.timeoutMs)
-    }
-
     unary(G.killEnvironmentTerminal) { p, _ ->
         verifyAgentCliLive()
         val summary = terminalStore.get(p.ref) ?: rejectBusiness(SHELL_NOT_REGISTERED)

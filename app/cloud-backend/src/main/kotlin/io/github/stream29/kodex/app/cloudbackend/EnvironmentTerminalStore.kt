@@ -9,7 +9,6 @@ import io.github.stream29.kodex.env.protocol.ConnectionGeneration
 import io.github.stream29.kodex.env.protocol.DisconnectReason
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.rpc.models.ActiveTextMaxChunkBytes
-import io.github.stream29.kodex.rpc.models.EnvironmentTerminalAwaitState
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalFollowChunk
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalMaxRetainedBytes
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef
@@ -18,7 +17,6 @@ import io.github.stream29.kodex.rpc.models.EnvironmentTerminalStatus
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalSummary
 import io.github.stream29.kodex.utils.redis.RedisLuaScript
 import io.github.stream29.kodex.utils.redis.RedisPubSubBus
-import io.github.stream29.kodex.utils.redis.RedisPubSubEvent
 import io.github.stream29.kodex.utils.redis.SharedRedisClient
 import io.github.stream29.kodex.utils.redis.awaitRedisCancellable
 import io.github.stream29.kodex.utils.redis.evalLuaScript
@@ -27,13 +25,9 @@ import io.lettuce.core.Range
 import io.lettuce.core.ScriptOutputType
 import io.lettuce.core.api.StatefulRedisConnection
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.channels.Channel
-import kotlinx.coroutines.channels.ReceiveChannel
-import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flow
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
@@ -43,10 +37,8 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.time.Clock
 import kotlin.time.Duration
-import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.Instant
-import kotlin.time.TimeSource
 
 private val terminalStoreLogger = KotlinLogging.logger {}
 private val TerminalKeepalive: Duration = 20.seconds
@@ -410,7 +402,7 @@ internal class EnvironmentTerminalStore(
     }
 
     fun followOutput(ref: EnvironmentTerminalRef, offset: ULong): Flow<EnvironmentTerminalFollowChunk> = flow {
-        withWatch(listOf(ref)) { wakeups ->
+        pubSub.withSubscription(channel(ref)) { wakeups ->
             var cursor = offset
             var initialEmitted = false
             while (true) {
@@ -445,7 +437,7 @@ internal class EnvironmentTerminalStore(
                     initialEmitted = true
                     cursor = nextCursor
                 }
-                if (done) return@withWatch
+                if (done) return@withSubscription
                 if (summary.status != EnvironmentTerminalStatus.Running && cursor < summary.totalByteCount) continue
                 val signal = withTimeoutOrNull(TerminalKeepalive) { wakeups.receiveCatching().getOrNull() }
                 if (signal == null) {
@@ -468,25 +460,20 @@ internal class EnvironmentTerminalStore(
         }
     }
 
-    fun awaitTerminals(refs: List<EnvironmentTerminalRef>, timeoutMs: Long): Flow<EnvironmentTerminalAwaitState> = flow {
-        val uniqueRefs = refs.distinct()
-        val deadline = TimeSource.Monotonic.markNow() + timeoutMs.milliseconds
-        withWatch(uniqueRefs) { wakeups ->
+    /** Subscribe before the first read so an exit between admission and collection cannot be missed. */
+    fun observe(ref: EnvironmentTerminalRef): Flow<EnvironmentTerminalSummary?> = flow {
+        pubSub.withSubscription(channel(ref)) { wakeups ->
             while (true) {
-                val summaries = uniqueRefs.map { ref ->
-                    get(ref) ?: throw BusinessRejected(BusinessErrorCode.SHELL_NOT_REGISTERED)
-                }
-                val completed = summaries.filter { it.status != EnvironmentTerminalStatus.Running }.map { it.ref }
-                val allDone = completed.size == summaries.size
-                val timedOut = !allDone && deadline.hasPassedNow()
-                emit(EnvironmentTerminalAwaitState(summaries, completed, allDone, timedOut))
-                if (allDone || timedOut) return@withWatch
-                val slice = (-deadline.elapsedNow()).coerceAtLeast(1.milliseconds).coerceAtMost(TerminalKeepalive)
-                withTimeoutOrNull(slice) { wakeups.receiveCatching().getOrNull() }
+                val summary = get(ref)
+                emit(summary)
+                if (summary == null || summary.status != EnvironmentTerminalStatus.Running) return@withSubscription
+                // Recheck even on a quiet channel: Redis expiry does not publish a terminal update.
+                val next = withTimeoutOrNull(TerminalKeepalive) { wakeups.receiveCatching() }
+                if (next?.isClosed == true) throw next.exceptionOrNull() ?: BusinessRejected(BusinessErrorCode.UNAVAILABLE)
                 while (wakeups.tryReceive().isSuccess) { /* coalesce */ }
             }
         }
-    }
+    }.distinctUntilChanged()
 
     suspend fun dueExpiredLeases(now: Instant): List<EnvironmentTerminalSummary> {
         val async = conn().async()
@@ -500,20 +487,6 @@ internal class EnvironmentTerminalStore(
         }
         if (stale.isNotEmpty()) runCatching { async.zrem(leasesKey(), *stale.toTypedArray()).awaitRedisCancellable() }
         return due
-    }
-
-    private suspend fun <T> withWatch(refs: List<EnvironmentTerminalRef>, block: suspend (ReceiveChannel<Unit>) -> T): T {
-        suspend fun nest(i: Int, chs: List<ReceiveChannel<RedisPubSubEvent>>): T =
-            if (i >= refs.size) {
-                coroutineScope {
-                    val merged = Channel<Unit>(Channel.CONFLATED)
-                    val jobs = chs.map { c -> launch { for (ignored in c) merged.trySend(Unit) } }
-                    try { block(merged) } finally { jobs.forEach { it.cancel() }; merged.close() }
-                }
-            } else {
-                pubSub.withSubscription(channel(refs[i])) { c -> nest(i + 1, chs + c) }
-            }
-        return nest(0, emptyList())
     }
 
     override fun close() {

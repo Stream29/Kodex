@@ -1,5 +1,7 @@
 package io.github.stream29.kodex.rpc.contract.http
 
+import io.github.stream29.kodex.tool.awaitevent.AwaitEventsRequest
+
 import io.github.stream29.kodex.acp.contract.AcpEnvironmentSummary
 import io.github.stream29.kodex.acp.contract.AcpClientConfig
 import io.github.stream29.kodex.acp.contract.AcpEventPage
@@ -173,7 +175,8 @@ public interface GlobalBusiness {
         ref: EnvironmentTerminalRef,
         request: EnvironmentTerminalWriteRequest,
     ): EnvironmentTerminalOutputResult
-    public fun awaitEnvironmentTerminals(request: EnvironmentTerminalAwaitRequest): Flow<EnvironmentTerminalAwaitState>
+    /** One SSE attempt; callers own any retry and its remaining timeout. */
+    public fun awaitEvents(request: AwaitEventsRequest): Flow<AwaitEventsResult>
     public suspend fun killEnvironmentTerminal(ref: EnvironmentTerminalRef)
     public suspend fun runGlobalWebSearch(commands: SearchCommands, model: String? = null): SearchResponse
     public suspend fun generateGlobalImage(arguments: ImageGenToolArguments): GeneratedImagePayload

@@ -26,12 +26,12 @@ internal fun renderExecCommandDescription(platform: ExecCommandHostPlatform): St
     }
 
 private const val DefaultExecCommandYieldTimeDescription: String =
-    "Required. Maximum time to wait before returning a session ID for a still-running command. " +
+    "Required. Maximum time to wait before returning terminal_id for a still-running command. " +
         "Commands that finish sooner return immediately. Choose a value for each call from the " +
         "command's expected duration. Effective range is 250-600000 ms."
 
 private const val WindowsExecCommandYieldTimeDescription: String =
-    "Required. Maximum time to wait before returning a session ID for a still-running command. " +
+    "Required. Maximum time to wait before returning terminal_id for a still-running command. " +
         "Commands that finish sooner return immediately. Choose a value for each call from the " +
         "command's expected duration. Effective range on Windows is 10000-600000 ms."
 

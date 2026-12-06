@@ -48,8 +48,7 @@ import io.github.stream29.kodex.rpc.contract.http.GlobalBusiness
 import io.github.stream29.kodex.rpc.models.GeneratedImageArtifact
 import io.github.stream29.kodex.rpc.models.AgentSqlError
 import io.github.stream29.kodex.rpc.models.AgentSqlInputBytes
-import io.github.stream29.kodex.rpc.models.EnvironmentTerminalAwaitRequest
-import io.github.stream29.kodex.rpc.models.EnvironmentTerminalAwaitState
+import io.github.stream29.kodex.rpc.models.AwaitEventsResult
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalFollowChunk
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalOutputResult
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef
@@ -84,12 +83,12 @@ import kotlin.time.Clock
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.Instant
+import kotlin.time.TimeSource
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.firstOrNull
-import kotlinx.coroutines.flow.last
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.io.files.Path
 import kotlinx.serialization.KSerializer
@@ -426,7 +425,7 @@ internal suspend fun executeCliToolCommand(
     env: (String) -> String? = ::environmentVariable,
     readStdin: () -> String = when (command) {
         is AgentSqlCommand -> { { readCliStdinTextStrict(AgentSqlInputBytes) } }
-        is SessionAgentOperation, is SettingsSetCommand, is AcpSpawnCommand, is AcpSubmitCommand ->
+        is SessionAgentOperation, is SettingsSetCommand, is AcpSpawnCommand, is AcpSubmitCommand, is EventAwaitCommand ->
             { { readCliStdinTextStrict() } }
         else -> ::readCliStdinText
     },
@@ -434,6 +433,7 @@ internal suspend fun executeCliToolCommand(
     now: () -> Instant = Clock.System::now,
     backendUrl: String? = null,
     writeStderr: (String) -> Unit = { printCliMessage(it, true) },
+    timeSource: TimeSource = TimeSource.Monotonic,
 ): Int {
     when (command) {
         is AcpToolCommand -> return executeAcpCommand(command, services, env, readStdin, writeStdout)
@@ -499,13 +499,13 @@ internal suspend fun executeCliToolCommand(
             }
             writeStdout(CliToolJson.encodeToString(EnvironmentTerminalOutputResult.serializer(), result))
         }
-        is TerminalAwaitCommand -> {
-            val state = withTerminalRegistration {
-                services.global.awaitEnvironmentTerminals(
-                    EnvironmentTerminalAwaitRequest(refs = command.refs, timeoutMs = command.timeoutMs),
-                ).last()
+        is EventAwaitCommand -> {
+            val request = when (val input = command.arguments) {
+                is CliPayloadInput.Inline -> input.value
+                CliPayloadInput.Stdin -> decodeCliAwaitEvents(readStdin())
             }
-            writeStdout(CliToolJson.encodeToString(EnvironmentTerminalAwaitState.serializer(), state))
+            val result = awaitCliEvents(services.global, request, now, timeSource)
+            writeStdout(CliToolJson.encodeToString(AwaitEventsResult.serializer(), result))
         }
         is TerminalKillCommand -> {
             withTerminalRegistration { services.global.killEnvironmentTerminal(command.ref) }

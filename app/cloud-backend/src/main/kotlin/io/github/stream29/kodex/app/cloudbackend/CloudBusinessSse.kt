@@ -66,7 +66,9 @@ internal suspend fun <P, B, R> RoutingCall.writeBusinessStream(
     var pendingFirst: BusinessFrame? = null
     try {
         // A long-lived snapshot starts with the current value. Text streams can be empty.
-        if (event == BusinessSseEvent.Snapshot && spec.recovery != BusinessRecovery.FiniteStream) {
+        if (event == BusinessSseEvent.Snapshot &&
+            spec.recovery != BusinessRecovery.FiniteStream && spec.recovery != BusinessRecovery.SingleSnapshot
+        ) {
             val firstValue = beforeFirst(spec, observation, lease) {
                 val result = updates.receiveCatching()
                 if (result.isClosed) {

@@ -71,15 +71,20 @@ private class HttpBusinessClient(private val transport: BusinessHttpTransport) :
 
     override fun <P, B, R> snapshots(route: BusinessHttpRoute<P, B, R>, parameters: P, body: B): Flow<R> {
         val finite = route.recovery == BusinessRecovery.FiniteStream
-        require(route.response == BusinessHttpResponse.Snapshot && (finite || route.recovery == BusinessRecovery.RefreshSnapshot))
+        val single = route.recovery == BusinessRecovery.SingleSnapshot
+        require(route.response == BusinessHttpResponse.Snapshot && (finite || single || route.recovery == BusinessRecovery.RefreshSnapshot))
         return flow {
             val prepared = prepare(route, parameters, body)
-            if (finite) {
+            if (finite || single) {
                 try {
-                    stream(route, prepared, {}) { emit(it); true }
+                    stream(route, prepared, {}) { emit(it); !single }
                 } catch (_: BusinessTransportUnavailable) {
+                    if (single) throw BusinessCallException(BusinessCallFailure.Transient)
                     throw unconfirmedReply().publicFailure()
                 } catch (failure: RejectedReply) {
+                    if (single && failure.transient && failure.error == null) {
+                        throw BusinessCallException(BusinessCallFailure.Transient)
+                    }
                     throw failure.publicFailure()
                 }
             } else {
@@ -142,7 +147,7 @@ private class HttpBusinessClient(private val transport: BusinessHttpTransport) :
             timed(firstBudget - first.elapsedNow()) { reply.requireSuccess(route, request) }
             val reader = SseReader(reply)
             val finite = route.recovery == BusinessRecovery.FiniteStream
-            var ready = finite || route.response == BusinessHttpResponse.Text
+            var ready = finite || route.recovery == BusinessRecovery.SingleSnapshot || route.response == BusinessHttpResponse.Text
             while (true) {
                 val frame = reader.frame(
                     route.budget.responseBytes, if (ready) idle else idle.coerceAtMost(firstBudget - first.elapsedNow()), finite,

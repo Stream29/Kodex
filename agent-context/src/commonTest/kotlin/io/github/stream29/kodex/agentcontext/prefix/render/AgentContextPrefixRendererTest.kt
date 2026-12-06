@@ -60,6 +60,7 @@ val agentContextPrefixRendererTest by testSuite {
     test("NoQuestion mode omits kodex ask and instructs autonomous execution") {
         val noQuestionText = renderToolCliInstructions(RequestUserInputMode.NoQuestion)
         assertFalse(noQuestionText.contains("kodex ask"))
+        assertFalse(noQuestionText.contains("ask_user_answered"))
         assertContains(noQuestionText, "NoQuestion")
         assertContains(noQuestionText, "kodex agent complete [--agent ID]")
 
@@ -130,19 +131,32 @@ val agentContextPrefixRendererTest by testSuite {
             assertContains(instructions, "kodex acp spawn --client <id> --cwd PATH")
             assertContains(instructions, "`--session ID`")
             assertContains(instructions, "instead of polling, call `await_event`")
-            assertContains(instructions, """{"events":[{"type":"acp_session_stopped","acp_session_id":123}]}""")
+            assertContains(instructions, """{"name":"Wait for the ACP turn to stop","events":[{"type":"acp_session_stopped","acp_session_id":123}]}""")
         }
     }
 
-    test("shares the complete terminal CLI without confusing its IDs with model tool IDs") {
+    test("documents terminal IDs and prefers the model wait over the shell wait in both question modes") {
+        for (mode in listOf(RequestUserInputMode.AskUser, RequestUserInputMode.NoQuestion)) {
+            val instructions = renderToolCliInstructions(mode)
+            assertContains(instructions, "`kodex terminal (spawn | list | details | read | write | kill)`")
+            assertContains(instructions, "`kodex event await (--json JSON | --stdin)`")
+            assertContains(instructions, """{"type":"terminal_exited","terminal_id":"AAAAAAAAAAAAAAAAAAAAAA"}""")
+            assertContains(instructions, "prefer the model tool `await_event`")
+            assertContains(instructions, "releases the running turn")
+            assertFalse("kodex terminal await" in instructions)
+        }
+    }
+
+    test("shares the complete terminal CLI and unified event await") {
         val shared = renderSharedKodexCliInstructions()
-        assertContains(shared, "kodex terminal (spawn | list | details | read | write | await | kill)")
+        assertContains(shared, "kodex terminal (spawn | list | details | read | write | kill)")
         assertContains(shared, "kodex terminal read --follow <terminal-id>")
-        assertContains(shared, "kodex terminal await --timeout-ms 300000 <terminal-id>")
+        assertContains(shared, "kodex event await (--json JSON | --stdin)")
+        assertFalse("kodex terminal await" in shared)
         for (mode in RequestUserInputMode.entries) {
             val instructions = renderToolCliInstructions(mode)
             assertEquals(shared + "\n\n" + renderBuiltInSessionRuntimeInstructions(mode), instructions)
-            assertContains(instructions, "`terminal_exited` is for an integer process ID returned by `exec_command`")
+            assertContains(instructions, "use the opaque `terminal_id` from `exec_command` or `ref` from `kodex terminal spawn`")
             assertFalse(instructions.contains("\"session_id\":123"))
         }
     }

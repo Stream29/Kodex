@@ -3,6 +3,10 @@ package io.github.stream29.kodex.agenteventbus
 import de.infix.testBalloon.framework.core.TestConfig
 import de.infix.testBalloon.framework.core.testScope
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.agentruntime.contract.AcpAwaitRegistrar
+import io.github.stream29.kodex.agentruntime.contract.AcpAwaitRegistrarContext
+import io.github.stream29.kodex.agentruntime.contract.AwaitLifecycleObserver
+import io.github.stream29.kodex.agentruntime.contract.AwaitLifecycleObserverContext
 import io.github.stream29.kodex.agentsession.contract.KodexAgentSession
 import io.github.stream29.kodex.agentsession.inmemory.InMemoryKodexSessionRepository
 import io.github.stream29.kodex.agentsession.test.testKodexAgentDependencies
@@ -34,15 +38,23 @@ import io.github.stream29.kodex.openai.ResponseItem
 import io.github.stream29.kodex.openai.ResponsesStreamEvent
 import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventTools
+import io.github.stream29.kodex.tool.awaitevent.AwaitEventTrigger
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputAnswer
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputQuestion
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
+import io.github.stream29.kodex.tool.unifiedexec.EnvironmentTerminalRef
 import io.github.stream29.kodex.utils.coroutines.cancelAndJoin
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withTimeout
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
@@ -56,6 +68,100 @@ import kotlin.time.Duration.Companion.seconds
 import kotlin.time.Instant
 
 val agentEventBusWakeupTest by testSuite(testConfig = TestConfig.testScope(isEnabled = false)) {
+    test("Agent stop releases the parked turn and cancels the other lifecycle observations") {
+        coroutineScope {
+            val targetId = AgentId(42)
+            val ref = EnvironmentTerminalRef("AAAAAAAAAAAAAAAAAAAAAQ")
+            val currentTarget = MutableStateFlow(AwaitLifecycleObserver.Agent(running = true, cacheNonce = 7))
+            val currentTerminal = MutableStateFlow(
+                AwaitLifecycleObserver.Terminal(AwaitLifecycleObserver.TerminalState.Running),
+            )
+            val observer = object : AwaitLifecycleObserver {
+                override suspend fun agent(id: AgentId): AwaitLifecycleObserver.Agent? =
+                    currentTarget.value.takeIf { id == targetId }
+                override suspend fun terminal(id: EnvironmentTerminalRef): AwaitLifecycleObserver.Terminal? =
+                    currentTerminal.value.takeIf { id == ref }
+                override fun observeAgent(id: AgentId) = currentTarget.also { assertEquals(targetId, id) }
+                override fun observeTerminal(id: EnvironmentTerminalRef) = currentTerminal.also { assertEquals(ref, id) }
+            }
+            val scope = CoroutineScope(coroutineContext + SupervisorJob() + AwaitLifecycleObserverContext(observer))
+            val repository = scope.InMemoryKodexSessionRepository(
+                testKodexAgentDependencies(awaitOnce(
+                    """
+                    {"name":"Wait for a worker","events":[
+                      {"type":"agent_stopped","agent_id":42,"expected_cache_nonce":7},
+                      {"type":"terminal_exited","terminal_id":"${ref.value}"},
+                      {"type":"timeout","duration_ms":60000}
+                    ]}
+                    """.trimIndent(),
+                )),
+            )
+            try {
+                val bus = AgentEventBus(repository)
+                val id = repository.create()
+                val session = repository.open(id).also { it.initialize() }
+                bus.submitUserMessage(session, listOf(ContentItem.InputText("Wait for either worker.")))
+                withTimeout(5.seconds) {
+                    session.runtime.runningTurn.value?.join()
+                    currentTarget.subscriptionCount.first { it > 0 }
+                    currentTerminal.subscriptionCount.first { it > 0 }
+                }
+                assertNull(session.runtime.runningTurn.value)
+                assertNull(repository.turnStore.getTurnState(id))
+                assertIs<KodexAgentStateValue.ToolPending>(session.runtime.state.value)
+                assertFalse(AwaitLifecycleObserver.Agent(running = false, cacheNonce = 7).hasStopped(7))
+                currentTarget.value = AwaitLifecycleObserver.Agent(running = false, cacheNonce = 8)
+                withTimeout(5.seconds) {
+                    session.runtime.state.first { it == KodexAgentStateValue.AssistantMessage }
+                    session.runtime.runningTurn.first { it == null }
+                    currentTerminal.subscriptionCount.first { it == 0 }
+                }
+                assertEquals(
+                    listOf(AwaitEventTrigger.AgentStopped(targetId.value, 8)),
+                    session.awaitResult().value.triggered,
+                )
+            } finally {
+                scope.cancelAndJoin()
+            }
+        }
+    }
+
+    test("An explicit ACP turn mismatch satisfies the wait without registering the newer turn") {
+        coroutineScope {
+            val registrar = object : AcpAwaitRegistrar {
+                override suspend fun state(sessionId: Int): AcpAwaitRegistrar.State {
+                    assertEquals(5, sessionId)
+                    return AcpAwaitRegistrar.State.Running("replacement-turn")
+                }
+
+                override suspend fun registerOrCheckReady(sessionId: Int, turnId: String, agentId: AgentId): Boolean =
+                    error("A wait for the previous turn must not register the replacement.")
+            }
+            val scope = CoroutineScope(coroutineContext + SupervisorJob() + AcpAwaitRegistrarContext(registrar))
+            val repository = scope.InMemoryKodexSessionRepository(
+                testKodexAgentDependencies(awaitOnce(
+                    """{"name":"Wait for the original turn","events":[{"type":"acp_session_stopped","acp_session_id":5,"expected_turn_id":"original-turn"}]}""",
+                )),
+            )
+            try {
+                val bus = AgentEventBus(repository)
+                val session = repository.open(repository.create()).also { it.initialize() }
+                bus.submitUserMessage(session, listOf(ContentItem.InputText("Wait.")))
+                withTimeout(5.seconds) {
+                    session.runtime.runningTurn.value?.join()
+                    session.runtime.state.first { it == KodexAgentStateValue.AssistantMessage }
+                    session.runtime.runningTurn.first { it == null }
+                }
+                assertEquals(
+                    listOf(AwaitEventTrigger.AcpSessionStopped(5, "original-turn")),
+                    session.awaitResult().value.triggered,
+                )
+            } finally {
+                scope.cancelAndJoin()
+            }
+        }
+    }
+
     test("local mode persists user, ask, schedule and child events synchronously with exact ask errors and zero inbox queues") {
         runTest {
             val repository = InMemoryKodexSessionRepository(
@@ -299,6 +405,26 @@ val agentEventBusWakeupTest by testSuite(testConfig = TestConfig.testScope(isEna
 
 private suspend fun KodexAgentSession.initialize() {
     runtime.modify { it.initialize(KodexAgentSettings(OpenAiModelId("test-model"))) }
+}
+
+private suspend fun KodexAgentSession.awaitResult(): StableAwaitEventResult.Output {
+    val entry = storage.getCommitsIn(0..storage.latestIndex(), setOf(AgentCommitType.ToolAwaitEvent)).single()
+    return assertIs<StableAwaitEventResult.Output>(assertIs<StableAwait>(entry.commit).result)
+}
+
+private fun awaitOnce(arguments: String) = mockOpenAiClient {
+    var parked = false
+    createResponse {
+        if (parked) assistantResponse() else {
+            parked = true
+            flowOf(
+                ResponsesStreamEvent.OutputItemDone(
+                    0, ResponseItem.FunctionCall(name = AwaitEventTools.Name, callId = "wait", arguments = arguments),
+                ),
+                ResponsesStreamEvent.Completed(Response(id = "pending", endTurn = false)),
+            )
+        }
+    }
 }
 
 private fun assistantResponse() = flowOf(

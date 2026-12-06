@@ -12,9 +12,12 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAcpSession
 import io.github.stream29.kodex.rpc.models.Notification
 import io.github.stream29.kodex.rpc.models.Notification.AcpSessionStopped.Outcome
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.asSharedFlow
-import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.flow.filter
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.onSubscription
 import kotlin.time.Clock
 
 private val acpLogger = KotlinLogging.logger {}
@@ -40,7 +43,18 @@ internal class CloudAcpStopEvents(private val eventBus: () -> AgentEventBus, pri
     )
     val notifications = mutableNotifications.asSharedFlow()
 
+    private val stopSignals = MutableSharedFlow<AcpSessionId?>(
+        extraBufferCapacity = 64,
+        onBufferOverflow = BufferOverflow.DROP_OLDEST,
+    )
+
+    fun observeStopSignals(id: AcpSessionId) = stopSignals
+        .onSubscription { emit(null) }
+        .filter { it == null || it == id }
+        .map { Unit }
+
     suspend fun publish(event: AcpStopEvent, waiters: Set<Int>) {
+        stopSignals.tryEmit(event.sessionId)
         val (reason, summary, outcome) = when (event) {
             is AcpStopEvent.TurnCompleted -> Triple(
                 event.stopReason, event.lastAssistantText, Outcome.TurnCompleted(event.stopReason, event.lastAssistantText),

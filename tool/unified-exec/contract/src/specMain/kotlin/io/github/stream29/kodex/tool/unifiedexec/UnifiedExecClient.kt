@@ -16,13 +16,13 @@ private val AlwaysAvailableStateFlow: StateFlow<String?> = MutableStateFlow<Stri
  * selected shell's login initialization; model calls cannot disable it. A
  * command without an explicit shell captures the current [ShellSettings.shell]
  * when its process starts. A still-running command remains registered in
- * [activeSessions] and returns its session ID; completed background sessions
+ * [activeSessions] and returns its opaque terminal ID; completed background sessions
  * remain addressable in [activeSessions] for [UnifiedExecCompletedSessionRetentionMillis]
  * after final process output and [UnifiedExecProcessSession.exitCode] settle.
  */
 public interface UnifiedExecClient : AutoCloseable {
     /**
-     * Addressable terminal sessions keyed by their public session identifier,
+     * Managed terminal sessions keyed by their internal numeric session identifier,
      * including running sessions and completed sessions within their retention window.
      *
      * This is a read-only view of the registry that owns session membership,
@@ -41,9 +41,9 @@ public interface UnifiedExecClient : AutoCloseable {
 
     /**
      * Starts a command and yields the output available after the requested
-     * wait. A still-running process remains registered and returns a session
+     * wait. A still-running process remains registered and returns a terminal
      * ID; a completed process returns its exit code and final output without
-     * a session ID. Output may be truncated to the requested token budget.
+     * a terminal ID. Output may be truncated to the requested token budget.
      *
      * @throws UnifiedExecToolException if arguments are invalid, the client
      * cannot register a session, or a local process operation fails.
@@ -64,8 +64,12 @@ public interface UnifiedExecClient : AutoCloseable {
  * during its post-exit retention window.
  */
 public interface UnifiedExecProcessSession : AutoCloseable {
-    /** Positive identifier used to address this session. */
+    /** Internal positive identifier; historical waits may also refer to it. */
     public val sessionId: Int
+
+    /** Public handle, if this process was registered under the opaque terminal contract. */
+    public val terminalId: EnvironmentTerminalRef?
+        get() = null
 
     /** Identifies this registration when the public numeric ID is reused. Not a process ID. */
     public val registrationNonce: String

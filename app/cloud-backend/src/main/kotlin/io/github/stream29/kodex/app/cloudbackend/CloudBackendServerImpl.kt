@@ -176,6 +176,11 @@ public suspend fun <R> withCloudBackendServer(
         onDeleteSession = { services.deleteAcpSessionSchedules(ScheduleTarget.AcpSession(it)) },
     )
     activeHub.acpSessions = acpSessions
+    val awaitEventSources = CloudAwaitEventSources(
+        environmentTerminalStore, acpSessions, acpEvents, acpPubSub, acpPrefix,
+        services.sessionRepository, services.runtime, database,
+    )
+    val awaitEvents = AwaitEventsCoordinator(awaitEventSources::observe, activeHub.clock)
     val businessSubscriptions = CloudBusinessSubscriptions(backgroundScope, config)
     activeHub.acpCliRegistry.onRevoked = businessSubscriptions::revokeAcpCli
     val businessAuthentication = CloudBusinessAuthentication(
@@ -292,6 +297,7 @@ public suspend fun <R> withCloudBackendServer(
                 registerAgentDomains(CloudAgentWorkspaceService(services, environmentBridge, database))
                 registerOAuthDomains(services, oauthAttemptStore)
                 registerAcpDomains(acpSessions, acpEnvironments, acpSql)
+                registerAwaitEventDomain(awaitEvents)
                 environmentTerminalStore?.let { registerEnvironmentTerminalDomains(activeHub, it) }
                 activeTextStore?.let { registerActiveTextDomains(services, it) }
             }

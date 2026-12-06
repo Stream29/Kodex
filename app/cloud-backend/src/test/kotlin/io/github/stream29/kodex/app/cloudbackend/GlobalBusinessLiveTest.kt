@@ -26,6 +26,8 @@ import io.github.stream29.kodex.mcp.contract.McpServerConfiguration
 import io.github.stream29.kodex.rpc.contract.http.BusinessHttpMethod
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusinessRoutes
 import io.github.stream29.kodex.rpc.models.*
+import io.github.stream29.kodex.tool.awaitevent.AwaitEventsRequest
+import io.github.stream29.kodex.tool.awaitevent.CliAwaitEventInput
 import io.ktor.client.request.header
 import io.ktor.client.request.request
 import io.ktor.client.request.setBody
@@ -370,11 +372,12 @@ val globalBusinessLiveTest by testSuite(
                             assertNotNull(g.queryAgentSql("delete from agent_commits").error)
                             assertTrue(g.getAgentSqlSchema().relations.isNotEmpty())
 
-                            val every = GlobalBusinessRoutes.all.filter { it.id.startsWith('G') && it.id !in setOf("G25", "G27") }
-                            assertEquals(76, every.size)
+                            // G79 is covered by its own HTTP fixture with both CLI identities.
+                            val every = GlobalBusinessRoutes.all.filter { it.id.startsWith('G') && it.id !in setOf("G25", "G27", "G79") }
+                            assertEquals(75, every.size)
                             val cliAllowed = setOf(
                                 "G17", "G18", "G29", "G30", "G35", "G36", "G43", "G48", "G49", "G50", "G51", "G52", "G62",
-                                "G63", "G64", "G65", "G66", "G67", "G68", "G69", "G70", "G71",
+                                "G63", "G64", "G65", "G66", "G67", "G68", "G70", "G71",
                                 "G74", "G75", "G76",
                             )
                             for (route in every) {
@@ -464,7 +467,7 @@ val globalBusinessLiveTest by testSuite(
         }
     }
 
-    test("native kodex CLI exercises environment list, session spawn --cwd, and restricted agent spawn end-to-end") {
+    test("native kodex CLI exercises environment list, session spawn, restricted agent spawn, and G79 event await") {
         val cliBinary = System.getenv("KODEX_TEST_CLOUD_CLI")?.takeIf(String::isNotBlank) ?: return@test
         val executable = File(cliBinary).canonicalFile
         check(executable.canExecute()) { "KODEX_TEST_CLOUD_CLI must point to a built native kodex executable" }
@@ -519,6 +522,25 @@ val globalBusinessLiveTest by testSuite(
                             val tombstoneRow = rows.single { it["status"]?.jsonPrimitive?.content == "revoked" }
                             assertTrue(tombstoneRow["env_name"]?.jsonPrimitive?.isString != true)
                             assertEquals("name_unavailable", tombstoneRow["cwd_unusable_reason"]?.jsonPrimitive?.content)
+
+                            // The native CLI hits the production listener and reads the exited terminal from Redis.
+                            val terminal = g.spawnEnvironmentTerminal(
+                                EnvironmentTerminalSpawnRequest("host-a", "exit 7", "/work", yieldTimeMs = 5_000, tty = false, login = false),
+                            )
+                            val eventRequest = AwaitEventsRequest(
+                                listOf(CliAwaitEventInput.TerminalExited(terminal.ref), CliAwaitEventInput.Timeout(5_000)),
+                            )
+                            val (awaitExit, awaitOut, awaitErr) = execCli(
+                                listOf("event", "await", "--stdin"),
+                                stdinText = BusinessJson.encode(AwaitEventsRequest.serializer(), eventRequest),
+                            )
+                            assertEquals(0, awaitExit, "stderr=$awaitErr stdout=$awaitOut")
+                            val awaited = BusinessJson.decode(AwaitEventsResult.serializer(), awaitOut)
+                            assertFalse(awaited.timedOut)
+                            assertEquals(
+                                listOf(AwaitTriggeredEvent.TerminalExited(terminal.ref, EnvironmentTerminalStatus.Exited, 7)),
+                                awaited.triggered,
+                            )
 
                             // 2. Operator `kodex session spawn --cwd <env_name>:<path>` & negative validations.
                             val (badFlagExit, _, badFlagErr) = execCli(listOf("session", "spawn", "--env-id", A.value))

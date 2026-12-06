@@ -3,10 +3,8 @@
 package io.github.stream29.kodex.rpc.models
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.backend.http.isBusinessOpaqueReference
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
-import kotlin.jvm.JvmInline
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.minutes
 import kotlin.time.Instant
@@ -15,13 +13,7 @@ public val EnvironmentTerminalRetention: Duration = 10.minutes
 public const val EnvironmentTerminalMaxRetainedBytes: Int = 1024 * 1024
 
 /** Opaque 128-bit reference identifying a backend-tracked environment terminal across devices. */
-@JvmInline
-@Serializable
-public value class EnvironmentTerminalRef(public val value: String) {
-    init {
-        require(isBusinessOpaqueReference(value)) { "Invalid environment terminal reference" }
-    }
-}
+public typealias EnvironmentTerminalRef = io.github.stream29.kodex.tool.unifiedexec.EnvironmentTerminalRef
 
 @Serializable
 public enum class EnvironmentTerminalStatus {
@@ -97,18 +89,4 @@ public data class EnvironmentTerminalFollowChunk(
     public val nextOffset: ULong = 0uL,
     public val totalByteCount: ULong = 0uL,
     public val text: String = "",
-)
-
-@Serializable
-public data class EnvironmentTerminalAwaitRequest(
-    public val refs: List<EnvironmentTerminalRef>,
-    public val timeoutMs: Long = 300_000L,
-)
-
-@Serializable
-public data class EnvironmentTerminalAwaitState(
-    public val terminals: List<EnvironmentTerminalSummary>,
-    public val completedRefs: List<EnvironmentTerminalRef> = emptyList(),
-    public val allDone: Boolean = false,
-    public val timedOut: Boolean = false,
 )

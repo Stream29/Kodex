@@ -5,6 +5,7 @@ package io.github.stream29.kodex.app.cloudbackend
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentruntime.contract.AgentStopEvent
+import io.github.stream29.kodex.agentstate.contract.KodexAgentStateValue
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableCommandExecution
@@ -37,6 +38,7 @@ import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.env.protocol.ExecutionCallId
 import io.github.stream29.kodex.env.protocol.TokenRole
 import io.github.stream29.kodex.openai.ContentItem
+import io.github.stream29.kodex.openai.FunctionCallOutputBody
 import io.github.stream29.kodex.openai.MessageRole
 import io.github.stream29.kodex.openai.ModelsResponse
 import io.github.stream29.kodex.openai.OpenAiAuthorizationCodeExchange
@@ -58,6 +60,7 @@ import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
 import io.github.stream29.kodex.rpc.models.DirectoryListResult
 import io.github.stream29.kodex.rpc.models.DirectoryQuery
 import io.github.stream29.kodex.rpc.models.DirectoryValidationResult
+import io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef
 import io.github.stream29.kodex.rpc.models.SessionSpawnRequest
 import io.github.stream29.kodex.rpc.models.SessionSpawnResult
 import io.github.stream29.kodex.rpc.models.SessionSpawnSource
@@ -66,6 +69,8 @@ import io.github.stream29.kodex.rpc.models.SubagentSpawnResult
 import io.github.stream29.kodex.rpc.server.defaultBackendSettings
 import io.github.stream29.kodex.rpc.server.withBackendServicesWithPersistence
 import io.github.stream29.kodex.tool.applypatch.ApplyPatchTools
+import io.github.stream29.kodex.tool.awaitevent.AwaitEventOutput
+import io.github.stream29.kodex.tool.awaitevent.AwaitEventTrigger
 import io.github.stream29.kodex.tool.readmedia.ReadMediaTools
 import io.github.stream29.kodex.tool.unifiedexec.UnifiedExecTools
 import io.ktor.client.HttpClient
@@ -81,6 +86,7 @@ import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeout
 import kotlinx.io.files.Path
+import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -250,7 +256,7 @@ val cloudRemoteToolExecutionEndToEndTest by testSuite(compartment = { TestCompar
                     val capturedRequests = CopyOnWriteArrayList<ResponsesApiRequest>()
                     val rootTurnStep = AtomicInteger(0)
                     val childTurnFinished = CompletableDeferred<Unit>()
-                    val interactiveSessionReady = CompletableDeferred<Int>()
+                    val interactiveSessionReady = CompletableDeferred<EnvironmentTerminalRef>()
                     val interactiveStdoutCaptured = CompletableDeferred<String>()
                     val disconnectStartedFile = File(recoveryWorkspace, "inflight-started.pid")
                     val readyForOfflineTest = CompletableDeferred<Unit>()
@@ -322,19 +328,17 @@ val cloudRemoteToolExecutionEndToEndTest by testSuite(compartment = { TestCompar
                                 }
 
                                 3 -> {
-                                    // Extract session_id from previous FunctionCallOutput
+                                    // The same opaque reference addresses CLI controls and the built-in wait.
                                     val lastOutput = request.input.filterIsInstance<ResponseItem.FunctionCallOutput>()
                                         .last { it.callId == "call-interactive-start" }
-                                        .output.toString()
-                                    val sessionIdMatch = Regex("""Process running with session ID (\d+)""")
-                                        .find(lastOutput)
-                                        ?: Regex(""""session_id"\s*:\s*(\d+)""").find(lastOutput)
-                                    val sessionId = checkNotNull(sessionIdMatch) {
-                                        "Expected active session ID in output: $lastOutput"
-                                    }.groupValues[1].toInt()
-                                    interactiveSessionReady.complete(sessionId)
+                                    val outputJson = Json.parseToJsonElement(
+                                        assertIs<FunctionCallOutputBody.Text>(lastOutput.output.body).text,
+                                    ).jsonObject
+                                    assertFalse("session_id" in outputJson)
+                                    val terminalId = EnvironmentTerminalRef(outputJson.getValue("terminal_id").jsonPrimitive.content)
+                                    interactiveSessionReady.complete(terminalId)
 
-                                    val awaitArgs = """{"name":"Wait for interactive shell","events":[{"type":"terminal_exited","session_id":$sessionId},{"type":"timeout","duration_ms":10000}]}"""
+                                    val awaitArgs = """{"name":"Wait for interactive shell","events":[{"type":"terminal_exited","terminal_id":"${terminalId.value}"},{"type":"timeout","duration_ms":10000}]}"""
                                     val patchInput = """
                                         *** Begin Patch
                                         *** Add File: created-remotely.txt
@@ -379,6 +383,18 @@ val cloudRemoteToolExecutionEndToEndTest by testSuite(compartment = { TestCompar
                                 }
 
                                 4 -> flow {
+                                    val wait = request.input.filterIsInstance<ResponseItem.FunctionCallOutput>()
+                                        .last { it.callId == "call-await-terminal" }
+                                    val wake = Json.decodeFromString(
+                                        AwaitEventOutput.serializer(), assertIs<FunctionCallOutputBody.Text>(wait.output.body).text,
+                                    )
+                                    assertEquals(
+                                        listOf(AwaitEventTrigger.TerminalExited(
+                                            interactiveSessionReady.await(), AwaitEventTrigger.TerminalExited.Status.Exited, 0,
+                                        )),
+                                        wake.triggered,
+                                    )
+                                    assertFalse(wake.timedOut)
                                     readyForOfflineTest.complete(Unit)
                                     offlineTestReady.await()
                                     val offlineExecArgs = buildJsonObject {
@@ -695,9 +711,15 @@ val cloudRemoteToolExecutionEndToEndTest by testSuite(compartment = { TestCompar
                                     val orchestratorJob = launch {
                                         val activeShellId = interactiveSessionReady.await()
                                         val term = withTimeout(10.seconds) {
+                                            val runtime = services.sessionRepository.openSessions.value.getValue(rootAgentId).runtime
+                                            runtime.state.first { state ->
+                                                state is KodexAgentStateValue.ToolPending &&
+                                                    state.events.any { it.callId == "call-await-terminal" }
+                                            }
+                                            runtime.runningTurn.first { it == null }
                                             globalRpc.listEnvironmentTerminalsFlow(agentId = rootAgentId)
-                                                .first { list -> list.any { (it.agentSessionId ?: it.sessionId) == activeShellId } }
-                                                .first { (it.agentSessionId ?: it.sessionId) == activeShellId }
+                                                .first { list -> list.any { it.ref == activeShellId } }
+                                                .first { it.ref == activeShellId }
                                         }
                                         globalRpc.writeEnvironmentTerminal(
                                             ref = term.ref,

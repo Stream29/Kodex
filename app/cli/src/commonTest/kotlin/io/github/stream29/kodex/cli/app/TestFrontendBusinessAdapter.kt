@@ -39,6 +39,7 @@ import io.github.stream29.kodex.rpc.contract.http.AgentBusiness
 import io.github.stream29.kodex.rpc.contract.http.FrontendBusiness
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusiness
 import io.github.stream29.kodex.rpc.models.*
+import io.github.stream29.kodex.tool.awaitevent.AwaitEventsRequest
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 import io.github.stream29.kodex.utils.rpcexception.AgentCompleted
@@ -178,8 +179,8 @@ private fun GlobalRpc.asGlobalBusiness(): GlobalBusiness {
             error("Environment terminals are not supported by legacy RpcServices test adapter.")
         override suspend fun writeEnvironmentTerminal(ref: EnvironmentTerminalRef, request: EnvironmentTerminalWriteRequest): EnvironmentTerminalOutputResult =
             error("Environment terminals are not supported by legacy RpcServices test adapter.")
-        override fun awaitEnvironmentTerminals(request: EnvironmentTerminalAwaitRequest): Flow<EnvironmentTerminalAwaitState> =
-            error("Environment terminals are not supported by legacy RpcServices test adapter.")
+        override fun awaitEvents(request: AwaitEventsRequest): Flow<AwaitEventsResult> =
+            error("Event waits require the HTTP business service.")
         override suspend fun killEnvironmentTerminal(ref: EnvironmentTerminalRef): Unit =
             error("Environment terminals are not supported by legacy RpcServices test adapter.")
     }

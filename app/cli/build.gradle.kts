@@ -111,6 +111,7 @@ kotlin {
             api(project(":env-workspace"))
             api(project(":mcp-contract"))
             api(project(":openai-models"))
+            api(project(":tool-await-event"))
             api(project(":tool-request-user-input"))
             api(libs.kotlinx.serialization.core)
             api(libs.kotlinx.serialization.json)

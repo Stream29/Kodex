@@ -409,12 +409,13 @@ val unifiedExecVirtualWaitRegressionTest by testSuite(
                 runCurrent()
                 assertTrue(execDeferred.isCompleted, "exec_command must yield at 600000 ms.")
                 val output = execDeferred.await()
-                val sessionId = assertNotNull(output.sessionId)
+                assertNull(output.sessionId)
+                val terminalId = assertNotNull(output.terminalId)
                 assertNull(output.exitCode)
                 assertEquals("waiting-for-lock\n", output.output)
                 assertFalse(session.isClosed, "Ordinary yield must not close the underlying process session.")
                 assertTrue(session.scope.isActive)
-                assertTrue(sessionId in client.activeSessions.value)
+                assertTrue(client.activeSessions.value.values.any { it.terminalId == terminalId })
             }
         }
     }

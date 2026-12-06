@@ -2,6 +2,7 @@ package io.github.stream29.kodex.tool.awaitevent
 
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.openai.jsoncodec.OpenAiJsonCodec
+import io.github.stream29.kodex.tool.unifiedexec.EnvironmentTerminalRef
 import kotlinx.schema.json.ObjectPropertyDefinition
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -16,6 +17,9 @@ import kotlin.test.assertIs
 import kotlin.test.assertNull
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Instant
+
+private fun decodeAwaitEventsRequest(input: String): AwaitEventsRequest =
+    Json.decodeFromString(AwaitEventsRequest.serializer(), input)
 
 val awaitEventToolsTest by testSuite {
     test("serialized await_event schema requires a nonempty array of closed tagged variants") {
@@ -39,7 +43,8 @@ val awaitEventToolsTest by testSuite {
             val type = assertIs<JsonPrimitive>(
                 assertIs<JsonArray>(fields.getValue("type").jsonObject.getValue("enum")).single(),
             ).content
-            assertEquals(fields.keys.map(::JsonPrimitive).toSet(), assertIs<JsonArray>(obj["required"]).toSet())
+            val required = fields.keys - setOf("expected_turn_id", "expected_cache_nonce")
+            assertEquals(required.map(::JsonPrimitive).toSet(), assertIs<JsonArray>(obj["required"]).toSet())
             if (type == "acp_session_stopped") {
                 val sessionId = fields.getValue("acp_session_id").jsonObject
                 assertEquals(JsonPrimitive("integer"), sessionId["type"])
@@ -53,8 +58,9 @@ val awaitEventToolsTest by testSuite {
                 "user_message" to emptySet(),
                 "ask_user_answered" to emptySet(),
                 "schedule_triggered" to emptySet(),
-                "terminal_exited" to setOf("session_id"),
-                "acp_session_stopped" to setOf("acp_session_id"),
+                "terminal_exited" to setOf("terminal_id"),
+                "acp_session_stopped" to setOf("acp_session_id", "expected_turn_id"),
+                "agent_stopped" to setOf("agent_id", "expected_cache_nonce"),
                 "timeout" to setOf("duration_ms"),
             ),
             fieldsByType,
@@ -62,19 +68,21 @@ val awaitEventToolsTest by testSuite {
     }
 
     test("all await branches round trip; timeout anchors the shortest delay") {
+        val terminal = EnvironmentTerminalRef("AAAAAAAAAAAAAAAAAAAAAA")
         val inputs = AwaitEventArguments(listOf(
             AwaitEventInput.UserMessage,
             AwaitEventInput.AskUserAnswered,
             AwaitEventInput.ScheduleTriggered,
-            AwaitEventInput.TerminalExited(11),
-            AwaitEventInput.AcpSessionStopped(Int.MAX_VALUE),
-            AwaitEventInput.TerminalExited(11),
+            AwaitEventInput.TerminalExited(terminal),
+            AwaitEventInput.AcpSessionStopped(Int.MAX_VALUE, "turn-1"),
+            AwaitEventInput.AgentStopped(0, 9L),
+            AwaitEventInput.TerminalExited(terminal),
             AwaitEventInput.Timeout(5000),
             AwaitEventInput.Timeout(250),
         ), name = "等待后台任务 🧪")
         val encoded = OpenAiJsonCodec.encodeToString(AwaitEventArguments.serializer(), inputs)
         assertEquals(inputs, decodeAwaitEventArguments(encoded))
-        assertEquals(setOf(11), inputs.terminalIds)
+        assertEquals(setOf(terminal), inputs.terminalIds)
         val started = Instant.parse("2026-11-18T00:00:00.001Z")
         assertEquals(started + 250.milliseconds, inputs.timeoutAt(started))
         assertNull(AwaitEventArguments(listOf(AwaitEventInput.UserMessage), name = "Wait for input").timeoutAt(started))
@@ -110,7 +118,9 @@ val awaitEventToolsTest by testSuite {
             ""","events":[{"type":"terminal_exited"}]""",
             ""","events":[{"type":"terminal_exited","session_id":true}]""",
             ""","events":[{"type":"terminal_exited","session_id":"11"}]""",
+            ""","events":[{"type":"terminal_exited","session_id":11}]""",
             ""","events":[{"type":"terminal_exited","session_id":2147483648}]""",
+            ""","events":[{"type":"terminal_exited","terminal_id":"AAAAAAAAAAAAAAAAAAAAAB"}]""",
             ""","events":[{"type":"timeout","duration_ms":0}]""",
             ""","events":[{"type":"timeout","duration_ms":-1}]""",
             ""","events":[{"type":"timeout","duration_ms":0.01}]""",
@@ -119,6 +129,51 @@ val awaitEventToolsTest by testSuite {
             assertFailsWith<IllegalArgumentException>(input) {
                 decodeAwaitEventArguments("""{"name":"Wait for input"$input}""")
             }
+        }
+    }
+
+    test("CLI wait supports all four targets, no timeout, and the shortest of multiple timeouts") {
+        val request = decodeAwaitEventsRequest("""
+            {"events":[
+                {"type":"terminal_exited","terminal_id":"AAAAAAAAAAAAAAAAAAAAAA"},
+                {"type":"acp_session_stopped","acp_session_id":12,"expected_turn_id":"turn-1"},
+                {"type":"agent_stopped","agent_id":0,"expected_cache_nonce":9007199254740997},
+                {"type":"ask_user_answered","agent_id":3,"ask_id":0}
+            ]}
+        """.trimIndent())
+        assertEquals(listOf(
+            CliAwaitEventInput.TerminalExited(EnvironmentTerminalRef("AAAAAAAAAAAAAAAAAAAAAA")),
+            CliAwaitEventInput.AcpSessionStopped(12, "turn-1"),
+            CliAwaitEventInput.AgentStopped(0, 9007199254740997),
+            CliAwaitEventInput.AskUserAnswered(3, 0),
+        ), request.events)
+        assertNull(request.timeoutDelay)
+        val finite = request.copy(events = request.events + listOf(
+            CliAwaitEventInput.Timeout(1_200_000), CliAwaitEventInput.Timeout(960_000),
+        ))
+        assertEquals(960_000.milliseconds, finite.timeoutDelay)
+        assertEquals(finite, decodeAwaitEventsRequest(Json.encodeToString(AwaitEventsRequest.serializer(), finite)))
+    }
+
+    test("CLI wait rejects wrong root and event shapes, unknown fields and noninteger timeouts") {
+        for (input in listOf(
+            "[]", "{}", """{"events":[]}""", """{"events":null}""",
+            """{"events":[false]}""", """{"events":[{"type":7}]}""",
+            """{"events":[{"type":"user_message"}]}""",
+            """{"events":[{"type":"timeout","duration_ms":1}],"name":"wait"}""",
+            """{"events":[{"type":"timeout","duration_ms":1,"wrong":2}]}""",
+            """{"events":[{"type":"terminal_exited","session_id":7}]}""",
+            """{"events":[{"type":"terminal_exited","terminal_id":7}]}""",
+            """{"events":[{"type":"acp_session_stopped","acp_session_id":"12"}]}""",
+            """{"events":[{"type":"acp_session_stopped","acp_session_id":1,"expected_turn_id":" "}]}""",
+            """{"events":[{"type":"agent_stopped","agent_id":-1}]}""",
+            """{"events":[{"type":"agent_stopped","agent_id":0,"expected_cache_nonce":"1"}]}""",
+            """{"events":[{"type":"ask_user_answered","agent_id":1}]}""",
+            """{"events":[{"type":"ask_user_answered","agent_id":1,"ask_id":1.0}]}""",
+        ) + listOf(
+            "0", "-1", "1.0", "1e1", "01", "\"1\"", "null", "true", "9223372036854775807", "9223372036854775808",
+        ).map { """{"events":[{"type":"timeout","duration_ms":$it}]}""" }) {
+            assertFailsWith<IllegalArgumentException>(input) { decodeAwaitEventsRequest(input) }
         }
     }
 

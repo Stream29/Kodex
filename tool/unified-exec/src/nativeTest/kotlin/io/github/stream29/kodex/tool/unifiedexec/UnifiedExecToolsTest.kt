@@ -229,7 +229,7 @@ val unifiedExecToolsTest by testSuite {
 
     test("exec_command describes platform-specific yield timing exactly") {
         val windowsDescription =
-            "Required. Maximum time to wait before returning a session ID for a still-running command. " +
+            "Required. Maximum time to wait before returning terminal_id for a still-running command. " +
                 "Commands that finish sooner return immediately. Choose a value for each call from the " +
                 "command's expected duration. Effective range on Windows is 10000-600000 ms."
         assertEquals(
@@ -240,7 +240,7 @@ val unifiedExecToolsTest by testSuite {
         assertFalse(windowsDescription.contains("omit", ignoreCase = true))
 
         val posixDescription =
-            "Required. Maximum time to wait before returning a session ID for a still-running command. " +
+            "Required. Maximum time to wait before returning terminal_id for a still-running command. " +
                 "Commands that finish sooner return immediately. Choose a value for each call from the " +
                 "command's expected duration. Effective range is 250-600000 ms."
         assertEquals(
@@ -443,7 +443,8 @@ val unifiedExecToolsTest by testSuite {
                 assertEquals(0, result.exitCode)
                 assertTrue(result.output.contains("tty=yes"))
             } else {
-                val session = assertNotNull(client.activeSessions.value[assertNotNull(result.sessionId)])
+                val terminalId = assertNotNull(result.terminalId)
+                val session = client.activeSessions.value.values.single { it.terminalId == terminalId }
                 assertEquals(0, withTimeout(10.seconds) { session.exitCode.first { it != null } })
                 assertTrue(session.readOutput().renderedBytes().decodeToString().contains("tty=yes"))
             }
@@ -529,8 +530,9 @@ val unifiedExecToolsTest by testSuite {
             ).requireUnifiedExecOutput()
 
             assertNull(output.exitCode)
-            val sessionId = assertNotNull(output.sessionId)
-            val session = assertNotNull(client.activeSessions.value[sessionId])
+            assertNull(output.sessionId)
+            val terminalId = assertNotNull(output.terminalId)
+            val session = client.activeSessions.value.values.single { it.terminalId == terminalId }
             assertEquals(SystemTemporaryDirectory, session.cwd)
         } finally {
             client.close()

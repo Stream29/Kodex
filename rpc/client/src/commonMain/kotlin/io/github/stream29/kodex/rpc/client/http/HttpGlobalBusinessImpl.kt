@@ -12,10 +12,9 @@ import io.github.stream29.kodex.rpc.contract.http.BusinessRequests as B
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusiness
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusinessRoutes as G
 import io.github.stream29.kodex.rpc.models.*
+import io.github.stream29.kodex.tool.awaitevent.AwaitEventsRequest
 import io.github.stream29.kodex.utils.shellclient.StdoutSlice
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.emitAll
-import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.transformWhile
 import kotlinx.serialization.json.JsonObject
 
@@ -169,16 +168,8 @@ private class HttpGlobalBusiness(
         request: EnvironmentTerminalWriteRequest,
     ): EnvironmentTerminalOutputResult = http.unary(G.writeEnvironmentTerminal, P.Terminal(ref), request)
 
-    override fun awaitEnvironmentTerminals(
-        request: EnvironmentTerminalAwaitRequest,
-    ): Flow<EnvironmentTerminalAwaitState> = flow {
-        emitAll(
-            http.snapshots(G.awaitEnvironmentTerminals, Unit, request).transformWhile { state ->
-                emit(state)
-                !state.allDone && !state.timedOut
-            },
-        )
-    }
+    override fun awaitEvents(request: AwaitEventsRequest): Flow<AwaitEventsResult> =
+        http.snapshots(G.awaitEvents, Unit, request)
 
     override suspend fun killEnvironmentTerminal(ref: EnvironmentTerminalRef) =
         http.unary(G.killEnvironmentTerminal, P.Terminal(ref), Unit)

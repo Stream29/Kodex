@@ -9,6 +9,8 @@ import io.github.stream29.kodex.agentruntime.contract.AcpAwaitRegistrar
 import io.github.stream29.kodex.agentruntime.contract.AcpAwaitRegistrarContext
 import io.github.stream29.kodex.agentruntime.contract.AgentRuntime
 import io.github.stream29.kodex.agentruntime.contract.AgentStopEvent
+import io.github.stream29.kodex.agentruntime.contract.AwaitLifecycleObserver
+import io.github.stream29.kodex.agentruntime.contract.AwaitLifecycleObserverContext
 import io.github.stream29.kodex.agentruntime.contract.ConcurrentAgentRuntimeResumeException
 import io.github.stream29.kodex.agentruntime.contract.PendingAwaitDeadline
 import io.github.stream29.kodex.agentsession.contract.KodexAgentDependencies
@@ -43,9 +45,12 @@ import io.github.stream29.kodex.openai.CompactionPhase
 import io.github.stream29.kodex.openai.CompactionReason
 import io.github.stream29.kodex.openai.CompactionTrigger
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventOutput
+import io.github.stream29.kodex.tool.awaitevent.AwaitEventTrigger
 import io.github.stream29.kodex.tool.contract.Tool
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
+import io.github.stream29.kodex.tool.unifiedexec.EnvironmentTerminalRef
 import io.github.stream29.kodex.tool.unifiedexec.UnifiedExecClient
+import io.github.stream29.kodex.tool.unifiedexec.UnifiedExecProcessSession
 import io.github.stream29.kodex.utils.logging.agent
 import io.github.stream29.kodex.utils.logging.global
 import io.github.stream29.kodex.utils.logging.session
@@ -53,6 +58,7 @@ import io.github.stream29.kodex.utils.logging.tool
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.cancel
@@ -65,13 +71,26 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.conflate
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.flow.filter
+import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.merge
+import kotlinx.coroutines.flow.retry
+import kotlinx.coroutines.flow.takeWhile
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlin.concurrent.atomics.AtomicBoolean
 import kotlin.concurrent.atomics.AtomicInt
+import kotlin.concurrent.atomics.AtomicReference
 import kotlin.concurrent.atomics.ExperimentalAtomicApi
 import kotlin.concurrent.atomics.decrementAndFetch
 import kotlin.concurrent.atomics.incrementAndFetch
@@ -95,6 +114,7 @@ public fun KodexAgentState.buildMasterAgentRuntime(
     environmentId: String,
     acpAwaitRegistrar: AcpAwaitRegistrar? = coroutineContext[AcpAwaitRegistrarContext]?.registrar,
     recoverInterruptedTurns: Boolean = false,
+    awaitLifecycleObserver: AwaitLifecycleObserver? = coroutineContext[AwaitLifecycleObserverContext]?.observer,
 ): AgentRuntime {
     val sessionLogger = RuntimeLogger.session(storage.agentId?.value)
     return try {
@@ -135,7 +155,8 @@ public fun KodexAgentState.buildMasterAgentRuntime(
                 turnStore = turnStore,
                 acpAwaitRegistrar = acpAwaitRegistrar,
                 recoverInterruptedTurns = recoverInterruptedTurns,
-            )
+                awaitLifecycleObserver = awaitLifecycleObserver,
+            ).also { it.observeParkedLifecycleAwaits() }
         } catch (failure: Throwable) {
             logger.error(failure) { "Agent runtime failed to open." }
             throw failure
@@ -163,7 +184,7 @@ private interface ActiveTurnLease {
     suspend fun tryFinishIfIdle(): Boolean
 }
 
-@OptIn(ExperimentalAtomicApi::class, kotlin.uuid.ExperimentalUuidApi::class)
+@OptIn(ExperimentalAtomicApi::class, ExperimentalCoroutinesApi::class, kotlin.uuid.ExperimentalUuidApi::class)
 private class AgentRuntimeImpl(
     private val delegate: ResumableAgentLayer,
     override val unifiedExecToolClient: UnifiedExecClient,
@@ -174,6 +195,7 @@ private class AgentRuntimeImpl(
     override val turnStore: TurnStore,
     private val acpAwaitRegistrar: AcpAwaitRegistrar?,
     private val recoverInterruptedTurns: Boolean,
+    private val awaitLifecycleObserver: AwaitLifecycleObserver?,
 ) : AgentRuntime, KodexAgentState by delegate {
     private val turnAgentId: AgentId = delegate.agentId ?: AgentId(0)
     private val runningTurnSlot: MutableStateFlow<Job?> = MutableStateFlow(null)
@@ -184,6 +206,7 @@ private class AgentRuntimeImpl(
 
     private val needsSubmittedSteerDrain: AtomicBoolean = AtomicBoolean(false)
     private val inFlightExitHandoffs: AtomicInt = AtomicInt(0)
+    private val lifecycleMonitor = AtomicReference<Job?>(null)
     private val mutableStopEvents: MutableSharedFlow<AgentStopEvent> = MutableSharedFlow(
         replay = 0,
         extraBufferCapacity = 64,
@@ -196,6 +219,7 @@ private class AgentRuntimeImpl(
     override fun shouldHoldResidency(): Boolean =
         runningTurnSlot.value != null ||
             unifiedExecToolClient.hasActiveResidencyClaim ||
+            parkedLifecycleAwaits(delegate.state.value).isNotEmpty() ||
             inFlightExitHandoffs.load() > 0
 
     override suspend fun getPendingSteer(): List<AgentCommit.Steerable> =
@@ -223,6 +247,89 @@ private class AgentRuntimeImpl(
         return job
     }
 
+    private fun parkedLifecycleAwaits(state: KodexAgentStateValue): List<PendingAwait> {
+        val tools = (state as? KodexAgentStateValue.ToolPending)?.events ?: return emptyList()
+        val awaits = tools.filterIsInstance<PendingAwait>()
+        return awaits.takeIf { it.size == tools.size && it.any { pending ->
+            pending.arguments.terminalIds.isNotEmpty() ||
+                pending.arguments.events.any { event -> event is AwaitEventInput.AgentStopped }
+        } }.orEmpty()
+    }
+
+    fun observeParkedLifecycleAwaits() {
+        if (parkedLifecycleAwaits(delegate.state.value).isEmpty()) return
+        val monitor = launch(start = CoroutineStart.LAZY) {
+            combine(delegate.state, runningTurn) { state, turn ->
+                val awaits = parkedLifecycleAwaits(state)
+                if (awaits.isEmpty()) null else if (turn != null) emptyList() else awaits
+            }.distinctUntilChanged().flatMapLatest { awaits ->
+                when {
+                    awaits == null -> flowOf(null)
+                    awaits.isEmpty() -> emptyFlow()
+                    else -> lifecycleObservations(awaits).merge().map { awaits }
+                }
+            }.conflate().takeWhile { it != null }.filterNotNull().collect { expected ->
+                launchAwaitCheck(AwaitWake.Lifecycle(expected)).join()
+            }
+        }
+        lifecycleMonitor.exchange(monitor)?.cancel()
+        monitor.start()
+    }
+
+    private fun lifecycleObservations(awaits: List<PendingAwait>): List<Flow<Unit>> =
+        awaits.flatMap { it.arguments.events }.distinct().mapNotNull { event ->
+            when (event) {
+                is AwaitEventInput.TerminalExited -> event.terminalId?.let { ref ->
+                    val localState = unifiedExecToolClient.activeSessions.map { sessions ->
+                        sessions.values.firstOrNull { it.terminalId == ref }
+                    }.distinctUntilChanged().flatMapLatest { local ->
+                        if (local == null) {
+                            flowOf(null)
+                        } else {
+                            combine(local.exitCode, local.unavailableState) { _, _ -> local.awaitTerminal() }
+                        }
+                    }
+                    val sharedState = awaitLifecycleObserver?.observeTerminal(ref) ?: flowOf(null)
+                    combine(localState, sharedState) { local, shared -> terminalLevel(local, shared) }
+                        .readyWhen { it?.state != AwaitLifecycleObserver.TerminalState.Running }
+                }
+                is AwaitEventInput.AgentStopped ->
+                    if (event.agentId == agentId?.value) flowOf(Unit)
+                    else (awaitLifecycleObserver?.observeAgent(AgentId(event.agentId)) ?: flowOf(null))
+                        .readyWhen { it == null || it.hasStopped(event.expectedCacheNonce) }
+                else -> null
+            }
+        }.map { source ->
+            source.retry { failure ->
+                if (failure is CancellationException) throw failure
+                if (failure !is Exception) return@retry false
+                logger.warn(failure) { "Await event observation interrupted; will recheck the target." }
+                delay(1_000)
+                true
+            }
+        }
+
+    private fun <T> Flow<T>.readyWhen(isReady: (T) -> Boolean): Flow<Unit> =
+        distinctUntilChanged().filter(isReady).map { }
+
+    private fun terminalLevel(
+        local: AwaitLifecycleObserver.Terminal?,
+        shared: AwaitLifecycleObserver.Terminal?,
+    ): AwaitLifecycleObserver.Terminal? =
+        if (local?.state == AwaitLifecycleObserver.TerminalState.Exited) local
+        else if (shared?.state == AwaitLifecycleObserver.TerminalState.Exited) shared
+        else if (local?.state == AwaitLifecycleObserver.TerminalState.Disconnected) local
+        else shared ?: local
+
+    private fun UnifiedExecProcessSession.awaitTerminal(): AwaitLifecycleObserver.Terminal {
+        val code = exitCode.value
+        return when {
+            code != null -> AwaitLifecycleObserver.Terminal(AwaitLifecycleObserver.TerminalState.Exited, code)
+            isUnavailable -> AwaitLifecycleObserver.Terminal(AwaitLifecycleObserver.TerminalState.Disconnected)
+            else -> AwaitLifecycleObserver.Terminal(AwaitLifecycleObserver.TerminalState.Running)
+        }
+    }
+
     private fun launchAwaitCheck(wake: AwaitWake): Job = launch(start = CoroutineStart.UNDISPATCHED) {
         while (isActive) {
             runningTurnSlot.first { it == null }
@@ -230,7 +337,8 @@ private class AgentRuntimeImpl(
                 runAdmittedTurn(wake)
                 break
             } catch (_: ConcurrentAgentRuntimeResumeException) {
-                // A caller took the slot after the observer saw it idle. Wait for the next release.
+                // A caller took the slot or another runtime owns the durable lease.
+                delay(50)
             } catch (cancellation: CancellationException) {
                 throw cancellation
             } catch (_: Exception) {
@@ -308,7 +416,9 @@ private class AgentRuntimeImpl(
                     }
                     break
                 }
-                if (!parkedOnAwaitEvent) {
+                if (parkedOnAwaitEvent) {
+                    observeParkedLifecycleAwaits()
+                } else {
                     emitStopEventsOnNormalStop(before)
                 }
                 logger.info { "Agent turn completed." }
@@ -414,39 +524,46 @@ private class AgentRuntimeImpl(
             }
             is AwaitWake.Terminal -> {
                 val terminal = activeSessions[wake.terminalId]
-                if (wake.expected !in awaits || wake.terminalId !in wake.expected.arguments.terminalIds ||
+                if (wake.expected !in awaits || wake.terminalId !in wake.expected.arguments.legacyTerminalIds ||
                     (terminal != null && terminal.exitCode.value == null && !terminal.isUnavailable)
                 ) {
                     return@modify AwaitResolution.Inactive
                 }
             }
+            is AwaitWake.Lifecycle -> if (wake.expected != awaits) return@modify AwaitResolution.Inactive
             null -> Unit
         }
 
         val hasSteer = turnStore.listPendingSteers(turnAgentId).isNotEmpty()
         val missingByCall = if (hasSteer) emptyMap() else awaits.associate { pending ->
-            pending.callId to pending.arguments.terminalIds.filter { it !in activeSessions }
+            pending.callId to pending.arguments.legacyTerminalIds.filter { it !in activeSessions }
         }.filterValues { it.isNotEmpty() }
         val unavailableByCall = if (hasSteer) emptyMap() else awaits.associate { pending ->
-            pending.callId to pending.arguments.terminalIds.filter { activeSessions[it]?.isUnavailable == true }
+            pending.callId to pending.arguments.legacyTerminalIds.filter { activeSessions[it]?.isUnavailable == true }
         }.filterValues { it.isNotEmpty() }
         val exited = if (hasSteer || missingByCall.isNotEmpty() || unavailableByCall.isNotEmpty()) emptyList() else {
-            awaits.flatMap { it.arguments.terminalIds }.distinct().mapNotNull { id ->
+            awaits.flatMap { it.arguments.legacyTerminalIds }.distinct().mapNotNull { id ->
                 val session = activeSessions[id] ?: return@mapNotNull null
                 val code = session.exitCode.value ?: return@mapNotNull null
                 StableTerminalExitedEvent(id, session.arguments.name, session.arguments.command, code)
             }
         }
         val exitedIds = exited.mapTo(mutableSetOf()) { it.sessionId }
+        val lifecycleChecks = if (hasSteer) emptyMap() else awaits.associate { pending ->
+            pending.callId to checkLifecycleAwait(pending, activeSessions)
+        }
         val acpChecks = mutableMapOf<String, AcpAwaitCheck>()
-        val completeWithoutAcp = hasSteer || missingByCall.isNotEmpty() || unavailableByCall.isNotEmpty() || exited.isNotEmpty() ||
-            awaits.any { it.timeoutAt?.let { deadline -> deadline <= now } == true }
-        if (!completeWithoutAcp) {
+        val due = awaits.any { it.timeoutAt?.let { deadline -> deadline <= now } == true }
+        val alreadyFinishing = missingByCall.isNotEmpty() || unavailableByCall.isNotEmpty() ||
+            exited.isNotEmpty() || due || lifecycleChecks.values.any { it.failure != null || it.triggered.isNotEmpty() }
+        if (!hasSteer) {
             for (pending in awaits) {
-                acpChecks[pending.callId] = checkAcpAwait(pending)
+                acpChecks[pending.callId] = checkAcpAwait(pending, register = !alreadyFinishing)
             }
         }
-        val completeBatch = completeWithoutAcp || acpChecks.values.any { it.ready || it.failure != null }
+        val triggered = (lifecycleChecks.values.flatMap { it.triggered } + acpChecks.values.flatMap { it.triggered }).distinct()
+        val completeBatch = hasSteer || alreadyFinishing || acpChecks.values.any { it.triggered.isNotEmpty() || it.failure != null }
+        if (wake is AwaitWake.Lifecycle && !completeBatch) return@modify AwaitResolution.Parked
 
         if (exited.isNotEmpty()) {
             turnStore.enqueueControl(
@@ -461,7 +578,7 @@ private class AgentRuntimeImpl(
         for (pending in awaits) {
             val missing = missingByCall[pending.callId]
             val unavailable = unavailableByCall[pending.callId]
-            val terminalIds = pending.arguments.terminalIds
+            val terminalIds = pending.arguments.legacyTerminalIds
             val singleTerminalOnly = terminalIds.size == 1 && pending.arguments.events.all { it is AwaitEventInput.TerminalExited }
             val result = when {
                 hasSteer -> StableAwaitEventResult.Output(AwaitEventOutput(now))
@@ -471,6 +588,8 @@ private class AgentRuntimeImpl(
                 unavailable != null -> StableAwaitEventResult.Failure(
                     "Terminal session(s) became unavailable due to remote disconnect: ${unavailable.joinToString(", ")}",
                 )
+                lifecycleChecks[pending.callId]?.failure != null ->
+                    StableAwaitEventResult.Failure(checkNotNull(lifecycleChecks.getValue(pending.callId).failure))
                 acpChecks[pending.callId]?.failure != null ->
                     StableAwaitEventResult.Failure(checkNotNull(acpChecks.getValue(pending.callId).failure))
                 singleTerminalOnly && terminalIds.none { it in exitedIds } &&
@@ -478,7 +597,9 @@ private class AgentRuntimeImpl(
                     StableAwaitEventResult.Failure(
                         "Awaiting only terminal ${terminalIds.single()} can wait indefinitely. Add a timeout event.",
                     )
-                completeBatch -> StableAwaitEventResult.Output(AwaitEventOutput(now))
+                completeBatch -> StableAwaitEventResult.Output(
+                    AwaitEventOutput(now, triggered, timedOut = due && triggered.isEmpty() && exited.isEmpty()),
+                )
                 else -> null
             }
             if (result != null) {
@@ -504,35 +625,76 @@ private class AgentRuntimeImpl(
         AwaitResolution.Parked
     }
 
-    private data class AcpAwaitCheck(
-        val targets: Map<Int, String> = emptyMap(),
-        val ready: Boolean = false,
+    private data class LifecycleAwaitCheck(
+        val triggered: List<AwaitEventTrigger> = emptyList(),
         val failure: String? = null,
     )
 
-    private suspend fun checkAcpAwait(pending: PendingAwait): AcpAwaitCheck {
-        val ids = pending.arguments.events.filterIsInstance<AwaitEventInput.AcpSessionStopped>()
-            .map { it.acpSessionId }.distinct()
-        if (ids.isEmpty()) return AcpAwaitCheck()
+    private suspend fun checkLifecycleAwait(
+        pending: PendingAwait,
+        activeSessions: Map<Int, UnifiedExecProcessSession>,
+    ): LifecycleAwaitCheck {
+        val triggered = mutableListOf<AwaitEventTrigger>()
+        for (id in pending.arguments.terminalIds) {
+            val local = activeSessions.values.firstOrNull { it.terminalId == id }?.awaitTerminal()
+            val terminal = terminalLevel(local, awaitLifecycleObserver?.terminal(id))
+                ?: return LifecycleAwaitCheck(failure = "Unknown or expired terminal ID: ${id.value}")
+            val status = when (terminal.state) {
+                AwaitLifecycleObserver.TerminalState.Running -> null
+                AwaitLifecycleObserver.TerminalState.Exited -> AwaitEventTrigger.TerminalExited.Status.Exited
+                AwaitLifecycleObserver.TerminalState.Disconnected -> AwaitEventTrigger.TerminalExited.Status.Disconnected
+            }
+            if (status != null) triggered += AwaitEventTrigger.TerminalExited(id, status, terminal.exitCode)
+        }
+        for (event in pending.arguments.events.filterIsInstance<AwaitEventInput.AgentStopped>().distinct()) {
+            val id = AgentId(event.agentId)
+            if (id == agentId) return LifecycleAwaitCheck(failure = "An Agent cannot await its own stop.")
+            val target = awaitLifecycleObserver?.agent(id)
+                ?: return LifecycleAwaitCheck(failure = "Unknown Agent ID: ${event.agentId}")
+            if (target.hasStopped(event.expectedCacheNonce)) {
+                triggered += AwaitEventTrigger.AgentStopped(event.agentId, target.cacheNonce)
+            }
+        }
+        return LifecycleAwaitCheck(triggered)
+    }
+
+    private data class AcpAwaitCheck(
+        val targets: Map<Int, String> = emptyMap(),
+        val triggered: List<AwaitEventTrigger.AcpSessionStopped> = emptyList(),
+        val failure: String? = null,
+    )
+
+    private suspend fun checkAcpAwait(pending: PendingAwait, register: Boolean): AcpAwaitCheck {
+        val inputs = pending.arguments.events.filterIsInstance<AwaitEventInput.AcpSessionStopped>().distinct()
+        if (inputs.isEmpty()) return AcpAwaitCheck()
         // An isolated host can still supply an explicit steer without a backing ACP service.
         val registrar = acpAwaitRegistrar ?: return AcpAwaitCheck()
         val owner = agentId ?: return AcpAwaitCheck(failure = "A stored agent is required to await ACP sessions.")
-        val targets = pending.acpTargets.toMutableMap()
-        for (id in ids) {
+        val targets = mutableMapOf<Int, String>()
+        val triggered = mutableListOf<AwaitEventTrigger.AcpSessionStopped>()
+        for (input in inputs) {
+            val id = input.acpSessionId
+            val anchor = input.expectedTurnId ?: pending.acpTargets[id]
             when (val state = registrar.state(id)) {
                 AcpAwaitRegistrar.State.Missing -> {
-                    if (id in targets) return AcpAwaitCheck(ready = true)
-                    return AcpAwaitCheck(failure = "Unknown ACP session ID: $id")
+                    if (id !in pending.acpTargets) return AcpAwaitCheck(failure = "Unknown ACP session ID: $id")
+                    triggered += AwaitEventTrigger.AcpSessionStopped(id, anchor)
                 }
-                AcpAwaitRegistrar.State.Stopped -> return AcpAwaitCheck(ready = true)
+                AcpAwaitRegistrar.State.Stopped -> triggered += AwaitEventTrigger.AcpSessionStopped(id, anchor)
                 is AcpAwaitRegistrar.State.Running -> {
-                    val expectedTurn = targets.getOrPut(id) { state.turnId }
-                    if (expectedTurn != state.turnId) return AcpAwaitCheck(ready = true)
+                    if (anchor != null && anchor != state.turnId) {
+                        triggered += AwaitEventTrigger.AcpSessionStopped(id, anchor)
+                    } else {
+                        targets[id] = state.turnId
+                    }
                 }
             }
         }
-        val ready = targets.any { (id, turnId) -> registrar.registerOrCheckReady(id, turnId, owner) }
-        return AcpAwaitCheck(targets, ready)
+        if (register && triggered.isEmpty()) {
+            val raced = targets.entries.firstOrNull { (id, turnId) -> registrar.registerOrCheckReady(id, turnId, owner) }
+            if (raced != null) triggered += AwaitEventTrigger.AcpSessionStopped(raced.key, raced.value)
+        }
+        return AcpAwaitCheck(targets, triggered)
     }
 
     private enum class AwaitResolution { Inactive, Completed, Parked }
@@ -540,6 +702,7 @@ private class AgentRuntimeImpl(
     private sealed interface AwaitWake {
         data class Deadline(val expected: PendingAwaitDeadline) : AwaitWake
         data class Terminal(val expected: PendingAwait, val terminalId: Int) : AwaitWake
+        data class Lifecycle(val expected: List<PendingAwait>) : AwaitWake
     }
 
     private suspend fun isAcceptedResumeStart(beforeIndex: Int): Boolean =

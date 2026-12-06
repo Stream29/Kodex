@@ -30,6 +30,7 @@ import kotlin.concurrent.atomics.AtomicInt
 import kotlin.concurrent.atomics.ExperimentalAtomicApi
 import kotlin.concurrent.atomics.decrementAndFetch
 import kotlin.concurrent.atomics.incrementAndFetch
+import kotlin.io.encoding.Base64
 import kotlin.random.Random
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
@@ -126,6 +127,7 @@ public actual class UnifiedExecToolClient internal constructor(
             sessionId = sessionId,
             originalTokenCount = truncated.originalTokenCount,
             output = truncated.text,
+            terminalId = managed.terminalId.takeIf { read.exitCode == null },
         )
     }
 
@@ -204,6 +206,10 @@ internal class ManagedProcessSession(
 ) : UnifiedExecProcessSession {
     @OptIn(ExperimentalUuidApi::class)
     override val registrationNonce: String = Uuid.random().toString()
+    @OptIn(ExperimentalUuidApi::class)
+    override val terminalId: EnvironmentTerminalRef = EnvironmentTerminalRef(
+        Base64.UrlSafe.encode(Uuid.random().toByteArray()).trimEnd('='),
+    )
     internal var retentionJob: Job? = null
     private val mutableExitCode: MutableStateFlow<Int?> = MutableStateFlow(null)
     override val exitCode: StateFlow<Int?> = mutableExitCode.asStateFlow()

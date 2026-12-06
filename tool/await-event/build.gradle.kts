@@ -14,6 +14,7 @@ kotlin {
                 api(libs.kotlinx.serialization.core)
                 implementation(libs.kotlinx.serialization.json)
                 implementation(project(":tool-intent-name"))
+                api(project(":tool-unified-exec-contract"))
                 api(project(":openai-models"))
                 api(libs.kotlinx.schema.json)
             }

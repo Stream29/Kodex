@@ -64,9 +64,9 @@ public data class WriteStdinArguments(
  * JSON result returned by `exec_command` (and recorded in historical `write_stdin` commits).
  *
  * @property exitCode Nullable while the process is still running; `null` means
- * the command moved to the background under [sessionId].
- * @property sessionId Non-null when the command is still running in the background;
- * `null` when the command completed within the initial wait window.
+ * the command moved to the background under [terminalId].
+ * @property terminalId Address of a still-running command, if any.
+ * @property sessionId Legacy identifier retained for reading historical tool results.
  * @property chunkId Identifier of this output chunk, not a process/session ID.
  * @property wallTimeSeconds Elapsed time spent in this client call.
  * @property originalTokenCount Approximate token count before truncation for
@@ -87,6 +87,8 @@ public data class UnifiedExecOutput(
     @SerialName("original_token_count")
     public val originalTokenCount: Long,
     public val output: String,
+    @SerialName("terminal_id")
+    public val terminalId: EnvironmentTerminalRef? = null,
 )
 
 /** Invalid request, unavailable session, or local process failure reported by unified exec. */

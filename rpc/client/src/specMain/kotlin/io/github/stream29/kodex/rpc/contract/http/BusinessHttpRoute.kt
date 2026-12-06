@@ -19,7 +19,7 @@ public enum class BusinessHttpResponse(public val status: Int, public val event:
 /** Admission is separate from transport credentials and the domain's object/lifecycle validation. */
 public enum class BusinessPolicy {
     OperatorOnly, OperatorBearerSqlOnly, AgentCliAllowedReadOnly, AgentCliAllowedMcp, AgentCliAllowedEnvironmentConnect, AgentCliAllowedEnvironmentTerminal, AgentCliOwnAgentScoped, AgentCliAllowedAcpSession, AgentCliAllowedAcpSql,
-    AcpCliOwnSessionScoped, CliOwnScheduleTargetScoped, AuthenticatedOperatorOrCli,
+    AcpCliOwnSessionScoped, CliOwnScheduleTargetScoped, AuthenticatedOperatorOrCli, CliAllowedEventAwait,
 }
 
 /** Identities *after* authentication (including same-origin/CSRF checks for Cookie requests). */
@@ -69,6 +69,8 @@ public enum class BusinessRecovery {
     RefreshSnapshot,
     /** A clean EOF completes this stream. Reconnecting could replay already-delivered values. */
     FiniteStream,
+    /** One final snapshot, with caller-managed retries so the body can be adjusted. */
+    SingleSnapshot,
     /** On incomplete stream, GET the same ref before reconnecting; do not restart OAuth. */
     ReadOAuthAttempt,
     /** Use the same field and last applied UTF-8 byte offset or explicitly resynchronize. */

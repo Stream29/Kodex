@@ -139,7 +139,7 @@ public class CloudEnvironmentRuntimeBridge(
         attachedTerminalStore = store
     }
 
-    private fun currentTerminalStore(): EnvironmentTerminalStore? =
+    internal fun currentTerminalStore(): EnvironmentTerminalStore? =
         attachedTerminalStore ?: hubState.value?.terminalStore ?: fallbackTerminalStore?.also { store ->
             hubState.value?.let { if (it.terminalStore == null) it.attachTerminalStore(store) }
         }
@@ -540,16 +540,15 @@ internal class RemoteUnifiedExecClient(
                             chunkId = nextRemoteChunkId(),
                             wallTimeSeconds = wallSeconds,
                             exitCode = null,
-                            sessionId = sessionId,
                             originalTokenCount = approxTokens,
                             output = shellOutput.output,
+                            terminalId = remoteSession.terminalId,
                         )
                     } else {
                         UnifiedExecOutput(
                             chunkId = nextRemoteChunkId(),
                             wallTimeSeconds = wallSeconds,
                             exitCode = shellOutput.exitCode ?: 0,
-                            sessionId = null,
                             originalTokenCount = approxTokens,
                             output = shellOutput.output,
                         )
@@ -616,6 +615,10 @@ internal class RemoteUnifiedExecProcessSession(
     private val terminalRef: EnvironmentTerminalRef? = null,
     private val onEvict: (RemoteUnifiedExecProcessSession) -> Unit,
 ) : UnifiedExecProcessSession, RemoteTerminalHandle {
+    override val terminalId: EnvironmentTerminalRef = terminalRef ?: EnvironmentTerminalRef(
+        Base64.UrlSafe.encode(Uuid.random().toByteArray()).trimEnd('='),
+    )
+
     private val mutableExitCode: MutableStateFlow<Int?> = MutableStateFlow(null)
     override val exitCode: StateFlow<Int?> = mutableExitCode.asStateFlow()
 

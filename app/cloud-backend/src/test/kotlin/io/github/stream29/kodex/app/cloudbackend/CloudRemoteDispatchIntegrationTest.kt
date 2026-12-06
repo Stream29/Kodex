@@ -606,8 +606,8 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                         assertRejected("$envBName:/new", "offline")
 
                         val exec = ExecCommandArguments("printf ok", "Check daemon", yieldTimeMillis = 1000)
-                        val oldId = checkNotNull(execClient.execCommand(exec).sessionId)
-                        val oldTerminal = execClient.activeSessions.value.getValue(oldId)
+                        val oldId = checkNotNull(execClient.execCommand(exec).terminalId)
+                        val oldTerminal = execClient.activeSessions.value.values.single { it.terminalId == oldId }
                         withTrackOneCloudTestDaemon(baseHttp, handle, b, tokenB.plaintextToken, httpClient = http,
                             handleOperation = { op ->
                                 when (op) {
@@ -642,7 +642,7 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                             assertEquals("first-terminal", closed.await().registrationNonce)
                             val newTerminal = execClient.execCommand(exec)
                             assertEquals("B", newTerminal.output)
-                            assertNotEquals(oldId, assertNotNull(newTerminal.sessionId))
+                            assertNotEquals(oldId, assertNotNull(newTerminal.terminalId))
                             assertTrue(services.global.revokeEnvironment(a))
                             assertRejected("$envAName:/start", "revoked")
                             execClient.close()
@@ -795,7 +795,8 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                             val owner = checkNotNull(services.sessionRepository.openSessions.value[created])
                             val execClient = assertIs<RemoteUnifiedExecClient>(owner.runtime.unifiedExecToolClient)
                             val termA = execClient.execCommand(ExecCommandArguments("cat", "ws-term-a", yieldTimeMillis = 5))
-                            val termASid = assertNotNull(termA.sessionId)
+                            val termAId = assertNotNull(termA.terminalId)
+                            val oldTerminal = execClient.activeSessions.value.values.single { it.terminalId == termAId }
 
                             // Same logical path across environment A -> B succeeds atomically and moves group.
                             val switched = assertIs<AgentWorkspaceUpdateResult.Updated>(
@@ -811,7 +812,7 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                             assertTrue(groups.any { it.environmentId == b.value && it.cwd == sharedDir })
                             assertFalse(groups.any { it.environmentId == a.value && it.cwd == sharedDir })
                             assertFailsWith<UnifiedExecToolException> {
-                                execClient.activeSessions.value.getValue(termASid).writeStdin("after-switch", false)
+                                oldTerminal.writeStdin("after-switch", false)
                             }
 
                             // Stale baseline conflict rejects cleanly without mutation.

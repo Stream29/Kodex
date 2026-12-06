@@ -10,7 +10,7 @@ val unifiedExecContractConstantsTest by testSuite {
     test("tool name, description, and retention limit remain compile-time constants") {
         assertEquals("exec_command", ExecCommandName)
         assertEquals(
-            "Runs a command in a PTY, returning output or a session ID for ongoing interaction.",
+            "Runs a command in a PTY, returning output and terminal_id if the command is still running.",
             ExecCommandDescription,
         )
         assertEquals(600_000L, UnifiedExecCompletedSessionRetentionMillis)

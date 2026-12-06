@@ -80,9 +80,9 @@ public interface AgentRuntime : KodexAgentState {
      *   so the turn can continue instead of stalling in `ToolPending`.
      * - When pending steer is non-empty in [turnStore] at a pending `await_event` boundary, completes
      *   `await_event` with `AwaitEventOutput` and continues the turn to consume the steer.
-     * - Otherwise validates watched terminals, handles terminal exits and due timeouts, and rejects
-     *   a still-running terminal as the sole condition before parking. Accepted timeouts are armed
-     *   in storage before [runningTurn] is released.
+     * - Otherwise checks watched lifecycle conditions and due timeouts. If none is ready, it
+     *   parks the pending call and releases [runningTurn]. The persisted snapshot anchors future
+     *   checks so a late observation cannot revive a cleared call.
      *
      * Emits the corresponding [AgentStopEvent] onto [stopEvents] when an accepted turn finishes
      * at an assistant message or an unhandled failure.
@@ -175,8 +175,8 @@ public interface AgentRuntime : KodexAgentState {
 
     /**
      * `true` when the owning session must remain resident (active turn, in-flight terminal start,
-     * alive managed terminal, or in-flight terminal exit handoff). Completed historical terminal
-     * entries in post-exit retention do NOT hold residency.
+     * alive managed terminal, parked lifecycle observer, or in-flight legacy terminal handoff).
+     * Completed historical terminal entries in post-exit retention do NOT hold residency.
      */
     public fun shouldHoldResidency(): Boolean =
         runningTurn.value != null || unifiedExecToolClient.hasActiveResidencyClaim

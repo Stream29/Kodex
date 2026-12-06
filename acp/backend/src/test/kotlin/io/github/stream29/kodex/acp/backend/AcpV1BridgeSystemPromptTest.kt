@@ -109,10 +109,10 @@ class AcpV1BridgeSystemPromptTest {
     fun renderedAcpPromptSharesCliButNeverAdvertisesBuiltInTools() {
         val prompt = renderAcpSystemPromptAppend()
         assertEquals(renderSharedKodexCliInstructions() + "\n\n" + renderAcpSessionRuntimeInstructions(), prompt)
-        for (text in listOf("kodex tool list", "kodex search", "kodex image", "KODEX_ACP_SESSION_ID", "kodex terminal await")) {
+        for (text in listOf("kodex tool list", "kodex search", "kodex image", "KODEX_ACP_SESSION_ID", "kodex event await")) {
             assertContains(prompt, text)
         }
-        for (text in listOf("await_event", "set_cwd", "read_media", "exec_command", "kodex ask", "KODEX_AGENT_ID", "kodex agent complete", "kodex agent spawn")) {
+        for (text in listOf("await_event", "set_cwd", "read_media", "exec_command", "kodex ask", "KODEX_AGENT_ID", "kodex agent complete", "kodex agent spawn", "kodex terminal await")) {
             assertFalse(text in prompt, text)
         }
     }

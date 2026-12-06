@@ -117,6 +117,7 @@ val mcpServerConfigurationTest by testSuite {
         assertTrue("daemon" in ReservedMcpServerNames)
         assertTrue("environment" in ReservedMcpServerNames)
         assertTrue("acp" in ReservedMcpServerNames)
+        assertTrue("event" in ReservedMcpServerNames)
         ReservedMcpServerNames.forEach { reserved ->
             assertFailsWith<IllegalArgumentException> {
                 McpServerDraft.Stdio(

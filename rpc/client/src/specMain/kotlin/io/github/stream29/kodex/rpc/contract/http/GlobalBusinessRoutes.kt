@@ -23,6 +23,7 @@ import io.github.stream29.kodex.rpc.contract.http.BusinessBudget.*
 import io.github.stream29.kodex.rpc.contract.http.BusinessPolicy.*
 import io.github.stream29.kodex.rpc.contract.http.BusinessScope.*
 import io.github.stream29.kodex.rpc.models.*
+import io.github.stream29.kodex.tool.awaitevent.AwaitEventsRequest
 import io.github.stream29.kodex.utils.shellclient.StdoutSlice
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.builtins.serializer
@@ -269,11 +270,6 @@ public object GlobalBusinessRoutes {
         AgentCliAllowedEnvironmentTerminal, legacy = null,
         errors = arrayOf(INVALID_REQUEST, SHELL_NOT_REGISTERED, SHELL_STDIN_CLOSED, UNAVAILABLE))
         .post(terminalUrl, EnvironmentTerminalWriteRequest.serializer(), EnvironmentTerminalOutputResult.serializer(), WL)
-    public val awaitEnvironmentTerminals: BusinessHttpRoute<Unit, EnvironmentTerminalAwaitRequest, EnvironmentTerminalAwaitState> =
-        g("G69", GlobalBusiness::awaitEnvironmentTerminals, "/environments/terminals/await", EnvironmentTerminal,
-        AgentCliAllowedEnvironmentTerminal, legacy = null,
-        errors = arrayOf(INVALID_REQUEST, SHELL_NOT_REGISTERED))
-        .post(EnvironmentTerminalAwaitRequest.serializer(), EnvironmentTerminalAwaitState.serializer(), S, response = BusinessHttpResponse.Snapshot)
     public val killEnvironmentTerminal: BusinessHttpRoute<BusinessParameters.Terminal, Unit, Unit> =
         g("G70", GlobalBusiness::killEnvironmentTerminal, "/environments/terminals/{ref}/kill", EnvironmentTerminal,
         AgentCliAllowedEnvironmentTerminal, legacy = null,
@@ -319,6 +315,12 @@ public object GlobalBusinessRoutes {
         errors = arrayOf(SESSION_NOT_FOUND))
         .get(acpSessionUrl, ListSerializer(ScheduleRecord.serializer()), Q)
 
+    public val awaitEvents: BusinessHttpRoute<Unit, AwaitEventsRequest, AwaitEventsResult> =
+        g("G79", GlobalBusiness::awaitEvents, "/events/await", Global, CliAllowedEventAwait, legacy = null,
+        errors = arrayOf(SHELL_NOT_REGISTERED, SESSION_NOT_FOUND, AGENT_NOT_FOUND, ASK_NOT_FOUND))
+        .post(noUrl, AwaitEventsRequest.serializer(), AwaitEventsResult.serializer(), S,
+            recovery = BusinessRecovery.SingleSnapshot, response = BusinessHttpResponse.Snapshot)
+
     public val getOAuthAttempt: BusinessHttpRoute<BusinessParameters.Attempt, Unit, OAuthAttemptState> =
         g("OA-GET", GlobalBusiness::getOAuthAttempt, "/oauth/attempts/{ref}", OAuthAttempt,
         legacy = null, errors = arrayOf(OAUTH_RESULT_UNAVAILABLE)).get(attemptUrl, OAuthAttemptState.serializer(), Q)
@@ -345,9 +347,9 @@ public object GlobalBusinessRoutes {
         listOpenAiCredentials, getOpenAiCredentialsFlow, renameOpenAiCredential,
         spawnEnvironmentTerminal, listEnvironmentTerminals, getEnvironmentTerminalDetails,
         readEnvironmentTerminalOutput, followEnvironmentTerminalOutput, writeEnvironmentTerminal,
-        awaitEnvironmentTerminals, killEnvironmentTerminal, listEnvironmentTerminalsFlow,
+        killEnvironmentTerminal, listEnvironmentTerminalsFlow,
         listAllSchedules, getSchedule, updateSchedule,
-        runGlobalWebSearch, generateGlobalImage, createAcpSessionSchedule, listAcpSessionSchedules,
+        runGlobalWebSearch, generateGlobalImage, createAcpSessionSchedule, listAcpSessionSchedules, awaitEvents,
         getOAuthAttempt, observeOAuthAttempt, releasePendingOAuthAttempt,
     )
 }

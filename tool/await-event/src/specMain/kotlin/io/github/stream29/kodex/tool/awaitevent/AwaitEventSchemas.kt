@@ -27,12 +27,10 @@ public val AwaitEventParametersSchema: ObjectPropertyDefinition =
                         obj { eventType("schedule_triggered") }
                         obj {
                             eventType("terminal_exited")
-                            property("session_id") {
+                            property("terminal_id") {
                                 required = true
-                                integer {
-                                    description = "Background terminal session_id returned by exec_command."
-                                    minimum = 1.0
-                                    maximum = Int.MAX_VALUE.toDouble()
+                                string {
+                                    description = "Opaque terminal_id returned by exec_command or ref returned by kodex terminal spawn."
                                 }
                             }
                         }
@@ -45,6 +43,23 @@ public val AwaitEventParametersSchema: ObjectPropertyDefinition =
                                     minimum = 1.0
                                     maximum = Int.MAX_VALUE.toDouble()
                                 }
+                            }
+                            property("expected_turn_id") {
+                                string { description = "Optional turn ID. A different current turn also satisfies the wait." }
+                            }
+                        }
+                        obj {
+                            eventType("agent_stopped")
+                            property("agent_id") {
+                                required = true
+                                integer {
+                                    description = "Built-in Agent ID."
+                                    minimum = 0.0
+                                    maximum = Int.MAX_VALUE.toDouble()
+                                }
+                            }
+                            property("expected_cache_nonce") {
+                                integer { description = "Optional previous cache nonce. Require a stopped Agent on a newer cache epoch." }
                             }
                         }
                         obj {

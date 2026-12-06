@@ -12,7 +12,6 @@ import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.env.protocol.ConnectionGeneration
 import io.github.stream29.kodex.env.protocol.DisconnectReason
 import io.github.stream29.kodex.env.protocol.EnvironmentId
-import io.github.stream29.kodex.rpc.models.EnvironmentTerminalAwaitRequest
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalSpawnRequest
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalStatus
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalWriteRequest
@@ -28,7 +27,6 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.withTimeout
 import java.util.UUID
 import kotlin.test.assertContains
@@ -44,7 +42,7 @@ val environmentTerminalStoreUnitTest by testSuite(
     compartment = { TestCompartment.RealTime },
     testConfig = if (System.getenv("KODEX_TEST_CLOUD_REDIS_URI") == null) TestConfig.disable() else TestConfig,
 ) {
-    test("EnvironmentTerminalStore handles staged UTF-8 output, follow, observeList, await, quota, and disconnect in Redis") {
+    test("EnvironmentTerminalStore handles staged UTF-8 output, follow, observation, quota, and disconnect in Redis") {
         val redisUri = checkNotNull(System.getenv("KODEX_TEST_CLOUD_REDIS_URI"))
         SharedRedisClient.open(RedisConnectionConfig(uri = redisUri)).use { redis ->
             EnvironmentTerminalStore(redis, keyPrefix = "env-term-unit:${UUID.randomUUID()}", maxRetainedBytes = 32).use { store ->
@@ -63,7 +61,11 @@ val environmentTerminalStoreUnitTest by testSuite(
                 val chunks = mutableListOf<String>()
                 coroutineScope {
                     val followJob = async { store.followOutput(summary.ref, 6uL).collect { if (it.text.isNotEmpty()) chunks += it.text } }
-                    val awaitJob = async { store.awaitTerminals(listOf(summary.ref), timeoutMs = 5_000L).toList().last() }
+                    val exitObserver = async {
+                        withTimeout(5.seconds) {
+                            store.observe(summary.ref).first { it?.status == EnvironmentTerminalStatus.Exited }
+                        }
+                    }
                     delay(40)
                     // Overlapping retry + rest of "世界!"
                     store.recordOutputPush(envId, gen, 42, "n42", offset = 7uL, bytes = byteArrayOf(worldBytes[1]) + worldBytes.copyOfRange(2, worldBytes.size))
@@ -71,9 +73,7 @@ val environmentTerminalStoreUnitTest by testSuite(
                     store.markExited(envId, gen, 42, "n42", exitCode = 5)
 
                     followJob.await()
-                    val awaited = awaitJob.await()
-                    assertTrue(awaited.allDone && !awaited.timedOut)
-                    assertEquals(5, awaited.terminals.single().exitCode)
+                    assertEquals(5, exitObserver.await()?.exitCode)
                 }
                 assertEquals("世界!", chunks.joinToString(""))
                 val read = assertIs<ReadTerminalResult.Chunk>(store.readOutput(summary.ref, 0uL, UInt.MAX_VALUE))
@@ -103,7 +103,7 @@ val environmentTerminalEndToEndTest by testSuite(
         TestConfig
     },
 ) {
-    test("cross-device spawn/list/details/read/follow/write/await/kill via Redis, Auth, Disconnect, and --ttl") {
+    test("cross-device spawn/list/details/read/follow/write via Redis, Auth, Disconnect, and --ttl") {
         withTimeout(90.seconds) {
             withGlobalBusinessLiveFixture {
                 val envAlpha = EnvironmentId("env-term-alpha")
@@ -121,7 +121,7 @@ val environmentTerminalEndToEndTest by testSuite(
                                 assertContains(fast.output, "quick-ok")
                                 assertEquals(EnvironmentTerminalStatus.Exited, g.getEnvironmentTerminalDetails(fast.ref).status)
 
-                                // 2. Streaming interactive terminal on WinBox: write + follow + await + read
+                                // 2. Streaming interactive terminal on WinBox: write + follow + read
                                 val interactive = g.spawnEnvironmentTerminal(
                                     EnvironmentTerminalSpawnRequest(
                                         environmentName = "WinBox",
@@ -136,7 +136,6 @@ val environmentTerminalEndToEndTest by testSuite(
                                 val liveTerminals = mutableListOf<List<io.github.stream29.kodex.rpc.models.EnvironmentTerminalSummary>>()
                                 val listFlowJob = async { g.listEnvironmentTerminalsFlow("WinBox").collect { liveTerminals += it } }
                                 val followJob = async { g.followEnvironmentTerminalOutput(interactive.ref, 0uL).collect { if (it.text.isNotEmpty()) followChunks += it.text } }
-                                val awaitJob = async { g.awaitEnvironmentTerminals(EnvironmentTerminalAwaitRequest(listOf(interactive.ref), 15_000L)).toList().last() }
                                 delay(120)
 
                                 assertEquals(EnvironmentTerminalStatus.Running, g.writeEnvironmentTerminal(interactive.ref, EnvironmentTerminalWriteRequest("alpha\n", yieldTimeMs = 500L)).status)
@@ -145,11 +144,8 @@ val environmentTerminalEndToEndTest by testSuite(
                                 assertEquals(7, w2.exitCode)
 
                                 followJob.await()
-                                val awaited = awaitJob.await()
                                 withTimeout(5.seconds) { while (liveTerminals.none { list -> list.any { it.ref == interactive.ref && it.status == EnvironmentTerminalStatus.Exited } }) delay(20) }
                                 listFlowJob.cancel()
-                                assertTrue(awaited.allDone)
-                                assertEquals(7, awaited.terminals.single().exitCode)
                                 val combined = followChunks.joinToString("")
                                 assertContains(combined, "GOT:alpha")
                                 assertContains(combined, "GOT:quit")
@@ -177,9 +173,12 @@ val environmentTerminalEndToEndTest by testSuite(
                                     EnvironmentTerminalSpawnRequest("WinBox", "sleep 30", "/work", yieldTimeMs = 150L, ttlSeconds = 1L, tty = false, login = false),
                                 )
                                 assertEquals(EnvironmentTerminalStatus.Running, ttlSpawn.status)
-                                val reaped = g.awaitEnvironmentTerminals(EnvironmentTerminalAwaitRequest(listOf(ttlSpawn.ref), 10_000L)).toList().last()
-                                assertTrue(reaped.allDone)
-                                assertEquals(EnvironmentTerminalStatus.Exited, reaped.terminals.single().status)
+                                val reaped = withTimeout(10.seconds) {
+                                    g.listEnvironmentTerminalsFlow("WinBox").first { terminals ->
+                                        terminals.any { it.ref == ttlSpawn.ref && it.status == EnvironmentTerminalStatus.Exited }
+                                    }
+                                }
+                                assertEquals(EnvironmentTerminalStatus.Exited, reaped.single { it.ref == ttlSpawn.ref }.status)
 
                                 // 5. Running sleeper on MacBook transitions to Disconnected when daemon block exits
                                 g.spawnEnvironmentTerminal(
@@ -191,10 +190,12 @@ val environmentTerminalEndToEndTest by testSuite(
 
                     // Outside MacBook daemon block: sleeper is Disconnected and rejects write (SHELL_STDIN_CLOSED)
                     business { g ->
-                        val awaited = g.awaitEnvironmentTerminals(EnvironmentTerminalAwaitRequest(listOf(interactiveRef), 10_000L)).toList().last()
-                        assertTrue(awaited.allDone)
-                        assertEquals(EnvironmentTerminalStatus.Disconnected, awaited.terminals.single().status)
-                        assertNull(awaited.terminals.single().exitCode)
+                        val terminal = withTimeout(10.seconds) {
+                            g.listEnvironmentTerminalsFlow(null).first { terminals ->
+                                terminals.any { it.ref == interactiveRef && it.status == EnvironmentTerminalStatus.Disconnected }
+                            }.single { it.ref == interactiveRef }
+                        }
+                        assertNull(terminal.exitCode)
                         val ex = assertFailsWith<BusinessCallException> {
                             g.writeEnvironmentTerminal(interactiveRef, EnvironmentTerminalWriteRequest("hi\n"))
                         }

@@ -661,7 +661,7 @@ val cliToolExecutionTest by testSuite(compartment = { TestCompartment.RealTime }
                 )
                 val global = object : GlobalRpc by backend.global {
                     override suspend fun getMcpServers(): List<McpManagedServerState> =
-                        listOf(offline, described.copy(serverName = "settings", description = "Reserved collision."), described)
+                        listOf(offline, described.copy(serverName = "event", description = "Reserved collision."), described)
 
                     override suspend fun listMcpTools(): List<McpCatalogTool> = error("Tool list must not fetch catalogs")
                 }
@@ -678,6 +678,8 @@ val cliToolExecutionTest by testSuite(compartment = { TestCompartment.RealTime }
                         openServices = { _, use -> use(services) },
                     ) { leaf, invokeTool -> invokeTool(assertIs<KodexToolLeafCommand>(leaf)) })
                     assertTrue(stdout.any { it.startsWith("kodex terminal list\t") })
+                    assertTrue(stdout.any { it.startsWith("kodex event await\t") })
+                    assertTrue(stdout.none { it.startsWith("kodex terminal await\t") || it.startsWith("kodex event\t") })
                     assertTrue(stdout.any { it.startsWith("kodex environment list\t") })
                     assertTrue(stdout.any { it.startsWith("kodex settings get\t") })
                     assertTrue(stdout.all { it.count { char -> char == '\t' } == 1 })
@@ -1677,8 +1679,6 @@ val cliToolExecutionTest by testSuite(compartment = { TestCompartment.RealTime }
                                 )
                             override suspend fun writeEnvironmentTerminal(ref: io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef, request: io.github.stream29.kodex.rpc.models.EnvironmentTerminalWriteRequest) =
                                 io.github.stream29.kodex.rpc.models.EnvironmentTerminalOutputResult(ref, "env-macbook", "macbook", summary.status, output = "ok\n", nextOffset = 11uL, totalByteCount = 11uL)
-                            override fun awaitEnvironmentTerminals(request: io.github.stream29.kodex.rpc.models.EnvironmentTerminalAwaitRequest) =
-                                kotlinx.coroutines.flow.flowOf(io.github.stream29.kodex.rpc.models.EnvironmentTerminalAwaitState(listOf(exited), listOf(ref), allDone = true))
                             override suspend fun killEnvironmentTerminal(ref: io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef) { killed += ref }
                         }
                     }
@@ -1695,7 +1695,6 @@ val cliToolExecutionTest by testSuite(compartment = { TestCompartment.RealTime }
                     assertEquals("hi\ndone\n", CliToolJson.decodeFromString(io.github.stream29.kodex.utils.shellclient.StdoutSlice.serializer(), runTerm("read", ref.value).single()).head.decodeToString())
                     assertEquals("done\n", CliToolJson.decodeFromString(io.github.stream29.kodex.rpc.models.EnvironmentTerminalFollowChunk.serializer(), runTerm("read", ref.value, "--follow", "--offset", "3").last()).text)
                     assertEquals("ok\n", CliToolJson.decodeFromString(io.github.stream29.kodex.rpc.models.EnvironmentTerminalOutputResult.serializer(), runTerm("write", ref.value, "ping\n").single()).output)
-                    assertTrue(CliToolJson.decodeFromString(io.github.stream29.kodex.rpc.models.EnvironmentTerminalAwaitState.serializer(), runTerm("await", ref.value).single()).allDone)
                     assertTrue(CliToolJson.decodeFromString(CliEnvironmentTerminalKillOutput.serializer(), runTerm("kill", ref.value).single()).terminated)
                     assertEquals(listOf(ref), killed)
                 }

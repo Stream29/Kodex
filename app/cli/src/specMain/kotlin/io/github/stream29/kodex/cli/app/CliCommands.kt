@@ -209,6 +209,7 @@ public class KodexCommand(
     DaemonCommand(),
     EnvironmentCommand(),
     TerminalCommand(),
+    EventCommand(),
     AskCommand(),
     ScheduleCommand(),
     SessionCommand(),

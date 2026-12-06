@@ -605,8 +605,10 @@ internal fun AwaitEventInput.description(): String = when (this) {
     AwaitEventInput.UserMessage -> "User message"
     AwaitEventInput.AskUserAnswered -> "Ask user answered"
     AwaitEventInput.ScheduleTriggered -> "Schedule triggered"
-    is AwaitEventInput.TerminalExited -> "Terminal #$sessionId exits"
-    is AwaitEventInput.AcpSessionStopped -> "ACP session #$acpSessionId stops"
+    is AwaitEventInput.TerminalExited -> "Terminal ${terminalId?.value ?: "#$sessionId"} exits"
+    is AwaitEventInput.AcpSessionStopped ->
+        expectedTurnId?.let { "ACP session #$acpSessionId stops turn $it" } ?: "ACP session #$acpSessionId stops"
+    is AwaitEventInput.AgentStopped -> "Agent #$agentId stops"
     is AwaitEventInput.Timeout -> "Timeout after $durationMillis ms"
 }
 

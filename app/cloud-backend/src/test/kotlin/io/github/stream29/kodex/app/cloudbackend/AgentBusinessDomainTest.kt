@@ -615,10 +615,10 @@ val agentBusinessDomainTest by testSuite(compartment = { TestCompartment.RealTim
                 val exec = runtime.unifiedExecToolClient.execCommand(
                     ExecCommandArguments("cat", "Echo isolated input", yieldTimeMillis = 10),
                 )
-                val sid = assertNotNull(exec.sessionId)
+                val terminalId = assertNotNull(exec.terminalId)
                 val first = g.listEnvironmentTerminalsFlow(agentId = id).first { list ->
-                    list.any { it.agentSessionId == sid }
-                }.single { it.agentSessionId == sid }
+                    list.any { it.ref == terminalId }
+                }.single { it.ref == terminalId }
                 assertNull(first.exitCode)
                 assertEquals("Echo isolated input", first.name)
                 assertEquals(first, g.listEnvironmentTerminals(agentId = id).single { it.ref == first.ref })
@@ -641,10 +641,10 @@ val agentBusinessDomainTest by testSuite(compartment = { TestCompartment.RealTim
 
                 val second = assertNotNull(runtime.unifiedExecToolClient.execCommand(
                     ExecCommandArguments("cat", "Echo second isolated input", yieldTimeMillis = 10),
-                ).sessionId)
+                ).terminalId)
                 val secondSummary = g.listEnvironmentTerminalsFlow(agentId = id).first { list ->
-                    list.any { it.agentSessionId == second }
-                }.single { it.agentSessionId == second }
+                    list.any { it.ref == second }
+                }.single { it.ref == second }
                 f.dropReply.set("/api/environments/terminals/${secondSummary.ref.value}/write")
                 unconfirmed {
                     g.writeEnvironmentTerminal(secondSummary.ref, EnvironmentTerminalWriteRequest("flushed\u0004\n", closeInput = true))
@@ -658,10 +658,10 @@ val agentBusinessDomainTest by testSuite(compartment = { TestCompartment.RealTim
 
                 val third = assertNotNull(runtime.unifiedExecToolClient.execCommand(
                     ExecCommandArguments("printf 'retained\\n'; cat", "Keep final isolated output", yieldTimeMillis = 15),
-                ).sessionId)
+                ).terminalId)
                 val thirdSummary = g.listEnvironmentTerminalsFlow(agentId = id).first { list ->
-                    list.any { it.agentSessionId == third }
-                }.single { it.agentSessionId == third }
+                    list.any { it.ref == third }
+                }.single { it.ref == third }
                 withTimeout(5.seconds) {
                     while (g.readEnvironmentTerminalOutput(thirdSummary.ref).head.isEmpty()) delay(15)
                 }

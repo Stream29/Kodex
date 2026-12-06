@@ -4,6 +4,8 @@ package io.github.stream29.kodex.app.cloudbackend
 
 import io.github.stream29.kodex.agenteventbus.AgentEventBus
 import io.github.stream29.kodex.agentruntime.contract.AcpAwaitRegistrarContext
+import io.github.stream29.kodex.agentruntime.contract.AwaitLifecycleObserver
+import io.github.stream29.kodex.agentruntime.contract.AwaitLifecycleObserverContext
 import io.github.stream29.kodex.agentschedule.contract.ManagedScheduleEntry
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRepository
 import io.github.stream29.kodex.agentschedule.contract.ScheduleTarget
@@ -27,11 +29,14 @@ import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.rpc.models.DirectoryListResult
 import io.github.stream29.kodex.rpc.models.DirectoryQuery
 import io.github.stream29.kodex.rpc.models.DirectoryValidationResult
+import io.github.stream29.kodex.rpc.models.EnvironmentTerminalStatus
+import io.github.stream29.kodex.rpc.models.EnvironmentTerminalSummary
 import io.github.stream29.kodex.rpc.server.BackendAgentSqlService
 import io.github.stream29.kodex.rpc.server.BackendPersistence
 import io.github.stream29.kodex.rpc.server.BackendSessionGroupPage
 import io.github.stream29.kodex.rpc.server.BackendSessionGroupSummary
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
+import io.github.stream29.kodex.tool.unifiedexec.EnvironmentTerminalRef
 import io.github.stream29.kodex.utils.coroutines.cancelAndJoin
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -44,8 +49,10 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -79,13 +86,20 @@ public suspend fun createPostgresBackendPersistence(
     if (environmentHub != null && environmentBridge != null) {
         activeBridge.attachHub(environmentHub)
     }
+    lateinit var sessions: PostgresKodexSessionRepository
+    val lifecycle = PostgresAwaitLifecycleObserver(
+        terminals = activeBridge::currentTerminalStore,
+        repository = { sessions },
+        frontier = { agentId -> readCloudAgentFrontier(database, dispatcher, agentId) },
+    )
     val persistenceScope = CoroutineScope(
         owner.coroutineContext.minusKey(Job) + SupervisorJob() +
-            AcpAwaitRegistrarContext(CloudAcpAwaitRegistrar { activeBridge.currentHub()?.acpSessions }),
+            AcpAwaitRegistrarContext(CloudAcpAwaitRegistrar { activeBridge.currentHub()?.acpSessions }) +
+            AwaitLifecycleObserverContext(lifecycle),
     )
     val effectiveDependencies = activeBridge.wrapDependencies(dependencies)
     lateinit var schedules: PostgresScheduleRepository
-    val sessions = try {
+    sessions = try {
         persistenceScope.PostgresKodexSessionRepository(
             database = database,
             dependencies = effectiveDependencies,
@@ -125,6 +139,38 @@ public suspend fun createPostgresBackendPersistence(
         environmentBridge = activeBridge,
     )
 }
+
+private class PostgresAwaitLifecycleObserver(
+    private val terminals: () -> EnvironmentTerminalStore?,
+    private val repository: () -> KodexSessionRepository,
+    private val frontier: suspend (AgentId) -> StorageFrontier?,
+) : AwaitLifecycleObserver {
+    override suspend fun terminal(id: EnvironmentTerminalRef): AwaitLifecycleObserver.Terminal? =
+        terminals()?.get(id)?.awaitState()
+
+    override fun observeTerminal(id: EnvironmentTerminalRef): Flow<AwaitLifecycleObserver.Terminal?> =
+        terminals()?.observe(id)?.map { it?.awaitState() } ?: flowOf(null)
+
+    override suspend fun agent(id: AgentId): AwaitLifecycleObserver.Agent? {
+        val nonce = frontier(id)?.epoch ?: return null
+        return AwaitLifecycleObserver.Agent(repository().isAwaitTargetRunning(id), nonce)
+    }
+
+    override fun observeAgent(id: AgentId): Flow<AwaitLifecycleObserver.Agent?> =
+        repository().observeAwaitAgentChanges(id)
+            .map { agent(id) }
+            .distinctUntilChanged()
+}
+
+private fun EnvironmentTerminalSummary.awaitState(): AwaitLifecycleObserver.Terminal =
+    AwaitLifecycleObserver.Terminal(
+        when (status) {
+            EnvironmentTerminalStatus.Running -> AwaitLifecycleObserver.TerminalState.Running
+            EnvironmentTerminalStatus.Exited -> AwaitLifecycleObserver.TerminalState.Exited
+            EnvironmentTerminalStatus.Disconnected -> AwaitLifecycleObserver.TerminalState.Disconnected
+        },
+        exitCode,
+    )
 
 internal class PostgresBackendPersistence(
     private val persistenceScope: CoroutineScope,

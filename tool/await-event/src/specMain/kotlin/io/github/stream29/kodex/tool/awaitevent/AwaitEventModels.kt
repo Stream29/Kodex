@@ -1,16 +1,16 @@
 package io.github.stream29.kodex.tool.awaitevent
 
 import io.github.stream29.kodex.tool.intentname.isValidIntentName
+import io.github.stream29.kodex.tool.unifiedexec.EnvironmentTerminalRef
+import kotlinx.serialization.EncodeDefault
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlin.time.Duration
-import kotlin.time.DurationUnit
 import kotlin.time.Instant
-import kotlin.time.toDuration
 
 /** Any listed event can finish the wait. Existing direct user, ask and schedule wakes also participate. */
 @Serializable
@@ -23,22 +23,20 @@ public data class AwaitEventArguments(
         require(name.isValidIntentName()) { "`name` must be nonblank, single-line text." }
     }
 
-    public val terminalIds: Set<Int>
-        get() = events.filterIsInstance<AwaitEventInput.TerminalExited>().mapTo(linkedSetOf()) { it.sessionId }
+    public val terminalIds: Set<EnvironmentTerminalRef>
+        get() = events.filterIsInstance<AwaitEventInput.TerminalExited>().mapNotNullTo(linkedSetOf()) { it.terminalId }
+
+    /** Only present in records written before terminal references were unified. */
+    public val legacyTerminalIds: Set<Int>
+        get() = events.filterIsInstance<AwaitEventInput.TerminalExited>().mapNotNullTo(linkedSetOf()) { it.sessionId }
 
     public val timeoutDelay: Duration?
         get() = events.filterIsInstance<AwaitEventInput.Timeout>()
             .minOfOrNull { it.durationMillis }
-            ?.toDuration(DurationUnit.MILLISECONDS)
+            ?.let(::checkedAwaitDuration)
 
     /** Anchors the shortest timeout to the timestamp of the initial pending commit. */
-    public fun timeoutAt(timestamp: Instant): Instant? = timeoutDelay?.let { delay ->
-        val deadline = timestamp + delay
-        require(deadline > timestamp && deadline - timestamp == delay) {
-            "await_event timeout cannot be represented as a deadline."
-        }
-        deadline
-    }
+    public fun timeoutAt(timestamp: Instant): Instant? = awaitDeadline(timestamp, timeoutDelay)
 }
 
 @Serializable
@@ -58,16 +56,36 @@ public sealed interface AwaitEventInput {
     @Serializable
     @SerialName("terminal_exited")
     public data class TerminalExited(
-        @SerialName("session_id") public val sessionId: Int,
-    ) : AwaitEventInput
+        @SerialName("terminal_id") public val terminalId: EnvironmentTerminalRef? = null,
+        @SerialName("session_id") public val sessionId: Int? = null,
+    ) : AwaitEventInput {
+        init {
+            require((terminalId == null) != (sessionId == null)) { "Exactly one terminal identifier is required." }
+        }
+
+        public constructor(sessionId: Int) : this(terminalId = null, sessionId = sessionId)
+    }
 
     @Serializable
     @SerialName("acp_session_stopped")
     public data class AcpSessionStopped(
         @SerialName("acp_session_id") public val acpSessionId: Int,
+        @SerialName("expected_turn_id") public val expectedTurnId: String? = null,
     ) : AwaitEventInput {
         init {
             require(acpSessionId >= 1) { "await_event acp_session_id must be a positive Int." }
+            require(expectedTurnId == null || expectedTurnId.isNotBlank()) { "expected_turn_id must not be blank." }
+        }
+    }
+
+    @Serializable
+    @SerialName("agent_stopped")
+    public data class AgentStopped(
+        @SerialName("agent_id") public val agentId: Int,
+        @SerialName("expected_cache_nonce") public val expectedCacheNonce: Long? = null,
+    ) : AwaitEventInput {
+        init {
+            require(agentId >= 0) { "agent_id must be nonnegative." }
         }
     }
 
@@ -77,10 +95,7 @@ public sealed interface AwaitEventInput {
         @SerialName("duration_ms") public val durationMillis: Long,
     ) : AwaitEventInput {
         init {
-            val duration = durationMillis.toDuration(DurationUnit.MILLISECONDS)
-            require(durationMillis > 0 && duration.isFinite() && duration.inWholeMilliseconds == durationMillis) {
-                "await_event duration_ms must be a representable positive integer."
-            }
+            checkedAwaitDuration(durationMillis)
         }
     }
 }
@@ -94,41 +109,53 @@ public fun decodeAwaitEventArguments(input: String): AwaitEventArguments {
     require(name?.isString == true && name.content.isValidIntentName()) {
         "`name` must be nonblank, single-line text."
     }
-    val events = fields["events"] as? JsonArray
-        ?: throw IllegalArgumentException("await_event requires an events array.")
-    for (event in events) {
-        val eventFields = event as? JsonObject
-            ?: throw IllegalArgumentException("await_event events must be objects.")
-        val tag = eventFields["type"] as? JsonPrimitive
-        require(tag?.isString == true) { "await_event event type must be a string." }
-        val integerField = when (tag.content) {
-            "terminal_exited" -> "session_id"
-            "acp_session_stopped" -> "acp_session_id"
-            "timeout" -> "duration_ms"
-            else -> continue
-        }
-        val value = eventFields[integerField] as? JsonPrimitive
-        require(value != null && !value.isString && value.content.all { it in '0'..'9' }) {
-            "await_event $integerField must be a positive JSON integer."
-        }
-        if (integerField == "session_id" || integerField == "acp_session_id") {
-            require(value.content.toIntOrNull()?.let { it > 0 } == true) {
-                "await_event $integerField must be a positive Int."
-            }
-        }
-    }
+    validateAwaitEvents(fields, cli = false)
     return Json.decodeFromJsonElement(AwaitEventArguments.serializer(), json)
 }
 
 /**
  * Output returned by `await_event` when the Agent is woken.
  *
- * All wake payloads (direct user message, answered `ask_user` interaction,
- * fired schedule, watched terminal exit, or ACP session stop) are delivered as dedicated
- * steerable commits via `steer` and consumed immediately after `await_event`
- * completes. A timeout sends no steer. The tool output only records the wake [timestamp].
+ * Lifecycle conditions checked by the runtime are reported in [triggered]. Direct user messages,
+ * ask answers, schedules, and legacy wake events retain their steer payloads.
  */
 @Serializable
+@OptIn(ExperimentalSerializationApi::class)
 public data class AwaitEventOutput(
     public val timestamp: Instant,
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    public val triggered: List<AwaitEventTrigger> = emptyList(),
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    @SerialName("timed_out") public val timedOut: Boolean = false,
 )
+
+@Serializable
+public sealed interface AwaitEventTrigger {
+    @Serializable
+    @SerialName("terminal_exited")
+    public data class TerminalExited(
+        @SerialName("terminal_id") public val terminalId: EnvironmentTerminalRef,
+        public val status: Status,
+        @SerialName("exit_code") public val exitCode: Int?,
+    ) : AwaitEventTrigger {
+        @Serializable
+        public enum class Status {
+            @SerialName("exited") Exited,
+            @SerialName("disconnected") Disconnected,
+        }
+    }
+
+    @Serializable
+    @SerialName("agent_stopped")
+    public data class AgentStopped(
+        @SerialName("agent_id") public val agentId: Int,
+        @SerialName("cache_nonce") public val cacheNonce: Long,
+    ) : AwaitEventTrigger
+
+    @Serializable
+    @SerialName("acp_session_stopped")
+    public data class AcpSessionStopped(
+        @SerialName("acp_session_id") public val acpSessionId: Int,
+        @SerialName("turn_id") public val turnId: String?,
+    ) : AwaitEventTrigger
+}

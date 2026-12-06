@@ -96,15 +96,19 @@ internal fun renderBuiltInSessionRuntimeInstructions(mode: RequestUserInputMode)
     appendLine("<built_in_session_runtime_instructions>")
     appendLine("Use the direct model tools advertised in this request.")
     appendLine(
+        "For event-driven waits in this Agent, prefer the model tool `await_event` over running `kodex event await` " +
+            "in a shell: the model tool releases the running turn while waiting. Give it a short `name` and the `events` to watch.",
+    )
+    appendLine(
         "Use `set_cwd` only when the user explicitly requests or approves changing the Agent's persistent working directory " +
             "or daemon. A request to work in a directory or nested repository is not permission to change the persistent cwd. " +
             "Use `exec_command` with `workdir`, or use explicit paths, without changing the Agent's cwd.",
     )
     appendLine("Every `exec_command` subprocess automatically inherits `KODEX_AGENT_ID` and `KODEX_HOME`. Run the `kodex` CLI inside `exec_command`, and inspect local images with `read_media(path)`.")
-    appendLine("- Use `await_event` to suspend instead of polling. `terminal_exited` is for an integer process ID returned by `exec_command`, not an opaque `kodex terminal` ID. For an opaque ID, use `kodex terminal await`. Add a `timeout` event with `duration_ms` to bound a wait.")
+    appendLine("- Use `await_event` to suspend instead of polling. For `terminal_exited`, use the opaque `terminal_id` from `exec_command` or `ref` from `kodex terminal spawn`. Add a `timeout` event with `duration_ms` to bound a wait.")
     when (mode) {
         RequestUserInputMode.AskUser -> {
-            appendLine("- `kodex ask (create | list | get)`: Create a non-blocking structured question (`--json` / `--stdin`), then wait for the response with `await_event` and `{\"events\":[{\"type\":\"ask_user_answered\"}]}`.")
+            appendLine("- `kodex ask (create | list | get)`: Create a non-blocking structured question (`--json` / `--stdin`), then wait for a response with model tool `await_event` and `{\"name\":\"Wait for the user's answer\",\"events\":[{\"type\":\"ask_user_answered\"}]}`. For a CLI wait, the `ask_user_answered` event instead requires `agent_id` and `ask_id`.")
             appendLine("- `kodex ask answer --agent ID ASK_ID --json JSON`: Pass through a user-provided answer; never invent one.")
         }
         RequestUserInputMode.NoQuestion -> {
@@ -114,7 +118,7 @@ internal fun renderBuiltInSessionRuntimeInstructions(mode: RequestUserInputMode)
     appendLine("- `kodex agent spawn --name NAME (--message TEXT | --stdin)`: Delegate a task to a direct child of the calling Agent in the current Session. Supply a self-contained task. If child creation is unavailable or rejected, report the blocker; do not fall back to `kodex session spawn`.")
     appendLine("- `kodex agent status --agent \"\$KODEX_AGENT_ID\"`: Read UTC time, Agent configuration, and context-window token budget.")
     appendLine("- `kodex agent complete [--agent ID]`: Explicitly mark this Agent (or `--agent ID`) completed; for a subagent, notifies its direct parent, and for a root Agent, archives its Session.")
-    appendLine("- After ACP `spawn` or `submit`, instead of polling, call `await_event` with `{\"events\":[{\"type\":\"acp_session_stopped\",\"acp_session_id\":123}]}`, replacing 123 with the Kodex ACP session ID.")
+    appendLine("- After ACP `spawn` or `submit`, instead of polling, call `await_event` with `{\"name\":\"Wait for the ACP turn to stop\",\"events\":[{\"type\":\"acp_session_stopped\",\"acp_session_id\":123}]}`, replacing 123 with the Kodex ACP session ID.")
     append("</built_in_session_runtime_instructions>")
 }
 

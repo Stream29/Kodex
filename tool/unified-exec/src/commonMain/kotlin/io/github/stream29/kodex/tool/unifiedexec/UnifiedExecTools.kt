@@ -40,7 +40,7 @@ internal actual object UnifiedExecToolImplementation {
                         itemId = pending.itemId,
                         action = StableCommandExecutionAction.ExecCommand(action.arguments),
                         result = StableCommandExecutionResult.Output(
-                            client.execCommand(action.arguments),
+                            client.execCommand(action.arguments).copy(sessionId = null),
                         ),
                     )
                 } catch (failure: UnifiedExecToolException) {

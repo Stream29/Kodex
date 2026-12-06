@@ -101,6 +101,8 @@ public sealed interface BusinessCallFailure {
     public data object NotSent : BusinessCallFailure
     public data class Reported(public val error: BusinessError) : BusinessCallFailure
     public data object Unconfirmed : BusinessCallFailure
+    /** Interrupted read-only stream attempt; its caller may retry with a revised request. */
+    public data object Transient : BusinessCallFailure
 }
 
 /** Failure carrier for transport adapters, not a substitute for domain result values. */
