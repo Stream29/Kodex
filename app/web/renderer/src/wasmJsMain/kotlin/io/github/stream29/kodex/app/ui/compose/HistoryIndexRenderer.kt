@@ -188,7 +188,7 @@ private class ComposeHistoryIndexRenderer(
 }
 
 @Composable
-private fun HistoryIndexMetadata(index: Int, timestamp: String?) {
+internal fun HistoryIndexMetadata(index: Int, timestamp: String?) {
     val style = MaterialTheme.typography.bodySmall
     val color = MaterialTheme.colorScheme.onSurfaceVariant
     Column {

@@ -42,7 +42,11 @@ public data class AcpHotSnapshot(
     public val updatedAtMs: Long = 0L,
 )
 
-public data class AcpCatalogHotState(public val snapshot: AcpHotSnapshot?, public val queueSize: Int)
+public data class AcpCatalogHotState(
+    public val snapshot: AcpHotSnapshot?,
+    public val queueSize: Int,
+    public val pendingInputs: List<QueuedAcpPrompt>,
+)
 
 /**
  * Hot-state backing for ACP sessions (`kodex:acp:v1`).
@@ -59,7 +63,7 @@ public data class AcpCatalogHotState(public val snapshot: AcpHotSnapshot?, publi
 public interface AcpHotStateBacking {
     public suspend fun getSnapshot(sessionId: AcpSessionId): AcpHotSnapshot?
 
-    /** Reads each requested ID's snapshot and independent queue length, even if the snapshot is absent. */
+    /** Reads each requested ID's snapshot, queue length and queued inputs, even if the snapshot is absent. */
     public suspend fun readCatalogHotStates(sessionIds: List<AcpSessionId>): Map<AcpSessionId, AcpCatalogHotState>
 
     /** Single-flight CAS: `Detached` (or absent) -> `Attaching`. Returns true iff this caller won. */
@@ -87,6 +91,7 @@ public interface AcpHotStateBacking {
     public suspend fun peekNextPrompt(sessionId: AcpSessionId): QueuedAcpPrompt?
     public suspend fun popNextPrompt(sessionId: AcpSessionId): QueuedAcpPrompt?
     public suspend fun queueSize(sessionId: AcpSessionId): Int
+    public suspend fun pendingInputs(sessionId: AcpSessionId): List<QueuedAcpPrompt>
     public suspend fun clearQueue(sessionId: AcpSessionId)
 
     public suspend fun addWaiter(sessionId: AcpSessionId, agentId: Int)
@@ -175,10 +180,14 @@ public class RedisAcpHotStateBacking(
         return buildMap(sessionIds.size) {
             for (batch in sessionIds.asSequence().chunked(AcpCatalogRedisBatchSize)) {
                 val pending = batch.map { id ->
-                    Triple(id, commands.hgetall(stateKey(id)), commands.llen(queueKey(id)))
+                    val queue = queueKey(id)
+                    id to Triple(commands.hgetall(stateKey(id)), commands.llen(queue), commands.lrange(queue, 0, -1))
                 }
-                for ((id, snapshot, queueSize) in pending) {
-                    put(id, AcpCatalogHotState(decodeSnapshot(snapshot.await()), queueSize.await().toInt()))
+                for ((id, reads) in pending) {
+                    val (snapshot, queueSize, inputs) = reads
+                    put(id, AcpCatalogHotState(
+                        decodeSnapshot(snapshot.await()), queueSize.await().toInt(), decodePendingInputs(inputs.await()),
+                    ))
                 }
             }
         }
@@ -306,6 +315,12 @@ public class RedisAcpHotStateBacking(
 
     override suspend fun queueSize(sessionId: AcpSessionId): Int =
         cmd().llen(queueKey(sessionId)).await().toInt()
+
+    override suspend fun pendingInputs(sessionId: AcpSessionId): List<QueuedAcpPrompt> =
+        decodePendingInputs(cmd().lrange(queueKey(sessionId), 0, -1).await())
+
+    private fun decodePendingInputs(raw: List<String>): List<QueuedAcpPrompt> =
+        raw.map { AcpContractJson.decodeFromString(QueuedAcpPrompt.serializer(), it) }
 
     override suspend fun clearQueue(sessionId: AcpSessionId) {
         cmd().del(queueKey(sessionId)).await()
@@ -502,7 +517,10 @@ public class InMemoryAcpHotStateBacking : AcpHotStateBacking {
 
     override suspend fun readCatalogHotStates(sessionIds: List<AcpSessionId>): Map<AcpSessionId, AcpCatalogHotState> =
         mutex.withLock {
-            sessionIds.associateWith { id -> AcpCatalogHotState(states[id], queues[id]?.size ?: 0) }
+            sessionIds.associateWith { id ->
+                val inputs = queues[id]?.toList().orEmpty()
+                AcpCatalogHotState(states[id], inputs.size, inputs)
+            }
         }
 
     override suspend fun tryBeginAttach(
@@ -600,6 +618,10 @@ public class InMemoryAcpHotStateBacking : AcpHotStateBacking {
 
     override suspend fun queueSize(sessionId: AcpSessionId): Int = mutex.withLock {
         queues[sessionId]?.size ?: 0
+    }
+
+    override suspend fun pendingInputs(sessionId: AcpSessionId): List<QueuedAcpPrompt> = mutex.withLock {
+        queues[sessionId]?.toList().orEmpty()
     }
 
     override suspend fun clearQueue(sessionId: AcpSessionId) {

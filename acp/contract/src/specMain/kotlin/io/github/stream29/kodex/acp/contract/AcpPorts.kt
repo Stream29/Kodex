@@ -32,7 +32,7 @@ public data class AcpSubmitResult(
     public val state: AcpSessionStateValue,
 )
 
-/** Result of reading a bounded page of events from PostgreSQL `acp_session_events`. */
+/** Result of reading a bounded linear page from ACP session commits. */
 @Serializable
 public data class AcpEventPage(
     public val sessionId: AcpSessionId,

@@ -63,6 +63,44 @@ class AcpModelsTest {
     }
 
     @Test
+    fun `commit discriminators match the persisted family and wire schema`() {
+        val types = AcpCommitType.entries
+        assertEquals(setOf(AcpCommitType.Reasoning, AcpCommitType.ToolCall), AcpCommitType.WorkTypes)
+        assertEquals(types.toSet() - AcpCommitType.WorkTypes, AcpCommitType.IndexTypes)
+        for (type in types) {
+            assertEquals(type, AcpCommitType.fromWireNameOrNull(type.wireName))
+            assertEquals("\"${type.wireName}\"", AcpContractJson.encodeToString(AcpCommitType.serializer(), type))
+        }
+        val first = AcpCommitRecord(0, AcpCommitType.UserMessage, Instant.fromEpochMilliseconds(0), "{}")
+        val page = AcpCommitPage(listOf(first))
+        val serializer = AcpCommitPage.serializer()
+        assertEquals(page, AcpContractJson.decodeFromString(serializer, AcpContractJson.encodeToString(serializer, page)))
+        assertFailsWith<IllegalArgumentException> { first.copy(commitIndex = -1) }
+    }
+
+    @Test
+    fun `pending ask and queued prompt survive detached session and stream serialization`() {
+        val now = Instant.fromEpochMilliseconds(1_765_000_000_000L)
+        val args = AcpAskUserArgs(listOf(AcpAskUserQuestion("q", "Choice", "Proceed?", isOther = true)))
+        val pending = AcpAskUserEntry(0, args, source = AcpAskUserSource.KodexAsk, createdAt = now)
+        val queue = listOf(QueuedAcpPrompt("next", listOf(AcpPromptPart.Text("next prompt")), now.toEpochMilliseconds()))
+        val state = AcpSessionStateValue.Detached()
+        val summary = AcpSessionSummary(
+            AcpSessionId(1), AcpProvider.Agy, "fixture", "/work", "Session",
+            online = false, state = state, createdAt = now, updatedAt = now, pendingInputs = queue, pendingAsk = pending,
+        )
+        val update = AcpSessionStreamEvent.StateChanged(state, false, 0, 1, pendingInputs = queue, pendingAsk = pending)
+        val serializer = AcpSessionStreamEvent.serializer()
+        for (frame in listOf(AcpSessionStreamEvent.Snapshot(summary), update)) {
+            assertEquals(frame, AcpContractJson.decodeFromString(serializer, AcpContractJson.encodeToString(serializer, frame)))
+        }
+        val answer = AcpAskUserAnswer(mapOf("q" to AcpAskUserQuestionAnswer(listOf("Yes"))))
+        val snapshot = AcpAskUserSnapshot(listOf(pending.copy(answer = answer)))
+        assertEquals(snapshot, AcpContractJson.decodeFromString(AcpAskUserSnapshot.serializer(), AcpContractJson.encodeToString(snapshot)))
+        assertEquals("""{"answers":{"q":{"answers":["Yes"]}}}""", AcpContractJson.encodeToString(answer))
+    }
+
+    @Test
     fun `AcpSessionSummary round-trips with config and usage`() {
         val now = Instant.fromEpochMilliseconds(1_765_000_000_000L)
         val summary = AcpSessionSummary(

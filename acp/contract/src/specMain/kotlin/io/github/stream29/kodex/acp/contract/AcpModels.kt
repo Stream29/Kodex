@@ -195,7 +195,7 @@ public sealed interface AcpSessionStateValue {
 }
 
 /**
- * Persisted event type discriminator for `acp_session_events.type`.
+ * Linear event projection used by readEvents and the ACP session stream.
  *
  * Directly aligns with ACP v1 `sessionUpdate` types plus turn lifecycle terminals.
  */
@@ -231,6 +231,9 @@ public enum class AcpEventType(public val wireName: String) {
     @SerialName("turn_finished")
     TurnFinished("turn_finished"),
 
+    @SerialName("ask_user_snapshot")
+    AskUserSnapshot("ask_user_snapshot"),
+
     @SerialName("error")
     Error("error");
 
@@ -241,7 +244,7 @@ public enum class AcpEventType(public val wireName: String) {
     }
 }
 
-/** One immutable observed event persisted in PostgreSQL `acp_session_events`. */
+/** One committed record in the linear read projection. [seq] is its commit index. */
 @Serializable
 public data class AcpRecord(
     public val seq: Int,
@@ -315,6 +318,8 @@ public data class AcpSessionSummary(
     @OptIn(ExperimentalSerializationApi::class)
     @EncodeDefault(EncodeDefault.Mode.NEVER)
     public val clientConfigId: String? = null,
+    public val pendingInputs: List<QueuedAcpPrompt> = emptyList(),
+    public val pendingAsk: AcpAskUserEntry? = null,
 )
 
 /** Online environment entry advertising ACP capability. */
@@ -401,5 +406,7 @@ public sealed interface AcpSessionStreamEvent {
         public val configOptions: List<AcpConfigOption>? = null,
         public val usage: AcpContextUsage? = null,
         public val title: String? = null,
+        public val pendingInputs: List<QueuedAcpPrompt> = emptyList(),
+        public val pendingAsk: AcpAskUserEntry? = null,
     ) : AcpSessionStreamEvent
 }

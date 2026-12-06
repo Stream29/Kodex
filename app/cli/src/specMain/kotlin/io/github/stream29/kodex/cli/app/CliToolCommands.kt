@@ -38,7 +38,6 @@ import io.github.stream29.kodex.openai.SearchCommands
 import io.github.stream29.kodex.openai.SearchQuery
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventsRequest
-import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import kotlin.time.Instant
 import kotlinx.schema.json.ObjectPropertyDefinition
 import kotlinx.serialization.KSerializer
@@ -202,7 +201,7 @@ public class EventAwaitCommand : KodexToolLeafCommand(
     """.trimIndent()
 }
 
-private fun ParameterHolder.acpSessionOption(
+internal fun ParameterHolder.acpSessionOption(
     name: String = "--session",
     help: String = "Positive ACP session ID (defaults to KODEX_ACP_SESSION_ID).",
 ) =
@@ -376,7 +375,7 @@ public class AcpSqlCommand : AcpToolCommand("sql", "Query the ACP tables with re
 
 public class AskCommand : KodexGroupCommand(
     "ask",
-    "Create, inspect, or answer structured user-input questions.",
+    "Create, inspect, or answer structured user-input questions for an Agent or ACP session.",
     AskCreateCommand(),
     AskListCommand(),
     AskGetCommand(),
@@ -384,22 +383,38 @@ public class AskCommand : KodexGroupCommand(
     isToolGroup = true,
 )
 
-public class AskCreateCommand : KodexAgentToolCommand(
-    "create",
-    "Create a non-blocking user-input prompt in AskUserSnapshot.",
-) {
-    public val arguments: CliPayloadInput<RequestUserInputArgs> by jsonPayloadOptions(
-        RequestUserInputArgs.serializer(),
-        "RequestUserInputArgs JSON object ({\"questions\":[{\"id\":\"q1\",\"header\":\"Topic\",\"question\":\"...\"}]}).",
-    ).required()
+public sealed class AskTargetCommand(name: String, summary: String) : KodexAgentToolCommand(name, summary) {
+    public val acpSessionId: AcpSessionId? by acpSessionOption(
+        "--acp-session",
+        "Target ACP session ID. Without either option, KODEX_ACP_SESSION_ID takes precedence over KODEX_AGENT_ID.",
+    )
+
+    public override fun validate() {
+        if (agent.agentId != null && acpSessionId != null) throw UsageError("--agent and --acp-session cannot be used together.")
+    }
 }
 
-public class AskListCommand : KodexAgentToolCommand(
+public class AskCreateCommand : AskTargetCommand(
+    "create",
+    "Create a user-input prompt and return its receipt, or wait for an ACP answer.",
+) {
+    public val arguments: CliPayloadInput<JsonObject> by jsonPayloadOptions(
+        JsonObject.serializer(),
+        "Question JSON object ({\"questions\":[{\"id\":\"q1\",\"header\":\"Topic\",\"question\":\"...\"}]}).",
+    ).required()
+
+    public val waitForAnswer: Boolean by option(
+        "--wait",
+        help = "For ACP only, wait for the user and print just the structured answer JSON instead of a creation receipt.",
+    ).flag()
+}
+
+public class AskListCommand : AskTargetCommand(
     "list",
-    "List all AskUserSnapshot entries for the target Agent.",
+    "List all AskUserSnapshot entries for the target Agent or ACP session.",
 )
 
-public class AskGetCommand : KodexAgentToolCommand(
+public class AskGetCommand : AskTargetCommand(
     "get",
     "Get one AskUserSnapshot entry by its local ask-id.",
 ) {

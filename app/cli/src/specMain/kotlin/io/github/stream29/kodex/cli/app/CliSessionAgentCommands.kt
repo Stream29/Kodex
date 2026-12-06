@@ -19,6 +19,7 @@ import com.github.ajalt.clikt.parameters.options.option
 import com.github.ajalt.clikt.parameters.options.required
 import com.github.ajalt.clikt.parameters.options.switch
 import com.github.ajalt.clikt.parameters.types.int
+import io.github.stream29.kodex.acp.contract.AcpSessionId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.env.protocol.normalizeOptionalEnvironmentDisplayName
@@ -269,10 +270,19 @@ public class SessionUnarchiveCommand : ExplicitSessionOperation("unarchive", "Re
 
 public class SessionDeleteCommand : ExplicitSessionOperation("delete", "Close and permanently delete the specified Session.")
 
-public class AskAnswerCommand : ExplicitAgentOperation("answer", "Submit a user-provided structured answer to an existing question.") {
+public class AskAnswerCommand : SessionAgentOperation("answer", "Submit a structured answer to an Agent or ACP question.") {
+    public val agentId: AgentId? by option("--agent", "-a", metavar = "ID", help = "Explicit target Agent ID (required for built-in Agent answers).")
+        .int().convert { if (it < 0) fail("Agent ID must be non-negative.") else AgentId(it) }
+    public val acpSessionId: AcpSessionId? by acpSessionOption("--acp-session")
     public val askId: AskId by argument("ask-id", help = "1-based local ask ID.")
         .int().convert { if (it <= 0) fail("Ask ID must be positive.") else AskId(it) }
-    public val response: CliPayloadInput<String> by textOperationInput("--json", "RequestUserInputResponse JSON object.").required()
+    public val response: CliPayloadInput<String> by textOperationInput(
+        "--json", "Answer JSON object ({\"answers\":{\"q1\":{\"answers\":[\"value\"]}}}).",
+    ).required()
+
+    public override fun validate() {
+        if (agentId != null && acpSessionId != null) throw UsageError("--agent and --acp-session cannot be used together.")
+    }
 }
 
 private fun ParameterHolder.textOperationInput(

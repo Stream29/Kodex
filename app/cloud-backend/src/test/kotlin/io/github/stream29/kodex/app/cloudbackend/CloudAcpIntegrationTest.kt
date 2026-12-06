@@ -7,6 +7,13 @@ import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.acp.backend.AcpStreamLineDecoder
 import io.github.stream29.kodex.acp.backend.PostgresAcpSchema
 import io.github.stream29.kodex.acp.backend.PostgresAcpStore
+import io.github.stream29.kodex.acp.contract.AcpAskUserAnswer
+import io.github.stream29.kodex.acp.contract.AcpAskUserArgs
+import io.github.stream29.kodex.acp.contract.AcpAskUserQuestion
+import io.github.stream29.kodex.acp.contract.AcpAskUserQuestionAnswer
+import io.github.stream29.kodex.acp.contract.AcpAskUserSource
+import io.github.stream29.kodex.acp.contract.AcpCommitDirection
+import io.github.stream29.kodex.acp.contract.AcpCommitType
 import io.github.stream29.kodex.acp.contract.AcpEventType
 import io.github.stream29.kodex.acp.contract.AcpPromptPart
 import io.github.stream29.kodex.acp.contract.AcpProvider
@@ -66,15 +73,19 @@ import io.github.stream29.kodex.rpc.contract.http.AcpBusinessRoutes as P
 import io.github.stream29.kodex.rpc.contract.http.AgentBusinessRoutes as A
 import io.github.stream29.kodex.rpc.contract.http.BusinessHttpMethod
 import io.github.stream29.kodex.rpc.contract.http.BusinessParameters
+import io.github.stream29.kodex.rpc.contract.http.BusinessPolicy
 import io.github.stream29.kodex.rpc.contract.http.BusinessRequests
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusinessRoutes as G
 import io.github.stream29.kodex.rpc.contract.http.decodeValue
 import io.github.stream29.kodex.rpc.models.AgentSqlError
+import io.github.stream29.kodex.rpc.models.AwaitTriggeredEvent
 import io.github.stream29.kodex.rpc.models.Notification
 import io.github.stream29.kodex.rpc.models.NotificationHook
 import io.github.stream29.kodex.rpc.models.NotificationHookType
 import io.github.stream29.kodex.rpc.server.defaultBackendSettings
 import io.github.stream29.kodex.rpc.server.withBackendServicesWithPersistence
+import io.github.stream29.kodex.tool.awaitevent.AwaitEventsRequest
+import io.github.stream29.kodex.tool.awaitevent.CliAwaitEventInput
 import io.github.stream29.kodex.utils.redis.RedisTurnWakeups
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.cio.CIO
@@ -130,6 +141,8 @@ val cloudAcpSqlPolicyTest by testSuite {
         assertTrue(isCloudAcpSelect("SELECT count(*) FROM acp_sessions;"))
         assertTrue(isCloudAcpSelect("SELECT acp_session_id, title FROM acp_sessions WHERE archived = false ORDER BY updated_at DESC"))
         assertTrue(isCloudAcpSelect("SELECT config_id, cached_config_options_json FROM acp_client_configs"))
+        assertTrue(isCloudAcpSelect("SELECT commit_index, type FROM acp_session_commits WHERE acp_session_id = 1 ORDER BY commit_index"))
+        assertFalse(isCloudAcpSelect("SELECT seq FROM acp_session_commits"))
         assertFalse(isCloudAcpSelect("SELECT * FROM agent_commits"))
         assertFalse(isCloudAcpSelect("SELECT * FROM cloud_settings"))
         assertFalse(isCloudAcpSelect("SELECT * FROM acp_sessions, agent_commits"))
@@ -151,7 +164,7 @@ val cloudAcpIntegrationTest by testSuite(
         verifyAcpCatalogQueryBudget()
     }
 
-    test("ACP profile migration preserves pre-existing sessions, events, and defaults") {
+    test("ACP profile schema updates preserve sessions, commits, and defaults") {
         withFrontendHttpFixture(listen = false) { fixture ->
             val dataSource = CloudAcpDataSource(fixture.database)
             dataSource.connection.use { connection ->
@@ -168,7 +181,8 @@ val cloudAcpIntegrationTest by testSuite(
                             VALUES ('fixture', 'original', '/legacy', now(), now())""",
                     )
                     statement.executeUpdate(
-                        """INSERT INTO acp_session_events VALUES (1, 0, 'user_message', now(), '{}')""",
+                        """INSERT INTO acp_session_commits(acp_session_id, commit_index, type, created_at, payload_json)
+                            VALUES (1, 0, 'user_message', now(), '{}')""",
                     )
                 }
             }
@@ -361,6 +375,34 @@ val cloudAcpIntegrationTest by testSuite(
                                     val submit = acp.submitPrompt(session.sessionId, prompt)
                                     val running = assertIs<AcpSessionStateValue.Running>(submit.state)
                                     peer.prompts.receive()
+                                    val userTypes = setOf(AcpCommitType.UserMessage)
+                                    assertEquals(1, acp.countCommitsIn(session.sessionId, 0, 0, userTypes))
+                                    val first = acp.queryCommits(session.sessionId, 0, 0, userTypes, AcpCommitDirection.Desc, 1)
+                                    assertEquals(0, first.records.single().commitIndex)
+                                    withBearerBusinessHttpClient(url, acpCli, { config -> HttpClient(CIO) { config(this) } }) { cliHttp ->
+                                        val scoped = httpAcpBusiness(cliHttp)
+                                        val ask = scoped.createAcpAskUser(
+                                            session.sessionId,
+                                            AcpAskUserArgs(listOf(AcpAskUserQuestion("q", "Choice", "Proceed?"))),
+                                            waitForAnswer = true,
+                                        )
+                                        assertEquals(ask, acp.getSession(session.sessionId).pendingAsk)
+                                        val created = peer.nextAcpHook<Notification.AcpAskUserCreated>()
+                                        assertEquals("question", created.first)
+                                        assertEquals(ask, created.second.entry)
+                                        val stillRunning = cliHttp.snapshots(
+                                            G.awaitEvents, Unit, AwaitEventsRequest(listOf(
+                                                CliAwaitEventInput.AcpSessionStopped(session.sessionId.value, running.turnId),
+                                                CliAwaitEventInput.Timeout(25),
+                                            )),
+                                        ).first()
+                                        assertTrue(stillRunning.timedOut, "An ACP CLI wait for an answer does not stop the turn")
+                                        val answer = AcpAskUserAnswer(mapOf("q" to AcpAskUserQuestionAnswer(listOf("Yes"))))
+                                        val waiting = async { scoped.awaitAcpAskUserAnswer(session.sessionId, ask.askId) }
+                                        assertEquals(answer, acp.submitAcpAskUserAnswer(session.sessionId, ask.askId, answer).answer)
+                                        assertEquals(answer, waiting.await())
+                                        assertNull(acp.getSession(session.sessionId).pendingAsk)
+                                    }
                                     agent.runtime.submitUserMessage(listOf(ContentItem.InputText("Watch ACP.")))
                                     agent.runtime.runningTurn.value?.join()
                                     val pending = assertIs<KodexAgentStateValue.ToolPending>(agent.runtime.state.value)
@@ -376,12 +418,24 @@ val cloudAcpIntegrationTest by testSuite(
                                         peer.finishLiveText.send(Unit)
                                     }.toList())
                                     assertTrue(acp.followText(textKey).toList().isEmpty())
-                                    val hook = peer.nextAcpHook()
+                                    val hook = peer.nextAcpHook<Notification.AcpSessionStopped>()
                                     assertEquals("completed", hook.first)
                                     assertEquals(
                                         Notification.AcpSessionStopped.Outcome.TurnCompleted("end_turn", "réponse"),
                                         hook.second.outcome,
                                     )
+                                    val observed = it.snapshots(
+                                        G.awaitEvents, Unit, AwaitEventsRequest(listOf(
+                                            CliAwaitEventInput.AcpSessionStopped(session.sessionId.value, running.turnId),
+                                            CliAwaitEventInput.Timeout(2_000),
+                                        )),
+                                    ).first()
+                                    val stopped = assertIs<AwaitTriggeredEvent.AcpSessionStopped>(observed.triggered.single())
+                                    assertEquals(running.turnId, stopped.turnId)
+                                    assertEquals("end_turn", stopped.stopReason)
+                                    assertEquals(1, acp.countCommitsIn(
+                                        session.sessionId, stopped.latestSeq, stopped.latestSeq, setOf(AcpCommitType.TurnFinished),
+                                    ))
                                     val context = resumedPrompt.await().filterIsInstance<ResponseItem.Message>()
                                         .flatMap { message -> message.content }.filterIsInstance<ContentItem.InputText>()
                                     assertTrue(context.any { it.text.contains("ACP session #${session.sessionId.value}") && it.text.contains("réponse") })
@@ -403,18 +457,24 @@ val cloudAcpIntegrationTest by testSuite(
                                     ).single().commit
                                     assertIs<StableAwaitEventResult.Output>(assertIs<StableAwait>(lateAwait).result)
 
-                                    for (outcome in listOf("question", "failed")) {
-                                        acp.submitPrompt(session.sessionId, prompt)
-                                        peer.prompts.receive()
-                                        peer.replies.send(outcome)
-                                        val stopped = peer.nextAcpHook()
-                                        assertEquals(outcome, stopped.first)
-                                        if (outcome == "question") {
-                                            assertEquals(Notification.AcpSessionStopped.Outcome.AwaitingAnswer(listOf("Continue?")), stopped.second.outcome)
-                                        } else {
-                                            assertIs<Notification.AcpSessionStopped.Outcome.TurnFailed>(stopped.second.outcome)
-                                        }
-                                    }
+                                    acp.submitPrompt(session.sessionId, prompt)
+                                    peer.prompts.receive()
+                                    peer.replies.send("question")
+                                    val nativeHook = peer.nextAcpHook<Notification.AcpAskUserCreated>()
+                                    assertEquals("question", nativeHook.first)
+                                    assertEquals("Continue?", nativeHook.second.entry.arguments.questions.single().question)
+                                    val nativeAsk = assertNotNull(acp.getSession(session.sessionId).pendingAsk)
+                                    assertEquals(AcpAskUserSource.AcpNative, nativeAsk.source)
+                                    assertEquals(0, acp.countCommitsIn(session.sessionId, 0, Int.MAX_VALUE, setOf(AcpCommitType.ToolCall)))
+                                    val questionId = nativeAsk.arguments.questions.single().id
+                                    acp.submitAcpAskUserAnswer(session.sessionId, nativeAsk.askId,
+                                        AcpAskUserAnswer(mapOf(questionId to AcpAskUserQuestionAnswer(listOf("Continue")))),
+                                    )
+                                    peer.prompts.receive() // Answer resumes via session/prompt; no extra composer message.
+                                    peer.replies.send("failed")
+                                    val failed = peer.nextAcpHook<Notification.AcpSessionStopped>()
+                                    assertEquals("failed", failed.first)
+                                    assertIs<Notification.AcpSessionStopped.Outcome.TurnFailed>(failed.second.outcome)
                                     peer.exitBridges.send(secondBridge)
                                     while (cloud.environmentHub.acpCliRegistry.verify(secondToken) != null) delay(10)
                                     assertAcpCliRevoked(url, secondToken)
@@ -482,6 +542,18 @@ private suspend fun verifyAcpCliBusinessAuth(
 
         val ownPath = BusinessParameters.AcpSession(own)
         val otherPath = BusinessParameters.AcpSession(other)
+        val range = BusinessRequests.CountAcpCommits(0, Int.MAX_VALUE, AcpCommitType.IndexTypes)
+        assertEquals(0, http.unary(P.countCommitsIn, ownPath, range))
+        assertAcpCliError(BusinessErrorCode.FORBIDDEN) { http.unary(P.countCommitsIn, otherPath, range) }
+        assertAcpCliError(BusinessErrorCode.FORBIDDEN) { httpAcpBusiness(http).awaitAcpAskUserAnswer(other, 1) }
+        deniedWrite(
+            P.createAcpAskUser.pathTemplate.replace("{acpSessionId}", other.value.toString()),
+            """{"arguments":{"questions":[{"id":"q","header":"Choice","question":"Proceed?"}]}}""",
+        )
+        deniedWrite(
+            P.submitAcpAskUserAnswer.pathTemplate.replace("{acpSessionId}", own.value.toString()).replace("{askId}", "1"),
+            """{"answers":{"answers":{"q":{"answers":["Yes"]}}}}""",
+        )
         val create = BusinessRequests.CreateSchedule(ScheduleTriggerSpec.DelaySeconds(3600), "test credential")
         val created = http.unary(G.createAcpSessionSchedule, ownPath, create)
         assertEquals(ScheduleTarget.AcpSession(own), created.target)
@@ -566,22 +638,29 @@ private suspend fun verifyAcpRouteAuth(
         "P13" to """{"archived":true}""", "P15" to """{"sql":"SELECT * FROM acp_sessions"}""",
         "P18" to """{"name":"","environmentId":"fixture","command":"acp-example"}""",
         "P19" to """{"id":"does-not-exist"}""", "P20" to """{"id":"does-not-exist"}""",
+        "P24" to """{"arguments":{"questions":[{"id":"q","header":"Choice","question":"Proceed?"}]}}""",
+        "P25" to """{"answers":{"answers":{"q":{"answers":["Yes"]}}}}""",
+        "P27" to """{"fromInclusive":0,"toInclusive":0,"types":["user_message"]}""",
+        "P28" to """{"fromInclusive":0,"toInclusive":0,"types":["user_message"],"direction":"Desc","limit":1}""",
     )
     for (route in P.all) {
         val sql = route == P.queryAcpSql || route == P.getAcpSqlSchema
         val expected = when (route.id) {
             "P05" -> BusinessErrorCode.INVALID_ENVIRONMENT_OR_DIRECTORY
-            "P06", "P07", "P08", "P09", "P10", "P11", "P12", "P13", "P14", "P23" -> missing
+            "P06", "P07", "P08", "P09", "P10", "P11", "P12", "P13", "P14", "P23",
+            "P24", "P25", "P26", "P27", "P28" -> missing
             "P18", "P20" -> BusinessErrorCode.INVALID_REQUEST
             else -> null
         }
         val method = if (route.method == BusinessHttpMethod.GET) HttpMethod.Get else HttpMethod.Post
         val path = route.pathTemplate.replace("{acpSessionId}", "99999")
+            .replace("{askId}", "0")
             .replace("{textKey}", "AAAAAAAAAAAAAAAAAAAAAA") + if (route == P.streamSession) "?afterSeq=-1" else ""
         for ((role, bearer) in listOf("operator" to operator, "cookie" to null, "cli" to agentCli, "environment" to environment)) {
             val error = when {
                 role == "environment" -> BusinessErrorCode.FORBIDDEN
-                role == "cli" && route.id in setOf("P17", "P18", "P19", "P20", "P21") -> BusinessErrorCode.FORBIDDEN
+                role == "cli" && route.policy in setOf(BusinessPolicy.OperatorOnly, BusinessPolicy.AcpCliOwnSessionScoped) ->
+                    BusinessErrorCode.FORBIDDEN
                 role == "cookie" && sql -> BusinessErrorCode.SQL_REQUIRES_OPERATOR_BEARER
                 else -> expected
             }
@@ -629,11 +708,11 @@ private class AcpTestPeer {
     val profileBridgeCloses = Channel<String>(8)
     private val hooks = Channel<EnvironmentOperation.InvokeEnvironmentHook>(16)
 
-    suspend fun nextAcpHook(): Pair<String, Notification.AcpSessionStopped> {
+    suspend inline fun <reified N : Notification> nextAcpHook(): Pair<String, N> {
         while (true) {
             val hook = hooks.receive()
             val notification = Json.decodeFromString(Notification.serializer(), hook.payloadJson)
-            if (notification is Notification.AcpSessionStopped) return hook.hookName to notification
+            if (notification is N) return hook.hookName to notification
         }
     }
 

@@ -9,6 +9,7 @@ import com.jakewharton.mosaic.ui.unit.IntOffset
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.app.agent.contract.AgentShellSessionRegistry
 import io.github.stream29.kodex.app.history.contract.item.HistoryItemViewModel
+import io.github.stream29.kodex.app.history.contract.item.ReasoningHistoryItemViewModel
 import io.github.stream29.kodex.app.history.contract.item.WorkGroupHistoryItemViewModel
 import io.github.stream29.kodex.cli.components.*
 import kotlin.time.Duration
@@ -27,7 +28,10 @@ internal class MosaicHistoryItemRenderer(
     @Composable override fun Entry(item: HistoryItemViewModel, storageIndex: Int, content: @Composable () -> Unit) {
         val anchor = rememberTuiPopupAnchor()
         TuiPressable(
-            onClick = {}, focusRequester = focusRequester.takeIf { item === rootItem },
+            onClick = {},
+            focusRequester = focusRequester.takeIf {
+                item === rootItem && (item !is ReasoningHistoryItemViewModel || item.summary.isBlank())
+            },
             onSecondaryClick = onOpenContextMenu?.let { open ->
                 { position -> open(generation, storageIndex, item, anchor, position) }
             },
@@ -44,6 +48,19 @@ internal class MosaicHistoryItemRenderer(
             HistoryItemHeader(
                 "${if (disclosure == HistoryDisclosureState.Expanded) "v" else ">"} $value", elapsed, Modifier.fillMaxWidth(),
                 textStyle = tuiInteractionTextStyle(hovered = hovered, pressed = pressed),
+            )
+        }
+    }
+    @Composable override fun ReasoningHeading(elapsed: Duration, expanded: Boolean, onClick: () -> Unit) {
+        TuiPressable(
+            onClick, Modifier.fillMaxWidth(),
+            focusRequester = focusRequester.takeIf { rootItem is ReasoningHistoryItemViewModel },
+        ) { focused, hovered, pressed ->
+            HistoryItemHeader(
+                "${if (expanded) "v" else ">"} Think", elapsed, Modifier.fillMaxWidth(),
+                textStyle = tuiInteractionTextStyle(
+                    selected = focused, hovered = hovered, pressed = pressed, idleTextStyle = HistoryTextStyle.Dim.mosaicStyle(),
+                ),
             )
         }
     }

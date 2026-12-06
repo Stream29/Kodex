@@ -7,8 +7,16 @@ import io.github.stream29.kodex.acp.backend.AcpHotStateBacking
 import io.github.stream29.kodex.acp.backend.AcpSessionService
 import io.github.stream29.kodex.acp.backend.PostgresAcpStore
 import io.github.stream29.kodex.acp.backend.RedisAcpHotStateBacking
+import io.github.stream29.kodex.acp.contract.AcpAskUserAnswer
+import io.github.stream29.kodex.acp.contract.AcpAskUserArgs
+import io.github.stream29.kodex.acp.contract.AcpAskUserEntry
+import io.github.stream29.kodex.acp.contract.AcpAskUserQuestion
+import io.github.stream29.kodex.acp.contract.AcpAskUserQuestionAnswer
+import io.github.stream29.kodex.acp.contract.AcpAskUserSnapshot
+import io.github.stream29.kodex.acp.contract.AcpAskUserSource
+import io.github.stream29.kodex.acp.contract.AcpCommitType
+import io.github.stream29.kodex.acp.contract.AcpContractJson
 import io.github.stream29.kodex.acp.contract.AcpDetachReason
-import io.github.stream29.kodex.acp.contract.AcpEventType
 import io.github.stream29.kodex.acp.contract.AcpPromptPart
 import io.github.stream29.kodex.acp.contract.AcpProvider
 import io.github.stream29.kodex.acp.contract.AcpQuestion
@@ -32,6 +40,7 @@ import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
+import kotlin.time.Instant
 import kotlin.time.TimeSource
 
 internal suspend fun verifyBatchedAcpCatalog() = withFrontendHttpFixture(listen = false) { fixture ->
@@ -48,42 +57,53 @@ internal suspend fun verifyBatchedAcpCatalog() = withFrontendHttpFixture(listen 
         suspend fun create(title: String, environment: String = "target") =
             store.createSession(environment, title, AcpProvider.Agy, "/catalog", title).sessionId
 
-        suspend fun ask(id: AcpSessionId, call: String, text: String, status: String = "pending") =
-            store.appendEvent(id, AcpEventType.ToolCall,
-                """{"toolCallId":"$call","name":"ask_question","status":"$status","args":{"questions":[{"question":"$text"}]}}""")
+        fun ask(askId: Int, text: String) = AcpAskUserEntry(
+            askId, AcpAskUserArgs(listOf(AcpAskUserQuestion("q", "Choice", text))),
+            source = AcpAskUserSource.KodexAsk, createdAt = Instant.fromEpochMilliseconds(0),
+        )
+        val answer = AcpAskUserAnswer(mapOf("q" to AcpAskUserQuestionAnswer(listOf("Yes"))))
+        suspend fun snapshot(id: AcpSessionId, vararg entries: AcpAskUserEntry) = store.appendCommit(
+            id, AcpCommitType.AskUserSnapshot,
+            AcpContractJson.encodeToString(AcpAskUserSnapshot.serializer(), AcpAskUserSnapshot(entries.toList())),
+        )
 
         val waiting = create("missing snapshot and multiple questions")
-        ask(waiting, "one", "First?")
-        ask(waiting, "closed", "Already answered?")
-        ask(waiting, "two", "Second?")
-        ask(waiting, "closed", "Already answered?", "completed")
-        store.appendEvent(waiting, AcpEventType.UsageUpdate, "{}")
-        val insideWindow = create("oldest included event")
-        ask(insideWindow, "edge", "Still in the window?")
-        val outsideWindow = create("first excluded event")
-        ask(outsideWindow, "edge", "No longer in the window?")
+        val firstAsk = ask(1, "First?")
+        val closedAsk = ask(2, "Already answered?")
+        val secondAsk = ask(3, "Second?")
+        snapshot(waiting, firstAsk, closedAsk, secondAsk)
+        snapshot(waiting, firstAsk, closedAsk.copy(answer = answer), secondAsk)
+        store.appendCommit(waiting, AcpCommitType.AssistantMessage, "{}")
+        val shortHistory = create("short history after ask snapshot")
+        val shortAsk = ask(1, "Short history?")
+        snapshot(shortHistory, shortAsk)
+        val longHistory = create("long history after ask snapshot")
+        val longAsk = ask(1, "Long history?")
+        snapshot(longHistory, longAsk)
         val shadow = create("display name collision", "shadow")
         val offline = create("offline", "offline")
-        ask(offline, "offline", "Offline?")
+        val offlineAsk = ask(1, "Offline?")
+        snapshot(offline, offlineAsk)
 
         dataSource.executeCatalogSql(
-            """INSERT INTO acp_session_events(acp_session_id, seq, type, created_at, payload_json)
-               SELECT id, seq, 'agent_message', now(), '{}'
-               FROM (VALUES (${insideWindow.value}, 31), (${outsideWindow.value}, 32)) AS windows(id, n)
-               CROSS JOIN LATERAL generate_series(1, n) AS seq""",
+            """INSERT INTO acp_session_commits(acp_session_id, commit_index, type, created_at, payload_json)
+               SELECT id, i, 'assistant_message', now(), '{}'
+               FROM (VALUES (${shortHistory.value}, 31), (${longHistory.value}, 512)) AS windows(id, n)
+               CROSS JOIN LATERAL generate_series(1, n) AS i""",
         )
         // This puts target sessions on both sides of the production Redis and PG batch boundaries.
         seedCatalog(dataSource, "padding", sessions = 132, history = 1)
 
         val empty = create("empty history")
-        val cancelled = create("cancelled")
-        ask(cancelled, "cancel", "Cancelled?")
-        store.appendEvent(cancelled, AcpEventType.TurnFinished, """{"stopReason":"cancelled"}""")
+        val cancelled = create("detached, no pending ask")
+        store.appendCommit(cancelled, AcpCommitType.TurnFinished, """{"stopReason":"cancelled"}""")
         val completed = create("completed")
-        ask(completed, "complete", "Completed?")
-        ask(completed, "complete", "Completed?", "completed")
+        val completedAsk = ask(1, "Completed?")
+        snapshot(completed, completedAsk)
+        snapshot(completed, completedAsk.copy(answer = answer))
         val attached = create("attached")
-        ask(attached, "stale", "Do not project detached state?")
+        val attachedAsk = ask(1, "Do not project detached state?")
+        snapshot(attached, attachedAsk)
         val archived = create("archived")
         store.setArchived(archived, true)
         dataSource.executeCatalogSql(
@@ -100,11 +120,15 @@ internal suspend fun verifyBatchedAcpCatalog() = withFrontendHttpFixture(listen 
                 val detached = AcpSessionStateValue.Detached(AcpDetachReason.IdleEvicted)
                 hot.commitState(cancelled, AcpHotSnapshot(state = detached), expireAfterDetachMs = 300_000)
                 for (id in listOf(offline, attached)) hot.commitState(id, AcpHotSnapshot(state = AcpSessionStateValue.Idle, latestSeq = 99))
-                hot.enqueuePrompt(waiting, QueuedAcpPrompt("queued", listOf(AcpPromptPart.Text("next")), 0))
+                val queue = listOf(
+                    QueuedAcpPrompt("queued-1", listOf(AcpPromptPart.Text("next")), 0),
+                    QueuedAcpPrompt("queued-2", listOf(AcpPromptPart.Text("later")), 1),
+                )
+                for (prompt in queue) hot.enqueuePrompt(waiting, prompt)
 
                 AcpSessionService(this, store, hot, env, enableWatchdog = false).use { service ->
                     val all = service.listSessions(includeArchived = true)
-                    val targetOrder = listOf(empty, archived, attached, completed, cancelled, outsideWindow, insideWindow, waiting)
+                    val targetOrder = listOf(empty, archived, attached, completed, cancelled, longHistory, shortHistory, waiting)
                     assertEquals(142, all.size)
                     assertEquals(listOf(empty) + all.map { it.sessionId }.filter { it != empty }.sortedByDescending { it.value },
                         all.map { it.sessionId })
@@ -122,16 +146,22 @@ internal suspend fun verifyBatchedAcpCatalog() = withFrontendHttpFixture(listen 
                     assertEquals(AcpSessionStateValue.Detached(), byId.getValue(empty).state)
                     assertEquals(AcpSessionStateValue.Detached(AcpDetachReason.Disconnected), byId.getValue(offline).state)
                     assertFalse(byId.getValue(offline).online)
+                    assertEquals(offlineAsk, byId.getValue(offline).pendingAsk)
                     assertEquals(AcpSessionStateValue.Idle, byId.getValue(attached).state)
+                    assertEquals(attachedAsk, byId.getValue(attached).pendingAsk)
                     assertEquals(0, byId.getValue(attached).latestSeq)
                     assertEquals(AcpSessionStateValue.Detached(), byId.getValue(completed).state)
+                    assertEquals(null, byId.getValue(completed).pendingAsk)
                     assertEquals(detached, byId.getValue(cancelled).state)
-                    assertEquals(AcpSessionStateValue.Detached(), byId.getValue(outsideWindow).state)
-                    assertEquals(AcpSessionStateValue.AwaitingAnswer(listOf(AcpQuestion("Still in the window?"))),
-                        byId.getValue(insideWindow).state)
-                    assertEquals(AcpSessionStateValue.AwaitingAnswer(listOf(AcpQuestion("First?"), AcpQuestion("Second?"))),
+                    assertEquals(shortAsk, byId.getValue(shortHistory).pendingAsk)
+                    assertEquals(longAsk, byId.getValue(longHistory).pendingAsk)
+                    assertEquals(AcpSessionStateValue.AwaitingAnswer(listOf(AcpQuestion("Long history?"))),
+                        byId.getValue(longHistory).state)
+                    assertEquals(AcpSessionStateValue.AwaitingAnswer(listOf(AcpQuestion("First?"))),
                         byId.getValue(waiting).state)
-                    assertEquals(1, byId.getValue(waiting).pendingInputCount)
+                    assertEquals(firstAsk, byId.getValue(waiting).pendingAsk)
+                    assertEquals(queue.size, byId.getValue(waiting).pendingInputCount)
+                    assertEquals(queue, byId.getValue(waiting).pendingInputs)
                     for (id in targetOrder + offline) assertEquals(service.getSessionSummary(id), byId.getValue(id))
 
                     // A WRONGTYPE failure in either command must fail the read, not resemble a missing key.
@@ -149,14 +179,18 @@ internal suspend fun verifyBatchedAcpCatalog() = withFrontendHttpFixture(listen 
                 val appendDuringRedisRead = object : AcpHotStateBacking by hot {
                     override suspend fun readCatalogHotStates(sessionIds: List<AcpSessionId>) =
                         hot.readCatalogHotStates(sessionIds).also {
-                            store.appendEvent(waiting, AcpEventType.UserMessage, "{}")
+                            snapshot(waiting, firstAsk.copy(answer = answer), closedAsk.copy(answer = answer), secondAsk)
                         }
                 }
                 AcpSessionService(this, store, appendDuringRedisRead, env, enableWatchdog = false).use { service ->
                     val summary = service.listSessions("target").single { it.sessionId == waiting }
-                    assertEquals(4, summary.latestSeq)
-                    assertEquals(AcpSessionStateValue.AwaitingAnswer(listOf(AcpQuestion("First?"), AcpQuestion("Second?"))), summary.state)
-                    assertEquals(AcpSessionStateValue.Detached(), assertNotNull(service.getSessionSummary(waiting)).state)
+                    assertEquals(2, summary.latestSeq)
+                    assertEquals(firstAsk, summary.pendingAsk)
+                    assertEquals(AcpSessionStateValue.AwaitingAnswer(listOf(AcpQuestion("First?"))), summary.state)
+                    val current = assertNotNull(service.getSessionSummary(waiting))
+                    assertEquals(3, current.latestSeq)
+                    assertEquals(secondAsk, current.pendingAsk)
+                    assertEquals(AcpSessionStateValue.AwaitingAnswer(listOf(AcpQuestion("Second?"))), current.state)
                 }
             } finally {
                 withContext(NonCancellable) {
@@ -180,7 +214,7 @@ internal suspend fun verifyAcpCatalogQueryBudget() = withFrontendHttpFixture(lis
                     for (history in listOf(8, 512)) {
                         dataSource.executeCatalogSql("TRUNCATE acp_sessions RESTART IDENTITY CASCADE")
                         seedCatalog(dataSource, "gradient", sessions, history)
-                        dataSource.executeCatalogSql("ANALYZE acp_sessions", "ANALYZE acp_session_events")
+                        dataSource.executeCatalogSql("ANALYZE acp_sessions", "ANALYZE acp_session_commits")
                         repeat(4) { iteration ->
                             val start = TimeSource.Monotonic.markNow()
                             val result = service.listSessions("Gradient")
@@ -191,13 +225,17 @@ internal suspend fun verifyAcpCatalogQueryBudget() = withFrontendHttpFixture(lis
                             assertEquals(expectedQueries, queries.size)
                             assertTrue(queries.first().sql.contains("LEFT JOIN LATERAL"))
                             assertTrue(queries.drop(1).all { it.sql.contains("CROSS JOIN LATERAL") })
-                            assertFalse(queries.any { it.sql.contains("MAX(seq)", ignoreCase = true) })
+                            assertFalse(queries.any { it.sql.contains("MAX(commit_index)", ignoreCase = true) })
                             println("P04 sessions=$sessions history=$history iteration=$iteration SQL=${queries.size} elapsed=$elapsed")
                             if (iteration == 3) {
                                 for ((index, query) in queries.withIndex()) {
                                     val plan = query.explain(dataSource)
                                     assertTrue("Limit" in plan && "Buffers:" in plan && "Execution Time:" in plan, plan)
-                                    if (history == 512) assertTrue("acp_session_events_pkey" in plan, plan)
+                                    if (history == 512) {
+                                        val indexName = if (index == 0) "acp_session_commits_pkey"
+                                            else "idx_acp_session_commits_session_type_index"
+                                        assertTrue(indexName in plan, plan)
+                                    }
                                     println("P04 sessions=$sessions history=$history query=${index + 1}\n$plan")
                                 }
                             }
@@ -228,9 +266,9 @@ private fun seedCatalog(dataSource: DataSource, environment: String, sessions: I
             FROM generate_series(1, $sessions) AS n
             RETURNING acp_session_id
         )
-        INSERT INTO acp_session_events(acp_session_id, seq, type, created_at, payload_json)
-        SELECT acp_session_id, seq, 'agent_message', now(), '{}'
-        FROM inserted CROSS JOIN generate_series(0, ${history - 1}) AS seq
+        INSERT INTO acp_session_commits(acp_session_id, commit_index, type, created_at, payload_json)
+        SELECT acp_session_id, i, 'assistant_message', now(), '{}'
+        FROM inserted CROSS JOIN generate_series(0, ${history - 1}) AS i
         """.trimIndent(),
     )
 }

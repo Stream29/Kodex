@@ -157,11 +157,11 @@ val applicationAcpNavigationTest by testSuite(compartment = { TestCompartment.Re
                     mixed.copy(tabs = mixed.tabs + ApplicationTab.AcpSession(acpTab))
                 }
 
-                acpTab.setDraftText("unsent")
+                acpTab.composer.update("unsent")
                 assertTrue(vm.selectTab(builtInTab))
                 assertSame(builtInTab, vm.navigation.value.selectedSession)
                 assertSame(acpTab, vm.openAcpSession(acpId))
-                assertEquals("unsent", acpTab.state.value.draft.text)
+                assertEquals("unsent", acpTab.composer.state.value.text)
                 assertEquals(2, vm.navigation.value.tabs.size)
                 assertTrue(vm.closeTab(builtInTab))
                 assertSame(mixed.tabs[1], vm.navigation.value.selectedApplicationTab)
@@ -171,8 +171,8 @@ val applicationAcpNavigationTest by testSuite(compartment = { TestCompartment.Re
                 acp.streamCancelled.await()
                 assertEquals(ApplicationTabSelection.NewSession, vm.navigation.value.selection)
                 assertEquals(0, acp.stopCalls)
-                acpTab.setDraftText("ignored after close")
-                assertEquals("unsent", acpTab.state.value.draft.text)
+                acpTab.composer.update("ignored after close")
+                assertEquals("unsent", acpTab.composer.state.value.text)
                 val reopened = assertNotNull(vm.openAcpSession(acpId))
                 assertNotSame(acpTab, reopened)
                 assertFalse(vm.selectAcpTab(acpTab))
@@ -451,6 +451,13 @@ private class NavigationAcpBusiness(
 
     override suspend fun readEvents(sessionId: AcpSessionId, afterSeq: Int?, beforeSeq: Int?, limit: Int, view: AcpReadView) =
         AcpEventPage(sessionId, emptyList(), -1, hasMore = false)
+
+    override suspend fun countCommitsIn(sessionId: AcpSessionId, fromInclusive: Int, toInclusive: Int, types: Set<AcpCommitType>) = 0
+
+    override suspend fun queryCommits(
+        sessionId: AcpSessionId, fromInclusive: Int, toInclusive: Int, types: Set<AcpCommitType>,
+        direction: AcpCommitDirection, limit: Int,
+    ) = AcpCommitPage(emptyList())
 
     override fun streamSession(sessionId: AcpSessionId, afterSeq: Int?): Flow<AcpSessionStreamEvent> = flow {
         streamStarted.complete(Unit)

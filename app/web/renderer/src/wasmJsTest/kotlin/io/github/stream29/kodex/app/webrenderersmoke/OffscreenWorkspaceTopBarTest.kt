@@ -21,8 +21,8 @@ import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.ComposeViewport
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.app.acp.AcpHistoryItem
 import io.github.stream29.kodex.app.acp.AcpSessionTabViewModel
-import io.github.stream29.kodex.app.acp.AcpTimelineItem
 import io.github.stream29.kodex.app.application.contract.*
 import io.github.stream29.kodex.app.session.contract.AgentTabViewModel
 import io.github.stream29.kodex.app.session.contract.PersistedSessionLifecycleState
@@ -36,6 +36,7 @@ import io.github.stream29.kodex.app.ui.compose.ComposeApplicationScreen
 import io.github.stream29.kodex.app.ui.compose.WorkspaceTopBar
 import io.github.stream29.kodex.app.ui.compose.rememberComposeSessionTabBarRenderer
 import io.github.stream29.kodex.cli.settings.*
+import kotlin.time.Instant
 import kotlinx.browser.document
 import kotlinx.browser.window
 import kotlinx.coroutines.CompletableDeferred
@@ -180,8 +181,11 @@ val offscreenWorkspaceTopBarTest by testSuite {
             }
             val spare = loadingTopBarSession(72, "Spare Agent")
             val acp = AcpTabProbe().apply {
-                setDraftText("unsent ACP draft")
-                state.value = state.value.copy(timeline = List(48) { AcpTimelineItem.Assistant(it, "ACP row $it") })
+                val draft = "unsent ACP draft"
+                composer.update(draft, draft.length)
+                history.window.value = AcpWebWindow((47 downTo 0).map {
+                    AcpHistoryItem.Assistant(it, Instant.fromEpochSeconds(it.toLong()), "ACP row $it", null)
+                })
             }
             val app = TopBarApplication(listOf(builtIn, spare), fixture, acp)
             val sidebars = TestSidebarPreferences(SidebarSettings())

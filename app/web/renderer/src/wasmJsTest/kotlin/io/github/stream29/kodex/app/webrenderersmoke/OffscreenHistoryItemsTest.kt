@@ -38,6 +38,33 @@ import kotlin.time.Duration
 import kotlin.time.Instant
 
 val offscreenHistoryItemsTest by testSuite {
+    test("built-in Reasoning keeps a plain Think row for blanks and toggles a nonblank summary") { offscreenTest {
+        val withSummary = ReasoningHistoryItemViewModel(0, Duration.ZERO, "Recorded reasoning summary")
+        val blank = ReasoningHistoryItemViewModel(1, Duration.ZERO, " ")
+        val scene = OffscreenScene.create {
+            val renderer = rememberComposeHistoryItemRenderer()
+            HistoryItemContent(withSummary, renderer)
+            HistoryItemContent(blank, renderer)
+        }
+        try {
+            scene.settle { scene.hasText("Think") }
+            fun disclosures() = scene.nodes().filter {
+                it.config.getOrNull(SemanticsProperties.StateDescription) == "Collapsed" ||
+                    it.config.getOrNull(SemanticsProperties.StateDescription) == "Expanded"
+            }
+            assertEquals("Collapsed", disclosures().single().config.getOrNull(SemanticsProperties.StateDescription))
+            assertFalse(scene.hasText(withSummary.summary))
+            scene.click("Think", occurrence = 1)
+            scene.settle { !blank.expanded.value && !scene.hasText(withSummary.summary) }
+            assertTrue(assertNotNull(disclosures().single().config.getOrNull(SemanticsActions.RequestFocus)?.action)())
+            scene.key(Key.Enter)
+            scene.settle { withSummary.expanded.value && scene.hasText(withSummary.summary) }
+            assertEquals("Expanded", disclosures().single().config.getOrNull(SemanticsProperties.StateDescription))
+            scene.key(Key.Enter)
+            scene.settle { !withSummary.expanded.value && !scene.hasText(withSummary.summary) }
+        } finally { scene.close() }
+    } }
+
     test("parent History toggles a named spawn prompt below its title and keeps the completion visible") { offscreenTest {
         val spawn = StableSubagentCreatedEvent(
             io.github.stream29.kodex.agentstorage.cleanmodels.AgentId(37),

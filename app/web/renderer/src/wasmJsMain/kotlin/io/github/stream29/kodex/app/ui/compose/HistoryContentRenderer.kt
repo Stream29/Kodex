@@ -39,6 +39,7 @@ import kotlin.time.Duration
 
 internal val LocalSuppressAssistantHeading = staticCompositionLocalOf { false }
 internal val LocalInsideGroupHeading = staticCompositionLocalOf { false }
+internal val LocalInsideReasoningHeading = staticCompositionLocalOf { false }
 
 internal fun Duration.formatWebDuration(): String {
     if (isInfinite()) return toString()
@@ -109,7 +110,7 @@ private class ComposeHistoryContentRenderer(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            if (isThink) {
+            if (isThink && !LocalInsideReasoningHeading.current) {
                 Box(
                     Modifier.width(20.dp * LocalDensity.current.fontScale),
                     contentAlignment = Alignment.CenterStart,

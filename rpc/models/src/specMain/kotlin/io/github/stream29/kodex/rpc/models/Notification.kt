@@ -1,5 +1,7 @@
 package io.github.stream29.kodex.rpc.models
 
+import io.github.stream29.kodex.acp.contract.AcpAskUserEntry
+import io.github.stream29.kodex.acp.contract.AcpSessionId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
@@ -23,7 +25,7 @@ public sealed interface Notification {
     /** Selects existing hook configuration without conflating ACP and built-in payloads. */
     public val hookType: NotificationHookType
         get() = when (this) {
-            is AskUserCreated -> NotificationHookType.AskUserCreated
+            is AskUserCreated, is AcpAskUserCreated -> NotificationHookType.AskUserCreated
             is Stop.AssistantMessage -> NotificationHookType.StopAssistantMessage
             is Stop.UnhandledError -> NotificationHookType.StopUnhandledError
             is AcpSessionStopped -> when (outcome) {
@@ -45,6 +47,19 @@ public sealed interface Notification {
         public val entry: AskUserEntry,
         @Required public override val agentId: AgentId = rootAgentId,
     ) : Notification
+
+    /** Emitted at ask creation even when an ACP session has no active turn or bridge. */
+    @Serializable
+    @SerialName("acp_ask_user_created")
+    public data class AcpAskUserCreated(
+        @SerialName("acp_session_id") public val acpSessionId: AcpSessionId,
+        public val entry: AcpAskUserEntry,
+        @SerialName("turn_id") public val turnId: String? = null,
+    ) : Notification {
+        init {
+            require(entry.answer == null) { "An ask-created notification must not contain answers." }
+        }
+    }
 
     /** An ACP turn stop projected for notification hooks, not an Agent or an answer request. */
     @Serializable

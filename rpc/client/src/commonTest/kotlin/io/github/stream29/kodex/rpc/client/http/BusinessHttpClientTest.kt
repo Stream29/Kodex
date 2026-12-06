@@ -1,5 +1,16 @@
 package io.github.stream29.kodex.rpc.client.http
 
+import io.github.stream29.kodex.acp.contract.AcpAskUserAnswer
+import io.github.stream29.kodex.acp.contract.AcpAskUserArgs
+import io.github.stream29.kodex.acp.contract.AcpAskUserEntry
+import io.github.stream29.kodex.acp.contract.AcpAskUserQuestion
+import io.github.stream29.kodex.acp.contract.AcpAskUserQuestionAnswer
+import io.github.stream29.kodex.acp.contract.AcpAskUserSource
+import io.github.stream29.kodex.acp.contract.AcpCommitDirection
+import io.github.stream29.kodex.acp.contract.AcpCommitPage
+import io.github.stream29.kodex.acp.contract.AcpCommitRecord
+import io.github.stream29.kodex.acp.contract.AcpCommitType
+import io.github.stream29.kodex.acp.contract.AcpSessionId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.backend.http.*
 import io.github.stream29.kodex.rpc.contract.http.AcpBusinessRoutes
@@ -25,6 +36,7 @@ import kotlinx.coroutines.test.runTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
@@ -81,6 +93,66 @@ class BusinessHttpClientTest {
             assertFailsWith<BusinessCallException> { script.http.snapshots(route, Unit, body).toList() }.failure,
         ).error.code)
         assertEquals(listOf(result), script.http.snapshots(route, Unit, body).toList())
+        assertTrue(script.replies.all { it.closed })
+    }
+
+    @Test fun acpAskAndCommitRangeClientUseTypedRoutesAndFiniteWait() = runTest {
+        val args = AcpAskUserArgs(listOf(AcpAskUserQuestion("choice", "Choice", "Proceed?")))
+        val answer = AcpAskUserAnswer(mapOf("choice" to AcpAskUserQuestionAnswer(listOf("Yes"))))
+        val createdAt = Instant.fromEpochMilliseconds(0)
+        val entry = AcpAskUserEntry(1, args, source = AcpAskUserSource.KodexAsk, createdAt = createdAt)
+        val types = setOf(AcpCommitType.UserMessage)
+        val page = AcpCommitPage(listOf(AcpCommitRecord(0, AcpCommitType.UserMessage, createdAt, "{}")))
+        val snapshot = BusinessSse.frame(
+            BusinessSseEvent.Snapshot, AcpBusinessRoutes.awaitAcpAskUserAnswer.responseSerializer, answer,
+        )
+        val script = Script { n, request ->
+            val prefix = "/api/acp/sessions/7"
+            with(AcpBusinessRoutes) {
+                when (n) {
+                    0 -> {
+                        assertEquals("$prefix/asks", request.target)
+                        assertTrue(request.nonReplayable)
+                        assertEquals(
+                            BusinessRequests.CreateAcpAsk(args, waitForAnswer = true),
+                            BusinessJson.decode(checkNotNull(createAcpAskUser.requestSerializer), checkNotNull(request.body)),
+                        )
+                        reply(request, createAcpAskUser.encodeValue(entry))
+                    }
+                    1, 4 -> {
+                        assertEquals("$prefix/asks/1/await", request.target)
+                        assertFalse(request.nonReplayable)
+                        assertNull(request.body)
+                        // Success must close cleanly without waiting for EOF. Empty EOF is not an answer.
+                        reply(request, BusinessSseKeepalive + if (n == 1) snapshot else "",
+                            contentType = BusinessSseContentType, split = 1, stall = n == 1)
+                    }
+                    2 -> {
+                        assertEquals("$prefix/commits/count", request.target)
+                        assertFalse(request.nonReplayable)
+                        reply(request, countCommitsIn.encodeValue(1))
+                    }
+                    3 -> {
+                        assertEquals("$prefix/commits/query", request.target)
+                        assertEquals(
+                            BusinessRequests.QueryAcpCommits(0, 0, types, AcpCommitDirection.Desc, 1),
+                            BusinessJson.decode(checkNotNull(queryCommits.requestSerializer), checkNotNull(request.body)),
+                        )
+                        reply(request, queryCommits.encodeValue(page))
+                    }
+                    else -> error("Unexpected replay of an ACP operation")
+                }
+            }
+        }
+        val acp = httpAcpBusiness(script.http)
+        val session = AcpSessionId(7)
+        assertEquals(entry, acp.createAcpAskUser(session, args, waitForAnswer = true))
+        assertEquals(answer, acp.awaitAcpAskUserAnswer(session, entry.askId))
+        assertEquals(1, acp.countCommitsIn(session, 0, 0, types))
+        assertEquals(page, acp.queryCommits(session, 0, 0, types, AcpCommitDirection.Desc, 1))
+        assertEquals(BusinessCallFailure.Unconfirmed, assertFailsWith<BusinessCallException> {
+            acp.awaitAcpAskUserAnswer(session, entry.askId)
+        }.failure)
         assertTrue(script.replies.all { it.closed })
     }
 

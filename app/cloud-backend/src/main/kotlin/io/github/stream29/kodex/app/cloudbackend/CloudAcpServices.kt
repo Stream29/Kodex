@@ -2,6 +2,7 @@ package io.github.stream29.kodex.app.cloudbackend
 
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.acp.backend.AcpSessionService
+import io.github.stream29.kodex.acp.contract.AcpAskUserEntry
 import io.github.stream29.kodex.acp.contract.AcpSessionId
 import io.github.stream29.kodex.acp.contract.AcpSessionStateValue
 import io.github.stream29.kodex.acp.contract.AcpStopEvent
@@ -53,6 +54,10 @@ internal class CloudAcpStopEvents(private val eventBus: () -> AgentEventBus, pri
         .filter { it == null || it == id }
         .map { Unit }
 
+    fun publishAskCreated(sessionId: AcpSessionId, entry: AcpAskUserEntry, turnId: String?) {
+        mutableNotifications.tryEmit(Notification.AcpAskUserCreated(sessionId, entry, turnId))
+    }
+
     suspend fun publish(event: AcpStopEvent, waiters: Set<Int>) {
         stopSignals.tryEmit(event.sessionId)
         val (reason, summary, outcome) = when (event) {
@@ -61,7 +66,8 @@ internal class CloudAcpStopEvents(private val eventBus: () -> AgentEventBus, pri
             )
             is AcpStopEvent.AwaitingAnswer -> {
                 val questions = event.questions.map { it.question }
-                Triple("awaiting_answer", questions.joinToString("\n"), Outcome.AwaitingAnswer(questions))
+                // The ask hook already fired on creation, but this stop still wakes turn waiters.
+                Triple("awaiting_answer", questions.joinToString("\n"), null)
             }
             is AcpStopEvent.TurnFailed -> Triple("failed", event.message, Outcome.TurnFailed(event.message))
             is AcpStopEvent.TurnCancelled -> Triple("cancelled", null, null)

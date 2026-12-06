@@ -296,6 +296,15 @@ val runtimeCascadeMenuTest by testSuite {
                         throw AssertionError("Viewport $label: ${cascadeDomLabels(host)}", failure)
                     }
                 }
+                // The popup's focus request runs after geometry is published. DOM row existence
+                // alone does not mean the next keyboard event can reach that row.
+                suspend fun awaitPopupFocusFrames() {
+                    repeat(3) {
+                        val frame = CompletableDeferred<Unit>()
+                        window.requestAnimationFrame { frame.complete(Unit) }
+                        withTimeout(10_000) { frame.await() }
+                    }
+                }
                 fun element(label: String) = checkNotNull(cascadeDomElement(host, "Test: $label"))
                 fun click(label: String) {
                     val rect = element(label).getBoundingClientRect()
@@ -336,10 +345,13 @@ val runtimeCascadeMenuTest by testSuite {
                 assertEquals(0, fixture.underlyingClicks)
                 fixture.expanded = true
                 await("reopen") { cascadeDomElement(host, "Test: model") != null }
+                awaitPopupFocusFrames()
                 cascadeDomKey(host, "ArrowRight", 39)
                 await("keyboard expand") { cascadeDomElement(host, "Test: high") != null }
+                awaitPopupFocusFrames()
                 cascadeDomKey(host, "Escape", 27)
                 await("keyboard back") { cascadeDomElement(host, "Test: high") == null }
+                awaitPopupFocusFrames()
                 cascadeDomKey(host, "Escape", 27)
                 await("keyboard dismiss") { fixture.restorations == 1 && !fixture.obscured }
             } finally {
@@ -561,7 +573,18 @@ private external fun cascadeDomPress(host: HTMLElement, x: Double, y: Double)
         }
         return null;
     }
-    const target = canvas(host); target.focus();
+    function focusInHost() {
+        const active = document.activeElement;
+        if (!active || !host.contains(active)) return null;
+        let target = active;
+        while (target.shadowRoot?.activeElement) target = target.shadowRoot.activeElement;
+        return target;
+    }
+    const fallback = canvas(host);
+    if (!fallback) throw new Error("No cascade canvas");
+    // Focusing the root canvas can take focus back from the reopened popup.
+    if (!focusInHost()) fallback.focus();
+    const target = focusInHost() ?? fallback;
     for (const type of ["keydown", "keyup"])
         target.dispatchEvent(new KeyboardEvent(type, {key, code:key, keyCode, which:keyCode,
             bubbles:true, cancelable:true}));

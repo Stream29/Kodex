@@ -173,6 +173,7 @@ public suspend fun <R> withCloudBackendServer(
         envProvider = acpEnvironments,
         injectKodexSystemPrompt = config.injectKodexSystemPrompt,
         onStopEvent = acpEvents::publish,
+        onAskCreated = acpEvents::publishAskCreated,
         onDeleteSession = { services.deleteAcpSessionSchedules(ScheduleTarget.AcpSession(it)) },
     )
     activeHub.acpSessions = acpSessions

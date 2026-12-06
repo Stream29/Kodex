@@ -3,7 +3,6 @@ package io.github.stream29.kodex.app.ui.compose
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -85,9 +84,10 @@ private fun GraphicalApplication(
     retainApplicationHistoryWidgetStates(
         historyStates, frame.tabs.tabs.mapNotNull { it.agent?.history },
     )
-    val acpScrollStates = remember { mutableMapOf<ApplicationTab.AcpSession, LazyListState>() }
-    acpScrollStates.keys.retainAll(frame.navigation.tabs.filterIsInstance<ApplicationTab.AcpSession>().toSet())
+    val acpWidgetStates = remember { mutableMapOf<ApplicationTab.AcpSession, ComposeAcpSessionState>() }
+    acpWidgetStates.keys.retainAll(frame.navigation.tabs.filterIsInstance<ApplicationTab.AcpSession>().toSet())
     val selectedAcp = frame.navigation.selectedApplicationTab as? ApplicationTab.AcpSession
+    val acpWidget = selectedAcp?.let { acpWidgetStates.getOrPut(it) { ComposeAcpSessionState() } }
     val composerFocus = key(GraphicalRootOwnerKey(frame.selectedAgent)) { rememberUiEditorFocusHandle() }
     val report by rememberUpdatedState(onOperationFailure)
     val scope = rememberCoroutineScope()
@@ -302,7 +302,18 @@ private fun GraphicalApplication(
                         DisposableEffect(Unit) { rightMounted = true; onDispose { rightMounted = false } }
                         Box(modifier.semantics { contentDescription = "Right sidebar" }) {
                             val onCollapse = { collapsePanel(ToolWindowSide.Right) }
-                            if (frame.selectedAgent == null) {
+                            if (selectedAcp != null && acpWidget != null) {
+                                val label = if (rightContent == SidebarContent.HistoryIndex) "History Index" else "Terminal sessions"
+                                rightRenderer.Frame(rightSide, { rightRenderer.Header(rightSide, rightContent, label, onCollapse) }) {
+                                    if (rightContent == SidebarContent.HistoryIndex) {
+                                        ComposeAcpHistoryIndex(selectedAcp.tab.historyIndex, acpWidget,
+                                            allowHover = overlays.menu == null && frame.popup == ApplicationPopupState.Closed)
+                                    } else Text(
+                                        "ACP sessions do not have built-in terminal sessions.", Modifier.padding(12.dp),
+                                        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                            } else if (frame.selectedAgent == null) {
                                 val label = if (rightContent == SidebarContent.HistoryIndex) "History Index" else "Terminal sessions"
                                 rightRenderer.Frame(rightSide, { rightRenderer.Header(rightSide, rightContent, label, onCollapse) }) {
                                     Text(
@@ -340,11 +351,10 @@ private fun GraphicalApplication(
                             }
                         }
                         Box(Modifier.weight(1f).fillMaxHeight().semantics { contentDescription = "Session surface" }) {
-                            if (selectedAcp != null) {
+                            if (selectedAcp != null && acpWidget != null) {
                                 key(GraphicalRootOwnerKey(selectedAcp.tab)) {
                                     ComposeAcpSession(
-                                        selectedAcp.tab, acpScrollStates.getOrPut(selectedAcp) { LazyListState() },
-                                        currentNewLineKey,
+                                        selectedAcp.tab, acpWidget, currentNewLineKey,
                                         onOpenSettings = { openSettings { viewModel.openSettingsPopup(null, SettingsPage.Acp) } },
                                     )
                                 }

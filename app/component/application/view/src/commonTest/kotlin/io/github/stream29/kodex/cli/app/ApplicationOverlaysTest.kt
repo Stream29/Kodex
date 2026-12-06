@@ -4,9 +4,11 @@ package io.github.stream29.kodex.cli.app
 
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.acp.contract.AcpSessionId
-import io.github.stream29.kodex.acp.contract.AcpPromptPart
-import io.github.stream29.kodex.acp.contract.AcpSessionStateValue
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.app.acp.AcpAskUserViewModel
+import io.github.stream29.kodex.app.acp.AcpComposerViewModel
+import io.github.stream29.kodex.app.acp.AcpHistoryIndexViewModel
+import io.github.stream29.kodex.app.acp.AcpHistoryViewModel
 import io.github.stream29.kodex.app.acp.AcpSessionTabState
 import io.github.stream29.kodex.app.acp.AcpSessionTabViewModel
 import io.github.stream29.kodex.app.agent.contract.AgentShellSession
@@ -139,9 +141,10 @@ val applicationOverlaysTest by testSuite {
 private object OverlayAcpTab : AcpSessionTabViewModel {
     override val sessionId = AcpSessionId(1)
     override val state = MutableStateFlow(AcpSessionTabState())
-    override fun setDraftText(text: String) = error("Unexpected edit")
-    override fun setDraftImages(images: List<AcpPromptPart.Image>) = error("Unexpected edit")
-    override fun submitPrompt(expectedRevision: Long, expectedQuestion: AcpSessionStateValue.AwaitingAnswer?) = error("Unexpected submit")
+    override val history: AcpHistoryViewModel get() = error("Unexpected history read")
+    override val historyIndex: AcpHistoryIndexViewModel get() = error("Unexpected index read")
+    override val askUser: AcpAskUserViewModel get() = error("Unexpected question read")
+    override val composer: AcpComposerViewModel get() = error("Unexpected composer read")
     override fun stopSession() = error("Unexpected stop")
     override fun setSessionConfig(configId: String, value: String) = error("Unexpected config")
     override fun renameSession(title: String) = error("Unexpected rename")

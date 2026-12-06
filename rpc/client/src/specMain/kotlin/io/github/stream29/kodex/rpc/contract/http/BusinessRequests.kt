@@ -1,5 +1,9 @@
 package io.github.stream29.kodex.rpc.contract.http
 
+import io.github.stream29.kodex.acp.contract.AcpAskUserAnswer
+import io.github.stream29.kodex.acp.contract.AcpAskUserArgs
+import io.github.stream29.kodex.acp.contract.AcpCommitDirection
+import io.github.stream29.kodex.acp.contract.AcpCommitType
 import io.github.stream29.kodex.acp.contract.AcpPromptPart
 import io.github.stream29.kodex.acp.contract.AcpProvider
 import io.github.stream29.kodex.acp.contract.AcpReadView
@@ -36,6 +40,7 @@ public object BusinessParameters {
         public val agentId: AgentId, public val nonce: Long, public val textKey: TextKey, public val offset: UInt,
     )
     @Serializable public data class AcpSession(public val acpSessionId: AcpSessionId)
+    @Serializable public data class AcpAsk(public val acpSessionId: AcpSessionId, public val askId: Int)
     @Serializable public data class AcpText(public val textKey: String)
     @Serializable public data class AcpSessionStream(
         public val acpSessionId: AcpSessionId,
@@ -143,6 +148,23 @@ public object BusinessRequests {
         public val limit: Int = 100,
         public val view: AcpReadView = AcpReadView.Full,
     )
+    @Serializable public data class CountAcpCommits(
+        public val fromInclusive: Int,
+        public val toInclusive: Int,
+        public val types: Set<AcpCommitType>,
+    )
+    @Serializable public data class QueryAcpCommits(
+        public val fromInclusive: Int,
+        public val toInclusive: Int,
+        public val types: Set<AcpCommitType>,
+        public val direction: AcpCommitDirection,
+        public val limit: Int,
+    )
+    @Serializable public data class CreateAcpAsk(
+        public val arguments: AcpAskUserArgs,
+        public val waitForAnswer: Boolean = false,
+    )
+    @Serializable public data class SubmitAcpAnswer(public val answers: AcpAskUserAnswer)
     @Serializable public data class SubmitAcpPrompt(
         public val parts: List<AcpPromptPart>,
     )

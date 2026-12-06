@@ -3,6 +3,7 @@ package io.github.stream29.kodex.app.ui.compose
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -11,6 +12,8 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.focus.FocusDirection
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
@@ -131,6 +134,7 @@ private class ComposeUserInputQuestion(
 internal fun UserInputChoiceRow(
     label: String, description: String, selected: Boolean, enabled: Boolean, onClick: () -> Unit,
     modifier: Modifier = Modifier,
+    multiSelect: Boolean = false,
 ) {
     val admitted by rememberUpdatedState(enabled)
     val invoke by rememberUpdatedState(onClick)
@@ -139,17 +143,34 @@ internal fun UserInputChoiceRow(
         contentColor = if (enabled) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurface.copy(alpha = .38f),
         shape = RoundedCornerShape(4.dp),
     ) {
+        val selection = if (multiSelect) {
+            Modifier.toggleable(selected, enabled = enabled, role = Role.Checkbox, onValueChange = { if (admitted) invoke() })
+        } else {
+            Modifier.selectable(selected, enabled = enabled, role = Role.RadioButton, onClick = { if (admitted) invoke() })
+        }
         Row(
-            modifier.fillMaxWidth().heightIn(min = 32.dp)
-                .selectable(selected, enabled = enabled, role = Role.RadioButton, onClick = { if (admitted) invoke() })
+            modifier.fillMaxWidth().heightIn(min = 32.dp).then(selection)
                 .padding(horizontal = 8.dp, vertical = 4.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             val indicator = if (enabled) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface.copy(alpha = .38f)
             Canvas(Modifier.size(16.dp)) {
-                drawCircle(indicator, radius = (size.minDimension - 2.dp.toPx()) / 2, style = Stroke(2.dp.toPx()))
-                if (selected) drawCircle(indicator, radius = size.minDimension / 4)
+                val margin = 1.dp.toPx()
+                if (multiSelect) {
+                    drawRect(indicator, Offset(margin, margin), Size(size.width - 2 * margin, size.height - 2 * margin),
+                        style = Stroke(2 * margin))
+                    if (selected) {
+                        val a = Offset(size.width * .24f, size.height * .51f)
+                        val b = Offset(size.width * .43f, size.height * .70f)
+                        val c = Offset(size.width * .77f, size.height * .31f)
+                        drawLine(indicator, a, b, 2 * margin)
+                        drawLine(indicator, b, c, 2 * margin)
+                    }
+                } else {
+                    drawCircle(indicator, radius = (size.minDimension - 2 * margin) / 2, style = Stroke(2 * margin))
+                    if (selected) drawCircle(indicator, radius = size.minDimension / 4)
+                }
             }
             Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Text(label, style = MaterialTheme.typography.bodyMedium)

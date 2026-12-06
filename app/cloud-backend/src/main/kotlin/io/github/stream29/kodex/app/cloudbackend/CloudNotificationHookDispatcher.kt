@@ -117,7 +117,7 @@ internal class CloudNotificationHookDispatcher(
         }
 
     private suspend fun isQueuedItemStillValid(item: QueuedNotificationHook): Boolean {
-        if (item.notification is Notification.AcpSessionStopped) return true
+        if (item.notification is Notification.AcpSessionStopped || item.notification is Notification.AcpAskUserCreated) return true
         val agentId = item.notification.agentId ?: return false
         return database.suspendTransaction(database.ioDispatcher) {
             val currentNonce = AgentsTable
@@ -169,7 +169,8 @@ internal class CloudNotificationHookDispatcher(
                         .any()
                 }
                 is Notification.Stop.UnhandledError -> true
-                is Notification.AcpSessionStopped -> error("ACP notifications are not bound to built-in agents.")
+                is Notification.AcpSessionStopped, is Notification.AcpAskUserCreated ->
+                    error("ACP notifications are not bound to built-in agents.")
             }
         }
     }

@@ -57,7 +57,17 @@ private fun StoredContent(
     item: HistoryItemViewModel, renderer: HistoryItemRenderer, shellSessions: AgentShellSessionRegistry?,
 ) {
     when (item) {
-        is ReasoningHistoryItemViewModel -> renderer.ItemHeading("Think", item.elapsed, HistoryTextStyle.Dim)
+        is ReasoningHistoryItemViewModel -> {
+            if (item.summary.isBlank()) {
+                renderer.ItemHeading("Think", item.elapsed, HistoryTextStyle.Dim)
+            } else {
+                val expanded by item.expanded.collectAsState()
+                renderer.Frame {
+                    renderer.ReasoningHeading(item.elapsed, expanded, item::toggleExpanded)
+                    if (expanded) renderer.Text(item.summary, HistoryTextStyle.Dim)
+                }
+            }
+        }
         is ContextCompactionHistoryItemViewModel -> renderer.ItemHeading("Context compacted", item.elapsed, HistoryTextStyle.Dim)
         is MessageHistoryItemViewModel -> HistoryMessageRow(
             item,

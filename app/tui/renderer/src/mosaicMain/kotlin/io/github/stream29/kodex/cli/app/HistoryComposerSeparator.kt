@@ -10,11 +10,15 @@ import io.github.stream29.kodex.cli.components.TuiButton
 import io.github.stream29.kodex.cli.components.TuiTheme
 import io.github.stream29.kodex.cli.components.ellipsizeToTerminalWidth
 
-internal class MosaicHistorySeparatorRenderer(private val columns: Int) : AgentHistorySeparatorRenderer {
+internal class MosaicHistorySeparatorRenderer(
+    private val columns: Int,
+    private val latestLabel: String = "↓",
+) : AgentHistorySeparatorRenderer {
     @Composable
     override fun Separator(label: String?, showScrollToLatest: Boolean, onScrollToLatest: () -> Unit) {
         val width = columns.coerceAtLeast(1)
-        val reservedButtonWidth = if (showScrollToLatest) ScrollToLatestButtonWidth else 0
+        val buttonLabel = latestLabel.takeIf { it.length + 2 <= width } ?: "↓"
+        val reservedButtonWidth = if (showScrollToLatest) buttonLabel.length + 2 else 0
         val labelWidth = if (showScrollToLatest) {
             ((width - reservedButtonWidth) / 2).coerceAtLeast(0)
         } else {
@@ -32,7 +36,7 @@ internal class MosaicHistorySeparatorRenderer(private val columns: Int) : AgentH
                     contentAlignment = Alignment.Center,
                 ) {
                     TuiButton(
-                        label = "↓",
+                        label = buttonLabel,
                         idleTextStyle = TuiTheme.typography.supporting,
                         onClick = onScrollToLatest,
                     )
@@ -42,5 +46,4 @@ internal class MosaicHistorySeparatorRenderer(private val columns: Int) : AgentH
     }
 }
 
-private const val ScrollToLatestButtonWidth: Int = 3
 internal const val HistoryComposerSeparatorRows: Int = 1

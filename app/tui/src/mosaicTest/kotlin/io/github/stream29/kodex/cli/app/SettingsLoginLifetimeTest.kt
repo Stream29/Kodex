@@ -213,17 +213,18 @@ val settingsLoginLifetimeTest by testSuite(compartment = { TestCompartment.RealT
                 val environmentName = singleton.environments.value.firstOrNull {
                     it.environmentId.value == singleton.environmentId.value
                 }?.displayName
-                val cwdLabel = io.github.stream29.kodex.env.protocol.formatWorkspaceDirectory(
-                    environmentName,
-                    singleton.settings.value.cwd,
-                )
-                val cwdButton = "[$cwdLabel]"
-                val draftSnapshot = awaitRootText(cwdButton)
-                val cwdLine = draftSnapshot.lines().single { cwdButton in it }
-                val cwdStart = cwdLine.indexOf(cwdButton)
+                val cwdPrefix = "[$environmentName:"
+                val draftSnapshot = awaitRootText(cwdPrefix)
+                val cwdLine = draftSnapshot.lines().single { cwdPrefix in it }
+                val cwdStart = cwdLine.indexOf(cwdPrefix)
+                val cwdEnd = cwdLine.indexOf(']', cwdStart)
+                assertTrue(cwdEnd > cwdStart, draftSnapshot)
+                val cwdButton = cwdLine.substring(cwdStart, cwdEnd + 1)
+                // macOS can abbreviate the longer per-user temp path, but must retain its tail.
+                assertTrue(cwdButton.endsWith("${singleton.settings.value.cwd.substringAfterLast('/')}]"), draftSnapshot)
                 assertTrue(cwdStart >= 20, draftSnapshot)
                 assertTrue(
-                    cwdLine.substring(0, cwdStart + cwdButton.length).terminalCellWidth() <= 99,
+                    cwdLine.substring(0, cwdEnd + 1).terminalCellWidth() <= 99,
                     draftSnapshot,
                 )
                 clickText(draftSnapshot, cwdButton)
@@ -640,9 +641,10 @@ private suspend fun withBoundSettings(
     }
 }
 
-internal suspend fun runSettingsRootTest(block: suspend TestMosaic<String>.() -> Unit) = runMosaicTest {
-    try { block() } finally { cancel() }
-}
+internal suspend fun runSettingsRootTest(block: suspend TestMosaic<String>.() -> Unit) =
+    withContext(settingsRootDispatcher) {
+        runMosaicTest { try { block() } finally { cancel() } }
+    }
 
 private class RootMcpPorts : McpSettingsDependencies {
     override val servers = MutableStateFlow(listOf(McpServerSettingsState(

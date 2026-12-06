@@ -7,7 +7,6 @@ import io.github.stream29.kodex.app.acp.AcpConfigState
 import io.github.stream29.kodex.app.acp.AcpConfigViewModel
 import io.github.stream29.kodex.app.acp.AcpSessionTabState
 import io.github.stream29.kodex.app.acp.AcpSessionTabViewModel
-import io.github.stream29.kodex.app.acp.AcpTimelineItem
 import io.github.stream29.kodex.app.acp.NewAcpSessionState
 import io.github.stream29.kodex.app.acp.NewAcpSessionViewModel
 
@@ -28,7 +27,7 @@ public expect fun NewAcpSessionContent(
     render: @Composable (NewAcpSessionState, NewAcpSessionViewModel, onSubmit: () -> Unit) -> Unit,
 )
 
-/** The provided submit action addresses the displayed composer revision and question. */
+/** The provided submit action addresses the displayed composer draft, never an AskUser answer. */
 @Composable
 public expect fun AcpSessionContent(
     viewModel: AcpSessionTabViewModel,
@@ -41,6 +40,3 @@ public expect fun AcpConfigContent(
     viewModel: AcpConfigViewModel,
     render: @Composable (AcpConfigState, AcpConfigViewModel, onSave: () -> Unit) -> Unit,
 )
-
-/** Collapsed tool group copy; the slot chooses how to expand and display individual actions. */
-public expect fun acpToolGroupLabel(group: AcpTimelineItem.ToolGroup): String

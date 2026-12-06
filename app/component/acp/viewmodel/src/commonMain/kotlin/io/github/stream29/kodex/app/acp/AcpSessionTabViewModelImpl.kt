@@ -1,8 +1,5 @@
 package io.github.stream29.kodex.app.acp
 
-import io.github.stream29.kodex.acp.contract.AcpPromptPart
-import io.github.stream29.kodex.acp.contract.AcpReadView
-import io.github.stream29.kodex.acp.contract.AcpRecord
 import io.github.stream29.kodex.acp.contract.AcpRunningPhase
 import io.github.stream29.kodex.acp.contract.AcpSessionId
 import io.github.stream29.kodex.acp.contract.AcpSessionStateValue
@@ -10,7 +7,6 @@ import io.github.stream29.kodex.acp.contract.AcpSessionStreamEvent
 import io.github.stream29.kodex.acp.contract.AcpSessionSummary
 import io.github.stream29.kodex.rpc.contract.http.AcpBusiness
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
@@ -27,7 +23,6 @@ public actual fun createAcpSessionTabViewModel(
     sessionId: AcpSessionId,
 ): AcpSessionTabViewModel = AcpSessionTabViewModelImpl(scope, business, sessionId)
 
-private const val HistoryLimit = 100
 private const val ReconnectDelayMillis = 1_000L
 private const val KeepAliveIntervalMillis = 20_000L
 
@@ -37,15 +32,34 @@ private class AcpSessionTabViewModelImpl(
     override val sessionId: AcpSessionId,
 ) : AcpViewModelOwner(scope), AcpSessionTabViewModel {
     private val model = MutableStateFlow(AcpSessionTabState())
-    private var records = emptyList<AcpRecord>()
-    // Only consumed log records advance this cursor, never a summary's high-water mark.
+    private val commits = AcpCommitReader(business, sessionId)
+    private val historyModel = AcpHistoryViewModelImpl(this.scope, commits, AcpLiveHistory(this.scope, commits, business::followText))
+    private val indexModel = AcpHistoryIndexViewModelImpl(this.scope, commits, historyModel::requestScrollToCommitIndex)
+    private var answeredAskId: Int? = null
+    private val askModel = AcpAskUserViewModelImpl(
+        this.scope,
+        submitAnswer = { askId, answers -> business.submitAcpAskUserAnswer(sessionId, askId, answers) },
+        onAnswered = { askId ->
+            answeredAskId = askId
+            updateSummary { if (it.pendingAsk?.askId == askId) it.copy(pendingAsk = null) else it }
+        },
+    )
+    private val composerModel = AcpComposerViewModelImpl(this.scope) { parts ->
+        val revision = lifecycleRevision
+        val receipt = business.submitPrompt(sessionId, parts)
+        currentCoroutineContext().ensureActive()
+        if (revision == lifecycleRevision) updateSummary { it.copy(state = receipt.state) }
+    }
+    // SSE transports old event types. Only its sequence is used; typed commits supply all rows.
     private var cursor = -1
     private var stateSeq = -1
     private var lifecycleRevision = 0L
-    private var messageFollow: Job? = null
-    private var thoughtFollow: Job? = null
     private val actions = mutableSetOf<Action>()
     override val state = model.asStateFlow()
+    override val history: AcpHistoryViewModel = historyModel
+    override val historyIndex: AcpHistoryIndexViewModel = indexModel
+    override val askUser: AcpAskUserViewModel = askModel
+    override val composer: AcpComposerViewModel = composerModel
 
     init {
         this.scope.launch { observe() }
@@ -64,31 +78,33 @@ private class AcpSessionTabViewModelImpl(
     private suspend fun observe() {
         while (currentCoroutineContext().isActive) {
             reportAcpFailure(::reconnecting) {
-                if (model.value.session == null) loadInitialWindow()
+                if (model.value.session == null) loadInitialSummary()
                 business.streamSession(sessionId, afterSeq = cursor).collect { event ->
                     when (event) {
                         is AcpSessionStreamEvent.Snapshot -> {
                             val summary = event.summary
                             check(summary.sessionId == sessionId)
                             applyStreamSummary(summary.latestSeq) { summary }
-                            catchUp(summary.latestSeq)
+                            reconcileCursor(summary.latestSeq)
                         }
                         is AcpSessionStreamEvent.StateChanged -> {
                             applyStreamSummary(event.latestSeq) { current ->
                                 current.copy(
                                     state = event.state, online = event.online, latestSeq = event.latestSeq,
                                     pendingInputCount = event.pendingInputCount,
+                                    pendingInputs = event.pendingInputs,
+                                    pendingAsk = event.pendingAsk,
                                     configOptions = event.configOptions ?: current.configOptions,
                                     usage = event.usage ?: current.usage,
                                     title = event.title ?: current.title,
                                 )
                             }
-                            catchUp(event.latestSeq)
+                            reconcileCursor(event.latestSeq)
                         }
                         is AcpSessionStreamEvent.RecordAppended -> {
-                            val record = event.record
-                            if (record.seq > cursor && record.seq - 1 > cursor) catchUp(record.seq - 1)
-                            append(listOf(record))
+                            // A jump is valid: migrations may omit non-history records. Range
+                            // queries start at the last projected fence, not at this event.
+                            advanceCursor(event.record.seq)
                         }
                     }
                     model.update { it.copy(streamStatus = AcpStreamStatus.Live, streamError = null) }
@@ -99,26 +115,17 @@ private class AcpSessionTabViewModelImpl(
         }
     }
 
-    private suspend fun loadInitialWindow() {
+    private suspend fun loadInitialSummary() {
         val summary = business.getSession(sessionId)
         check(summary.sessionId == sessionId)
-        // Without a cursor readEvents returns the oldest page. Start at the tail known at getSession.
-        val page = business.readEvents(
-            sessionId, afterSeq = (summary.latestSeq - HistoryLimit).takeIf { it >= 0 },
-            limit = HistoryLimit, view = AcpReadView.Full,
-        )
-        check(page.sessionId == sessionId)
+        val last = commits.last(summary.latestSeq)
         currentCoroutineContext().ensureActive()
-        records = page.records.sortedBy { it.seq }
-        cursor = records.lastOrNull()?.seq ?: -1
+        cursor = last?.commitIndex ?: -1
         stateSeq = summary.latestSeq
-        publishSummary(summary.copy(latestSeq = maxOf(summary.latestSeq, cursor))) {
-            it.copy(
-                timeline = projectAcpTimeline(records),
-                streamStatus = AcpStreamStatus.Connecting,
-                streamError = null,
-            )
-        }
+        publishSummary(summary)
+        updateLiveHistory(summary)
+        publishCursor()
+        model.update { it.copy(streamStatus = AcpStreamStatus.Connecting, streamError = null) }
     }
 
     private fun reconnecting(message: String) {
@@ -130,70 +137,29 @@ private class AcpSessionTabViewModelImpl(
         stateSeq = latestSeq
         updateSummary { current ->
             val next = change(current)
-            if (next.state != current.state || next.online != current.online) lifecycleRevision++
+            if (next.state != current.state || next.online != current.online || latestSeq != current.latestSeq) lifecycleRevision++
             next.copy(latestSeq = maxOf(current.latestSeq, latestSeq))
         }
+        model.value.session?.let(::updateLiveHistory)
     }
 
-    private suspend fun catchUp(throughSeq: Int) {
-        while (cursor < throughSeq) {
-            val page = business.readEvents(sessionId, afterSeq = cursor, limit = HistoryLimit, view = AcpReadView.Full)
-            check(page.sessionId == sessionId)
-            currentCoroutineContext().ensureActive()
-            val previous = cursor
-            append(page.records.sortedBy { it.seq })
-            check(cursor > previous) { "Missing ACP events after sequence $cursor" }
-        }
+    private suspend fun reconcileCursor(throughSeq: Int) {
+        if (throughSeq <= cursor) return
+        val latest = commits.last(throughSeq, from = cursor + 1) ?: return
+        currentCoroutineContext().ensureActive()
+        advanceCursor(latest.commitIndex)
     }
 
-    private fun append(incoming: List<AcpRecord>) {
-        val newRecords = incoming.filter { it.seq > cursor }
-        if (newRecords.isEmpty()) return
-        var previous = cursor
-        for (record in newRecords) {
-            check(record.seq - 1 == previous) { "Missing ACP events after sequence $previous" }
-            previous = record.seq
-        }
-        cursor = previous
-        records = (records + newRecords).takeLast(HistoryLimit)
-        // Records don't carry live keys. A summary change clears retired text atomically;
-        // appending history must not clear text already streaming under a replacement key.
-        model.update {
-            it.copy(
-                session = it.session?.let { summary -> summary.copy(latestSeq = maxOf(summary.latestSeq, cursor)) },
-                timeline = projectAcpTimeline(records),
-            )
-        }
+    private fun advanceCursor(latest: Int) {
+        if (latest <= cursor) return
+        cursor = latest
+        updateSummary { it.copy(latestSeq = maxOf(it.latestSeq, cursor)) }
+        publishCursor()
     }
 
-    override fun setDraftText(text: String) = editDraft { it.copy(text = text) }
-    override fun setDraftImages(images: List<AcpPromptPart.Image>) = editDraft { it.copy(images = images.toList()) }
-
-    private fun editDraft(change: (AcpComposerDraft) -> AcpComposerDraft) {
-        if (!active) return
-        model.update { state ->
-            val draft = change(state.draft)
-            if (draft == state.draft) state else state.copy(draft = draft.copy(revision = state.draft.revision + 1))
-        }
-    }
-
-    override fun submitPrompt(expectedRevision: Long, expectedQuestion: AcpSessionStateValue.AwaitingAnswer?) {
-        val draft = model.value.draft
-        if (draft.revision != expectedRevision) return
-        val parts = buildList {
-            if (draft.text.isNotBlank()) add(AcpPromptPart.Text(draft.text))
-            addAll(draft.images)
-        }
-        if (parts.isEmpty()) return
-        runAction(Action.Submit) {
-            val before = model.value.session ?: return@runAction
-            if (!before.online || before.state as? AcpSessionStateValue.AwaitingAnswer != expectedQuestion) return@runAction
-            val revision = lifecycleRevision
-            val receipt = business.submitPrompt(sessionId, parts)
-            ensureActive()
-            if (revision == lifecycleRevision) updateSummary { it.copy(state = receipt.state) }
-            editDraft { if (it.revision == expectedRevision) AcpComposerDraft(revision = it.revision) else it }
-        }
+    private fun publishCursor() {
+        historyModel.updateLatest(cursor)
+        indexModel.updateLatest(cursor)
     }
 
     override fun stopSession() {
@@ -255,47 +221,18 @@ private class AcpSessionTabViewModelImpl(
         publishSummary(change(current))
     }
 
-    private fun publishSummary(
-        summary: AcpSessionSummary,
-        update: (AcpSessionTabState) -> AcpSessionTabState = { it },
-    ) {
-        val previous = model.value.session?.state as? AcpSessionStateValue.Running
-        val running = summary.state as? AcpSessionStateValue.Running
-        val messageKey = running?.activeTextKey
-        val thoughtKey = running?.activeThoughtKey
-        val messageChanged = messageKey != previous?.activeTextKey
-        val thoughtChanged = thoughtKey != previous?.activeThoughtKey
-        model.update {
-            update(it).copy(
-                session = summary,
-                liveMessageText = if (messageChanged) "" else it.liveMessageText,
-                liveThoughtText = if (thoughtChanged) "" else it.liveThoughtText,
-            )
-        }
-        if (messageChanged) {
-            messageFollow?.cancel()
-            messageFollow = messageKey?.let { key ->
-                followText(key) { state, chunk -> state.copy(liveMessageText = state.liveMessageText + chunk) }
-            }
-        }
-        if (thoughtChanged) {
-            thoughtFollow?.cancel()
-            thoughtFollow = thoughtKey?.let { key ->
-                followText(key) { state, chunk -> state.copy(liveThoughtText = state.liveThoughtText + chunk) }
-            }
-        }
+    private fun publishSummary(incoming: AcpSessionSummary) {
+        val summary = if (incoming.pendingAsk?.askId == answeredAskId && answeredAskId != null) {
+            incoming.copy(pendingAsk = null)
+        } else incoming
+        model.update { it.copy(session = summary) }
+        askModel.updatePending(summary.pendingAsk)
+        composerModel.updateSession(summary)
     }
 
-    private fun followText(key: String, appendChunk: (AcpSessionTabState, String) -> AcpSessionTabState): Job =
-        scope.launch {
-            // History still catches up if following is unsupported or the text stream ends early.
-            reportAcpFailure({}) {
-                business.followText(key).collect { chunk ->
-                    ensureActive()
-                    model.update { appendChunk(it, chunk) }
-                }
-            }
-        }
+    private fun updateLiveHistory(summary: AcpSessionSummary) {
+        historyModel.updateRunning(summary.state as? AcpSessionStateValue.Running, summary.latestSeq)
+    }
 
     private fun runAction(action: Action, command: suspend CoroutineScope.() -> Unit) {
         if (!active || !actions.add(action)) return
@@ -314,12 +251,11 @@ private class AcpSessionTabViewModelImpl(
         model.update {
             it.copy(
                 actionError = error,
-                submitting = Action.Submit in actions,
                 stopping = Action.Stop in actions,
                 configuring = Action.Config in actions,
             )
         }
     }
 
-    private enum class Action { Submit, Stop, Config, Rename, Archive }
+    private enum class Action { Stop, Config, Rename, Archive }
 }

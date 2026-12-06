@@ -5,10 +5,26 @@ import io.github.stream29.kodex.openai.UpdatePlanArgs
 import de.infix.testBalloon.framework.core.testSuite
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
+import kotlin.test.assertTrue
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
 
 val expandableHistoryItemContractTest by testSuite {
+    test("reasoningDisclosesReadableSummaryOnly") {
+        val readable = ReasoningHistoryItemViewModel(0, Duration.ZERO, "Summary\n\nMore detail")
+        assertFalse(readable.expanded.value)
+        readable.toggleExpanded()
+        assertTrue(readable.expanded.value)
+        assertEquals("Summary\n\nMore detail", readable.summary)
+        readable.toggleExpanded()
+        assertFalse(readable.expanded.value)
+
+        val encryptedOnly = ReasoningHistoryItemViewModel(1, Duration.ZERO, " \n")
+        encryptedOnly.toggleExpanded()
+        assertFalse(encryptedOnly.expanded.value)
+    }
+
     test("loadedHeadersRetainOnlyValidatedOneLinePresentation") {
         val tool = ToolHistoryItemHeader.Summary(
             summary = "Run tests",

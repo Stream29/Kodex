@@ -1,7 +1,11 @@
 package io.github.stream29.kodex.acp.backend
 
+import io.github.stream29.kodex.acp.contract.AcpAskUserArgs
+import io.github.stream29.kodex.acp.contract.AcpAskUserEntry
+import io.github.stream29.kodex.acp.contract.AcpAskUserQuestion
+import io.github.stream29.kodex.acp.contract.AcpAskUserSource
+import io.github.stream29.kodex.acp.contract.AcpContractJson
 import io.github.stream29.kodex.acp.contract.AcpDetachReason
-import io.github.stream29.kodex.acp.contract.AcpEventType
 import io.github.stream29.kodex.acp.contract.AcpPromptPart
 import io.github.stream29.kodex.acp.contract.AcpQuestion
 import io.github.stream29.kodex.acp.contract.AcpSessionId
@@ -19,8 +23,14 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
+import kotlin.time.Instant
 
 class AcpCatalogReadTest {
+    private val ask = AcpAskUserEntry(
+        1, AcpAskUserArgs(listOf(AcpAskUserQuestion("choice", "Choice", "Continue?"))),
+        source = AcpAskUserSource.KodexAsk, createdAt = Instant.fromEpochMilliseconds(0),
+    )
+
     @Test
     fun emptyDirectoryExecutesOneSqlAndNeverReadsRedis() = runTest {
         val fixture = Fixture(emptyList(), this)
@@ -55,7 +65,8 @@ class AcpCatalogReadTest {
         val fixture = Fixture(rows, this)
         fixture.backing.commitState(attached.id, AcpHotSnapshot(state = AcpSessionStateValue.Idle, latestSeq = 99))
         fixture.backing.commitState(candidates.first().id, AcpHotSnapshot(latestSeq = 99))
-        fixture.backing.enqueuePrompt(candidates.last().id, QueuedAcpPrompt("queued", listOf(AcpPromptPart.Text("next")), 0))
+        val queued = QueuedAcpPrompt("queued", listOf(AcpPromptPart.Text("next")), 0)
+        fixture.backing.enqueuePrompt(candidates.last().id, queued)
 
         fixture.service.use { service ->
             val summaries = service.listSessions()
@@ -66,6 +77,8 @@ class AcpCatalogReadTest {
             assertEquals(AcpSessionStateValue.Detached(AcpDetachReason.Disconnected), byId.getValue(offline.id).state)
             assertEquals(AcpSessionStateValue.Detached(), byId.getValue(empty.id).state)
             assertEquals(1, byId.getValue(candidates.last().id).pendingInputCount)
+            assertEquals(listOf(queued), byId.getValue(candidates.last().id).pendingInputs)
+            for (id in listOf(attached.id, offline.id, candidates.last().id)) assertEquals(ask, byId.getValue(id).pendingAsk)
             assertEquals(
                 AcpSessionStateValue.AwaitingAnswer(listOf(AcpQuestion("Continue?"))),
                 byId.getValue(candidates.last().id).state,
@@ -76,8 +89,10 @@ class AcpCatalogReadTest {
         val executed = fixture.jdbc.executed
         assertEquals(3, executed.size)
         assertTrue(executed.first().sql.contains("LEFT JOIN LATERAL"))
-        assertFalse(executed.any { it.sql.contains("MAX(seq)", ignoreCase = true) })
-        val expectedBounds = candidates.reversed().chunked(AcpCatalogTailBatchSize).map { batch ->
+        assertTrue(executed.first().sql.contains("ORDER BY c.commit_index DESC"))
+        assertFalse(executed.any { it.sql.contains("MAX(commit_index)", ignoreCase = true) })
+        assertTrue(executed.drop(1).all { "ask_user_snapshot" in it.sql && "LIMIT 1" in it.sql })
+        val expectedBounds = rows.filter { it.latestSeq >= 0 }.chunked(AcpCatalogTailBatchSize).map { batch ->
             batch.flatMap { listOf(it.id.value, it.latestSeq) }
         }
         assertEquals(expectedBounds, executed.drop(1).map { it.parameters.toSortedMap().values.toList() })
@@ -88,7 +103,7 @@ class AcpCatalogReadTest {
         val id get() = AcpSessionId(number)
     }
 
-    private class Fixture(rows: List<Row>, scope: TestScope) {
+    private inner class Fixture(rows: List<Row>, scope: TestScope) {
         val jdbc = CatalogJdbcStub(rows)
         val backing = InMemoryAcpHotStateBacking()
         val hotBatches = mutableListOf<List<AcpSessionId>>()
@@ -104,12 +119,13 @@ class AcpCatalogReadTest {
             scope,
             object : AcpStore by PostgresAcpStore(jdbc.dataSource) {
                 override suspend fun latestSeq(sessionId: AcpSessionId): Int = unexpectedRead("latestSeq")
-                override suspend fun deriveTailAwaitingAnswer(sessionId: AcpSessionId): List<AcpQuestion>? =
+                override suspend fun deriveTailAwaitingAnswer(sessionId: AcpSessionId): AcpAskUserEntry? =
                     unexpectedRead("deriveTailAwaitingAnswer")
             },
             object : AcpHotStateBacking by backing {
                 override suspend fun getSnapshot(sessionId: AcpSessionId): AcpHotSnapshot? = unexpectedRead("getSnapshot")
                 override suspend fun queueSize(sessionId: AcpSessionId): Int = unexpectedRead("queueSize")
+                override suspend fun pendingInputs(sessionId: AcpSessionId): List<QueuedAcpPrompt> = unexpectedRead("pendingInputs")
                 override suspend fun readCatalogHotStates(sessionIds: List<AcpSessionId>): Map<AcpSessionId, AcpCatalogHotState> {
                     assertEquals(0, jdbc.openConnections, "PG connection held across Redis read")
                     assertEquals(1, jdbc.executed.size, "Tails must be queried after Redis")
@@ -140,9 +156,7 @@ class AcpCatalogReadTest {
         }
     }
 
-    private class CatalogJdbcStub(private val rows: List<Row>) {
-        data class Query(val sql: String, val parameters: Map<Int, Any?>)
-
+    private inner class CatalogJdbcStub(private val rows: List<Row>) {
         val executed = mutableListOf<Query>()
         var openConnections = 0
             private set
@@ -184,13 +198,11 @@ class AcpCatalogReadTest {
         }
 
         private fun askRecord(parameters: Map<Int, Any?>): List<Map<Any, Any?>> {
-            val id = AcpCatalogTailBatchSize + 1
-            if (parameters[1] != id) return emptyList()
-            return listOf(mapOf(
-                "session_id" to id, "seq" to parameters[2], "type" to AcpEventType.ToolCall.wireName,
-                "created_at" to Timestamp(0),
-                "payload_json" to """{"name":"ask_question","status":"pending","args":{"questions":[{"question":"Continue?"}]}}""",
-            ))
+            val ids = setOf(AcpCatalogTailBatchSize + 1, AcpCatalogTailBatchSize + 3, AcpCatalogTailBatchSize + 4)
+            val snapshot = AcpContractJson.encodeToString(AcpAskLedger.serializer(), AcpAskLedger(listOf(ask)))
+            return parameters.toSortedMap().values.chunked(2).mapNotNull { (id, _) ->
+                if (id in ids) mapOf(1 to id, 2 to snapshot) else null
+            }
         }
 
         private fun result(rows: List<Map<Any, Any?>>): ResultSet {
@@ -205,6 +217,8 @@ class AcpCatalogReadTest {
             }
         }
     }
+
+    private data class Query(val sql: String, val parameters: Map<Int, Any?>)
 }
 
 private inline fun <reified T> stub(crossinline call: (String, Array<out Any?>) -> Any?): T =

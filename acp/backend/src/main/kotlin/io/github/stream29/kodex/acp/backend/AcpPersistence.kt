@@ -2,6 +2,11 @@
 
 package io.github.stream29.kodex.acp.backend
 
+import io.github.stream29.kodex.acp.contract.AcpAskUserEntry
+import io.github.stream29.kodex.acp.contract.AcpCommitDirection
+import io.github.stream29.kodex.acp.contract.AcpCommitPage
+import io.github.stream29.kodex.acp.contract.AcpCommitRecord
+import io.github.stream29.kodex.acp.contract.AcpCommitType
 import io.github.stream29.kodex.acp.contract.AcpConfigOption
 import io.github.stream29.kodex.acp.contract.AcpConfigStore
 import io.github.stream29.kodex.acp.contract.AcpClientConfig
@@ -10,7 +15,6 @@ import io.github.stream29.kodex.acp.contract.AcpContractJson
 import io.github.stream29.kodex.acp.contract.AcpEventPage
 import io.github.stream29.kodex.acp.contract.AcpEventType
 import io.github.stream29.kodex.acp.contract.AcpProvider
-import io.github.stream29.kodex.acp.contract.AcpQuestion
 import io.github.stream29.kodex.acp.contract.AcpReadView
 import io.github.stream29.kodex.acp.contract.AcpRecord
 import io.github.stream29.kodex.acp.contract.AcpSessionId
@@ -22,7 +26,6 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.builtins.MapSerializer
 import kotlinx.serialization.builtins.serializer
-import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
@@ -55,7 +58,7 @@ public data class StoredAcpSession(
 
 public data class AcpCatalogRow(public val session: StoredAcpSession, public val latestSeq: Int)
 
-/** Layer 1 persistent store for ACP profiles, legacy defaults, sessions, and events. */
+/** Layer 1 persistent store for ACP profiles, defaults, sessions, and commits. */
 public interface AcpStore : AcpConfigStore {
     public suspend fun listClientConfigs(): List<AcpClientConfig>
     public suspend fun getClientConfig(id: String): AcpClientConfig?
@@ -98,12 +101,12 @@ public interface AcpStore : AcpConfigStore {
     ): List<StoredAcpSession>
 
     /** Reads directory rows and durable tail sequences (or -1) in one snapshot. */
-    public suspend fun listSessionCatalog(environmentId: String?, includeArchived: Boolean): List<AcpCatalogRow>
+    public suspend fun listSessionsWithLatestSeq(environmentId: String?, includeArchived: Boolean): List<AcpCatalogRow>
 
-    /** Derives outstanding questions from one batch of tails, bounded by the inclusive directory sequences. */
-    public suspend fun deriveCatalogAwaitingAnswers(
+    /** Reads the oldest unanswered ask per session in one bounded batch, as of the directory sequences. */
+    public suspend fun deriveTailAwaitingAnswerBatch(
         latestSeqBySession: Map<AcpSessionId, Int>,
-    ): Map<AcpSessionId, List<AcpQuestion>>
+    ): Map<AcpSessionId, AcpAskUserEntry>
 
     public suspend fun updateSessionSnapshots(
         sessionId: AcpSessionId,
@@ -118,17 +121,24 @@ public interface AcpStore : AcpConfigStore {
 
     public suspend fun deleteSession(sessionId: AcpSessionId): Boolean
 
-    /** Appends an immutable observed event with monotonically increasing `seq` (PG-first truth). */
-    public suspend fun appendEvent(
+    /** Appends an immutable commit with a monotonically increasing index (PG-first truth). */
+    public suspend fun appendCommit(
         sessionId: AcpSessionId,
-        type: AcpEventType,
+        type: AcpCommitType,
         payloadJson: String,
         createdAt: Instant = Clock.System.now(),
-    ): AcpRecord
+    ): AcpCommitRecord
     public suspend fun hasScheduleFailure(sessionId: AcpSessionId, receipt: String): Boolean
-    public suspend fun appendScheduleFailure(sessionId: AcpSessionId, receipt: String, payloadJson: String): AcpRecord?
+    public suspend fun appendScheduleFailure(sessionId: AcpSessionId, receipt: String, payloadJson: String): AcpCommitRecord?
 
     public suspend fun latestSeq(sessionId: AcpSessionId): Int
+    public suspend fun countCommitsIn(
+        sessionId: AcpSessionId, fromInclusive: Int, toInclusive: Int, types: Set<AcpCommitType>,
+    ): Int
+    public suspend fun queryCommits(
+        sessionId: AcpSessionId, fromInclusive: Int, toInclusive: Int, types: Set<AcpCommitType>,
+        direction: AcpCommitDirection, limit: Int,
+    ): AcpCommitPage
 
     public suspend fun readEvents(
         sessionId: AcpSessionId,
@@ -136,96 +146,101 @@ public interface AcpStore : AcpConfigStore {
         beforeSeq: Int? = null,
         limit: Int = 100,
         view: AcpReadView = AcpReadView.Full,
-    ): AcpEventPage
+    ): AcpEventPage = readLinearEvents(sessionId, afterSeq, beforeSeq, limit, view)
 
-    /**
-     * Derives whether the session's durable tail ends in an unanswered `ask_question` tool call.
-     *
-     * Restores `AwaitingAnswer(questions)` accurately across detach / Redis TTL expiry / restart.
-     */
-    public suspend fun deriveTailAwaitingAnswer(sessionId: AcpSessionId): List<AcpQuestion>?
-    public suspend fun deriveTailInterrupted(sessionId: AcpSessionId): Boolean
+    /** The oldest unanswered entry in the latest durable ask snapshot. */
+    public suspend fun deriveTailAwaitingAnswer(sessionId: AcpSessionId): AcpAskUserEntry? =
+        readAskLedger(sessionId).pending
+    public suspend fun deriveTailInterrupted(sessionId: AcpSessionId): Boolean = deriveInterruptedFromCommits(sessionId)
 }
 
 private fun clientConfigIdOrNew(id: String?): String =
     id?.takeIf { it.isNotBlank() } ?: UUID.randomUUID().toString()
 
 internal const val AcpCatalogTailBatchSize = 128
-private const val AcpTailEventLimit = 32
 
 private fun AcpClientConfig.matchesLaunch(environmentId: String, command: String, args: List<String>): Boolean =
     this.environmentId == environmentId && this.command == command && this.args == args
 
-private fun AcpRecord.parsePayload(): JsonObject? =
+internal fun AcpCommitRecord.parsePayload(): JsonObject? =
     runCatching { AcpContractJson.parseToJsonElement(payloadJson) as? JsonObject }.getOrNull()
 
 internal fun JsonObject.stringField(name: String): String? =
     (get(name) as? JsonPrimitive)?.takeIf { it.isString }?.content
 
-internal fun JsonObject.askQuestions(): List<AcpQuestion>? {
-    val args = (get("args") as? JsonObject) ?: (get("rawInput") as? JsonObject)
-    val questions = args?.get("questions") as? JsonArray ?: return null
-    return runCatching { AcpContractJson.decodeFromJsonElement(ListSerializer(AcpQuestion.serializer()), questions) }
-        .getOrNull()?.takeIf { it.isNotEmpty() }
-}
+internal fun AcpCommitRecord.toEventRecord(): AcpRecord = AcpRecord(
+    commitIndex, when (type) {
+        AcpCommitType.UserMessage -> AcpEventType.UserMessage
+        AcpCommitType.AssistantMessage -> AcpEventType.AgentMessage
+        AcpCommitType.Plan -> AcpEventType.Plan
+        AcpCommitType.AskUserSnapshot -> AcpEventType.AskUserSnapshot
+        AcpCommitType.Error -> AcpEventType.Error
+        AcpCommitType.TurnFinished -> AcpEventType.TurnFinished
+        AcpCommitType.Reasoning -> AcpEventType.AgentThought
+        AcpCommitType.ToolCall -> AcpEventType.ToolCall
+    }, createdAt, payloadJson,
+)
 
-private fun pendingAskCalls(recordsNewestFirst: List<AcpRecord>): Sequence<JsonObject> = sequence {
-    val seen = mutableSetOf<String>()
-    for (record in recordsNewestFirst) {
-        if (record.type == AcpEventType.UserMessage) break
-        if (record.type == AcpEventType.TurnFinished && record.parsePayload()?.stringField("stopReason") == "cancelled") break
-        if (record.type != AcpEventType.ToolCall) continue
-        val obj = record.parsePayload() ?: continue
-        val callId = obj.stringField("toolCallId")
-        if (callId != null && !seen.add(callId)) continue
-        if (obj.stringField("name") == "ask_question" && obj.stringField("status") == "pending") yield(obj)
+private val TailBoundaryTypes = setOf(AcpCommitType.UserMessage, AcpCommitType.TurnFinished, AcpCommitType.Error)
+
+private fun AcpCommitRecord.isTerminalBoundary(): Boolean = when (type) {
+    AcpCommitType.UserMessage, AcpCommitType.TurnFinished -> true
+    // Transport and schedule failures are diagnostics, not proof the turn completed.
+    AcpCommitType.Error -> parsePayload().let { payload ->
+        payload?.containsKey("schedule_id") != true &&
+            (payload?.get("interrupted") as? JsonPrimitive)?.booleanOrNull != true
     }
+    else -> false
 }
 
-internal fun extractPendingAskQuestions(recordsNewestFirst: List<AcpRecord>): List<AcpQuestion>? =
-    pendingAskCalls(recordsNewestFirst).toList().asReversed()
-        .flatMap { it.askQuestions().orEmpty() }.takeIf { it.isNotEmpty() }
-
-internal fun isInterruptedTail(recordsNewestFirst: List<AcpRecord>): Boolean {
-    val openTurn = recordsNewestFirst.takeWhile { it.type != AcpEventType.TurnFinished }
-    val newestActivity = openTurn.firstOrNull { record ->
-        when (record.type) {
-            AcpEventType.UsageUpdate, AcpEventType.SessionInfoUpdate, AcpEventType.ConfigOptionUpdate,
-            AcpEventType.AvailableCommandsUpdate -> false
-            // A transport loss is a diagnostic, not proof the remote turn completed.
-            AcpEventType.Error -> record.parsePayload().let { payload ->
-                payload?.containsKey("schedule_id") != true &&
-                    (payload?.get("interrupted") as? JsonPrimitive)?.booleanOrNull != true
-            }
-            else -> true
-        }
-    } ?: return false
-    return newestActivity.type in setOf(
-        AcpEventType.UserMessage, AcpEventType.ToolCall, AcpEventType.AgentThought,
-        AcpEventType.AgentMessage, AcpEventType.Plan,
-    ) && openTurn.any { it.type == AcpEventType.UserMessage } && pendingAskCalls(openTurn).none()
+private fun readViewTypes(view: AcpReadView): Set<AcpCommitType> = when (view) {
+    AcpReadView.Full -> AcpCommitType.entries.toSet()
+    AcpReadView.Messages -> setOf(
+        AcpCommitType.UserMessage, AcpCommitType.AssistantMessage, AcpCommitType.ToolCall,
+        AcpCommitType.Error, AcpCommitType.AskUserSnapshot,
+    )
+    AcpReadView.Summary -> setOf(
+        AcpCommitType.UserMessage, AcpCommitType.AssistantMessage, AcpCommitType.TurnFinished,
+        AcpCommitType.Error, AcpCommitType.AskUserSnapshot,
+    )
 }
 
-internal fun matchesReadView(type: AcpEventType, view: AcpReadView): Boolean = when (view) {
-    AcpReadView.Full -> true
-    AcpReadView.Messages -> type in setOf(
-        AcpEventType.UserMessage,
-        AcpEventType.AgentMessage,
-        AcpEventType.ToolCall,
-        AcpEventType.Error,
-    )
-    AcpReadView.Summary -> type in setOf(
-        AcpEventType.UserMessage,
-        AcpEventType.AgentMessage,
-        AcpEventType.TurnFinished,
-        AcpEventType.Error,
-    )
+private fun Set<AcpCommitType>.sqlTypeList(): String = joinToString(", ") { "'${it.wireName}'" }
+
+private suspend fun AcpStore.readLinearEvents(
+    sessionId: AcpSessionId, afterSeq: Int?, beforeSeq: Int?, limit: Int, view: AcpReadView,
+): AcpEventPage {
+    val latest = latestSeq(sessionId)
+    if (afterSeq == Int.MAX_VALUE || (beforeSeq != null && beforeSeq <= 0)) {
+        return AcpEventPage(sessionId, emptyList(), latest, false)
+    }
+    val bounded = limit.coerceIn(1, 500)
+    val direction = if (beforeSeq != null && afterSeq == null) AcpCommitDirection.Desc else AcpCommitDirection.Asc
+    val fetched = queryCommits(
+        sessionId, (afterSeq ?: -1) + 1, minOf(latest, beforeSeq?.minus(1) ?: latest),
+        readViewTypes(view), direction, bounded + 1,
+    ).records
+    val hasMore = fetched.size > bounded
+    val selected = if (hasMore && direction == AcpCommitDirection.Desc) fetched.drop(1) else fetched.take(bounded)
+    return AcpEventPage(sessionId, selected.map { it.toEventRecord() }, latest, hasMore)
+}
+
+private suspend fun AcpStore.deriveInterruptedFromCommits(sessionId: AcpSessionId): Boolean {
+    if (deriveTailAwaitingAnswer(sessionId) != null) return false
+    var until = Int.MAX_VALUE
+    while (until >= 0) {
+        val page = queryCommits(sessionId, 0, until, TailBoundaryTypes, AcpCommitDirection.Desc, 32).records
+        if (page.isEmpty()) return false
+        val boundary = page.lastOrNull { it.isTerminalBoundary() }
+        if (boundary != null) return boundary.type == AcpCommitType.UserMessage
+        until = page.first().commitIndex - 1
+    }
+    return false
 }
 
 /** Additive DDL for the isolated PostgreSQL ACP tables (`:acp-backend`). */
 public object PostgresAcpSchema {
-    private val EventTypeCheckValues: String =
-        AcpEventType.entries.joinToString(", ") { "'${it.wireName}'" }
+    private val CommitTypeCheckValues = AcpCommitType.entries.toSet().sqlTypeList()
 
     public val Statements: List<String> = listOf(
         """
@@ -269,18 +284,18 @@ public object PostgresAcpSchema {
         "CREATE INDEX IF NOT EXISTS idx_acp_sessions_env_updated ON acp_sessions(environment_id, updated_at DESC, acp_session_id DESC)",
         "CREATE INDEX IF NOT EXISTS idx_acp_sessions_updated ON acp_sessions(updated_at DESC, acp_session_id DESC)",
         """
-        CREATE TABLE IF NOT EXISTS acp_session_events (
+        CREATE TABLE IF NOT EXISTS acp_session_commits (
             acp_session_id INTEGER NOT NULL REFERENCES acp_sessions(acp_session_id) ON DELETE CASCADE,
-            seq INTEGER NOT NULL CHECK (seq >= 0),
-            type TEXT NOT NULL CHECK (type IN ($EventTypeCheckValues)),
+            commit_index INTEGER NOT NULL CHECK (commit_index >= 0),
+            type TEXT NOT NULL CHECK (type IN ($CommitTypeCheckValues)),
             created_at TIMESTAMPTZ NOT NULL,
-            payload_json TEXT COMPRESSION lz4 NOT NULL,
-            PRIMARY KEY (acp_session_id, seq)
+            payload_json TEXT NOT NULL,
+            PRIMARY KEY (acp_session_id, commit_index)
         )
         """.trimIndent(),
-        "ALTER TABLE acp_session_events ADD COLUMN IF NOT EXISTS schedule_receipt TEXT",
-        "CREATE UNIQUE INDEX IF NOT EXISTS idx_acp_events_schedule_receipt ON acp_session_events(acp_session_id, schedule_receipt) WHERE schedule_receipt IS NOT NULL",
-        "CREATE INDEX IF NOT EXISTS idx_acp_session_events_session_type_seq ON acp_session_events(acp_session_id, type, seq DESC)",
+        "ALTER TABLE acp_session_commits ADD COLUMN IF NOT EXISTS schedule_receipt TEXT",
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_acp_commits_schedule_receipt ON acp_session_commits(acp_session_id, schedule_receipt) WHERE schedule_receipt IS NOT NULL",
+        "CREATE INDEX IF NOT EXISTS idx_acp_session_commits_session_type_index ON acp_session_commits(acp_session_id, type, commit_index DESC)",
     )
 
     public fun ensureSchema(connection: Connection) {
@@ -563,7 +578,7 @@ public class PostgresAcpStore(
         includeArchived: Boolean,
     ): List<StoredAcpSession> = readSessionRows(environmentId, includeArchived, withLatestSeq = false, ::readStoredSession)
 
-    override suspend fun listSessionCatalog(environmentId: String?, includeArchived: Boolean): List<AcpCatalogRow> =
+    override suspend fun listSessionsWithLatestSeq(environmentId: String?, includeArchived: Boolean): List<AcpCatalogRow> =
         readSessionRows(environmentId, includeArchived, withLatestSeq = true) { rs ->
             AcpCatalogRow(readStoredSession(rs), rs.getInt("latest_seq"))
         }
@@ -586,15 +601,15 @@ public class PostgresAcpStore(
                        s.client_config_id, s.client_launch_json, s.client_external_session_id
                 """.trimIndent(),
             )
-            if (withLatestSeq) append(", COALESCE(tail.seq, -1) AS latest_seq")
+            if (withLatestSeq) append(", COALESCE(tail.commit_index, -1) AS latest_seq")
             append(" FROM acp_sessions s")
             if (withLatestSeq) {
                 append(
                     """
                      LEFT JOIN LATERAL (
-                        SELECT seq FROM acp_session_events
-                        WHERE acp_session_id = s.acp_session_id
-                        ORDER BY seq DESC
+                        SELECT c.commit_index FROM acp_session_commits c
+                        WHERE c.acp_session_id = s.acp_session_id
+                        ORDER BY c.commit_index DESC
                         LIMIT 1
                     ) tail ON TRUE
                     """.trimIndent().prependIndent(" "),
@@ -618,27 +633,27 @@ public class PostgresAcpStore(
         }
     }
 
-    override suspend fun deriveCatalogAwaitingAnswers(
+    override suspend fun deriveTailAwaitingAnswerBatch(
         latestSeqBySession: Map<AcpSessionId, Int>,
-    ): Map<AcpSessionId, List<AcpQuestion>> {
+    ): Map<AcpSessionId, AcpAskUserEntry> {
         if (latestSeqBySession.isEmpty()) return emptyMap()
         require(latestSeqBySession.size <= AcpCatalogTailBatchSize)
         val requested = latestSeqBySession.entries.toList()
         return withContext(Dispatchers.IO) {
-            val tails = dataSource.connection.use { conn ->
+            val snapshots = dataSource.connection.use { conn ->
                 conn.prepareStatement(
                     """
-                    SELECT requested.session_id, tail.seq, tail.type, tail.created_at, tail.payload_json
+                    SELECT requested.session_id, tail.payload_json
                     FROM (VALUES ${requested.joinToString(", ") { "(?::integer, ?::integer)" }})
                          AS requested(session_id, latest_seq)
                     CROSS JOIN LATERAL (
-                        SELECT seq, type, created_at, payload_json
-                        FROM acp_session_events
-                        WHERE acp_session_id = requested.session_id AND seq <= requested.latest_seq
-                        ORDER BY seq DESC
-                        LIMIT $AcpTailEventLimit
+                        SELECT payload_json
+                        FROM acp_session_commits
+                        WHERE acp_session_id = requested.session_id AND commit_index <= requested.latest_seq
+                          AND type = '${AcpCommitType.AskUserSnapshot.wireName}'
+                        ORDER BY commit_index DESC
+                        LIMIT 1
                     ) tail
-                    ORDER BY requested.session_id, tail.seq DESC
                     """.trimIndent(),
                 ).use { ps ->
                     requested.forEachIndexed { index, (sessionId, latestSeq) ->
@@ -646,24 +661,14 @@ public class PostgresAcpStore(
                         ps.setInt(index * 2 + 2, latestSeq)
                     }
                     ps.executeQuery().use { rs ->
-                        val records = linkedMapOf<AcpSessionId, MutableList<AcpRecord>>()
-                        while (rs.next()) {
-                            val type = AcpEventType.fromWireNameOrNull(rs.getString("type")) ?: continue
-                            records.getOrPut(AcpSessionId(rs.getInt("session_id"))) { mutableListOf() }.add(
-                                AcpRecord(
-                                    seq = rs.getInt("seq"),
-                                    type = type,
-                                    createdAt = Instant.fromEpochMilliseconds(rs.getTimestamp("created_at").time),
-                                    payloadJson = rs.getString("payload_json"),
-                                ),
-                            )
+                        buildMap {
+                            while (rs.next()) put(AcpSessionId(rs.getInt(1)), rs.getString(2))
                         }
-                        records
                     }
                 }
             }
             buildMap {
-                for ((id, records) in tails) extractPendingAskQuestions(records)?.let { put(id, it) }
+                for ((id, snapshot) in snapshots) decodeAcpAskLedger(snapshot).pending?.let { put(id, it) }
             }
         }
     }
@@ -724,17 +729,17 @@ public class PostgresAcpStore(
         }
     }
 
-    override suspend fun appendEvent(
+    override suspend fun appendCommit(
         sessionId: AcpSessionId,
-        type: AcpEventType,
+        type: AcpCommitType,
         payloadJson: String,
         createdAt: Instant,
-    ): AcpRecord = checkNotNull(appendEvent(sessionId, type, payloadJson, createdAt, receipt = null))
+    ): AcpCommitRecord = checkNotNull(appendCommit(sessionId, type, payloadJson, createdAt, receipt = null))
 
     override suspend fun hasScheduleFailure(sessionId: AcpSessionId, receipt: String): Boolean =
         withContext(Dispatchers.IO) {
             dataSource.connection.use { conn ->
-                conn.prepareStatement("SELECT 1 FROM acp_session_events WHERE acp_session_id = ? AND schedule_receipt = ?").use { ps ->
+                conn.prepareStatement("SELECT 1 FROM acp_session_commits WHERE acp_session_id = ? AND schedule_receipt = ?").use { ps ->
                     ps.setInt(1, sessionId.value)
                     ps.setString(2, receipt)
                     ps.executeQuery().use { it.next() }
@@ -742,38 +747,38 @@ public class PostgresAcpStore(
             }
         }
 
-    override suspend fun appendScheduleFailure(sessionId: AcpSessionId, receipt: String, payloadJson: String): AcpRecord? =
-        appendEvent(sessionId, AcpEventType.Error, payloadJson, Clock.System.now(), receipt)
+    override suspend fun appendScheduleFailure(sessionId: AcpSessionId, receipt: String, payloadJson: String): AcpCommitRecord? =
+        appendCommit(sessionId, AcpCommitType.Error, payloadJson, Clock.System.now(), receipt)
 
-    private suspend fun appendEvent(
+    private suspend fun appendCommit(
         sessionId: AcpSessionId,
-        type: AcpEventType,
+        type: AcpCommitType,
         payloadJson: String,
         createdAt: Instant,
         receipt: String?,
-    ): AcpRecord? = withContext(Dispatchers.IO) {
+    ): AcpCommitRecord? = withContext(Dispatchers.IO) {
         dataSource.connection.use { conn ->
             val prevAutoCommit = conn.autoCommit
             conn.autoCommit = false
             try {
-                // Row lock on parent session guarantees strictly monotonic seq without gaps.
+                // Row lock on the parent serializes index allocation and insertion.
                 conn.prepareStatement("SELECT 1 FROM acp_sessions WHERE acp_session_id = ? FOR UPDATE").use { ps ->
                     ps.setInt(1, sessionId.value)
                     ps.executeQuery().use { check(it.next()) { "ACP session ${sessionId.value} does not exist." } }
                 }
-                val nextSeq = conn.prepareStatement(
-                    "SELECT COALESCE(MAX(seq), -1) + 1 FROM acp_session_events WHERE acp_session_id = ?",
+                val nextIndex = conn.prepareStatement(
+                    "SELECT COALESCE(MAX(commit_index), -1) + 1 FROM acp_session_commits WHERE acp_session_id = ?",
                 ).use { ps ->
                     ps.setInt(1, sessionId.value)
                     ps.executeQuery().use { rs -> rs.next(); rs.getInt(1) }
                 }
                 val inserted = conn.prepareStatement(
-                    """INSERT INTO acp_session_events(acp_session_id, seq, type, created_at, payload_json, schedule_receipt)
+                    """INSERT INTO acp_session_commits(acp_session_id, commit_index, type, created_at, payload_json, schedule_receipt)
                         VALUES (?, ?, ?, ?, ?, ?)
                         ON CONFLICT (acp_session_id, schedule_receipt) WHERE schedule_receipt IS NOT NULL DO NOTHING""",
                 ).use { ps ->
                     ps.setInt(1, sessionId.value)
-                    ps.setInt(2, nextSeq)
+                    ps.setInt(2, nextIndex)
                     ps.setString(3, type.wireName)
                     ps.setTimestamp(4, Timestamp(createdAt.toEpochMilliseconds()))
                     ps.setString(5, payloadJson)
@@ -790,7 +795,7 @@ public class PostgresAcpStore(
                     ps.executeUpdate()
                 }
                 conn.commit()
-                AcpRecord(nextSeq, type, createdAt, payloadJson)
+                AcpCommitRecord(nextIndex, type, createdAt, payloadJson)
             } catch (ex: Exception) {
                 runCatching { conn.rollback() }
                 throw ex
@@ -802,7 +807,7 @@ public class PostgresAcpStore(
 
     override suspend fun latestSeq(sessionId: AcpSessionId): Int = withContext(Dispatchers.IO) {
         dataSource.connection.use { conn ->
-            conn.prepareStatement("SELECT COALESCE(MAX(seq), -1) FROM acp_session_events WHERE acp_session_id = ?").use { ps ->
+            conn.prepareStatement("SELECT COALESCE(MAX(commit_index), -1) FROM acp_session_commits WHERE acp_session_id = ?").use { ps ->
                 ps.setInt(1, sessionId.value)
                 ps.executeQuery().use { rs ->
                     if (rs.next()) rs.getInt(1) else -1
@@ -811,97 +816,52 @@ public class PostgresAcpStore(
         }
     }
 
-    override suspend fun readEvents(
-        sessionId: AcpSessionId,
-        afterSeq: Int?,
-        beforeSeq: Int?,
-        limit: Int,
-        view: AcpReadView,
-    ): AcpEventPage = withContext(Dispatchers.IO) {
-        val bounded = limit.coerceIn(1, 500)
-        val latest = latestSeq(sessionId)
-        val allowedTypes = AcpEventType.entries.filter { matchesReadView(it, view) }
-        val typePlaceholders = allowedTypes.joinToString(", ") { "'${it.wireName}'" }
-        val where = buildList {
-            add("acp_session_id = ?")
-            add("type IN ($typePlaceholders)")
-            if (afterSeq != null) add("seq > ?")
-            if (beforeSeq != null) add("seq < ?")
-        }
-        val order = if (beforeSeq != null && afterSeq == null) "DESC" else "ASC"
-        val sql = """
-            SELECT seq, type, created_at, payload_json
-            FROM acp_session_events
-            WHERE ${where.joinToString(" AND ")}
-            ORDER BY seq $order
-            LIMIT ?
-        """.trimIndent()
-        val fetched = dataSource.connection.use { conn ->
-            conn.prepareStatement(sql).use { ps ->
-                var idx = 1
-                ps.setInt(idx++, sessionId.value)
-                if (afterSeq != null) ps.setInt(idx++, afterSeq)
-                if (beforeSeq != null) ps.setInt(idx++, beforeSeq)
-                ps.setInt(idx, bounded + 1)
-                ps.executeQuery().use { rs ->
-                    buildList {
-                        while (rs.next()) {
-                            val type = AcpEventType.fromWireNameOrNull(rs.getString(2)) ?: continue
-                            add(
-                                AcpRecord(
-                                    seq = rs.getInt(1),
-                                    type = type,
-                                    createdAt = Instant.fromEpochMilliseconds(rs.getTimestamp(3).time),
-                                    payloadJson = rs.getString(4),
-                                ),
-                            )
-                        }
-                    }
-                }
+    override suspend fun countCommitsIn(
+        sessionId: AcpSessionId, fromInclusive: Int, toInclusive: Int, types: Set<AcpCommitType>,
+    ): Int = withContext(Dispatchers.IO) {
+        if (types.isEmpty() || fromInclusive > toInclusive) return@withContext 0
+        dataSource.connection.use { conn ->
+            conn.prepareStatement(
+                """SELECT COUNT(*) FROM acp_session_commits
+                    WHERE acp_session_id = ? AND commit_index BETWEEN ? AND ? AND type IN (${types.sqlTypeList()})""",
+            ).use { ps ->
+                ps.setInt(1, sessionId.value)
+                ps.setInt(2, fromInclusive)
+                ps.setInt(3, toInclusive)
+                ps.executeQuery().use { rs -> check(rs.next()); rs.getInt(1) }
             }
         }
-        val hasMore = fetched.size > bounded
-        val page = fetched.take(bounded).let { if (order == "DESC") it.reversed() else it }
-        AcpEventPage(sessionId = sessionId, records = page, latestSeq = latest, hasMore = hasMore)
     }
 
-    override suspend fun deriveTailAwaitingAnswer(sessionId: AcpSessionId): List<AcpQuestion>? =
-        extractPendingAskQuestions(readTail(sessionId))
-
-    override suspend fun deriveTailInterrupted(sessionId: AcpSessionId): Boolean =
-        isInterruptedTail(readTail(sessionId))
-
-    private suspend fun readTail(sessionId: AcpSessionId): List<AcpRecord> =
-        withContext(Dispatchers.IO) {
-            dataSource.connection.use { conn ->
-                conn.prepareStatement(
-                    """
-                    SELECT seq, type, created_at, payload_json
-                    FROM acp_session_events
-                    WHERE acp_session_id = ?
-                    ORDER BY seq DESC
-                    LIMIT $AcpTailEventLimit
-                    """.trimIndent(),
-                ).use { ps ->
-                    ps.setInt(1, sessionId.value)
-                    ps.executeQuery().use { rs ->
-                        buildList {
-                            while (rs.next()) {
-                                val type = AcpEventType.fromWireNameOrNull(rs.getString(2)) ?: continue
-                                add(
-                                    AcpRecord(
-                                        seq = rs.getInt(1),
-                                        type = type,
-                                        createdAt = Instant.fromEpochMilliseconds(rs.getTimestamp(3).time),
-                                        payloadJson = rs.getString(4),
-                                    ),
-                                )
-                            }
-                        }
-                    }
-                }
+    override suspend fun queryCommits(
+        sessionId: AcpSessionId, fromInclusive: Int, toInclusive: Int, types: Set<AcpCommitType>,
+        direction: AcpCommitDirection, limit: Int,
+    ): AcpCommitPage = withContext(Dispatchers.IO) {
+        require(limit > 0) { "Commit page limit must be positive." }
+        if (types.isEmpty() || fromInclusive > toInclusive) return@withContext AcpCommitPage(emptyList())
+        val order = if (direction == AcpCommitDirection.Desc) "DESC" else "ASC"
+        val fetched = dataSource.connection.use { conn ->
+            conn.prepareStatement(
+                """SELECT commit_index, type, created_at, payload_json FROM acp_session_commits
+                    WHERE acp_session_id = ? AND commit_index BETWEEN ? AND ? AND type IN (${types.sqlTypeList()})
+                    ORDER BY commit_index $order LIMIT ?""",
+            ).use { ps ->
+                ps.setInt(1, sessionId.value)
+                ps.setInt(2, fromInclusive)
+                ps.setInt(3, toInclusive)
+                ps.setInt(4, limit)
+                ps.executeQuery().use { rs -> buildList { while (rs.next()) add(readCommit(rs)) } }
             }
         }
+        AcpCommitPage(if (direction == AcpCommitDirection.Desc) fetched.asReversed() else fetched)
+    }
+
+    private fun readCommit(rs: ResultSet): AcpCommitRecord = AcpCommitRecord(
+        rs.getInt(1),
+        checkNotNull(AcpCommitType.fromWireNameOrNull(rs.getString(2))) { "Unknown ACP commit type." },
+        Instant.fromEpochMilliseconds(rs.getTimestamp(3).time),
+        rs.getString(4),
+    )
 
     private fun readStoredSession(rs: ResultSet): StoredAcpSession {
         val provider = AcpProvider.fromWireNameOrNull(rs.getString(4)) ?: AcpProvider.Agy
@@ -938,7 +898,7 @@ public class InMemoryAcpStore : AcpStore {
     private val configs = linkedMapOf<AcpProvider, AcpSourceConfig>()
     private val clientConfigs = linkedMapOf<String, AcpClientConfig>()
     private val sessions = linkedMapOf<AcpSessionId, StoredAcpSession>()
-    private val events = linkedMapOf<AcpSessionId, MutableList<AcpRecord>>()
+    private val commits = linkedMapOf<AcpSessionId, MutableList<AcpCommitRecord>>()
     private val scheduleFailures = mutableMapOf<AcpSessionId, MutableSet<String>>()
 
     override suspend fun listClientConfigs(): List<AcpClientConfig> = mutex.withLock {
@@ -1024,7 +984,7 @@ public class InMemoryAcpStore : AcpStore {
             clientArgs = clientConfig?.args.orEmpty(),
         )
         sessions[id] = stored
-        events[id] = mutableListOf()
+        commits[id] = mutableListOf()
         stored
     }
 
@@ -1039,9 +999,9 @@ public class InMemoryAcpStore : AcpStore {
         sessionRows(environmentId, includeArchived)
     }
 
-    override suspend fun listSessionCatalog(environmentId: String?, includeArchived: Boolean): List<AcpCatalogRow> =
+    override suspend fun listSessionsWithLatestSeq(environmentId: String?, includeArchived: Boolean): List<AcpCatalogRow> =
         mutex.withLock {
-            sessionRows(environmentId, includeArchived).map { AcpCatalogRow(it, events[it.sessionId].orEmpty().size - 1) }
+            sessionRows(environmentId, includeArchived).map { AcpCatalogRow(it, commits[it.sessionId].orEmpty().size - 1) }
         }
 
     private fun sessionRows(environmentId: String?, includeArchived: Boolean): List<StoredAcpSession> =
@@ -1049,15 +1009,16 @@ public class InMemoryAcpStore : AcpStore {
             .filter { (environmentId == null || it.environmentId == environmentId) && (includeArchived || !it.archived) }
             .sortedWith(compareByDescending<StoredAcpSession> { it.updatedAt }.thenByDescending { it.sessionId.value })
 
-    override suspend fun deriveCatalogAwaitingAnswers(
+    override suspend fun deriveTailAwaitingAnswerBatch(
         latestSeqBySession: Map<AcpSessionId, Int>,
-    ): Map<AcpSessionId, List<AcpQuestion>> = mutex.withLock {
+    ): Map<AcpSessionId, AcpAskUserEntry> = mutex.withLock {
         require(latestSeqBySession.size <= AcpCatalogTailBatchSize)
         buildMap {
             for ((id, latestSeq) in latestSeqBySession) {
-                val records = events[id].orEmpty().asReversed().asSequence()
-                    .dropWhile { it.seq > latestSeq }.take(AcpTailEventLimit).toList()
-                extractPendingAskQuestions(records)?.let { put(id, it) }
+                val snapshot = commits[id].orEmpty().lastOrNull {
+                    it.commitIndex <= latestSeq && it.type == AcpCommitType.AskUserSnapshot
+                }
+                snapshot?.let { decodeAcpAskLedger(it.payloadJson).pending }?.let { put(id, it) }
             }
         }
     }
@@ -1090,70 +1051,58 @@ public class InMemoryAcpStore : AcpStore {
     }
 
     override suspend fun deleteSession(sessionId: AcpSessionId): Boolean = mutex.withLock {
-        events.remove(sessionId)
+        commits.remove(sessionId)
         scheduleFailures.remove(sessionId)
         sessions.remove(sessionId) != null
     }
 
-    override suspend fun appendEvent(
+    override suspend fun appendCommit(
         sessionId: AcpSessionId,
-        type: AcpEventType,
+        type: AcpCommitType,
         payloadJson: String,
         createdAt: Instant,
-    ): AcpRecord = mutex.withLock { appendEventLocked(sessionId, type, payloadJson, createdAt) }
+    ): AcpCommitRecord = mutex.withLock { appendCommitLocked(sessionId, type, payloadJson, createdAt) }
 
     override suspend fun hasScheduleFailure(sessionId: AcpSessionId, receipt: String): Boolean =
         mutex.withLock { scheduleFailures[sessionId]?.contains(receipt) == true }
 
-    override suspend fun appendScheduleFailure(sessionId: AcpSessionId, receipt: String, payloadJson: String): AcpRecord? =
+    override suspend fun appendScheduleFailure(sessionId: AcpSessionId, receipt: String, payloadJson: String): AcpCommitRecord? =
         mutex.withLock {
             if (!scheduleFailures.getOrPut(sessionId) { mutableSetOf() }.add(receipt)) return@withLock null
-            appendEventLocked(sessionId, AcpEventType.Error, payloadJson, Clock.System.now())
+            appendCommitLocked(sessionId, AcpCommitType.Error, payloadJson, Clock.System.now())
         }
 
-    private fun appendEventLocked(
-        sessionId: AcpSessionId, type: AcpEventType, payloadJson: String, createdAt: Instant,
-    ): AcpRecord {
+    private fun appendCommitLocked(
+        sessionId: AcpSessionId, type: AcpCommitType, payloadJson: String, createdAt: Instant,
+    ): AcpCommitRecord {
         val current = sessions[sessionId] ?: error("ACP session ${sessionId.value} does not exist.")
-        val list = events.getOrPut(sessionId) { mutableListOf() }
-        val record = AcpRecord(seq = list.size, type = type, createdAt = createdAt, payloadJson = payloadJson)
+        val list = commits.getValue(sessionId)
+        val record = AcpCommitRecord(commitIndex = list.size, type = type, createdAt = createdAt, payloadJson = payloadJson)
         list += record
         sessions[sessionId] = current.copy(updatedAt = createdAt)
         return record
     }
 
     override suspend fun latestSeq(sessionId: AcpSessionId): Int = mutex.withLock {
-        (events[sessionId]?.size ?: 0) - 1
+        (commits[sessionId]?.size ?: 0) - 1
     }
 
-    override suspend fun readEvents(
-        sessionId: AcpSessionId,
-        afterSeq: Int?,
-        beforeSeq: Int?,
-        limit: Int,
-        view: AcpReadView,
-    ): AcpEventPage = mutex.withLock {
-        val bounded = limit.coerceIn(1, 500)
-        val list = events[sessionId].orEmpty()
-        val latest = list.size - 1
-        val filtered = list.filter { rec ->
-            matchesReadView(rec.type, view) &&
-                (afterSeq == null || rec.seq > afterSeq) &&
-                (beforeSeq == null || rec.seq < beforeSeq)
-        }
-        val reversePage = beforeSeq != null && afterSeq == null
-        val ordered = if (reversePage) filtered.asReversed() else filtered
-        val hasMore = ordered.size > bounded
-        val page = ordered.take(bounded).let { if (reversePage) it.reversed() else it }
-        AcpEventPage(sessionId = sessionId, records = page, latestSeq = latest, hasMore = hasMore)
+    override suspend fun countCommitsIn(
+        sessionId: AcpSessionId, fromInclusive: Int, toInclusive: Int, types: Set<AcpCommitType>,
+    ): Int = mutex.withLock {
+        commits[sessionId].orEmpty().count { it.commitIndex in fromInclusive..toInclusive && it.type in types }
     }
 
-    override suspend fun deriveTailAwaitingAnswer(sessionId: AcpSessionId): List<AcpQuestion>? = mutex.withLock {
-        val list = events[sessionId].orEmpty()
-        extractPendingAskQuestions(list.takeLast(AcpTailEventLimit).asReversed())
-    }
-
-    override suspend fun deriveTailInterrupted(sessionId: AcpSessionId): Boolean = mutex.withLock {
-        isInterruptedTail(events[sessionId].orEmpty().takeLast(AcpTailEventLimit).asReversed())
+    override suspend fun queryCommits(
+        sessionId: AcpSessionId, fromInclusive: Int, toInclusive: Int, types: Set<AcpCommitType>,
+        direction: AcpCommitDirection, limit: Int,
+    ): AcpCommitPage = mutex.withLock {
+        require(limit > 0) { "Commit page limit must be positive." }
+        val list = commits[sessionId].orEmpty()
+        val descending = direction == AcpCommitDirection.Desc
+        val ordered = if (descending) list.asReversed() else list
+        val fetched = ordered.asSequence()
+            .filter { it.commitIndex in fromInclusive..toInclusive && it.type in types }.take(limit).toList()
+        AcpCommitPage(if (descending) fetched.asReversed() else fetched)
     }
 }

@@ -40,6 +40,8 @@ import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupFocus
 import io.github.stream29.kodex.app.session.contract.NewSessionViewModel
 import io.github.stream29.kodex.app.settings.contract.SettingsPage
 import io.github.stream29.kodex.cli.acp.MosaicAcpCatalog
+import io.github.stream29.kodex.cli.acp.MosaicAcpHistoryIndexPreview
+import io.github.stream29.kodex.cli.acp.MosaicAcpHistoryIndexState
 import io.github.stream29.kodex.cli.acp.MosaicAcpSession
 import io.github.stream29.kodex.cli.acp.MosaicNewAcpSession
 import io.github.stream29.kodex.cli.components.LazyListState
@@ -100,9 +102,13 @@ public actual fun SessionTreeCliScreen(
     val overlays = rememberApplicationOverlays(selectedAgent, SidebarContent.None, rightContent, popup)
     val historyRenderStates = rememberHistoryRenderStates(tabStates)
     val acpTabs = navigation.tabs.filterIsInstance<ApplicationTab.AcpSession>().map { it.tab }
-    val acpHistoryStates = remember(viewModel) { mutableListOf<Pair<AcpSessionTabViewModel, LazyListState>>() }
-    acpHistoryStates.removeAll { (owner, _) -> acpTabs.none { it === owner } }
+    val acpRenderStates = remember(viewModel) { mutableListOf<Pair<AcpSessionTabViewModel, AcpTabRenderState>>() }
+    acpRenderStates.removeAll { (owner, _) -> acpTabs.none { it === owner } }
     val selectedAcpTab = (navigation.selectedApplicationTab as? ApplicationTab.AcpSession)?.tab
+    val selectedAcpRender = selectedAcpTab?.let { tab ->
+        acpRenderStates.firstOrNull { it.first === tab }?.second
+            ?: AcpTabRenderState().also { acpRenderStates += tab to it }
+    }
     val agentSummary = summarizeOpenAgents(tabStates)
     TerminalTitleEffect(agentSummary.agentCount, agentSummary.runningAgentCount)
 
@@ -380,9 +386,8 @@ public actual fun SessionTreeCliScreen(
                                     onBrowseWorkingDirectory = { runWindowCommand { viewModel.openNewAcpWorkingDirectoryPopup() } },
                                     onOpenSettings = { runWindowCommand { viewModel.openSettingsPopup(null, SettingsPage.Acp) } },
                                 )
-                            } else if (selectedAcpTab != null) {
-                                val history = acpHistoryStates.firstOrNull { it.first === selectedAcpTab }?.second
-                                    ?: LazyListState().also { acpHistoryStates += selectedAcpTab to it }
+                            } else if (selectedAcpTab != null && selectedAcpRender != null) {
+                                val history = selectedAcpRender.history
                                 key(history) {
                                     MosaicAcpSession(selectedAcpTab, history, contentColumns, contentRows, currentNewLineKey) {
                                         runWindowCommand { viewModel.openSettingsPopup(null, SettingsPage.Acp) }
@@ -468,6 +473,8 @@ public actual fun SessionTreeCliScreen(
                                 selectedAgent = selectedAgent,
                                 columns = rightSidebarColumns,
                                 rows = contentRows,
+                                acpHistoryIndex = selectedAcpTab?.historyIndex,
+                                acpIndexState = selectedAcpRender?.index,
                                 onToggleExpanded = { collapseWindow(ToolWindowSide.Right) },
                                 onShellSessionHoverChanged = ::updateShellSessionRowHover,
                                 onOpenShellSessionMenu = { request ->
@@ -536,6 +543,11 @@ public actual fun SessionTreeCliScreen(
                 }
             }
 
+            if (selectedAcpTab != null && selectedAcpRender != null && rightPanelVisible &&
+                rightContent == SidebarContent.HistoryIndex && popup == ApplicationPopupState.Closed && overlays.menu == null
+            ) {
+                MosaicAcpHistoryIndexPreview(selectedAcpTab.historyIndex, selectedAcpRender.index, contentColumns, contentRows)
+            }
             ApplicationSidebarOverlaysContent(
                 overlays, selectedAgent,
                 rememberMosaicSidebarOverlayRenderer(contentColumns, contentRows),
@@ -595,6 +607,11 @@ public actual fun SessionTreeCliScreen(
         }
     }
     }
+}
+
+private class AcpTabRenderState {
+    val history = LazyListState()
+    val index = MosaicAcpHistoryIndexState()
 }
 
 private const val ApplicationTopBarRows: Int = 2

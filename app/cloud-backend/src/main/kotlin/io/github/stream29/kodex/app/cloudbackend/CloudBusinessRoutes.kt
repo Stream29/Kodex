@@ -289,7 +289,11 @@ internal class CloudBusinessRoutes(
             spec.agentCliScope == BusinessAgentCliScope.StoredScheduleTarget -> body
             permission == BusinessAuthorization.CheckBoundAcpSession ->
                 observation.measure(BusinessStage.BoundAuthorization) {
-                    val target = (parameters as? BusinessParameters.AcpSession)?.acpSessionId
+                    val target = when (parameters) {
+                        is BusinessParameters.AcpSession -> parameters.acpSessionId
+                        is BusinessParameters.AcpAsk -> parameters.acpSessionId
+                        else -> null
+                    }
                     if (spec.agentCliScope != BusinessAgentCliScope.PathAcpSession || target == null ||
                         target != identity.acpSessionId
                     ) rejectBusiness(BusinessErrorCode.FORBIDDEN)

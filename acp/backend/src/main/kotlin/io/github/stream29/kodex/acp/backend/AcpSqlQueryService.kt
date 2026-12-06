@@ -6,7 +6,6 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonPrimitive
-import java.sql.Types
 import javax.sql.DataSource
 
 @Serializable
@@ -19,8 +18,8 @@ public data class AcpSqlQueryResult(
 @Serializable
 public data class AcpSqlSchemaInfo(
     public val dialect: String = "postgresql",
-    public val version: Int = 1,
-    public val allowedTables: List<String> = listOf("acp_configs", "acp_sessions", "acp_session_events", "acp_client_configs"),
+    public val version: Int = 2,
+    public val allowedTables: List<String> = listOf("acp_configs", "acp_sessions", "acp_session_commits", "acp_client_configs"),
     public val description: String = "Isolated read-only SQL query surface for Kodex ACP tables.",
 )
 

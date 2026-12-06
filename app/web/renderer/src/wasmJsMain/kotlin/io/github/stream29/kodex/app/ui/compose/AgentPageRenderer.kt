@@ -50,41 +50,48 @@ private class ComposeAgentPageRenderer(
 ) : AgentPageRenderer {
     @Composable
     override fun Frame(inputs: AgentPageMeasureInputs, content: @Composable (AgentPageRenderScope) -> Unit) {
-        BoxWithConstraints(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
-            val viewport = constraints.maxHeight
-            Layout(
-                modifier = Modifier.widthIn(max = 1040.dp).fillMaxWidth()
-                    .semantics { contentDescription = "Agent page" }
-                    .verticalScroll(rememberScrollState()).padding(8.dp),
-                content = {
-                    content(ComposeAgentPageScope(inputs, historyState, onOpenHistoryContextMenu, composerFocus, onOpenStreamingHistoryContextMenu))
-                },
-            ) { children, bounds ->
-                val available = (viewport - 16.dp.roundToPx()).coerceAtLeast(0)
-                val gap = 8.dp.roundToPx()
-                val measured = arrayOfNulls<Placeable>(children.size)
-                val history = children.indexOfFirst { it.layoutId == HistoryRegion }
-                val childBounds = Constraints(maxWidth = bounds.maxWidth)
-                children.forEachIndexed { index, child ->
-                    if (index != history) measured[index] = child.measure(childBounds)
-                }
-                val fixedHeight = measured.sumOf { it?.height ?: 0 } + gap * (children.size - 1).coerceAtLeast(0)
-                if (history >= 0) {
-                    // Keep the virtual history finite. Overflowing auxiliary content belongs
-                    // to the outer viewport, rather than measuring later controls at zero height.
-                    val minimumHistory = minOf(96.dp.roundToPx(), available / 3)
-                    val historyHeight = (available - fixedHeight).coerceAtLeast(minimumHistory)
-                    measured[history] = children[history].measure(childBounds.copy(
-                        minHeight = historyHeight, maxHeight = historyHeight,
-                    ))
-                }
-                val contentHeight = measured.sumOf { it?.height ?: 0 } + gap * (children.size - 1).coerceAtLeast(0)
-                layout(bounds.maxWidth, maxOf(available, contentHeight)) {
-                    var y = 0
-                    measured.forEach { child ->
-                        child?.placeRelative(0, y)
-                        y += (child?.height ?: 0) + gap
-                    }
+        ComposeSessionPageLayout("Agent page") {
+            content(ComposeAgentPageScope(inputs, historyState, onOpenHistoryContextMenu, composerFocus, onOpenStreamingHistoryContextMenu))
+        }
+    }
+}
+
+@Composable
+internal fun ComposeSessionPageLayout(
+    description: String,
+    content: @Composable BoxWithConstraintsScope.() -> Unit,
+) {
+    BoxWithConstraints(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
+        val viewport = constraints.maxHeight
+        Layout(
+            modifier = Modifier.widthIn(max = 1040.dp).fillMaxWidth().semantics { contentDescription = description }
+                .verticalScroll(rememberScrollState()).padding(8.dp),
+            content = { content() },
+        ) { children, bounds ->
+            val available = (viewport - 16.dp.roundToPx()).coerceAtLeast(0)
+            val gap = 8.dp.roundToPx()
+            val measured = arrayOfNulls<Placeable>(children.size)
+            val history = children.indexOfFirst { it.layoutId == SessionHistoryRegion }
+            val childBounds = Constraints(maxWidth = bounds.maxWidth)
+            children.forEachIndexed { index, child ->
+                if (index != history) measured[index] = child.measure(childBounds)
+            }
+            val fixedHeight = measured.sumOf { it?.height ?: 0 } + gap * (children.size - 1).coerceAtLeast(0)
+            if (history >= 0) {
+                // Keep the virtual history finite. Overflowing auxiliary content belongs
+                // to the outer viewport, rather than measuring later controls at zero height.
+                val minimumHistory = minOf(96.dp.roundToPx(), available / 3)
+                val historyHeight = (available - fixedHeight).coerceAtLeast(minimumHistory)
+                measured[history] = children[history].measure(childBounds.copy(
+                    minHeight = historyHeight, maxHeight = historyHeight,
+                ))
+            }
+            val contentHeight = measured.sumOf { it?.height ?: 0 } + gap * (children.size - 1).coerceAtLeast(0)
+            layout(bounds.maxWidth, maxOf(available, contentHeight)) {
+                var y = 0
+                measured.forEach { child ->
+                    child?.placeRelative(0, y)
+                    y += (child?.height ?: 0) + gap
                 }
             }
         }
@@ -100,7 +107,7 @@ private class ComposeAgentPageScope(
 ) : AgentPageRenderScope {
     @Composable
     override fun History(viewModel: AgentHistoryViewModel, shellSessions: AgentShellSessionRegistry, canEdit: Boolean) {
-        Box(Modifier.fillMaxWidth().layoutId(HistoryRegion).semantics { contentDescription = HistoryRegion }) {
+        Box(Modifier.fillMaxWidth().layoutId(SessionHistoryRegion).semantics { contentDescription = SessionHistoryRegion }) {
             AgentHistoryContent(
                 viewModel, rememberComposeHistoryListRenderer(historyState, onOpenHistoryContextMenu, canEdit, onOpenStreamingHistoryContextMenu),
                 shellSessions,
@@ -136,4 +143,4 @@ private class ComposeAgentPageScope(
     }
 }
 
-private const val HistoryRegion = "Agent page history"
+internal const val SessionHistoryRegion = "Agent page history"

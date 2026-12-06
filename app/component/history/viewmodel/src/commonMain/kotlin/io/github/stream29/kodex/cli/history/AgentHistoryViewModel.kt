@@ -24,6 +24,8 @@ import io.github.stream29.kodex.app.history.contract.item.MessageHistoryItemView
 import io.github.stream29.kodex.app.history.contract.item.PatchHistoryItemViewModel
 import io.github.stream29.kodex.app.history.contract.item.PlanUpdateHistoryItemViewModel
 import io.github.stream29.kodex.app.history.contract.item.ReasoningHistoryItemViewModel
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableReasoning
+import io.github.stream29.kodex.openai.ReasoningItemReasoningSummary
 import io.github.stream29.kodex.app.history.contract.item.RequestUserInputHistoryItemViewModel
 import io.github.stream29.kodex.app.history.contract.item.ToolHistoryItemViewModel
 import io.github.stream29.kodex.app.history.contract.item.WorkGroupChildHistoryItemViewModel
@@ -351,8 +353,15 @@ internal class AgentHistoryViewModelImpl(
             HistoryItemKind.Message ->
                 MessageHistoryItemViewModelImpl(descriptor.index, descriptor, context)
 
-            HistoryItemKind.Reasoning ->
-                ReasoningHistoryItemViewModel(descriptor.index, descriptor.elapsed)
+            HistoryItemKind.Reasoning -> {
+                val reasoning = descriptor.event as StableReasoning
+                val summary = reasoning.item.summary.orEmpty()
+                    .filterIsInstance<ReasoningItemReasoningSummary.SummaryText>()
+                    .map { it.text }
+                    .filter { it.isNotBlank() }
+                    .joinToString("\n\n")
+                ReasoningHistoryItemViewModel(descriptor.index, descriptor.elapsed, summary)
+            }
 
             HistoryItemKind.Tool ->
                 ToolHistoryItemViewModelImpl(descriptor.index, descriptor, context)

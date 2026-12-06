@@ -1,5 +1,9 @@
 package io.github.stream29.kodex.rpc.client.http
 
+import io.github.stream29.kodex.acp.contract.AcpAskUserAnswer
+import io.github.stream29.kodex.acp.contract.AcpAskUserArgs
+import io.github.stream29.kodex.acp.contract.AcpCommitDirection
+import io.github.stream29.kodex.acp.contract.AcpCommitType
 import io.github.stream29.kodex.acp.contract.AcpEnvironmentSummary
 import io.github.stream29.kodex.acp.contract.AcpClientConfig
 import io.github.stream29.kodex.acp.contract.AcpEventPage
@@ -11,6 +15,8 @@ import io.github.stream29.kodex.acp.contract.AcpSessionStreamEvent
 import io.github.stream29.kodex.acp.contract.AcpSessionSummary
 import io.github.stream29.kodex.acp.contract.AcpSourceConfig
 import io.github.stream29.kodex.acp.contract.AcpSubmitResult
+import io.github.stream29.kodex.backend.http.BusinessCallException
+import io.github.stream29.kodex.backend.http.BusinessCallFailure
 import io.github.stream29.kodex.rpc.contract.http.AcpBusiness
 import io.github.stream29.kodex.rpc.contract.http.AcpBusinessRoutes as P
 import io.github.stream29.kodex.rpc.contract.http.BusinessParameters as Param
@@ -18,6 +24,7 @@ import io.github.stream29.kodex.rpc.contract.http.BusinessRequests as Body
 import io.github.stream29.kodex.rpc.models.AgentSqlQueryResult
 import io.github.stream29.kodex.rpc.models.AgentSqlSchemaResult
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.firstOrNull
 
 public actual fun httpAcpBusiness(client: BusinessHttpClient): AcpBusiness = HttpAcpBusiness(client)
 
@@ -95,6 +102,27 @@ private class HttpAcpBusiness(
         view: AcpReadView,
     ): AcpEventPage =
         http.unary(P.readEvents, Param.AcpSession(sessionId), Body.ReadAcpEvents(afterSeq, beforeSeq, limit, view))
+
+    override suspend fun countCommitsIn(
+        sessionId: AcpSessionId, fromInclusive: Int, toInclusive: Int, types: Set<AcpCommitType>,
+    ) = http.unary(P.countCommitsIn, Param.AcpSession(sessionId), Body.CountAcpCommits(fromInclusive, toInclusive, types))
+
+    override suspend fun queryCommits(
+        sessionId: AcpSessionId, fromInclusive: Int, toInclusive: Int, types: Set<AcpCommitType>,
+        direction: AcpCommitDirection, limit: Int,
+    ) = http.unary(
+        P.queryCommits, Param.AcpSession(sessionId), Body.QueryAcpCommits(fromInclusive, toInclusive, types, direction, limit),
+    )
+
+    override suspend fun createAcpAskUser(sessionId: AcpSessionId, args: AcpAskUserArgs, waitForAnswer: Boolean) =
+        http.unary(P.createAcpAskUser, Param.AcpSession(sessionId), Body.CreateAcpAsk(args, waitForAnswer))
+
+    override suspend fun submitAcpAskUserAnswer(sessionId: AcpSessionId, askId: Int, answers: AcpAskUserAnswer) =
+        http.unary(P.submitAcpAskUserAnswer, Param.AcpAsk(sessionId, askId), Body.SubmitAcpAnswer(answers))
+
+    override suspend fun awaitAcpAskUserAnswer(sessionId: AcpSessionId, askId: Int) =
+        http.snapshots(P.awaitAcpAskUserAnswer, Param.AcpAsk(sessionId, askId), Unit).firstOrNull()
+            ?: throw BusinessCallException(BusinessCallFailure.Unconfirmed)
 
     override fun streamSession(sessionId: AcpSessionId, afterSeq: Int?): Flow<AcpSessionStreamEvent> =
         http.snapshots(P.streamSession, Param.AcpSessionStream(sessionId, afterSeq ?: -1), Unit)

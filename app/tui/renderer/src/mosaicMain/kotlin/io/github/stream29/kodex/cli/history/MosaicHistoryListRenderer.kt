@@ -202,6 +202,18 @@ internal fun HistoryPagingFocusEffect(
     interactionSource: MutableScrollInteractionSource,
     entryFocusRequesters: Map<HistoryItemViewModel, FocusRequester>,
 ) {
+    HistoryPagingFocusEffect(listState, interactionSource) { layout, towardTop ->
+        layout.historyPageFocusItem(towardTop)?.let(entryFocusRequesters::get)
+    }
+}
+
+@Composable
+internal fun HistoryPagingFocusEffect(
+    listState: LazyListState,
+    interactionSource: MutableScrollInteractionSource,
+    focusTarget: (LazyListLayoutInfo, towardTop: Boolean) -> FocusRequester?,
+) {
+    val currentTarget = rememberUpdatedState(focusTarget)
     LaunchedEffect(listState, interactionSource) {
         interactionSource.interactions
             .filter { interaction ->
@@ -211,17 +223,20 @@ internal fun HistoryPagingFocusEffect(
             .collectLatest { interaction ->
                 val expectedAnchorIndex = listState.firstVisibleItemIndex
                 val expectedAnchorOffset = listState.firstVisibleItemScrollOffset
-                val layoutInfo = snapshotFlow { listState.layoutInfo }
+                snapshotFlow { listState.layoutInfo }
                     .first { layout ->
                         layout.matchesAnchor(
                             index = expectedAnchorIndex,
                             scrollOffset = expectedAnchorOffset,
                         )
                     }
-                val targetItem = layoutInfo.historyPageFocusItem(
-                    towardTop = interaction.consumedDelta < 0,
-                ) ?: return@collectLatest
-                entryFocusRequesters[targetItem]?.requestFocus()
+                // Layout info is published during measure. Requesting focus then may re-enter
+                // measure through BringIntoView, or compete with a dock resize on the same frame.
+                withFrameNanos {}
+                withFrameNanos {}
+                val layoutInfo = listState.layoutInfo
+                if (!layoutInfo.matchesAnchor(expectedAnchorIndex, expectedAnchorOffset)) return@collectLatest
+                currentTarget.value(layoutInfo, interaction.consumedDelta < 0)?.requestFocus()
             }
     }
 }

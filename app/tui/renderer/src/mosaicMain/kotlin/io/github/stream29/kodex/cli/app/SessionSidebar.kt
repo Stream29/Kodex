@@ -43,10 +43,13 @@ import com.jakewharton.mosaic.ui.Text
 import com.jakewharton.mosaic.ui.TextStyle
 import com.jakewharton.mosaic.ui.unit.IntOffset
 import com.jakewharton.mosaic.ui.unit.IntSize
+import io.github.stream29.kodex.app.acp.AcpHistoryIndexViewModel
 import io.github.stream29.kodex.app.agent.contract.AgentShellSession
 import io.github.stream29.kodex.app.agent.contract.AgentViewModel
 import io.github.stream29.kodex.app.agent.contract.HistoryIndexViewModel
 import io.github.stream29.kodex.app.application.contract.TerminalOutputState
+import io.github.stream29.kodex.cli.acp.MosaicAcpHistoryIndex
+import io.github.stream29.kodex.cli.acp.MosaicAcpHistoryIndexState
 import io.github.stream29.kodex.cli.components.EllipsizedText
 import io.github.stream29.kodex.cli.components.LazyColumn
 import io.github.stream29.kodex.cli.components.LazyListState
@@ -93,6 +96,8 @@ public actual fun SessionSidebar(
     onResizeStart: (Int) -> Unit,
     onResize: (Int) -> Unit,
     onResizeEnd: (Int) -> Unit,
+    acpHistoryIndex: AcpHistoryIndexViewModel?,
+    acpIndexState: MosaicAcpHistoryIndexState?,
 ) {
     val hoverModifier = if (onHoverChanged == null) Modifier else Modifier.onPointerHover(
         onPointerEnter = { onHoverChanged(true) },
@@ -101,18 +106,37 @@ public actual fun SessionSidebar(
     SessionSidebarFrame(
         side, columns, rows, hoverModifier, resizable, onResizeStart, onResize, onResizeEnd,
     ) { contentColumns ->
-        SessionSidebarContent(
-            side = side,
-            content = content,
-            selectedAgent = selectedAgent,
-            columns = contentColumns,
-            rows = rows,
-            onToggleExpanded = onToggleExpanded,
-            onOpenShellSessionMenu = onOpenShellSessionMenu,
-            onShellSessionHoverChanged = onShellSessionHoverChanged,
-            onHistoryIndexHoverChanged = onHistoryIndexHoverChanged,
-            onOpenHistoryIndexMenu = onOpenHistoryIndexMenu,
-        )
+        if (acpHistoryIndex != null && side == SessionSidebarSide.Right && content != SidebarContent.None) {
+            Column(Modifier.width(contentColumns).height(rows)) {
+                if (rows > 0) SessionSidebarHeader(
+                    if (content == SidebarContent.HistoryIndex) "History Index" else "Terminal sessions",
+                    contentColumns, onToggleExpanded,
+                )
+                if (rows > 1) when (content) {
+                    SidebarContent.HistoryIndex -> key(acpHistoryIndex) {
+                        val state = acpIndexState ?: remember { MosaicAcpHistoryIndexState() }
+                        MosaicAcpHistoryIndex(acpHistoryIndex, state, rows - 1)
+                    }
+                    SidebarContent.TerminalSessions -> EllipsizedText(
+                        "No built-in ACP terminals", color = TuiTheme.colorScheme.onSurfaceVariant,
+                    )
+                    SidebarContent.None -> Unit
+                }
+            }
+        } else {
+            SessionSidebarContent(
+                side = side,
+                content = content,
+                selectedAgent = selectedAgent,
+                columns = contentColumns,
+                rows = rows,
+                onToggleExpanded = onToggleExpanded,
+                onOpenShellSessionMenu = onOpenShellSessionMenu,
+                onShellSessionHoverChanged = onShellSessionHoverChanged,
+                onHistoryIndexHoverChanged = onHistoryIndexHoverChanged,
+                onOpenHistoryIndexMenu = onOpenHistoryIndexMenu,
+            )
+        }
     }
 }
 

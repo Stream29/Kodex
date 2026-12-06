@@ -1,7 +1,11 @@
 package io.github.stream29.kodex.rpc.contract.http
 
-import io.github.stream29.kodex.tool.awaitevent.AwaitEventsRequest
-
+import io.github.stream29.kodex.acp.contract.AcpAskUserAnswer
+import io.github.stream29.kodex.acp.contract.AcpAskUserArgs
+import io.github.stream29.kodex.acp.contract.AcpAskUserEntry
+import io.github.stream29.kodex.acp.contract.AcpCommitDirection
+import io.github.stream29.kodex.acp.contract.AcpCommitPage
+import io.github.stream29.kodex.acp.contract.AcpCommitType
 import io.github.stream29.kodex.acp.contract.AcpEnvironmentSummary
 import io.github.stream29.kodex.acp.contract.AcpClientConfig
 import io.github.stream29.kodex.acp.contract.AcpEventPage
@@ -41,6 +45,7 @@ import io.github.stream29.kodex.openai.SearchCommands
 import io.github.stream29.kodex.openai.SearchResponse
 import io.github.stream29.kodex.openai.accountusage.CodexRateLimitResetOutcome
 import io.github.stream29.kodex.rpc.models.*
+import io.github.stream29.kodex.tool.awaitevent.AwaitEventsRequest
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 import io.github.stream29.kodex.utils.shellclient.StdoutSlice
@@ -297,6 +302,38 @@ public interface AcpBusiness {
         limit: Int = 100,
         view: AcpReadView = AcpReadView.Full,
     ): AcpEventPage
+    /** Counts matching commits in a closed interval without reading their payloads. */
+    public suspend fun countCommitsIn(
+        sessionId: AcpSessionId,
+        fromInclusive: Int,
+        toInclusive: Int,
+        types: Set<AcpCommitType>,
+    ): Int = throw UnsupportedOperationException("ACP commit counts are not supported by this implementation.")
+    /** Reads from the selected end of a closed interval, returning ascending commit indices. */
+    public suspend fun queryCommits(
+        sessionId: AcpSessionId,
+        fromInclusive: Int,
+        toInclusive: Int,
+        types: Set<AcpCommitType>,
+        direction: AcpCommitDirection,
+        limit: Int,
+    ): AcpCommitPage = throw UnsupportedOperationException("ACP commit queries are not supported by this implementation.")
+    /** Declares synchronous delivery at creation so answering can race safely with starting the wait. */
+    public suspend fun createAcpAskUser(
+        sessionId: AcpSessionId,
+        args: AcpAskUserArgs,
+        waitForAnswer: Boolean = false,
+    ): AcpAskUserEntry = throw UnsupportedOperationException("ACP questions are not supported by this implementation.")
+    public suspend fun submitAcpAskUserAnswer(
+        sessionId: AcpSessionId,
+        askId: Int,
+        answers: AcpAskUserAnswer,
+    ): AcpAskUserEntry = throw UnsupportedOperationException("ACP questions are not supported by this implementation.")
+    /** Watches a single question for its durable answer; may also be called after it was answered. */
+    public suspend fun awaitAcpAskUserAnswer(
+        sessionId: AcpSessionId,
+        askId: Int,
+    ): AcpAskUserAnswer = throw UnsupportedOperationException("ACP questions are not supported by this implementation.")
     public fun streamSession(sessionId: AcpSessionId, afterSeq: Int? = null): Flow<AcpSessionStreamEvent>
     public suspend fun submitPrompt(sessionId: AcpSessionId, parts: List<AcpPromptPart>): AcpSubmitResult
     public suspend fun stopSession(sessionId: AcpSessionId)

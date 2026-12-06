@@ -142,6 +142,11 @@ private class ComposeHistoryItemRenderer(
     @Composable override fun ItemHeading(value: String, elapsed: Duration, style: HistoryTextStyle) {
         rememberComposeHistoryContentRenderer(elapsed).Heading(value, style)
     }
+    @Composable override fun ReasoningHeading(elapsed: Duration, expanded: Boolean, onClick: () -> Unit) {
+        ComposeReasoningHeading(expanded, onClick) {
+            ItemHeading("Think", elapsed, HistoryTextStyle.Dim)
+        }
+    }
     @Composable override fun TurnMarker(duration: Duration) {
         Column(
             Modifier.fillMaxWidth().padding(vertical = 8.dp),

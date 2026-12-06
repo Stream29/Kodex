@@ -2,6 +2,11 @@
 
 package io.github.stream29.kodex.cli.app
 
+import io.github.stream29.kodex.acp.contract.AcpAskUserAnswer
+import io.github.stream29.kodex.acp.contract.AcpAskUserArgs
+import io.github.stream29.kodex.acp.contract.AcpAskUserEntry
+import io.github.stream29.kodex.acp.contract.AcpContractJson
+import io.github.stream29.kodex.acp.contract.AcpSessionId
 import io.github.stream29.kodex.agentschedule.contract.ManagedScheduleEntry
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRecord
 import io.github.stream29.kodex.agentschedule.contract.ScheduleTarget
@@ -174,9 +179,10 @@ internal suspend fun dispatchCliWithToolRpc(
         )
 
     var preopened: Triple<CliBackendTarget?, FrontendBusiness, String>? = null
-    return dispatchCli(
+    return dispatchCliWithEnvironment(
         arguments = arguments,
         output = output,
+        env = env,
         withMcpDomains = { target, block ->
             val serverName = checkNotNull(arguments.firstOrNull()) {
                 "Dynamic MCP dispatch requires a target server name."
@@ -240,7 +246,8 @@ internal suspend fun dispatchCliWithToolRpc(
                         ) { output(it, false) }
                         writeOperationFailure("connection_failed", reason,
                             "connect", CliOperationOutcome.Failed,
-                            (toolLeaf as? ExplicitAgentOperation)?.agentId ?: (toolLeaf as? AgentCompleteCommand)?.agentId,
+                            (toolLeaf as? ExplicitAgentOperation)?.agentId ?: (toolLeaf as? AgentCompleteCommand)?.agentId
+                                ?: (toolLeaf as? AskAnswerCommand)?.agentId,
                             (toolLeaf as? ExplicitSessionOperation)?.rootAgentId, write = { output(it, false) })
                     }
                 }
@@ -517,24 +524,52 @@ internal suspend fun executeCliToolCommand(
             )
         }
         is AskCreateCommand -> {
-            val agentId = resolveTargetAgentId(command.agent, env)
-            val args = command.arguments.resolve(RequestUserInputArgs.serializer(), readStdin)
-            services.agent.keepAgentAlive(agentId)
-            val created = services.agent.createAskUser(agentId, args)
-            writeStdout(CliToolJson.encodeToString(AskUserEntry.serializer(), created))
+            val sessionId = resolveAcpAskTarget(command.agent.agentId, command.acpSessionId, env)
+            if (sessionId != null) {
+                val payload = command.arguments.resolve(JsonObject.serializer(), readStdin)
+                val args = AcpContractJson.decodeFromJsonElement(AcpAskUserArgs.serializer(), payload)
+                val created = services.acp.createAcpAskUser(sessionId, args, waitForAnswer = command.waitForAnswer)
+                if (command.waitForAnswer) {
+                    val answer = services.acp.awaitAcpAskUserAnswer(sessionId, created.askId)
+                    writeStdout(AcpContractJson.encodeToString(AcpAskUserAnswer.serializer(), answer))
+                } else {
+                    writeStdout(AcpContractJson.encodeToString(AcpAskUserEntry.serializer(), created))
+                }
+            } else {
+                require(!command.waitForAnswer) { "--wait requires an ACP session." }
+                val agentId = resolveTargetAgentId(command.agent, env)
+                val payload = command.arguments.resolve(JsonObject.serializer(), readStdin)
+                val args = CliToolJson.decodeFromJsonElement(RequestUserInputArgs.serializer(), payload)
+                services.agent.keepAgentAlive(agentId)
+                val created = services.agent.createAskUser(agentId, args)
+                writeStdout(CliToolJson.encodeToString(AskUserEntry.serializer(), created))
+            }
         }
         is AskListCommand -> {
-            val agentId = resolveTargetAgentId(command.agent, env)
-            services.agent.keepAgentAlive(agentId)
-            val entries = readAskUsers(services.agent, agentId)
-            writeStdout(CliToolJson.encodeToString(ListSerializer(AskUserEntry.serializer()), entries))
+            val sessionId = resolveAcpAskTarget(command.agent.agentId, command.acpSessionId, env)
+            if (sessionId != null) {
+                val entries = services.acp.readAcpAskUsers(sessionId)
+                writeStdout(AcpContractJson.encodeToString(ListSerializer(AcpAskUserEntry.serializer()), entries))
+            } else {
+                val agentId = resolveTargetAgentId(command.agent, env)
+                services.agent.keepAgentAlive(agentId)
+                val entries = readAskUsers(services.agent, agentId)
+                writeStdout(CliToolJson.encodeToString(ListSerializer(AskUserEntry.serializer()), entries))
+            }
         }
         is AskGetCommand -> {
-            val agentId = resolveTargetAgentId(command.agent, env)
-            services.agent.keepAgentAlive(agentId)
-            val entry = readAskUsers(services.agent, agentId).firstOrNull { it.askId == command.askId }
-                ?: error("Ask entry ${command.askId} not found in Agent $agentId.")
-            writeStdout(CliToolJson.encodeToString(AskUserEntry.serializer(), entry))
+            val sessionId = resolveAcpAskTarget(command.agent.agentId, command.acpSessionId, env)
+            if (sessionId != null) {
+                val entry = services.acp.readAcpAskUsers(sessionId).firstOrNull { it.askId == command.askId.value }
+                    ?: error("Ask entry ${command.askId} not found in ACP session ${sessionId.value}.")
+                writeStdout(AcpContractJson.encodeToString(AcpAskUserEntry.serializer(), entry))
+            } else {
+                val agentId = resolveTargetAgentId(command.agent, env)
+                services.agent.keepAgentAlive(agentId)
+                val entry = readAskUsers(services.agent, agentId).firstOrNull { it.askId == command.askId }
+                    ?: error("Ask entry ${command.askId} not found in Agent $agentId.")
+                writeStdout(CliToolJson.encodeToString(AskUserEntry.serializer(), entry))
+            }
         }
         is ScheduleCreateCommand -> {
             val triggerSpec = command.trigger.toScheduleTriggerSpec()
@@ -764,8 +799,10 @@ private suspend fun executeSessionAgentOperation(
     env: (String) -> String?, readStdin: () -> String, backendUrl: String?,
 ): Int {
     var agentId = (command as? ExplicitAgentOperation)?.agentId ?: (command as? AgentCompleteCommand)?.agentId
+        ?: (command as? AskAnswerCommand)?.agentId
     var rootAgentId = (command as? ExplicitSessionOperation)?.rootAgentId
     var parentAgentId: AgentId? = null
+    var acpSessionId: AcpSessionId? = null
     var phase = "input"
     var mutationStarted = false
     suspend fun activate(id: AgentId) {
@@ -1071,15 +1108,31 @@ private suspend fun executeSessionAgentOperation(
                 }
             }
             is AskAnswerCommand -> {
-                val response = CliToolJson.decodeFromString(RequestUserInputResponse.serializer(), command.response.readText(readStdin))
-                activate(command.agentId)
-                phase = "answer"
-                mutationStarted = true
-                services.agent.submitAskUserAnswer(command.agentId, command.askId, response)
-                buildJsonObject {
-                    put("agent_id", command.agentId.value)
-                    put("ask_id", command.askId.value)
-                    put("accepted", true)
+                val sessionId = resolveAcpAskTarget(command.agentId, command.acpSessionId, env)
+                val input = command.response.readText(readStdin)
+                if (sessionId != null) {
+                    acpSessionId = sessionId
+                    val response = AcpContractJson.decodeFromString(AcpAskUserAnswer.serializer(), input)
+                    phase = "answer"
+                    mutationStarted = true
+                    val answered = services.acp.submitAcpAskUserAnswer(sessionId, command.askId.value, response)
+                    buildJsonObject {
+                        put("acp_session_id", sessionId.value)
+                        put("ask_id", answered.askId)
+                        put("accepted", true)
+                    }
+                } else {
+                    val target = command.agentId ?: throw OperationRejected("target_required", "Specify --agent <id> for a built-in Agent.")
+                    val response = CliToolJson.decodeFromString(RequestUserInputResponse.serializer(), input)
+                    activate(target)
+                    phase = "answer"
+                    mutationStarted = true
+                    services.agent.submitAskUserAnswer(target, command.askId, response)
+                    buildJsonObject {
+                        put("agent_id", target.value)
+                        put("ask_id", command.askId.value)
+                        put("accepted", true)
+                    }
                 }
             }
         }
@@ -1098,7 +1151,7 @@ private suspend fun executeSessionAgentOperation(
                 BusinessErrorCode.ASK_ALREADY_ANSWERED ->
                     return fail("already_answered", "The question has already been answered.", CliOperationOutcome.Rejected)
                 BusinessErrorCode.ASK_NOT_FOUND ->
-                    return fail("ask_not_found", "The question does not exist on the target Agent.", CliOperationOutcome.Rejected)
+                    return fail("ask_not_found", "The question does not exist on the target ${if (acpSessionId != null) "ACP session" else "Agent"}.", CliOperationOutcome.Rejected)
                 BusinessErrorCode.SESSION_NOT_FOUND ->
                     return fail("target_not_found", "The target does not exist.", CliOperationOutcome.Rejected)
                 BusinessErrorCode.AGENT_NOT_FOUND ->

@@ -16,6 +16,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableScheduleEv
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTerminalExitedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContextCompaction
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableReasoning
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTextTool
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingCustomToolCall
@@ -47,6 +48,8 @@ import io.github.stream29.kodex.app.history.contract.item.WorkGroupHistoryItemSt
 import io.github.stream29.kodex.app.history.contract.item.WorkGroupHistoryItemViewModel
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.OpenAiModelId
+import io.github.stream29.kodex.openai.ReasoningItemReasoningSummary
+import io.github.stream29.kodex.openai.ResponseItem
 import io.github.stream29.kodex.utils.coroutines.cancelAndJoin
 import io.github.stream29.kodex.utils.coroutines.supervisorChildScope
 import kotlinx.coroutines.coroutineScope
@@ -259,6 +262,42 @@ val agentHistoryModelsTest by testSuite {
                     state is WorkGroupHistoryItemState.Expanded
                 } as WorkGroupHistoryItemState.Expanded
                 assertNotSame(newestTool, expandedAgain.children[0])
+            } finally {
+                model.close()
+                repository.cancelAndJoin()
+            }
+        }
+    }
+
+    test("work group Reasoning projects readable summary parts without exposing encrypted content") {
+        coroutineScope {
+            val repository = InMemoryKodexSessionRepository(testKodexAgentDependencies())
+            val runtime = repository.open(repository.create()).runtime
+            runtime.modify { storage ->
+                storage.initialize(KodexAgentSettings(model = OpenAiModelId("test-model")))
+                storage.commit(StableReasoning(ResponseItem.Reasoning(
+                    summary = listOf(
+                        ReasoningItemReasoningSummary.SummaryText("First"),
+                        ReasoningItemReasoningSummary.SummaryText(" \n"),
+                        ReasoningItemReasoningSummary.SummaryText("Second"),
+                    ),
+                    encryptedContent = "not readable",
+                )))
+                storage.commit(userMessage("breaker"))
+            }
+            val model = createAgentHistoryViewModel(runtime, supervisorChildScope())
+            try {
+                model.awaitReady(itemCount = 2, hasOlder = false)
+                val group = assertIs<WorkGroupHistoryItemViewModel>(model.historyItems.value[1])
+                group.expand()
+                val expanded = assertIs<WorkGroupHistoryItemState.Expanded>(
+                    awaitState(group.state) { it is WorkGroupHistoryItemState.Expanded },
+                )
+                val reasoning = assertIs<ReasoningHistoryItemViewModel>(expanded.children.single())
+                assertEquals("First\n\nSecond", reasoning.summary)
+                assertFalse(reasoning.expanded.value)
+                reasoning.toggleExpanded()
+                assertTrue(reasoning.expanded.value)
             } finally {
                 model.close()
                 repository.cancelAndJoin()

@@ -3,7 +3,6 @@ package io.github.stream29.kodex.app.acp.view
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.key
-import io.github.stream29.kodex.acp.contract.AcpSessionStateValue
 import io.github.stream29.kodex.app.acp.AcpCatalogState
 import io.github.stream29.kodex.app.acp.AcpCatalogViewModel
 import io.github.stream29.kodex.app.acp.AcpClientDialog
@@ -11,7 +10,6 @@ import io.github.stream29.kodex.app.acp.AcpConfigState
 import io.github.stream29.kodex.app.acp.AcpConfigViewModel
 import io.github.stream29.kodex.app.acp.AcpSessionTabState
 import io.github.stream29.kodex.app.acp.AcpSessionTabViewModel
-import io.github.stream29.kodex.app.acp.AcpTimelineItem
 import io.github.stream29.kodex.app.acp.NewAcpSessionState
 import io.github.stream29.kodex.app.acp.NewAcpSessionViewModel
 
@@ -41,8 +39,8 @@ public actual fun AcpSessionContent(
 ) {
     key(viewModel) {
         val state = viewModel.state.collectAsState().value
-        val question = state.session?.state as? AcpSessionStateValue.AwaitingAnswer
-        render(state, viewModel) { viewModel.submitPrompt(state.draft.revision, question) }
+        val draft = viewModel.composer.state.collectAsState().value
+        render(state, viewModel) { viewModel.composer.submit(draft.revision) }
     }
 }
 
@@ -57,6 +55,3 @@ public actual fun AcpConfigContent(
         render(state, viewModel) { editing?.let { viewModel.save(it.token) } }
     }
 }
-
-public actual fun acpToolGroupLabel(group: AcpTimelineItem.ToolGroup): String =
-    if (group.actions.size == 1) "Take 1 action" else "Take ${group.actions.size} actions"

@@ -53,13 +53,16 @@ internal val CloudAcpSqlSchema = AgentSqlSchemaResult(
             "last_config_json" to "text", "last_usage_json" to "text?", "created_at" to "timestamptz",
             "updated_at" to "timestamptz", "client_config_id" to "text?", "client_launch_json" to "text?",
             "client_external_session_id" to "text?"),
-        relation("acp_session_events", listOf("acp_session_id", "seq"),
-            "acp_session_id" to "integer", "seq" to "integer", "type" to "text",
+        relation("acp_session_commits", listOf("acp_session_id", "commit_index"),
+            "acp_session_id" to "integer", "commit_index" to "integer", "type" to "text",
             "created_at" to "timestamptz", "payload_json" to "text"),
     ),
     functions = listOf("avg", "count", "max", "min", "sum"),
     payloadPaths = emptyMap(),
-    examples = listOf(AgentSqlExample("Recent ACP sessions", "SELECT * FROM acp_sessions ORDER BY updated_at DESC LIMIT 10")),
+    examples = listOf(
+        AgentSqlExample("Recent ACP sessions", "SELECT * FROM acp_sessions ORDER BY updated_at DESC LIMIT 10"),
+        AgentSqlExample("Read ACP history", "SELECT commit_index, type, created_at FROM acp_session_commits WHERE acp_session_id = 1 ORDER BY commit_index LIMIT 20"),
+    ),
     engine = "postgresql",
 )
 

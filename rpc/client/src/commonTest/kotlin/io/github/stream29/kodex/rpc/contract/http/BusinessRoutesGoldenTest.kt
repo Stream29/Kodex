@@ -1,5 +1,7 @@
 package io.github.stream29.kodex.rpc.contract.http
 
+import io.github.stream29.kodex.acp.contract.AcpCommitDirection
+import io.github.stream29.kodex.acp.contract.AcpCommitType
 import io.github.stream29.kodex.acp.contract.AcpSessionId
 import io.github.stream29.kodex.agentschedule.contract.ManagedScheduleEntry
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRecord
@@ -34,17 +36,17 @@ class BusinessRoutesGoldenTest {
     @Test
     fun coversEachNumberedOperationAndOnlyOAuthExtensions() {
         val routes = BusinessRoutes.all
-        assertEquals(135, routes.size)
+        assertEquals(140, routes.size)
         val expectedIds = ((1..68) + (70..79)).map { "G" + it.toString().padStart(2, '0') } +
             ((1..26) + (32..36)).map { "A" + it.toString().padStart(2, '0') } +
-            (1..23).map { "P" + it.toString().padStart(2, '0') } +
+            (1..28).map { "P" + it.toString().padStart(2, '0') } +
             listOf("OA-GET", "OA-SSE", "OA-REL")
         assertEquals(expectedIds.toSet(), routes.map { it.id }.toSet())
         assertEquals(94, routes.mapNotNull { row -> row.legacyMethod?.let { row.family to it } }.toSet().size)
-        assertEquals(135, routes.map { it.family to it.businessMethod }.toSet().size)
-        assertEquals(270, routes.flatMap { listOf(it.positiveTestId, it.negativeTestId) }.toSet().size)
-        assertEquals(135, routes.map { it.method to it.pathTemplate }.toSet().size)
-        assertEquals(24, routes.count { it.response.event != null })
+        assertEquals(140, routes.map { it.family to it.businessMethod }.toSet().size)
+        assertEquals(280, routes.flatMap { listOf(it.positiveTestId, it.negativeTestId) }.toSet().size)
+        assertEquals(140, routes.map { it.method to it.pathTemplate }.toSet().size)
+        assertEquals(25, routes.count { it.response.event != null })
         assertEquals(setOf("A14"), routes.filter { it.response == BusinessHttpResponse.Text }.map { it.id }.toSet())
         assertEquals(setOf("G41", "G71", "G79"), routes.filter { it.response.event != null && it.method == BusinessHttpMethod.POST }.map { it.id }.toSet())
         val await = GlobalBusinessRoutes.awaitEvents
@@ -160,7 +162,7 @@ class BusinessRoutesGoldenTest {
                 route.id in setOf("G72", "G73") -> BusinessPolicy.OperatorOnly
                 route.id in ownSchedule -> BusinessPolicy.CliOwnScheduleTargetScoped
                 route.id in setOf("G75", "G76") -> BusinessPolicy.AuthenticatedOperatorOrCli
-                route.id in setOf("G77", "G78") -> BusinessPolicy.AcpCliOwnSessionScoped
+                route.id in setOf("G77", "G78", "P24", "P26", "P27", "P28") -> BusinessPolicy.AcpCliOwnSessionScoped
                 route.id == "G79" -> BusinessPolicy.CliAllowedEventAwait
                 route.id in ownGlobal || (route.family == BusinessFamily.Agent && route.id !in operatorAgent) ->
                     BusinessPolicy.AgentCliOwnAgentScoped
@@ -209,6 +211,36 @@ class BusinessRoutesGoldenTest {
                 assertEquals(scope, route.agentCliScope)
             }
         }
+    }
+
+    @Test
+    fun acpAsksAndCommitRangesHaveIndependentRoutesAndBoundCredentials() {
+        val routes = AcpBusinessRoutes.all.takeLast(5)
+        assertEquals(listOf("P24", "P25", "P26", "P27", "P28"), routes.map { it.id })
+        assertEquals(listOf(
+            "createAcpAskUser", "submitAcpAskUserAnswer", "awaitAcpAskUserAnswer", "countCommitsIn", "queryCommits",
+        ), routes.map { it.businessMethod })
+        for (route in routes) {
+            assertEquals(BusinessFamily.Acp, route.family)
+            assertTrue(route.relativePath.startsWith("/acp/sessions/{acpSessionId}/"))
+            assertEquals(
+                if (route == AcpBusinessRoutes.submitAcpAskUserAnswer) BusinessAuthorization.Forbidden
+                else BusinessAuthorization.CheckBoundAcpSession,
+                route.authorizationFor(BusinessCaller.AcpCli),
+            )
+        }
+        val await = AcpBusinessRoutes.awaitAcpAskUserAnswer
+        assertEquals(BusinessRecovery.FiniteStream, await.recovery)
+        assertEquals(BusinessParameters.AcpAsk(AcpSessionId(4), 0),
+            await.url.decode(mapOf("acpSessionId" to listOf("4"), "askId" to listOf("0")), emptyMap()))
+        assertFailsWith<SerializationException> {
+            await.url.decode(mapOf("acpSessionId" to listOf("4"), "askId" to listOf("-1")), emptyMap())
+        }
+        val query = assertNotNull(AcpBusinessRoutes.queryCommits.requestSerializer)
+        assertEquals(
+            BusinessRequests.QueryAcpCommits(0, 12, setOf(AcpCommitType.Reasoning), AcpCommitDirection.Desc, 2),
+            BusinessJson.decode(query, """{"fromInclusive":0,"toInclusive":12,"types":["reasoning"],"direction":"Desc","limit":2}"""),
+        )
     }
 
     @Test

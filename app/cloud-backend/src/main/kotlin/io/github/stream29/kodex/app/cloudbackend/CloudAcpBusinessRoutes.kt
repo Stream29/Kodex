@@ -1,5 +1,7 @@
 package io.github.stream29.kodex.app.cloudbackend
 
+import io.github.stream29.kodex.acp.backend.AcpAskAlreadyAnswered
+import io.github.stream29.kodex.acp.backend.AcpAskNotFound
 import io.github.stream29.kodex.acp.backend.AcpEnvironmentBridgeProvider
 import io.github.stream29.kodex.acp.backend.AcpSessionService
 import io.github.stream29.kodex.acp.backend.AcpSqlQueryService
@@ -8,6 +10,7 @@ import io.github.stream29.kodex.acp.contract.AcpSessionStateValue
 import io.github.stream29.kodex.backend.http.BusinessErrorCode.*
 import io.github.stream29.kodex.rpc.contract.http.AcpBusinessRoutes as P
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.flow.flow
 
 internal fun CloudBusinessRoutes.registerAcpDomains(
     sessions: AcpSessionService,
@@ -59,6 +62,27 @@ internal fun CloudBusinessRoutes.registerAcpDomains(
         if (input.limit !in 1..1000) rejectBusiness(INVALID_REQUEST)
         sessions.readEvents(p.acpSessionId, input.afterSeq, input.beforeSeq, input.limit, input.view)
     }
+    unary(P.countCommitsIn) { p, input ->
+        requireCommitRange(input.fromInclusive, input.toInclusive)
+        acpCommand { sessions.countCommitsIn(p.acpSessionId, input.fromInclusive, input.toInclusive, input.types) }
+    }
+    unary(P.queryCommits) { p, input ->
+        requireCommitRange(input.fromInclusive, input.toInclusive)
+        if (input.limit !in 1..1000) rejectBusiness(INVALID_REQUEST)
+        acpCommand {
+            sessions.queryCommits(p.acpSessionId, input.fromInclusive, input.toInclusive, input.types, input.direction, input.limit)
+        }
+    }
+    unary(P.createAcpAskUser) { p, input ->
+        acpCommand { sessions.createAcpAskUser(p.acpSessionId, input.arguments, input.waitForAnswer) }
+    }
+    unary(P.submitAcpAskUserAnswer) { p, input ->
+        acpCommand { sessions.submitAcpAskUserAnswer(p.acpSessionId, p.askId, input.answers) }
+    }
+    stream(P.awaitAcpAskUserAnswer) { p, _ ->
+        sessions.requireSummary(p.acpSessionId)
+        flow { emit(acpCommand { sessions.awaitAcpAskUserAnswer(p.acpSessionId, p.askId) }) }
+    }
     stream(P.streamSession) { p, _ ->
         sessions.requireSummary(p.acpSessionId)
         sessions.streamSession(p.acpSessionId, p.afterSeq)
@@ -97,10 +121,18 @@ internal fun CloudBusinessRoutes.registerAcpDomains(
 private suspend fun AcpSessionService.requireSummary(id: AcpSessionId) =
     getSessionSummary(id) ?: rejectBusiness(SESSION_NOT_FOUND)
 
+private fun requireCommitRange(fromInclusive: Int, toInclusive: Int) {
+    if (fromInclusive < 0 || toInclusive < fromInclusive) rejectBusiness(INVALID_REQUEST)
+}
+
 private inline fun <T> acpCommand(block: () -> T): T = try {
     block()
 } catch (cancelled: CancellationException) {
     throw cancelled
+} catch (_: AcpAskNotFound) {
+    rejectBusiness(ASK_NOT_FOUND)
+} catch (_: AcpAskAlreadyAnswered) {
+    rejectBusiness(ASK_ALREADY_ANSWERED)
 } catch (_: NoSuchElementException) {
     rejectBusiness(SESSION_NOT_FOUND)
 } catch (_: IllegalArgumentException) {

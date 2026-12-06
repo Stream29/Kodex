@@ -3,6 +3,11 @@
 package io.github.stream29.kodex.rpc.models
 
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.acp.contract.AcpAskUserArgs
+import io.github.stream29.kodex.acp.contract.AcpAskUserEntry
+import io.github.stream29.kodex.acp.contract.AcpAskUserQuestion
+import io.github.stream29.kodex.acp.contract.AcpAskUserSource
+import io.github.stream29.kodex.acp.contract.AcpSessionId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
@@ -103,6 +108,20 @@ val notificationModelsTest by testSuite {
             assertEquals(JsonPrimitive(tag), payload.getValue("outcome").jsonObject["type"])
             assertEquals(notification, Json.decodeFromString<Notification>(payload.toString()))
         }
+    }
+
+    test("ACP ask creation uses the existing hook without requiring a running turn") {
+        val ask = AcpAskUserEntry(
+            2, AcpAskUserArgs(listOf(AcpAskUserQuestion("target", "Target", "Which target?"))),
+            source = AcpAskUserSource.AcpNative, createdAt = askEntry.createdAt,
+        )
+        val notification = Notification.AcpAskUserCreated(AcpSessionId(5), ask)
+        val payload = Json.encodeToJsonElement<Notification>(notification).jsonObject
+        assertEquals(NotificationHookType.AskUserCreated, notification.hookType)
+        assertEquals(setOf("type", "acp_session_id", "entry"), payload.keys)
+        assertEquals(JsonPrimitive("acp_ask_user_created"), payload["type"])
+        assertEquals(JsonPrimitive(5), payload["acp_session_id"])
+        assertEquals(notification, Json.decodeFromString<Notification>(payload.toString()))
     }
 
     test("unknown kinds retired branches and missing or null required fields are rejected") {

@@ -4,6 +4,14 @@ package io.github.stream29.kodex.acp.backend
 
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.acp.contract.AcpActiveToolCall
+import io.github.stream29.kodex.acp.contract.AcpAskUserAnswer
+import io.github.stream29.kodex.acp.contract.AcpAskUserArgs
+import io.github.stream29.kodex.acp.contract.AcpAskUserEntry
+import io.github.stream29.kodex.acp.contract.AcpAskUserSource
+import io.github.stream29.kodex.acp.contract.AcpCommitDirection
+import io.github.stream29.kodex.acp.contract.AcpCommitPage
+import io.github.stream29.kodex.acp.contract.AcpCommitRecord
+import io.github.stream29.kodex.acp.contract.AcpCommitType
 import io.github.stream29.kodex.acp.contract.AcpClientConfig
 import io.github.stream29.kodex.acp.contract.AcpConfigOption
 import io.github.stream29.kodex.acp.contract.AcpContextUsage
@@ -12,7 +20,6 @@ import io.github.stream29.kodex.acp.contract.AcpDetachReason
 import io.github.stream29.kodex.acp.contract.AcpEnvironmentCommandRouter
 import io.github.stream29.kodex.acp.contract.AcpEnvironmentSummary
 import io.github.stream29.kodex.acp.contract.AcpEventPage
-import io.github.stream29.kodex.acp.contract.AcpEventType
 import io.github.stream29.kodex.acp.contract.AcpPromptPart
 import io.github.stream29.kodex.acp.contract.AcpProvider
 import io.github.stream29.kodex.acp.contract.AcpReadView
@@ -64,6 +71,7 @@ import java.util.UUID
 import java.util.Base64
 import java.util.concurrent.ConcurrentHashMap
 import java.nio.ByteBuffer
+import kotlin.time.Clock
 
 private val AcpServiceLogger = KotlinLogging.logger {}
 private const val TurnLeaseTtlMs = 15_000L
@@ -95,11 +103,11 @@ public data class AcpEnvironmentDescriptor(
 
 /**
  * Core parallel ACP Session orchestrator implementing all closed mathematical invariants:
- * - Kodex-originated only (PG `acp_sessions` + `acp_session_events` is sole durable truth)
+ * - Kodex-originated only (PG `acp_sessions` + `acp_session_commits` is sole durable truth)
  * - PG-first writes before Redis `:state` + `:pub`
  * - 5-state admissibility machine with `!online => Detached`
  * - Detach preserves `:queue`; explicit stop/delete clears it
- * - `AwaitingAnswer` pauses `:queue`, direct answers bypass `:queue`, PG-tail restores `AwaitingAnswer`
+ * - A durable pending ask pauses ordinary queued prompts; structured answers can resume independently
  * - Level-triggered `:waiters` wakeup callback + Notification Hook callback
  * - One bridge per attached session, closed by the local idle TTL reaper
  */
@@ -114,6 +122,7 @@ public class AcpSessionService(
     injectKodexSystemPrompt: Boolean = true,
     private val onStopEvent: suspend (AcpStopEvent, Set<Int>) -> Unit = { _, _ -> },
     private val onDeleteSession: suspend (AcpSessionId) -> Unit = {},
+    private val onAskCreated: suspend (AcpSessionId, AcpAskUserEntry, String?) -> Unit = { _, _, _ -> },
 ) : AcpEnvironmentCommandRouter, AutoCloseable {
     private val scope = CoroutineScope(scope.coroutineContext + SupervisorJob(scope.coroutineContext[Job]))
     private val systemPromptAppend = if (injectKodexSystemPrompt) renderAcpSystemPromptAppend() else null
@@ -137,6 +146,7 @@ public class AcpSessionService(
     private val recovering = ConcurrentHashMap.newKeySet<AcpSessionId>()
     private val prewarming = ConcurrentHashMap.newKeySet<AcpSessionId>()
     private val lastAutoResumeSeq = ConcurrentHashMap<AcpSessionId, Int>()
+    private val askWaiters = ConcurrentHashMap<AcpSessionId, MutableMap<Int, MutableSet<CompletableDeferred<AcpAskUserAnswer>>>>()
 
     // Per-turn streaming accumulator (kept in memory during Running, flushed PG-first on block/turn end)
     private class ActiveTurnBuffer(
@@ -147,6 +157,7 @@ public class AcpSessionService(
         var activeTextKey: String? = null,
         var activeThoughtKey: String? = null,
         val toolCalls: LinkedHashMap<String, JsonObject> = linkedMapOf(),
+        val normalizedAskCalls: MutableSet<String> = mutableSetOf(),
         var latestUsage: AcpContextUsage? = null,
         var lastAssistantText: String? = null,
     )
@@ -266,30 +277,23 @@ public class AcpSessionService(
                 ?: environments.values.singleOrNull { it.displayName == name }?.environmentId
                 ?: return emptyList()
         }
-        val rows = store.listSessionCatalog(envId, includeArchived)
+        val rows = store.listSessionsWithLatestSeq(envId, includeArchived)
         if (rows.isEmpty()) return emptyList()
 
         val hot = hotState.readCatalogHotStates(rows.map { it.session.sessionId })
-        val awaitingAnswers = buildMap {
-            rows.asSequence().filter { (session, latestSeq) ->
-                val raw = hot.getValue(session.sessionId).snapshot?.state
-                latestSeq >= 0 && session.isOnline(environments[session.environmentId]) &&
-                    (raw == null || raw is AcpSessionStateValue.Detached)
-            }.chunked(AcpCatalogTailBatchSize).forEach { batch ->
-                putAll(store.deriveCatalogAwaitingAnswers(batch.associate { it.session.sessionId to it.latestSeq }))
+        val pendingAsks = buildMap {
+            rows.asSequence().filter { it.latestSeq >= 0 }.chunked(AcpCatalogTailBatchSize).forEach { batch ->
+                putAll(store.deriveTailAwaitingAnswerBatch(batch.associate { it.session.sessionId to it.latestSeq }))
             }
         }
         return rows.map { (session, latestSeq) ->
             val env = environments[session.environmentId]
             val online = session.isOnline(env)
             val view = hot.getValue(session.sessionId)
-            val questions = awaitingAnswers[session.sessionId]
-            val state = when {
-                !online -> AcpSessionStateValue.Detached(AcpDetachReason.Disconnected)
-                questions != null -> AcpSessionStateValue.AwaitingAnswer(questions)
-                else -> view.snapshot?.state ?: AcpSessionStateValue.Detached()
-            }
-            sessionSummary(session, env, online, state, latestSeq, view.queueSize)
+            val raw = view.snapshot?.state ?: AcpSessionStateValue.Detached()
+            sessionSummary(
+                session, env, online, raw, latestSeq, view.queueSize, pendingAsks[session.sessionId], view.pendingInputs,
+            )
         }
     }
 
@@ -305,6 +309,140 @@ public class AcpSessionService(
         limit: Int = 100,
         view: AcpReadView = AcpReadView.Full,
     ): AcpEventPage = store.readEvents(sessionId, afterSeq, beforeSeq, limit, view)
+
+    public suspend fun countCommitsIn(
+        sessionId: AcpSessionId, fromInclusive: Int, toInclusive: Int, types: Set<AcpCommitType>,
+    ): Int {
+        requireStoredSession(sessionId)
+        return store.countCommitsIn(sessionId, fromInclusive, toInclusive, types)
+    }
+
+    public suspend fun queryCommits(
+        sessionId: AcpSessionId, fromInclusive: Int, toInclusive: Int, types: Set<AcpCommitType>,
+        direction: AcpCommitDirection, limit: Int,
+    ): AcpCommitPage {
+        requireStoredSession(sessionId)
+        return store.queryCommits(sessionId, fromInclusive, toInclusive, types, direction, limit)
+    }
+
+    public suspend fun createAcpAskUser(
+        sessionId: AcpSessionId, args: AcpAskUserArgs, waitForAnswer: Boolean = false,
+    ): AcpAskUserEntry {
+        args.validate()
+        val (entry, turnId) = sessionMutex(sessionId).withLock {
+            requireStoredSession(sessionId)
+            val snap = hotState.getSnapshot(sessionId)
+            val entry = createAskLocked(sessionId, args, AcpAskUserSource.KodexAsk, waitForAnswer, snap)
+            entry to (snap?.state as? AcpSessionStateValue.Running)?.turnId
+        }
+        publishAskCreated(sessionId, entry, turnId)
+        return entry
+    }
+
+    public suspend fun submitAcpAskUserAnswer(
+        sessionId: AcpSessionId, askId: Int, answers: AcpAskUserAnswer,
+    ): AcpAskUserEntry {
+        val answered = sessionMutex(sessionId).withLock {
+            requireStoredSession(sessionId)
+            val ledger = store.readAskLedger(sessionId, resolveContinuations = true)
+            val entry = ledger.requireEntry(askId)
+            if (entry.answer != null) throw AcpAskAlreadyAnswered(askId)
+            answers.validateFor(entry.arguments)
+            val updated = entry.copy(answer = answers)
+            val waiters = askWaiters[sessionId]?.get(askId).orEmpty()
+            val resumesViaPrompt = entry.source == AcpAskUserSource.AcpNative ||
+                (askId !in ledger.waitForAnswer && waiters.none { it.isActive })
+            val newLedger = ledger.copy(
+                entries = ledger.entries.map { if (it.askId == askId) updated else it },
+                waitForAnswer = ledger.waitForAnswer - askId,
+                continuations = if (resumesViaPrompt) ledger.continuations + askId else ledger.continuations,
+            )
+            val snap = hotState.getSnapshot(sessionId)
+            val record = appendAskSnapshot(sessionId, newLedger)
+            scope.launch { resumeAfterAnswer(sessionId) }
+            waiters.forEach { it.complete(answers) }
+            publishAskStateLocked(sessionId, snap, newLedger, record.commitIndex)
+            updated
+        }
+        return answered
+    }
+
+    public suspend fun awaitAcpAskUserAnswer(sessionId: AcpSessionId, askId: Int): AcpAskUserAnswer {
+        val waiter = sessionMutex(sessionId).withLock {
+            requireStoredSession(sessionId)
+            val entry = store.readAskLedger(sessionId).requireEntry(askId)
+            entry.answer?.let { return it }
+            val waiter = CompletableDeferred<AcpAskUserAnswer>(scope.coroutineContext[Job])
+            askWaiters.getOrPut(sessionId) { mutableMapOf() }.getOrPut(askId) { mutableSetOf() }.add(waiter)
+            waiter
+        }
+        try {
+            return waiter.await()
+        } finally {
+            waiter.cancel()
+            withContext(NonCancellable) {
+                sessionMutex(sessionId).withLock {
+                    val sessionWaiters = askWaiters[sessionId] ?: return@withLock
+                    sessionWaiters[askId]?.let {
+                        it.remove(waiter)
+                        if (it.isEmpty()) sessionWaiters.remove(askId)
+                    }
+                    if (sessionWaiters.isEmpty()) askWaiters.remove(sessionId)
+                }
+            }
+        }
+    }
+
+    private fun AcpAskLedger.requireEntry(askId: Int): AcpAskUserEntry =
+        entries.firstOrNull { it.askId == askId } ?: throw AcpAskNotFound(askId)
+
+    private suspend fun requireStoredSession(sessionId: AcpSessionId): StoredAcpSession =
+        store.getSession(sessionId) ?: throw NoSuchElementException("ACP session ${sessionId.value} not found.")
+
+    private suspend fun createAskLocked(
+        sid: AcpSessionId, args: AcpAskUserArgs, source: AcpAskUserSource,
+        waitForAnswer: Boolean, snap: AcpHotSnapshot?,
+    ): AcpAskUserEntry {
+        val ledger = store.readAskLedger(sid, resolveContinuations = true)
+        val entry = AcpAskUserEntry(
+            askId = (ledger.entries.lastOrNull()?.askId ?: 0) + 1,
+            arguments = args,
+            source = source,
+            createdAt = Clock.System.now(),
+        )
+        val updated = ledger.copy(
+            entries = ledger.entries + entry,
+            waitForAnswer = if (waitForAnswer) ledger.waitForAnswer + entry.askId else ledger.waitForAnswer,
+        )
+        val record = appendAskSnapshot(sid, updated)
+        publishAskStateLocked(sid, snap, updated, record.commitIndex)
+        return entry
+    }
+
+    private suspend fun appendAskSnapshot(sid: AcpSessionId, ledger: AcpAskLedger): AcpCommitRecord =
+        appendRecord(sid, AcpCommitType.AskUserSnapshot, AcpContractJson.encodeToString(AcpAskLedger.serializer(), ledger))
+
+    private suspend fun publishAskStateLocked(sid: AcpSessionId, snap: AcpHotSnapshot?, ledger: AcpAskLedger, seq: Int) {
+        val snapshot = snap ?: AcpHotSnapshot()
+        val state = when (val current = snapshot.state) {
+            AcpSessionStateValue.Idle, is AcpSessionStateValue.AwaitingAnswer -> awaitingOrIdle(ledger.pending)
+            else -> current
+        }
+        commitState(sid, snapshot.copy(state = state, latestSeq = seq))
+    }
+
+    private fun awaitingOrIdle(entry: AcpAskUserEntry?): AcpSessionStateValue =
+        entry?.let { AcpSessionStateValue.AwaitingAnswer(it.legacyQuestions()) } ?: AcpSessionStateValue.Idle
+
+    private suspend fun publishAskCreated(sid: AcpSessionId, entry: AcpAskUserEntry, turnId: String?) {
+        try {
+            onAskCreated(sid, entry, turnId)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            AcpServiceLogger.warn(failure) { "Could not notify about ACP ask ${entry.askId} in session ${sid.value}." }
+        }
+    }
 
     public suspend fun renameSession(sessionId: AcpSessionId, title: String): AcpSessionSummary = sessionMutex(sessionId).withLock {
         require(title.isNotBlank()) { "Title must not be blank." }
@@ -338,6 +476,9 @@ public class AcpSessionService(
         }
         store.deleteSession(sessionId).also {
             if (it) {
+                askWaiters.remove(sessionId)?.values?.flatten()?.forEach { waiter ->
+                    waiter.completeExceptionally(NoSuchElementException("ACP session ${sessionId.value} was deleted."))
+                }
                 lastAutoResumeSeq.remove(sessionId)
                 catalogChanged()
             }
@@ -447,43 +588,26 @@ public class AcpSessionService(
         require(parts.isNotEmpty()) { "Prompt must not be empty." }
         val stored = store.getSession(sessionId)
             ?: throw NoSuchElementException("ACP session ${sessionId.value} not found.")
-        val env = envProvider.resolveEnvironmentById(stored.environmentId)
-        if (!stored.isOnline(env)) {
-            throw IllegalStateException("Target environment for ACP session ${sessionId.value} is offline.")
-        }
-
         val messageId = UUID.randomUUID().toString()
 
         suspend fun submitLocked(): AcpSubmitResult? {
-            check(store.getSession(sessionId) != null) { "ACP session was deleted." }
+            requireStoredSession(sessionId)
             val state = resolveEffectiveState(sessionId)
-            return when (state) {
-                is AcpSessionStateValue.Running -> {
-                    hotState.enqueuePrompt(
-                        sessionId,
-                        QueuedAcpPrompt(messageId, parts, System.currentTimeMillis()),
-                    )
-                    catalogChanged()
-                    AcpSubmitResult(sessionId, messageId, queued = true, state = state)
-                }
-                AcpSessionStateValue.Attaching -> {
-                    if (store.deriveTailAwaitingAnswer(sessionId) != null) {
-                        // Direct answers must bypass `:queue` once attachment finishes.
-                        null
-                    } else {
-                        hotState.enqueuePrompt(
-                            sessionId,
-                            QueuedAcpPrompt(messageId, parts, System.currentTimeMillis()),
-                        )
-                        catalogChanged()
-                        AcpSubmitResult(sessionId, messageId, queued = true, state = state)
-                    }
-                }
-                is AcpSessionStateValue.Idle, is AcpSessionStateValue.AwaitingAnswer, is AcpSessionStateValue.Detached -> {
-                    if (attachedGateway(stored) == null || state is AcpSessionStateValue.Detached) null
-                    else AcpSubmitResult(sessionId, messageId, queued = false, state = startTurnLocked(stored, parts))
-                }
+            val asks = store.readAskLedger(sessionId, resolveContinuations = true)
+            if (state is AcpSessionStateValue.Running || state == AcpSessionStateValue.Attaching ||
+                asks.pending != null || asks.continuations.isNotEmpty()
+            ) {
+                val snapshot = hotState.getSnapshot(sessionId)
+                hotState.enqueuePrompt(sessionId, QueuedAcpPrompt(messageId, parts, System.currentTimeMillis()))
+                if (snapshot == null) commitState(sessionId, AcpHotSnapshot(state, store.latestSeq(sessionId)))
+                else catalogChanged()
+                return AcpSubmitResult(sessionId, messageId, queued = true, state = state)
             }
+            check(stored.isOnline(envProvider.resolveEnvironmentById(stored.environmentId))) {
+                "Target environment for ACP session ${sessionId.value} is offline."
+            }
+            if (attachedGateway(stored) == null || state is AcpSessionStateValue.Detached) return null
+            return AcpSubmitResult(sessionId, messageId, queued = false, state = startTurnLocked(stored, parts))
         }
 
         sessionMutex(sessionId).withLock { submitLocked()?.let { return it } }
@@ -527,10 +651,10 @@ public class AcpSessionService(
                 put("message", reason)
             }.toString())
             if (record != null) {
-                recordBroadcast.tryEmit(sessionId to record)
+                recordBroadcast.tryEmit(sessionId to record.toEventRecord())
                 failureEvent = AcpStopEvent.TurnFailed(sessionId, prompt.messageId, reason)
                 val snap = hotState.getSnapshot(sessionId)
-                if (snap == null) catalogChanged() else commitState(sessionId, snap.copy(latestSeq = record.seq))
+                if (snap == null) catalogChanged() else commitState(sessionId, snap.copy(latestSeq = record.commitIndex))
             }
             return true
         }
@@ -677,15 +801,19 @@ public class AcpSessionService(
                 val stored = store.getSession(sessionId) ?: return@collect
                 val env = envProvider.resolveEnvironmentById(stored.environmentId)
                 val online = stored.isOnline(env)
+                val pendingInputs = hotState.pendingInputs(sessionId)
+                val pendingAsk = store.deriveTailAwaitingAnswer(sessionId)
                 send(
                     AcpSessionStreamEvent.StateChanged(
-                        state = projectState(sessionId, signal.state, online),
+                        state = projectState(signal.state, online, pendingAsk),
                         online = online,
                         latestSeq = signal.latestSeq,
-                        pendingInputCount = signal.pendingInputCount,
+                        pendingInputCount = pendingInputs.size,
                         configOptions = filterVisibleConfigOptions(stored.lastConfig, isAgyCommand(stored.clientCommand)),
                         usage = stored.lastUsage,
                         title = stored.title,
+                        pendingAsk = pendingAsk,
+                        pendingInputs = pendingInputs,
                     ),
                 )
             }
@@ -819,10 +947,9 @@ public class AcpSessionService(
                 if (resumed.configOptions.isNotEmpty()) {
                     store.updateSessionSnapshots(sid, lastConfig = resumed.configOptions)
                 }
-                val targetState = store.deriveTailAwaitingAnswer(sid)?.let { AcpSessionStateValue.AwaitingAnswer(it) }
-                    ?: AcpSessionStateValue.Idle
+                val targetState = awaitingOrIdle(store.deriveTailAwaitingAnswer(sid))
                 commitState(sid, snap.copy(state = targetState, latestSeq = store.latestSeq(sid)))
-                if (drainQueue && targetState == AcpSessionStateValue.Idle) {
+                if (drainQueue) {
                     drainQueuedLocked(stored)
                 }
                 if (resolveEffectiveState(sid) !is AcpSessionStateValue.Running) {
@@ -858,6 +985,7 @@ public class AcpSessionService(
         parts: List<AcpPromptPart>,
         queued: Boolean = false,
         autoContinuation: Boolean = false,
+        answerAskId: Int? = null,
     ): AcpSessionStateValue.Running {
         val sid = stored.sessionId
         val gw = attachedGateway(stored) ?: error("ACP session is not attached.")
@@ -867,12 +995,14 @@ public class AcpSessionService(
         try {
             idleReapJobs.remove(sid)?.cancel()
             val userPayload = buildJsonObject {
-                put("parts", AcpContractJson.encodeToJsonElement(ListSerializer(AcpPromptPart.serializer()), parts))
+                val displayParts = if (answerAskId == null) parts else listOf(AcpPromptPart.Text("[Answer to ask #$answerAskId]"))
+                put("parts", AcpContractJson.encodeToJsonElement(ListSerializer(AcpPromptPart.serializer()), displayParts))
+                if (answerAskId != null) put(AnswerAskIdField, answerAskId)
             }.toString()
-            val userRec = appendRecord(sid, AcpEventType.UserMessage, userPayload)
-            if (autoContinuation) lastAutoResumeSeq[sid] = userRec.seq
+            val userRec = appendRecord(sid, AcpCommitType.UserMessage, userPayload)
+            if (autoContinuation) lastAutoResumeSeq[sid] = userRec.commitIndex
             if (queued) hotState.popNextPrompt(sid) // The input is now durable in the turn log.
-            commitState(sid, AcpHotSnapshot(runningState, userRec.seq, stored.environmentId, gw.generation, gw.bridgeId))
+            commitState(sid, AcpHotSnapshot(runningState, userRec.commitIndex, stored.environmentId, gw.generation, gw.bridgeId))
             val buffer = ActiveTurnBuffer(turnId, autoContinuation)
             activeBuffers[sid] = buffer
             // Even shutdown between registration and dispatch must run the lease cleanup.
@@ -912,20 +1042,18 @@ public class AcpSessionService(
             sessionMutex(sid).withLock {
                 val snap = runningSnapshot(sid, turnId) ?: return@withLock
                 flushText(sid, buffer)
-                val terminal = appendRecord(sid, AcpEventType.TurnFinished, result.rawResultJson)
+                val terminal = appendRecord(sid, AcpCommitType.TurnFinished, result.rawResultJson)
                 val usage = buffer.latestUsage ?: result.usage
                 if (usage != null) store.updateSessionSnapshots(sid, lastUsage = usage)
-                val questions = if (result.stopReason == "cancelled") null else buffer.toolCalls.values
-                    .filter { it.stringField("name") == "ask_question" && it.stringField("status") == "pending" }
-                    .flatMap { it.askQuestions().orEmpty() }.takeIf { it.isNotEmpty() }
-                val next = questions?.let { AcpSessionStateValue.AwaitingAnswer(it) } ?: AcpSessionStateValue.Idle
+                val pending = store.deriveTailAwaitingAnswer(sid)
+                val next = awaitingOrIdle(pending)
                 val event = when {
-                    questions != null -> AcpStopEvent.AwaitingAnswer(sid, turnId, questions)
                     result.stopReason == "cancelled" -> AcpStopEvent.TurnCancelled(sid, turnId)
+                    pending != null -> AcpStopEvent.AwaitingAnswer(sid, turnId, pending.legacyQuestions())
                     else -> AcpStopEvent.TurnCompleted(sid, turnId, result.stopReason, buffer.lastAssistantText, usage)
                 }
                 hotState.releaseTurnLease(sid, turnId)
-                commitState(sid, snap.copy(state = next, latestSeq = terminal.seq))
+                commitState(sid, snap.copy(state = next, latestSeq = terminal.commitIndex))
                 stopped = StoppedTurn(event, hotState.drainWaiters(sid))
                 scheduleIdleReap(sid)
             }
@@ -959,7 +1087,7 @@ public class AcpSessionService(
                 if (scope.isActive) stopped?.let { publishStop(it) }
             }
         }
-        if (stopped?.event is AcpStopEvent.TurnCompleted || stopped?.event is AcpStopEvent.TurnCancelled) {
+        if (stopped?.event?.let { it !is AcpStopEvent.TurnFailed } == true) {
             sessionMutex(sid).withLock { drainQueuedLocked(stored) }
         }
     }
@@ -968,44 +1096,58 @@ public class AcpSessionService(
         val gw = gateways[sid] ?: return
         if (gw.bridgeId != bridgeId || gw.externalSessionId != update.externalSessionId) return
         if (activeBuffers[sid] == null) return
-        sessionMutex(sid).withLock {
+        val ask = sessionMutex(sid).withLock {
             val buffer = activeBuffers[sid] ?: return
             val snap = runningSnapshot(sid, buffer.turnId)?.takeIf { it.bridgeId == bridgeId } ?: return
-            applyBridgeUpdate(sid, buffer, snap, update)
+            applyBridgeUpdate(sid, buffer, snap, update)?.let { it to buffer.turnId }
         }
+        ask?.let { (entry, turnId) -> publishAskCreated(sid, entry, turnId) }
     }
 
     private suspend fun applyBridgeUpdate(
         sid: AcpSessionId, buffer: ActiveTurnBuffer, snap: AcpHotSnapshot, update: AcpV1SessionUpdate,
-    ) {
+    ): AcpAskUserEntry? {
         val obj = update.updateObject
         val running = snap.state as AcpSessionStateValue.Running
         var activeTools = running.activeToolCalls
         var metadataChanged = false
+        var appended = false
+        var createdAsk: AcpAskUserEntry? = null
         when (update.updateType) {
             "agent_thought_chunk", "agent_message_chunk" -> {
-                val text = (obj["content"] as? JsonObject)?.stringField("text")?.takeIf { it.isNotEmpty() } ?: return
+                val text = (obj["content"] as? JsonObject)?.stringField("text")?.takeIf { it.isNotEmpty() } ?: return null
                 val thought = update.updateType == "agent_thought_chunk"
                 if (thought) {
-                    if (buffer.activeTextKey != null) flushText(sid, buffer)
+                    if (buffer.activeTextKey != null) appended = flushText(sid, buffer)
                     buffer.thoughtBuf.append(text)
                     val key = buffer.activeThoughtKey ?: newTextKey().also { buffer.activeThoughtKey = it }
                     hotState.appendActiveText(key, text)
                 } else {
-                    if (buffer.activeThoughtKey != null) flushText(sid, buffer)
+                    if (buffer.activeThoughtKey != null) appended = flushText(sid, buffer)
                     buffer.messageBuf.append(text)
                     val key = buffer.activeTextKey ?: newTextKey().also { buffer.activeTextKey = it }
                     hotState.appendActiveText(key, text)
                 }
             }
             "tool_call", "tool_call_update" -> {
-                val callId = obj.stringField("toolCallId") ?: return
-                flushText(sid, buffer)
+                val callId = obj.stringField("toolCallId") ?: return null
+                appended = flushText(sid, buffer)
                 val merged = JsonObject(buffer.toolCalls[callId].orEmpty() + obj)
                 buffer.toolCalls[callId] = merged
                 val name = merged.stringField("name")
                 val status = merged.stringField("status")
+                if (name == "ask_question" && status == "pending" && callId !in buffer.normalizedAskCalls) {
+                    val args = merged.nativeAskArgs()
+                    if (args != null) {
+                        createdAsk = createAskLocked(sid, args, AcpAskUserSource.AcpNative, waitForAnswer = false, snap = snap)
+                        buffer.normalizedAskCalls.add(callId)
+                        appended = true
+                    }
+                }
                 activeTools = buffer.toolCalls.mapNotNull { (id, tool) ->
+                    if (id in buffer.normalizedAskCalls ||
+                        (tool.stringField("name") == "ask_question" && tool.stringField("status") == "pending")
+                    ) return@mapNotNull null
                     val toolStatus = tool.stringField("status")?.takeIf { it in ActiveToolStatuses } ?: return@mapNotNull null
                     AcpActiveToolCall(
                         id, tool.stringField("title") ?: tool.stringField("name") ?: id, toolStatus, tool.stringField("kind"),
@@ -1013,12 +1155,13 @@ public class AcpSessionService(
                             ?.take(512),
                     )
                 }
-                if (status == "completed" || status == "failed" || (name == "ask_question" && status == "pending")) {
-                    appendRecord(sid, AcpEventType.ToolCall, merged.toString())
+                if (callId !in buffer.normalizedAskCalls && (status == "completed" || status == "failed")) {
+                    appendRecord(sid, AcpCommitType.ToolCall, merged.toString())
+                    appended = true
                 }
             }
             "usage_update" -> {
-                val used = (obj["used"] as? JsonPrimitive)?.longOrNull ?: return
+                val used = (obj["used"] as? JsonPrimitive)?.longOrNull ?: return null
                 val size = (obj["size"] as? JsonPrimitive)?.longOrNull ?: 0L
                 buffer.latestUsage = AcpContextUsage(used = used, size = size)
             }
@@ -1033,16 +1176,17 @@ public class AcpSessionService(
                 }
             }
             "session_info_update" -> {
-                val title = obj.stringField("title")?.takeIf { it.isNotBlank() } ?: return
+                val title = obj.stringField("title")?.takeIf { it.isNotBlank() } ?: return null
                 if (title != store.getSession(sid)?.title) {
                     metadataChanged = store.updateSessionSnapshots(sid, title = title) != null
                 }
             }
             "plan" -> {
                 flushText(sid, buffer)
-                appendRecord(sid, AcpEventType.Plan, obj.toString())
+                appendRecord(sid, AcpCommitType.Plan, obj.toString())
+                appended = true
             }
-            else -> return
+            else -> return null
         }
         val updated = running.copy(
             phase = if (running.phase == AcpRunningPhase.Cancelling) running.phase else AcpRunningPhase.Streaming,
@@ -1050,25 +1194,29 @@ public class AcpSessionService(
             activeThoughtKey = buffer.activeThoughtKey,
             activeToolCalls = activeTools,
         )
-        if (metadataChanged || running != updated) {
-            commitState(sid, snap.copy(state = updated, latestSeq = store.latestSeq(sid)))
+        if (metadataChanged || running != updated || appended) {
+            val seq = if (appended) store.latestSeq(sid) else snap.latestSeq
+            commitState(sid, snap.copy(state = updated, latestSeq = seq))
         }
+        return createdAsk
     }
 
-    private suspend fun flushText(sid: AcpSessionId, buffer: ActiveTurnBuffer) {
+    private suspend fun flushText(sid: AcpSessionId, buffer: ActiveTurnBuffer): Boolean {
+        val wroteCommit = buffer.thoughtBuf.isNotEmpty() || buffer.messageBuf.isNotEmpty()
         if (buffer.thoughtBuf.isNotEmpty()) {
-            appendRecord(sid, AcpEventType.AgentThought, buildJsonObject { put("text", buffer.thoughtBuf.toString()) }.toString())
+            appendRecord(sid, AcpCommitType.Reasoning, buildJsonObject { put("text", buffer.thoughtBuf.toString()) }.toString())
             buffer.thoughtBuf.clear()
         }
         if (buffer.messageBuf.isNotEmpty()) {
             val text = buffer.messageBuf.toString()
-            appendRecord(sid, AcpEventType.AgentMessage, buildJsonObject { put("text", text) }.toString())
+            appendRecord(sid, AcpCommitType.AssistantMessage, buildJsonObject { put("text", text) }.toString())
             buffer.lastAssistantText = text.takeIf { it.isNotBlank() } ?: buffer.lastAssistantText
             buffer.messageBuf.clear()
         }
         clearTextKeys(buffer.activeThoughtKey, buffer.activeTextKey)
         buffer.activeThoughtKey = null
         buffer.activeTextKey = null
+        return wroteCommit
     }
 
     private suspend fun clearTextKeys(vararg keys: String?) {
@@ -1092,8 +1240,8 @@ public class AcpSessionService(
     private data class StoppedTurn(val event: AcpStopEvent, val waiters: Set<Int>)
     private data class RecoveryIntent(val interruptedSeq: Int?)
 
-    private suspend fun appendRecord(sid: AcpSessionId, type: AcpEventType, payload: String): AcpRecord =
-        store.appendEvent(sid, type, payload).also { recordBroadcast.tryEmit(sid to it) }
+    private suspend fun appendRecord(sid: AcpSessionId, type: AcpCommitType, payload: String): AcpCommitRecord =
+        store.appendCommit(sid, type, payload).also { recordBroadcast.tryEmit(sid to it.toEventRecord()) }
 
     private suspend fun runningSnapshot(sid: AcpSessionId, turnId: String): AcpHotSnapshot? =
         hotState.getSnapshot(sid)?.takeIf { (it.state as? AcpSessionStateValue.Running)?.turnId == turnId }
@@ -1112,15 +1260,15 @@ public class AcpSessionService(
     ): StoppedTurn {
         val sid = stored.sessionId
         snap.bridgeId?.let { closeGateway(sid, it) }
-        val terminal = appendRecord(sid, AcpEventType.Error, buildJsonObject {
+        val terminal = appendRecord(sid, AcpCommitType.Error, buildJsonObject {
             put("message", message)
             if (interrupted && running.phase != AcpRunningPhase.Cancelling) put("interrupted", true)
         }.toString())
         // A failed continuation writes its own UserMessage and diagnostics. Do not retry those records.
-        if (autoContinuation) lastAutoResumeSeq[sid] = terminal.seq
+        if (autoContinuation) lastAutoResumeSeq[sid] = terminal.commitIndex
         clearTextKeys(running.activeThoughtKey, running.activeTextKey)
         hotState.releaseTurnLease(sid, running.turnId)
-        commitState(sid, snap.detached(terminal.seq))
+        commitState(sid, snap.detached(terminal.commitIndex))
         return StoppedTurn(AcpStopEvent.TurnFailed(sid, running.turnId, message), hotState.drainWaiters(sid))
     }
 
@@ -1141,9 +1289,55 @@ public class AcpSessionService(
 
     private suspend fun drainQueuedLocked(stored: StoredAcpSession) {
         val sid = stored.sessionId
-        if (resolveEffectiveState(sid) != AcpSessionStateValue.Idle || attachedGateway(stored) == null) return
+        val state = resolveEffectiveState(sid)
+        if ((state != AcpSessionStateValue.Idle && state !is AcpSessionStateValue.AwaitingAnswer) ||
+            attachedGateway(stored) == null
+        ) return
+        val asks = store.readAskLedger(sid, resolveContinuations = true)
+        val continuation = asks.continuations.firstOrNull()
+        if (continuation != null) {
+            val entry = asks.requireEntry(continuation)
+            val answer = checkNotNull(entry.answer)
+            val prompt = buildJsonObject {
+                put("askId", entry.askId)
+                put("questions", AcpContractJson.encodeToJsonElement(AcpAskUserArgs.serializer(), entry.arguments))
+                put("response", AcpContractJson.encodeToJsonElement(AcpAskUserAnswer.serializer(), answer))
+            }
+            startTurnLocked(
+                stored,
+                listOf(AcpPromptPart.Text("[User answered your questions]\n$prompt")),
+                answerAskId = continuation,
+            )
+            return
+        }
+        if (asks.pending != null) return
         val queued = hotState.peekNextPrompt(sid) ?: return
         startTurnLocked(stored, queued.parts, queued = true)
+    }
+
+    private suspend fun resumeAfterAnswer(sid: AcpSessionId) {
+        try {
+            val stored = sessionMutex(sid).withLock {
+                val stored = store.getSession(sid) ?: return
+                if (!stored.isOnline(envProvider.resolveEnvironmentById(stored.environmentId))) return
+                when (resolveEffectiveState(sid)) {
+                    is AcpSessionStateValue.Running, AcpSessionStateValue.Attaching -> return
+                    else -> Unit
+                }
+                if (attachedGateway(stored) != null) {
+                    drainQueuedLocked(stored)
+                    return
+                }
+                val asks = store.readAskLedger(sid, resolveContinuations = true)
+                if (asks.continuations.isEmpty() && (asks.pending != null || hotState.queueSize(sid) == 0)) return
+                stored
+            }
+            attachSession(stored)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            AcpServiceLogger.warn(failure) { "Could not resume ACP session ${sid.value} after an answer; delivery stays pending." }
+        }
     }
 
     private suspend fun sweepSafely(environmentId: String? = null) {
@@ -1196,8 +1390,11 @@ public class AcpSessionService(
             }
             if (!online || attachWaiters.containsKey(sid)) return@withLock null
             val state = resolveEffectiveState(sid)
-            if (state is AcpSessionStateValue.Running || state is AcpSessionStateValue.AwaitingAnswer) return@withLock null
+            if (state is AcpSessionStateValue.Running) return@withLock null
             if (state == AcpSessionStateValue.Attaching && attachedGateway(stored) != null) return@withLock null
+            val asks = store.readAskLedger(sid, resolveContinuations = true)
+            if (asks.continuations.isNotEmpty()) return@withLock RecoveryIntent(interruptedSeq = null)
+            if (asks.pending != null) return@withLock null
             val seq = store.latestSeq(sid)
             if (seq >= 0 && lastAutoResumeSeq[sid] != seq && store.deriveTailInterrupted(sid)) {
                 lastAutoResumeSeq[sid] = seq
@@ -1207,7 +1404,7 @@ public class AcpSessionService(
                     commitState(sid, current.detached(seq))
                 }
                 RecoveryIntent(interruptedSeq = seq)
-            } else if (hotState.queueSize(sid) != 0 && store.deriveTailAwaitingAnswer(sid) == null) {
+            } else if (hotState.queueSize(sid) != 0) {
                 RecoveryIntent(interruptedSeq = null)
             } else {
                 null
@@ -1218,11 +1415,10 @@ public class AcpSessionService(
         val stored = store.getSession(sid) ?: return
         attachSession(stored, drainQueue = false)
         sessionMutex(sid).withLock {
-            if (resolveEffectiveState(sid) != AcpSessionStateValue.Idle) return@withLock
             val interruptedSeq = intent.interruptedSeq
             if (interruptedSeq == null) {
                 drainQueuedLocked(stored)
-            } else if (store.latestSeq(sid) == interruptedSeq) {
+            } else if (resolveEffectiveState(sid) == AcpSessionStateValue.Idle && store.latestSeq(sid) == interruptedSeq) {
                 startTurnLocked(stored, listOf(AcpPromptPart.Text(ContinuationPrompt)), autoContinuation = true)
             }
         }
@@ -1315,9 +1511,12 @@ public class AcpSessionService(
         val env = envProvider.resolveEnvironmentById(stored.environmentId)
         val online = stored.isOnline(env)
         val raw = hotState.getSnapshot(stored.sessionId)?.state ?: AcpSessionStateValue.Detached()
-        val state = projectState(stored.sessionId, raw, online)
+        val pendingInputs = hotState.pendingInputs(stored.sessionId)
+        val latestSeq = store.latestSeq(stored.sessionId)
+        val pendingAsk = if (latestSeq < 0) null else
+            store.deriveTailAwaitingAnswerBatch(mapOf(stored.sessionId to latestSeq))[stored.sessionId]
         return sessionSummary(
-            stored, env, online, state, store.latestSeq(stored.sessionId), hotState.queueSize(stored.sessionId),
+            stored, env, online, raw, latestSeq, pendingInputs.size, pendingAsk, pendingInputs,
         )
     }
 
@@ -1325,9 +1524,11 @@ public class AcpSessionService(
         stored: StoredAcpSession,
         env: AcpEnvironmentDescriptor?,
         online: Boolean,
-        state: AcpSessionStateValue,
+        raw: AcpSessionStateValue,
         latestSeq: Int,
         pendingInputCount: Int,
+        pendingAsk: AcpAskUserEntry?,
+        pendingInputs: List<QueuedAcpPrompt>,
     ): AcpSessionSummary =
         AcpSessionSummary(
             sessionId = stored.sessionId,
@@ -1337,7 +1538,7 @@ public class AcpSessionService(
             title = stored.title,
             archived = stored.archived,
             online = online,
-            state = state,
+            state = projectState(raw, online, pendingAsk),
             latestSeq = latestSeq,
             pendingInputCount = pendingInputCount,
             configOptions = filterVisibleConfigOptions(stored.lastConfig, isAgyCommand(stored.clientCommand)),
@@ -1345,14 +1546,15 @@ public class AcpSessionService(
             createdAt = stored.createdAt,
             updatedAt = stored.updatedAt,
             clientConfigId = stored.clientConfigId,
+            pendingAsk = pendingAsk,
+            pendingInputs = pendingInputs,
         )
 
-    private suspend fun projectState(
-        sid: AcpSessionId, state: AcpSessionStateValue, online: Boolean,
+    private fun projectState(
+        state: AcpSessionStateValue, online: Boolean, pendingAsk: AcpAskUserEntry?,
     ): AcpSessionStateValue = when {
         !online -> AcpSessionStateValue.Detached(AcpDetachReason.Disconnected)
-        state is AcpSessionStateValue.Detached -> store.deriveTailAwaitingAnswer(sid)
-            ?.let { AcpSessionStateValue.AwaitingAnswer(it) } ?: state
+        state is AcpSessionStateValue.Detached && pendingAsk != null -> awaitingOrIdle(pendingAsk)
         else -> state
     }
 }

@@ -1,5 +1,16 @@
+@file:OptIn(kotlin.time.ExperimentalTime::class)
+
 package io.github.stream29.kodex.acp.backend
 
+import io.github.stream29.kodex.acp.contract.AcpAskUserAnswer
+import io.github.stream29.kodex.acp.contract.AcpAskUserArgs
+import io.github.stream29.kodex.acp.contract.AcpAskUserEntry
+import io.github.stream29.kodex.acp.contract.AcpAskUserQuestion
+import io.github.stream29.kodex.acp.contract.AcpAskUserQuestionAnswer
+import io.github.stream29.kodex.acp.contract.AcpAskUserSnapshot
+import io.github.stream29.kodex.acp.contract.AcpAskUserSource
+import io.github.stream29.kodex.acp.contract.AcpCommitDirection
+import io.github.stream29.kodex.acp.contract.AcpCommitType
 import io.github.stream29.kodex.acp.contract.AcpContractJson
 import io.github.stream29.kodex.acp.contract.AcpDetachReason
 import io.github.stream29.kodex.acp.contract.AcpEventType
@@ -103,10 +114,14 @@ class AcpSessionServiceTest {
             assertEquals(2, hot.queueSize(sid))
             assertEquals(listOf("ask"), provider.lastTransport?.promptsReceived.orEmpty().toList())
 
-            service.submitPrompt(sid, listOf(AcpPromptPart.Text("human answer")))
+            val pending = assertNotNull(service.getSessionSummary(sid)?.pendingAsk)
+            service.submitAcpAskUserAnswer(sid, pending.askId, answer(pending.arguments.questions.single().id, "human answer"))
             runCurrent()
-            assertEquals(listOf("ask", "human answer", "[Scheduled event #1]\ndue while running", "[Scheduled event #2]\ndue while awaiting"),
-                provider.lastTransport?.promptsReceived.orEmpty().toList())
+            val prompts = provider.lastTransport?.promptsReceived.orEmpty()
+            assertEquals(4, prompts.size)
+            assertEquals("ask", prompts[0])
+            assertTrue(prompts[1].contains("\"answers\":[\"human answer\"]"))
+            assertEquals(listOf("[Scheduled event #1]\ndue while running", "[Scheduled event #2]\ndue while awaiting"), prompts.drop(2))
         }
     }
 
@@ -213,21 +228,26 @@ class AcpSessionServiceTest {
         val provider = FakeAcpBridgeProvider()
         AcpSessionService(backgroundScope, store, hot, provider, watchdogIntervalMs = 20L).use { service ->
             val sid = store.createSession("env-1", "ext-sess-1", AcpProvider.Agy, "/work", "Work").sessionId
-            store.appendEvent(sid, AcpEventType.UserMessage, "{}")
-            store.appendEvent(sid, AcpEventType.ToolCall, PendingQuestion)
-            store.appendEvent(sid, AcpEventType.TurnFinished, "{}")
+            store.appendCommit(sid, AcpCommitType.UserMessage, "{}")
+            val ask = service.createAcpAskUser(sid, ContinueArgs)
+            store.appendCommit(sid, AcpCommitType.TurnFinished, "{}")
             hot.enqueuePrompt(sid, QueuedAcpPrompt("later", listOf(AcpPromptPart.Text("later")), 0L))
             service.onEnvironmentConnected("env-1")
             advanceTimeBy(100L)
             assertTrue(provider.transports.isEmpty())
             val snapshot = assertIs<AcpSessionStreamEvent.Snapshot>(service.streamSession(sid).first())
-            assertEquals("Continue?", assertIs<AcpSessionStateValue.AwaitingAnswer>(snapshot.summary.state).questions.single().question)
+            assertIs<AcpSessionStateValue.Detached>(hot.getSnapshot(sid)?.state)
+            assertEquals(AcpSessionStateValue.AwaitingAnswer(ask.legacyQuestions()), snapshot.summary.state)
+            assertEquals(ask, snapshot.summary.pendingAsk)
             assertEquals(1, snapshot.summary.pendingInputCount)
-            assertFalse(service.submitPrompt(sid, listOf(AcpPromptPart.Text("answer"))).queued)
+            assertEquals(listOf(AcpPromptPart.Text("later")), snapshot.summary.pendingInputs.single().parts)
+            service.submitAcpAskUserAnswer(sid, ask.askId, answer("continue", "answer"))
             runCurrent()
             val transport = assertNotNull(provider.lastTransport)
             assertEquals(listOf("session/resume", "session/prompt", "session/prompt"), transport.methods.drop(1))
-            assertEquals(listOf("answer", "later"), transport.promptsReceived)
+            assertEquals(2, transport.promptsReceived.size)
+            assertTrue(transport.promptsReceived.first().contains("\"answers\":[\"answer\"]"))
+            assertEquals("later", transport.promptsReceived.last())
         }
     }
 
@@ -239,11 +259,10 @@ class AcpSessionServiceTest {
         AcpSessionService(backgroundScope, store, hot, provider, watchdogIntervalMs = 20L).use { service ->
             val open = store.createSession("env-1", "ext-sess-1", AcpProvider.Agy, "/work", "Open").sessionId
             val finished = store.createSession("env-1", "finished", AcpProvider.Agy, "/work", "Finished").sessionId
-            store.appendEvent(open, AcpEventType.UserMessage, "{}")
-            store.appendEvent(open, AcpEventType.AgentThought, """{"text":"partial"}""")
-            store.appendEvent(open, AcpEventType.UsageUpdate, "{}")
-            store.appendEvent(finished, AcpEventType.UserMessage, "{}")
-            store.appendEvent(finished, AcpEventType.TurnFinished, "{}")
+            store.appendCommit(open, AcpCommitType.UserMessage, "{}")
+            repeat(64) { store.appendCommit(open, AcpCommitType.Reasoning, """{"text":"partial"}""") }
+            store.appendCommit(finished, AcpCommitType.UserMessage, "{}")
+            store.appendCommit(finished, AcpCommitType.TurnFinished, "{}")
             for ((sid, turnId) in listOf(open to "expired", finished to "no-lease")) {
                 hot.commitState(sid, AcpHotSnapshot(
                     AcpSessionStateValue.Running(turnId, AcpRunningPhase.Streaming), store.latestSeq(sid),
@@ -267,12 +286,12 @@ class AcpSessionServiceTest {
         val provider = FakeAcpBridgeProvider(failResume = true)
         AcpSessionService(backgroundScope, store, InMemoryAcpHotStateBacking(), provider, watchdogIntervalMs = 20L).use { service ->
             val sid = store.createSession("env-1", "ext-sess-1", AcpProvider.Agy, "/work", "Work").sessionId
-            store.appendEvent(sid, AcpEventType.UserMessage, "{}")
+            store.appendCommit(sid, AcpCommitType.UserMessage, "{}")
             advanceTimeBy(200L)
             assertEquals(listOf("initialize", "session/resume", "session/load"), provider.lastTransport?.methods?.toList())
             assertTrue(provider.lastTransport!!.promptsReceived.isEmpty())
             val tailBefore = store.latestSeq(sid)
-            store.appendEvent(sid, AcpEventType.Plan, "{}")
+            store.appendCommit(sid, AcpCommitType.Plan, "{}")
             service.onEnvironmentConnected("env-1")
             runCurrent()
             assertEquals(2, provider.transports.size)
@@ -288,7 +307,7 @@ class AcpSessionServiceTest {
         val provider = FakeAcpBridgeProvider(promptBlockGate = CompletableDeferred())
         AcpSessionService(backgroundScope, store, hot, provider, watchdogIntervalMs = 20L).use {
             val sid = store.createSession("env-1", "ext-sess-1", AcpProvider.Agy, "/work", "Work").sessionId
-            store.appendEvent(sid, AcpEventType.UserMessage, "{}")
+            store.appendCommit(sid, AcpCommitType.UserMessage, "{}")
             advanceTimeBy(25L)
             val transport = assertNotNull(provider.lastTransport)
             assertEquals(listOf(Continuation), transport.promptsReceived)
@@ -437,21 +456,120 @@ class AcpSessionServiceTest {
     fun interruptedTailRequiresAnOpenUserTurnAndNoPendingQuestion() = runTest {
         val store = InMemoryAcpStore()
         val sid = store.createSession("env-1", "tail", AcpProvider.Agy, "/work", "Work").sessionId
-        store.appendEvent(sid, AcpEventType.AgentMessage, "{}")
+        store.appendCommit(sid, AcpCommitType.AssistantMessage, "{}")
         assertFalse(store.deriveTailInterrupted(sid))
-        store.appendEvent(sid, AcpEventType.UserMessage, "{}")
+        store.appendCommit(sid, AcpCommitType.UserMessage, "{}")
         assertTrue(store.deriveTailInterrupted(sid))
-        store.appendEvent(sid, AcpEventType.ToolCall, PendingQuestion)
-        store.appendEvent(sid, AcpEventType.AgentThought, "{}")
+        val ask = AcpAskUserEntry(1, ContinueArgs, source = AcpAskUserSource.AcpNative, createdAt = kotlin.time.Clock.System.now())
+        suspend fun snapshot(entry: AcpAskUserEntry) {
+            store.appendCommit(sid, AcpCommitType.AskUserSnapshot, AcpContractJson.encodeToString(
+                AcpAskUserSnapshot.serializer(), AcpAskUserSnapshot(listOf(entry)),
+            ))
+        }
+        snapshot(ask)
+        repeat(64) { store.appendCommit(sid, AcpCommitType.Reasoning, "{}") }
         assertFalse(store.deriveTailInterrupted(sid))
-        store.appendEvent(sid, AcpEventType.ToolCall, """{"toolCallId":"ask","status":"completed"}""")
+        snapshot(ask.copy(answer = answer("continue", "yes")))
         assertTrue(store.deriveTailInterrupted(sid))
-        store.appendEvent(sid, AcpEventType.TurnFinished, "{}")
-        store.appendEvent(sid, AcpEventType.Plan, "{}")
+        store.appendCommit(sid, AcpCommitType.TurnFinished, "{}")
+        store.appendCommit(sid, AcpCommitType.Plan, "{}")
         assertFalse(store.deriveTailInterrupted(sid))
-        store.appendEvent(sid, AcpEventType.UserMessage, "{}")
-        store.appendEvent(sid, AcpEventType.Error, """{"message":"failed"}""")
+        store.appendCommit(sid, AcpCommitType.UserMessage, "{}")
+        store.appendCommit(sid, AcpCommitType.Error, """{"message":"failed"}""")
         assertFalse(store.deriveTailInterrupted(sid))
+    }
+
+    @Test
+    fun commitRangesFilterBeforeLimitingAndKeepBothDirectionsAscending() = runTest {
+        val store = InMemoryAcpStore()
+        val sid = store.createSession("env-1", "paged", AcpProvider.Agy, "/work", "Work").sessionId
+        store.appendCommit(sid, AcpCommitType.UserMessage, "{}")
+        repeat(320) { index ->
+            val type = if (index % 2 == 0) AcpCommitType.Reasoning else AcpCommitType.ToolCall
+            store.appendCommit(sid, type, "intentionally not JSON")
+        }
+        store.appendCommit(sid, AcpCommitType.AssistantMessage, """{"text":"done"}""")
+        assertEquals(4, store.countCommitsIn(sid, 7, 13, setOf(AcpCommitType.Reasoning)))
+        assertEquals(0, store.countCommitsIn(sid, 7, 13, emptySet()))
+        assertEquals(0, store.countCommitsIn(sid, 13, 7, AcpCommitType.WorkTypes))
+        val oldest = store.queryCommits(sid, 7, 13, setOf(AcpCommitType.Reasoning), AcpCommitDirection.Asc, 2)
+        val newest = store.queryCommits(sid, 7, 13, setOf(AcpCommitType.Reasoning), AcpCommitDirection.Desc, 2)
+        assertEquals(listOf(7, 9), oldest.records.map { it.commitIndex })
+        assertEquals(listOf(11, 13), newest.records.map { it.commitIndex })
+        assertEquals(listOf(0, 321), store.queryCommits(
+            sid, 0, 321, AcpCommitType.IndexTypes, AcpCommitDirection.Desc, 10,
+        ).records.map { it.commitIndex })
+        assertEquals(listOf(AcpEventType.UserMessage, AcpEventType.AgentThought), store.readEvents(sid, limit = 2).records.map { it.type })
+        val previous = store.readEvents(sid, beforeSeq = 321, limit = 2)
+        assertEquals(listOf(319, 320), previous.records.map { it.seq })
+        assertTrue(previous.hasMore)
+        assertEquals(AcpEventType.AgentMessage, store.readEvents(sid, afterSeq = 320).records.single().type)
+    }
+
+    @Test
+    fun waitIntentPreventsPromptBetweenCreateAndAwaitAndSnapshotsAreCumulative() = runTest {
+        val store = InMemoryAcpStore()
+        val provider = FakeAcpBridgeProvider()
+        val notifications = mutableListOf<AcpAskUserEntry>()
+        AcpSessionService(
+            backgroundScope, store, InMemoryAcpHotStateBacking(), provider, enableWatchdog = false,
+            onAskCreated = { _, entry, _ -> notifications += entry },
+        ).use { service ->
+            val sid = store.createSession("env-1", "sync", AcpProvider.Agy, "/work", "Work").sessionId
+            val events = mutableListOf<AcpSessionStreamEvent>()
+            backgroundScope.launch { service.streamSession(sid).collect { events += it } }
+            runCurrent()
+            val first = service.createAcpAskUser(sid, ContinueArgs, waitForAnswer = true)
+            val second = service.createAcpAskUser(sid, ContinueArgs, waitForAnswer = true)
+            runCurrent()
+            assertEquals(listOf(first, second), notifications)
+            assertEquals(first, events.filterIsInstance<AcpSessionStreamEvent.StateChanged>().last().pendingAsk)
+            assertTrue(events.filterIsInstance<AcpSessionStreamEvent.RecordAppended>().any { it.record.type == AcpEventType.AskUserSnapshot })
+            val response = answer("continue", "yes")
+            assertFailsWith<IllegalArgumentException> { service.submitAcpAskUserAnswer(sid, first.askId, answer("other", "yes")) }
+            val firstAnswered = service.submitAcpAskUserAnswer(sid, first.askId, response)
+            assertFailsWith<AcpAskAlreadyAnswered> { service.submitAcpAskUserAnswer(sid, first.askId, response) }
+            assertFailsWith<AcpAskNotFound> { service.awaitAcpAskUserAnswer(sid, 999) }
+            assertEquals(response, service.awaitAcpAskUserAnswer(sid, first.askId))
+            assertEquals(second, service.getSessionSummary(sid)?.pendingAsk)
+            val awaiting = async { service.awaitAcpAskUserAnswer(sid, second.askId) }
+            runCurrent()
+            val secondAnswered = service.submitAcpAskUserAnswer(sid, second.askId, response)
+            assertEquals(response, awaiting.await())
+            runCurrent()
+            assertTrue(provider.transports.isEmpty())
+            assertNull(service.getSessionSummary(sid)?.pendingAsk)
+            val rows = service.queryCommits(
+                sid, 0, Int.MAX_VALUE, setOf(AcpCommitType.AskUserSnapshot), AcpCommitDirection.Asc, 10,
+            ).records
+            val history = rows.map { AcpContractJson.decodeFromString(AcpAskUserSnapshot.serializer(), it.payloadJson).entries }
+            assertEquals(listOf(listOf(first), listOf(first, second), listOf(firstAnswered, second), listOf(firstAnswered, secondAnswered)), history)
+        }
+    }
+
+    @Test
+    fun answeredAsyncAskResumesOnceWhenEnvironmentReconnectsAfterRuntimeRestart() = runTest {
+        val store = InMemoryAcpStore()
+        val provider = FakeAcpBridgeProvider().apply { online = false }
+        val sid = store.createSession("env-1", "offline", AcpProvider.Agy, "/work", "Work").sessionId
+        AcpSessionService(backgroundScope, store, InMemoryAcpHotStateBacking(), provider, enableWatchdog = false).use { service ->
+            val ask = service.createAcpAskUser(sid, ContinueArgs)
+            assertEquals(ask, service.getSessionSummary(sid)?.pendingAsk)
+            assertIs<AcpSessionStateValue.Detached>(service.getSessionSummary(sid)?.state)
+            service.submitAcpAskUserAnswer(sid, ask.askId, answer("continue", "yes"))
+            runCurrent()
+            assertTrue(provider.transports.isEmpty())
+        }
+        AcpSessionService(backgroundScope, store, InMemoryAcpHotStateBacking(), provider, watchdogIntervalMs = 20L).use { service ->
+            provider.online = true
+            service.onEnvironmentConnected("env-1")
+            advanceTimeBy(100L)
+            val transport = assertNotNull(provider.lastTransport)
+            assertTrue(transport.promptsReceived.single().contains("\"answers\":[\"yes\"]"))
+            assertEquals(1, provider.transports.size)
+            assertEquals(AcpSessionStateValue.Idle, service.getSessionSummary(sid)?.state)
+            assertNull(service.getSessionSummary(sid)?.pendingAsk)
+        }
     }
 
     @Test
@@ -612,29 +730,28 @@ class AcpSessionServiceTest {
             assertEquals(1, awaiting.questions.size)
             assertEquals("Which branch?", awaiting.questions.first().question)
 
-            // Enqueue a follow-up to confirm AwaitingAnswer pauses queue drain while direct submit bypasses.
-            hot.enqueuePrompt(
-                created.sessionId,
-                QueuedAcpPrompt("queued-1", listOf(AcpPromptPart.Text("later")), System.currentTimeMillis()),
-            )
-
-            // Direct answer bypasses queue and runs immediately.
-            val answerResult = service.submitPrompt(created.sessionId, listOf(AcpPromptPart.Text("main")))
-            assertFalse(answerResult.queued)
+            val pending = assertNotNull(service.getSessionSummary(created.sessionId)?.pendingAsk)
+            assertEquals(AcpAskUserSource.AcpNative, pending.source)
+            val question = pending.arguments.questions.single()
+            assertEquals(listOf("main", "dev"), question.options?.map { it.label })
+            assertTrue(service.submitPrompt(created.sessionId, listOf(AcpPromptPart.Text("later"))).queued)
+            assertEquals(listOf(AcpPromptPart.Text("later")), service.getSessionSummary(created.sessionId)?.pendingInputs?.single()?.parts)
+            service.submitAcpAskUserAnswer(created.sessionId, pending.askId, answer(question.id, "main"))
 
             awaitCondition {
                 val s = service.getSessionSummary(created.sessionId)
                 s?.state is AcpSessionStateValue.Idle && s.pendingInputCount == 0
             }
-            assertEquals(listOf("ask me something", "main", "later"), fakeProvider.lastTransport!!.promptsReceived)
-
-            // Verify PG-tail derivation: if ask_question is the last unanswered prompt in PG,
-            // extractPendingAskQuestions recovers it even after detach.
+            val prompts = fakeProvider.lastTransport!!.promptsReceived
+            assertEquals(3, prompts.size)
+            assertEquals("ask me something", prompts.first())
+            assertTrue(prompts[1].contains("\"answers\":[\"main\"]"))
+            assertEquals("later", prompts.last())
             val page = store.readEvents(created.sessionId, afterSeq = -1, limit = 100, view = AcpReadView.Full)
-            val askOnly = page.records.takeWhile { it.type != AcpEventType.UserMessage || it.seq == 0 }
-            val derived = extractPendingAskQuestions(askOnly.asReversed())
-            assertNotNull(derived)
-            assertEquals("Which branch?", derived.first().question)
+            assertFalse(page.records.any { it.type == AcpEventType.ToolCall && "ask_question" in it.payloadJson })
+            assertTrue(page.records.any { it.type == AcpEventType.AgentMessage && "Which branch? main / dev" in it.payloadJson })
+            assertEquals(2, page.records.count { it.type == AcpEventType.AskUserSnapshot })
+            assertNull(store.deriveTailAwaitingAnswer(created.sessionId))
         } finally {
             scope.cancel()
         }
@@ -809,24 +926,25 @@ class AcpSessionServiceTest {
             idleDetachTimeoutMs = 5_000L, enableWatchdog = false,
         ).use { service ->
             val sid = store.createSession("env-1", "ext-sess-1", AcpProvider.Agy, "/work", "Work").sessionId
-            store.appendEvent(sid, AcpEventType.UserMessage, "{}")
-            store.appendEvent(sid, AcpEventType.ToolCall, PendingQuestion)
-            store.appendEvent(sid, AcpEventType.TurnFinished, "{}")
+            store.appendCommit(sid, AcpCommitType.UserMessage, "{}")
+            val ask = service.createAcpAskUser(sid, ContinueArgs)
+            store.appendCommit(sid, AcpCommitType.TurnFinished, "{}")
             hot.enqueuePrompt(sid, QueuedAcpPrompt("later", listOf(AcpPromptPart.Text("later")), 0L))
 
             service.keepSessionAlive(sid)
             runCurrent()
             assertEquals(AcpSessionStateValue.Attaching, service.getSessionSummary(sid)?.state)
 
-            val answerCall = async { service.submitPrompt(sid, listOf(AcpPromptPart.Text("answer"))) }
+            service.submitAcpAskUserAnswer(sid, ask.askId, answer("continue", "answer"))
             runCurrent()
-            assertFalse(answerCall.isCompleted)
+            assertTrue(provider.lastTransport?.promptsReceived?.isEmpty() == true)
 
             resumeGate.complete(Unit)
             runCurrent()
-            val receipt = answerCall.await()
-            assertFalse(receipt.queued)
-            assertEquals(listOf("answer", "later"), provider.lastTransport?.promptsReceived?.toList())
+            val prompts = assertNotNull(provider.lastTransport?.promptsReceived)
+            assertEquals(2, prompts.size)
+            assertTrue(prompts.first().contains("\"answers\":[\"answer\"]"))
+            assertEquals("later", prompts.last())
         }
     }
 
@@ -840,8 +958,10 @@ class AcpSessionServiceTest {
 }
 
 private const val Continuation = "Connection was briefly interrupted; please continue your previous task."
-private const val PendingQuestion =
-    """{"toolCallId":"ask","name":"ask_question","status":"pending","args":{"questions":[{"question":"Continue?"}]}}"""
+private val ContinueArgs = AcpAskUserArgs(listOf(AcpAskUserQuestion("continue", "Continue", "Continue?")))
+
+private fun answer(question: String, value: String) =
+    AcpAskUserAnswer(mapOf(question to AcpAskUserQuestionAnswer(listOf(value))))
 
 private class FakeAcpBridgeProvider(
     private val emitAskQuestionOnFirstPrompt: Boolean = false,
@@ -1008,36 +1128,29 @@ private class FakeAcpTransport(
                     },
                 )
                 if (emitAskQuestionOnFirstPrompt && isFirst) {
-                    emitUpdate(
-                        buildJsonObject {
-                            put("sessionUpdate", "tool_call_update")
-                            put("toolCallId", "call-ask-1")
-                            put("name", "ask_question")
-                            put("status", "pending")
-                            put(
-                                "args",
-                                buildJsonObject {
-                                    put(
-                                        "questions",
-                                        buildJsonArray {
-                                            add(
-                                                buildJsonObject {
-                                                    put("question", "Which branch?")
-                                                    put(
-                                                        "options",
-                                                        buildJsonArray {
-                                                            add(JsonPrimitive("main"))
-                                                            add(JsonPrimitive("dev"))
-                                                        },
-                                                    )
-                                                },
-                                            )
-                                        },
-                                    )
-                                },
-                            )
-                        },
-                    )
+                    val nativeAsk = buildJsonObject {
+                        put("sessionUpdate", "tool_call_update")
+                        put("toolCallId", "call-ask-1")
+                        put("name", "ask_question")
+                        put("status", "pending")
+                        put("args", buildJsonObject {
+                            put("questions", buildJsonArray {
+                                add(buildJsonObject {
+                                    put("question", "Which branch?")
+                                    put("options", buildJsonArray {
+                                        add(JsonPrimitive("main"))
+                                        add(JsonPrimitive("dev"))
+                                    })
+                                })
+                            })
+                        })
+                    }
+                    emitUpdate(nativeAsk)
+                    emitUpdate(nativeAsk)
+                    emitUpdate(buildJsonObject {
+                        put("sessionUpdate", "agent_message_chunk")
+                        put("content", buildJsonObject { put("type", "text"); put("text", "Which branch? main / dev") })
+                    })
                 }
                 if (id != null) {
                     emitJson(

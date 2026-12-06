@@ -1,9 +1,12 @@
 package io.github.stream29.kodex.app.webrenderersmoke
 
-import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.height
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.pointer.PointerEventType
@@ -12,6 +15,7 @@ import androidx.compose.ui.semantics.SemanticsNode
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.unit.dp
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.acp.contract.*
 import io.github.stream29.kodex.app.acp.*
@@ -55,6 +59,8 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import kotlin.test.*
+import kotlin.time.Duration
+import kotlin.time.Duration.Companion.seconds
 import kotlin.time.Instant
 
 val offscreenAcpTest by testSuite {
@@ -64,33 +70,33 @@ val offscreenAcpTest by testSuite {
         val running = AcpSessionStateValue.Running("turn", AcpRunningPhase.Started)
         acp.state.value = acp.state.value.copy(
             session = idle.copy(state = running),
-            timeline = listOf(AcpTimelineItem.User(0, "Check the project", 0)),
         )
+        acp.history.window.value = AcpWebWindow(listOf(AcpHistoryItem.User(0, Instant.fromEpochSeconds(0), "Check the project", 0)))
         val scene = OffscreenScene.create {
             WithUiRenderer(AcpEditorProbe) {
-                ComposeAcpSession(acp, rememberLazyListState(), NewLineKey.Enter) {}
+                ComposeAcpSession(acp, remember { ComposeAcpSessionState() }, NewLineKey.Enter) {}
             }
         }
         try {
-            scene.settle { scene.hasText("Running…") && scene.hasText("Check the project") }
+            scene.awaitAcp { scene.hasText("Running…") && scene.hasText("Check the project") }
             assertTrue(scene.text("Running…").boundsInRoot.top > scene.text("Check the project").boundsInRoot.bottom)
 
             acp.state.value = acp.state.value.copy(
-                session = idle.copy(state = running.copy(
-                    phase = AcpRunningPhase.Cancelling,
-                    activeToolCalls = listOf(AcpActiveToolCall("read", "Read project", "in_progress", inputSummary = "src/Main.kt")),
-                )),
-                liveThoughtText = "Inspecting sources",
-                liveMessageText = "I found the entry point.",
+                session = idle.copy(state = running.copy(phase = AcpRunningPhase.Cancelling)),
             )
+            acp.history.activeToolCalls.value = listOf(AcpActiveToolCall("read", "Read project", "in_progress", inputSummary = "src/Main.kt"))
+            acp.history.liveThoughtText.value = "Inspecting sources"
+            acp.history.liveMessageText.value = "I found the entry point."
+            acp.history.activeTurnDuration.value = 12.seconds
             val liveLabels = listOf(
-                "• Think", "Inspecting sources", "→ Read project", "src/Main.kt",
-                "Assistant", "I found the entry point.", "Cancelling…",
+                "Think", "Inspecting sources", "→ Read project", "src/Main.kt",
+                "Assistant", "I found the entry point.", "Cancelling…", "Worked for 12s",
             )
-            scene.settle { liveLabels.all(scene::hasText) }
+            scene.awaitAcp { liveLabels.all(scene::hasText) }
             assertFalse(scene.hasText("Running…"))
 
-            acp.state.value = acp.state.value.copy(session = idle, liveMessageText = "", liveThoughtText = "")
+            acp.state.value = acp.state.value.copy(session = idle)
+            acp.history.activeTurnDuration.value = null
             scene.settle { liveLabels.none(scene::hasText) }
             assertTrue(scene.hasText("Check the project"))
         } finally { scene.close() }
@@ -339,83 +345,272 @@ val offscreenAcpTest by testSuite {
         } finally { scene.close() }
     } }
 
-    test("ACP timeline reveals tool actions only when expanded, and option answers address the current question") { offscreenTest {
+    test("ACP questionnaire submits once by ask revision and preserves the independent prompt draft") { offscreenTest {
         val acp = AcpTabProbe()
-        val question = AcpSessionStateValue.AwaitingAnswer(listOf(AcpQuestion("Continue?", listOf("Yes"))))
-        val initial = acp.state.value
-        acp.state.value = initial.copy(session = initial.session!!.copy(state = question))
-        acp.setDraftText("Unsent prompt")
-        val scene = OffscreenScene.create {
-            AcpTimelineRow(AcpTimelineItem.User(0, "Prompt", 0))
-            AcpTimelineRow(AcpTimelineItem.Assistant(1, "Response"))
-            AcpTimelineRow(AcpTimelineItem.ToolGroup(2, listOf(AcpToolAction(2, "Read workspace", null))))
+        val options = listOf("Source", "Tests").map { AcpAskUserQuestionOption(it, "Inspect $it") }
+        val question = AcpAskUserQuestion("topics", "Scope", "What should be inspected?", isOther = true,
+            options = options, isMultiSelect = true)
+        val freeForm = AcpAskUserQuestion("code", "Access", "Supply the confirmation code", isSecret = true)
+        acp.askUser.state.value = AcpAskUserState.Pending(37, listOf(question, freeForm), emptyMap(), 4L,
+            AcpAskUserSubmission.Editing, canSubmit = false)
+        acp.composer.state.value = AcpComposerState("Unsent prompt", cursorOffset = 5, revision = 9L, awaitingAnswer = true)
+        acp.composer.pendingInputs.value = listOf(QueuedAcpPrompt("queued-1", listOf(AcpPromptPart.Text("Queued follow-up")), 0L))
+        val scene = OffscreenScene.create(width = 760, height = 760) {
+            WithUiRenderer(AcpEditorProbe) {
+                ComposeAcpSession(acp, remember { ComposeAcpSessionState() }, NewLineKey.Enter) {}
+            }
         }
         try {
-            val toolLabel = "• Read workspace"
-            scene.settle { scene.hasText("User") && scene.hasText("Assistant") && scene.hasText("Take 1 action") }
-            assertFalse(scene.hasText(toolLabel))
-            scene.click("Take 1 action")
-            scene.settle { scene.hasText(toolLabel) }
-            acp.answerOption(question, "Yes")
-            assertEquals("Yes", acp.submissions.single().first)
-            assertEquals(question, acp.submissions.single().second)
-            assertEquals("Unsent prompt", acp.state.value.draft.text)
-            acp.state.value = initial
-            acp.answerOption(question, "Yes")
-            assertEquals(1, acp.submissions.size)
+            scene.settle { scene.hasText("Source") && scene.hasText("Queued follow-up") && scene.hasDescription("ACP message") }
+            assertFalse(scene.hasText("Answer"))
+            assertFalse(scene.hasDescription("ACP answer"))
+            assertTrue(scene.text("Queued follow-up").boundsInRoot.top <
+                scene.text("Answer the questionnaire above to resume. New prompts will queue.").boundsInRoot.top)
+            scene.click("Source")
+            scene.settle { acp.askUser.pending().revision == 5L }
+            scene.click("Tests")
+            scene.settle { acp.askUser.pending().revision == 6L }
+            assertEquals(setOf("Source", "Tests"), acp.askUser.pending().answers.getValue("topics").selectedOptions)
+            scene.click("Other")
+            scene.settle { scene.hasDescription("Custom answer for topics") }
+            scene.editAcpField("Custom answer for topics", "Docs")
+            scene.settle { acp.askUser.pending().answers.getValue("topics").otherText == "Docs" }
+
+            // The exact revision belongs to the questionnaire, never the text editor's draft.
+            scene.editAcpField("Answer for code", "not displayed")
+            val expected = acp.askUser.pending().revision
+            scene.settle { scene.hasText("Submit answers") }
+            val submit = scene.nodes().single { node -> node.config.getOrNull(SemanticsActions.OnClick) != null &&
+                node.children.any { child -> child.config.getOrNull(SemanticsProperties.Text)?.any { it.text == "Submit answers" } == true } }
+            assertTrue(assertNotNull(submit.config.getOrNull(SemanticsActions.OnClick)?.action)())
+            scene.settle { acp.askUser.submissions.size == 1 }
+            assertEquals(listOf(37 to expected), acp.askUser.submissions)
+            assertEquals("Unsent prompt", acp.composer.state.value.text)
+            assertEquals(5, acp.composer.state.value.cursorOffset)
+            assertTrue(acp.composer.submissions.isEmpty())
         } finally { scene.close() }
     } }
 
-    test("ACP history aligns elapsed labels and expands thought and tool details independently") { offscreenTest {
+    test("ACP history lazily expands a closed work group, its Reasoning and Tool rows independently") { offscreenTest {
         val acp = AcpTabProbe()
-        val detail = "{\n    \"output\": \"Workspace index\"\n}"
+        val detail = "Workspace index"
         val action = AcpToolAction(
-            4, "Read files", "completed", toolName = "read_file", kind = "read",
-            inputSummary = "src/Main.kt", detailJson = detail, elapsedLabel = "+1.2s",
+            4, "Read files", "completed", toolName = "read_file", kind = "read", inputSummary = "src/Main.kt", detailJson = detail,
         )
-        acp.state.value = acp.state.value.copy(timeline = listOf(
-            AcpTimelineItem.User(0, "Inspect the project", 0, elapsedLabel = "+4h 13m 55s"),
-            AcpTimelineItem.ToolGroup(1, listOf(AcpToolAction(1, "Old action", "failed"))),
-            AcpTimelineItem.Thought(2, "Check the source", elapsedLabel = "+6.4s"),
-            AcpTimelineItem.ToolGroup(4, listOf(action)),
-            AcpTimelineItem.Plan(5, listOf(
-                AcpPlanEntry("Read the source", "completed"),
-                AcpPlanEntry("Review tests", "in_progress"),
-                AcpPlanEntry("Run checks", "pending"),
-            ), elapsedLabel = "+420ms"),
-            AcpTimelineItem.Assistant(6, "Done", elapsedLabel = "+10.1s"),
-            AcpTimelineItem.TurnDivider(7, "Worked for 1m 32s", "end_turn"),
+        val thought = AcpReasoningProbe(2, "Check the source")
+        val blank = AcpReasoningProbe(3, " ")
+        val group = AcpWorkGroupProbe(listOf(AcpToolItem(4, Instant.fromEpochSeconds(4), action), blank, thought))
+        acp.history.window.value = AcpWebWindow(listOf(
+            AcpHistoryItem.Assistant(6, Instant.fromEpochSeconds(6), "Done", 92.seconds),
+            AcpHistoryItem.Plan(5, Instant.fromEpochSeconds(5), listOf(AcpPlanEntry("Read the source", "completed"))),
+            group,
+            AcpHistoryItem.User(0, Instant.fromEpochSeconds(0), "Inspect the project", 0),
         ))
         val scene = OffscreenScene.create {
             WithUiRenderer(AcpEditorProbe) {
-                ComposeAcpSession(acp, rememberLazyListState(), NewLineKey.Enter) {}
+                ComposeAcpSession(acp, remember { ComposeAcpSessionState() }, NewLineKey.Enter) {}
             }
         }
         try {
             val toolLabel = "✓ Read files · read · src/Main.kt"
-            scene.settle { scene.hasText("Worked for 1m 32s") && scene.hasText(toolLabel) }
-            val rightEdge = scene.text("+4h 13m 55s").boundsInRoot.right
-            for ((title, elapsed) in listOf("User" to "+4h 13m 55s", "• Think" to "+6.4s",
-                "Plan" to "+420ms", "Assistant" to "+10.1s", toolLabel to "+1.2s")) {
-                val titleBounds = scene.text(title).boundsInRoot
-                val elapsedBounds = scene.text(elapsed).boundsInRoot
-                assertTrue(elapsedBounds.left > titleBounds.left, "$title timestamp is not on the right")
-                assertTrue(elapsedBounds.top < titleBounds.bottom && elapsedBounds.bottom > titleBounds.top)
-                assertEquals(rightEdge, elapsedBounds.right, 1f)
-            }
-            for (entry in listOf("[✓] Read the source", "[→] Review tests", "[ ] Run checks")) {
-                assertTrue(scene.hasText(entry))
-            }
-            assertFalse(scene.hasText("Old action"))
+            scene.settle { scene.hasText("Worked for 1m 32s") && scene.hasText("Take 3 actions") }
+            assertTrue(scene.hasText("[✓] Read the source"))
+            assertFalse(scene.hasText(toolLabel))
+            assertEquals(0, group.expansions)
+            scene.click("Take 3 actions")
+            scene.settle { scene.hasText(toolLabel) }
+            assertEquals(1, group.expansions)
             assertFalse(scene.hasText("Check the source"))
             assertFalse(scene.hasText(detail))
-            scene.click("• Think")
+            scene.click("Think")
             scene.settle { scene.hasText("Check the source") }
+            scene.click("Think", occurrence = 1)
+            scene.settle { scene.hasText("Check the source") && !blank.expanded.value }
             scene.click(toolLabel)
             scene.settle { scene.hasText(detail) && scene.hasText("src/Main.kt") }
             scene.click(toolLabel)
             scene.settle { !scene.hasText(detail) }
             assertTrue(scene.hasText("Check the source"))
+            scene.click("Take 3 actions")
+            scene.settle { !scene.hasText("Check the source") && !scene.hasText(toolLabel) }
+        } finally { scene.close() }
+    } }
+
+    test("ACP answered history renders choice descriptions without revealing secret answers") { offscreenTest {
+        val now = Instant.fromEpochSeconds(0)
+        val entry = AcpAskUserEntry(
+            4, AcpAskUserArgs(listOf(
+                AcpAskUserQuestion("path", "Target", "Where?", options = listOf(AcpAskUserQuestionOption("Docs", "Read the docs"))),
+                AcpAskUserQuestion("code", "Access", "What was your access code?", isSecret = true),
+            )),
+            AcpAskUserAnswer(mapOf(
+                "path" to AcpAskUserQuestionAnswer(listOf("Docs")),
+                "code" to AcpAskUserQuestionAnswer(listOf("secret fixture")),
+            )), AcpAskUserSource.KodexAsk, now,
+        )
+        val scene = OffscreenScene.create {
+            AcpHistoryRow(AcpHistoryItem.AskUser(8, now, entry), remember { ComposeAcpSessionState() })
+        }
+        try {
+            scene.settle { scene.hasText("Docs") && scene.hasText("Read the docs") && scene.hasText("[hidden]") }
+            assertFalse(scene.hasText("secret fixture"))
+            assertFalse(scene.hasText("Submit answer"))
+        } finally { scene.close() }
+    } }
+
+    test("ACP page keys pause follow; prepend history and jump to latest without losing the first entry") { offscreenTest {
+        val acp = AcpTabProbe()
+        val all = (0..383).map { AcpHistoryItem.User(it, Instant.fromEpochSeconds(it.toLong()), "Prompt $it", 0) }.reversed()
+        val requested = mutableSetOf<Int>()
+        var jump: AcpHistoryScrollEffect? = null
+        val latestWindow = AcpWebWindow(all.take(192), hasOlder = true) { requested += it.commitIndex }
+        acp.history.window.value = latestWindow
+        acp.history.onRequestLatest = {
+            acp.history.window.value = latestWindow
+            acp.history.followsLatest.value = true
+            jump = AcpHistoryScrollEffect(AcpHistoryScrollTarget.Latest)
+            acp.history.pendingScrollEffect.value = jump
+        }
+        val widget = ComposeAcpSessionState()
+        val scene = OffscreenScene.create(width = 760, height = 500) {
+            WithUiRenderer(AcpEditorProbe) { ComposeAcpSession(acp, widget, NewLineKey.Enter) {} }
+        }
+        try {
+            scene.settle("newest page") { scene.hasText("Prompt 383") && acp.history.visible.isNotEmpty() }
+            val focus = scene.nodes().first {
+                it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains("ACP session history") == true &&
+                    it.config.getOrNull(SemanticsActions.RequestFocus)?.action != null
+            }
+            assertTrue(assertNotNull(focus.config.getOrNull(SemanticsActions.RequestFocus)?.action)())
+            val before = widget.history.firstVisibleItemIndex
+            scene.key(Key.PageUp)
+            scene.settle("PageUp pauses follow") { widget.history.firstVisibleItemIndex > before && !acp.history.followsLatest.value }
+            val pagedIndex = widget.history.firstVisibleItemIndex
+            scene.key(Key.PageDown)
+            scene.settle("PageDown moves toward the newest edge") { widget.history.firstVisibleItemIndex < pagedIndex }
+            // Showing the jump action shrinks the viewport. The next half-page can stop
+            // a few pixels from the bottom; only actual arrival should restore follow.
+            if (!acp.history.followsLatest.value) scene.key(Key.PageDown)
+            scene.settle("reaching the newest edge restores follow") {
+                acp.history.followsLatest.value && widget.history.firstVisibleItemIndex == 0
+            }
+
+            val position = focus.boundsInWindow.center
+            fun older() = scene.scene.sendPointerEvent(PointerEventType.Scroll, position, scrollDelta = Offset(0f, -50_000f))
+            older()
+            scene.settle("older edge requests a page") { 192 in requested && acp.history.visible.any { it.commitIndex == 192 } }
+            assertFalse(acp.history.followsLatest.value)
+
+            // The first page grows the window to 256; later pages replace 64 rows
+            // on the opposite edge, matching the ACP viewport's bounded paging.
+            for ((offset, oldest) in listOf(0 to 128, 64 to 64, 128 to 0)) {
+                val visibleBefore = acp.history.visible.map { it.commitIndex }
+                acp.history.window.value = AcpWebWindow(all.drop(offset).take(256), hasOlder = oldest > 0, hasNewer = offset > 0)
+                scene.settle("prepending after $offset newer rows preserves the reading window") {
+                    acp.history.visible.map { it.commitIndex } == visibleBefore && scene.hasDescription("Jump to latest")
+                }
+                older()
+                scene.settle("older edge $oldest becomes visible") { acp.history.visible.any { it.commitIndex == oldest } }
+            }
+            assertTrue(scene.hasText("Prompt 0"))
+            scene.clickDescription("Jump to latest")
+            scene.settle("explicit jump is measured and acknowledged") {
+                jump?.let { it in acp.history.acknowledged } == true && scene.hasText("Prompt 383")
+            }
+            assertFalse(scene.hasDescription("Jump to latest"))
+        } finally {
+            scene.close()
+            assertTrue(acp.history.visible.isEmpty())
+        }
+    } }
+
+    test("ACP disclosure keeps the history reading anchor when its contents grow") { offscreenTest {
+        val model = AcpHistoryProbe()
+        val widget = ComposeAcpSessionState()
+        val reasoning = AcpReasoningProbe(10, (0..6).joinToString("\n") { "Reasoning line $it" })
+        val after = (11..15).map { AcpHistoryItem.User(it, Instant.fromEpochSeconds(it.toLong()), "Later $it", 0) }.reversed()
+        val before = (0..9).map { AcpHistoryItem.User(it, Instant.fromEpochSeconds(it.toLong()), "Earlier $it", 0) }.reversed()
+        model.window.value = AcpWebWindow(after + reasoning + before)
+        model.followsLatest.value = false
+        val scene = OffscreenScene.create(width = 480, height = 500) {
+            Box(Modifier.height(300.dp)) { ComposeAcpHistory(model, widget, null) }
+        }
+        try {
+            scene.settle { model.visible.isNotEmpty() }
+            widget.history.requestScrollToItem(after.size)
+            scene.settle { widget.history.firstVisibleItemIndex == after.size && scene.hasText("Think") }
+            val anchorY = scene.text("Think").positionInRoot.y
+            scene.click("Think")
+            scene.settle { reasoning.expanded.value }
+            assertEquals(anchorY, scene.text("Think").positionInRoot.y, 1f)
+            assertFalse(model.followsLatest.value)
+        } finally { scene.close() }
+    } }
+
+    test("ACP Assistant Markdown uses a single raw/render toggle and consecutive heading") { offscreenTest {
+        val acp = AcpTabProbe()
+        acp.history.window.value = AcpWebWindow(listOf(
+            AcpHistoryItem.Assistant(2, Instant.fromEpochSeconds(2), "**Second item**", null),
+            AcpHistoryItem.Assistant(1, Instant.fromEpochSeconds(1), "**First item**", null),
+        ))
+        val scene = OffscreenScene.create {
+            ComposeAcpHistory(acp.history, remember { ComposeAcpSessionState() }, null)
+        }
+        try {
+            scene.settle { scene.hasText("Second item") && scene.hasText("First item") }
+            assertEquals(1, scene.nodes().count { it.config.getOrNull(SemanticsProperties.Text)?.any { text -> text.text == "Assistant" } == true })
+            scene.contextText("Second item")
+            scene.settle { scene.hasText("Show raw") }
+            assertFalse(scene.hasText("Revert"))
+            assertFalse(scene.hasText("Fork"))
+            scene.click("Show raw")
+            scene.settle { scene.hasText("**Second item**") && scene.hasText("First item") }
+            scene.contextText("**Second item**")
+            scene.settle { scene.hasText("Show rendered") }
+            scene.click("Show rendered")
+            scene.settle { scene.hasText("Second item") && !scene.hasText("**Second item**") }
+        } finally { scene.close() }
+    } }
+
+    test("selected ACP tab mounts a rich right-side index and checks out an unloaded commit") { offscreenTest {
+        val acp = AcpTabProbe()
+        val app = object : NavigationApplication(emptyList()) {
+            override val popup = MutableStateFlow<ApplicationPopupState>(ApplicationPopupState.Closed)
+        }
+        app.navigation.value = ApplicationNavigationState(listOf(ApplicationTab.AcpSession(acp)), ApplicationTabSelection.SelectedTab(0))
+        val sidebars = TestSidebarPreferences(SidebarSettings(rightWidth = 36, activeRight = ToolWindowId.HistoryIndex))
+        val first = AcpHistoryItem.User(0, Instant.fromEpochSeconds(1), "First stored prompt", 0)
+        val last = AcpHistoryItem.Assistant(350, Instant.fromEpochSeconds(351), "Newest result", null)
+        acp.history.window.value = AcpWebWindow(listOf(last), hasOlder = true)
+        acp.historyIndex.window.value = AcpHistoryIndexWindow(listOf(
+            AcpHistoryIndexEntry(0, AcpCommitType.UserMessage, "First prompt summary", "Detailed prompt past the preview.", first.createdAt),
+            AcpHistoryIndexEntry(349, AcpCommitType.Plan, "Plan summary", "More detailed plan.", Instant.fromEpochSeconds(350)),
+            AcpHistoryIndexEntry(350, AcpCommitType.AssistantMessage, "Newest result summary", last.text, last.createdAt),
+        ))
+        acp.historyIndex.onCheckOut = acp.history::requestScrollToCommitIndex
+        val effect = AcpHistoryScrollEffect(AcpHistoryScrollTarget.Item(first))
+        acp.history.onRequestIndex = {
+            assertEquals(0, it)
+            acp.history.followsLatest.value = false
+            acp.history.window.value = AcpWebWindow(listOf(first), hasNewer = true)
+            acp.history.pendingScrollEffect.value = effect
+        }
+        val key = MutableStateFlow(NewLineKey.Enter)
+        val scene = OffscreenScene.create(width = 1400, height = 700) {
+            WithUiRenderer(AcpEditorProbe) { ComposeApplicationScreen(app, key, sidebars, { throw it }, { false }) }
+        }
+        try {
+            scene.settle { scene.hasDescription("ACP History Index") && scene.hasText("First prompt summary") && 0 in acp.historyIndex.shown }
+            assertTrue(scene.hasText("Plan · #349"))
+            assertTrue(scene.hasText("Assistant · #350"))
+            assertFalse(scene.hasText(first.text))
+            scene.scene.sendPointerEvent(PointerEventType.Move, scene.text("First prompt summary").boundsInWindow.center)
+            scene.settle { scene.hasText("Index: 0") && scene.hasText("Detailed prompt past the preview.") }
+            scene.clickDescription("ACP history index 0")
+            scene.settle { effect in acp.history.acknowledged && scene.hasText(first.text) }
+            assertFalse(scene.hasText(last.text))
+            sidebars.toggle(ToolWindowId.TerminalSessions)
+            scene.settle { scene.hasText("ACP sessions do not have built-in terminal sessions.") && !scene.hasDescription("ACP History Index") }
         } finally { scene.close() }
     } }
 
@@ -872,17 +1067,11 @@ internal class AcpTabProbe : AcpSessionTabViewModel {
         sessionId, AcpProvider.Agy, "daemon", "/project", "Example", online = true,
         state = AcpSessionStateValue.Idle, createdAt = Instant.fromEpochSeconds(0), updatedAt = Instant.fromEpochSeconds(0),
     )))
-    val submissions = mutableListOf<Pair<String, AcpSessionStateValue.AwaitingAnswer?>>()
+    override val history = AcpHistoryProbe()
+    override val historyIndex = AcpIndexProbe()
+    override val askUser = AcpAskProbe()
+    override val composer = AcpComposerProbe()
     var stops = 0
-    override fun setDraftText(text: String) { edit(state.value.draft.copy(text = text)) }
-    override fun setDraftImages(images: List<AcpPromptPart.Image>) { edit(state.value.draft.copy(images = images)) }
-    private fun edit(draft: AcpComposerDraft) {
-        if (draft != state.value.draft) state.value = state.value.copy(draft = draft.copy(revision = draft.revision + 1))
-    }
-    override fun submitPrompt(expectedRevision: Long, expectedQuestion: AcpSessionStateValue.AwaitingAnswer?) {
-        assertEquals(state.value.draft.revision, expectedRevision)
-        submissions += state.value.draft.text to expectedQuestion
-    }
     override fun stopSession() { stops++ }
     override fun setSessionConfig(configId: String, value: String) = Unit
     override fun renameSession(title: String) = Unit
@@ -894,4 +1083,116 @@ internal class AcpTabProbe : AcpSessionTabViewModel {
         ))
     }
     override fun close() = Unit
+}
+
+internal class AcpWebWindow(
+    private val items: List<AcpHistoryItem>,
+    override val hasOlder: Boolean = false,
+    override val hasNewer: Boolean = false,
+    private val onAccess: (AcpHistoryItem) -> Unit = {},
+) : AcpHistoryWindow {
+    override val size get() = items.size
+    override fun peek(index: Int) = items.getOrNull(index)
+    override fun get(index: Int) = peek(index)?.also(onAccess)
+}
+
+internal class AcpHistoryProbe : AcpHistoryViewModel {
+    override val window = MutableStateFlow<AcpHistoryWindow>(AcpWebWindow(emptyList()))
+    override val loadState = MutableStateFlow<AcpHistoryLoadState>(AcpHistoryLoadState.Ready)
+    override val followsLatest = MutableStateFlow(true)
+    override val pendingScrollEffect = MutableStateFlow<AcpHistoryScrollEffect?>(null)
+    override val activeToolCalls = MutableStateFlow<List<AcpActiveToolCall>>(emptyList())
+    override val liveThoughtText = MutableStateFlow("")
+    override val liveMessageText = MutableStateFlow("")
+    override val activeTurnDuration = MutableStateFlow<Duration?>(null)
+    var visible: List<AcpHistoryItem> = emptyList()
+    var onRequestIndex: (Int) -> Unit = {}
+    var onRequestLatest: () -> Unit = {}
+    val acknowledged = mutableListOf<AcpHistoryScrollEffect>()
+    override fun reportViewport(window: AcpHistoryWindow, visibleItems: List<AcpHistoryItem>) {
+        assertSame(this.window.value, window)
+        assertTrue(visibleItems.all { item -> (0 until window.size).any { window.peek(it) === item } })
+        visible = visibleItems
+    }
+    override fun setFollowsLatest(window: AcpHistoryWindow, followsLatest: Boolean) {
+        assertSame(this.window.value, window)
+        this.followsLatest.value = followsLatest
+    }
+    override fun acknowledgeScrollEffect(effect: AcpHistoryScrollEffect) {
+        assertTrue(pendingScrollEffect.compareAndSet(effect, null))
+        acknowledged += effect
+    }
+    override fun requestScrollToLatest() = onRequestLatest()
+    override fun requestScrollToCommitIndex(commitIndex: Int) = onRequestIndex(commitIndex)
+}
+
+internal class AcpIndexProbe : AcpHistoryIndexViewModel {
+    override val window = MutableStateFlow(AcpHistoryIndexWindow())
+    override val loadState = MutableStateFlow<AcpHistoryLoadState>(AcpHistoryLoadState.Ready)
+    val shown = mutableSetOf<Int>()
+    var onCheckOut: (Int) -> Unit = {}
+    override fun onRowVisible(commitIndex: Int) { shown += commitIndex }
+    override fun checkOut(commitIndex: Int) = onCheckOut(commitIndex)
+}
+
+internal class AcpComposerProbe : AcpComposerViewModel {
+    override val state = MutableStateFlow(AcpComposerState())
+    override val pendingInputs = MutableStateFlow<List<QueuedAcpPrompt>>(emptyList())
+    val submissions = mutableListOf<Long>()
+    override fun update(text: String, cursorOffset: Int) {
+        state.value = state.value.copy(text = text, cursorOffset = cursorOffset, revision = state.value.revision + 1)
+    }
+    override fun setImages(images: List<AcpPromptPart.Image>) {
+        state.value = state.value.copy(images = images, revision = state.value.revision + 1)
+    }
+    override fun submit(expectedRevision: Long) { submissions += expectedRevision }
+}
+
+internal class AcpAskProbe : AcpAskUserViewModel {
+    override val state = MutableStateFlow<AcpAskUserState>(AcpAskUserState.Idle)
+    val submissions = mutableListOf<Pair<Int, Long>>()
+    fun pending() = state.value as AcpAskUserState.Pending
+    private fun edit(askId: Int, questionId: String, transform: (AcpAskUserDraftAnswer) -> AcpAskUserDraftAnswer) {
+        val current = pending()
+        assertEquals(current.askId, askId)
+        val answers = current.answers + (questionId to transform(current.answers[questionId] ?: AcpAskUserDraftAnswer()))
+        state.value = current.copy(answers = answers, revision = current.revision + 1,
+            canSubmit = current.questions.all {
+                val answer = answers[it.id]
+                answer?.selectedOptions.orEmpty().isNotEmpty() || !answer?.otherText.isNullOrBlank()
+            })
+    }
+    override fun selectOption(askId: Int, questionId: String, label: String) = edit(askId, questionId) {
+        it.copy(selectedOptions = if (label in it.selectedOptions) it.selectedOptions - label else it.selectedOptions + label)
+    }
+    override fun selectOther(askId: Int, questionId: String) = edit(askId, questionId) { it.copy(otherText = "") }
+    override fun setOtherText(askId: Int, questionId: String, text: String) = edit(askId, questionId) { it.copy(otherText = text) }
+    override fun submit(askId: Int, expectedRevision: Long) {
+        assertEquals(pending().revision, expectedRevision)
+        assertEquals(pending().askId, askId)
+        submissions += askId to expectedRevision
+        state.value = pending().copy(submission = AcpAskUserSubmission.Submitting)
+    }
+}
+
+private class AcpReasoningProbe(override val commitIndex: Int, override val text: String) : AcpReasoningItem {
+    override val createdAt = Instant.fromEpochSeconds(commitIndex.toLong())
+    override val expanded = MutableStateFlow(false)
+    override fun toggleExpanded() { if (text.isNotBlank()) expanded.value = !expanded.value }
+}
+
+private class AcpWorkGroupProbe(private val children: List<AcpWorkItem>) : AcpWorkGroupItem {
+    override val commitIndex = children.last().commitIndex
+    override val createdAt = children.last().createdAt
+    override val lastCommitIndex = children.first().commitIndex
+    override val itemCount = children.size
+    override val state = MutableStateFlow<AcpWorkGroupState>(AcpWorkGroupState.Collapsed(2.seconds))
+    var expansions = 0
+    override fun toggleExpanded() {
+        state.value = if (state.value is AcpWorkGroupState.Expanded) AcpWorkGroupState.Collapsed(2.seconds)
+        else {
+            expansions++
+            AcpWorkGroupState.Expanded(2.seconds, children)
+        }
+    }
 }

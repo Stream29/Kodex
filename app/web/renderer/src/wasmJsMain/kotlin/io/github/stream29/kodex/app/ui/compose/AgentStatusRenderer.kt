@@ -358,6 +358,17 @@ private class ComposeAgentStatusRenderer : AgentStatusRenderer {
 private class ComposeAgentHistorySeparatorRenderer : AgentHistorySeparatorRenderer {
     @Composable
     override fun Separator(label: String?, showScrollToLatest: Boolean, onScrollToLatest: () -> Unit) {
+        ComposeHistorySeparator(label, showScrollToLatest, "Scroll to latest", onScrollToLatest)
+    }
+}
+
+@Composable
+internal fun ComposeHistorySeparator(
+    label: String?,
+    showScrollToLatest: Boolean,
+    actionDescription: String,
+    onScrollToLatest: () -> Unit,
+) {
         BoxWithConstraints(Modifier.fillMaxWidth()) {
             val gap = if (showScrollToLatest) minOf(maxWidth, 40.dp) else 0.dp
             val labelWidth = if (showScrollToLatest) ((maxWidth - gap) / 2).coerceAtLeast(0.dp) else maxWidth
@@ -383,11 +394,10 @@ private class ComposeAgentHistorySeparatorRenderer : AgentHistorySeparatorRender
                     modifier = Modifier.align(Alignment.Center).width(gap)
                         .onFocusChanged { focused = it.isFocused }
                         .border(1.dp, if (focused) MaterialTheme.colorScheme.primary else Color.Transparent)
-                        .semantics { contentDescription = "Scroll to latest" },
+                        .semantics { contentDescription = actionDescription },
                 ) { MaterialText("↓") }
             }
         }
-    }
 }
 
 @Composable

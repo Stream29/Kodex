@@ -287,9 +287,16 @@ val offscreenSessionGroupsTest by testSuite {
             assertFalse(scene.hasDescription("Refresh sessions"))
             assertFalse(scene.hasDescription("Collapse Sessions"))
             scene.clickDescription("New session")
-            scene.clickDescription("New session in $path")
+            scene.settle("global New action") { events.lastOrNull() == ("new-global" to null) }
+            val directoryNew = scene.control("New session in $path")
+            assertTrue(directoryNew.boundsInWindow.width > 0 && directoryNew.boundsInWindow.right <= 216f)
+            // An exact semantics action avoids the standing hover popup in this narrow raster scene.
+            assertTrue(assertNotNull(directoryNew.config.getOrNull(SemanticsActions.OnClick)?.action)())
+            scene.settle("directory New action") { events.lastOrNull() == ("new" to path) }
             scene.clickDescription("New session in 未设置目录")
+            scene.settle("unassigned directory New action") { events.lastOrNull() == ("new" to null) }
             scene.clickDescription("Row seven")
+            scene.settle("directory row open") { events.lastOrNull() == ("open" to path) }
             assertEquals(listOf("new-global" to null, "new" to path, "new" to null, "open" to path), events)
             assertTrue(scene.hasText("Sessions"))
             scene.click("Show more (13)")

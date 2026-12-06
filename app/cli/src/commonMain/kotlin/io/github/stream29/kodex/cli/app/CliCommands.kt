@@ -5,6 +5,7 @@ import com.github.ajalt.clikt.core.PrintHelpMessage
 import com.github.ajalt.clikt.core.UsageError
 import com.github.ajalt.clikt.parsers.CommandLineParser
 import io.github.stream29.kodex.mcp.contract.ReservedMcpServerNames
+import io.github.stream29.kodex.utils.osenvironment.environmentVariable
 import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.json.Json
 
@@ -32,6 +33,17 @@ public actual suspend fun dispatchCli(
         block: suspend (List<McpServerDomainCommand>) -> Int,
     ) -> Int,
     execute: suspend (KodexLeafCommand) -> Int,
+): Int = dispatchCliWithEnvironment(arguments, output, ::environmentVariable, withMcpDomains, execute)
+
+internal suspend fun dispatchCliWithEnvironment(
+    arguments: List<String>,
+    output: (message: String, error: Boolean) -> Unit,
+    env: (String) -> String?,
+    withMcpDomains: suspend (
+        target: CliBackendTarget?,
+        block: suspend (List<McpServerDomainCommand>) -> Int,
+    ) -> Int,
+    execute: suspend (KodexLeafCommand) -> Int,
 ): Int {
     val firstToken = arguments.firstOrNull()
     if (firstToken != null) {
@@ -48,7 +60,7 @@ public actual suspend fun dispatchCli(
             !firstToken.startsWith("@") &&
             firstToken !in ReservedMcpServerNames
     if (!needsDynamicMcp) {
-        return parseAndExecuteCli(baseCommand, emptyList(), arguments, output, execute)
+        return parseAndExecuteCli(baseCommand, emptyList(), arguments, output, env, execute)
     }
 
     val target = try {
@@ -66,7 +78,7 @@ public actual suspend fun dispatchCli(
     }
 
     return withMcpDomains(target) { mcpDomains ->
-        parseAndExecuteCli(baseCommand, mcpDomains, arguments, output, execute)
+        parseAndExecuteCli(baseCommand, mcpDomains, arguments, output, env, execute)
     }
 }
 
@@ -75,6 +87,7 @@ private suspend fun parseAndExecuteCli(
     mcpDomains: List<McpServerDomainCommand>,
     arguments: List<String>,
     output: (message: String, error: Boolean) -> Unit,
+    env: (String) -> String?,
     execute: suspend (KodexLeafCommand) -> Int,
 ): Int {
     val command = if (mcpDomains.isEmpty()) baseCommand else KodexCommand(mcpDomains)
@@ -89,6 +102,7 @@ private suspend fun parseAndExecuteCli(
                 }
                 is KodexLeafCommand -> {
                     invoked.validate()
+                    validateAskInput(invoked, env)
                     selected = invoked
                 }
             }

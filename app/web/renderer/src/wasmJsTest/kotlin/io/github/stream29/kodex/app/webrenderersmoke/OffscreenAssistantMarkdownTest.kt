@@ -239,7 +239,8 @@ val offscreenAssistantMarkdownTest by testSuite {
                 scene.click("MARKDOWN_HEARTBEAT")
                 assertTrue(clicked, "Independent input must be processed while the stream is active")
                 assertTrue(sent.value < 120, "The interaction must occur before the final chunk")
-                withTimeout(15_000) { producer.join() }
+                // Allow slow software rasterizers without relaxing the in-stream interaction assertion.
+                withTimeout(30_000) { producer.join() }
                 scene.settle("long Markdown final snapshot") {
                     scene.nodes().any { node ->
                         node.config.getOrNull(SemanticsProperties.Text).orEmpty().any { "STREAM_PART_119" in it.text }

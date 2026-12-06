@@ -1,5 +1,8 @@
 package io.github.stream29.kodex.rpc.contract.http
 
+import io.github.stream29.kodex.acp.contract.AcpAskUserAnswer
+import io.github.stream29.kodex.acp.contract.AcpAskUserEntry
+import io.github.stream29.kodex.acp.contract.AcpCommitPage
 import io.github.stream29.kodex.acp.contract.AcpEnvironmentSummary
 import io.github.stream29.kodex.acp.contract.AcpClientConfig
 import io.github.stream29.kodex.acp.contract.AcpEventPage
@@ -13,7 +16,7 @@ import io.github.stream29.kodex.rpc.models.AgentSqlSchemaResult
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.builtins.serializer
 
-/** Parallel ACP business routes (`P01`..`P23`), completely decoupled from built-in Agent routes. */
+/** Parallel ACP business routes (`P01`..`P28`), decoupled from built-in Agent routes. */
 public object AcpBusinessRoutes {
     private val envList = ListSerializer(AcpEnvironmentSummary.serializer())
     private val configList = ListSerializer(AcpSourceConfig.serializer())
@@ -33,7 +36,8 @@ public object AcpBusinessRoutes {
         path = path,
         scope = scope,
         policy = policy,
-        agentCliScope = BusinessAgentCliScope.None,
+        agentCliScope = if (policy == BusinessPolicy.AcpCliOwnSessionScoped)
+            BusinessAgentCliScope.PathAcpSession else BusinessAgentCliScope.None,
         errors = errors.toSet(),
         legacy = null,
     )
@@ -170,6 +174,37 @@ public object AcpBusinessRoutes {
         acp("P23", "keepSessionAlive", "/acp/sessions/{acpSessionId}/keep-alive", errors = arrayOf(BusinessErrorCode.SESSION_NOT_FOUND))
             .command(acpSessionUrl, BusinessBudget.W)
 
+    public val createAcpAskUser: BusinessHttpRoute<BusinessParameters.AcpSession, BusinessRequests.CreateAcpAsk, AcpAskUserEntry> =
+        acp("P24", "createAcpAskUser", "/acp/sessions/{acpSessionId}/asks",
+            policy = BusinessPolicy.AcpCliOwnSessionScoped,
+            errors = arrayOf(BusinessErrorCode.SESSION_NOT_FOUND, BusinessErrorCode.INVALID_REQUEST, BusinessErrorCode.UNAVAILABLE),
+        ).post(acpSessionUrl, BusinessRequests.CreateAcpAsk.serializer(), AcpAskUserEntry.serializer(), BusinessBudget.W)
+
+    public val submitAcpAskUserAnswer: BusinessHttpRoute<BusinessParameters.AcpAsk, BusinessRequests.SubmitAcpAnswer, AcpAskUserEntry> =
+        acp("P25", "submitAcpAskUserAnswer", "/acp/sessions/{acpSessionId}/asks/{askId}/answer",
+            policy = BusinessPolicy.OperatorOnly,
+            errors = arrayOf(BusinessErrorCode.SESSION_NOT_FOUND, BusinessErrorCode.ASK_NOT_FOUND,
+                BusinessErrorCode.ASK_ALREADY_ANSWERED, BusinessErrorCode.INVALID_REQUEST, BusinessErrorCode.UNAVAILABLE),
+        ).post(acpAskUrl, BusinessRequests.SubmitAcpAnswer.serializer(), AcpAskUserEntry.serializer(), BusinessBudget.W)
+
+    public val awaitAcpAskUserAnswer: BusinessHttpRoute<BusinessParameters.AcpAsk, Unit, AcpAskUserAnswer> =
+        acp("P26", "awaitAcpAskUserAnswer", "/acp/sessions/{acpSessionId}/asks/{askId}/await",
+            policy = BusinessPolicy.AcpCliOwnSessionScoped,
+            errors = arrayOf(BusinessErrorCode.SESSION_NOT_FOUND, BusinessErrorCode.ASK_NOT_FOUND, BusinessErrorCode.UNAVAILABLE),
+        ).watch(acpAskUrl, AcpAskUserAnswer.serializer(), BusinessRecovery.FiniteStream)
+
+    public val countCommitsIn: BusinessHttpRoute<BusinessParameters.AcpSession, BusinessRequests.CountAcpCommits, Int> =
+        acp("P27", "countCommitsIn", "/acp/sessions/{acpSessionId}/commits/count",
+            policy = BusinessPolicy.AcpCliOwnSessionScoped,
+            errors = arrayOf(BusinessErrorCode.SESSION_NOT_FOUND, BusinessErrorCode.INVALID_REQUEST),
+        ).post(acpSessionUrl, BusinessRequests.CountAcpCommits.serializer(), Int.serializer(), BusinessBudget.Q)
+
+    public val queryCommits: BusinessHttpRoute<BusinessParameters.AcpSession, BusinessRequests.QueryAcpCommits, AcpCommitPage> =
+        acp("P28", "queryCommits", "/acp/sessions/{acpSessionId}/commits/query",
+            policy = BusinessPolicy.AcpCliOwnSessionScoped,
+            errors = arrayOf(BusinessErrorCode.SESSION_NOT_FOUND, BusinessErrorCode.INVALID_REQUEST),
+        ).post(acpSessionUrl, BusinessRequests.QueryAcpCommits.serializer(), AcpCommitPage.serializer(), BusinessBudget.QX)
+
     public val all: List<BusinessHttpRoute<*, *, *>> = listOf(
         listEnvironments,
         listConfigs,
@@ -194,5 +229,10 @@ public object AcpBusinessRoutes {
         streamCatalogNonce,
         followText,
         keepSessionAlive,
+        createAcpAskUser,
+        submitAcpAskUserAnswer,
+        awaitAcpAskUserAnswer,
+        countCommitsIn,
+        queryCommits,
     )
 }

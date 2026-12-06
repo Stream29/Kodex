@@ -4,11 +4,19 @@ package io.github.stream29.kodex.app.acp
 
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.acp.contract.AcpActiveToolCall
+import io.github.stream29.kodex.acp.contract.AcpAskUserAnswer
+import io.github.stream29.kodex.acp.contract.AcpAskUserArgs
+import io.github.stream29.kodex.acp.contract.AcpAskUserEntry
+import io.github.stream29.kodex.acp.contract.AcpAskUserQuestion
+import io.github.stream29.kodex.acp.contract.AcpAskUserQuestionAnswer
+import io.github.stream29.kodex.acp.contract.AcpAskUserQuestionOption
+import io.github.stream29.kodex.acp.contract.AcpAskUserSnapshot
+import io.github.stream29.kodex.acp.contract.AcpAskUserSource
+import io.github.stream29.kodex.acp.contract.AcpCommitType
 import io.github.stream29.kodex.acp.contract.AcpContextUsage
+import io.github.stream29.kodex.acp.contract.AcpContractJson
 import io.github.stream29.kodex.acp.contract.AcpEventType
 import io.github.stream29.kodex.acp.contract.AcpPromptPart
-import io.github.stream29.kodex.acp.contract.AcpQuestion
-import io.github.stream29.kodex.acp.contract.AcpReadView
 import io.github.stream29.kodex.acp.contract.AcpRunningPhase
 import io.github.stream29.kodex.acp.contract.AcpSessionStateValue
 import io.github.stream29.kodex.acp.contract.AcpSessionStreamEvent
@@ -22,222 +30,106 @@ import kotlinx.coroutines.test.runTest
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
+import kotlin.test.assertNotNull
 import kotlin.test.assertNull
+import kotlin.test.assertSame
 import kotlin.test.assertTrue
-import kotlin.time.Instant
+import kotlin.time.Duration.Companion.seconds
+
+private val colors = listOf(
+    AcpAskUserQuestionOption("Blue", "Cool"),
+    AcpAskUserQuestionOption("Red", "Warm"),
+)
+
+private val survey = AcpAskUserArgs(listOf(
+    AcpAskUserQuestion("colors", "Colors", "Which colors?", isOther = true, options = colors, isMultiSelect = true),
+    AcpAskUserQuestion("single", "Single", "Which primary?", options = colors),
+    AcpAskUserQuestion("secret", "Secret", "Access code?", isSecret = true),
+))
+
+private fun pendingAsk(id: Int = 1, source: AcpAskUserSource = AcpAskUserSource.KodexAsk) =
+    AcpAskUserEntry(id, survey, null, source, testTime)
+
+private fun askPayload(vararg entries: AcpAskUserEntry): String =
+    AcpContractJson.encodeToString(AcpAskUserSnapshot.serializer(), AcpAskUserSnapshot(entries.toList()))
 
 val acpSessionTabViewModelTest by testSuite {
-    test("follows both live text keys and clears both when the session becomes idle") {
-        runTest {
-            val business = FakeAcpBusiness()
-            val message = MutableSharedFlow<String>()
-            val thought = MutableSharedFlow<String>()
-            val running = testRunning.copy(activeTextKey = "message", activeThoughtKey = "thought")
-            business.sessions[testSessionId] = acpSession().copy(state = running)
-            business.textStream = mapOf("message" to message, "thought" to thought)::getValue
-            createAcpSessionTabViewModel(this, business, testSessionId).use { vm ->
-                runCurrent()
-                message.emit("Hello")
-                thought.emit("Let me")
-                message.emit(" world")
-                thought.emit(" check")
-                runCurrent()
-                assertEquals("Hello world", vm.state.value.liveMessageText)
-                assertEquals("Let me check", vm.state.value.liveThoughtText)
-
-                val cancelling = running.copy(phase = AcpRunningPhase.Cancelling)
-                business.events.emit(AcpSessionStreamEvent.StateChanged(cancelling, true, -1, 0))
-                runCurrent()
-                assertEquals("Hello world", vm.state.value.liveMessageText)
-                assertEquals("Let me check", vm.state.value.liveThoughtText)
-
-                business.events.emit(AcpSessionStreamEvent.StateChanged(AcpSessionStateValue.Idle, true, -1, 0))
-                runCurrent()
-                assertEquals("", vm.state.value.liveMessageText)
-                assertEquals("", vm.state.value.liveThoughtText)
-                assertEquals(0, message.subscriptionCount.value)
-                assertEquals(0, thought.subscriptionCount.value)
-            }
-        }
-    }
-
-    test("retired text stays cleared as history arrives while a replacement key is streaming") {
+    test("coalesces text at 50 ms, swaps independent keys, and clears transient state on idle and close") {
         runTest {
             val business = FakeAcpBusiness()
             val message = MutableSharedFlow<String>()
             val thought = MutableSharedFlow<String>()
             val replacement = MutableSharedFlow<String>()
-            val running = testRunning.copy(activeTextKey = "message", activeThoughtKey = "thought")
-            business.textStream = mapOf("message" to message, "thought" to thought, "replacement" to replacement)::getValue
-            createAcpSessionTabViewModel(this, business, testSessionId).use { vm ->
-                runCurrent()
-                business.events.emit(AcpSessionStreamEvent.StateChanged(running, true, -1, 0))
-                runCurrent()
-                message.emit("Old message")
-                thought.emit("Old thought")
-                runCurrent()
-
-                val rotated = running.copy(activeTextKey = "replacement", activeThoughtKey = null)
-                business.events.emit(AcpSessionStreamEvent.StateChanged(rotated, true, -1, 0))
-                runCurrent()
-                assertEquals("", vm.state.value.liveMessageText)
-                assertEquals("", vm.state.value.liveThoughtText)
-                assertEquals(0, message.subscriptionCount.value)
-                assertEquals(0, thought.subscriptionCount.value)
-                replacement.emit("New message")
-
-                business.events.emit(AcpSessionStreamEvent.RecordAppended(
-                    acpRecord(0, AcpEventType.AgentMessage, """{"text":"Old message"}"""),
-                ))
-                business.events.emit(AcpSessionStreamEvent.RecordAppended(
-                    acpRecord(1, AcpEventType.AgentThought, """{"text":"Old thought"}"""),
-                ))
-                runCurrent()
-                assertEquals(listOf(0, 1), vm.state.value.timeline.map { it.seq })
-                assertEquals("New message", vm.state.value.liveMessageText)
-                assertEquals("", vm.state.value.liveThoughtText)
-            }
-            runCurrent()
-            assertEquals(0, replacement.subscriptionCount.value)
-        }
-    }
-
-    test("running state preserves active tool calls separately from persisted history") {
-        runTest {
-            val business = FakeAcpBusiness()
             val calls = listOf(
                 AcpActiveToolCall("read", "Read project", "in_progress", "read", "src/Main.kt"),
                 AcpActiveToolCall("check", "Run checks", "pending"),
             )
-            val running = testRunning.copy(activeToolCalls = calls)
+            val running = testRunning.copy(activeTextKey = "message", activeThoughtKey = "thought", activeToolCalls = calls)
+            business.sessions[testSessionId] = acpSession().copy(state = running)
+            business.textStream = mapOf("message" to message, "thought" to thought, "replacement" to replacement)::getValue
             createAcpSessionTabViewModel(backgroundScope, business, testSessionId).use { vm ->
                 runCurrent()
-                business.events.emit(AcpSessionStreamEvent.StateChanged(running, true, -1, 0))
+                val history = vm.history
+                assertEquals(calls, history.activeToolCalls.value)
+                assertNotNull(history.activeTurnDuration.value)
+                message.emit("Hello")
+                thought.emit("Let me")
+                message.emit(" world")
+                thought.emit(" check")
                 runCurrent()
-                assertEquals(calls, assertIs<AcpSessionStateValue.Running>(vm.state.value.session?.state).activeToolCalls)
-                assertTrue(vm.state.value.timeline.isEmpty())
-            }
-        }
-    }
-
-    test("projects persisted timestamps, structured tool actions, and turn boundaries") {
-        fun record(seq: Int, type: AcpEventType, payload: String, millis: Long) =
-            acpRecord(seq, type, payload).copy(createdAt = Instant.fromEpochMilliseconds(millis))
-
-        val records = listOf(
-            record(0, AcpEventType.UserMessage, """{"text":"Inspect the project"}""", 0),
-            record(1, AcpEventType.AgentThought, """{"text":"Check the sources"}""", 6_400),
-            record(2, AcpEventType.ToolCall, """{
-                "title":"Read source","name":"read_file","kind":"read","status":"completed",
-                "locations":[{"path":"src/Main.kt","line":8}],
-                "rawInput":{"limit":12},"content":[{"type":"content","content":{"type":"text","text":"Source excerpt"}}]
-            }""", 16_500),
-            record(3, AcpEventType.ConfigOptionUpdate, "{}", 17_000),
-            record(4, AcpEventType.ToolCall, """{
-                "name":"terminal","kind":"execute","status":"failed","args":{"command":"gradle check"},
-                "rawOutput":{"exitCode":1}
-            }""", 17_420),
-            record(5, AcpEventType.Plan, """{"entries":[{"content":"Run checks","status":"in_progress"}]}""", 18_420),
-            record(6, AcpEventType.AgentMessage, """{"text":"Checks finished"}""", 91_000),
-            record(7, AcpEventType.TurnFinished, """{"stopReason":"end_turn"}""", 92_000),
-            record(8, AcpEventType.UserMessage, """{"text":"Try again"}""", 15_327_000),
-            record(9, AcpEventType.Error, """{"message":"Interrupted"}""", 15_327_000),
-            record(10, AcpEventType.TurnFinished, """{"stopReason":"cancelled"}""", 15_329_000),
-            record(11, AcpEventType.TurnFinished, "{malformed", 15_330_000),
-        )
-        val timeline = projectAcpTimeline(records)
-        assertEquals(listOf(0, 1, 2, 5, 6, 7, 8, 9, 10, 11), timeline.map { it.seq })
-        assertEquals(timeline.map { records[it.seq].createdAt }, timeline.map { it.createdAt })
-        assertEquals(
-            listOf(null, "+6.4s", "+10.1s", "+1s", "+1m 13s", null, "+4h 13m 55s", "+0s", null, null),
-            timeline.map { it.elapsedLabel },
-        )
-        val (read, run) = assertIs<AcpTimelineItem.ToolGroup>(timeline[2]).actions
-        assertEquals(listOf(records[2].createdAt, records[4].createdAt), listOf(read.createdAt, run.createdAt))
-        assertEquals(listOf("+10.1s", "+920ms"), listOf(read.elapsedLabel, run.elapsedLabel))
-        assertEquals("read_file", read.toolName)
-        assertEquals("read", read.kind)
-        assertEquals("src/Main.kt:8", read.inputSummary)
-        val readDetails = requireNotNull(read.detailJson)
-        assertTrue("\n    \"rawInput\"" in readDetails && "\"limit\": 12" in readDetails)
-        assertTrue("\"locations\"" in readDetails && "Source excerpt" in readDetails)
-        assertEquals("gradle check", run.inputSummary)
-        assertTrue("\"exitCode\": 1" in requireNotNull(run.detailJson))
-        assertEquals(listOf(AcpPlanEntry("Run checks", "in_progress")), assertIs<AcpTimelineItem.Plan>(timeline[3]).entries)
-        assertEquals(AcpTimelineItem.TurnDivider(7, "Worked for 1m 32s", "end_turn", records[7].createdAt), timeline[5])
-        assertEquals(AcpTimelineItem.TurnDivider(10, "Cancelled", "cancelled", records[10].createdAt), timeline[8])
-        assertEquals(AcpTimelineItem.TurnDivider(11, "Turn finished", null, records[11].createdAt), timeline[9])
-    }
-
-    test("loads the last 100 full records and merges snapshots, replay and live updates") {
-        runTest {
-            val business = FakeAcpBusiness()
-            business.records += (0..99).map { acpRecord(it, AcpEventType.UsageUpdate, "{}") }
-            business.records += listOf(
-                acpRecord(100, AcpEventType.UserMessage, """{"parts":[{"type":"text","text":"Prompt"},{"type":"image"}]}"""),
-                acpRecord(101, AcpEventType.AgentThought, """{"text":"Thought"}"""),
-                acpRecord(102, AcpEventType.ToolCall, """{"title":"Read","status":"completed"}"""),
-                acpRecord(103, AcpEventType.ConfigOptionUpdate, "{}"),
-                acpRecord(104, AcpEventType.ToolCall, """{"name":"List","status":"failed"}"""),
-                acpRecord(105, AcpEventType.Plan, """{"entries":[{"content":"Run checks","status":"pending"}]}"""),
-            )
-            business.sessions[testSessionId] = acpSession().copy(latestSeq = 105)
-            createAcpSessionTabViewModel(backgroundScope, business, testSessionId).use { vm ->
+                assertEquals("", history.liveMessageText.value)
+                assertEquals("", history.liveThoughtText.value)
+                advanceTimeBy(50)
                 runCurrent()
-                assertEquals(listOf(testSessionId), business.sessionReads)
-                assertEquals(FakeAcpBusiness.Read(testSessionId, 5, null, 100, AcpReadView.Full), business.reads.single())
-                assertEquals(testSessionId, business.subscriptions.single().first)
-                assertEquals(105, business.subscriptions.single().second)
-                val group = assertIs<AcpTimelineItem.ToolGroup>(vm.state.value.timeline[2])
-                assertEquals(listOf(
-                    AcpTimelineItem.User(100, "Prompt", 1, testTime),
-                    AcpTimelineItem.Thought(101, "Thought", testTime, "+0s"),
-                    AcpTimelineItem.ToolGroup(102, group.actions, testTime, "+0s"),
-                    AcpTimelineItem.Plan(105, listOf(AcpPlanEntry("Run checks", "pending")), testTime, "+0s"),
-                ), vm.state.value.timeline)
-                assertEquals(listOf(102, 104), group.actions.map { it.seq })
-                assertEquals(listOf("Read", "List"), group.actions.map { it.title })
-                assertEquals(listOf("completed", "failed"), group.actions.map { it.status })
+                assertEquals("Hello world", history.liveMessageText.value)
+                assertEquals("Let me check", history.liveThoughtText.value)
 
-                val assistant = acpRecord(106, AcpEventType.AgentMessage, """{"text":"Done"}""")
-                val error = acpRecord(107, AcpEventType.Error, """{"message":"Disconnected"}""")
-                business.records += listOf(assistant, error)
-                val snapshot = acpSession().copy(title = "Live title", latestSeq = 107)
-                business.events.emit(AcpSessionStreamEvent.Snapshot(snapshot))
-                business.events.emit(AcpSessionStreamEvent.RecordAppended(assistant))
-                business.events.emit(AcpSessionStreamEvent.RecordAppended(error))
-                val config = snapshot.configOptions.map { it.copy(currentValue = "other") }
-                val usage = AcpContextUsage(25, 100)
-                business.events.emit(AcpSessionStreamEvent.StateChanged(testRunning, true, 107, 2, config, usage))
+                val rotated = running.copy(activeTextKey = "replacement", activeThoughtKey = null)
+                message.emit(" must not leak")
+                business.events.emit(AcpSessionStreamEvent.StateChanged(rotated, true, -1, 0))
                 runCurrent()
-                assertEquals(105, business.reads.last().afterSeq)
-                assertEquals(listOf(
-                    AcpTimelineItem.Assistant(106, "Done", testTime, "+0s"),
-                    AcpTimelineItem.Error(107, "Disconnected", testTime, "+0s"),
-                ), vm.state.value.timeline.takeLast(2))
-                assertEquals(snapshot.copy(state = testRunning, pendingInputCount = 2, configOptions = config, usage = usage),
-                    vm.state.value.session)
-                assertEquals(AcpStreamStatus.Live, vm.state.value.streamStatus)
-                assertTrue(business.submitted.isEmpty())
+                assertEquals("", history.liveMessageText.value)
+                assertEquals("", history.liveThoughtText.value)
+                assertEquals(0, message.subscriptionCount.value)
+                assertEquals(0, thought.subscriptionCount.value)
+                replacement.emit("New message")
+                business.commits += listOf(
+                    acpCommit(0, AcpCommitType.AssistantMessage, """{"text":"Hello world"}"""),
+                    acpCommit(2, AcpCommitType.Reasoning, """{"text":"Let me check"}"""),
+                )
+                business.signal(2, AcpEventType.AgentThought)
+                advanceTimeBy(50)
+                runCurrent()
+                assertEquals(listOf(2, 0), history.window.value.rows().map { it.commitIndex })
+                assertEquals("Let me check", assertIs<AcpReasoningItem>(history.window.value.peek(0)).text)
+                assertEquals("New message", history.liveMessageText.value)
+                assertEquals("", history.liveThoughtText.value)
+
+                business.events.emit(AcpSessionStreamEvent.StateChanged(AcpSessionStateValue.Idle, true, 2, 0))
+                runCurrent()
+                assertEquals("", history.liveMessageText.value)
+                assertEquals(emptyList(), history.activeToolCalls.value)
+                assertNull(history.activeTurnDuration.value)
             }
             runCurrent()
+            assertEquals(0, replacement.subscriptionCount.value)
             assertEquals(0, business.events.subscriptionCount.value)
             assertTrue(business.stopped.isEmpty())
         }
     }
 
-    test("reconnects at the consumed cursor and fills an out-of-order record before displaying it") {
+    test("resumes SSE at its consumed cursor and queries through sparse, duplicate, and out-of-order signals") {
         runTest {
             val business = FakeAcpBusiness()
             val firstStream = Channel<AcpSessionStreamEvent>(Channel.UNLIMITED)
             business.stream = { if (business.subscriptions.size == 1) firstStream.receiveAsFlow() else business.events }
             createAcpSessionTabViewModel(backgroundScope, business, testSessionId).use { vm ->
                 runCurrent()
-                val first = acpRecord(0, AcpEventType.AgentMessage, """{"text":"First"}""")
-                business.records += first
-                firstStream.send(AcpSessionStreamEvent.RecordAppended(first))
+                val composer = vm.composer
+                business.commits += acpCommit(0, AcpCommitType.UserMessage)
+                firstStream.send(AcpSessionStreamEvent.RecordAppended(acpRecord(0, AcpEventType.UserMessage, "{}")))
                 runCurrent()
-                vm.setDraftText("Stay on the tab")
+                composer.update("Stay on the tab", 4)
                 firstStream.close(IllegalStateException("connection lost"))
                 runCurrent()
                 assertEquals(AcpStreamStatus.Reconnecting, vm.state.value.streamStatus)
@@ -246,95 +138,258 @@ val acpSessionTabViewModelTest by testSuite {
                 advanceTimeBy(1_000)
                 runCurrent()
                 assertEquals(listOf<Int?>(-1, 0), business.subscriptions.map { it.second })
-                val second = acpRecord(1, AcpEventType.AgentMessage, """{"text":"Second"}""")
-                val third = acpRecord(2, AcpEventType.AgentMessage, """{"text":"Third"}""")
-                business.records += listOf(second, third)
-                business.events.emit(AcpSessionStreamEvent.RecordAppended(third))
-                business.events.emit(AcpSessionStreamEvent.RecordAppended(second))
+                business.commits += listOf(
+                    acpCommit(3, AcpCommitType.AssistantMessage),
+                    acpCommit(7, AcpCommitType.Plan, """{"entries":[{"content":"Run checks","status":"pending"}]}"""),
+                )
+                val snapshot = acpSession().copy(title = "Live title", latestSeq = 7)
+                business.events.emit(AcpSessionStreamEvent.Snapshot(snapshot))
+                business.signal(7)
+                business.signal(3)
+                val config = snapshot.configOptions.map { it.copy(currentValue = "other") }
+                val usage = AcpContextUsage(25, 100)
+                business.events.emit(AcpSessionStreamEvent.StateChanged(testRunning, true, 7, 0, config, usage))
+                business.events.emit(AcpSessionStreamEvent.StateChanged(AcpSessionStateValue.Idle, true, 3, 0))
                 runCurrent()
-                assertEquals(listOf(0, 1, 2), vm.state.value.timeline.map { it.seq })
-                assertEquals("Stay on the tab", vm.state.value.draft.text)
+                assertEquals(listOf(7, 3, 0), vm.history.window.value.rows().map { it.commitIndex })
+                assertEquals(snapshot.copy(state = testRunning, configOptions = config, usage = usage), vm.state.value.session)
+                assertEquals("Stay on the tab", composer.state.value.text)
+                assertEquals(4, composer.state.value.cursorOffset)
+                assertSame(composer, vm.composer)
                 assertEquals(AcpStreamStatus.Live, vm.state.value.streamStatus)
                 assertNull(vm.state.value.streamError)
+                assertTrue(business.submitted.isEmpty())
             }
         }
     }
 
-    test("routes normal prompts and current answers through submit; rejects a stale answer callback") {
+    test("a live turn finish attaches duration to the final assistant without duplicating divider or rows") {
         runTest {
-            val business = FakeAcpBusiness()
+            val business = FakeAcpBusiness().apply {
+                seedHistory(listOf(acpCommit(0, AcpCommitType.UserMessage), acpCommit(1, AcpCommitType.AssistantMessage)))
+            }
             createAcpSessionTabViewModel(backgroundScope, business, testSessionId).use { vm ->
                 runCurrent()
-                vm.setDraftText("Hello")
-                val image = AcpPromptPart.Image("aW1hZ2U=", "image/png")
-                vm.setDraftImages(listOf(image))
-                vm.submitPrompt(vm.state.value.draft.revision)
+                vm.history.requestScrollToCommitIndex(1)
                 runCurrent()
-                assertEquals(FakeAcpBusiness.Submission(testSessionId, listOf(AcpPromptPart.Text("Hello"), image),
-                    answer = false, queued = false), business.submitted.single())
-                assertEquals("", vm.state.value.draft.text)
-                assertTrue(vm.state.value.draft.images.isEmpty())
-                assertEquals(testRunning, vm.state.value.session?.state)
-
-                val question = AcpSessionStateValue.AwaitingAnswer(listOf(AcpQuestion("Continue?", listOf("Yes", "No"))))
-                business.sessions[testSessionId] = acpSession().copy(state = question, pendingInputCount = 3)
-                business.events.emit(AcpSessionStreamEvent.StateChanged(question, true, -1, 3))
+                val effect = assertNotNull(vm.history.pendingScrollEffect.value)
+                assertNull(assertIs<AcpHistoryItem.Assistant>(vm.history.window.value.peek(0)).turnDuration)
+                business.commits += acpCommit(2, AcpCommitType.TurnFinished, """{"stopReason":"end_turn"}""")
+                business.signal(2, AcpEventType.TurnFinished)
                 runCurrent()
-                vm.setDraftText("Yes")
-                val answerRevision = vm.state.value.draft.revision
-                vm.submitPrompt(answerRevision)
-                runCurrent()
-                assertEquals(1, business.submitted.size)
-                vm.submitPrompt(answerRevision, question)
-                runCurrent()
-                assertEquals(FakeAcpBusiness.Submission(testSessionId, listOf(AcpPromptPart.Text("Yes")),
-                    answer = true, queued = false), business.submitted.last())
-                assertEquals(3, vm.state.value.session?.pendingInputCount)
-                vm.setDraftText("Don't send as a new prompt")
-                vm.submitPrompt(vm.state.value.draft.revision, question)
-                runCurrent()
-                assertEquals(2, business.submitted.size)
-                assertEquals(testRunning, vm.state.value.session?.state)
+                val rows = vm.history.window.value.rows()
+                assertEquals(listOf(1, 0), rows.map { it.commitIndex })
+                assertEquals(2.seconds, assertIs<AcpHistoryItem.Assistant>(rows[0]).turnDuration)
+                val replacement = assertNotNull(vm.history.pendingScrollEffect.value)
+                assertSame(rows[0], assertIs<AcpHistoryScrollTarget.Item>(replacement.target).item)
+                vm.history.acknowledgeScrollEffect(effect)
+                assertSame(replacement, vm.history.pendingScrollEffect.value)
             }
         }
     }
 
-    test("keeps edits and a newer stream state while a prompt receipt is in flight") {
+    test("structured asks guard id and revision, preserve failures, and leave the composer draft alone") {
+        runTest {
+            val business = FakeAcpBusiness()
+            val ask = pendingAsk(source = AcpAskUserSource.AcpNative)
+            val detached = AcpSessionStateValue.Detached()
+            business.sessions[testSessionId] = acpSession().copy(online = false, state = detached, pendingAsk = ask)
+            createAcpSessionTabViewModel(backgroundScope, business, testSessionId).use { vm ->
+                runCurrent()
+                val composer = vm.composer
+                composer.update("Next prompt", 3)
+                val child = vm.askUser
+                val initial = assertIs<AcpAskUserState.Pending>(child.state.value)
+                assertTrue(composer.state.value.awaitingAnswer)
+                assertFalse(initial.canSubmit)
+                child.selectOption(999, "colors", "Blue")
+                child.selectOption(ask.askId, "colors", "Undefined")
+                child.selectOther(ask.askId, "single")
+                child.setOtherText(ask.askId, "colors", "before selecting Other")
+                assertSame(initial, child.state.value)
+
+                child.selectOption(ask.askId, "colors", "Red")
+                child.selectOption(ask.askId, "colors", "Blue")
+                child.selectOther(ask.askId, "colors")
+                child.selectOption(ask.askId, "single", "Red")
+                child.selectOption(ask.askId, "single", "Blue")
+                child.setOtherText(ask.askId, "secret", "private")
+                assertFalse(assertIs<AcpAskUserState.Pending>(child.state.value).canSubmit)
+                child.setOtherText(ask.askId, "colors", "Green")
+                val filled = assertIs<AcpAskUserState.Pending>(child.state.value)
+                assertTrue(filled.canSubmit)
+                child.submit(ask.askId, initial.revision)
+                child.submit(999, filled.revision)
+                runCurrent()
+                assertTrue(business.answers.isEmpty())
+                assertTrue(business.submitted.isEmpty())
+
+                business.answerFailure = IllegalStateException("try again")
+                child.submit(ask.askId, filled.revision)
+                child.submit(ask.askId, filled.revision)
+                runCurrent()
+                val failed = assertIs<AcpAskUserState.Pending>(child.state.value)
+                assertEquals(AcpAskUserSubmission.Failed("try again"), failed.submission)
+                assertEquals(filled.answers, failed.answers)
+                assertEquals(filled.revision, failed.revision)
+                assertTrue(failed.canSubmit)
+                assertEquals(1, business.answers.size)
+
+                business.answerFailure = null
+                child.submit(ask.askId, failed.revision)
+                runCurrent()
+                val expected = AcpAskUserAnswer(mapOf(
+                    "colors" to AcpAskUserQuestionAnswer(listOf("Blue", "Red", "Green")),
+                    "single" to AcpAskUserQuestionAnswer(listOf("Blue")),
+                    "secret" to AcpAskUserQuestionAnswer(listOf("private")),
+                ))
+                assertEquals(listOf(1 to expected, 1 to expected), business.answers)
+                business.events.emit(AcpSessionStreamEvent.Snapshot(business.sessions.getValue(testSessionId)))
+                runCurrent()
+                assertEquals(AcpAskUserState.Idle, child.state.value, "an old snapshot cannot resurrect the answered form")
+                assertFalse(composer.state.value.awaitingAnswer)
+                assertEquals("Next prompt", composer.state.value.text)
+                assertEquals(3, composer.state.value.cursorOffset)
+                assertTrue(business.submitted.isEmpty())
+            }
+        }
+    }
+
+    test("new pending ask is not cleared by a previous ask receipt and old callbacks cannot submit it") {
+        runTest {
+            val business = FakeAcpBusiness()
+            val first = pendingAsk()
+            val second = pendingAsk(2, AcpAskUserSource.AcpNative)
+            business.sessions[testSessionId] = acpSession().copy(pendingAsk = first)
+            business.answerGate = CompletableDeferred()
+            createAcpSessionTabViewModel(backgroundScope, business, testSessionId).use { vm ->
+                runCurrent()
+                val ask = vm.askUser
+                ask.selectOption(1, "colors", "Blue")
+                ask.selectOption(1, "single", "Red")
+                ask.setOtherText(1, "secret", "first")
+                val filled = assertIs<AcpAskUserState.Pending>(ask.state.value)
+                ask.submit(1, filled.revision)
+                runCurrent()
+                assertEquals(AcpAskUserSubmission.Submitting, assertIs<AcpAskUserState.Pending>(ask.state.value).submission)
+                business.events.emit(AcpSessionStreamEvent.StateChanged(testRunning, true, -1, 0, pendingAsk = second))
+                runCurrent()
+                val pending = assertIs<AcpAskUserState.Pending>(ask.state.value)
+                assertEquals(2, pending.askId)
+                business.answerGate?.complete(Unit)
+                ask.submit(1, filled.revision)
+                runCurrent()
+                assertSame(pending, ask.state.value)
+                assertTrue(vm.composer.state.value.awaitingAnswer)
+                assertEquals(listOf(1), business.answers.map { it.first })
+            }
+        }
+    }
+
+    test("ordinary prompt goes to the queue, never the structured answer endpoint, even while asking") {
+        runTest {
+            val business = FakeAcpBusiness()
+            business.sessions[testSessionId] = acpSession().copy(state = testRunning, pendingAsk = pendingAsk())
+            createAcpSessionTabViewModel(backgroundScope, business, testSessionId).use { vm ->
+                runCurrent()
+                val composer = vm.composer
+                composer.update("Please continue")
+                val oldRevision = composer.state.value.revision
+                val image = AcpPromptPart.Image("base64 payload", "image/png")
+                composer.setImages(listOf(image))
+                assertTrue(composer.state.value.canSubmit)
+                composer.submit(oldRevision)
+                assertTrue(business.submitted.isEmpty())
+                composer.submit(composer.state.value.revision)
+                runCurrent()
+                assertEquals(
+                    FakeAcpBusiness.Submission(testSessionId, listOf(AcpPromptPart.Text("Please continue"), image), queued = true),
+                    business.submitted.single(),
+                )
+                assertEquals("Please continue\n[image]", acpQueuedPromptPreview(composer.pendingInputs.value.single()))
+                assertEquals("", composer.state.value.text)
+                assertTrue(composer.state.value.images.isEmpty())
+                assertTrue(composer.state.value.awaitingAnswer)
+                assertIs<AcpAskUserState.Pending>(vm.askUser.state.value)
+                assertTrue(business.answers.isEmpty())
+            }
+        }
+    }
+
+    test("cumulative answered forms are emitted once per transition and redacted in index presentation") {
+        runTest {
+            val business = FakeAcpBusiness()
+            val first = pendingAsk()
+            val second = pendingAsk(2, AcpAskUserSource.AcpNative)
+            val firstAnswer = first.copy(answer = AcpAskUserAnswer(mapOf(
+                "colors" to AcpAskUserQuestionAnswer(listOf("Blue", "Cyan")),
+                "secret" to AcpAskUserQuestionAnswer(listOf("private secret")),
+            )))
+            val secondAnswer = second.copy(answer = AcpAskUserAnswer(mapOf("single" to AcpAskUserQuestionAnswer(listOf("Red")))))
+            business.seedHistory(listOf(
+                acpCommit(0, AcpCommitType.AskUserSnapshot, askPayload(first)),
+                acpCommit(1, AcpCommitType.AskUserSnapshot, askPayload(firstAnswer)),
+                acpCommit(3, AcpCommitType.AskUserSnapshot, askPayload(firstAnswer, second)),
+                acpCommit(4, AcpCommitType.AskUserSnapshot, askPayload(firstAnswer, secondAnswer)),
+            ))
+            createAcpSessionTabViewModel(backgroundScope, business, testSessionId).use { vm ->
+                runCurrent()
+                assertEquals(listOf(4, 1), vm.history.window.value.rows().map { it.commitIndex })
+                val historical = assertIs<AcpHistoryItem.AskUser>(vm.history.window.value.peek(1))
+                val answered = acpAnsweredQuestions(historical.entry)
+                assertEquals(AcpAnsweredValuePresentation("Blue", "Cool", isOther = false, isSecret = false), answered[0].answers[0])
+                assertEquals(AcpAnsweredValuePresentation("Cyan", null, isOther = true, isSecret = false), answered[0].answers[1])
+                assertEquals(AcpAnsweredValuePresentation("[hidden]", null, isOther = false, isSecret = true), answered[2].answers.single())
+                val index = vm.historyIndex.window.value.entries
+                assertEquals(listOf(1, 4), index.map { it.commitIndex })
+                assertFalse(index.any { "private secret" in it.summary || "private secret" in it.detail })
+                assertTrue("Other: Cyan" in index[0].detail)
+                assertTrue("[hidden]" in index[0].detail)
+            }
+        }
+    }
+
+    test("prompt receipt cannot replace newer state or draft, and a failed send preserves the draft") {
         runTest {
             val business = FakeAcpBusiness()
             val gate = CompletableDeferred<Unit>()
             business.submitGate = gate
             createAcpSessionTabViewModel(backgroundScope, business, testSessionId).use { vm ->
                 runCurrent()
-                vm.setDraftText("Send me")
-                vm.submitPrompt(vm.state.value.draft.revision)
+                val composer = vm.composer
+                composer.update("Send me")
+                composer.submit(composer.state.value.revision)
                 runCurrent()
-                assertTrue(vm.state.value.submitting)
-                vm.setDraftText("New local edit")
+                assertEquals(AcpComposerSubmission.Submitting, composer.state.value.submission)
+                composer.update("New local edit", 7)
                 business.events.emit(AcpSessionStreamEvent.StateChanged(testRunning, true, -1, 0))
                 business.events.emit(AcpSessionStreamEvent.StateChanged(AcpSessionStateValue.Idle, true, -1, 0))
                 runCurrent()
                 gate.complete(Unit)
                 runCurrent()
                 assertEquals(AcpSessionStateValue.Idle, vm.state.value.session?.state)
-                assertEquals("New local edit", vm.state.value.draft.text)
-                assertFalse(vm.state.value.submitting)
-
+                assertEquals("New local edit", composer.state.value.text)
+                assertEquals(AcpComposerSubmission.Editing, composer.state.value.submission)
                 business.submitFailure = IllegalStateException("submit failed")
-                vm.submitPrompt(vm.state.value.draft.revision)
+                composer.submit(composer.state.value.revision)
                 runCurrent()
-                assertEquals("submit failed", vm.state.value.actionError)
-                assertEquals("New local edit", vm.state.value.draft.text)
+                assertEquals(AcpComposerSubmission.Failed("submit failed"), composer.state.value.submission)
+                assertEquals("New local edit", composer.state.value.text)
+                assertEquals(7, composer.state.value.cursorOffset)
             }
         }
     }
 
-    test("stops the bound session and applies schema-driven config, rename and archive receipts") {
+    test("retains schema configuration, stop, metadata operations, and keep-alive until close") {
         runTest {
             val business = FakeAcpBusiness()
+            business.keepAliveFailure = IllegalStateException("temporary")
             business.sessions[testSessionId] = acpSession().copy(state = testRunning)
             createAcpSessionTabViewModel(backgroundScope, business, testSessionId).use { vm ->
                 runCurrent()
+                assertEquals(listOf(testSessionId), business.keepAlives)
+                assertNull(vm.state.value.actionError)
+                assertNull(vm.state.value.streamError)
                 vm.stopSession()
                 vm.stopSession()
                 runCurrent()
@@ -352,44 +407,27 @@ val acpSessionTabViewModelTest by testSuite {
                     vm.setSessionConfig(id, "other")
                     runCurrent()
                 }
-                assertEquals(listOf("model", "mode", "thought_level").map { Triple(testSessionId, it, "other") },
-                    business.configChanges)
+                assertEquals(
+                    listOf("model", "mode", "thought_level").map { Triple(testSessionId, it, "other") },
+                    business.configChanges,
+                )
                 vm.renameSession("Renamed")
                 vm.setArchived(true)
                 runCurrent()
-                val updated = checkNotNull(vm.state.value.session)
+                val updated = assertNotNull(vm.state.value.session)
                 assertTrue(updated.configOptions.all { it.currentValue == "other" })
                 assertEquals("Renamed", updated.title)
                 assertTrue(updated.archived)
                 assertEquals(cancelling, updated.state)
-                assertEquals(listOf(testSessionId to "Renamed"), business.renames)
-                assertEquals(listOf(testSessionId to true), business.archives)
-            }
-        }
-    }
-
-    test("renews session keep-alive on open and every 20 seconds until closed, tolerating transient failures") {
-        runTest {
-            val business = FakeAcpBusiness()
-            business.keepAliveFailure = IllegalStateException("temporary")
-            createAcpSessionTabViewModel(backgroundScope, business, testSessionId).use { vm ->
-                runCurrent()
-                assertEquals(listOf(testSessionId), business.keepAlives)
-                assertNull(vm.state.value.actionError)
-                assertNull(vm.state.value.streamError)
-
                 business.keepAliveFailure = null
                 advanceTimeBy(20_000)
                 runCurrent()
                 assertEquals(listOf(testSessionId, testSessionId), business.keepAlives)
-
-                advanceTimeBy(20_000)
-                runCurrent()
-                assertEquals(listOf(testSessionId, testSessionId, testSessionId), business.keepAlives)
             }
             advanceTimeBy(40_000)
             runCurrent()
-            assertEquals(3, business.keepAlives.size)
+            assertEquals(2, business.keepAlives.size)
+            assertEquals(listOf(testSessionId), business.stopped)
         }
     }
 }

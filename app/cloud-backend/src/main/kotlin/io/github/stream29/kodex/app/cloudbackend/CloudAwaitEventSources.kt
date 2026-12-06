@@ -2,9 +2,9 @@ package io.github.stream29.kodex.app.cloudbackend
 
 import io.github.stream29.kodex.acp.backend.AcpPubSignal
 import io.github.stream29.kodex.acp.backend.AcpSessionService
+import io.github.stream29.kodex.acp.contract.AcpCommitDirection
+import io.github.stream29.kodex.acp.contract.AcpCommitType
 import io.github.stream29.kodex.acp.contract.AcpContractJson
-import io.github.stream29.kodex.acp.contract.AcpEventType
-import io.github.stream29.kodex.acp.contract.AcpReadView
 import io.github.stream29.kodex.acp.contract.AcpSessionId
 import io.github.stream29.kodex.acp.contract.AcpSessionStateValue
 import io.github.stream29.kodex.agentruntime.contract.AwaitLifecycleObserver
@@ -145,14 +145,15 @@ internal class CloudAwaitEventSources(
         val initial = read()
         suspend fun result(state: AcpSessionStateValue, seq: Int, turnId: String?): AwaitTriggeredEvent.AcpSessionStopped {
             val reason = if (state is AcpSessionStateValue.Running || seq < 0) null else {
-                val tail = acp.readEvents(id, afterSeq = seq - 1, limit = 1, view = AcpReadView.Full)
-                    .records.firstOrNull { it.seq == seq }
+                val tail = acp.queryCommits(
+                    id, seq, seq, setOf(AcpCommitType.TurnFinished, AcpCommitType.Error), AcpCommitDirection.Desc, 1,
+                ).records.singleOrNull()
                 when (tail?.type) {
-                    AcpEventType.TurnFinished -> {
+                    AcpCommitType.TurnFinished -> {
                         val payload = Json.parseToJsonElement(tail.payloadJson) as? JsonObject
                         (payload?.get("stopReason") as? JsonPrimitive)?.content
                     }
-                    AcpEventType.Error -> "failed"
+                    AcpCommitType.Error -> "failed"
                     else -> null
                 }
             }

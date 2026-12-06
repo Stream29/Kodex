@@ -1,8 +1,11 @@
 package io.github.stream29.kodex.cli.acp
 
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Stable
+import com.jakewharton.mosaic.ui.BoxScope
 import io.github.stream29.kodex.acp.contract.AcpSessionId
 import io.github.stream29.kodex.app.acp.AcpCatalogViewModel
+import io.github.stream29.kodex.app.acp.AcpHistoryIndexViewModel
 import io.github.stream29.kodex.app.acp.AcpSessionTabViewModel
 import io.github.stream29.kodex.app.acp.NewAcpSessionViewModel
 import io.github.stream29.kodex.cli.components.LazyListState
@@ -21,6 +24,20 @@ public expect fun MosaicAcpSession(
     rows: Int,
     newLineKey: NewLineKey,
     onOpenSettings: () -> Unit,
+): Unit
+
+/** Widget state retained by the host for the exact ACP History Index child while its tab is open. */
+@Suppress("EXPECT_ACTUAL_CLASSIFIERS_ARE_IN_BETA_WARNING")
+@Stable
+public expect class MosaicAcpHistoryIndexState()
+
+/** Shows an anchored preview on the shared application popup host. */
+@Composable
+public expect fun BoxScope.MosaicAcpHistoryIndexPreview(
+    viewModel: AcpHistoryIndexViewModel,
+    state: MosaicAcpHistoryIndexState,
+    contentColumns: Int,
+    contentRows: Int,
 ): Unit
 
 /** Edits the reusable creation draft without creating or owning a session locally. */

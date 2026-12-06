@@ -59,7 +59,8 @@ val agentContextPrefixRendererTest by testSuite {
 
     test("NoQuestion mode omits kodex ask and instructs autonomous execution") {
         val noQuestionText = renderToolCliInstructions(RequestUserInputMode.NoQuestion)
-        assertFalse(noQuestionText.contains("kodex ask"))
+        assertFalse(renderBuiltInSessionRuntimeInstructions(RequestUserInputMode.NoQuestion).contains("kodex ask"))
+        assertContains(noQuestionText, "For ACP sessions only: `kodex ask create")
         assertFalse(noQuestionText.contains("ask_user_answered"))
         assertContains(noQuestionText, "NoQuestion")
         assertContains(noQuestionText, "kodex agent complete [--agent ID]")
@@ -152,6 +153,7 @@ val agentContextPrefixRendererTest by testSuite {
         assertContains(shared, "kodex terminal (spawn | list | details | read | write | kill)")
         assertContains(shared, "kodex terminal read --follow <terminal-id>")
         assertContains(shared, "kodex event await (--json JSON | --stdin)")
+        assertContains(shared, "For ACP sessions only: `kodex ask create")
         assertFalse("kodex terminal await" in shared)
         for (mode in RequestUserInputMode.entries) {
             val instructions = renderToolCliInstructions(mode)
