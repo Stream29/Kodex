@@ -123,6 +123,9 @@ public class CloudEnvironmentRuntimeBridge(
     initialHub: EnvironmentConnectionHub? = null,
     sharedRedis: SharedRedisClient? = null,
 ) {
+    @Volatile
+    internal var agentEventBus: io.github.stream29.kodex.agenteventbus.AgentEventBus? = null
+
     internal val terminalRedis: SharedRedisClient? = sharedRedis
     @Volatile
     private var attachedTerminalStore: EnvironmentTerminalStore? = null

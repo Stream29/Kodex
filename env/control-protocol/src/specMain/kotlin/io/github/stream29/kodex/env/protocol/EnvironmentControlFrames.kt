@@ -5,10 +5,15 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.mcp.contract.McpCatalogTool
 import io.github.stream29.kodex.mcp.contract.McpClientState
 import io.github.stream29.kodex.openai.CallToolResult
+import kotlinx.serialization.EncodeDefault
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
+
+/** Opt-in WebSocket handshake header; strict v4 peers cannot accept extra hello fields. */
+public const val EnvironmentAcpClientProfilesHeader: String = "Kodex-Acp-Client-Profiles"
 
 /**
  * Canonical JSON codec for Backend <-> Environment Agent control frames.
@@ -203,6 +208,60 @@ public sealed interface EnvironmentControlFrame {
         public val revision: Long,
         public val servers: Map<String, RemoteStdioMcpState>,
     ) : EnvironmentControlFrame
+
+    /** Backend request asking the Environment Agent to open/ensure a transparent ACP stdio bridge. */
+    @Serializable
+    @SerialName("acp_bridge_open")
+    @OptIn(ExperimentalSerializationApi::class)
+    public data class AcpBridgeOpen(
+        public val generation: ConnectionGeneration,
+        public val bridgeId: String,
+        @EncodeDefault(EncodeDefault.Mode.NEVER)
+        public val command: String? = null,
+        @EncodeDefault(EncodeDefault.Mode.NEVER)
+        public val args: List<String> = emptyList(),
+    ) : EnvironmentControlFrame
+
+    /** Backend request asking the Environment Agent to close an open ACP stdio bridge. */
+    @Serializable
+    @SerialName("acp_bridge_close")
+    public data class AcpBridgeClose(
+        public val generation: ConnectionGeneration,
+        public val bridgeId: String,
+    ) : EnvironmentControlFrame
+
+    /** Bidirectional chunked raw byte stream frame for ACP stdio NDJSON-RPC (reassembled by `\n`). */
+    @Serializable
+    @SerialName("acp_stream_chunk")
+    public data class AcpStreamChunk(
+        public val generation: ConnectionGeneration,
+        public val bridgeId: String,
+        public val dataBase64: String,
+    ) : EnvironmentControlFrame
+
+    /** Asynchronous bridge lifecycle notification pushed by the Environment Agent. */
+    @Serializable
+    @SerialName("acp_bridge_state_push")
+    public data class AcpBridgeStatePush(
+        public val generation: ConnectionGeneration,
+        public val bridgeId: String,
+        public val state: AcpBridgeState,
+    ) : EnvironmentControlFrame
+}
+
+/** Lifecycle state reported by an Environment Agent for one hosted ACP stdio bridge. */
+@Serializable
+public sealed interface AcpBridgeState {
+    @Serializable
+    @SerialName("ready")
+    public data object Ready : AcpBridgeState
+
+    @Serializable
+    @SerialName("exited")
+    public data class Exited(
+        public val exitCode: Int? = null,
+        public val message: String? = null,
+    ) : AcpBridgeState
 }
 
 /**

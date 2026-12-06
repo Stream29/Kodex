@@ -5,6 +5,8 @@ import io.github.stream29.kodex.agentruntime.contract.AgentResumeNotAdmittedExce
 import kotlinx.coroutines.ensureActive
 import io.github.oshai.kotlinlogging.KLogger
 import io.github.oshai.kotlinlogging.KotlinLogging
+import io.github.stream29.kodex.agentruntime.contract.AcpAwaitRegistrar
+import io.github.stream29.kodex.agentruntime.contract.AcpAwaitRegistrarContext
 import io.github.stream29.kodex.agentruntime.contract.AgentRuntime
 import io.github.stream29.kodex.agentruntime.contract.AgentStopEvent
 import io.github.stream29.kodex.agentruntime.contract.ConcurrentAgentRuntimeResumeException
@@ -88,6 +90,7 @@ public fun KodexAgentState.buildMasterAgentRuntime(
     admitTurn: suspend (() -> Unit) -> Unit = { claim -> claim() },
     turnStore: TurnStore = this.turnStore,
     environmentId: String,
+    acpAwaitRegistrar: AcpAwaitRegistrar? = coroutineContext[AcpAwaitRegistrarContext]?.registrar,
 ): AgentRuntime {
     val sessionLogger = RuntimeLogger.session(storage.agentId?.value)
     return try {
@@ -126,6 +129,7 @@ public fun KodexAgentState.buildMasterAgentRuntime(
                 invocationId = invocationId,
                 admitTurn = admitTurn,
                 turnStore = turnStore,
+                acpAwaitRegistrar = acpAwaitRegistrar,
             )
         } catch (failure: Throwable) {
             logger.error(failure) { "Agent runtime failed to open." }
@@ -163,6 +167,7 @@ private class AgentRuntimeImpl(
     override val invocationId: String,
     private val admitTurn: suspend (() -> Unit) -> Unit,
     override val turnStore: TurnStore,
+    private val acpAwaitRegistrar: AcpAwaitRegistrar?,
 ) : AgentRuntime, KodexAgentState by delegate {
     private val turnAgentId: AgentId = delegate.agentId ?: AgentId(0)
     private val runningTurnSlot: MutableStateFlow<Job?> = MutableStateFlow(null)
@@ -432,8 +437,15 @@ private class AgentRuntimeImpl(
             }
         }
         val exitedIds = exited.mapTo(mutableSetOf()) { it.sessionId }
-        val completeBatch = hasSteer || missingByCall.isNotEmpty() || unavailableByCall.isNotEmpty() || exited.isNotEmpty() ||
+        val acpChecks = mutableMapOf<String, AcpAwaitCheck>()
+        val completeWithoutAcp = hasSteer || missingByCall.isNotEmpty() || unavailableByCall.isNotEmpty() || exited.isNotEmpty() ||
             awaits.any { it.timeoutAt?.let { deadline -> deadline <= now } == true }
+        if (!completeWithoutAcp) {
+            for (pending in awaits) {
+                acpChecks[pending.callId] = checkAcpAwait(pending)
+            }
+        }
+        val completeBatch = completeWithoutAcp || acpChecks.values.any { it.ready || it.failure != null }
 
         if (exited.isNotEmpty()) {
             turnStore.enqueueControl(
@@ -458,6 +470,8 @@ private class AgentRuntimeImpl(
                 unavailable != null -> StableAwaitEventResult.Failure(
                     "Terminal session(s) became unavailable due to remote disconnect: ${unavailable.joinToString(", ")}",
                 )
+                acpChecks[pending.callId]?.failure != null ->
+                    StableAwaitEventResult.Failure(checkNotNull(acpChecks.getValue(pending.callId).failure))
                 singleTerminalOnly && terminalIds.none { it in exitedIds } &&
                     terminalIds.none { activeSessions[it]?.exitCode?.value != null } ->
                     StableAwaitEventResult.Failure(
@@ -477,16 +491,47 @@ private class AgentRuntimeImpl(
         }
 
         if (records.none { it is PendingAwait }) return@modify AwaitResolution.Completed
-        val owner = agentId
-        if (owner != null) {
-            val armed = records.map { record ->
-                if (record is PendingAwait && record.timeoutAt != null && record.armedForAgentId != owner) {
-                    record.copy(armedForAgentId = owner)
-                } else record
-            }
-            if (armed != records) storage.commit(listOf(UnstableSnapshot(armed)), now)
+        val armed = records.map { record ->
+            if (record is PendingAwait) {
+                record.copy(
+                    armedForAgentId = agentId?.takeIf { record.timeoutAt != null },
+                    acpTargets = acpChecks[record.callId]?.targets ?: record.acpTargets,
+                )
+            } else record
         }
+        if (armed != records) storage.commit(listOf(UnstableSnapshot(armed)), now)
         AwaitResolution.Parked
+    }
+
+    private data class AcpAwaitCheck(
+        val targets: Map<Int, String> = emptyMap(),
+        val ready: Boolean = false,
+        val failure: String? = null,
+    )
+
+    private suspend fun checkAcpAwait(pending: PendingAwait): AcpAwaitCheck {
+        val ids = pending.arguments.events.filterIsInstance<AwaitEventInput.AcpSessionStopped>()
+            .map { it.acpSessionId }.distinct()
+        if (ids.isEmpty()) return AcpAwaitCheck()
+        // An isolated host can still supply an explicit steer without a backing ACP service.
+        val registrar = acpAwaitRegistrar ?: return AcpAwaitCheck()
+        val owner = agentId ?: return AcpAwaitCheck(failure = "A stored agent is required to await ACP sessions.")
+        val targets = pending.acpTargets.toMutableMap()
+        for (id in ids) {
+            when (val state = registrar.state(id)) {
+                AcpAwaitRegistrar.State.Missing -> {
+                    if (id in targets) return AcpAwaitCheck(ready = true)
+                    return AcpAwaitCheck(failure = "Unknown ACP session ID: $id")
+                }
+                AcpAwaitRegistrar.State.Stopped -> return AcpAwaitCheck(ready = true)
+                is AcpAwaitRegistrar.State.Running -> {
+                    val expectedTurn = targets.getOrPut(id) { state.turnId }
+                    if (expectedTurn != state.turnId) return AcpAwaitCheck(ready = true)
+                }
+            }
+        }
+        val ready = targets.any { (id, turnId) -> registrar.registerOrCheckReady(id, turnId, owner) }
+        return AcpAwaitCheck(targets, ready)
     }
 
     private enum class AwaitResolution { Inactive, Completed, Parked }

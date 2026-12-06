@@ -195,7 +195,10 @@ val cliCommandsTest by testSuite {
             listOf("agent", "fork"), listOf("agent", "compact"), listOf("agent", "clear-pending"),
             listOf("agent", "sql"),
             listOf("search"), listOf("image"),
-            listOf("mcp"), listOf("mcp", "status"),
+            listOf("mcp"), listOf("mcp", "list"), listOf("mcp", "status"),
+            listOf("mcp", "add"), listOf("mcp", "remove"),
+            listOf("mcp", "reconnect"), listOf("mcp", "enable"), listOf("mcp", "disable"),
+            listOf("mcp", "login"), listOf("mcp", "logout"),
             listOf("settings"), listOf("settings", "get"), listOf("settings", "set"),
             listOf("tool"), listOf("tool", "list"),
         )
@@ -649,6 +652,62 @@ val cliCommandsTest by testSuite {
 
         assertEquals(0, dispatchCli(listOf("terminal", "kill", refA.value), { msg, _ -> fail(msg) }) { leaf ->
             assertEquals(refA, assertIs<TerminalKillCommand>(leaf).ref)
+            0
+        })
+    }
+
+    test("mcp add, remove, login, and logout parse options and positional server name") {
+        assertEquals(
+            0,
+            dispatchCli(
+                listOf(
+                    "mcp", "add", "notion",
+                    "--url", "https://mcp.notion.com/mcp",
+                    "--header", "X-Env=prod",
+                    "--oauth",
+                    "--scope", "read,write",
+                    "--description", "Notion workspace",
+                    "--disabled",
+                ),
+                { msg, _ -> fail(msg) },
+            ) { leaf ->
+                val add = assertIs<McpAddCommand>(leaf)
+                assertEquals("notion", add.serverName)
+                assertEquals("https://mcp.notion.com/mcp", add.url)
+                assertEquals(listOf("X-Env=prod"), add.headers)
+                assertTrue(add.oauth)
+                assertEquals(listOf("read,write"), add.scopes)
+                assertEquals("Notion workspace", add.description)
+                assertTrue(add.disabled)
+                0
+            },
+        )
+
+        assertEquals(
+            0,
+            dispatchCli(
+                listOf("mcp", "add", "local-tools", "--env", "thinkpad", "--command", "npx -y @org/mcp"),
+                { msg, _ -> fail(msg) },
+            ) { leaf ->
+                val add = assertIs<McpAddCommand>(leaf)
+                assertEquals("local-tools", add.serverName)
+                assertEquals("thinkpad", add.envName)
+                assertEquals("npx -y @org/mcp", add.command)
+                assertFalse(add.disabled)
+                0
+            },
+        )
+
+        assertEquals(0, dispatchCli(listOf("mcp", "remove", "notion"), { msg, _ -> fail(msg) }) { leaf ->
+            assertEquals("notion", assertIs<McpRemoveCommand>(leaf).serverName)
+            0
+        })
+        assertEquals(0, dispatchCli(listOf("mcp", "login", "notion"), { msg, _ -> fail(msg) }) { leaf ->
+            assertEquals("notion", assertIs<McpLoginCommand>(leaf).serverName)
+            0
+        })
+        assertEquals(0, dispatchCli(listOf("mcp", "logout", "notion"), { msg, _ -> fail(msg) }) { leaf ->
+            assertEquals("notion", assertIs<McpLogoutCommand>(leaf).serverName)
             0
         })
     }

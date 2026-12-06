@@ -6,7 +6,7 @@ public actual fun validateAgentHandshake(
     backendInstanceId: BackendInstanceId,
     isEnvironmentRevoked: Boolean,
 ): HandshakeErrorCode? {
-    if (hello.protocolVersion != EnvironmentControlProtocolVersion) {
+    if (hello.protocolVersion !in MinSupportedEnvironmentControlProtocolVersion..EnvironmentControlProtocolVersion) {
         return HandshakeErrorCode.UNSUPPORTED_PROTOCOL
     }
     if (token.revoked) {

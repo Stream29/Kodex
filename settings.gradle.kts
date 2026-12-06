@@ -105,6 +105,11 @@ fun Settings.moduleTree(name: String, block: ModuleTreeScope.() -> Unit) {
     ModuleTreeScope(this, listOf(name), declaredModulePaths).block()
 }
 
+moduleTree("acp") {
+    module("contract")
+    module("backend")
+}
+
 moduleTree("agent-context") {
     module("settings")
 }
@@ -157,6 +162,10 @@ moduleTree("app") {
     module("client-agent")
     module("cloud-backend")
     moduleTree("component") {
+        moduleTree("acp") {
+            module("view")
+            module("viewmodel")
+        }
         moduleTree("agent") {
             module("contract")
             module("view")

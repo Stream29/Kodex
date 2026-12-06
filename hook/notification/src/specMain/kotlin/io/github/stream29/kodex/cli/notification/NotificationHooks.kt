@@ -9,7 +9,9 @@ import kotlinx.io.files.Path
  * One serial consumer per backend execution owner.
  *
  * Each received notification captures one settings snapshot and runs matching commands
- * in list order with the notification JSON on stdin. The platform default Shell is used,
+ * in list order with the notification JSON on stdin. ACP stops select the hook by outcome
+ * and keep their `acp_session_id`, `turn_id`, and `outcome` fields in the payload.
+ * The platform default Shell is used,
  * not backend shell settings. Each command has a ten-second input/exit budget; failures
  * are diagnosed locally and do not change backend execution or end the subscription.
  * Cancellation propagates after terminating and awaiting cleanup of the current process;

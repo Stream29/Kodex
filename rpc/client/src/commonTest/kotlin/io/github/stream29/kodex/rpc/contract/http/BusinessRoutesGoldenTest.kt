@@ -26,15 +26,17 @@ class BusinessRoutesGoldenTest {
     @Test
     fun coversEachNumberedOperationAndOnlyOAuthExtensions() {
         val routes = BusinessRoutes.all
-        assertEquals(105, routes.size)
+        assertEquals(128, routes.size)
         val expectedIds = (1..71).map { "G" + it.toString().padStart(2, '0') } +
-            ((1..26) + (32..36)).map { "A" + it.toString().padStart(2, '0') } + listOf("OA-GET", "OA-SSE", "OA-REL")
+            ((1..26) + (32..36)).map { "A" + it.toString().padStart(2, '0') } +
+            (1..23).map { "P" + it.toString().padStart(2, '0') } +
+            listOf("OA-GET", "OA-SSE", "OA-REL")
         assertEquals(expectedIds.toSet(), routes.map { it.id }.toSet())
         assertEquals(91, routes.mapNotNull { row -> row.legacyMethod?.let { row.family to it } }.toSet().size)
-        assertEquals(105, routes.map { it.family to it.businessMethod }.toSet().size)
-        assertEquals(210, routes.flatMap { listOf(it.positiveTestId, it.negativeTestId) }.toSet().size)
-        assertEquals(105, routes.map { it.method to it.pathTemplate }.toSet().size)
-        assertEquals(20, routes.count { it.response.event != null })
+        assertEquals(128, routes.map { it.family to it.businessMethod }.toSet().size)
+        assertEquals(256, routes.flatMap { listOf(it.positiveTestId, it.negativeTestId) }.toSet().size)
+        assertEquals(128, routes.map { it.method to it.pathTemplate }.toSet().size)
+        assertEquals(23, routes.count { it.response.event != null })
         assertEquals(setOf("A14"), routes.filter { it.response == BusinessHttpResponse.Text }.map { it.id }.toSet())
         assertEquals(setOf("G41", "G69", "G71"), routes.filter { it.response.event != null && it.method == BusinessHttpMethod.POST }.map { it.id }.toSet())
         for (row in routes) {
@@ -53,8 +55,30 @@ class BusinessRoutesGoldenTest {
     }
 
     @Test
+    fun acpClientProfileRoutesAndSpawnAreWireCompatible() {
+        val routes = AcpBusinessRoutes.all.slice(16..19)
+        assertEquals(listOf("P17", "P18", "P19", "P20"), routes.map { it.id })
+        assertEquals(
+            listOf("GET" to "/acp/clients", "POST" to "/acp/clients", "POST" to "/acp/clients/delete", "POST" to "/acp/clients/probe"),
+            routes.map { it.method.name to it.pathTemplate.substring(it.pathTemplate.indexOf("/acp/")) },
+        )
+        val upsert = assertNotNull(AcpBusinessRoutes.upsertClientConfig.requestSerializer)
+        val minimal = """{"name":"Custom","environmentId":"env","command":"acp-cli"}"""
+        assertEquals(BusinessRequests.UpsertAcpClientConfig(name = "Custom", environmentId = "env", command = "acp-cli"),
+            BusinessJson.decode(upsert, minimal))
+        val spawn = assertNotNull(AcpBusinessRoutes.spawnSession.requestSerializer)
+        val legacy = BusinessRequests.SpawnAcpSession(cwd = "/work")
+        assertEquals(legacy, BusinessJson.decode(spawn, """{"cwd":"/work"}"""))
+        assertFalse("clientConfigId" in BusinessJson.encode(spawn, legacy))
+        val withClient = legacy.copy(clientConfigId = "custom")
+        assertEquals(withClient, BusinessJson.decode(spawn, BusinessJson.encode(spawn, withClient)))
+    }
+
+    @Test
     fun authorizationMatchesExistingPolicyOnAllRouteIds() {
         val sql = setOf("G46", "G47")
+        val acpSql = setOf("P15", "P16")
+        val acpSession = (1..14).map { "P" + it.toString().padStart(2, '0') }.toSet() + setOf("P22", "P23")
         val readOnly = setOf("G17", "G18", "G35", "G36")
         val mcp = setOf("G29", "G30", "G51", "G52")
         val envConnect = setOf("G62")
@@ -64,6 +88,8 @@ class BusinessRoutesGoldenTest {
         for (route in BusinessRoutes.all) {
             val expected = when {
                 route.id in sql -> BusinessPolicy.OperatorBearerSqlOnly
+                route.id in acpSql -> BusinessPolicy.AgentCliAllowedAcpSql
+                route.id in acpSession -> BusinessPolicy.AgentCliAllowedAcpSession
                 route.id in readOnly -> BusinessPolicy.AgentCliAllowedReadOnly
                 route.id in mcp -> BusinessPolicy.AgentCliAllowedMcp
                 route.id in envConnect -> BusinessPolicy.AgentCliAllowedEnvironmentConnect
@@ -77,7 +103,7 @@ class BusinessRoutesGoldenTest {
             assertEquals(BusinessAuthorization.Forbidden, route.policy.authorizationFor(BusinessCaller.EnvironmentAgent))
             assertEquals(BusinessAuthorization.Unauthenticated, route.policy.authorizationFor(BusinessCaller.Unauthenticated))
             assertEquals(
-                if (route.id in sql) BusinessAuthorization.SqlRequiresOperatorBearer else BusinessAuthorization.Allowed,
+                if (route.id in sql || route.id in acpSql) BusinessAuthorization.SqlRequiresOperatorBearer else BusinessAuthorization.Allowed,
                 route.policy.authorizationFor(BusinessCaller.OperatorCookie),
             )
             assertEquals(
@@ -87,6 +113,8 @@ class BusinessRoutesGoldenTest {
                     BusinessPolicy.AgentCliAllowedMcp,
                     BusinessPolicy.AgentCliAllowedEnvironmentConnect,
                     BusinessPolicy.AgentCliAllowedEnvironmentTerminal,
+                    BusinessPolicy.AgentCliAllowedAcpSession,
+                    BusinessPolicy.AgentCliAllowedAcpSql,
                     -> BusinessAuthorization.Allowed
                     BusinessPolicy.AgentCliOwnAgentScoped -> BusinessAuthorization.CheckBoundAgent
                 },

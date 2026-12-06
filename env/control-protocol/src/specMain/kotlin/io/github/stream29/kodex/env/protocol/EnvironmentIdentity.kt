@@ -8,7 +8,12 @@ import kotlin.jvm.JvmInline
 /**
  * Current wire protocol version for the Backend <-> Environment Agent control channel.
  */
-public const val EnvironmentControlProtocolVersion: Int = 3
+public const val EnvironmentControlProtocolVersion: Int = 4
+
+/**
+ * Minimum backward-compatible wire protocol version accepted from legacy Environment Agents.
+ */
+public const val MinSupportedEnvironmentControlProtocolVersion: Int = 3
 
 /**
  * Default maximum serialized frame size in bytes (16 MiB).
@@ -149,6 +154,10 @@ public data class EnvironmentCapabilities(
     @OptIn(ExperimentalSerializationApi::class)
     @EncodeDefault(EncodeDefault.Mode.NEVER)
     public val mcpStdio: Boolean = false,
+    /** Whether this agent can host an `agy acp` transparent stdio bridge. */
+    @OptIn(ExperimentalSerializationApi::class)
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    public val agyAcp: Boolean = false,
 ) {
     init {
         require(maxFrameBytes > 0) { "maxFrameBytes must be positive: $maxFrameBytes" }

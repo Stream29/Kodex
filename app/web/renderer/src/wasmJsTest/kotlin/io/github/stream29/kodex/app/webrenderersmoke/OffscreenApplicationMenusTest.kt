@@ -18,7 +18,6 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantM
 import io.github.stream29.kodex.app.history.contract.item.MessageHistoryItemState
 import io.github.stream29.kodex.app.history.contract.item.MessageHistoryItemViewModel
 import io.github.stream29.kodex.openai.ContentItem
-import io.github.stream29.kodex.app.application.contract.ApplicationNavigationState
 import io.github.stream29.kodex.app.application.contract.ApplicationPopupState
 import io.github.stream29.kodex.app.application.contract.ApplicationTabSelection
 import io.github.stream29.kodex.app.session.contract.PersistedSessionViewModel
@@ -42,7 +41,7 @@ val offscreenApplicationMenusTest by testSuite {
         val app = object : NavigationApplication(listOf(session)) {
             override val popup = MutableStateFlow<ApplicationPopupState>(ApplicationPopupState.Closed)
         }
-        app.navigation.value = ApplicationNavigationState(listOf(session), ApplicationTabSelection.SelectedTab(0))
+        app.navigation.value = builtInNavigation(listOf(session), ApplicationTabSelection.SelectedTab(0))
         var timestampReads = 0
         val message = object : MessageHistoryItemViewModel {
             override val index = 1
@@ -316,7 +315,7 @@ val offscreenApplicationMenusTest by testSuite {
         val app = object : NavigationApplication(listOf(session)) {
             override val popup = MutableStateFlow<ApplicationPopupState>(ApplicationPopupState.Closed)
         }
-        app.navigation.value = ApplicationNavigationState(listOf(session), ApplicationTabSelection.SelectedTab(0))
+        app.navigation.value = builtInNavigation(listOf(session), ApplicationTabSelection.SelectedTab(0))
         var opening by mutableStateOf<ApplicationHistoryMenuOpening?>(null)
         var lastAdmitted: ApplicationHistoryMenuOpening? = null
         var sourceMounted by mutableStateOf(true)

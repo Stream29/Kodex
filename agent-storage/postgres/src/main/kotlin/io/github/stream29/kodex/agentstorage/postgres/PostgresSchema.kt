@@ -8,6 +8,8 @@ import java.sql.ResultSet
 private val CommitTypeCheckValues: String =
     AgentCommitType.entries.joinToString(",\n            ") { "'${it.wireName}'" }
 
+private const val CommitTypeCheckConstraint = "agent_commits_type_check"
+
 private val PostgresSchemaStatements: List<String> = listOf(
     """
     CREATE TABLE agents (
@@ -28,7 +30,7 @@ private val PostgresSchemaStatements: List<String> = listOf(
     CREATE TABLE agent_commits (
         agent_id INTEGER NOT NULL REFERENCES agents(agent_id) ON DELETE CASCADE,
         commit_index INTEGER NOT NULL CHECK (commit_index >= 0),
-        type TEXT NOT NULL CHECK (
+        type TEXT NOT NULL CONSTRAINT $CommitTypeCheckConstraint CHECK (
             type IN (
                 $CommitTypeCheckValues
             )
@@ -183,7 +185,7 @@ public fun initializeKodexPostgresSchema(database: PostgresDatabase) {
 
 /**
  * Ensures the Kodex PostgreSQL schema is initialized on fresh schemas, idempotently drops retired
- * `pending_ask_user_deliveries` and `session_groups` tables, applies forward-compatible column/index
+ * `pending_ask_user_deliveries` and `session_groups` tables, applies forward-compatible schema
  * upgrades, and validates the resulting schema via [requireKodexPostgresSchema].
  */
 public fun ensureKodexPostgresSchema(database: PostgresDatabase) {
@@ -233,6 +235,10 @@ public fun ensureKodexPostgresSchema(database: PostgresDatabase) {
         exec("DROP TABLE IF EXISTS $schemaIdent.pending_ask_user_deliveries")
         exec("DROP TABLE IF EXISTS $schemaIdent.session_groups")
 
+        if ("agent_commits" in existingTables) {
+            ensureAcpStopCommitType(schema, schemaIdent)
+        }
+
         val missingAwaitDeadlines = "agent_await_deadlines" !in existingTables
         if (missingAwaitDeadlines) {
             exec(
@@ -259,6 +265,29 @@ public fun ensureKodexPostgresSchema(database: PostgresDatabase) {
         }
     }
     requireKodexPostgresSchema(database)
+}
+
+private fun JdbcTransaction.ensureAcpStopCommitType(schema: String, schemaIdent: String) {
+    val definition = querySchemaCatalog(
+        """
+        SELECT pg_catalog.pg_get_constraintdef(c.oid)
+        FROM pg_catalog.pg_constraint AS c
+        JOIN pg_catalog.pg_class AS t ON t.oid = c.conrelid
+        JOIN pg_catalog.pg_namespace AS n ON n.oid = t.relnamespace
+        WHERE n.nspname = ? AND t.relname = 'agent_commits'
+          AND c.conname = '$CommitTypeCheckConstraint' AND c.contype = 'c'
+        """.trimIndent(),
+        schema,
+    ) { it.getString(1) }.singleOrNull()
+    val acpStopType = AgentCommitType.EventAcpSessionStopped.wireName
+    if (definition != null && "'$acpStopType'" in definition) return
+    exec(
+        """
+        ALTER TABLE $schemaIdent.agent_commits
+            DROP CONSTRAINT IF EXISTS $CommitTypeCheckConstraint,
+            ADD CONSTRAINT $CommitTypeCheckConstraint CHECK (type IN ($CommitTypeCheckValues))
+        """.trimIndent(),
+    )
 }
 
 private data class PgColumnMeta(

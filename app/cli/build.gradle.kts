@@ -106,6 +106,7 @@ kotlin {
     sourceSets {
         named("specMain").dependencies {
             api(libs.clikt.core)
+            api(project(":acp-contract"))
             api(project(":app-rpc-protocol"))
             api(project(":env-workspace"))
             api(project(":mcp-contract"))

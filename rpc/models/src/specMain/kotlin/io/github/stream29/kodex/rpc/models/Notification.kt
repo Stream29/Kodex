@@ -16,8 +16,22 @@ import kotlinx.serialization.Required
  */
 @Serializable
 public sealed interface Notification {
-    public val rootAgentId: AgentId
-    public val agentId: AgentId
+    /** Built-in Agent IDs; ACP sessions have their own identity. */
+    public val rootAgentId: AgentId? get() = null
+    public val agentId: AgentId? get() = null
+
+    /** Selects existing hook configuration without conflating ACP and built-in payloads. */
+    public val hookType: NotificationHookType
+        get() = when (this) {
+            is AskUserCreated -> NotificationHookType.AskUserCreated
+            is Stop.AssistantMessage -> NotificationHookType.StopAssistantMessage
+            is Stop.UnhandledError -> NotificationHookType.StopUnhandledError
+            is AcpSessionStopped -> when (outcome) {
+                is AcpSessionStopped.Outcome.TurnCompleted -> NotificationHookType.StopAssistantMessage
+                is AcpSessionStopped.Outcome.AwaitingAnswer -> NotificationHookType.AskUserCreated
+                is AcpSessionStopped.Outcome.TurnFailed -> NotificationHookType.StopUnhandledError
+            }
+        }
 
     /**
      * Emitted immediately when a new unanswered [AskUserEntry] is appended to [agentId]'s
@@ -27,22 +41,56 @@ public sealed interface Notification {
     @Serializable
     @SerialName("ask_user_created")
     public data class AskUserCreated(
-        override val rootAgentId: AgentId,
+        public override val rootAgentId: AgentId,
         public val entry: AskUserEntry,
-        @Required override val agentId: AgentId = rootAgentId,
+        @Required public override val agentId: AgentId = rootAgentId,
     ) : Notification
+
+    /** An ACP turn stop projected for notification hooks, not an Agent or an answer request. */
+    @Serializable
+    @SerialName("acp_session_stopped")
+    public data class AcpSessionStopped(
+        @SerialName("acp_session_id") public val acpSessionId: Int,
+        @SerialName("turn_id") public val turnId: String,
+        public val outcome: Outcome,
+    ) : Notification {
+        init {
+            require(acpSessionId >= 1) { "ACP session ID must be positive." }
+        }
+
+        @Serializable
+        public sealed interface Outcome {
+            @Serializable
+            @SerialName("turn_completed")
+            public data class TurnCompleted(
+                @SerialName("stop_reason") public val stopReason: String,
+                @SerialName("last_assistant_text") public val lastAssistantText: String? = null,
+            ) : Outcome
+
+            /** Only the question prompts are needed to notify; answers belong to the ACP session. */
+            @Serializable
+            @SerialName("awaiting_answer")
+            public data class AwaitingAnswer(public val questions: List<String>) : Outcome
+
+            @Serializable
+            @SerialName("turn_failed")
+            public data class TurnFailed(public val message: String) : Outcome
+        }
+    }
 
     /** A persisted Agent stopped with an assistant message or final error. */
     @Serializable
     public sealed interface Stop : Notification {
+        public override val rootAgentId: AgentId
+        public override val agentId: AgentId
 
         /** The assistant message responsible for this stop, not an arbitrary historical message. */
         @Serializable
         @SerialName("stop_assistant_message")
         public data class AssistantMessage(
-            override val rootAgentId: AgentId,
+            public override val rootAgentId: AgentId,
             public val message: StableAssistantMessage,
-            @Required override val agentId: AgentId = rootAgentId,
+            @Required public override val agentId: AgentId = rootAgentId,
         ) : Stop
 
         /**
@@ -57,9 +105,9 @@ public sealed interface Notification {
         @Serializable
         @SerialName("stop_unhandled_error")
         public data class UnhandledError(
-            override val rootAgentId: AgentId,
+            public override val rootAgentId: AgentId,
             public val message: String?,
-            @Required override val agentId: AgentId = rootAgentId,
+            @Required public override val agentId: AgentId = rootAgentId,
         ) : Stop
     }
 }

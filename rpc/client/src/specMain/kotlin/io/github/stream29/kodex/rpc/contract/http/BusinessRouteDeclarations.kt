@@ -45,6 +45,16 @@ internal val outputUrl = BusinessUrl(
     path = listOf(agentField, BusinessUrlField("nonce", BusinessToken.Long), BusinessUrlField("textKey", BusinessToken.Opaque128)),
     query = listOf(BusinessUrlField("offset", BusinessToken.UInt)),
 )
+private val acpSessionField = BusinessUrlField("acpSessionId", BusinessToken.AcpSessionId)
+internal val acpTextUrl = BusinessUrl(
+    BusinessParameters.AcpText.serializer(), path = listOf(BusinessUrlField("textKey", BusinessToken.Opaque128)),
+)
+internal val acpSessionUrl = BusinessUrl(BusinessParameters.AcpSession.serializer(), path = listOf(acpSessionField))
+internal val acpSessionStreamUrl = BusinessUrl(
+    BusinessParameters.AcpSessionStream.serializer(),
+    path = listOf(acpSessionField),
+    query = listOf(BusinessUrlField("afterSeq", BusinessToken.Int)),
+)
 
 internal fun <P, B, R> BusinessOperation.route(
     method: BusinessHttpMethod,

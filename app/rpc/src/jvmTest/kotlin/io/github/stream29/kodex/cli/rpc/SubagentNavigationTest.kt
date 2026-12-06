@@ -79,7 +79,7 @@ val subagentNavigationTest by testSuite(compartment = { TestCompartment.RealTime
             val childTab = assertNotNull(application.navigation.value.selectedTab)
             val selected = assertIs<RpcAgentViewModel>(childTab.agent.value)
             assertEquals(a, selected.binding.agentId)
-            assertEquals(listOf(root.rootAgentId, a), application.navigation.value.tabs.map { it.agentId })
+            assertEquals(listOf(root.rootAgentId, a), application.navigation.value.builtInTabs.map { it.agentId })
             assertSame(original, view.rootAgent.value)
             selected.running.first { it }
             selected.composer.update("unsent at A")
@@ -193,7 +193,7 @@ val subagentNavigationTest by testSuite(compartment = { TestCompartment.RealTime
                 proceed.complete(Unit)
                 val result = opening.await()
                 if (change == "activation failure") assertEquals("fixture activation failed", result.exceptionOrNull()?.message)
-                assertFalse(application.navigation.value.tabs.any { it.agentId == child })
+                assertFalse(application.navigation.value.builtInTabs.any { it.agentId == child })
                 if (change != "close") assertSame(view, application.navigation.value.selectedTab)
             }
         }
@@ -258,7 +258,7 @@ val subagentNavigationTest by testSuite(compartment = { TestCompartment.RealTime
             services.global.archiveSession(root)
             val tab = application.openAgent(root)
             assertSame(tab, application.openAgent(root))
-            assertEquals(listOf(tab), application.navigation.value.tabs)
+            assertEquals(listOf(tab), application.navigation.value.builtInTabs)
             assertTrue(services.global.getSessionCatalog(true).single { it.rootAgentId == root }.archived)
             assertSame(tab, application.openSession(root))
             assertFalse(services.global.getSessionCatalog(true).single { it.rootAgentId == root }.archived)

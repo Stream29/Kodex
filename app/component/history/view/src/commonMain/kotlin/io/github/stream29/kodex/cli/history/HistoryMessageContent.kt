@@ -4,6 +4,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAcpSessionStoppedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAgentMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAskUserEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
@@ -76,6 +77,11 @@ public actual fun HistoryMessageContent(
             }
             is StableSubagentCreatedEvent -> heading(event.notice)
             is StableSubagentCompletedEvent -> heading(event.notice)
+            is StableAcpSessionStoppedEvent -> {
+                heading("ACP session #${event.acpSessionId} stopped")
+                body("Turn ${event.turnId}: ${event.stopReason}", true)
+                event.summary?.takeIf(String::isNotBlank)?.let { body(it, false) }
+            }
             is StableTerminalExitedEvent -> {
                 heading(event.terminalExitSummary())
                 if (event.command.isNotBlank()) body(event.command, false)

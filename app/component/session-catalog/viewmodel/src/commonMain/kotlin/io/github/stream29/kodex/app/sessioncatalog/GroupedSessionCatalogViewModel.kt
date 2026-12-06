@@ -45,6 +45,7 @@ private class GroupedSessionCatalogViewModel(
 
     override fun refresh() = feed.refresh()
     override fun toggleArchivedDirectories() = feed.toggleArchivedDirectories()
+    override fun toggleEnvironmentArchived(environmentId: String) = feed.toggleEnvironmentArchived(environmentId)
     override fun toggleEnvironment(environmentId: String, focus: SessionGroupFocus?) =
         feed.toggleEnvironment(environmentId, focus)
     override fun toggleGroup(key: SessionGroupKey, focus: SessionGroupFocus?) = feed.toggleGroup(key, focus)

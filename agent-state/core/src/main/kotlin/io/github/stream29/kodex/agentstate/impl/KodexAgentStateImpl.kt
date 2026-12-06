@@ -33,6 +33,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePatch
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePlanUpdate
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableReadMedia
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableScheduleEvent
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAcpSessionStoppedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCompletedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTerminalExitedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTextTool
@@ -578,7 +579,8 @@ private class KodexAgentStateImpl(
                         event is StableAskUserEvent ||
                         event is StableScheduleEvent ||
                         event is StableSubagentCompletedEvent ||
-                        event is StableTerminalExitedEvent
+                        event is StableTerminalExitedEvent ||
+                        event is StableAcpSessionStoppedEvent
                     val startsNewTurn = isUserTurnInput && previousMessageStartsNewTurn
                     val commits = buildList<AgentCommit> {
                         if (startsNewTurn) {
@@ -1046,6 +1048,7 @@ private val StableStateByCommitType: Map<AgentCommitType, KodexAgentStateValue> 
     for (type in listOf(
         AgentCommitType.UserMessage, AgentCommitType.AgentMessage, AgentCommitType.EventAskUser,
         AgentCommitType.EventSchedule, AgentCommitType.EventSubagentCompleted, AgentCommitType.EventTerminalExited,
+        AgentCommitType.EventAcpSessionStopped,
     )) put(type, KodexAgentStateValue.UserMessage)
     for (type in listOf(
         AgentCommitType.AssistantMessageCommentary, AgentCommitType.AssistantMessageFinal,

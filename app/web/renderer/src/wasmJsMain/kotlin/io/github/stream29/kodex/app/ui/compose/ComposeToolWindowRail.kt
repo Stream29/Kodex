@@ -57,11 +57,13 @@ internal fun ComposeToolWindowRail(
             if (id.side != side) continue
             val label = when (id) {
                 ToolWindowId.Sessions -> "Sessions"
+                ToolWindowId.AcpSessions -> "ACP Sessions"
                 ToolWindowId.HistoryIndex -> "History Index"
                 ToolWindowId.TerminalSessions -> "Terminal"
             }
             val icon = when (id) {
                 ToolWindowId.Sessions -> ToolWindowIcon.Sessions
+                ToolWindowId.AcpSessions -> ToolWindowIcon.AcpSessions
                 ToolWindowId.HistoryIndex -> ToolWindowIcon.History
                 ToolWindowId.TerminalSessions -> ToolWindowIcon.Terminal
             }
@@ -144,6 +146,12 @@ internal enum class ToolWindowIcon(val vector: ImageVector) {
     Sessions(toolWindowVector("Sessions") {
         moveTo(2f, 5f); lineTo(8f, 5f); lineTo(10f, 7f); lineTo(18f, 7f)
         lineTo(18f, 16f); lineTo(2f, 16f); close()
+    }),
+    AcpSessions(toolWindowVector("ACP Sessions") {
+        moveTo(2f, 5f); lineTo(8f, 5f); lineTo(10f, 7f); lineTo(18f, 7f)
+        lineTo(18f, 16f); lineTo(2f, 16f); close()
+        moveTo(6f, 10f); lineTo(8f, 12f); lineTo(6f, 14f)
+        moveTo(11f, 14f); lineTo(14f, 14f)
     }),
     History(toolWindowVector("History Index") {
         moveTo(6f, 5f); lineTo(17f, 5f)

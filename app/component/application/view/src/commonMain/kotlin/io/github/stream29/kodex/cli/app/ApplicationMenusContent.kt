@@ -34,7 +34,7 @@ public actual fun ApplicationMenusContent(
     val report by rememberUpdatedState(onOperationFailure)
     fun consumeTab(request: ApplicationTabMenuTarget): Boolean =
         renderer.isTabPlaced(request.placement) &&
-            viewModel.navigation.value.tabs.any { it === request.target } && acceptTab(request)
+            viewModel.navigation.value.builtInTabs.any { it === request.target } && acceptTab(request)
     fun isCurrentHistory(request: ApplicationHistoryMenuOpening): Boolean {
         val agent = request.agent
         return currentAgent === agent && viewModel.isSelectedHistoryAgent(request.tab, agent) && agent.canEditBoundHistory() &&
@@ -51,7 +51,7 @@ public actual fun ApplicationMenusContent(
         }
     }
     ApplicationTabMenuContent(
-        tabOpening, navigation.tabs.any { it === tabOpening?.target }, renderer,
+        tabOpening, navigation.builtInTabs.any { it === tabOpening?.target }, renderer,
         onDismiss = { acceptTab(it) },
         onClose = { request -> if (consumeTab(request)) command { viewModel.closeTab(request.target) } },
         onCloseAndArchive = { request ->

@@ -59,6 +59,7 @@ internal class RedisActiveTextStore(
     private val readFallbackInterval: Duration = ActiveTextReadFallbackInterval,
     private val maxChunkBytes: Int = ActiveTextMaxChunkBytes,
     private val nowMs: () -> Long = { System.currentTimeMillis() },
+    sharedPubSub: RedisPubSubBus? = null,
 ) : ActiveTextSink, AutoCloseable {
     init {
         require(keyPrefix.trimEnd(':').isNotBlank()) { "keyPrefix must not be blank" }
@@ -76,7 +77,8 @@ internal class RedisActiveTextStore(
     private val connectionMutex = Mutex()
     @Volatile
     private var bytesConnection: StatefulRedisConnection<ByteArray, ByteArray>? = null
-    private val pubSubBus = RedisPubSubBus(sharedClient)
+    private val ownedPubSub = if (sharedPubSub == null) RedisPubSubBus(sharedClient) else null
+    private val pubSubBus = sharedPubSub ?: checkNotNull(ownedPubSub)
 
     sealed interface CursorValidation {
         data object Valid : CursorValidation
@@ -358,7 +360,7 @@ internal class RedisActiveTextStore(
 
     override fun close() {
         if (!closed.compareAndSet(false, true)) return
-        runCatching { pubSubBus.close() }
+        runCatching { ownedPubSub?.close() }
         bytesConnection?.let { conn ->
             bytesConnection = null
             runCatching { conn.closeAsync() }

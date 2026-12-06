@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.app.settings.contract
 
+import io.github.stream29.kodex.app.acp.AcpConfigViewModel
 import io.github.stream29.kodex.app.agent.contract.AgentViewModel
 import io.github.stream29.kodex.app.session.contract.PersistedSessionViewModel
 import kotlinx.coroutines.flow.StateFlow
@@ -11,7 +12,8 @@ import kotlinx.coroutines.flow.StateFlow
  * OpenAi renders authentication and account usage together; Access renders backend credentials;
  * Mcp and Hooks render their lists;
  * CurrentSession renders the captured Session's settings or its unavailable state;
- * NewSession renders defaults plus the independent automatic-title configuration.
+ * NewSession renders defaults plus the independent automatic-title configuration;
+ * Acp renders ACP source defaults, independent of built-in session settings.
  * Each page renders its child's loading/empty/unavailable/error branches, not a root copy.
  */
 public enum class SettingsPage {
@@ -24,6 +26,7 @@ public enum class SettingsPage {
     Hooks,
     CurrentSession,
     NewSession,
+    Acp,
 }
 
 /**
@@ -58,6 +61,8 @@ public interface SettingsViewModel : AutoCloseable {
     public val newSession: NewSessionSettingsViewModel
     /** Backend access editor when available in the host; never falls back to a different backend. */
     public val access: AccessSettingsViewModel? get() = null
+    /** Stable ACP source defaults editor, or null when ACP access is unavailable. */
+    public val acp: AcpConfigViewModel? get() = null
 
     /**
      * Switches navigation once; same-page and closed-owner requests are no-ops.
@@ -84,7 +89,7 @@ public interface SettingsViewModel : AutoCloseable {
     public fun selectPage(page: SettingsPage): Unit
 
     /**
-     * Mark closed before disposing children, then call Access, global, Session, defaults in that order.
+     * Mark closed before disposing children, then call ACP, Access, global, Session, defaults in that order.
      * Nested finally blocks attempt remaining disposal even if an earlier child throws.
      * A later disposal exception replaces an earlier one, following ordinary finally semantics;
      * no rollback or exception aggregation is added. Subsequent close/select calls do nothing.

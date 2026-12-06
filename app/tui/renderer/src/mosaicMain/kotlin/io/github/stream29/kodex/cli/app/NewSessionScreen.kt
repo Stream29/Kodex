@@ -13,6 +13,7 @@ import com.jakewharton.mosaic.layout.width
 import com.jakewharton.mosaic.modifier.Modifier
 import com.jakewharton.mosaic.ui.Box
 import com.jakewharton.mosaic.ui.Column
+import com.jakewharton.mosaic.ui.Color
 import com.jakewharton.mosaic.ui.Text
 import io.github.stream29.kodex.app.session.contract.NewSessionViewModel
 import io.github.stream29.kodex.cli.components.TuiTheme
@@ -85,20 +86,22 @@ public actual fun NewSessionScreen(
                 ) onSubmit(revision)
             }
             NewSessionDraft(viewModel.composer, newLineKey, submit, maximumEditorLines = editorRows) { content ->
-                val decoration = if (bordered) Modifier.drawBehind {
-                    drawText(0, 0, "┌" + "─".repeat((width - 2).coerceAtLeast(0)) + "┐", foreground = borderColor)
-                    for (row in 1 until height - 1) {
-                        drawText(row, 0, "│", foreground = borderColor)
-                        drawText(row, width - 1, "│", foreground = borderColor)
-                    }
-                    drawText(height - 1, 0, "└" + "─".repeat((width - 2).coerceAtLeast(0)) + "┘", foreground = borderColor)
-                }.padding(1) else Modifier
-                Box(Modifier.width(groupWidth).then(decoration)) { content() }
+                Box(Modifier.width(groupWidth).newSessionComposerBorder(bordered, borderColor)) { content() }
             }
             statusBar(groupWidth)
         }
     }
 }
+
+internal fun Modifier.newSessionComposerBorder(bordered: Boolean, borderColor: Color): Modifier =
+    if (bordered) drawBehind {
+        drawText(0, 0, "┌" + "─".repeat((width - 2).coerceAtLeast(0)) + "┐", foreground = borderColor)
+        for (row in 1 until height - 1) {
+            drawText(row, 0, "│", foreground = borderColor)
+            drawText(row, width - 1, "│", foreground = borderColor)
+        }
+        drawText(height - 1, 0, "└" + "─".repeat((width - 2).coerceAtLeast(0)) + "┘", foreground = borderColor)
+    }.padding(1) else this
 
 @Composable
 internal fun NewSessionDaemonOnboarding(

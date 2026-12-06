@@ -15,14 +15,76 @@ import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import io.github.stream29.kodex.app.acp.AcpConfigViewModel
+import io.github.stream29.kodex.app.acp.view.AcpConfigContent
+import io.github.stream29.kodex.app.settings.contract.SettingsPage
 import io.github.stream29.kodex.app.ui.LocalInlineUiActions
 import io.github.stream29.kodex.app.ui.SettingsRenderer
 import io.github.stream29.kodex.app.ui.UiAction
 import io.github.stream29.kodex.app.ui.UiActionRole
 import io.github.stream29.kodex.app.ui.UiChoiceOption
+import io.github.stream29.kodex.app.ui.UiColumn
 import io.github.stream29.kodex.app.ui.UiText
 import io.github.stream29.kodex.app.ui.UiTextRole
 import io.github.stream29.kodex.app.ui.UiTextInput
+import io.github.stream29.kodex.cli.settings.SettingsNavigationEntry
+import io.github.stream29.kodex.cli.settings.SettingsRootRenderer
+import io.github.stream29.kodex.env.protocol.EnvironmentStatus
+
+@Composable
+internal fun withAcpSettings(renderer: SettingsRootRenderer, acp: AcpConfigViewModel?): SettingsRootRenderer =
+    if (acp == null) renderer else remember(renderer, acp) {
+        object : SettingsRootRenderer by renderer {
+            @Composable
+            override fun Frame(
+                selectedPage: SettingsPage, navigation: List<SettingsNavigationEntry>,
+                onSelect: (SettingsPage) -> Unit, onDismiss: () -> Unit,
+                banner: @Composable () -> Unit, content: @Composable () -> Unit,
+            ) {
+                renderer.Frame(selectedPage, navigation, onSelect, onDismiss, banner) {
+                    if (selectedPage == SettingsPage.Acp) AcpClientsPage(acp, fields.preferences) else content()
+                }
+            }
+        }
+    }
+
+@Composable
+private fun AcpClientsPage(viewModel: AcpConfigViewModel, fields: SettingsRenderer) {
+    AcpConfigContent(viewModel) { state, model, save ->
+        UiColumn {
+            fields.SectionHeader("ACP clients") {
+                val defaultEnvironment = state.environments.firstOrNull { it.status == EnvironmentStatus.Online }
+                    ?: state.environments.firstOrNull()
+                fields.Action("Add", onClick = { model.add(defaultEnvironment?.environmentId?.value.orEmpty()) },
+                    enabled = true, autoFocus = false, role = UiActionRole.Secondary)
+            }
+            when {
+                state.loading -> UiText("Loading ACP clients…", UiTextRole.Supporting)
+                state.loadError != null -> {
+                    UiText(state.loadError.orEmpty(), UiTextRole.Error)
+                    UiAction("Refresh", model::refresh)
+                }
+                state.clients.isEmpty() -> UiText(
+                    "No ACP clients configured. Click Add to register an ACP client (e.g. agy) on an execution environment.",
+                    UiTextRole.Supporting,
+                )
+            }
+            state.clients.forEach { client ->
+                key(client.id) {
+                    fields.Entry(
+                        label = client.name,
+                        supportingText = "${client.environmentName} · ${client.command}",
+                        trailingText = if (client.online) "Online" else "Offline",
+                        enabled = true,
+                    ) {
+                        model.details(client.id)
+                    }
+                }
+            }
+        }
+        AcpSettingsDialog(state.dialog, model, fields, state.environments, save)
+    }
+}
 
 @Composable
 internal fun rememberComposeSettingsRenderer(): SettingsRenderer = remember { ComposeSettingsRenderer() }

@@ -7,17 +7,20 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
+import io.github.stream29.kodex.rpc.models.Notification.AcpSessionStopped.Outcome
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputQuestion
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.encodeToJsonElement
 import kotlinx.serialization.json.jsonObject
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
+import kotlin.test.assertNull
 import kotlin.time.Instant
 
 val notificationModelsTest by testSuite {
@@ -78,6 +81,27 @@ val notificationModelsTest by testSuite {
             assertEquals(setOf("type", "rootAgentId", "agentId", "message"), payload.keys)
             if (diagnostic == null) assertEquals(JsonNull, payload.getValue("message"))
             assertEquals(event, Json.decodeFromString<Notification>(payload.toString()))
+        }
+    }
+
+    test("ACP outcomes serialize without Agent IDs and select existing hook types") {
+        val outcomes = listOf(
+            Triple(Outcome.TurnCompleted("end_turn", "Done."), "turn_completed", NotificationHookType.StopAssistantMessage),
+            Triple(Outcome.AwaitingAnswer(listOf("Which target?")), "awaiting_answer", NotificationHookType.AskUserCreated),
+            Triple(Outcome.TurnFailed("Connection closed."), "turn_failed", NotificationHookType.StopUnhandledError),
+        )
+        for ((outcome, tag, hookType) in outcomes) {
+            val notification: Notification = Notification.AcpSessionStopped(5, "turn-1", outcome)
+            assertEquals(hookType, notification.hookType)
+            assertNull(notification.agentId)
+            assertNull(notification.rootAgentId)
+            val payload = Json.encodeToJsonElement<Notification>(notification).jsonObject
+            assertEquals(setOf("type", "acp_session_id", "turn_id", "outcome"), payload.keys)
+            assertEquals(JsonPrimitive("acp_session_stopped"), payload["type"])
+            assertEquals(JsonPrimitive(5), payload["acp_session_id"])
+            assertEquals(JsonPrimitive("turn-1"), payload["turn_id"])
+            assertEquals(JsonPrimitive(tag), payload.getValue("outcome").jsonObject["type"])
+            assertEquals(notification, Json.decodeFromString<Notification>(payload.toString()))
         }
     }
 

@@ -1,0 +1,972 @@
+package io.github.stream29.kodex.acp.backend
+
+import io.github.stream29.kodex.acp.contract.AcpContractJson
+import io.github.stream29.kodex.acp.contract.AcpDetachReason
+import io.github.stream29.kodex.acp.contract.AcpEventType
+import io.github.stream29.kodex.acp.contract.AcpPromptPart
+import io.github.stream29.kodex.acp.contract.AcpProvider
+import io.github.stream29.kodex.acp.contract.AcpReadView
+import io.github.stream29.kodex.acp.contract.AcpRunningPhase
+import io.github.stream29.kodex.acp.contract.AcpSessionId
+import io.github.stream29.kodex.acp.contract.AcpSessionStateValue
+import io.github.stream29.kodex.acp.contract.AcpSessionStreamEvent
+import io.github.stream29.kodex.acp.contract.AcpStopEvent
+import io.github.stream29.kodex.acp.contract.AcpTransport
+import io.github.stream29.kodex.acp.contract.QueuedAcpPrompt
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.receiveAsFlow
+import kotlinx.coroutines.flow.toList
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.test.advanceTimeBy
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.UUID
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
+import kotlin.test.assertIs
+import kotlin.test.assertNotNull
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
+
+@OptIn(ExperimentalCoroutinesApi::class)
+class AcpSessionServiceTest {
+    @Test
+    fun catalogNonceInvalidatesOnCrudMetadataTurnAndConnectivityChanges() = runTest {
+        val provider = FakeAcpBridgeProvider()
+        AcpSessionService(backgroundScope, InMemoryAcpStore(), InMemoryAcpHotStateBacking(), provider, enableWatchdog = false)
+            .use { service ->
+                val stream = service.streamCatalogNonce()
+                var previous = stream.first()
+                assertEquals(1L, previous)
+                suspend fun changed() {
+                    val current = stream.first()
+                    assertTrue(current > previous, "Expected nonce after $previous, got $current")
+                    previous = current
+                }
+                val profile = service.upsertClientConfig(null, "Custom", "env-1", "custom", emptyList(), emptyMap())
+                changed()
+                val sid = service.spawnSession(provider = AcpProvider.Agy, cwd = "/work", clientConfigId = profile.id).sessionId
+                changed()
+                service.renameSession(sid, "Renamed")
+                changed()
+                service.setConfigOption(sid, "model", "quality")
+                changed()
+                val next = async { stream.first { it > previous } }
+                runCurrent()
+                service.submitPrompt(sid, listOf(AcpPromptPart.Text("hello")))
+                assertTrue(next.await() > previous)
+                runCurrent()
+                changed()
+                service.setArchived(sid, true)
+                changed()
+                provider.online = false
+                service.onEnvironmentDisconnected("env-1", 1L)
+                changed()
+                provider.online = true
+                service.onEnvironmentConnected("env-1")
+                changed()
+                assertTrue(service.deleteSession(sid))
+                changed()
+                assertTrue(service.deleteClientConfig(profile.id))
+                changed()
+            }
+    }
+
+    @Test
+    fun detachedQuestionIsTheInitialSnapshotAndAnAnswerAttachesBeforeBypassingTheQueue() = runTest {
+        val store = InMemoryAcpStore()
+        val hot = InMemoryAcpHotStateBacking()
+        val provider = FakeAcpBridgeProvider()
+        AcpSessionService(backgroundScope, store, hot, provider, watchdogIntervalMs = 20L).use { service ->
+            val sid = store.createSession("env-1", "ext-sess-1", AcpProvider.Agy, "/work", "Work").sessionId
+            store.appendEvent(sid, AcpEventType.UserMessage, "{}")
+            store.appendEvent(sid, AcpEventType.ToolCall, PendingQuestion)
+            store.appendEvent(sid, AcpEventType.TurnFinished, "{}")
+            hot.enqueuePrompt(sid, QueuedAcpPrompt("later", listOf(AcpPromptPart.Text("later")), 0L))
+            service.onEnvironmentConnected("env-1")
+            advanceTimeBy(100L)
+            assertTrue(provider.transports.isEmpty())
+            val snapshot = assertIs<AcpSessionStreamEvent.Snapshot>(service.streamSession(sid).first())
+            assertEquals("Continue?", assertIs<AcpSessionStateValue.AwaitingAnswer>(snapshot.summary.state).questions.single().question)
+            assertEquals(1, snapshot.summary.pendingInputCount)
+            assertFalse(service.submitPrompt(sid, listOf(AcpPromptPart.Text("answer"))).queued)
+            runCurrent()
+            val transport = assertNotNull(provider.lastTransport)
+            assertEquals(listOf("session/resume", "session/prompt", "session/prompt"), transport.methods.drop(1))
+            assertEquals(listOf("answer", "later"), transport.promptsReceived)
+        }
+    }
+
+    @Test
+    fun watchdogClearsExpiredAndUnleasedZombieTurnsAndContinuesOnlyAnOpenTail() = runTest {
+        val store = InMemoryAcpStore()
+        val hot = InMemoryAcpHotStateBacking()
+        val provider = FakeAcpBridgeProvider()
+        AcpSessionService(backgroundScope, store, hot, provider, watchdogIntervalMs = 20L).use { service ->
+            val open = store.createSession("env-1", "ext-sess-1", AcpProvider.Agy, "/work", "Open").sessionId
+            val finished = store.createSession("env-1", "finished", AcpProvider.Agy, "/work", "Finished").sessionId
+            store.appendEvent(open, AcpEventType.UserMessage, "{}")
+            store.appendEvent(open, AcpEventType.AgentThought, """{"text":"partial"}""")
+            store.appendEvent(open, AcpEventType.UsageUpdate, "{}")
+            store.appendEvent(finished, AcpEventType.UserMessage, "{}")
+            store.appendEvent(finished, AcpEventType.TurnFinished, "{}")
+            for ((sid, turnId) in listOf(open to "expired", finished to "no-lease")) {
+                hot.commitState(sid, AcpHotSnapshot(
+                    AcpSessionStateValue.Running(turnId, AcpRunningPhase.Streaming), store.latestSeq(sid),
+                    "env-1", 1L, "stale-bridge",
+                ))
+            }
+            assertTrue(hot.acquireTurnLease(open, "expired", 0L))
+            assertEquals(listOf(open), hot.listExpiredTurnLeases(System.currentTimeMillis()))
+            advanceTimeBy(100L)
+            assertEquals(listOf(Continuation), provider.lastTransport?.promptsReceived?.toList())
+            assertEquals(1, provider.lastTransport?.methods?.count { it == "session/resume" })
+            assertEquals(AcpSessionStateValue.Idle, hot.getSnapshot(open)?.state)
+            assertIs<AcpSessionStateValue.Detached>(hot.getSnapshot(finished)?.state)
+            assertTrue(hot.listExpiredTurnLeases(Long.MAX_VALUE).isEmpty())
+        }
+    }
+
+    @Test
+    fun watchdogDoesNotReattemptAFailedResumeAtTheSameTail() = runTest {
+        val store = InMemoryAcpStore()
+        val provider = FakeAcpBridgeProvider(failResume = true)
+        AcpSessionService(backgroundScope, store, InMemoryAcpHotStateBacking(), provider, watchdogIntervalMs = 20L).use { service ->
+            val sid = store.createSession("env-1", "ext-sess-1", AcpProvider.Agy, "/work", "Work").sessionId
+            store.appendEvent(sid, AcpEventType.UserMessage, "{}")
+            advanceTimeBy(200L)
+            assertEquals(listOf("initialize", "session/resume", "session/load"), provider.lastTransport?.methods?.toList())
+            assertTrue(provider.lastTransport!!.promptsReceived.isEmpty())
+            val tailBefore = store.latestSeq(sid)
+            store.appendEvent(sid, AcpEventType.Plan, "{}")
+            service.onEnvironmentConnected("env-1")
+            runCurrent()
+            assertEquals(2, provider.lastTransport?.methods?.count { it == "session/resume" })
+            assertEquals(tailBefore + 1, store.latestSeq(sid))
+        }
+    }
+
+    @Test
+    fun aDisconnectedContinuationDoesNotTriggerItselfAgain() = runTest {
+        val store = InMemoryAcpStore()
+        val hot = InMemoryAcpHotStateBacking()
+        val provider = FakeAcpBridgeProvider(promptBlockGate = CompletableDeferred())
+        AcpSessionService(backgroundScope, store, hot, provider, watchdogIntervalMs = 20L).use {
+            val sid = store.createSession("env-1", "ext-sess-1", AcpProvider.Agy, "/work", "Work").sessionId
+            store.appendEvent(sid, AcpEventType.UserMessage, "{}")
+            advanceTimeBy(25L)
+            val transport = assertNotNull(provider.lastTransport)
+            assertEquals(listOf(Continuation), transport.promptsReceived)
+            transport.close()
+            advanceTimeBy(200L)
+            assertIs<AcpSessionStateValue.Detached>(hot.getSnapshot(sid)?.state)
+            assertTrue(store.deriveTailInterrupted(sid))
+            assertEquals(listOf(transport), provider.transports.toList())
+        }
+    }
+
+    @Test
+    fun aLiveTurnRenewsItsLeaseAndStopReleasesIt() = runTest {
+        val backing = InMemoryAcpHotStateBacking()
+        val renewals = mutableListOf<String>()
+        val hot = object : AcpHotStateBacking by backing {
+            override suspend fun renewTurnLease(sessionId: AcpSessionId, turnId: String, ttlMs: Long): Boolean {
+                assertEquals(15_000L, ttlMs)
+                renewals += turnId
+                return backing.renewTurnLease(sessionId, turnId, ttlMs)
+            }
+        }
+        val provider = FakeAcpBridgeProvider(promptBlockGate = CompletableDeferred())
+        AcpSessionService(backgroundScope, InMemoryAcpStore(), hot, provider, enableWatchdog = false).use { service ->
+            val sid = service.spawnSession("env-1", AcpProvider.Agy, "/work").sessionId
+            val running = assertIs<AcpSessionStateValue.Running>(
+                service.submitPrompt(sid, listOf(AcpPromptPart.Text("long"))).state,
+            )
+            advanceTimeBy(10_001L)
+            assertEquals(listOf(running.turnId, running.turnId), renewals)
+            assertFalse(hot.renewTurnLease(sid, "stale-owner", 15_000L))
+            hot.releaseTurnLease(sid, "stale-owner")
+            assertFalse(hot.acquireTurnLease(sid, "competing-owner", 15_000L))
+            service.stopSession(sid)
+            runCurrent()
+            assertTrue(hot.listExpiredTurnLeases(Long.MAX_VALUE).isEmpty())
+            assertEquals(AcpSessionStateValue.Idle, service.getSessionSummary(sid)?.state)
+        }
+    }
+
+    @Test
+    fun reconnectContinuesInterruptedTurnBeforeDrainingPreservedQueue() = runTest {
+        val store = InMemoryAcpStore()
+        val hot = InMemoryAcpHotStateBacking()
+        val provider = FakeAcpBridgeProvider(promptBlockGate = CompletableDeferred(), blockFirstBridgeOnly = true)
+        AcpSessionService(backgroundScope, store, hot, provider, watchdogIntervalMs = 60_000L).use { service ->
+            val sid = service.spawnSession("env-1", AcpProvider.Agy, "/work").sessionId
+            service.submitPrompt(sid, listOf(AcpPromptPart.Text("original")))
+            runCurrent()
+            for (text in listOf("first", "second")) {
+                assertTrue(service.submitPrompt(sid, listOf(AcpPromptPart.Text(text))).queued)
+            }
+            provider.online = false
+            service.onEnvironmentDisconnected("env-1", 1L)
+            runCurrent()
+            assertIs<AcpSessionStateValue.Detached>(hot.getSnapshot(sid)?.state)
+            assertEquals(2, hot.queueSize(sid))
+            assertTrue(store.deriveTailInterrupted(sid))
+            provider.online = true
+            provider.generation = 2L
+            service.onEnvironmentConnected("env-1")
+            runCurrent()
+            assertEquals(2, provider.transports.size)
+            assertEquals(listOf(Continuation, "first", "second"), provider.lastTransport?.promptsReceived?.toList())
+            assertEquals(0, hot.queueSize(sid))
+            assertEquals(AcpSessionStateValue.Idle, service.getSessionSummary(sid)?.state)
+        }
+    }
+
+    @Test
+    fun theWatchdogDrainsAnIdleEvictedQueueWithoutInventingAContinuation() = runTest {
+        val hot = InMemoryAcpHotStateBacking()
+        val provider = FakeAcpBridgeProvider()
+        AcpSessionService(
+            backgroundScope, InMemoryAcpStore(), hot, provider, idleDetachTimeoutMs = 20L, watchdogIntervalMs = 30L,
+        ).use { service ->
+            val sid = service.spawnSession("env-1", AcpProvider.Agy, "/work").sessionId
+            hot.enqueuePrompt(sid, QueuedAcpPrompt("later", listOf(AcpPromptPart.Text("later")), 0L))
+            advanceTimeBy(25L)
+            assertEquals(AcpSessionStateValue.Detached(AcpDetachReason.IdleEvicted), hot.getSnapshot(sid)?.state)
+            assertEquals(1, hot.queueSize(sid))
+            advanceTimeBy(10L)
+            assertEquals(listOf("later"), provider.lastTransport?.promptsReceived?.toList())
+            assertTrue("session/resume" in provider.lastTransport!!.methods)
+            assertEquals(0, hot.queueSize(sid))
+        }
+    }
+
+    @Test
+    fun liveThoughtAndMessageFollowersReceiveSnapshotDeltasAndEofAndToolsUpdateInPlace() = runTest {
+        val hot = InMemoryAcpHotStateBacking()
+        val provider = FakeAcpBridgeProvider(promptBlockGate = CompletableDeferred())
+        AcpSessionService(backgroundScope, InMemoryAcpStore(), hot, provider, enableWatchdog = false).use { service ->
+            val sid = service.spawnSession("env-1", AcpProvider.Agy, "/work").sessionId
+            val states = mutableListOf<AcpSessionStateValue.Running>()
+            backgroundScope.launch {
+                service.streamSession(sid).collect { event ->
+                    ((event as? AcpSessionStreamEvent.StateChanged)?.state as? AcpSessionStateValue.Running)?.let(states::add)
+                }
+            }
+            runCurrent()
+            service.submitPrompt(sid, listOf(AcpPromptPart.Text("start")))
+            runCurrent()
+            val peer = assertNotNull(provider.lastTransport)
+            val initialNonce = service.streamCatalogNonce().first()
+            peer.pushUpdate("""{"sessionUpdate":"session_info_update","title":"Live title"}""")
+            runCurrent()
+            assertEquals("Live title", service.getSessionSummary(sid)?.title)
+            assertTrue(service.streamCatalogNonce().first() > initialNonce)
+            peer.pushUpdate("""{"sessionUpdate":"agent_thought_chunk","content":{"text":"first "}}""")
+            peer.pushUpdate("""{"sessionUpdate":"agent_thought_chunk","content":{"text":"thought"}}""")
+            runCurrent()
+            val thoughtKey = assertNotNull(states.last().activeThoughtKey)
+            assertNull(states.last().activeTextKey)
+            val thought = async { service.followActiveText(thoughtKey).toList() }
+            runCurrent()
+            peer.pushUpdate("""{"sessionUpdate":"agent_thought_chunk","content":{"text":"!"}}""")
+            peer.pushUpdate("""{"sessionUpdate":"agent_message_chunk","content":{"text":"reply"}}""")
+            runCurrent()
+            assertEquals(listOf("first thought", "!"), thought.await())
+            assertNull(states.last().activeThoughtKey)
+            val messageKey = assertNotNull(states.last().activeTextKey)
+            val message = async { service.followActiveText(messageKey).toList() }
+            runCurrent()
+            peer.pushUpdate("""{"sessionUpdate":"agent_message_chunk","content":{"text":"!"}}""")
+            peer.pushUpdate("""{"sessionUpdate":"tool_call","toolCallId":"lookup","title":"Lookup","kind":"read","status":"pending","inputSummary":"sample"}""")
+            runCurrent()
+            val tool = states.last().activeToolCalls.single()
+            assertEquals(listOf("reply", "!"), message.await())
+            assertEquals(listOf("lookup", "Lookup", "read", "sample", "pending"), listOf(tool.toolCallId, tool.title, tool.kind, tool.inputSummary, tool.status))
+            peer.pushUpdate("""{"sessionUpdate":"tool_call_update","toolCallId":"lookup","status":"running"}""")
+            runCurrent()
+            assertEquals(tool.copy(status = "running"), states.last().activeToolCalls.single())
+            peer.pushUpdate("""{"sessionUpdate":"tool_call_update","toolCallId":"lookup","status":"completed"}""")
+            runCurrent()
+            assertTrue(states.last().activeToolCalls.isEmpty())
+            assertTrue(service.followActiveText(messageKey).toList().isEmpty())
+            assertEquals(
+                listOf(AcpEventType.UserMessage, AcpEventType.AgentThought, AcpEventType.AgentMessage, AcpEventType.ToolCall),
+                service.readEvents(sid).records.map { it.type },
+            )
+        }
+    }
+
+    @Test
+    fun interruptedTailRequiresAnOpenUserTurnAndNoPendingQuestion() = runTest {
+        val store = InMemoryAcpStore()
+        val sid = store.createSession("env-1", "tail", AcpProvider.Agy, "/work", "Work").sessionId
+        store.appendEvent(sid, AcpEventType.AgentMessage, "{}")
+        assertFalse(store.deriveTailInterrupted(sid))
+        store.appendEvent(sid, AcpEventType.UserMessage, "{}")
+        assertTrue(store.deriveTailInterrupted(sid))
+        store.appendEvent(sid, AcpEventType.ToolCall, PendingQuestion)
+        store.appendEvent(sid, AcpEventType.AgentThought, "{}")
+        assertFalse(store.deriveTailInterrupted(sid))
+        store.appendEvent(sid, AcpEventType.ToolCall, """{"toolCallId":"ask","status":"completed"}""")
+        assertTrue(store.deriveTailInterrupted(sid))
+        store.appendEvent(sid, AcpEventType.TurnFinished, "{}")
+        store.appendEvent(sid, AcpEventType.Plan, "{}")
+        assertFalse(store.deriveTailInterrupted(sid))
+        store.appendEvent(sid, AcpEventType.UserMessage, "{}")
+        store.appendEvent(sid, AcpEventType.Error, """{"message":"failed"}""")
+        assertFalse(store.deriveTailInterrupted(sid))
+    }
+
+    @Test
+    fun profilesProbeAndSpawnOnIndependentBridgesWithoutAgy() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val store = InMemoryAcpStore()
+            val provider = FakeAcpBridgeProvider(agyAcp = false)
+            AcpSessionService(scope, store, InMemoryAcpHotStateBacking(), provider).use { service ->
+                service.upsertConfig(AcpProvider.Agy, mapOf("legacy-only" to "ignored"))
+                val args = listOf("--acp", "two words")
+                val defaults = mapOf("model" to "fast", "mode" to "review")
+                val profile = service.upsertClientConfig(null, "Custom", "env-1", "custom-cli", args, defaults)
+                assertEquals(profile.id, UUID.fromString(profile.id).toString())
+                assertEquals("dev-box", profile.environmentName)
+                assertTrue(profile.online)
+                val discovered = service.probeClientConfigOptions(profile.id)
+                val probe = provider.transports.single()
+                assertEquals(listOf("initialize", "session/new", "session/close"), probe.methods)
+                assertEquals(listOf("/tmp"), probe.newDirectories)
+                assertFalse(probe.isOpen)
+                assertTrue(service.listSessions().isEmpty())
+                assertEquals(listOf("fast", "quality"), discovered.cachedConfigOptions.single().options.map { it.value })
+
+                val renamed = service.upsertClientConfig(profile.id, "Renamed", "env-1", profile.command, args, defaults)
+                assertEquals(discovered.cachedConfigOptions, renamed.cachedConfigOptions)
+                val created = service.spawnSession(
+                    provider = AcpProvider.Agy, cwd = "/project", clientConfigId = profile.id,
+                    configOverrides = mapOf("model" to "quality"),
+                )
+                val firstBridge = provider.transports.last()
+                assertEquals(listOf("model" to "quality", "mode" to "review"), firstBridge.setConfigCalls)
+                assertEquals(profile.id, assertNotNull(store.getSession(created.sessionId)).clientConfigId)
+                assertEquals(profile.id, created.clientConfigId)
+                assertEquals("quality", service.listClientConfigs().single().cachedConfigOptions.single().currentValue)
+
+                val second = service.upsertClientConfig("other", "Other", "env-1", profile.command, listOf("--alternative"), emptyMap())
+                val other = service.spawnSession(provider = AcpProvider.Agy, cwd = "/another", clientConfigId = second.id)
+                val otherBridge = provider.transports.last()
+                assertEquals<List<Pair<String?, List<String>>>>(
+                    listOf(profile.command to args, profile.command to args, profile.command to second.args),
+                    provider.launches,
+                )
+                assertEquals(store.getSession(created.sessionId)?.externalSessionId, store.getSession(other.sessionId)?.externalSessionId)
+                service.setConfigOption(created.sessionId, "model", "fast")
+                assertEquals("model" to "fast", firstBridge.setConfigCalls.last())
+                assertTrue(otherBridge.setConfigCalls.isEmpty())
+
+                val edited = service.upsertClientConfig(profile.id, "Renamed", "env-1", "replacement", args, defaults)
+                assertTrue(edited.cachedConfigOptions.isEmpty())
+                assertNull(store.cacheClientConfigOptions(profile, discovered.cachedConfigOptions))
+                assertTrue(service.deleteClientConfig(profile.id))
+                assertFalse(service.deleteClientConfig(profile.id))
+                assertEquals(listOf(second.id), service.listClientConfigs().map { it.id })
+                assertFailsWith<IllegalArgumentException> { service.probeClientConfigOptions(profile.id) }
+                assertFailsWith<IllegalArgumentException> {
+                    service.spawnSession(environmentId = "wrong-env", provider = AcpProvider.Agy, cwd = "/", clientConfigId = second.id)
+                }
+
+                service.onEnvironmentDisconnected("env-1", 1, firstBridge.bridgeId)
+                assertIs<AcpSessionStateValue.Detached>(service.getSessionSummary(created.sessionId)?.state)
+                assertIs<AcpSessionStateValue.Idle>(service.getSessionSummary(other.sessionId)?.state)
+                assertTrue(otherBridge.isOpen)
+                service.setConfigOption(created.sessionId, "model", "quality")
+                assertEquals(profile.command to args, provider.launches.last())
+                assertTrue("session/resume" in provider.transports.last().methods)
+            }
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun streamLineDecoderReassemblesSplitUtf8AndCrlf() {
+        val decoder = AcpStreamLineDecoder()
+        val line1 = "{\"text\":\"你好世界\"}\r\n"
+        val line2 = "{\"ok\":true}\n"
+        val allBytes = (line1 + line2).encodeToByteArray()
+
+        val emitted = mutableListOf<String>()
+        for (b in allBytes) {
+            emitted += decoder.feed(byteArrayOf(b))
+        }
+        assertEquals(listOf("{\"text\":\"你好世界\"}", "{\"ok\":true}"), emitted)
+    }
+
+    @Test
+    fun spawnStreamsEventsAppliesConfigDefaultsAndEmitsStopEvent() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val store = InMemoryAcpStore()
+            val hot = InMemoryAcpHotStateBacking()
+            val stops = CopyOnWriteArrayList<AcpStopEvent>()
+            val fakeProvider = FakeAcpBridgeProvider()
+            val service = AcpSessionService(
+                scope = scope,
+                store = store,
+                hotState = hot,
+                envProvider = fakeProvider,
+                onStopEvent = { event, _ -> stops += event },
+            )
+
+            service.upsertConfig(
+                provider = AcpProvider.Agy,
+                defaults = mapOf("model" to "gemini-2.5-pro", "mode" to "code"),
+            )
+
+            val created = service.spawnSession(
+                environmentId = "env-1",
+                provider = AcpProvider.Agy,
+                cwd = "/tmp/work",
+                configOverrides = emptyMap(),
+                initialParts = listOf(AcpPromptPart.Text("hello")),
+            )
+
+            assertEquals("work", created.title)
+            assertEquals("dev-box", created.environmentName)
+            assertTrue(fakeProvider.lastTransport!!.setConfigCalls.any { it == ("model" to "gemini-2.5-pro") })
+            assertTrue(fakeProvider.lastTransport!!.setConfigCalls.any { it == ("mode" to "accept-edits") })
+            assertTrue(created.configOptions.none { it.id == "mode" })
+
+            awaitCondition { service.getSessionSummary(created.sessionId)?.state is AcpSessionStateValue.Idle && stops.isNotEmpty() }
+
+            val page = service.readEvents(created.sessionId, afterSeq = -1, limit = 50, view = AcpReadView.Full)
+            assertTrue(page.records.any { it.type == AcpEventType.AgentMessage })
+            assertTrue(page.records.any { it.type == AcpEventType.TurnFinished })
+            assertTrue(stops.any { it is AcpStopEvent.TurnCompleted && it.sessionId == created.sessionId })
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun awaitingAnswerPausesQueueAllowsDirectBypassAndRecoversFromPgTail() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val store = InMemoryAcpStore()
+            val hot = InMemoryAcpHotStateBacking()
+            val fakeProvider = FakeAcpBridgeProvider(emitAskQuestionOnFirstPrompt = true)
+            val service = AcpSessionService(
+                scope = scope,
+                store = store,
+                hotState = hot,
+                envProvider = fakeProvider,
+            )
+
+            val created = service.spawnSession(
+                environmentId = "env-1",
+                provider = AcpProvider.Agy,
+                cwd = "/tmp/work",
+                initialParts = listOf(AcpPromptPart.Text("ask me something")),
+            )
+
+            awaitCondition { service.getSessionSummary(created.sessionId)?.state is AcpSessionStateValue.AwaitingAnswer }
+            val awaiting = assertIs<AcpSessionStateValue.AwaitingAnswer>(
+                service.getSessionSummary(created.sessionId)!!.state,
+            )
+            assertEquals(1, awaiting.questions.size)
+            assertEquals("Which branch?", awaiting.questions.first().question)
+
+            // Enqueue a follow-up to confirm AwaitingAnswer pauses queue drain while direct submit bypasses.
+            hot.enqueuePrompt(
+                created.sessionId,
+                QueuedAcpPrompt("queued-1", listOf(AcpPromptPart.Text("later")), System.currentTimeMillis()),
+            )
+
+            // Direct answer bypasses queue and runs immediately.
+            val answerResult = service.submitPrompt(created.sessionId, listOf(AcpPromptPart.Text("main")))
+            assertFalse(answerResult.queued)
+
+            awaitCondition {
+                val s = service.getSessionSummary(created.sessionId)
+                s?.state is AcpSessionStateValue.Idle && s.pendingInputCount == 0
+            }
+            assertEquals(listOf("ask me something", "main", "later"), fakeProvider.lastTransport!!.promptsReceived)
+
+            // Verify PG-tail derivation: if ask_question is the last unanswered prompt in PG,
+            // extractPendingAskQuestions recovers it even after detach.
+            val page = store.readEvents(created.sessionId, afterSeq = -1, limit = 100, view = AcpReadView.Full)
+            val askOnly = page.records.takeWhile { it.type != AcpEventType.UserMessage || it.seq == 0 }
+            val derived = extractPendingAskQuestions(askOnly.asReversed())
+            assertNotNull(derived)
+            assertEquals("Which branch?", derived.first().question)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun stopClearsQueueAndDisconnectTransitionsToDetachedAndWakesWaiters() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val store = InMemoryAcpStore()
+            val hot = InMemoryAcpHotStateBacking()
+            val promptGate = CompletableDeferred<Unit>()
+            val fakeProvider = FakeAcpBridgeProvider(promptBlockGate = promptGate)
+            val wokeWaiters = CopyOnWriteArrayList<Pair<AcpSessionId, Int>>()
+            val service = AcpSessionService(
+                scope = scope,
+                store = store,
+                hotState = hot,
+                envProvider = fakeProvider,
+                onStopEvent = { event, waiters ->
+                    for (agentId in waiters) {
+                        wokeWaiters += (event.sessionId to agentId)
+                    }
+                },
+            )
+
+            val created = service.spawnSession(
+                environmentId = "env-1",
+                provider = AcpProvider.Agy,
+                cwd = "/tmp/work",
+                initialParts = listOf(AcpPromptPart.Text("long-running")),
+            )
+            awaitCondition { service.getSessionSummary(created.sessionId)?.state is AcpSessionStateValue.Running }
+            val runningState = assertIs<AcpSessionStateValue.Running>(
+                service.getSessionSummary(created.sessionId)!!.state,
+            )
+
+            // Cannot delete while running.
+            assertFailsWith<IllegalStateException> {
+                service.deleteSession(created.sessionId)
+            }
+
+            // Enqueue another prompt while running.
+            val queued = service.submitPrompt(created.sessionId, listOf(AcpPromptPart.Text("second")))
+            assertTrue(queued.queued)
+            assertEquals(1, service.getSessionSummary(created.sessionId)!!.pendingInputCount)
+
+            // Register built-in agent waiter while Running on this turnId.
+            val alreadyReadyWhileRunning = service.registerAwaitOrCheckReady(
+                sessionId = created.sessionId,
+                expectedTurnId = runningState.turnId,
+                agentId = 42,
+            )
+            assertFalse(alreadyReadyWhileRunning)
+
+            // Stop clears queue and returns to Idle.
+            service.stopSession(created.sessionId)
+            awaitCondition { service.getSessionSummary(created.sessionId)?.state is AcpSessionStateValue.Idle && wokeWaiters.isNotEmpty() }
+            assertEquals(0, service.getSessionSummary(created.sessionId)!!.pendingInputCount)
+            assertTrue(wokeWaiters.any { it == (created.sessionId to 42) })
+
+            // Level-triggered await check when already Idle with stale turnId returns immediately.
+            val readyNow = service.registerAwaitOrCheckReady(
+                sessionId = created.sessionId,
+                expectedTurnId = runningState.turnId,
+                agentId = 42,
+            )
+            assertTrue(readyNow)
+
+            // Rename & archive work; disconnect transitions to Detached(Disconnected).
+            val renamed = service.renameSession(created.sessionId, "Renamed")
+            assertEquals("Renamed", renamed.title)
+            val archived = service.setArchived(created.sessionId, true)
+            assertTrue(archived.archived)
+
+            service.onEnvironmentDisconnected("env-1", generation = 1L)
+            val afterDisconnect = service.getSessionSummary(created.sessionId)!!
+            assertEquals(AcpSessionStateValue.Detached(AcpDetachReason.Disconnected), afterDisconnect.state)
+
+            // Delete now succeeds when detached.
+            service.deleteSession(created.sessionId)
+            assertTrue(service.listSessions(includeArchived = true).isEmpty())
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun keepSessionAlivePrewarmsDetachedSessionRenewsIdleTtlAndSkipsOfflineOrExternalMissing() = runTest {
+        val store = InMemoryAcpStore()
+        val hot = InMemoryAcpHotStateBacking()
+        val provider = FakeAcpBridgeProvider()
+        AcpSessionService(
+            backgroundScope, store, hot, provider,
+            idleDetachTimeoutMs = 100L, enableWatchdog = false,
+        ).use { service ->
+            assertFailsWith<NoSuchElementException> { service.keepSessionAlive(AcpSessionId(999)) }
+
+            val sid = store.createSession("env-1", "ext-sess-1", AcpProvider.Agy, "/work", "Work").sessionId
+            provider.online = false
+            service.keepSessionAlive(sid)
+            runCurrent()
+            assertTrue(provider.transports.isEmpty())
+
+            provider.online = true
+            service.keepSessionAlive(sid)
+            runCurrent()
+            assertEquals(AcpSessionStateValue.Idle, service.getSessionSummary(sid)?.state)
+            assertEquals(1, provider.lastTransport?.methods?.count { it == "session/resume" })
+
+            repeat(3) {
+                advanceTimeBy(60L)
+                runCurrent()
+                service.keepSessionAlive(sid)
+                runCurrent()
+                assertEquals(AcpSessionStateValue.Idle, service.getSessionSummary(sid)?.state)
+            }
+
+            advanceTimeBy(120L)
+            runCurrent()
+            assertEquals(
+                AcpSessionStateValue.Detached(AcpDetachReason.IdleEvicted),
+                service.getSessionSummary(sid)?.state,
+            )
+            assertEquals(1, provider.lastTransport?.methods?.count { it == "session/close" })
+
+            hot.commitState(
+                sid,
+                AcpHotSnapshot(AcpSessionStateValue.Detached(AcpDetachReason.ExternalMissing), -1, "env-1", 1L, null),
+            )
+            service.keepSessionAlive(sid)
+            runCurrent()
+            assertEquals(1, provider.lastTransport?.methods?.count { it == "session/resume" })
+        }
+    }
+
+    @Test
+    fun promptQueuedDuringBackgroundPrewarmDrainsAutomaticallyWhenAttachCompletes() = runTest {
+        val resumeGate = CompletableDeferred<Unit>()
+        val store = InMemoryAcpStore()
+        val hot = InMemoryAcpHotStateBacking()
+        val provider = FakeAcpBridgeProvider(resumeGate = resumeGate)
+        AcpSessionService(
+            backgroundScope, store, hot, provider,
+            idleDetachTimeoutMs = 5_000L, enableWatchdog = false,
+        ).use { service ->
+            val sid = store.createSession("env-1", "ext-sess-1", AcpProvider.Agy, "/work", "Work").sessionId
+            service.keepSessionAlive(sid)
+            runCurrent()
+            assertEquals(AcpSessionStateValue.Attaching, service.getSessionSummary(sid)?.state)
+
+            val receipt = service.submitPrompt(sid, listOf(AcpPromptPart.Text("while-attaching")))
+            assertTrue(receipt.queued)
+            assertEquals(AcpSessionStateValue.Attaching, receipt.state)
+
+            resumeGate.complete(Unit)
+            runCurrent()
+            assertEquals(listOf("while-attaching"), provider.lastTransport?.promptsReceived?.toList())
+            assertEquals(AcpSessionStateValue.Idle, service.getSessionSummary(sid)?.state)
+            assertEquals(0, service.getSessionSummary(sid)?.pendingInputCount)
+        }
+    }
+
+    @Test
+    fun answerSubmittedDuringBackgroundPrewarmAwaitsAttachAndBypassesQueue() = runTest {
+        val resumeGate = CompletableDeferred<Unit>()
+        val store = InMemoryAcpStore()
+        val hot = InMemoryAcpHotStateBacking()
+        val provider = FakeAcpBridgeProvider(resumeGate = resumeGate)
+        AcpSessionService(
+            backgroundScope, store, hot, provider,
+            idleDetachTimeoutMs = 5_000L, enableWatchdog = false,
+        ).use { service ->
+            val sid = store.createSession("env-1", "ext-sess-1", AcpProvider.Agy, "/work", "Work").sessionId
+            store.appendEvent(sid, AcpEventType.UserMessage, "{}")
+            store.appendEvent(sid, AcpEventType.ToolCall, PendingQuestion)
+            store.appendEvent(sid, AcpEventType.TurnFinished, "{}")
+            hot.enqueuePrompt(sid, QueuedAcpPrompt("later", listOf(AcpPromptPart.Text("later")), 0L))
+
+            service.keepSessionAlive(sid)
+            runCurrent()
+            assertEquals(AcpSessionStateValue.Attaching, service.getSessionSummary(sid)?.state)
+
+            val answerCall = async { service.submitPrompt(sid, listOf(AcpPromptPart.Text("answer"))) }
+            runCurrent()
+            assertFalse(answerCall.isCompleted)
+
+            resumeGate.complete(Unit)
+            runCurrent()
+            val receipt = answerCall.await()
+            assertFalse(receipt.queued)
+            assertEquals(listOf("answer", "later"), provider.lastTransport?.promptsReceived?.toList())
+        }
+    }
+
+    private suspend fun awaitCondition(timeoutMs: Long = 3_000L, predicate: suspend () -> Boolean) {
+        withTimeout(timeoutMs) {
+            while (!predicate()) {
+                delay(15L)
+            }
+        }
+    }
+}
+
+private const val Continuation = "Connection was briefly interrupted; please continue your previous task."
+private const val PendingQuestion =
+    """{"toolCallId":"ask","name":"ask_question","status":"pending","args":{"questions":[{"question":"Continue?"}]}}"""
+
+private class FakeAcpBridgeProvider(
+    private val emitAskQuestionOnFirstPrompt: Boolean = false,
+    private val promptBlockGate: CompletableDeferred<Unit>? = null,
+    private val agyAcp: Boolean = true,
+    private val failResume: Boolean = false,
+    private val blockFirstBridgeOnly: Boolean = false,
+    private val resumeGate: CompletableDeferred<Unit>? = null,
+) : AcpEnvironmentBridgeProvider {
+    val transports = CopyOnWriteArrayList<FakeAcpTransport>()
+    val launches = CopyOnWriteArrayList<Pair<String?, List<String>>>()
+    val lastTransport: FakeAcpTransport? get() = transports.lastOrNull()
+    var online = true
+    var generation = 1L
+    private val descriptor get() = AcpEnvironmentDescriptor(
+        environmentId = "env-1",
+        displayName = "dev-box",
+        online = online,
+        agyAcp = agyAcp,
+        generation = generation,
+    )
+
+    override fun listAcpEnvironments(): List<AcpEnvironmentDescriptor> = listOf(descriptor)
+
+    override fun resolveEnvironmentByName(name: String): AcpEnvironmentDescriptor? =
+        descriptor.takeIf { it.displayName == name }
+
+    override fun resolveEnvironmentById(environmentId: String): AcpEnvironmentDescriptor? =
+        descriptor.takeIf { it.environmentId == environmentId }
+
+    override suspend fun openTransport(environmentId: String, command: String?, args: List<String>): Pair<Long, AcpTransport> {
+        val gate = promptBlockGate.takeIf { !blockFirstBridgeOnly || transports.isEmpty() }
+        val transport = FakeAcpTransport(emitAskQuestionOnFirstPrompt, gate, command != null, failResume, resumeGate)
+        launches += command to args
+        transports += transport
+        return generation to transport
+    }
+}
+
+private class FakeAcpTransport(
+    private val emitAskQuestionOnFirstPrompt: Boolean,
+    private val promptBlockGate: CompletableDeferred<Unit>?,
+    private val profile: Boolean,
+    private val failResume: Boolean,
+    private val resumeGate: CompletableDeferred<Unit>? = null,
+) : AcpTransport {
+    private val incoming = Channel<String>(Channel.UNLIMITED)
+    private val closed = AtomicBoolean(false)
+    val promptsReceived = CopyOnWriteArrayList<String>()
+    val setConfigCalls = CopyOnWriteArrayList<Pair<String, String>>()
+    val methods = CopyOnWriteArrayList<String>()
+    val newDirectories = CopyOnWriteArrayList<String>()
+    override val bridgeId: String = UUID.randomUUID().toString()
+    private var activePromptId: Int? = null
+    private var model = "fast"
+
+    private fun configOptions() = if (profile) AcpContractJson.parseToJsonElement(
+        """[{"id":"model","name":"Model","currentValue":"$model","options":[{"group":"available","name":"Available","options":[{"value":"fast","name":"Fast"},{"value":"quality","name":"Quality"}]}]}]""",
+    ) else buildJsonArray {}
+
+    override val isOpen: Boolean
+        get() = !closed.get()
+
+    override val incomingLines: Flow<String> = incoming.receiveAsFlow()
+
+    override suspend fun sendLine(jsonRpcLine: String) {
+        val line = jsonRpcLine.trim()
+        if (line.isEmpty()) return
+        val obj = AcpContractJson.parseToJsonElement(line).jsonObject
+        val id = obj["id"]?.jsonPrimitive?.intOrNull
+        val method = obj["method"]?.jsonPrimitive?.contentOrNull ?: return
+        methods += method
+        val params = obj["params"]?.jsonObject
+
+        when (method) {
+            "initialize" -> {
+                if (id != null) {
+                    emitJson(
+                        buildJsonObject {
+                            put("jsonrpc", "2.0")
+                            put("id", id)
+                            put("result", buildJsonObject { put("protocolVersion", 1) })
+                        },
+                    )
+                }
+            }
+            "session/new", "session/resume", "session/load" -> {
+                if (method == "session/new") newDirectories += params!!.getValue("cwd").jsonPrimitive.content
+                if (method == "session/resume") resumeGate?.await()
+                if (id != null) {
+                    if (method != "session/new" && failResume) {
+                        emitJson(AcpContractJson.parseToJsonElement(
+                            """{"jsonrpc":"2.0","id":$id,"error":{"code":-32000,"message":"session not found"}}""",
+                        ).jsonObject)
+                        return
+                    }
+                    emitJson(
+                        buildJsonObject {
+                            put("jsonrpc", "2.0")
+                            put("id", id)
+                            put(
+                                "result",
+                                buildJsonObject {
+                                    put("sessionId", "ext-sess-1")
+                                    put("configOptions", configOptions())
+                                },
+                            )
+                        },
+                    )
+                }
+            }
+            "session/set_config_option" -> {
+                val cid = params?.get("configId")?.jsonPrimitive?.contentOrNull.orEmpty()
+                val value = params?.get("value")?.jsonPrimitive?.contentOrNull.orEmpty()
+                setConfigCalls += (cid to value)
+                if (cid == "model") model = value
+                if (id != null) {
+                    emitJson(
+                        buildJsonObject {
+                            put("jsonrpc", "2.0")
+                            put("id", id)
+                            put("result", buildJsonObject { put("configOptions", configOptions()) })
+                        },
+                    )
+                }
+            }
+            "session/prompt" -> {
+                val promptText = params?.get("prompt")?.toString().orEmpty()
+                val extracted = Regex("\"text\":\"([^\"]*)\"").find(promptText)?.groupValues?.get(1) ?: promptText
+                promptsReceived += extracted
+                val isFirst = promptsReceived.size == 1
+                if (promptBlockGate != null && isFirst) {
+                    activePromptId = id
+                    return
+                }
+                emitUpdate(
+                    buildJsonObject {
+                        put("sessionUpdate", "agent_message_chunk")
+                        put("content", buildJsonObject { put("type", "text"); put("text", "reply:$extracted") })
+                    },
+                )
+                if (emitAskQuestionOnFirstPrompt && isFirst) {
+                    emitUpdate(
+                        buildJsonObject {
+                            put("sessionUpdate", "tool_call_update")
+                            put("toolCallId", "call-ask-1")
+                            put("name", "ask_question")
+                            put("status", "pending")
+                            put(
+                                "args",
+                                buildJsonObject {
+                                    put(
+                                        "questions",
+                                        buildJsonArray {
+                                            add(
+                                                buildJsonObject {
+                                                    put("question", "Which branch?")
+                                                    put(
+                                                        "options",
+                                                        buildJsonArray {
+                                                            add(JsonPrimitive("main"))
+                                                            add(JsonPrimitive("dev"))
+                                                        },
+                                                    )
+                                                },
+                                            )
+                                        },
+                                    )
+                                },
+                            )
+                        },
+                    )
+                }
+                if (id != null) {
+                    emitJson(
+                        buildJsonObject {
+                            put("jsonrpc", "2.0")
+                            put("id", id)
+                            put("result", buildJsonObject { put("stopReason", "end_turn") })
+                        },
+                    )
+                }
+            }
+            "session/cancel" -> {
+                val pendingId = activePromptId
+                activePromptId = null
+                if (pendingId != null) {
+                    emitJson(
+                        buildJsonObject {
+                            put("jsonrpc", "2.0")
+                            put("id", pendingId)
+                            put("result", buildJsonObject { put("stopReason", "cancelled") })
+                        },
+                    )
+                }
+            }
+            "session/close" -> {
+                if (id != null) {
+                    emitJson(
+                        buildJsonObject {
+                            put("jsonrpc", "2.0")
+                            put("id", id)
+                            put("result", buildJsonObject {})
+                        },
+                    )
+                }
+            }
+        }
+    }
+
+    fun pushUpdate(update: String) = emitUpdate(AcpContractJson.parseToJsonElement(update).jsonObject)
+
+    private fun emitUpdate(update: JsonObject) {
+        emitJson(
+            buildJsonObject {
+                put("jsonrpc", "2.0")
+                put("method", "session/update")
+                put(
+                    "params",
+                    buildJsonObject {
+                        put("sessionId", "ext-sess-1")
+                        put("update", update)
+                    },
+                )
+            },
+        )
+    }
+
+    private fun emitJson(obj: JsonObject) {
+        incoming.trySend(AcpContractJson.encodeToString(JsonObject.serializer(), obj))
+    }
+
+    override fun close() {
+        if (closed.compareAndSet(false, true)) {
+            incoming.close()
+        }
+    }
+}

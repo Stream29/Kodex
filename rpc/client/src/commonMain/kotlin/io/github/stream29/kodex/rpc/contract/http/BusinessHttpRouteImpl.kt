@@ -12,7 +12,7 @@ public actual fun BusinessPolicy.authorizationFor(caller: BusinessCaller): Busin
     BusinessCaller.Unauthenticated -> BusinessAuthorization.Unauthenticated
     BusinessCaller.EnvironmentAgent -> BusinessAuthorization.Forbidden
     BusinessCaller.OperatorBearer -> BusinessAuthorization.Allowed
-    BusinessCaller.OperatorCookie -> if (this == BusinessPolicy.OperatorBearerSqlOnly)
+    BusinessCaller.OperatorCookie -> if (this == BusinessPolicy.OperatorBearerSqlOnly || this == BusinessPolicy.AgentCliAllowedAcpSql)
         BusinessAuthorization.SqlRequiresOperatorBearer else BusinessAuthorization.Allowed
     BusinessCaller.AgentCli -> when (this) {
         BusinessPolicy.OperatorOnly, BusinessPolicy.OperatorBearerSqlOnly -> BusinessAuthorization.Forbidden
@@ -20,6 +20,8 @@ public actual fun BusinessPolicy.authorizationFor(caller: BusinessCaller): Busin
         BusinessPolicy.AgentCliAllowedMcp,
         BusinessPolicy.AgentCliAllowedEnvironmentConnect,
         BusinessPolicy.AgentCliAllowedEnvironmentTerminal,
+        BusinessPolicy.AgentCliAllowedAcpSession,
+        BusinessPolicy.AgentCliAllowedAcpSql,
         -> BusinessAuthorization.Allowed
         BusinessPolicy.AgentCliOwnAgentScoped -> BusinessAuthorization.CheckBoundAgent
     }
@@ -41,6 +43,8 @@ private fun urlFields(
             BusinessToken.Int -> JsonPrimitive(BusinessDecimal.intOrNull(raw) ?: invalidUrl())
             BusinessToken.AgentId, BusinessToken.AskId ->
                 JsonPrimitive(BusinessDecimal.intOrNull(raw)?.takeIf { it >= 0 } ?: invalidUrl())
+            BusinessToken.AcpSessionId ->
+                JsonPrimitive(BusinessDecimal.intOrNull(raw)?.takeIf { it >= 1 } ?: invalidUrl())
             BusinessToken.UInt -> {
                 if (BusinessDecimal.uintOrNull(raw) == null) invalidUrl()
                 // JsonObject is turned directly into validated text, not into a JavaScript Number.

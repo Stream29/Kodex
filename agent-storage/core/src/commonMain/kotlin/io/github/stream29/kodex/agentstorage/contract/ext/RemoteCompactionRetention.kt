@@ -25,6 +25,7 @@ private const val ApproximateCharactersPerToken: Int = 4
 /**
  * Computes the bounded retained prefix (up to the 64,000-token retention budget) for a new
  * compaction checkpoint covering commits through [upToIndex].
+ * ACP session stops are work history, not retained checkpoint items.
  */
 public actual suspend fun KodexAgentStorage.buildCompactionRetainedItems(
     upToIndex: Int,

@@ -30,11 +30,95 @@ import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.LayoutDirection
+import io.github.stream29.kodex.acp.contract.AcpSessionStateValue
+import io.github.stream29.kodex.app.application.contract.ApplicationNavigationState
+import io.github.stream29.kodex.app.application.contract.ApplicationTab
+import io.github.stream29.kodex.app.application.contract.ApplicationTabSelection
+import io.github.stream29.kodex.app.application.contract.ApplicationViewModel
 import io.github.stream29.kodex.app.sessiontabbar.contract.*
+import io.github.stream29.kodex.cli.app.ApplicationMenuEntry
+import io.github.stream29.kodex.cli.app.ApplicationMenuRenderer
+import io.github.stream29.kodex.cli.app.ApplicationTabBarProjection
+import io.github.stream29.kodex.cli.app.ApplicationTabMenuTarget
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.launch
+
+@Composable
+internal fun ComposeApplicationTabBar(
+    viewModel: ApplicationViewModel,
+    navigation: ApplicationNavigationState,
+    builtIn: ApplicationTabBarProjection,
+    menus: ApplicationMenuRenderer,
+    command: (suspend () -> Unit) -> Unit,
+    onOpenBuiltInMenu: (ApplicationTabMenuTarget) -> Unit,
+) {
+    val serial = remember { TabSerial() }
+    val builtInPresentations = builtIn.state.tabs.iterator()
+    val targets = navigation.tabs.map { target ->
+        val presentation = when (target) {
+            is ApplicationTab.BuiltInAgent -> builtInPresentations.next()
+            is ApplicationTab.AcpSession -> key(target) {
+                val identity = remember { SessionTabIdentity("acp-${++serial.next}") }
+                val summary = target.tab.state.collectAsState().value.session
+                val title = summary?.displayTitle() ?: "Session ${target.tab.sessionId.value}"
+                SessionTabPresentation(identity, "ACP · $title", summary?.state is AcpSessionStateValue.Running)
+            }
+        }
+        presentation to target
+    }
+    val newAcp = SessionTabPresentation(SessionTabIdentity("new-acp"), "New ACP")
+        .takeIf { navigation.selection == ApplicationTabSelection.NewAcpSession }
+    val state = SessionTabBarState(
+        targets.map { it.first } + listOfNotNull(newAcp),
+        (navigation.selection as? ApplicationTabSelection.SelectedTab)?.let { targets[it.index].first.identity }
+            ?: newAcp?.identity,
+    )
+    val currentTargets by rememberUpdatedState(targets)
+    fun resolve(identity: SessionTabIdentity): ApplicationTab? =
+        currentTargets.firstOrNull { it.first.identity == identity }?.second?.takeIf { target ->
+            viewModel.navigation.value.tabs.any { it === target }
+        }
+
+    var acpMenu by remember { mutableStateOf<SessionTabMenuRequest?>(null) }
+    SessionTabBarContent(
+        state,
+        object : SessionTabBarCallbacks {
+            override fun select(identity: SessionTabIdentity) {
+                acpMenu = null
+                when (val target = resolve(identity)) {
+                    is ApplicationTab.BuiltInAgent -> command { viewModel.selectTab(target.tab) }
+                    is ApplicationTab.AcpSession -> command { viewModel.selectAcpTab(target.tab) }
+                    null -> Unit
+                }
+            }
+        },
+        rememberComposeSessionTabBarRenderer(),
+        onOpenTabMenu = { request ->
+            when (val target = resolve(request.identity)) {
+                is ApplicationTab.BuiltInAgent -> onOpenBuiltInMenu(ApplicationTabMenuTarget(target.tab, request.label, request.placement))
+                is ApplicationTab.AcpSession -> acpMenu = request
+                null -> Unit
+            }
+        },
+    )
+    acpMenu?.let { request ->
+        val target = resolve(request.identity) as? ApplicationTab.AcpSession
+        val valid = target != null && menus.isTabPlaced(request.placement)
+        LaunchedEffect(request, valid) { if (!valid && acpMenu === request) acpMenu = null }
+        if (valid) {
+            menus.Tab(request.placement, listOf(ApplicationMenuEntry.Action("close-tab", "Close Tab") {
+                if (acpMenu === request && resolve(request.identity) === target) {
+                    acpMenu = null
+                    command { viewModel.closeAcpTab(target.tab) }
+                }
+            })) { if (acpMenu === request) acpMenu = null }
+        }
+    }
+}
+
+private class TabSerial(var next: Int = 0)
 
 @Composable
 internal fun rememberComposeSessionTabBarRenderer(): SessionTabBarRenderer =

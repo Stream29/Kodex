@@ -6,6 +6,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.staticCompositionLocalOf
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.InvalidToolInvocation
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAcpSessionStoppedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAgentMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAskUserEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
@@ -80,6 +81,7 @@ public actual fun HistoryEventContent(
             is StableAgentMessage,
             is StableScheduleEvent,
             is StableSubagentCompletedEvent,
+            is StableAcpSessionStoppedEvent,
                 ->
                 HistoryMessageContent(
                     this,
@@ -599,11 +601,12 @@ private fun AwaitEventArguments.renderDetails() {
     for (event in events) Detail("Event", event.description())
 }
 
-private fun AwaitEventInput.description(): String = when (this) {
+internal fun AwaitEventInput.description(): String = when (this) {
     AwaitEventInput.UserMessage -> "User message"
     AwaitEventInput.AskUserAnswered -> "Ask user answered"
     AwaitEventInput.ScheduleTriggered -> "Schedule triggered"
     is AwaitEventInput.TerminalExited -> "Terminal #$sessionId exits"
+    is AwaitEventInput.AcpSessionStopped -> "ACP session #$acpSessionId stops"
     is AwaitEventInput.Timeout -> "Timeout after $durationMillis ms"
 }
 

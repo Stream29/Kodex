@@ -11,6 +11,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAcpSessionStoppedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAskUserEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAwait
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAwaitEventResult
@@ -106,6 +107,59 @@ val agentEventBusWakeupTest by testSuite(testConfig = TestConfig.testScope(isEna
         }
     }
 
+    test("an ACP stop reopens a parked local Agent, completes its await and persists the steer") {
+        runTest {
+            var requests = 0
+            val client = mockOpenAiClient {
+                createResponse {
+                    if (++requests == 1) {
+                        flowOf(
+                            ResponsesStreamEvent.OutputItemDone(
+                                0,
+                                ResponseItem.FunctionCall(
+                                    name = AwaitEventTools.Name,
+                                    callId = "acp-await",
+                                    arguments = """{"name":"Wait for ACP","events":[{"type":"acp_session_stopped","acp_session_id":5}]}""",
+                                ),
+                            ),
+                            ResponsesStreamEvent.Completed(Response(id = "parked", endTurn = false)),
+                        )
+                    } else {
+                        assistantResponse()
+                    }
+                }
+            }
+            val repository = InMemoryKodexSessionRepository(
+                testKodexAgentDependencies(client),
+                timeSource = testScheduler.timeSource,
+            )
+            try {
+                val bus = AgentEventBus(repository)
+                val agentId = repository.create()
+                val session = repository.open(agentId).also { it.initialize() }
+                bus.submitUserMessage(session, listOf(ContentItem.InputText("Watch ACP session.")))
+                session.runtime.runningTurn.value?.join()
+                assertIs<KodexAgentStateValue.ToolPending>(session.runtime.state.value)
+                repository.closeSession(agentId)
+
+                val stop = StableAcpSessionStoppedEvent(5, "turn-1", "end_turn", timestamp = Instant.fromEpochSeconds(1234))
+                bus.submitAcpSessionStopped(agentId, stop)
+                val reopened = assertNotNull(repository.openSessions.value[agentId])
+                reopened.runtime.runningTurn.value?.join()
+                assertEquals(KodexAgentStateValue.AssistantMessage, reopened.runtime.state.value)
+                val records = reopened.storage.getCommitsIn(
+                    0..reopened.storage.latestIndex(),
+                    setOf(AgentCommitType.ToolAwaitEvent, AgentCommitType.EventAcpSessionStopped),
+                ).map { it.commit }
+                assertEquals(2, records.size)
+                assertIs<StableAwaitEventResult.Output>(assertIs<StableAwait>(records[0]).result)
+                assertEquals(stop, records[1])
+            } finally {
+                repository.cancelAndJoin()
+            }
+        }
+    }
+
     test("distributed TurnStore mode atomically enqueues Steer controls and emits wakeups without opening local sessions") {
         runTest {
             val wakeups = mutableListOf<AgentId>()
@@ -134,29 +188,29 @@ val agentEventBusWakeupTest by testSuite(testConfig = TestConfig.testScope(isEna
 
                 val userContent = listOf(ContentItem.InputText("distributed steer"))
                 val askResponse = RequestUserInputResponse(mapOf("q1" to RequestUserInputAnswer(listOf("yes"))))
+                val acpStop = StableAcpSessionStoppedEvent(5, "turn-1", "end_turn", timestamp = Instant.fromEpochSeconds(1234))
                 bus.submitUserMessage(agentId, userContent)
                 bus.submitScheduleTrigger(agentId, 7L, "cron-fire")
                 bus.submitSubagentCompletion(agentId, AgentId(55))
+                bus.submitAcpSessionStopped(agentId, acpStop)
 
                 assertFailsWith<IllegalArgumentException> {
                     bus.submitUserMessage(AgentId(9999), userContent)
                 }
 
-                // No local session was opened for the 3 pure-steer submissions.
                 assertTrue(repository.openSessions.value.isEmpty())
 
-                // All 3 pure steer controls landed in TurnStore and emitted atomic wakeups.
                 val pending = turnStore.listPendingSteers(agentId)
-                assertEquals(3, pending.size)
-                assertEquals(StableUserMessage(userContent), pending[0])
-                assertEquals(StableScheduleEvent(7L, "cron-fire"), pending[1])
-                assertEquals(StableSubagentCompletedEvent(AgentId(55)), pending[2])
-                assertEquals(List(3) { agentId }, wakeups)
+                assertEquals(
+                    listOf(StableUserMessage(userContent), StableScheduleEvent(7L, "cron-fire"), StableSubagentCompletedEvent(AgentId(55)), acpStop),
+                    pending,
+                )
+                assertEquals(List(4) { agentId }, wakeups)
 
                 // submitAskUserAnswer routes through single-Agent admission, enqueues StableAskUserEvent, and commits AskUserSnapshot.
                 bus.submitAskUserAnswer(agentId, askEntry.askId, askResponse)
                 assertTrue(agentId in repository.openSessions.value)
-                assertTrue(wakeups.size >= 4)
+                assertTrue(wakeups.size >= 5)
             } finally {
                 repository.cancelAndJoin()
                 turnStore.close()

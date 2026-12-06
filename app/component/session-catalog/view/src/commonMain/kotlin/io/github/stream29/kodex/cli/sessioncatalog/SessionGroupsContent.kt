@@ -85,9 +85,12 @@ public actual fun SessionGroupsContent(
                 if (origin.isPlaced && contains(row)) menu = SessionGroupMenu(row, origin)
             },
             onToggleEnvironment = { envId -> viewModel.toggleEnvironment(envId, focused.value) },
+            onToggleEnvironmentArchived = viewModel::toggleEnvironmentArchived,
             onNewInEnvironment = { envId ->
                 runCommand {
-                    if (envId.isNotBlank() && viewModel.state.value.visibleGroups.orEmpty().any { it.environmentId == envId }) {
+                    if (envId.isNotBlank() && (envId in viewModel.state.value.sessionEnvironmentIds ||
+                            viewModel.environments.value.any { it.environmentId.value == envId })
+                    ) {
                         requestNewInEnvironment.value(envId)
                     }
                 }

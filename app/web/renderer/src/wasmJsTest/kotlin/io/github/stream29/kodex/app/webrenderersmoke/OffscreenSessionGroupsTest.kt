@@ -58,7 +58,7 @@ val offscreenSessionGroupsTest by testSuite {
                 Box(Modifier.width(240.dp)) {
                     renderer.Panel(
                         listOf(header, entry), false, {}, {}, {}, { created += it.cwd }, {}, {}, {},
-                        { row, origin -> menu = row to origin }, {}, {},
+                        { row, origin -> menu = row to origin }, {}, {}, {},
                     )
                 }
             }
@@ -118,7 +118,7 @@ val offscreenSessionGroupsTest by testSuite {
                 Box(Modifier.width(240.dp)) {
                     rememberComposeSessionGroupsRenderer().Panel(
                         listOf(SessionGroupRow.Header(path, "project", null, true, false, false)),
-                        false, {}, {}, {}, {}, {}, {}, {}, { _, _ -> }, {}, {},
+                        false, {}, {}, {}, {}, {}, {}, {}, { _, _ -> }, {}, {}, {},
                     )
                 }
             }
@@ -141,7 +141,7 @@ val offscreenSessionGroupsTest by testSuite {
         val scene = OffscreenScene.create(width = 240, height = 210) {
             rememberComposeSessionGroupsRenderer().Panel(
                 listOf(SessionGroupRow.Header(path, "project", null, true, false, false)),
-                false, {}, {}, {}, {}, {}, {}, {}, { _, _ -> }, {}, {},
+                false, {}, {}, {}, {}, {}, {}, {}, { _, _ -> }, {}, {}, {},
             )
         }
         try {
@@ -163,6 +163,7 @@ val offscreenSessionGroupsTest by testSuite {
             val neutralSurface = "Neutral test surface"
             val controls = mapOf(
                 "Sessions" to ToolWindowId.Sessions,
+                "ACP Sessions" to ToolWindowId.AcpSessions,
                 "History Index" to ToolWindowId.HistoryIndex,
                 "Terminal" to ToolWindowId.TerminalSessions,
             )
@@ -203,6 +204,7 @@ val offscreenSessionGroupsTest by testSuite {
                     assertFalse(scene.hasText(label))
                 }
                 assertTrue(scene.control("Sessions").boundsInWindow.right <= 40)
+                assertTrue(scene.control("ACP Sessions").boundsInWindow.right <= 40)
                 assertTrue(scene.control("History Index").boundsInWindow.left >= 200)
                 scene.clickDescription("Sessions")
                 expectSelection("Click Sessions", ToolWindowId.Sessions, null)
@@ -210,6 +212,10 @@ val offscreenSessionGroupsTest by testSuite {
                 assertTrue(scene.isFocused("History Index"))
                 scene.key(Key.Enter)
                 expectSelection("Enter on History Index", ToolWindowId.Sessions, ToolWindowId.HistoryIndex)
+                scene.clickDescription("ACP Sessions")
+                expectSelection("Click ACP Sessions", ToolWindowId.AcpSessions, ToolWindowId.HistoryIndex)
+                scene.clickDescription("Sessions")
+                expectSelection("Return to Sessions", ToolWindowId.Sessions, ToolWindowId.HistoryIndex)
                 scene.clickDescription("Terminal")
                 expectSelection("Click Terminal", ToolWindowId.Sessions, ToolWindowId.TerminalSessions)
                 scene.clickDescription("Terminal")
@@ -250,6 +256,7 @@ val offscreenSessionGroupsTest by testSuite {
                 onContextMenu = { _, _ -> error("Primary click must not open a context menu") },
                 onToggleEnvironment = {},
                 onNewInEnvironment = {},
+                onToggleEnvironmentArchived = {},
             )
         }
         try {
@@ -326,7 +333,7 @@ val offscreenSessionGroupsTest by testSuite {
                         }
                     }
                 },
-                false, {}, {}, { expanded = !expanded }, {}, {}, {}, {}, { _, _ -> }, { envExpanded = !envExpanded }, {},
+                false, {}, {}, { expanded = !expanded }, {}, {}, {}, {}, { _, _ -> }, { envExpanded = !envExpanded }, {}, {},
             )
         }
         try {
@@ -374,6 +381,7 @@ val offscreenSessionGroupsTest by testSuite {
                     onContextMenu = { row, origin -> menu = row to origin },
                     onToggleEnvironment = {},
                     onNewInEnvironment = {},
+                    onToggleEnvironmentArchived = {},
                 )
                 menu?.let { request ->
                     fun dismiss() { if (menu === request) menu = null }
@@ -445,6 +453,7 @@ val offscreenSessionGroupsTest by testSuite {
             val sharedPath = "/workspace/app"
             val createdInEnvs = mutableListOf<String>()
             val toggledEnvs = mutableListOf<String>()
+            val archiveToggles = mutableListOf<String>()
             val createdInGroups = mutableListOf<SessionGroupKey>()
             val toggledGroups = mutableListOf<SessionGroupKey>()
             val rows = listOf(
@@ -513,6 +522,7 @@ val offscreenSessionGroupsTest by testSuite {
                     onContextMenu = { _, _ -> },
                     onToggleEnvironment = { toggledEnvs += it },
                     onNewInEnvironment = { createdInEnvs += it },
+                    onToggleEnvironmentArchived = { archiveToggles += it },
                 )
             }
             try {
@@ -531,6 +541,12 @@ val offscreenSessionGroupsTest by testSuite {
                     "Expanded; Offline",
                     scene.control("$sharedPath (MacBook Pro)").config.getOrNull(SemanticsProperties.StateDescription),
                 )
+                val localHeader = scene.control("local (localhost)").boundsInWindow
+                val macHeader = scene.control("MacBook Pro").boundsInWindow
+                val macDirectory = scene.control("$sharedPath (MacBook Pro)").boundsInWindow
+                assertEquals(localHeader.left, macHeader.left)
+                assertTrue(macHeader.left < macDirectory.left)
+                assertTrue(macDirectory.left < scene.control("Mac iOS test").boundsInWindow.left)
                 scene.clickDescription("New session in local (localhost)")
                 scene.clickDescription("New session in $sharedPath (local (localhost))")
                 scene.clickDescription("New session in $sharedPath (MacBook Pro)")
@@ -546,6 +562,11 @@ val offscreenSessionGroupsTest by testSuite {
                 scene.clickDescription("$sharedPath (MacBook Pro)")
                 assertEquals(listOf("macbook"), toggledEnvs)
                 assertEquals(listOf(SessionGroupKey(environmentId = "macbook", cwd = sharedPath)), toggledGroups)
+                scene.clickDescription("Options for environment MacBook Pro")
+                scene.settle { scene.overlayTextFocused("Show archived") }
+                assertEquals(ToggleableState.Off, scene.archiveToggleState())
+                scene.click("Show archived")
+                assertEquals(listOf("macbook"), archiveToggles)
             } finally { scene.close() }
         }
     }

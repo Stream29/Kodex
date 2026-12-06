@@ -28,21 +28,30 @@ import com.jakewharton.mosaic.ui.Box
 import com.jakewharton.mosaic.ui.Column
 import com.jakewharton.mosaic.ui.Row
 import com.jakewharton.mosaic.ui.Text
+import io.github.stream29.kodex.app.acp.AcpSessionTabViewModel
 import io.github.stream29.kodex.app.agent.contract.AgentSettingsViewModel
 import io.github.stream29.kodex.app.agent.contract.AgentViewModel
 import io.github.stream29.kodex.app.application.contract.ApplicationViewModel
 import io.github.stream29.kodex.app.application.contract.ApplicationPopupState
+import io.github.stream29.kodex.app.application.contract.ApplicationTab
 import io.github.stream29.kodex.app.application.contract.ApplicationTabSelection
 import io.github.stream29.kodex.app.application.contract.SidebarSettingsViewModel
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupFocus
 import io.github.stream29.kodex.app.session.contract.NewSessionViewModel
-import io.github.stream29.kodex.cli.components.rememberRunningIndicatorFrame
+import io.github.stream29.kodex.app.settings.contract.SettingsPage
+import io.github.stream29.kodex.cli.acp.MosaicAcpCatalog
+import io.github.stream29.kodex.cli.acp.MosaicAcpSession
+import io.github.stream29.kodex.cli.acp.MosaicNewAcpSession
+import io.github.stream29.kodex.cli.components.LazyListState
+import io.github.stream29.kodex.cli.components.TuiContextMenu
 import io.github.stream29.kodex.cli.components.TuiPopupHost
+import io.github.stream29.kodex.cli.components.TuiPopupMenuItem
 import io.github.stream29.kodex.cli.components.TuiTheme
 import io.github.stream29.kodex.cli.components.tuiColorSchemeFor
 import io.github.stream29.kodex.cli.sessioncatalog.SessionGroupsContent
 import io.github.stream29.kodex.cli.sessioncatalog.rememberMosaicSessionGroupsRenderer
-import io.github.stream29.kodex.cli.sessiontabbar.rememberMosaicSessionTabBarRenderer
+import io.github.stream29.kodex.cli.sessiontabbar.MosaicApplicationTabBar
+import io.github.stream29.kodex.cli.sessiontabbar.MosaicSessionTabMenuPlacement
 import io.github.stream29.kodex.cli.settings.NewLineKey
 import io.github.stream29.kodex.cli.settings.SidebarContent
 import io.github.stream29.kodex.cli.settings.ToolWindowId
@@ -65,6 +74,15 @@ public actual fun SessionTreeCliScreen(
     val frame = collectApplicationFrame(viewModel)
     val navigation = frame.navigation
     val popup = frame.popup
+    var acpLauncherSettingsOpen by remember(viewModel) { mutableStateOf(false) }
+    LaunchedEffect(viewModel, navigation.selection, popup) {
+        val onLauncher = navigation.selection == ApplicationTabSelection.NewAcpSession
+        if (onLauncher && popup == ApplicationPopupState.Closed && acpLauncherSettingsOpen) {
+            viewModel.newAcpSession?.refresh()
+        }
+        acpLauncherSettingsOpen = onLauncher && (popup is ApplicationPopupState.Settings ||
+            (popup != ApplicationPopupState.Closed && acpLauncherSettingsOpen))
+    }
     val rootActions = rememberApplicationRootActions(viewModel, onOperationFailure)
     val currentNewLineKey by newLineKey.collectAsState()
     val sidebarConfiguration by sidebarSettings.state.collectAsState()
@@ -77,14 +95,19 @@ public actual fun SessionTreeCliScreen(
     val rightContent = when (activeRight) {
         ToolWindowId.HistoryIndex -> SidebarContent.HistoryIndex
         ToolWindowId.TerminalSessions -> SidebarContent.TerminalSessions
-        null, ToolWindowId.Sessions -> SidebarContent.None
+        null, ToolWindowId.Sessions, ToolWindowId.AcpSessions -> SidebarContent.None
     }
     val overlays = rememberApplicationOverlays(selectedAgent, SidebarContent.None, rightContent, popup)
     val historyRenderStates = rememberHistoryRenderStates(tabStates)
+    val acpTabs = navigation.tabs.filterIsInstance<ApplicationTab.AcpSession>().map { it.tab }
+    val acpHistoryStates = remember(viewModel) { mutableListOf<Pair<AcpSessionTabViewModel, LazyListState>>() }
+    acpHistoryStates.removeAll { (owner, _) -> acpTabs.none { it === owner } }
+    val selectedAcpTab = (navigation.selectedApplicationTab as? ApplicationTab.AcpSession)?.tab
+    var acpTabMenu by remember(viewModel) { mutableStateOf<Pair<AcpSessionTabViewModel, MosaicSessionTabMenuPlacement>?>(null) }
+    LaunchedEffect(acpTabs, popup) {
+        if (popup != ApplicationPopupState.Closed || acpTabs.none { it === acpTabMenu?.first }) acpTabMenu = null
+    }
     val agentSummary = summarizeOpenAgents(tabStates)
-    val runningFrame = rememberRunningIndicatorFrame(
-        active = agentSummary.runningAgentCount > 0,
-    )
     TerminalTitleEffect(agentSummary.agentCount, agentSummary.runningAgentCount)
 
     val columns = terminal.size.columns.coerceAtLeast(1)
@@ -222,14 +245,19 @@ public actual fun SessionTreeCliScreen(
                 columns = (leftSidebarColumns - SessionSidebarSplitterColumns).coerceAtLeast(0),
             )
             Column(modifier = Modifier.width(columns).height(rows)) {
-                ApplicationTabBarContent(
+                MosaicApplicationTabBar(
                     viewModel = viewModel,
                     navigation = navigation,
-                    projection = tabProjection,
-                    renderer = rememberMosaicSessionTabBarRenderer(columns, runningFrame),
+                    builtIn = tabProjection,
+                    columns = columns,
                     onOperationFailure = onOperationFailure,
                     onOpenTabMenu = { request ->
+                        acpTabMenu = null
                         overlays.openMenu(ApplicationOverlayMenu.Tab(request))
+                    },
+                    onOpenAcpTabMenu = { tab, placement ->
+                        overlays.clear()
+                        acpTabMenu = tab to placement
                     },
                 )
                 if (rows >= ApplicationTopBarRows) {
@@ -299,7 +327,11 @@ public actual fun SessionTreeCliScreen(
                                     }
                                 },
                             ) { panelColumns ->
-                                if (leftPanelVisible) {
+                                if (leftPanelVisible && activeLeft == ToolWindowId.AcpSessions) {
+                                    val catalog = viewModel.acpCatalog
+                                    if (catalog == null) Text("ACP Sessions unavailable", Modifier.width(panelColumns))
+                                    else MosaicAcpCatalog(catalog, selectedAcpTab?.sessionId, panelColumns)
+                                } else if (leftPanelVisible && activeLeft == ToolWindowId.Sessions) {
                                     val catalog = viewModel.sessionCatalog
                                     if (catalog == null) Text("Sessions unavailable", Modifier.width(panelColumns))
                                     else {
@@ -340,7 +372,23 @@ public actual fun SessionTreeCliScreen(
                             }
                         }
                         Box(modifier = Modifier.width(contentColumns).height(contentRows)) {
-                            ApplicationPageContent(
+                            if (navigation.selection == ApplicationTabSelection.NewAcpSession) {
+                                val draft = viewModel.newAcpSession
+                                if (draft == null) Text("ACP session creation unavailable")
+                                else MosaicNewAcpSession(
+                                    draft, contentColumns, contentRows, currentNewLineKey,
+                                    onBrowseWorkingDirectory = { runWindowCommand { viewModel.openNewAcpWorkingDirectoryPopup() } },
+                                    onOpenSettings = { runWindowCommand { viewModel.openSettingsPopup(null, SettingsPage.Acp) } },
+                                )
+                            } else if (selectedAcpTab != null) {
+                                val history = acpHistoryStates.firstOrNull { it.first === selectedAcpTab }?.second
+                                    ?: LazyListState().also { acpHistoryStates += selectedAcpTab to it }
+                                key(history) {
+                                    MosaicAcpSession(selectedAcpTab, history, contentColumns, contentRows, currentNewLineKey) {
+                                        runWindowCommand { viewModel.openSettingsPopup(null, SettingsPage.Acp) }
+                                    }
+                                }
+                            } else ApplicationPageContent(
                                 viewModel, navigation, onOperationFailure,
                                 newSession = { draft, submit ->
                                     val settings by draft.settings.collectAsState()
@@ -534,6 +582,20 @@ public actual fun SessionTreeCliScreen(
                     viewModel = runtimeConfiguration,
                     dropdowns = runtimeDropdowns,
                 )
+            }
+            acpTabMenu?.let { opening ->
+                val (tab, placement) = opening
+                if (popup == ApplicationPopupState.Closed && acpTabs.any { it === tab }) {
+                    TuiContextMenu(
+                        expanded = true,
+                        onDismissRequest = { acpTabMenu = null },
+                        anchor = placement.anchor,
+                        clickPosition = placement.clickPosition,
+                        backgroundColor = TuiTheme.colorScheme.surfaceContainer,
+                    ) {
+                        TuiPopupMenuItem("close", { runWindowCommand { viewModel.closeAcpTab(tab) } }) { Text("Close tab") }
+                    }
+                }
             }
             ApplicationPopupContent(
                 viewModel, popup, rememberMosaicApplicationPopupRenderer(), onOperationFailure, openMcpUrl,

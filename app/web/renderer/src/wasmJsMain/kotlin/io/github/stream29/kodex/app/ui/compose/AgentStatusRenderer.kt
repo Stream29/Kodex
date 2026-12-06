@@ -57,7 +57,7 @@ internal fun RuntimeConfigurationFields(menu: RuntimeConfigurationMenu, enabled:
 }
 
 @Composable
-private fun RuntimeMenuButton(
+internal fun RuntimeMenuButton(
     field: String, label: String, roots: List<RuntimeMenuEntry>, enabled: Boolean, modifier: Modifier,
 ) {
     var expanded by remember { mutableStateOf(false) }

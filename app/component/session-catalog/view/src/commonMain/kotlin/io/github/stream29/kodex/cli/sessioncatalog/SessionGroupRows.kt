@@ -14,13 +14,13 @@ internal fun SessionGroupsState.rows(
     environments: List<EnvironmentDescriptor> = emptyList(),
 ): List<SessionGroupRow> {
     val groups = visibleGroups ?: return listOf(SessionGroupRow.Loading)
-    if (groups.isEmpty()) {
-        return listOf(if (this.groups.orEmpty().isEmpty()) SessionGroupRow.Empty else SessionGroupRow.OnlyArchived)
-    }
     val envById = environments.associateBy { it.environmentId.value }
+    val environmentIds = (sessionEnvironmentIds + envById.keys).distinct()
+    if (environmentIds.isEmpty()) return listOf(SessionGroupRow.Empty)
     val groupsByEnv = groups.groupBy { it.environmentId }
     return buildList {
-        groupsByEnv.forEach { (envId, envGroups) ->
+        environmentIds.forEach { envId ->
+            val envGroups = groupsByEnv[envId].orEmpty()
             val descriptor = envById[envId]
             val envLabel = environmentLabel(envId, descriptor)
             val envTitle = envLabel ?: UnboundEnvironmentTitle
@@ -33,6 +33,7 @@ internal fun SessionGroupsState.rows(
                     expanded = envExpanded,
                     hasRunning = envGroups.any { it.hasRunning },
                     directoryCount = envGroups.size,
+                    showArchived = showsArchivedInEnvironment(envId),
                 ),
             )
             if (!envExpanded) return@forEach

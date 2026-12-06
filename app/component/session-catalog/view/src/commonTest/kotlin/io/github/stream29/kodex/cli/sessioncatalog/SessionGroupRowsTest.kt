@@ -61,7 +61,7 @@ val sessionGroupRowsTest by testSuite {
             groups = listOf(SessionGroupSummary("/a", null, hasRunning = false, hasUnarchived = true)),
             pages = mapOf(groupA to SessionGroupPage("/a", entries, 0)),
             expandedLimitGroups = setOf(groupA),
-            showArchivedGroups = setOf(groupA),
+            directoryArchiveVisibility = mapOf(groupA to true),
         )
         val focused = SessionGroupFocus("/a", AgentId(108))
         val all = state.rows(focused)
@@ -69,7 +69,7 @@ val sessionGroupRowsTest by testSuite {
         assertEquals(AgentId(108), all.filterIsInstance<SessionGroupRow.Entry>().single { it.selected }.entry.rootAgentId)
         assertEquals(SessionGroupRow.Limit("/a", null), all.last())
         val limited = state.copy(
-            expandedLimitGroups = emptySet(), showArchivedGroups = emptySet(), showArchivedDirectories = true,
+            expandedLimitGroups = emptySet(), directoryArchiveVisibility = emptyMap(), showArchivedDirectories = true,
         ).rows(focused)
         val envHeader = limited.first() as SessionGroupRow.EnvironmentHeader
         assertEquals(UnboundEnvironmentTitle, envHeader.title)
@@ -83,7 +83,7 @@ val sessionGroupRowsTest by testSuite {
         assertEquals(SessionGroupRow.Limit("/a", 3), limited.last())
     }
 
-    test("archive-only empty state differs from no sessions and the panel switch shows archived rows") {
+    test("archive-only environment retains its header and reveals archived rows with its own switch") {
         assertEquals(listOf(SessionGroupRow.Loading), SessionGroupsState().rows(null))
         assertEquals(listOf(SessionGroupRow.Empty), SessionGroupsState(groups = emptyList()).rows(null))
         val archived = SessionCatalogEntry(AgentId(7), archived = true)
@@ -92,10 +92,13 @@ val sessionGroupRowsTest by testSuite {
             groups = listOf(SessionGroupSummary(null, null, hasRunning = false, hasUnarchived = false)),
             pages = mapOf(unsetKey to SessionGroupPage(null, listOf(archived), 0)),
         )
-        assertEquals(listOf(SessionGroupRow.OnlyArchived), state.rows(SessionGroupFocus(null, AgentId(7))))
-        val rows = state.copy(showArchivedDirectories = true).rows(null)
+        val hidden = state.rows(SessionGroupFocus(null, AgentId(7))).single() as SessionGroupRow.EnvironmentHeader
+        assertEquals(0, hidden.directoryCount)
+        assertFalse(hidden.showArchived)
+        val rows = state.copy(environmentArchiveVisibility = mapOf("" to true)).rows(null)
         val envHeader = rows.first() as SessionGroupRow.EnvironmentHeader
         assertTrue(envHeader.expanded)
+        assertTrue(envHeader.showArchived)
         val header = rows[1] as SessionGroupRow.Header
         assertTrue(header.expanded)
         assertTrue(header.showArchived)

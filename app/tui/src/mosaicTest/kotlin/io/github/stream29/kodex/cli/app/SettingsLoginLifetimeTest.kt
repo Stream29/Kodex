@@ -616,7 +616,7 @@ private suspend fun withBoundSettings(
     }
 }
 
-private suspend fun runSettingsRootTest(block: suspend TestMosaic<String>.() -> Unit) = runMosaicTest {
+internal suspend fun runSettingsRootTest(block: suspend TestMosaic<String>.() -> Unit) = runMosaicTest {
     try { block() } finally { cancel() }
 }
 
@@ -657,7 +657,7 @@ private class RootMcpPorts : McpSettingsDependencies {
     override fun dismissFailure() { operationFailure.value = false }
 }
 
-private suspend fun TestMosaic<String>.clickText(snapshot: String, label: String) {
+internal suspend fun TestMosaic<String>.clickText(snapshot: String, label: String) {
     val lines = snapshot.lines()
     val row = lines.indexOfFirst { label in it }
     assertTrue(row >= 0, snapshot)
@@ -677,7 +677,7 @@ private suspend fun TestMosaic<String>.awaitRootCondition(condition: () -> Boole
     while (!condition()) withTimeoutOrNull(50) { awaitSnapshot() }
 }
 
-private suspend fun TestMosaic<String>.awaitRootText(expected: String): String {
+internal suspend fun TestMosaic<String>.awaitRootText(expected: String): String {
     var snapshot = ""
     repeat(8) {
         snapshot = try { awaitSnapshot() } catch (_: TimeoutCancellationException) {
@@ -713,7 +713,7 @@ private suspend fun TestMosaic<String>.awaitRootGeometry(
 
 private val settingsRootDispatcher = Dispatchers.Default.limitedParallelism(1)
 
-private suspend fun withSettingsApplication(block: suspend (KodexApplication) -> Unit) =
+internal suspend fun withSettingsApplication(block: suspend (KodexApplication) -> Unit) =
     withContext(settingsRootDispatcher) {
     val home = Path(SystemTemporaryDirectory, "kodex-settings-root-${Random.nextLong()}")
     try {
@@ -727,7 +727,7 @@ private suspend fun withSettingsApplication(block: suspend (KodexApplication) ->
     } finally { withContext(NonCancellable) { deleteTestDirectory(home) } }
 }
 
-private suspend fun ApplicationViewModel.submitRendererSession(text: String): PersistedSessionViewModel {
+internal suspend fun ApplicationViewModel.submitRendererSession(text: String): PersistedSessionViewModel {
     val revision = newSession.composer.update(text)
     val session = requireNotNull(submitNewSession(revision))
     val agent = requireNotNull(session.rootAgent.value)

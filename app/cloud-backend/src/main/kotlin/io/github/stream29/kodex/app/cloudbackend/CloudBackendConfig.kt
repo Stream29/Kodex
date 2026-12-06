@@ -69,6 +69,7 @@ public data class CloudBackendServerConfig(
     public val turnWakeupPrefetch: Int = DefaultTurnWakeupPrefetch,
     public val authReverifyIntervalMs: Long = DefaultAuthReverifyIntervalMs,
     public val commandAdmissionNamespace: String = "default",
+    public val acpInMemory: Boolean = false,
 ) {
     init {
         require(host.isNotBlank()) { "Bind host must not be blank." }

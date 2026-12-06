@@ -58,23 +58,33 @@ public data class SessionGroupsState(
     public val pages: Map<SessionGroupKey, SessionGroupPage> = emptyMap(),
     public val manualExpansion: Map<SessionGroupKey, Boolean> = emptyMap(),
     public val expandedLimitGroups: Set<SessionGroupKey> = emptySet(),
-    public val showArchivedGroups: Set<SessionGroupKey> = emptySet(),
+    public val directoryArchiveVisibility: Map<SessionGroupKey, Boolean> = emptyMap(),
     public val showArchivedDirectories: Boolean = false,
     public val manualEnvironmentExpansion: Map<String, Boolean> = emptyMap(),
+    public val environmentArchiveVisibility: Map<String, Boolean> = emptyMap(),
 ) {
-    public val visibleGroups: List<SessionGroupSummary>? =
-        if (showArchivedDirectories) groups else groups?.filter { it.hasUnarchived }
+    public fun showsArchivedInEnvironment(environmentId: String): Boolean =
+        environmentArchiveVisibility[environmentId] == true
 
-    public val visibleEnvironmentIds: List<String> =
-        visibleGroups.orEmpty().map { it.environmentId }.distinct()
+    public val visibleGroups: List<SessionGroupSummary>? =
+        groups?.filter {
+            it.hasUnarchived || (environmentArchiveVisibility[it.environmentId] ?: showArchivedDirectories)
+        }
+
+    public val sessionEnvironmentIds: List<String> =
+        groups.orEmpty().map { it.environmentId }.distinct()
 
     public fun includesArchived(group: SessionGroupSummary): Boolean =
-        if (group.hasUnarchived) group.key in showArchivedGroups else showArchivedDirectories
+        if (group.hasUnarchived) {
+            directoryArchiveVisibility[group.key] ?: showsArchivedInEnvironment(group.environmentId)
+        } else {
+            environmentArchiveVisibility[group.environmentId] ?: showArchivedDirectories
+        }
 
     public fun isEnvironmentExpanded(environmentId: String, focus: SessionGroupFocus?): Boolean =
         manualEnvironmentExpansion[environmentId]
             ?: ((focus != null && focus.environmentId == environmentId) ||
-                visibleEnvironmentIds.take(2).any { it == environmentId })
+                sessionEnvironmentIds.take(2).any { it == environmentId })
 
     public fun isDirectoryExpanded(key: SessionGroupKey, focus: SessionGroupFocus?): Boolean =
         manualExpansion[key]

@@ -113,7 +113,7 @@ public actual fun rememberApplicationIndexNavigation(
                 completion?.value == true && selection.selectedTab === tab && tab.agent.value === agent &&
                     selection.parentAgentIds[tab.agentId] == parentId &&
                     parent != null && parent.target.agent.value === parentBinding &&
-                    selection.tabs.any { it === parent.target }
+                    selection.builtInTabs.any { it === parent.target }
             },
         )
     }

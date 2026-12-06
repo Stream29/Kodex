@@ -124,7 +124,10 @@ public enum class AgentCommitType(
     UnstableSnapshot("unstable_snapshot", AgentCommitFamily.Unstable),
 
     @SerialName("ask_user_snapshot")
-    AskUserSnapshot("ask_user_snapshot", AgentCommitFamily.AskUser);
+    AskUserSnapshot("ask_user_snapshot", AgentCommitFamily.AskUser),
+
+    @SerialName("event_acp_session_stopped")
+    EventAcpSessionStopped("event_acp_session_stopped", AgentCommitFamily.Work);
 
     public companion object {
         private val byWireName: Map<String, AgentCommitType> =
@@ -140,6 +143,7 @@ public enum class AgentCommitType(
             EventSchedule,
             EventSubagentCompleted,
             EventTerminalExited,
+            EventAcpSessionStopped,
             AssistantMessageCommentary,
             AssistantMessageFinal,
         )
@@ -191,6 +195,7 @@ public sealed interface AgentCommit {
             is StableAskUserEvent -> AgentCommitType.EventAskUser
             is StableScheduleEvent -> AgentCommitType.EventSchedule
             is StableTerminalExitedEvent -> AgentCommitType.EventTerminalExited
+            is StableAcpSessionStoppedEvent -> AgentCommitType.EventAcpSessionStopped
             is StableSubagentCreatedEvent -> AgentCommitType.EventSubagentCreated
             is StableSubagentCompletedEvent -> AgentCommitType.EventSubagentCompleted
             is StableAssistantMessage -> when (phase) {
@@ -232,7 +237,7 @@ public data class IndexedAgentCommit(
     public val commit: AgentCommit,
     public val createdAt: Instant = Instant.DISTANT_PAST,
 ) {
-    override fun equals(other: Any?): Boolean {
+    public override fun equals(other: Any?): Boolean {
         if (this === other) return true
         if (other !is IndexedAgentCommit) return false
         if (index != other.index) return false
@@ -243,7 +248,7 @@ public data class IndexedAgentCommit(
         return true
     }
 
-    override fun hashCode(): Int {
+    public override fun hashCode(): Int {
         var result = index
         result = 31 * result + commit.hashCode()
         return result

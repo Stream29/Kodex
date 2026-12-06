@@ -11,6 +11,7 @@ kotlin {
     sourceSets {
         named("specMain").dependencies {
             api(project(":agent-context-settings"))
+            api(project(":app-component-acp-viewmodel"))
             api(project(":app-component-path-picker-viewmodel"))
             api(project(":app-component-session-contract"))
             api(project(":app-rpc-protocol"))

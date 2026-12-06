@@ -8,6 +8,7 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonObject
+import kotlin.test.assertContains
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
@@ -39,6 +40,12 @@ val awaitEventToolsTest by testSuite {
                 assertIs<JsonArray>(fields.getValue("type").jsonObject.getValue("enum")).single(),
             ).content
             assertEquals(fields.keys.map(::JsonPrimitive).toSet(), assertIs<JsonArray>(obj["required"]).toSet())
+            if (type == "acp_session_stopped") {
+                val sessionId = fields.getValue("acp_session_id").jsonObject
+                assertEquals(JsonPrimitive("integer"), sessionId["type"])
+                assertEquals(1.0, (sessionId.getValue("minimum") as JsonPrimitive).content.toDouble())
+                assertEquals(Int.MAX_VALUE.toDouble(), (sessionId.getValue("maximum") as JsonPrimitive).content.toDouble())
+            }
             type to (fields.keys - "type")
         }
         assertEquals(
@@ -47,18 +54,20 @@ val awaitEventToolsTest by testSuite {
                 "ask_user_answered" to emptySet(),
                 "schedule_triggered" to emptySet(),
                 "terminal_exited" to setOf("session_id"),
+                "acp_session_stopped" to setOf("acp_session_id"),
                 "timeout" to setOf("duration_ms"),
             ),
             fieldsByType,
         )
     }
 
-    test("all five branches round trip; timeout anchors the shortest delay") {
+    test("all await branches round trip; timeout anchors the shortest delay") {
         val inputs = AwaitEventArguments(listOf(
             AwaitEventInput.UserMessage,
             AwaitEventInput.AskUserAnswered,
             AwaitEventInput.ScheduleTriggered,
             AwaitEventInput.TerminalExited(11),
+            AwaitEventInput.AcpSessionStopped(Int.MAX_VALUE),
             AwaitEventInput.TerminalExited(11),
             AwaitEventInput.Timeout(5000),
             AwaitEventInput.Timeout(250),
@@ -72,6 +81,20 @@ val awaitEventToolsTest by testSuite {
         assertFailsWith<IllegalArgumentException> {
             inputs.timeoutAt(Instant.fromEpochSeconds(Long.MAX_VALUE) - 1.milliseconds)
         }
+    }
+
+    test("ACP stop model input requires a positive unquoted Int ID") {
+        val prefix = """{"name":"Wait for ACP","events":[{"type":"acp_session_stopped""""
+        val expected = AwaitEventInput.AcpSessionStopped(1)
+        assertEquals(expected, decodeAwaitEventArguments("""$prefix,"acp_session_id":1}]}""").events.single())
+        for (literal in listOf("0", "-1", "2147483648", "\"1\"", "1.0", "1e0", "true", "null", "{}")) {
+            val failure = assertFailsWith<IllegalArgumentException>(literal) {
+                decodeAwaitEventArguments("""$prefix,"acp_session_id":$literal}]}""")
+            }
+            assertContains(requireNotNull(failure.message), "acp_session_id")
+        }
+        assertFailsWith<IllegalArgumentException> { decodeAwaitEventArguments("$prefix}]}") }
+        assertFailsWith<IllegalArgumentException> { AwaitEventInput.AcpSessionStopped(0) }
     }
 
     test("strict model input rejects legacy, empty or malformed variants") {

@@ -8,6 +8,7 @@ import io.github.stream29.kodex.agentsession.test.testKodexAgentDependencies
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAcpSessionStoppedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAwait
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAwaitEventResult
@@ -265,12 +266,13 @@ val agentHistoryModelsTest by testSuite {
         }
     }
 
-    test("await completion and terminal exit stay in the same work run, while schedule splits it") {
+    test("await completion, terminal exit, and ACP stop stay in the same work run, while schedule splits it") {
         coroutineScope {
             val repository = InMemoryKodexSessionRepository(testKodexAgentDependencies())
             try {
                 val runtime = repository.open(repository.create()).runtime
                 val terminal = StableTerminalExitedEvent(37, name = "Check fixture exit", command = "./fixture", exitCode = 1)
+                val acpStop = StableAcpSessionStoppedEvent(7, "turn", "end_turn", "Done", Instant.DISTANT_PAST)
                 val schedule = StableScheduleEvent(8, "next task")
                 runtime.modify { storage ->
                     storage.initialize(KodexAgentSettings(OpenAiModelId("test")))
@@ -282,6 +284,7 @@ val agentHistoryModelsTest by testSuite {
                             result = StableAwaitEventResult.Failure("fixture")),
                     )
                     storage.commit(terminal)
+                    storage.commit(acpStop)
                     storage.commit(textTool("after"))
                     storage.commit(schedule)
                     storage.commit(textTool("new run"))
@@ -291,22 +294,25 @@ val agentHistoryModelsTest by testSuite {
                 try {
                     model.awaitReady(itemCount = 5, hasOlder = false)
                     val window = model.historyItems.value
-                    assertEquals(7..7, assertIs<WorkGroupHistoryItemViewModel>(window[1]).indexRange)
+                    assertEquals(8..8, assertIs<WorkGroupHistoryItemViewModel>(window[1]).indexRange)
                     val scheduleItem = assertIs<MessageHistoryItemViewModel>(window[2])
                     val scheduleState = awaitState(scheduleItem.state) { it is MessageHistoryItemState.Ready }
                     assertEquals(schedule, assertIs<MessageHistoryItemState.Ready>(scheduleState).event)
 
                     val group = assertIs<WorkGroupHistoryItemViewModel>(window[3])
-                    assertEquals(2..5, group.indexRange)
+                    assertEquals(2..6, group.indexRange)
                     awaitState(group.state) { it is WorkGroupHistoryItemState.Collapsed }
                     group.expand()
                     val expanded = awaitState(group.state) { it is WorkGroupHistoryItemState.Expanded }
                     val children = assertIs<WorkGroupHistoryItemState.Expanded>(expanded).children
-                    assertEquals(listOf(5, 4, 3, 2), children.map { it.index })
-                    val terminalItem = assertIs<MessageHistoryItemViewModel>(children[1])
+                    assertEquals(listOf(6, 5, 4, 3, 2), children.map { it.index })
+                    val acpItem = assertIs<MessageHistoryItemViewModel>(children[1])
+                    val acpState = awaitState(acpItem.state) { it is MessageHistoryItemState.Ready }
+                    assertEquals(acpStop, assertIs<MessageHistoryItemState.Ready>(acpState).event)
+                    val terminalItem = assertIs<MessageHistoryItemViewModel>(children[2])
                     val terminalState = awaitState(terminalItem.state) { it is MessageHistoryItemState.Ready }
                     assertEquals(terminal, assertIs<MessageHistoryItemState.Ready>(terminalState).event)
-                    assertIs<ToolHistoryItemViewModel>(children[2])
+                    assertIs<ToolHistoryItemViewModel>(children[3])
                 } finally {
                     model.close()
                 }

@@ -68,7 +68,7 @@ val exactTargetCommandTest by testSuite(compartment = { TestCompartment.RealTime
             gate.proceed.complete(Unit)
             val persisted = assertNotNull(accepted.await())
             assertSame(persisted, application.navigation.value.selectedSession)
-            assertEquals(listOf(persisted), application.navigation.value.tabs)
+            assertEquals(listOf(persisted), application.navigation.value.builtInTabs)
             assertEquals("", first.composer.state.value.text)
             assertEquals(0, first.closes)
             val next = input("second")
@@ -76,7 +76,7 @@ val exactTargetCommandTest by testSuite(compartment = { TestCompartment.RealTime
             assertEquals("second", first.composer.state.value.text)
             val second = assertNotNull(application.submitNewSession(next))
             assertNotSame(persisted, second)
-            assertEquals(listOf(persisted, second), application.navigation.value.tabs)
+            assertEquals(listOf(persisted, second), application.navigation.value.builtInTabs)
             assertSame(second, application.navigation.value.selectedSession)
             assertEquals(2, backend.services.global.getSessionCatalog(true).size)
             assertSame(first, application.newSession)
@@ -140,7 +140,7 @@ val exactTargetCommandTest by testSuite(compartment = { TestCompartment.RealTime
             assertTrue(application.navigation.value.tabs.isEmpty())
             gate.proceed.complete(Unit)
             val navigation = application.navigation.first { it.tabs.size == 1 }
-            assertSame(navigation.tabs.single(), navigation.selectedTab)
+            assertSame(navigation.builtInTabs.single(), navigation.selectedTab)
             assertEquals("", first.composer.state.value.text)
             first.settings.first { it.cwd == backend.root.toString() }
             assertEquals(1, backend.services.global.getSessionCatalog(true).size)
@@ -235,7 +235,7 @@ val exactTargetCommandTest by testSuite(compartment = { TestCompartment.RealTime
             blocker.proceed()
             assertTrue(closing.await())
             assertTrue(selecting.await())
-            assertEquals(listOf(target, following), application.navigation.value.tabs)
+            assertEquals(listOf(target, following), application.navigation.value.builtInTabs)
             assertSame(target, application.navigation.value.selectedSession)
             assertEquals(ApplicationTabSelection.SelectedTab(0), application.navigation.value.selection)
         }
@@ -363,7 +363,7 @@ val exactTargetCommandTest by testSuite(compartment = { TestCompartment.RealTime
             assertEquals(1, first.closes)
             assertEquals(ComposerLifecycle.Closed, first.composer.state.value.lifecycle)
             assertFalse(popup.viewModel.isActive)
-            assertEquals(listOf(tab), application.navigation.value.tabs)
+            assertEquals(listOf(tab), application.navigation.value.builtInTabs)
             assertTrue(reports.value.isEmpty())
             assertFailsWith<IllegalStateException> { application.selectNewSession() }
         }

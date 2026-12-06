@@ -7,6 +7,7 @@ import de.infix.testBalloon.framework.core.TestConfig
 import de.infix.testBalloon.framework.core.disable
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.postgres.PostgresAgentSql
+import io.github.stream29.kodex.agentstorage.postgres.PostgresAgentSqlError
 import io.github.stream29.kodex.cli.settings.NewLineKey
 import io.github.stream29.kodex.cli.settings.UnifiedSettings
 import io.github.stream29.kodex.cli.settings.UnifiedSettingsStore
@@ -16,7 +17,7 @@ import io.github.stream29.kodex.rpc.models.NotificationHookType
 import io.github.stream29.kodex.rpc.server.defaultBackendSettings
 import kotlinx.coroutines.withTimeout
 import kotlin.test.assertEquals
-import kotlin.test.assertFailsWith
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.seconds
 
@@ -77,9 +78,9 @@ val postgresUnifiedSettingsPersistenceTest by testSuite(
 
                 // Read-only Agent SQL role cannot read cloud_settings (contains MCP credentials).
                 val roSql = PostgresAgentSql(fix.database)
-                assertFailsWith<Throwable> {
-                    roSql.query("SELECT * FROM cloud_settings")
-                }
+                val rejected = roSql.query("SELECT * FROM cloud_settings")
+                assertEquals(PostgresAgentSqlError.DENIED, rejected.error?.code)
+                assertNull(rejected.rows)
             }
         }
     }

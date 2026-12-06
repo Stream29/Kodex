@@ -1,0 +1,47 @@
+package io.github.stream29.kodex.acp.backend
+
+import java.io.ByteArrayOutputStream
+import java.nio.charset.StandardCharsets
+
+/**
+ * Stateful byte-stream line reassembler for chunked `AcpStreamChunk` payloads.
+ *
+ * Splits strictly on `\n` (stripping optional trailing `\r`) so arbitrarily large
+ * JSON-RPC lines or multi-byte UTF-8 characters split across chunk boundaries
+ * reassemble losslessly without any single-frame size cap.
+ */
+public class AcpStreamLineDecoder {
+    private val pending = ByteArrayOutputStream()
+
+    public fun feed(chunk: ByteArray): List<String> {
+        if (chunk.isEmpty()) return emptyList()
+        val lines = mutableListOf<String>()
+        var start = 0
+        for (i in chunk.indices) {
+            if (chunk[i] == '\n'.code.toByte()) {
+                if (i > start) {
+                    pending.write(chunk, start, i - start)
+                }
+                val raw = pending.toByteArray()
+                pending.reset()
+                val end = if (raw.isNotEmpty() && raw[raw.lastIndex] == '\r'.code.toByte()) {
+                    raw.size - 1
+                } else {
+                    raw.size
+                }
+                if (end > 0) {
+                    lines += String(raw, 0, end, StandardCharsets.UTF_8)
+                }
+                start = i + 1
+            }
+        }
+        if (start < chunk.size) {
+            pending.write(chunk, start, chunk.size - start)
+        }
+        return lines
+    }
+
+    public fun reset() {
+        pending.reset()
+    }
+}

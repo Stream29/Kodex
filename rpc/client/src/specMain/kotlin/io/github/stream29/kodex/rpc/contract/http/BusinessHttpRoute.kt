@@ -18,7 +18,7 @@ public enum class BusinessHttpResponse(public val status: Int, public val event:
 
 /** Admission is separate from transport credentials and the domain's object/lifecycle validation. */
 public enum class BusinessPolicy {
-    OperatorOnly, OperatorBearerSqlOnly, AgentCliAllowedReadOnly, AgentCliAllowedMcp, AgentCliAllowedEnvironmentConnect, AgentCliAllowedEnvironmentTerminal, AgentCliOwnAgentScoped,
+    OperatorOnly, OperatorBearerSqlOnly, AgentCliAllowedReadOnly, AgentCliAllowedMcp, AgentCliAllowedEnvironmentConnect, AgentCliAllowedEnvironmentTerminal, AgentCliOwnAgentScoped, AgentCliAllowedAcpSession, AgentCliAllowedAcpSql,
 }
 
 /** Identities *after* authentication (including same-origin/CSRF checks for Cookie requests). */
@@ -38,7 +38,7 @@ public expect fun BusinessPolicy.authorizationFor(caller: BusinessCaller): Busin
 public enum class BusinessScope {
     Global, Access, Directory, Settings, Account, OAuthTarget, OAuthAttempt, Environment, EnvironmentTerminal, SessionBinding,
     SessionGroup, SessionRoot, SpawnSource, PersistentAgent, ActiveAgent, AgentInvocation, HistoryWindow,
-    CurrentTurn, ActiveOutput, Ask, McpServer, McpTool, ScheduleRecord,
+    CurrentTurn, ActiveOutput, Ask, McpServer, McpTool, ScheduleRecord, AcpConfig, AcpSession,
 }
 
 /** Target evidence required for a *live* bound Agent CLI, never supplied by an Operator Cookie. */
@@ -61,6 +61,8 @@ public enum class BusinessRecovery {
     /** A read-only reconciliation can inform UI, but must not stand in for replay of a command. */
     NeverReplay,
     RefreshSnapshot,
+    /** A clean EOF completes this stream. Reconnecting could replay already-delivered values. */
+    FiniteStream,
     /** On incomplete stream, GET the same ref before reconnecting; do not restart OAuth. */
     ReadOAuthAttempt,
     /** Use the same field and last applied UTF-8 byte offset or explicitly resynchronize. */
@@ -93,8 +95,8 @@ public enum class BusinessBudget(
     T(0, ActiveTextMaxEncodedFrameBytes, 15.seconds, BusinessCancellation.SubscriptionOnly, BusinessRecovery.ResumeText, 45.seconds),
 }
 
-public enum class BusinessFamily { Global, Agent }
-public enum class BusinessToken { AgentId, AskId, Int, Long, UInt, ULong, Boolean, Opaque128 }
+public enum class BusinessFamily { Global, Agent, Acp }
+public enum class BusinessToken { AgentId, AskId, AcpSessionId, Int, Long, UInt, ULong, Boolean, Opaque128 }
 
 public data class BusinessUrlField(public val name: String, public val token: BusinessToken)
 

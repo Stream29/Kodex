@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.app.settings
 
+import io.github.stream29.kodex.app.acp.AcpConfigViewModel
 import io.github.stream29.kodex.app.settings.contract.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -10,7 +11,8 @@ public actual fun createSettingsViewModel(
     session: SessionSettingsViewModel,
     newSession: NewSessionSettingsViewModel,
     access: AccessSettingsViewModel?,
-): SettingsViewModel = SettingsViewModelImpl(initialPage, global, session, newSession, access)
+    acp: AcpConfigViewModel?,
+): SettingsViewModel = SettingsViewModelImpl(initialPage, global, session, newSession, access, acp)
 
 private class SettingsViewModelImpl(
     initialPage: SettingsPage,
@@ -18,11 +20,13 @@ private class SettingsViewModelImpl(
     override val session: SessionSettingsViewModel,
     override val newSession: NewSessionSettingsViewModel,
     override val access: AccessSettingsViewModel?,
+    override val acp: AcpConfigViewModel?,
 ) : SettingsViewModel {
     private val page = MutableStateFlow(initialPage)
     override val selectedPage = page.asStateFlow()
     private var closed = false
     init {
+        acp?.observeEnvironments(global.environmentSettings.environments)
         if (initialPage == SettingsPage.OpenAi) global.accountUsage.refresh()
         if (initialPage == SettingsPage.Access) access?.showPage()
     }
@@ -45,9 +49,11 @@ private class SettingsViewModelImpl(
     override fun close() {
         if (closed) return
         closed = true
-        try { access?.close() } finally {
-            try { global.close() } finally {
-                try { session.close() } finally { newSession.close() }
+        try { acp?.close() } finally {
+            try { access?.close() } finally {
+                try { global.close() } finally {
+                    try { session.close() } finally { newSession.close() }
+                }
             }
         }
     }

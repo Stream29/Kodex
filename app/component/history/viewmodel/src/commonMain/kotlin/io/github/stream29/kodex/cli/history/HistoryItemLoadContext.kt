@@ -1,6 +1,7 @@
 package io.github.stream29.kodex.cli.history
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAcpSessionStoppedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAgentMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAskUserEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
@@ -84,6 +85,7 @@ internal fun AgentCommit.toHistoryItemDescriptor(
         is StableAgentMessage,
         is StableScheduleEvent,
         is StableTerminalExitedEvent,
+        is StableAcpSessionStoppedEvent,
         is StableSubagentCreatedEvent,
         is StableSubagentCompletedEvent,
             -> HistoryItemKind.Message

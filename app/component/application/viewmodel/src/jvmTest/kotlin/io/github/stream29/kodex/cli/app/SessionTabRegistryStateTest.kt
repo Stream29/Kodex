@@ -3,6 +3,7 @@ package io.github.stream29.kodex.cli.app
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.app.application.contract.ApplicationNavigationState
+import io.github.stream29.kodex.app.application.contract.ApplicationTab
 import io.github.stream29.kodex.app.application.contract.ApplicationTabSelection
 import io.github.stream29.kodex.app.session.contract.PersistedSessionViewModel
 import kotlin.test.*
@@ -23,13 +24,16 @@ val sessionTabRegistryStateTest by testSuite {
             val first = EqualityEqualSession(real, real.agentId)
             val second = EqualityEqualSession(real, AgentId(real.agentId.value + 1))
             assertEquals(first, second)
-            val state = ApplicationNavigationState(listOf(first, second), ApplicationTabSelection.SelectedTab(1))
+            val state = ApplicationNavigationState(
+                listOf(ApplicationTab.BuiltInAgent(first), ApplicationTab.BuiltInAgent(second)),
+                ApplicationTabSelection.SelectedTab(1),
+            )
             assertSame(second, state.selectedSession)
             assertFailsWith<IllegalArgumentException> {
-                ApplicationNavigationState(listOf(first, first), ApplicationTabSelection.NewSession)
+                state.copy(tabs = List(2) { ApplicationTab.BuiltInAgent(first) })
             }
             assertFailsWith<IllegalArgumentException> {
-                ApplicationNavigationState(listOf(first, real), ApplicationTabSelection.NewSession)
+                state.copy(tabs = listOf(ApplicationTab.BuiltInAgent(first), ApplicationTab.BuiltInAgent(real)))
             }
             for (index in listOf(-1, 2)) {
                 assertFailsWith<IllegalArgumentException> {

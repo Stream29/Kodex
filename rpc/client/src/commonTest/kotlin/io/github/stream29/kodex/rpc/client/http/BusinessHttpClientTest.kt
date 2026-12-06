@@ -2,6 +2,7 @@ package io.github.stream29.kodex.rpc.client.http
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.backend.http.*
+import io.github.stream29.kodex.rpc.contract.http.AcpBusinessRoutes
 import io.github.stream29.kodex.rpc.contract.http.AgentBusinessRoutes
 import io.github.stream29.kodex.rpc.contract.http.BusinessParameters
 import io.github.stream29.kodex.rpc.contract.http.BusinessRequests
@@ -32,6 +33,27 @@ class BusinessHttpClientTest {
     private val stateFrame = BusinessSse.frame(
         BusinessSseEvent.Snapshot, AgentBusinessRoutes.getStateFlow.responseSerializer, AgentStateSnapshot.AssistantMessage,
     )
+
+    @Test fun acpCatalogReadsCurrentNonceAndTextCompletesWithoutReplayingAtEof() = runTest {
+        val nonce = BusinessSse.frame(BusinessSseEvent.Snapshot, AcpBusinessRoutes.streamCatalogNonce.responseSerializer, 42L)
+        val prefix = BusinessSse.frame(BusinessSseEvent.Snapshot, AcpBusinessRoutes.followText.responseSerializer, "héllo")
+        val delta = BusinessSse.frame(BusinessSseEvent.Snapshot, AcpBusinessRoutes.followText.responseSerializer, "!")
+        val script = Script { index, request ->
+            val (path, text) = when (index) {
+                0 -> "/api/acp/catalog/changes" to nonce
+                1 -> "/api/acp/text/${output.textKey.value}/follow" to (BusinessSseKeepalive + prefix + delta)
+                2 -> "/api/acp/text/${output.textKey.value}/follow" to BusinessSseKeepalive
+                else -> error("Finite text flow reconnected after EOF")
+            }
+            assertEquals(path, request.target)
+            reply(request, text, contentType = BusinessSseContentType, split = 1)
+        }
+        val acp = httpAcpBusiness(script.http)
+        assertEquals(42L, acp.streamCatalogNonce().first())
+        assertEquals(listOf("héllo", "!"), acp.followText(output.textKey.value).toList())
+        assertEquals(emptyList(), acp.followText(output.textKey.value).toList())
+        assertTrue(script.replies.all { it.closed })
+    }
 
     @Test fun oversizeRequestIsNotSentAndAmbiguousCommandIsNotReplayed() = runTest {
         val badBody = Script { _, _ -> error("Must not open transport") }

@@ -15,6 +15,7 @@ import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputQuestion
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.MessagePhase
+import io.github.stream29.kodex.openai.MessageRole
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.RequestUserInputMode
 import io.github.stream29.kodex.openai.ResponseItem
@@ -37,8 +38,7 @@ import kotlin.test.assertTrue
 import kotlin.time.Instant
 
 val agentCommitSerializationTest by testSuite {
-    test("all 31 commit types round-trip wireName, SerialName, and AgentCommitFamily") {
-        assertEquals(31, AgentCommitType.entries.size)
+    test("all commit types round-trip wireName, SerialName, and AgentCommitFamily") {
         val expected = mapOf(
             AgentCommitType.UserMessage to ("user_message" to AgentCommitFamily.Index),
             AgentCommitType.AssistantMessageCommentary to ("assistant_message_commentary" to AgentCommitFamily.Index),
@@ -48,6 +48,7 @@ val agentCommitSerializationTest by testSuite {
             AgentCommitType.EventAskUser to ("event_ask_user" to AgentCommitFamily.Index),
             AgentCommitType.EventSchedule to ("event_schedule" to AgentCommitFamily.Index),
             AgentCommitType.EventTerminalExited to ("event_terminal_exited" to AgentCommitFamily.Work),
+            AgentCommitType.EventAcpSessionStopped to ("event_acp_session_stopped" to AgentCommitFamily.Work),
             AgentCommitType.EventSubagentCreated to ("event_subagent_created" to AgentCommitFamily.Index),
             AgentCommitType.EventSubagentCompleted to ("event_subagent_completed" to AgentCommitFamily.Index),
             AgentCommitType.ToolCommandExecution to ("tool_command_execution" to AgentCommitFamily.Work),
@@ -85,6 +86,32 @@ val agentCommitSerializationTest by testSuite {
         val unphasedAssistant = StableAssistantMessage(listOf(ContentItem.OutputText("done")), phase = null)
         assertEquals(AgentCommitType.AssistantMessageFinal, unphasedAssistant.commitType)
         assertEquals(null, (AgentCommitType.AssistantMessageFinal.decodePayloadJson(unphasedAssistant.encodePayloadJson()) as StableAssistantMessage).phase)
+    }
+
+    test("ACP stop round-trips as a work commit and steerable with a model-readable notice") {
+        val event = StableAcpSessionStoppedEvent(
+            acpSessionId = 5,
+            turnId = "turn-1",
+            stopReason = "end_turn",
+            timestamp = Instant.parse("2026-12-06T00:00:00Z"),
+        )
+        val wire = """{"type":"event_acp_session_stopped","acp_session_id":5,"turn_id":"turn-1","stop_reason":"end_turn","timestamp":"2026-12-06T00:00:00Z"}"""
+        val type = AgentCommitType.EventAcpSessionStopped
+        assertEquals(type, event.commitType)
+        assertTrue(type in AgentCommitType.TurnStartBoundaryTypes)
+        assertEquals(event, type.decodePayloadJson(wire))
+        assertEquals(event, Json.decodeFromString(AgentCommit.Steerable.serializer(), wire))
+        val withSummary = event.copy(summary = "Done.")
+        assertEquals(withSummary, type.decodePayloadJson(withSummary.encodePayloadJson()))
+        val steer = Json.encodeToString(AgentCommit.Steerable.serializer(), withSummary)
+        assertEquals(withSummary, Json.decodeFromString(AgentCommit.Steerable.serializer(), steer))
+        assertEquals(
+            listOf(ResponseItem.Message(
+                role = MessageRole.User,
+                content = listOf(ContentItem.InputText("ACP session #5 stopped turn turn-1: end_turn\nDone.")),
+            )),
+            withSummary.toResponseHistoryItems(),
+        )
     }
 
     test("terminal work and steerable payloads require a nonblank single-line name") {

@@ -3,12 +3,15 @@
 package io.github.stream29.kodex.app.cloudbackend
 
 import io.github.oshai.kotlinlogging.KotlinLogging
+import io.github.stream29.kodex.acp.backend.AcpSessionService
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.env.protocol.AuthenticatedTokenContext
 import io.github.stream29.kodex.env.protocol.BackendInstanceId
 import io.github.stream29.kodex.env.protocol.ConnectionGeneration
 import io.github.stream29.kodex.env.protocol.DisconnectReason
 import io.github.stream29.kodex.env.protocol.EnvironmentCapabilities
+import io.github.stream29.kodex.env.protocol.AcpBridgeState
+import io.github.stream29.kodex.env.protocol.EnvironmentControlFrame
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentOperation
@@ -27,6 +30,7 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -63,6 +67,57 @@ public class EnvironmentConnectionHub(
 
     @Volatile
     internal var terminalStore: EnvironmentTerminalStore? = null
+
+    @Volatile
+    internal var acpSessions: AcpSessionService? = null
+
+    private fun currentAcpBridge(live: LiveAgentSession, generation: ConnectionGeneration, bridgeId: String) =
+        synchronized(stateLock) {
+            if (live.closed || liveSessions[live.environmentId] !== live || live.generation != generation) {
+                null
+            } else live.acpBridges[bridgeId]
+        }
+
+    internal suspend fun acceptAcpChunk(live: LiveAgentSession, frame: EnvironmentControlFrame.AcpStreamChunk) {
+        val bridge = currentAcpBridge(live, frame.generation, frame.bridgeId) ?: return
+        if (!bridge.acceptChunk(frame.dataBase64)) {
+            endAcpBridge(live, bridge, "Invalid or overflowing ACP stream", notifyDaemon = true)
+        }
+    }
+
+    internal suspend fun acceptAcpState(live: LiveAgentSession, frame: EnvironmentControlFrame.AcpBridgeStatePush) {
+        val bridge = currentAcpBridge(live, frame.generation, frame.bridgeId) ?: return
+        when (val state = frame.state) {
+            AcpBridgeState.Ready -> bridge.markReady()
+            is AcpBridgeState.Exited -> endAcpBridge(
+                live, bridge, state.message ?: "ACP process exited (${state.exitCode})", notifyDaemon = false,
+            )
+        }
+    }
+
+    private fun endAcpBridge(
+        live: LiveAgentSession,
+        bridge: EnvironmentAcpTransport,
+        message: String,
+        notifyDaemon: Boolean,
+    ) {
+        if (!bridge.end(message, notifyDaemon)) return
+        synchronized(stateLock) { live.acpBridges.remove(bridge.bridgeId, bridge) }
+        // Do not block the WebSocket reader while other bridges await replies on this connection.
+        live.wsSession.launch {
+            notifyAcpDisconnected(live, bridge.bridgeId)
+        }
+    }
+
+    private suspend fun notifyAcpDisconnected(live: LiveAgentSession, bridgeId: String? = null) {
+        try {
+            acpSessions?.onEnvironmentDisconnected(live.environmentId.value, live.generation.value, bridgeId)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            hubLogger.warn(failure) { "ACP disconnect cleanup failed for ${live.environmentId}/${live.generation}." }
+        }
+    }
 
     internal fun attachTerminalStore(store: EnvironmentTerminalStore?) {
         terminalStore = store
@@ -371,6 +426,7 @@ public class EnvironmentConnectionHub(
         val detachedTerminals = mutableListOf<RemoteTerminalHandle>()
         val orphanedBgTokenIds = mutableListOf<String>()
         val shouldClose: Boolean
+        val acpBridges: List<EnvironmentAcpTransport>
         synchronized(stateLock) {
             if (liveSessions[live.environmentId] === live) {
                 liveSessions.remove(live.environmentId)
@@ -378,6 +434,8 @@ public class EnvironmentConnectionHub(
             }
             shouldClose = !live.closed
             live.closed = true
+            acpBridges = live.acpBridges.values.toList()
+            live.acpBridges.clear()
             for ((callId, handle) in live.pendingCalls) {
                 val failedState = RemoteCallState.FailedDisconnectedUnknownOutcome(
                     generation = live.generation,
@@ -416,6 +474,8 @@ public class EnvironmentConnectionHub(
             handle.deferred.complete(failedState)
         }
         if (shouldClose) {
+            for (bridge in acpBridges) bridge.end(message, notifyDaemon = false)
+            withContext(NonCancellable) { notifyAcpDisconnected(live) }
             closeLiveSession(
                 live = live,
                 closeReason = CloseReason(CloseReason.Codes.GOING_AWAY, reason.name),

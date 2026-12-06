@@ -12,6 +12,20 @@ import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 class EnvironmentControlFramesTest {
+    @Test
+    fun acpBridgeLaunchFieldsAreOptionalOnV4() {
+        val legacy = EnvironmentControlFrame.AcpBridgeOpen(ConnectionGeneration(1L), "legacy")
+        val wire = EnvironmentControlJson.encodeToString<EnvironmentControlFrame>(legacy)
+        assertTrue("\"command\"" !in wire && "\"args\"" !in wire)
+        assertEquals(legacy, EnvironmentControlJson.decodeFromString<EnvironmentControlFrame>(wire))
+
+        val custom = legacy.copy(command = "custom-client", args = listOf("acp", "two words"))
+        val customWire = EnvironmentControlJson.encodeToString<EnvironmentControlFrame>(custom)
+        assertTrue("\"command\":\"custom-client\"" in customWire)
+        assertTrue("\"args\":[\"acp\",\"two words\"]" in customWire)
+        assertEquals(custom, EnvironmentControlJson.decodeFromString<EnvironmentControlFrame>(customWire))
+    }
+
 
     @Test
     fun identityValueClassesEnforceBoundsAndFormatting() {
@@ -149,6 +163,29 @@ class EnvironmentControlFramesTest {
                 commandName = "sleep 1",
                 tailOutput = "",
                 exitCode = 0,
+            ),
+            EnvironmentControlFrame.AcpBridgeOpen(
+                generation = gen,
+                bridgeId = "bridge-1",
+            ),
+            EnvironmentControlFrame.AcpBridgeClose(
+                generation = gen,
+                bridgeId = "bridge-1",
+            ),
+            EnvironmentControlFrame.AcpStreamChunk(
+                generation = gen,
+                bridgeId = "bridge-1",
+                dataBase64 = "eyJqc29ucnBjIjoiMi4wIn0K",
+            ),
+            EnvironmentControlFrame.AcpBridgeStatePush(
+                generation = gen,
+                bridgeId = "bridge-1",
+                state = AcpBridgeState.Ready,
+            ),
+            EnvironmentControlFrame.AcpBridgeStatePush(
+                generation = gen,
+                bridgeId = "bridge-1",
+                state = AcpBridgeState.Exited(exitCode = 1, message = "agy exited"),
             ),
         )
 

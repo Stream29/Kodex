@@ -3,6 +3,7 @@ package io.github.stream29.kodex.app.ui.compose
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -21,6 +22,7 @@ import androidx.compose.ui.zIndex
 import io.github.stream29.kodex.app.application.contract.*
 import io.github.stream29.kodex.app.history.contract.AgentHistoryViewModel
 import io.github.stream29.kodex.app.history.contract.HistoryStreamingItem
+import io.github.stream29.kodex.app.settings.contract.SettingsPage
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupFocus
 import io.github.stream29.kodex.app.ui.UiEditorOverlay
 import io.github.stream29.kodex.app.ui.rememberUiEditorFocusHandle
@@ -34,6 +36,7 @@ import io.github.stream29.kodex.cli.settings.ToolWindowId
 import io.github.stream29.kodex.cli.settings.ToolWindowSide
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.io.files.Path
 import kotlin.math.ceil
@@ -67,7 +70,7 @@ private fun GraphicalApplication(
     val configuration = sidebarSettings.state.collectAsState().value
     val observedWidths = sidebarSettings.requestedWidths.collectAsState()
     val actions = rememberApplicationRootActions(viewModel, onOperationFailure)
-    val leftExpanded = configuration.activeLeft == ToolWindowId.Sessions
+    val leftExpanded = configuration.activeLeft != null
     val rightContent = when (configuration.activeRight) {
         ToolWindowId.HistoryIndex -> SidebarContent.HistoryIndex
         ToolWindowId.TerminalSessions -> SidebarContent.TerminalSessions
@@ -80,6 +83,9 @@ private fun GraphicalApplication(
     retainApplicationHistoryWidgetStates(
         historyStates, frame.tabs.tabs.mapNotNull { it.agent?.history },
     )
+    val acpScrollStates = remember { mutableMapOf<ApplicationTab.AcpSession, LazyListState>() }
+    acpScrollStates.keys.retainAll(frame.navigation.tabs.filterIsInstance<ApplicationTab.AcpSession>().toSet())
+    val selectedAcp = frame.navigation.selectedApplicationTab as? ApplicationTab.AcpSession
     val composerFocus = key(GraphicalRootOwnerKey(frame.selectedAgent)) { rememberUiEditorFocusHandle() }
     val report by rememberUpdatedState(onOperationFailure)
     val scope = rememberCoroutineScope()
@@ -134,9 +140,10 @@ private fun GraphicalApplication(
             Column(Modifier.fillMaxSize()) {
                 Column(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surfaceContainer)) {
                     Box(Modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = 4.dp)) {
-                        ApplicationTabBarContent(
-                            viewModel, frame.navigation, frame.tabs, rememberComposeSessionTabBarRenderer(),
-                            onOperationFailure, { overlays.openMenu(ApplicationOverlayMenu.Tab(it)) },
+                        ComposeApplicationTabBar(
+                            viewModel, frame.navigation, frame.tabs, applicationMenuRenderer,
+                            command = { command(it) },
+                            onOpenBuiltInMenu = { overlays.openMenu(ApplicationOverlayMenu.Tab(it)) },
                         )
                     }
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
@@ -221,6 +228,15 @@ private fun GraphicalApplication(
                     }
                     val leftPanel: @Composable (Modifier) -> Unit = { modifier ->
                         Box(modifier.semantics { contentDescription = "Left sidebar" }) {
+                            if (configuration.activeLeft == ToolWindowId.AcpSessions) {
+                                val catalog = viewModel.acpCatalog
+                                if (catalog != null) {
+                                    ComposeAcpCatalog(catalog, selectedAcp?.tab?.sessionId, leftControlInset)
+                                } else {
+                                    Text("ACP sessions unavailable", Modifier.padding(8.dp), style = MaterialTheme.typography.bodySmall)
+                                }
+                                return@Box
+                            }
                             val catalog = viewModel.sessionCatalog
                             if (catalog != null) {
                                 val focus = frame.selectedAgent?.let { agent ->
@@ -298,7 +314,31 @@ private fun GraphicalApplication(
                             }
                         }
                         Box(Modifier.weight(1f).fillMaxHeight().semantics { contentDescription = "Session surface" }) {
-                            ApplicationPageContent(
+                            if (selectedAcp != null) {
+                                ComposeAcpSession(
+                                    selectedAcp.tab, acpScrollStates.getOrPut(selectedAcp) { LazyListState() },
+                                    currentNewLineKey,
+                                    onOpenSettings = { command { viewModel.openSettingsPopup(null, SettingsPage.Acp) } },
+                                )
+                            } else if (frame.navigation.selection == ApplicationTabSelection.NewAcpSession) {
+                                viewModel.newAcpSession?.let { draft ->
+                                    ComposeNewAcpSession(
+                                        draft, currentNewLineKey,
+                                        onBrowseWorkingDirectory = { command { viewModel.openNewAcpWorkingDirectoryPopup() } },
+                                        onOpenSettings = {
+                                            command {
+                                                val settings = viewModel.openSettingsPopup(null, SettingsPage.Acp)
+                                                viewModel.popup.first {
+                                                    it !== settings && (it !is ApplicationPopupState.Login || it.returnTo !== settings)
+                                                }
+                                                if (viewModel.navigation.value.selection == ApplicationTabSelection.NewAcpSession) {
+                                                    draft.refresh()
+                                                }
+                                            }
+                                        },
+                                    )
+                                }
+                            } else ApplicationPageContent(
                                 viewModel, frame.navigation, onOperationFailure,
                                 newSession = { draft, submit ->
                                     ComposeNewSessionScreen(

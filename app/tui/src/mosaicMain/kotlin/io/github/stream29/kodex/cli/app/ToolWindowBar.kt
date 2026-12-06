@@ -27,9 +27,9 @@ internal fun ToolWindowBar(
     val colors = TuiTheme.colorScheme
     val buttons = toolWindowBarButtons(columns, activeLeft, activeRight)
     Row(modifier.width(columns.coerceAtLeast(0)).height(1).background(colors.surfaceContainer)) {
-        val left = buttons.firstOrNull { it.id.side == ToolWindowSide.Left }
+        val left = buttons.filter { it.id.side == ToolWindowSide.Left }
         val right = buttons.filter { it.id.side == ToolWindowSide.Right }
-        if (left != null) ToolWindowBarButton(left, activeLeft, onToggle)
+        left.forEach { ToolWindowBarButton(it, activeLeft, onToggle) }
         Spacer(Modifier.weight(1f))
         val separateRightButtons = right.size == 2 && buttons.sumOf { it.label.length } < columns
         right.forEachIndexed { index, button ->
@@ -74,20 +74,24 @@ internal fun toolWindowBarButtons(
     activeRight: ToolWindowId?,
 ): List<ToolWindowBarItem> {
     val labels = when {
-        columns >= 40 -> listOf("[Sessions]", "[History]", "[Terminal]")
-        columns >= 17 -> listOf("[Sess]", "[Idx]", "[Term]")
-        columns >= 9 -> listOf("[S]", "[H]", "[T]")
-        else -> listOf("S", "H", "T")
+        columns >= 43 -> listOf("[Sessions]", "[ACP Sessions]", "[History]", "[Terminal]")
+        columns >= 40 -> listOf("[Sessions]", "[ACP]", "[History]", "[Terminal]")
+        columns >= 22 -> listOf("[Sess]", "[ACP]", "[Idx]", "[Term]")
+        columns >= 12 -> listOf("[S]", "[A]", "[H]", "[T]")
+        else -> listOf("S", "A", "H", "T")
     }
     val sessions = ToolWindowBarItem(ToolWindowId.Sessions, labels[0])
-    val history = ToolWindowBarItem(ToolWindowId.HistoryIndex, labels[1])
-    val terminal = ToolWindowBarItem(ToolWindowId.TerminalSessions, labels[2])
+    val acp = ToolWindowBarItem(ToolWindowId.AcpSessions, labels[1])
+    val history = ToolWindowBarItem(ToolWindowId.HistoryIndex, labels[2])
+    val terminal = ToolWindowBarItem(ToolWindowId.TerminalSessions, labels[3])
+    val activeLeftButton = if (activeLeft == acp.id) acp else sessions
     val activeRightButton = if (activeRight == terminal.id) terminal else history
     return when {
         columns <= 0 -> emptyList()
         columns == 1 && activeLeft == null && activeRight != null -> listOf(activeRightButton)
-        columns == 1 -> listOf(sessions)
-        columns == 2 -> listOf(sessions, activeRightButton)
-        else -> listOf(sessions, history, terminal)
+        columns == 1 -> listOf(activeLeftButton)
+        columns == 2 -> listOf(activeLeftButton, activeRightButton)
+        columns == 3 -> listOf(sessions, acp, activeRightButton)
+        else -> listOf(sessions, acp, history, terminal)
     }
 }

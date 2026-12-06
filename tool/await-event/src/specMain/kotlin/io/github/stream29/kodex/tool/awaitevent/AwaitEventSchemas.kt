@@ -37,6 +37,17 @@ public val AwaitEventParametersSchema: ObjectPropertyDefinition =
                             }
                         }
                         obj {
+                            eventType("acp_session_stopped")
+                            property("acp_session_id") {
+                                required = true
+                                integer {
+                                    description = "Kodex ACP session ID to watch for a turn stop."
+                                    minimum = 1.0
+                                    maximum = Int.MAX_VALUE.toDouble()
+                                }
+                            }
+                        }
+                        obj {
                             eventType("timeout")
                             property("duration_ms") {
                                 required = true

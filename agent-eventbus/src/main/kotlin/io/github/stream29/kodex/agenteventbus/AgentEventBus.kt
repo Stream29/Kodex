@@ -5,6 +5,7 @@ import io.github.stream29.kodex.agentsession.contract.KodexAgentSession
 import io.github.stream29.kodex.agentsession.contract.KodexSessionRepository
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAcpSessionStoppedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCreatedEvent
 import io.github.stream29.kodex.agentstorage.contract.ext.AskUserAlreadyAnswered
 import io.github.stream29.kodex.agentstorage.contract.ext.AskUserEntryNotFound
@@ -65,6 +66,9 @@ public interface AgentEventBus {
         scheduleId: Long,
         description: String,
     )
+
+    /** Delivers an ACP stop to a waiting [agentId] through normal steer. */
+    public suspend fun submitAcpSessionStopped(agentId: AgentId, event: StableAcpSessionStoppedEvent)
 
     /**
      * Waits for the runtime's check of [expected] to finish. A stale deadline is acknowledged

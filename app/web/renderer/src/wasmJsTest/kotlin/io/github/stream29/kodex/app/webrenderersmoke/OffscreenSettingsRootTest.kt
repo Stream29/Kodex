@@ -201,7 +201,7 @@ val offscreenSettingsRootTest by testSuite {
         } finally { scene.close() }
     } }
 
-    test("Settings navigation uses Tab and spatial traversal across all seven pages") { settingsRootScene { fixture ->
+    test("Settings navigation uses Tab and spatial traversal across settings pages") { settingsRootScene { fixture ->
         val scene = OffscreenScene.create(width = 1024, height = 768) {
             SettingsContent(fixture.root, rememberComposeSettingsRootRenderer(), { fixture.dismissals++ }, {})
         }
@@ -216,6 +216,11 @@ val offscreenSettingsRootTest by testSuite {
                 scene.settle { navigationFocused(page) }
                 scene.key(Key.Enter)
                 scene.settle { scene.hasDescription("Settings content ${page.name}") }
+                if (page == SettingsPage.Acp) {
+                    // This fixture has no ACP provider; the fallback contains no focusable fields.
+                    assertTrue(scene.hasText("ACP settings are unavailable in this host."))
+                    continue
+                }
                 scene.key(Key.DirectionRight)
                 scene.settle { !navigationFocused(page) }
                 var lefts = 0
@@ -235,6 +240,8 @@ val offscreenSettingsRootTest by testSuite {
                 }
                 assertTrue(navigationFocused(page), "Tab returns to the selected $page navigation entry")
             }
+            scene.key(Key.DirectionUp)
+            scene.settle { navigationFocused(SettingsPage.NewSession) }
             scene.key(Key.DirectionUp)
             scene.settle { navigationFocused(SettingsPage.CurrentSession) }
             scene.key(Key.Tab, shift = true)

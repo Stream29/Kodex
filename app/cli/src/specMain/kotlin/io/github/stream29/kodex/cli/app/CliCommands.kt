@@ -213,6 +213,7 @@ public class KodexCommand(
     ScheduleCommand(),
     SessionCommand(),
     AgentCommand(),
+    AcpCommand(),
     SearchCommand(),
     ImageCommand(),
     McpCommand(),

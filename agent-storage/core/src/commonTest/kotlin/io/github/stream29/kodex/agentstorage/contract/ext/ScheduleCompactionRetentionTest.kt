@@ -3,6 +3,7 @@ package io.github.stream29.kodex.agentstorage.contract.ext
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionRetainedItem
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAcpSessionStoppedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAwait
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAwaitEventResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContextCompaction
@@ -14,6 +15,7 @@ import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventArguments
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventInput
 import kotlin.test.assertEquals
+import kotlin.time.Instant
 
 val scheduleCompactionRetentionTest by testSuite {
     test("creation and not completion survives across the first and successive checkpoints") {
@@ -44,7 +46,7 @@ val scheduleCompactionRetentionTest by testSuite {
         assertEquals(listOf<CompactionRetainedItem>(fillsBudget), storage.buildCompactionRetainedItems(index))
     }
 
-    test("schedules survive repeated compaction but await and terminal exit do not") {
+    test("schedules survive repeated compaction but await and stop events do not") {
         val storage = InMemoryKodexAgentStorage.empty()
         val first = StableScheduleEvent(1, "")
         val second = StableScheduleEvent(2, "next task")
@@ -56,8 +58,10 @@ val scheduleCompactionRetentionTest by testSuite {
                 StableAwaitEventResult.Failure("fixture"),
             ),
         )
-        val terminalIndex = storage.commit(StableTerminalExitedEvent(37, name = "Run fixture", command = "fixture", exitCode = 0))
-        val retained = storage.buildCompactionRetainedItems(terminalIndex)
+        storage.commit(StableTerminalExitedEvent(37, name = "Run fixture", command = "fixture", exitCode = 0))
+        val acpStop = StableAcpSessionStoppedEvent(7, "turn", "end_turn", "Done", Instant.DISTANT_PAST)
+        val acpIndex = storage.commit(acpStop)
+        val retained = storage.buildCompactionRetainedItems(acpIndex)
         assertEquals(listOf<CompactionRetainedItem>(first), retained)
         storage.commit(StableContextCompaction(encryptedContent = "first checkpoint", retainedItems = retained))
         val secondIndex = storage.commit(second)
@@ -65,6 +69,7 @@ val scheduleCompactionRetentionTest by testSuite {
         assertEquals(listOf<CompactionRetainedItem>(first, second), repeated)
         val checkpoint = storage.commit(StableContextCompaction(encryptedContent = "second checkpoint", retainedItems = repeated))
         assertEquals(repeated, storage.buildCompactionRetainedItems(checkpoint))
+        assertEquals(acpStop, storage.getFirstCommitsIn(acpIndex..acpIndex, setOf(acpStop.commitType), 1).single().commit)
     }
 
     test("the schedule's full model input is charged to the 64000 token budget") {

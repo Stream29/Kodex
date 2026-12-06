@@ -10,6 +10,7 @@ plugins {
 kotlin {
     sourceSets {
         named("specMain").dependencies {
+            api(project(":app-component-acp-viewmodel"))
             api(project(":app-rpc-protocol"))
             api(project(":rpc-models"))
             api(project(":rpc-connection"))

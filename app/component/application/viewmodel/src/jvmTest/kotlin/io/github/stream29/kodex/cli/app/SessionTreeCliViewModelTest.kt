@@ -23,8 +23,8 @@ val sessionTreeCliViewModelTest by testSuite {
             val before = vm.navigation.value
             val persisted = vm.submitTestSession("second")
             assertEquals(before.tabs.size + 1, vm.navigation.value.tabs.size)
-            assertSame(first, vm.navigation.value.tabs[0])
-            assertSame(persisted, vm.navigation.value.tabs[1])
+            assertSame(first, vm.navigation.value.builtInTabs[0])
+            assertSame(persisted, vm.navigation.value.builtInTabs[1])
             assertSame(persisted, vm.navigation.value.selectedSession)
             assertSame(target, vm.newSession)
         }

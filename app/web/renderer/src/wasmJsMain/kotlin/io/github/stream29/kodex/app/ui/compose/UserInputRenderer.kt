@@ -128,7 +128,7 @@ private class ComposeUserInputQuestion(
 }
 
 @Composable
-private fun UserInputChoiceRow(
+internal fun UserInputChoiceRow(
     label: String, description: String, selected: Boolean, enabled: Boolean, onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {

@@ -2,6 +2,7 @@ package io.github.stream29.kodex.cli.app
 
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.acp.contract.AcpSessionId
 import io.github.stream29.kodex.app.agent.contract.ComposerLifecycle
 import io.github.stream29.kodex.app.application.contract.ApplicationPopupState
 import io.github.stream29.kodex.app.application.contract.ApplicationTabSelection
@@ -31,6 +32,11 @@ val applicationNewSessionTest by testSuite(compartment = { TestCompartment.RealT
             val singleton = vm.newSession
             assertTrue(vm.navigation.value.tabs.isEmpty())
             assertNull(vm.navigation.value.selectedSession)
+            assertEquals(ApplicationTabSelection.NewSession, vm.navigation.value.selection)
+            assertNull(vm.acpCatalog)
+            assertNull(vm.newAcpSession)
+            vm.openNewAcpSession()
+            assertNull(vm.openAcpSession(AcpSessionId(1)))
             assertEquals(ApplicationTabSelection.NewSession, vm.navigation.value.selection)
             repeat(3) { vm.selectNewSession() }
             assertNull(vm.submitNewSession(singleton.composer.state.value.revision))
@@ -62,7 +68,7 @@ val applicationNewSessionTest by testSuite(compartment = { TestCompartment.RealT
             assertEquals(cwd, singleton.settings.value.cwd)
             val created = assertNotNull(vm.submitNewSession(input.revision))
             assertSame(created, vm.navigation.value.selectedSession)
-            assertEquals(listOf(tab, created), vm.navigation.value.tabs)
+            assertEquals(listOf(tab, created), vm.navigation.value.builtInTabs)
             assertEquals(cwd, created.settings.value.cwd)
             assertEquals("", composer.state.value.text)
             singleton.settings.first { it.cwd == Fs.resolve(home).toString() }
@@ -86,7 +92,7 @@ val applicationNewSessionTest by testSuite(compartment = { TestCompartment.RealT
             assertSame(draft, vm.newSession)
             assertEquals(input, draft.composer.state.value)
             assertEquals(ApplicationTabSelection.NewSession, vm.navigation.value.selection)
-            assertEquals(listOf(root), vm.navigation.value.tabs)
+            assertEquals(listOf(root), vm.navigation.value.builtInTabs)
             assertEquals(originalCwd, root.settings.value.cwd)
             val created = assertNotNull(vm.submitNewSession(input.revision))
             assertEquals(target, created.settings.value.cwd)

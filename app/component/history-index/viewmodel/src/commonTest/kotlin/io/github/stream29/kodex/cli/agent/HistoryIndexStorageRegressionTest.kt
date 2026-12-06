@@ -5,6 +5,7 @@ package io.github.stream29.kodex.cli.agent
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAcpSessionStoppedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAgentMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAskUserEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
@@ -54,12 +55,14 @@ import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.seconds
+import kotlin.time.Instant
 
 val historyIndexViewModelTest by testSuite {
     test("completion is independently locatable in the parent index without making other Work a boundary") {
         val storage = InMemoryKodexAgentStorage(KodexAgentSettings(OpenAiModelId("fixture")))
         val entered = storage.commit(StableSubagentCreatedEvent(AgentId(90), "Reviewer", "inspect the output"))
         storage.commit(StableTerminalExitedEvent(18, name = "Run index fixture", command = "./fixture", exitCode = 0))
+        val acpStop = storage.commit(StableAcpSessionStoppedEvent(7, "turn", "end_turn", timestamp = Instant.DISTANT_PAST))
         val completed = storage.commit(StableSubagentCompletedEvent(AgentId(90)))
         val scrolled = mutableListOf<Int>()
         val scope = CoroutineScope(Dispatchers.Unconfined + SupervisorJob())
@@ -69,6 +72,8 @@ val historyIndexViewModelTest by testSuite {
         )
         try {
             val window = model.awaitIndexes(listOf(entered, completed))
+            assertNull(window.entryAtOrNull(acpStop))
+            assertFalse(model.checkOut(window.generation, acpStop))
             val spawn = assertNotNull(window.entryAtOrNull(entered))
             assertEquals(AgentId(90), spawn.createdChildAgentId)
             assertEquals("Reviewer · Spawned", spawn.summary)

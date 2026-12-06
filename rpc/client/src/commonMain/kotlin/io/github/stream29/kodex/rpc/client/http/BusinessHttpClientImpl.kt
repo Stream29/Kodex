@@ -70,10 +70,21 @@ private class HttpBusinessClient(private val transport: BusinessHttpTransport) :
         }
 
     override fun <P, B, R> snapshots(route: BusinessHttpRoute<P, B, R>, parameters: P, body: B): Flow<R> {
-        require(route.response == BusinessHttpResponse.Snapshot && route.recovery == BusinessRecovery.RefreshSnapshot)
+        val finite = route.recovery == BusinessRecovery.FiniteStream
+        require(route.response == BusinessHttpResponse.Snapshot && (finite || route.recovery == BusinessRecovery.RefreshSnapshot))
         return flow {
             val prepared = prepare(route, parameters, body)
-            recoverStream { _, healthy -> stream(route, prepared, healthy) { deliver { emit(it) }; true } }
+            if (finite) {
+                try {
+                    stream(route, prepared, {}) { emit(it); true }
+                } catch (_: BusinessTransportUnavailable) {
+                    throw unconfirmedReply().publicFailure()
+                } catch (failure: RejectedReply) {
+                    throw failure.publicFailure()
+                }
+            } else {
+                recoverStream { _, healthy -> stream(route, prepared, healthy) { deliver { emit(it) }; true } }
+            }
         }
     }
 
@@ -130,11 +141,12 @@ private class HttpBusinessClient(private val transport: BusinessHttpTransport) :
         reply.use {
             timed(firstBudget - first.elapsedNow()) { reply.requireSuccess(route, request) }
             val reader = SseReader(reply)
-            var ready = route.response == BusinessHttpResponse.Text // headers prove text admission
+            val finite = route.recovery == BusinessRecovery.FiniteStream
+            var ready = finite || route.response == BusinessHttpResponse.Text
             while (true) {
                 val frame = reader.frame(
-                    route.budget.responseBytes, if (ready) idle else idle.coerceAtMost(firstBudget - first.elapsedNow()),
-                )
+                    route.budget.responseBytes, if (ready) idle else idle.coerceAtMost(firstBudget - first.elapsedNow()), finite,
+                ) ?: break
                 when (val decoded = decodeReply { BusinessSse.decodeFrame(frame, checkNotNull(route.response.event), route.responseSerializer) }) {
                     null -> if (ready && first.elapsedNow() >= BusinessSseKeepaliveInterval) healthy()
                     is BusinessSseFrame.Error -> throw reportedError(route, request, reply, decoded.error, committed = true)
@@ -258,7 +270,7 @@ private class SseReader(private val reply: BusinessHttpReply) {
     private var pos = 0
     private var end = 0
 
-    suspend fun frame(limit: Int, wait: Duration): ByteArray {
+    suspend fun frame(limit: Int, wait: Duration, allowEof: Boolean): ByteArray? {
         val startTime = TimeSource.Monotonic.markNow()
         val frame = Buffer()
         var newline = false
@@ -267,7 +279,10 @@ private class SseReader(private val reply: BusinessHttpReply) {
         while (true) {
             if (pos == end) {
                 end = timed(wait - startTime.elapsedNow()) { reply.read(chunk, 0, chunk.size) }
-                if (end == -1) throw BusinessTransportUnavailable() // discard any unfinished frame
+                if (end == -1) {
+                    if (allowEof && frame.size == 0L) return null
+                    throw BusinessTransportUnavailable() // discard any unfinished frame
+                }
                 pos = 0
             }
             val start = pos

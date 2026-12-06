@@ -35,6 +35,26 @@ internal suspend fun setCliSettings(
         return 1
     }
     val expect = readSettings(rpc, writeStderr) ?: return 1
+    return if (commitBackendSettingsUpdate(rpc, expect, update, "Retry after running 'kodex settings get'.", writeStderr)) 0 else 1
+}
+
+internal suspend fun readSettings(rpc: GlobalBusiness, writeStderr: (String) -> Unit): BackendSettings? =
+    try {
+        rpc.getSettings()
+    } catch (failure: Throwable) {
+        if (failure is CancellationException || failure is Error) throw failure
+        currentCoroutineContext().ensureActive()
+        writeStderr("Could not read backend settings. Check the backend connection and use an Operator credential.")
+        null
+    }
+
+internal suspend fun commitBackendSettingsUpdate(
+    rpc: GlobalBusiness,
+    expect: BackendSettings,
+    update: BackendSettings,
+    conflictHint: String,
+    writeStderr: (String) -> Unit,
+): Boolean {
     val applied = try {
         rpc.compareAndSetSettings(expect, update)
     } catch (failure: Throwable) {
@@ -45,24 +65,11 @@ internal suspend fun setCliSettings(
             "The backend did not confirm the settings update. Check that the settings pass backend validation " +
                 "and that you have Operator access. Use 'kodex settings get' to verify the current settings before retrying.",
         )
-        return 1
+        return false
     }
     if (!applied) {
-        writeStderr(
-            "Settings conflict: the backend settings changed during this command; no changes were applied. " +
-                "Fetch the latest settings with 'kodex settings get' and reapply your changes before retrying.",
-        )
-        return 1
+        writeStderr("Settings conflict: the backend settings changed during this command; no changes were applied. $conflictHint")
+        return false
     }
-    return 0
+    return true
 }
-
-private suspend fun readSettings(rpc: GlobalBusiness, writeStderr: (String) -> Unit): BackendSettings? =
-    try {
-        rpc.getSettings()
-    } catch (failure: Throwable) {
-        if (failure is CancellationException || failure is Error) throw failure
-        currentCoroutineContext().ensureActive()
-        writeStderr("Could not read backend settings. Check the backend connection and use an Operator credential.")
-        null
-    }

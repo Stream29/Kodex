@@ -41,7 +41,7 @@ val mosaicSessionGroupsRendererTest by testSuite {
                     Row {
                         renderer.Panel(
                             listOf(groupHeader().copy(cwd = path), sessionRow(3, "Adjacent session")),
-                            false, {}, {}, {}, { created = it }, {}, {}, {}, { _, _ -> }, {}, {},
+                            false, {}, {}, {}, { created = it }, {}, {}, {}, { _, _ -> }, {}, {}, {},
                         )
                         Text(List(8) { row ->
                             if (row == 7 && created != null) "Created session" else "#".repeat(available + 1)
@@ -82,7 +82,7 @@ val mosaicSessionGroupsRendererTest by testSuite {
                         Spacer(Modifier.width(inset))
                         renderer.Panel(
                             listOf(groupHeader().copy(cwd = path)),
-                            false, {}, {}, {}, {}, {}, {}, {}, { _, _ -> }, {}, {},
+                            false, {}, {}, {}, {}, {}, {}, {}, { _, _ -> }, {}, {}, {},
                         )
                     }
                     renderer.Overlays()
@@ -127,6 +127,7 @@ val mosaicSessionGroupsRendererTest by testSuite {
                                 onContextMenu = { _, _ -> },
                                 onToggleEnvironment = {},
                                 onNewInEnvironment = {},
+                                onToggleEnvironmentArchived = {},
                             )
                         } else {
                             Text("Panel closed")
@@ -195,6 +196,7 @@ val mosaicSessionGroupsRendererTest by testSuite {
                             onContextMenu = { row, origin -> context = row to origin },
                             onToggleEnvironment = {},
                             onNewInEnvironment = {},
+                            onToggleEnvironmentArchived = {},
                         )
                         context?.let { (row, origin) ->
                             renderer.ContextMenu(
@@ -262,6 +264,7 @@ val mosaicSessionGroupsRendererTest by testSuite {
                         onContextMenu = { _, _ -> },
                         onToggleEnvironment = {},
                         onNewInEnvironment = {},
+                        onToggleEnvironmentArchived = {},
                     )
                     renderer.Overlays()
                 }
@@ -276,6 +279,7 @@ val mosaicSessionGroupsRendererTest by testSuite {
         val createdInGroups = mutableListOf<SessionGroupKey>()
         val createdInEnvs = mutableListOf<String>()
         val toggledEnvs = mutableListOf<String>()
+        val archiveToggles = mutableListOf<String>()
         val toggledGroups = mutableListOf<SessionGroupKey>()
         val rows = listOf(
             SessionGroupRow.EnvironmentHeader(
@@ -346,6 +350,7 @@ val mosaicSessionGroupsRendererTest by testSuite {
                         onContextMenu = { _, _ -> },
                         onToggleEnvironment = { toggledEnvs += it },
                         onNewInEnvironment = { createdInEnvs += it },
+                        onToggleEnvironmentArchived = { archiveToggles += it },
                     )
                     renderer.Overlays()
                 }
@@ -354,7 +359,8 @@ val mosaicSessionGroupsRendererTest by testSuite {
             assertTrue("▾ ● local" in lines[1], screen)
             assertTrue(lines[2].startsWith(" ▾ app"), screen)
             assertTrue("  [Local session]" in lines[3], screen)
-            assertTrue("▾ ● macbook (offline)" in lines[4], screen)
+            assertTrue(lines[1].startsWith("▾ ● local"), screen)
+            assertTrue(lines[4].startsWith("▾ ● macbook (offline)"), screen)
             assertTrue(lines[5].startsWith(" ▾ app"), screen)
             assertTrue("  [Mac session]" in lines[6], screen)
             assertTrue(lines.all { it.length <= 34 }, screen)
@@ -365,9 +371,14 @@ val mosaicSessionGroupsRendererTest by testSuite {
             click(2, 4)
             click(2, 5)
             awaitText("▾ ● macbook (offline)")
+            click(lines[4].indexOf("[…]") + 1, 4)
+            awaitText("[ ] Show archived")
+            sendKeyEvent(KeyboardEvent(codepoint = 13))
+            awaitText("▾ ● macbook (offline)", absent = "Show archived")
         }
         assertEquals(listOf("local"), createdInEnvs)
         assertEquals(listOf("macbook"), toggledEnvs)
+        assertEquals(listOf("macbook"), archiveToggles)
         assertEquals(
             listOf(
                 SessionGroupKey(environmentId = "local", cwd = sharedCwd),

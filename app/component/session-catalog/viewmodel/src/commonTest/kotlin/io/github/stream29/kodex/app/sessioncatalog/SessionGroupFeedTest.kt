@@ -259,6 +259,46 @@ val sessionGroupFeedTest by testSuite {
         }
     }
 
+    test("environment archive toggle queries only its own directories and keeps the other device active") {
+        runTest {
+            val envA = SessionGroupKey(environmentId = "env-a", cwd = "/shared")
+            val envB = SessionGroupKey(environmentId = "env-b", cwd = "/shared")
+            val reads = GroupReads(listOf(envB, envA))
+            reads.archiveOnly += envB
+            val feed = SessionGroupFeed(reads)
+            val focus = MutableStateFlow<SessionGroupFocus?>(null)
+            val mount = launch { feed.observe(focus) { throw it } }
+            runCurrent()
+            assertEquals(listOf("env-a", "env-b"), feed.state.value.sessionEnvironmentIds)
+            assertEquals(listOf(GroupCall(envA, false, 5)), reads.pageCalls)
+
+            feed.toggleEnvironmentArchived("env-b")
+            runCurrent()
+            assertEquals(listOf(GroupCall(envA, false, 5), GroupCall(envB, true, 5)), reads.pageCalls)
+            assertTrue(feed.state.value.visibleEntries(envB).single().archived)
+
+            feed.toggleEnvironment("env-a", null)
+            runCurrent()
+            assertEquals(setOf(envB), reads.activeGroups)
+
+            feed.toggleEnvironmentArchived("env-b")
+            runCurrent()
+            assertEquals(emptySet(), reads.activeGroups)
+            assertTrue(feed.state.value.visibleEntries(envB).isEmpty())
+            assertEquals(listOf("env-a", "env-b"), feed.state.value.sessionEnvironmentIds)
+
+            feed.toggleEnvironment("env-a", null)
+            feed.toggleEnvironmentArchived("env-a")
+            runCurrent()
+            assertEquals(GroupCall(envA, true, 5), reads.pageCalls.last())
+            feed.toggleArchived(envA)
+            runCurrent()
+            assertEquals(GroupCall(envA, false, 5), reads.pageCalls.last())
+            assertTrue(feed.state.value.showsArchivedInEnvironment("env-a"))
+            mount.cancelAndJoin()
+        }
+    }
+
     test("equal token re-emitted after transport replacement still triggers summary and page refresh") {
         runTest {
             val summaryTokens = kotlinx.coroutines.flow.MutableSharedFlow<Long>(replay = 1)

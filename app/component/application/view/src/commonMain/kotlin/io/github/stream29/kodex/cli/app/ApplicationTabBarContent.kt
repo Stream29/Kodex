@@ -3,7 +3,6 @@ package io.github.stream29.kodex.cli.app
 import androidx.compose.runtime.*
 import io.github.stream29.kodex.app.history.contract.AgentHistoryViewModel
 import io.github.stream29.kodex.app.application.contract.ApplicationNavigationState
-import io.github.stream29.kodex.app.application.contract.ApplicationTabSelection
 import io.github.stream29.kodex.app.application.contract.ApplicationViewModel
 import io.github.stream29.kodex.app.session.contract.AgentTabViewModel
 import io.github.stream29.kodex.app.sessiontabbar.contract.*
@@ -38,9 +37,10 @@ public actual fun <T : Any> applicationHistoryWidgetStateFor(
 /** Retains renderer keys by exact child; an observed departure retires its key before readmission. */
 @Composable
 public actual fun collectApplicationTabBar(navigation: ApplicationNavigationState): ApplicationTabBarProjection {
-    val selectedIndex = (navigation.selection as? ApplicationTabSelection.SelectedTab)?.index
-    val tabs = collectSessionTabRenderStates(navigation.tabs, selectedIndex)
-    val identities = remember { SessionTabKeys<AgentTabViewModel>() }.identify(navigation.tabs)
+    val builtInTabs = navigation.builtInTabs
+    val selectedIndex = builtInTabs.indexOfFirst { it === navigation.selectedTab }.takeIf { it >= 0 }
+    val tabs = collectSessionTabRenderStates(builtInTabs, selectedIndex)
+    val identities = remember { SessionTabKeys<AgentTabViewModel>() }.identify(builtInTabs)
     val presentations = tabs.mapIndexed { index, tab ->
         SessionTabPresentation(identities[index].second, tab.sessionName, tab.running)
     }
@@ -86,7 +86,7 @@ public actual fun ApplicationTabBarContent(
     val report by rememberUpdatedState(onOperationFailure)
     val openMenu by rememberUpdatedState(onOpenTabMenu)
     fun targetFor(identity: SessionTabIdentity): AgentTabViewModel? =
-        currentProjection.targetFor(identity)?.takeIf { target -> currentNavigation.tabs.any { it === target } }
+        currentProjection.targetFor(identity)?.takeIf { target -> currentNavigation.builtInTabs.any { it === target } }
     fun command(block: suspend () -> Unit) {
         scope.launch {
             try { block() }

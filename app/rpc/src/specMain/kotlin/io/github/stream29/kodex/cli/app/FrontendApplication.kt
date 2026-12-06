@@ -10,6 +10,7 @@ import io.github.stream29.kodex.app.settings.contract.OpenAiLoginViewModelFactor
 import io.github.stream29.kodex.app.settings.contract.SettingsViewModelFactory
 import io.github.stream29.kodex.cli.settings.NewLineKey
 import io.github.stream29.kodex.rpc.client.http.BusinessHttpClient
+import io.github.stream29.kodex.rpc.contract.http.AcpBusiness
 import io.github.stream29.kodex.rpc.local.FrontendRpcConnection
 import io.github.stream29.kodex.rpc.models.FrontendErrorAdmission
 import kotlinx.coroutines.CoroutineScope
@@ -66,4 +67,6 @@ public class FrontendApplicationBinding(
     public val sidebarSettings: SidebarSettingsViewModel,
     public val recentEnvironment: String,
     public val reportFrontendError: suspend (String?) -> FrontendErrorAdmission,
+    /** Optional on legacy and injected hosts; HTTP hosts use the same client as other domains. */
+    public val acp: AcpBusiness? = null,
 )

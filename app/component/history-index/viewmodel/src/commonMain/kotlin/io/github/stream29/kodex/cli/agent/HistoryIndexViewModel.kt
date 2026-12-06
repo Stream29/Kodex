@@ -255,6 +255,7 @@ internal class HistoryIndexViewModelImpl(
 }
 
 private fun IndexedAgentCommit.toHistoryIndexEntryOrNull(): HistoryIndexEntry? {
+    // ACP stops belong to conversation work groups, not to the history index.
     val event = commit as? IndexCommit ?: return null
     val kind = event.toHistoryIndexEntryKind()
     val summary = event.toHistoryIndexSummary()

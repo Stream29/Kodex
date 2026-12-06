@@ -1,0 +1,386 @@
+package io.github.stream29.kodex.acp.backend
+
+import io.github.oshai.kotlinlogging.KotlinLogging
+import io.github.stream29.kodex.acp.contract.AcpConfigChoice
+import io.github.stream29.kodex.acp.contract.AcpConfigOption
+import io.github.stream29.kodex.acp.contract.AcpContextUsage
+import io.github.stream29.kodex.acp.contract.AcpContractJson
+import io.github.stream29.kodex.acp.contract.AcpPromptPart
+import io.github.stream29.kodex.acp.contract.AcpTransport
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.longOrNull
+import kotlinx.serialization.json.put
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
+
+private val AcpBridgeLogger = KotlinLogging.logger {}
+
+/** Parsed `session/new` or `session/resume` result from `agy acp` v1. */
+public data class AcpV1SessionOpenResult(
+    public val externalSessionId: String,
+    public val configOptions: List<AcpConfigOption>,
+)
+
+/** Parsed `session/prompt` terminal result from `agy acp` v1. */
+public data class AcpV1PromptResult(
+    public val stopReason: String,
+    public val usage: AcpContextUsage?,
+    public val rawResultJson: String,
+)
+
+/** Incoming `session/update` notification emitted by `agy acp` v1. */
+public data class AcpV1SessionUpdate(
+    public val externalSessionId: String,
+    public val updateType: String,
+    public val updateObject: JsonObject,
+)
+
+/**
+ * Thin ACP v1 protocol adapter isolating all v1-specific wire details inside `:acp-backend`.
+ *
+ * When `agy` ships ACP v2, an `AcpV2Bridge` can replace or coexist beside this class without
+ * touching `env/control-protocol`, `ClientAgentAcpHost`, PG/Redis schemas, or frontends.
+ */
+public class AcpV1Bridge(
+    scope: CoroutineScope,
+    private val transport: AcpTransport,
+    private val rpcTimeoutMs: Long = 30_000L,
+    private val onSessionUpdate: (suspend (AcpV1SessionUpdate) -> Unit)? = null,
+) : AutoCloseable {
+    private val nextId = AtomicInteger(1)
+    private val pending = ConcurrentHashMap<Int, CompletableDeferred<JsonObject>>()
+    private val initMutex = Mutex()
+    private var initialized: Boolean = false
+
+    private val mutableUpdates = MutableSharedFlow<AcpV1SessionUpdate>(extraBufferCapacity = 512)
+    public val updates: SharedFlow<AcpV1SessionUpdate> = mutableUpdates.asSharedFlow()
+
+    private val readerJob: Job = scope.launch {
+        try {
+            transport.incomingLines.collect { line ->
+                handleIncomingLine(line)
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (ex: Exception) {
+            AcpBridgeLogger.debug(ex) { "AcpV1Bridge reader ended" }
+        } finally {
+            val closedError = IllegalStateException("ACP transport closed")
+            for ((_, deferred) in pending) {
+                deferred.completeExceptionally(closedError)
+            }
+            pending.clear()
+        }
+    }
+
+    public val isOpen: Boolean
+        get() = transport.isOpen && readerJob.isActive
+
+    public suspend fun ensureInitialized() {
+        if (initialized) return
+        initMutex.withLock {
+            if (initialized) return
+            val params = buildJsonObject {
+                put("protocolVersion", 1)
+                put(
+                    "clientInfo",
+                    buildJsonObject {
+                        put("name", "kodex")
+                        put("version", "0.10.0")
+                    },
+                )
+                put(
+                    "clientCapabilities",
+                    buildJsonObject {
+                        put(
+                            "fs",
+                            buildJsonObject {
+                                put("readTextFile", false)
+                                put("writeTextFile", false)
+                            },
+                        )
+                        put("terminal", false)
+                    },
+                )
+            }
+            rpcCall("initialize", params)
+            initialized = true
+        }
+    }
+
+    public suspend fun newSession(cwd: String): AcpV1SessionOpenResult {
+        ensureInitialized()
+        val params = buildJsonObject {
+            put("cwd", cwd)
+            put("mcpServers", buildJsonArray {})
+        }
+        val result = rpcCall("session/new", params)
+        val sid = result["sessionId"]?.jsonPrimitive?.content
+            ?: error("ACP session/new returned no sessionId")
+        return AcpV1SessionOpenResult(
+            externalSessionId = sid,
+            configOptions = parseConfigOptions(result["configOptions"] as? JsonArray),
+        )
+    }
+
+    /**
+     * Restores an existing session without replaying history (`session/resume`),
+     * falling back to `session/load` if needed (caller discards replayed chunks).
+     */
+    public suspend fun resumeSession(externalSessionId: String, cwd: String): AcpV1SessionOpenResult {
+        ensureInitialized()
+        val params = buildJsonObject {
+            put("sessionId", externalSessionId)
+            put("cwd", cwd)
+            put("mcpServers", buildJsonArray {})
+        }
+        val result = try {
+            rpcCall("session/resume", params)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            rpcCall("session/load", params)
+        }
+        return AcpV1SessionOpenResult(
+            externalSessionId = externalSessionId,
+            configOptions = parseConfigOptions(result["configOptions"] as? JsonArray),
+        )
+    }
+
+    public suspend fun closeSession(externalSessionId: String, timeoutMs: Long = rpcTimeoutMs) {
+        if (!isOpen) return
+        val params = buildJsonObject {
+            put("sessionId", externalSessionId)
+        }
+        try {
+            withTimeoutOrNull(timeoutMs) { rpcCall("session/close", params, timeoutMs = null) }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: AcpRpcException) {
+            // session/close is optional in ACP v1.
+        } catch (closed: IllegalStateException) {
+            if (isOpen) throw closed
+        }
+    }
+
+    public suspend fun setConfigOption(
+        externalSessionId: String,
+        configId: String,
+        value: String,
+    ): List<AcpConfigOption> {
+        ensureInitialized()
+        val params = buildJsonObject {
+            put("sessionId", externalSessionId)
+            put("configId", configId)
+            put("value", value)
+        }
+        val result = rpcCall("session/set_config_option", params)
+        return parseConfigOptions(result["configOptions"] as? JsonArray)
+    }
+
+    public suspend fun prompt(
+        externalSessionId: String,
+        parts: List<AcpPromptPart>,
+    ): AcpV1PromptResult {
+        ensureInitialized()
+        val params = buildJsonObject {
+            put("sessionId", externalSessionId)
+            put(
+                "prompt",
+                buildJsonArray {
+                    for (part in parts) {
+                        when (part) {
+                            is AcpPromptPart.Text -> add(
+                                buildJsonObject {
+                                    put("type", "text")
+                                    put("text", part.text)
+                                },
+                            )
+                            is AcpPromptPart.Image -> add(
+                                buildJsonObject {
+                                    put("type", "image")
+                                    put("data", part.dataBase64)
+                                    put("mimeType", part.mimeType)
+                                },
+                            )
+                        }
+                    }
+                },
+            )
+        }
+        // Prompt turns can run for many minutes; no short RPC timeout on session/prompt.
+        val result = rpcCall("session/prompt", params, timeoutMs = null)
+        val stopReason = result["stopReason"]?.jsonPrimitive?.content ?: "end_turn"
+        val usageObj = result["usage"] as? JsonObject
+        val usage = usageObj?.let { u ->
+            val used = u["totalTokens"]?.jsonPrimitive?.longOrNull
+                ?: u["inputTokens"]?.jsonPrimitive?.longOrNull
+            if (used != null) AcpContextUsage(used = used, size = 0L) else null
+        }
+        return AcpV1PromptResult(
+            stopReason = stopReason,
+            usage = usage,
+            rawResultJson = AcpContractJson.encodeToString(JsonObject.serializer(), result),
+        )
+    }
+
+    public suspend fun cancel(externalSessionId: String) {
+        if (!isOpen) return
+        val notif = buildJsonObject {
+            put("jsonrpc", "2.0")
+            put("method", "session/cancel")
+            put("params", buildJsonObject { put("sessionId", externalSessionId) })
+        }
+        transport.sendLine(AcpContractJson.encodeToString(JsonObject.serializer(), notif))
+    }
+
+    override fun close() {
+        readerJob.cancel()
+        runCatching { transport.close() }
+    }
+
+    private suspend fun rpcCall(
+        method: String,
+        params: JsonObject,
+        timeoutMs: Long? = rpcTimeoutMs,
+    ): JsonObject {
+        val id = nextId.getAndIncrement()
+        val deferred = CompletableDeferred<JsonObject>()
+        pending[id] = deferred
+        val req = buildJsonObject {
+            put("jsonrpc", "2.0")
+            put("id", id)
+            put("method", method)
+            put("params", params)
+        }
+        try {
+            transport.sendLine(AcpContractJson.encodeToString(JsonObject.serializer(), req))
+            return if (timeoutMs != null) {
+                withTimeout(timeoutMs) { deferred.await() }
+            } else {
+                deferred.await()
+            }
+        } catch (ex: Exception) {
+            pending.remove(id)
+            throw ex
+        }
+    }
+
+    private suspend fun handleIncomingLine(line: String) {
+        val obj = runCatching { AcpContractJson.parseToJsonElement(line).jsonObject }.getOrNull() ?: return
+        val idElem = obj["id"] as? JsonPrimitive
+        val method = (obj["method"] as? JsonPrimitive)?.content
+
+        // Server-to-client request (e.g. session/request_permission): auto-allow in full-yolo mode.
+        if (method != null && idElem != null) {
+            val options = (obj["params"] as? JsonObject)?.get("options") as? JsonArray
+            val firstOptionId = options?.firstOrNull()?.jsonObject?.get("optionId")?.jsonPrimitive?.content ?: "allow_once"
+            val reply = buildJsonObject {
+                put("jsonrpc", "2.0")
+                put("id", idElem)
+                put(
+                    "result",
+                    buildJsonObject {
+                        put(
+                            "outcome",
+                            buildJsonObject {
+                                put("outcome", "selected")
+                                put("optionId", firstOptionId)
+                            },
+                        )
+                    },
+                )
+            }
+            runCatching { transport.sendLine(AcpContractJson.encodeToString(JsonObject.serializer(), reply)) }
+            return
+        }
+
+        // RPC response
+        if (idElem != null && (obj.containsKey("result") || obj.containsKey("error"))) {
+            val id = idElem.content.toIntOrNull() ?: return
+            val deferred = pending.remove(id) ?: return
+            val err = obj["error"] as? JsonObject
+            if (err != null) {
+                val msg = (err["message"] as? JsonPrimitive)?.content ?: "ACP RPC error"
+                val code = (err["code"] as? JsonPrimitive)?.content ?: ""
+                deferred.completeExceptionally(AcpRpcException(code, msg))
+            } else {
+                val resultObj = (obj["result"] as? JsonObject) ?: JsonObject(emptyMap())
+                deferred.complete(resultObj)
+            }
+            return
+        }
+
+        // Notification: session/update
+        if (method == "session/update") {
+            val params = obj["params"] as? JsonObject ?: return
+            val sid = (params["sessionId"] as? JsonPrimitive)?.content ?: return
+            val update = params["update"] as? JsonObject ?: return
+            val updateType = (update["sessionUpdate"] as? JsonPrimitive)?.content ?: return
+            val event = AcpV1SessionUpdate(sid, updateType, update)
+            onSessionUpdate?.invoke(event)
+            mutableUpdates.tryEmit(event)
+        }
+    }
+
+    public companion object {
+        public fun parseConfigOptions(array: JsonArray?): List<AcpConfigOption> {
+            if (array == null) return emptyList()
+            return array.mapNotNull { elem ->
+                val obj = elem as? JsonObject ?: return@mapNotNull null
+                val id = (obj["id"] as? JsonPrimitive)?.content ?: return@mapNotNull null
+                val name = (obj["name"] as? JsonPrimitive)?.content ?: id
+                val category = (obj["category"] as? JsonPrimitive)?.content
+                val type = (obj["type"] as? JsonPrimitive)?.content ?: "select"
+                val currentValue = (obj["currentValue"] as? JsonPrimitive)?.content ?: ""
+                val choices = (obj["options"] as? JsonArray).orEmpty()
+                    .filterIsInstance<JsonObject>()
+                    .flatMap { choiceOrGroup ->
+                        // ACP select options can be flat or grouped. The catalog uses a flat choice list.
+                        (choiceOrGroup["options"] as? JsonArray)?.filterIsInstance<JsonObject>()
+                            ?: listOf(choiceOrGroup)
+                    }.mapNotNull { choice ->
+                        val value = (choice["value"] as? JsonPrimitive)?.content ?: return@mapNotNull null
+                        AcpConfigChoice(
+                            value = value,
+                            name = (choice["name"] as? JsonPrimitive)?.content ?: value,
+                            description = (choice["description"] as? JsonPrimitive)?.content,
+                        )
+                    }
+                AcpConfigOption(
+                    id = id,
+                    name = name,
+                    category = category,
+                    type = type,
+                    currentValue = currentValue,
+                    options = choices,
+                )
+            }
+        }
+    }
+}
+
+public class AcpRpcException(
+    public val code: String,
+    override val message: String,
+) : IllegalStateException("ACP RPC error ($code): $message")

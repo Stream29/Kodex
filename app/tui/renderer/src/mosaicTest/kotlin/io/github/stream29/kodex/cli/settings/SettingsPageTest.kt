@@ -39,6 +39,7 @@ val settingsPageTest by testSuite {
                 "Hooks",
                 "Current session",
                 "New session",
+                "ACP",
             ),
             SettingsPage.entries.map { page -> page.settingsLabel() },
         )

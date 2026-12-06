@@ -1,12 +1,14 @@
 package io.github.stream29.kodex.cli.agent
 
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAcpSessionStoppedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.app.agent.contract.ComposerOwnerId
 import io.github.stream29.kodex.app.agent.contract.ComposerState
 import io.github.stream29.kodex.openai.ContentItem
 import kotlin.test.assertEquals
 import kotlin.test.assertNull
+import kotlin.time.Instant
 
 val composerPresentationTest by testSuite {
     test("submit uses the acknowledged revision before its renderer echo") {
@@ -26,6 +28,13 @@ val composerPresentationTest by testSuite {
         assertEquals(listOf("Pending steer (1)", "  ↳ 你好 世界"), pendingSteerPreviewContent(pending, 4))
         assertEquals(emptyList(), pendingSteerPreviewContent(pending, 0))
         assertEquals(listOf("Pending steer (1)"), pendingSteerPreviewContent(pending, 1))
+    }
+    test("ACP stop preview identifies the session and keeps the reason on one line") {
+        val stop = StableAcpSessionStoppedEvent(7, "turn", "Turn failed\nConnection lost", timestamp = Instant.DISTANT_PAST)
+        assertEquals(
+            listOf("Pending steer (1)", "  ↳ ACP session #7 stopped: Turn failed Connection lost"),
+            pendingSteerPreviewContent(listOf(stop), 2),
+        )
     }
     test("preview reports omitted entries only when there is room") {
         val pending = (0..4).map { StableUserMessage(listOf(ContentItem.InputText("message $it"))) }

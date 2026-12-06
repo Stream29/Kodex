@@ -6,6 +6,7 @@ import io.github.stream29.kodex.agentstate.contract.KodexAgentStateValue
 import io.github.stream29.kodex.agentstate.contract.RequestFinish
 import io.github.stream29.kodex.agentstate.contract.clearPending
 import io.github.stream29.kodex.agentstate.contract.forcedCompact
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAcpSessionStoppedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAgentMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAskUserEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
@@ -96,6 +97,7 @@ import kotlin.test.assertIs
 import kotlin.test.assertNotEquals
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.Instant
 
 val kodexAgentStateImplTest by testSuite {
     testFixture {
@@ -1076,6 +1078,31 @@ val kodexAgentStateImplTest by testSuite {
 
             assertEquals(steerTurn, storage.getSettingsAt(4).turnId)
             assertTrue(storage.getSettingsExact(4) == null)
+        }
+
+        test("an ACP stop steer opens one new turn and restores user state on reload") {
+            val storage = storage()
+            val agent = KodexAgentState(client = mockOpenAiClient(), storage = storage)
+            agent.appendUserMessage(userMessage("Start.").content)
+            agent.modify { it.commit(assistantEvent("Final.")) }
+            val oldTurn = storage.getSettingsAt(agent.latestIndex.value).turnId
+            val stop = StableAcpSessionStoppedEvent(
+                acpSessionId = 7, turnId = "acp-turn", stopReason = "end_turn", timestamp = Instant.DISTANT_PAST,
+            )
+            val secondStop = stop.copy(turnId = "another-acp-turn")
+
+            agent.steer(listOf(stop, secondStop))
+            assertEquals(listOf(stop, secondStop), agent.consumeSteer())
+            val latest = agent.latestIndex.value
+            assertEquals(stop, storage.getWorkEventExact(latest - 1))
+            assertEquals(secondStop, storage.getWorkEventExact(latest))
+            val newTurn = storage.getSettingsAt(latest - 1).turnId
+            assertNotEquals(oldTurn, newTurn)
+            assertEquals(newTurn, storage.getSettingsAt(latest).turnId)
+            assertEquals(KodexAgentStateValue.UserMessage, agent.state.value)
+
+            val reloaded = KodexAgentState(client = mockOpenAiClient(), storage = storage)
+            assertEquals(KodexAgentStateValue.UserMessage, reloaded.state.value)
         }
 
         test("active request publishes streaming item state before completion") {

@@ -14,20 +14,23 @@ import kotlin.test.assertEquals
 import kotlin.test.assertTrue
 
 val toolWindowBarTest by testSuite {
-    test("uses full labels at forty columns and keeps all targets reachable down to three columns") {
+    test("keeps both left tools and adapts labels to narrow terminals") {
         assertEquals(
-            listOf("[Sessions]", "[History]", "[Terminal]"),
-            toolWindowBarButtons(40, null, null).map { it.label },
+            listOf("[Sessions]", "[ACP Sessions]", "[History]", "[Terminal]"),
+            toolWindowBarButtons(43, null, null).map { it.label },
         )
         assertEquals(
-            listOf("[Sess]", "[Idx]", "[Term]"),
+            listOf("[Sess]", "[ACP]", "[Idx]", "[Term]"),
             toolWindowBarButtons(39, null, null).map { it.label },
         )
         for (columns in 0..50) {
             val buttons = toolWindowBarButtons(columns, ToolWindowId.Sessions, ToolWindowId.TerminalSessions)
             assertTrue(buttons.sumOf { it.label.length } <= columns, "columns=$columns, buttons=$buttons")
-            if (columns >= 3) assertEquals(ToolWindowId.entries.toList(), buttons.map { it.id })
+            if (columns >= 4) assertEquals(ToolWindowId.entries.toSet(), buttons.map { it.id }.toSet())
         }
+        assertEquals(
+            ToolWindowId.AcpSessions, toolWindowBarButtons(1, ToolWindowId.AcpSessions, null).single().id,
+        )
         assertEquals(
             listOf(ToolWindowId.Sessions, ToolWindowId.TerminalSessions),
             toolWindowBarButtons(2, ToolWindowId.Sessions, ToolWindowId.TerminalSessions).map { it.id },
@@ -55,13 +58,16 @@ val toolWindowBarTest by testSuite {
             sendMouseEvent(MouseEvent(1, 0, MouseEvent.Type.Press, MouseEvent.Button.Left))
             sendMouseEvent(MouseEvent(1, 0, MouseEvent.Type.Release))
             awaitSnapshot()
+            sendMouseEvent(MouseEvent(7, 0, MouseEvent.Type.Press, MouseEvent.Button.Left))
+            sendMouseEvent(MouseEvent(7, 0, MouseEvent.Type.Release))
+            awaitSnapshot()
             sendMouseEvent(MouseEvent(38, 0, MouseEvent.Type.Press, MouseEvent.Button.Left))
             sendMouseEvent(MouseEvent(38, 0, MouseEvent.Type.Release))
             awaitSnapshot()
             sendKeyEvent(KeyboardEvent(codepoint = 13))
             awaitSnapshot()
             assertEquals(
-                listOf(ToolWindowId.Sessions, ToolWindowId.TerminalSessions, ToolWindowId.TerminalSessions),
+                listOf(ToolWindowId.Sessions, ToolWindowId.AcpSessions, ToolWindowId.TerminalSessions, ToolWindowId.TerminalSessions),
                 toggles,
             )
         }

@@ -3,6 +3,7 @@
 package io.github.stream29.kodex.app.cloudbackend
 
 import io.github.stream29.kodex.agenteventbus.AgentEventBus
+import io.github.stream29.kodex.agentruntime.contract.AcpAwaitRegistrarContext
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRepository
 import io.github.stream29.kodex.agentschedule.postgres.PostgresScheduleRepository
 import io.github.stream29.kodex.agentsession.contract.KodexAgentDependencies
@@ -49,7 +50,6 @@ public suspend fun createPostgresBackendPersistence(
     environmentHub: EnvironmentConnectionHub? = null,
     environmentBridge: CloudEnvironmentRuntimeBridge? = null,
 ): BackendPersistence {
-    val persistenceScope = CoroutineScope(owner.coroutineContext.minusKey(Job) + SupervisorJob())
     val activeBridge = environmentBridge ?: CloudEnvironmentRuntimeBridge(
         dispatcher = dispatcher,
         initialHub = environmentHub,
@@ -57,6 +57,10 @@ public suspend fun createPostgresBackendPersistence(
     if (environmentHub != null && environmentBridge != null) {
         activeBridge.attachHub(environmentHub)
     }
+    val persistenceScope = CoroutineScope(
+        owner.coroutineContext.minusKey(Job) + SupervisorJob() +
+            AcpAwaitRegistrarContext(CloudAcpAwaitRegistrar { activeBridge.currentHub()?.acpSessions }),
+    )
     val effectiveDependencies = activeBridge.wrapDependencies(dependencies)
     lateinit var schedules: PostgresScheduleRepository
     val sessions = try {
@@ -238,6 +242,7 @@ internal class PostgresBackendPersistence(
     }
 
     override fun startAwaitDeadlineRunner(eventBus: AgentEventBus) {
+        environmentBridge.agentEventBus = eventBus
         awaitDeadlineRunnerJob = launchCloudAwaitDeadlineRunner(
             scope = persistenceScope,
             sessions = sessions,
@@ -291,6 +296,7 @@ internal class PostgresBackendPersistence(
                 runStep { awaitJob?.join() }
                 runStep { sessions.closeAndJoin() }
                 runStep { persistenceScope.cancelAndJoin() }
+                environmentBridge.agentEventBus = null
                 firstError?.let { throw it }
                 Unit
             }.also { drainResult = it }

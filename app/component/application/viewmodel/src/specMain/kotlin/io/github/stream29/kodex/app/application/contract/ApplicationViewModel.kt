@@ -1,6 +1,10 @@
 package io.github.stream29.kodex.app.application.contract
 
+import io.github.stream29.kodex.acp.contract.AcpSessionId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.app.acp.AcpCatalogViewModel
+import io.github.stream29.kodex.app.acp.AcpSessionTabViewModel
+import io.github.stream29.kodex.app.acp.NewAcpSessionViewModel
 import io.github.stream29.kodex.app.agent.contract.AgentSettingsViewModel
 import io.github.stream29.kodex.app.agent.contract.AgentViewModel
 import io.github.stream29.kodex.app.agent.contract.AgentLifecycleState
@@ -24,7 +28,7 @@ public class AgentPageActionTarget(
 /**
  * Application-level ViewModel contract.
  *
- * It owns ordered Agent tabs, selection, the current exclusive popup child,
+ * It owns ordered Agent and ACP tabs, selection, the current exclusive popup child,
  * Session management commands, and shutdown. It does not own settings,
  * models, authentication, or Agent execution state. Implementations receive
  * a typed frontend registry, draft/catalog/Settings/Login factories
@@ -54,6 +58,10 @@ public interface ApplicationViewModel : AutoCloseable {
     public val newSession: NewSessionViewModel
     /** Stable, lazy grouped catalog; independent of selected Agents and exclusive popups. */
     public val sessionCatalog: SessionGroupsViewModel? get() = null
+    /** Stable ACP catalog when the host supplies ACP access. */
+    public val acpCatalog: AcpCatalogViewModel? get() = null
+    /** Stable ACP creation draft, separate from both persisted tabs and [newSession]. */
+    public val newAcpSession: NewAcpSessionViewModel? get() = null
     /** The exclusive overlay; children are borrowed by its renderer. */
     public val popup: StateFlow<ApplicationPopupState>
 
@@ -68,6 +76,24 @@ public interface ApplicationViewModel : AutoCloseable {
 
     /** Opens or reuses an exact Agent, with no Session archive/unarchive side effect. */
     public suspend fun openAgent(agentId: AgentId): AgentTabViewModel
+
+    /** Opens or selects the ACP session by ID without attaching it. Returns null without ACP access. */
+    public suspend fun openAcpSession(sessionId: AcpSessionId): AcpSessionTabViewModel? = null
+
+    /** Selects the ACP draft without spawning a session. Does nothing without ACP access. */
+    public suspend fun openNewAcpSession(): Unit = Unit
+
+    /** Browses the selected ACP daemon without changing the built-in draft. */
+    public suspend fun openNewAcpWorkingDirectoryPopup(): ApplicationPopupState.WorkingDirectory? = null
+
+    /** Selects the exact open child, never a replacement with the same ID. */
+    public suspend fun selectAcpTab(target: AcpSessionTabViewModel): Boolean = false
+
+    /** Closes the currently open ACP tab for this ID. Does not stop or delete the session. */
+    public suspend fun closeAcpTab(sessionId: AcpSessionId): Boolean = false
+
+    /** Closes an exact captured tab for renderer callbacks that may outlive that tab. */
+    public suspend fun closeAcpTab(target: AcpSessionTabViewModel): Boolean = false
 
     /** Validates the exact creation row both before and after opening its child. */
     public suspend fun enterChild(

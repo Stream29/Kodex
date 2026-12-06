@@ -8,6 +8,7 @@ import io.github.stream29.kodex.backend.http.BusinessSseEvent
 import io.github.stream29.kodex.backend.http.BusinessSseKeepalive
 import io.github.stream29.kodex.backend.http.BusinessUtf8
 import io.github.stream29.kodex.rpc.contract.http.BusinessHttpRoute
+import io.github.stream29.kodex.rpc.contract.http.BusinessRecovery
 import io.github.stream29.kodex.rpc.models.ActiveTextMaxChunkBytes
 import io.ktor.http.ContentType
 import io.ktor.http.HttpStatusCode
@@ -64,9 +65,8 @@ internal suspend fun <P, B, R> RoutingCall.writeBusinessStream(
 
     var pendingFirst: BusinessFrame? = null
     try {
-        // Snapshot starts with the current value. Text has already validated its cursor in open()
-        // and may be idle without any bytes yet, so can commit with a keepalive instead.
-        if (event == BusinessSseEvent.Snapshot) {
+        // A long-lived snapshot starts with the current value. Text streams can be empty.
+        if (event == BusinessSseEvent.Snapshot && spec.recovery != BusinessRecovery.FiniteStream) {
             val firstValue = beforeFirst(spec, observation, lease) {
                 val result = updates.receiveCatching()
                 if (result.isClosed) {

@@ -259,7 +259,7 @@ val offscreenGraphicalRootTest by testSuite {
                 closed += target
                 val current = navigation.value
                 navigation.value = ApplicationNavigationState(
-                    current.tabs.filterNot { it === target }, ApplicationTabSelection.SelectedTab(0),
+                    current.tabs.filterNot { (it as? ApplicationTab.BuiltInAgent)?.tab === target }, ApplicationTabSelection.SelectedTab(0),
                 )
                 return true
             }

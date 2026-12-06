@@ -41,12 +41,23 @@ internal class SessionGroupFeed(private val reads: SessionGroupReads) {
         mutableState.update { it.copy(showArchivedDirectories = !it.showArchivedDirectories) }
 
     fun toggleEnvironment(environmentId: String, focus: SessionGroupFocus?) = mutableState.update { state ->
-        if (state.visibleGroups.orEmpty().none { it.environmentId == environmentId }) state
+        if (!state.hasEnvironment(environmentId)) state
         else state.copy(
             manualEnvironmentExpansion = state.manualEnvironmentExpansion +
                 (environmentId to !state.isEnvironmentExpanded(environmentId, focus)),
         )
     }
+
+    fun toggleEnvironmentArchived(environmentId: String) = mutableState.update { state ->
+        if (!state.hasEnvironment(environmentId)) state
+        else state.copy(
+            environmentArchiveVisibility = state.environmentArchiveVisibility +
+                (environmentId to !state.showsArchivedInEnvironment(environmentId)),
+        )
+    }
+
+    private fun SessionGroupsState.hasEnvironment(id: String) =
+        id in sessionEnvironmentIds || reads.environments.value.any { it.environmentId.value == id }
 
     fun toggleGroup(key: SessionGroupKey, focus: SessionGroupFocus?) = mutableState.update { state ->
         if (state.visibleGroups.orEmpty().none { it.key == key }) state
@@ -54,8 +65,9 @@ internal class SessionGroupFeed(private val reads: SessionGroupReads) {
     }
 
     fun toggleArchived(key: SessionGroupKey) = mutableState.update { state ->
-        if (state.visibleGroups.orEmpty().none { it.key == key && it.hasUnarchived }) state
-        else state.copy(showArchivedGroups = state.showArchivedGroups.toggled(key))
+        val group = state.visibleGroups.orEmpty().firstOrNull { it.key == key && it.hasUnarchived }
+            ?: return@update state
+        state.copy(directoryArchiveVisibility = state.directoryArchiveVisibility + (key to !state.includesArchived(group)))
     }
 
     fun toggleLimit(key: SessionGroupKey) = mutableState.update { state ->
@@ -72,7 +84,8 @@ internal class SessionGroupFeed(private val reads: SessionGroupReads) {
                     old.groups === new.groups &&
                         old.manualEnvironmentExpansion === new.manualEnvironmentExpansion &&
                         old.manualExpansion === new.manualExpansion &&
-                        old.showArchivedDirectories == new.showArchivedDirectories
+                        old.showArchivedDirectories == new.showArchivedDirectories &&
+                        old.environmentArchiveVisibility === new.environmentArchiveVisibility
                 }
                 combine(expansion, focus) { state, focused ->
                     state.visibleGroups.orEmpty()

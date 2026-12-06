@@ -5,6 +5,7 @@ import com.jakewharton.mosaic.LocalTerminalState
 import com.jakewharton.mosaic.layout.*
 import com.jakewharton.mosaic.modifier.Modifier
 import com.jakewharton.mosaic.ui.*
+import io.github.stream29.kodex.app.acp.AcpConfigViewModel
 import io.github.stream29.kodex.app.hooksettings.HookEditorDraft
 import io.github.stream29.kodex.app.hooksettings.HookSettingsDialog
 import io.github.stream29.kodex.app.mcpsettings.McpEditorDraft
@@ -50,8 +51,9 @@ internal fun BoxScope.SettingsPopup(
     )
     val authentication = rememberTuiDropdownState()
     val tokenRole = rememberTuiDropdownState()
-    val renderer = remember(this, session, defaults, preferences, title, authentication, tokenRole) {
-        MosaicSettingsRoot(this, session, defaults, preferences, title, authentication, tokenRole)
+    val acp = viewModel.acp
+    val renderer = remember(this, session, defaults, preferences, title, authentication, tokenRole, acp) {
+        MosaicSettingsRoot(this, session, defaults, preferences, title, authentication, tokenRole, acp)
     }
     SettingsContent(viewModel, renderer, onDismissRequest, onOpenLogin)
 }
@@ -96,6 +98,7 @@ private class MosaicSettingsRoot(
     private val title: SettingsDropdownGroup,
     private val authentication: TuiDropdownState,
     private val tokenRole: TuiDropdownState,
+    private val acp: AcpConfigViewModel?,
 ) : SettingsRootRenderer {
     private val authFields = MosaicSettingsRenderer(
         mapOf("ActiveOpenAiCredential" to authentication), inlineTriggerKeys = setOf("ActiveOpenAiCredential"),
@@ -128,6 +131,7 @@ private class MosaicSettingsRoot(
         onSelect: (SettingsPage) -> Unit, onDismiss: () -> Unit,
         banner: @Composable () -> Unit, content: @Composable () -> Unit,
     ) = with(box) {
+        val acpState = if (selectedPage == SettingsPage.Acp) acp?.state?.collectAsState()?.value else null
         val terminalSize = LocalTerminalState.current.size
         val width = (terminalSize.columns - 4).coerceIn(1, SettingsMaximumWidth)
         val height = (terminalSize.rows - 4).coerceAtLeast(1)
@@ -153,13 +157,17 @@ private class MosaicSettingsRoot(
                             )
                         }
                     }
-                    SettingsPageViewport(contentWidth, scroll, content)
+                    SettingsPageViewport(contentWidth, scroll) {
+                        if (acpState != null && acp != null) MosaicAcpSettings(acpState, acp, fields.defaults)
+                        else content()
+                    }
                 }
                 TuiDialogActionRow(Modifier.fillMaxWidth().background(SettingsActionBackground)) {
                     SettingsActionButton("Close", onClick = onDismiss)
                 }
             }
         }
+        if (acpState != null && acp != null) MosaicAcpClientDialog(acpState, acp)
     }
 
     @Composable

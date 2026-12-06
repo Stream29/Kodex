@@ -3,10 +3,12 @@ package io.github.stream29.kodex.agentstorage.postgres
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserAnswer
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAcpSessionStoppedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAskUserEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.encodePayloadJson
@@ -322,6 +324,41 @@ val postgresSchemaTest by testSuite {
 
             db.transaction { exec("DROP TABLE schedules") }
             assertFailsWith<IllegalStateException> { requireKodexPostgresSchema(db) }
+        }
+    }
+
+    test("fresh and existing schemas accept ACP stop commits while rejecting unknown types") {
+        withIsolatedPostgresDatabase { db ->
+            val stop = StableAcpSessionStoppedEvent(5, "turn-1", "end_turn", timestamp = Instant.fromEpochSeconds(1234))
+            val legacyTypes = (AgentCommitType.entries - stop.commitType).joinToString(", ") { "'${it.wireName}'" }
+            db.transaction {
+                rootAgent(1)
+                put(1, stop.commitType.wireName, 0, stop.encodePayloadJson())
+                AgentCommitsTable.deleteWhere { AgentCommitsTable.agentId eq 1 }
+                exec(
+                    """
+                    ALTER TABLE agent_commits
+                        DROP CONSTRAINT agent_commits_type_check,
+                        ADD CONSTRAINT agent_commits_type_check CHECK (type IN ($legacyTypes))
+                    """.trimIndent(),
+                )
+                put(1, "settings_snapshot", 0, settingsPayload("existing", "/workspace"))
+            }
+            assertEquals("23514", assertFailsWith<PostgresFailure> {
+                db.transaction { put(1, stop.commitType.wireName, 1, stop.encodePayloadJson()) }
+            }.sqlState)
+
+            ensureKodexPostgresSchema(db)
+            db.transaction { put(1, stop.commitType.wireName, 1, stop.encodePayloadJson()) }
+            ensureKodexPostgresSchema(db)
+            assertEquals(listOf("settings_snapshot", stop.commitType.wireName), db.transaction {
+                AgentCommitsTable.select(AgentCommitsTable.type)
+                    .orderBy(AgentCommitsTable.commitIndex to SortOrder.ASC)
+                    .map { it[AgentCommitsTable.type] }
+            })
+            assertEquals("23514", assertFailsWith<PostgresFailure> {
+                db.transaction { put(1, "unknown_commit", 2, "{}") }
+            }.sqlState)
         }
     }
 

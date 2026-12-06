@@ -70,6 +70,10 @@ public actual fun SettingsContent(
                     NewSessionDefaultsContent(viewModel.newSession, fields.defaults)
                     SessionTitleSettingsContent(viewModel.global.sessionTitleSettings, fields.title)
                 }
+                SettingsPage.Acp -> UiText(
+                    if (viewModel.acp == null) "ACP settings are unavailable in this host."
+                    else "This renderer does not display ACP settings yet.",
+                )
             }
         }
         when (selectedPage) {
@@ -104,7 +108,7 @@ public actual fun SettingsContent(
                 renderer.Menus(SettingsFieldGroup.Defaults)
                 renderer.Menus(SettingsFieldGroup.Title)
             }
-            SettingsPage.Mcp, SettingsPage.Hooks, SettingsPage.Environments -> Unit
+            SettingsPage.Mcp, SettingsPage.Hooks, SettingsPage.Environments, SettingsPage.Acp -> Unit
         }
         EnvironmentSettingsDialogHost(viewModel.global.environmentSettings, renderer.environments)
         McpSettingsDialogHost(viewModel.global.mcpSettings, renderer.mcp, viewModel.global.environmentSettings.environments)
@@ -123,4 +127,5 @@ public actual fun SettingsPage.settingsLabel(): String = when (this) {
     SettingsPage.Hooks -> "Hooks"
     SettingsPage.CurrentSession -> "Current session"
     SettingsPage.NewSession -> "New session"
+    SettingsPage.Acp -> "ACP"
 }

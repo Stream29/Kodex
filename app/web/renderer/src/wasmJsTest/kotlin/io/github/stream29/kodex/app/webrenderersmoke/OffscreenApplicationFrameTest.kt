@@ -85,7 +85,7 @@ val offscreenApplicationFrameTest by testSuite {
                 returned += anchor
             }
         }
-        app.navigation.value = ApplicationNavigationState(
+        app.navigation.value = builtInNavigation(
             listOf(parent, child), ApplicationTabSelection.SelectedTab(1), mapOf(child.agentId to parent.agentId),
         )
         var returnToParent: (() -> Unit)? = null
@@ -104,7 +104,8 @@ val offscreenApplicationFrameTest by testSuite {
             completion.value = true
             scene.settle { scene.hasText("Matched completion") }
             app.navigation.value = app.navigation.value.copy(
-                tabs = listOf(child), selection = ApplicationTabSelection.SelectedTab(0),
+                tabs = app.navigation.value.tabs.filterIsInstance<ApplicationTab.BuiltInAgent>().filter { it.tab === child },
+                selection = ApplicationTabSelection.SelectedTab(0),
             )
             scene.settle { disposals == 1 && scene.hasText("Return to parent") }
             assertFalse(scene.hasText("Matched completion"))
@@ -193,7 +194,7 @@ val offscreenApplicationFrameTest by testSuite {
             val captured = assertNotNull(actions)
             captured.browseWorkingDirectory(oldAgent)
             scene.settle { directory.size == 1 }
-            app.navigation.value = ApplicationNavigationState(listOf(replacement), ApplicationTabSelection.SelectedTab(0))
+            app.navigation.value = builtInNavigation(listOf(replacement), ApplicationTabSelection.SelectedTab(0))
             newerOutlet = true
             scene.settle { scene.hasText("New outlet") }
             captured.openSettings(oldSession)

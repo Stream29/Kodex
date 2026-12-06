@@ -56,7 +56,7 @@ internal suspend fun collectNotificationHooks(
 ) {
     // Subscribe directly so an UNDISPATCHED backend owner registers before publishing Ready.
     notifications.collect { notification ->
-        val selected = hooks().filter { notification.type in it.types }
+        val selected = hooks().filter { notification.hookType in it.types }
         if (selected.isNotEmpty()) {
             val json = Json.encodeToString<Notification>(notification)
             runSelectedHooks(selected, workingDirectory, json, execute, report)
@@ -158,12 +158,5 @@ internal suspend fun executeNotificationProcess(
         }
     }
 }
-
-private val Notification.type: NotificationHookType
-    get() = when (this) {
-        is Notification.Stop.AssistantMessage -> NotificationHookType.StopAssistantMessage
-        is Notification.AskUserCreated -> NotificationHookType.AskUserCreated
-        is Notification.Stop.UnhandledError -> NotificationHookType.StopUnhandledError
-    }
 
 private val HookLogger = KotlinLogging.logger {}

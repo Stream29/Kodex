@@ -14,6 +14,7 @@ kotlin {
             api(libs.mosaic.runtime)
         }
         named("mosaicMain").dependencies {
+            implementation(project(":app-component-acp-view"))
             implementation(project(":app-component-widgets"))
             implementation(project(":app-component-path-picker-view"))
             implementation(project(":app-component-settings-view"))

@@ -45,7 +45,7 @@ val offscreenApplicationTabsTest by testSuite {
             firstAgent.running.value = true
             scene.advance()
             assertFalse(scene.hasDescription("Running"))
-            app.navigation.value = ApplicationNavigationState(listOf(second, first), ApplicationTabSelection.SelectedTab(0))
+            app.navigation.value = builtInNavigation(listOf(second, first), ApplicationTabSelection.SelectedTab(0))
             scene.settle { probe.projection?.tabs?.firstOrNull()?.target === second }
             assertEquals(secondIdentity, assertNotNull(probe.projection).state.tabs.first().identity)
             assertNotNull(probe.firstSelect).invoke()
@@ -57,7 +57,7 @@ val offscreenApplicationTabsTest by testSuite {
             assertNotEquals(probe.menus[0], probe.menus[1])
             assertSame(first, probe.menus.first().target)
             assertSame(placement, probe.menus.first().placement)
-            app.navigation.value = ApplicationNavigationState(listOf(second, replacement), ApplicationTabSelection.NewSession)
+            app.navigation.value = builtInNavigation(listOf(second, replacement), ApplicationTabSelection.NewSession)
             scene.settle { probe.projection?.tabs?.lastOrNull()?.target === replacement }
             val current = assertNotNull(probe.projection)
             assertNull(current.targetFor(firstIdentity))
@@ -165,9 +165,13 @@ internal open class NavigationSession(
     private fun unused(): Nothing = error("Unexpected Session API in navigation wiring fixture")
 }
 
+internal fun builtInNavigation(
+    tabs: List<AgentTabViewModel>, selection: ApplicationTabSelection, parents: Map<AgentId, AgentId> = emptyMap(),
+) = ApplicationNavigationState(tabs.map { ApplicationTab.BuiltInAgent(it) }, selection, parents)
+
 /** Command/observation probe, not an alternate Application implementation or backend fixture. */
 internal open class NavigationApplication(tabs: List<AgentTabViewModel>) : ApplicationViewModel {
-    override val navigation = MutableStateFlow(ApplicationNavigationState(tabs, ApplicationTabSelection.NewSession))
+    override val navigation = MutableStateFlow(builtInNavigation(tabs, ApplicationTabSelection.NewSession))
     override val newSession: NewSessionViewModel get() = unused()
     override val popup: StateFlow<ApplicationPopupState> get() = unused()
     val selected = mutableListOf<AgentTabViewModel>()
@@ -178,7 +182,7 @@ internal open class NavigationApplication(tabs: List<AgentTabViewModel>) : Appli
         selected += target
         selectFailure?.let { throw it }
         val current = navigation.value
-        val index = current.tabs.indexOfFirst { it === target }
+        val index = current.tabs.indexOfFirst { (it as? ApplicationTab.BuiltInAgent)?.tab === target }
         if (index < 0) return false
         navigation.value = current.copy(selection = ApplicationTabSelection.SelectedTab(index))
         return true

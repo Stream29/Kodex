@@ -6,6 +6,7 @@ import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
+import io.github.stream29.kodex.app.acp.createAcpConfigViewModel
 import io.github.stream29.kodex.app.agent.contract.AgentViewModel
 import io.github.stream29.kodex.app.application.contract.*
 import io.github.stream29.kodex.app.pathpicker.contract.DirectoryPickerDependencies
@@ -23,10 +24,12 @@ import io.github.stream29.kodex.env.protocol.parseNormalizedBackendEndpoint
 import io.github.stream29.kodex.env.protocol.validateRemoteBackendUrl
 import io.github.stream29.kodex.rpc.client.RestoringRpcClient
 import io.github.stream29.kodex.rpc.client.http.BusinessHttpClient
+import io.github.stream29.kodex.rpc.client.http.httpAcpBusiness
 import io.github.stream29.kodex.rpc.client.http.httpAgentBusiness
 import io.github.stream29.kodex.rpc.client.http.httpAgentPreview
 import io.github.stream29.kodex.rpc.client.http.httpGlobalBusiness
 import io.github.stream29.kodex.rpc.client.http.httpOAuthAttemptBusiness
+import io.github.stream29.kodex.rpc.contract.http.AcpBusiness
 import io.github.stream29.kodex.rpc.contract.http.AgentBusiness
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusiness
 import io.github.stream29.kodex.rpc.local.BackendConnectionState
@@ -67,6 +70,7 @@ public actual fun httpFrontendServices(client: BusinessHttpClient): FrontendAppl
         val oauth = httpOAuthAttemptBusiness(client)
         val global = httpGlobalBusiness(client, oauth)
         val agent = httpAgentBusiness(client, httpAgentPreview(client))
+        val acp = httpAcpBusiness(client)
         val domains = context.openFrontendGlobalDomains(global) { target, scope ->
             startHttpOAuth(oauth, target, scope)
         }
@@ -93,6 +97,7 @@ public actual fun httpFrontendServices(client: BusinessHttpClient): FrontendAppl
                 directoryPicker = domains.directoryPicker,
                 editSettings = domains.editSettings,
                 editAccess = domains.editAccess,
+                acp = acp,
             ),
             login = domains.login,
             directoryPicker = domains.directoryPicker,
@@ -100,6 +105,7 @@ public actual fun httpFrontendServices(client: BusinessHttpClient): FrontendAppl
             sidebarSettings = domains.sidebarSettings,
             recentEnvironment = domains.recentEnvironment,
             reportFrontendError = global::reportFrontendError,
+            acp = acp,
         )
     }
 
@@ -126,6 +132,7 @@ private fun frontendSettingsFactory(
     directoryPicker: (path: String, environmentId: String) -> DirectoryPickerViewModel,
     editSettings: () -> GlobalSettingsViewModel,
     editAccess: () -> AccessSettingsViewModel,
+    acp: AcpBusiness? = null,
 ): (root: () -> ApplicationViewModel) -> SettingsViewModelFactory = { root ->
     SettingsViewModelFactory { arguments ->
         val source = if (arguments.agent != null) {
@@ -157,18 +164,20 @@ private fun frontendSettingsFactory(
             ),
             RpcNewSessionSettings(settings, frontendScope),
             editAccess(),
+            acp = acp?.let { createAcpConfigViewModel(frontendScope, it) },
         )
     }
 }
 
 private fun resolveAncestorEnvironmentId(root: ApplicationViewModel, agent: AgentViewModel?): String {
     val nav = root.navigation.value
-    val tab = nav.tabs.firstOrNull { it.agent.value === agent }
+    val tabs = nav.builtInTabs
+    val tab = tabs.firstOrNull { it.agent.value === agent }
     var ancestor = tab?.let { nav.parentAgentIds[it.agentId] }
     val visited = mutableSetOf<AgentId>()
     var found: String? = null
     while (ancestor != null && visited.add(ancestor) && found == null) {
-        found = nav.tabs.firstOrNull { it.agentId == ancestor }
+        found = tabs.firstOrNull { it.agentId == ancestor }
             ?.environmentId?.value?.trim()
             ?.takeIf(String::isNotEmpty)
         ancestor = nav.parentAgentIds[ancestor]
@@ -284,6 +293,7 @@ private suspend fun <R> assembleFrontendApplication(
             NewSessionViewModelArguments(cwd, binding.recentEnvironment, backendUrl),
             CoroutineScope(frontendScope.coroutineContext + CoroutineExceptionHandler { _, error -> reportUnhandledError(error) }),
             sessionGroups = binding.sessionGroups,
+            acpBusiness = binding.acp,
         )
         application = root
         frontendScope.launch(start = CoroutineStart.UNDISPATCHED) {

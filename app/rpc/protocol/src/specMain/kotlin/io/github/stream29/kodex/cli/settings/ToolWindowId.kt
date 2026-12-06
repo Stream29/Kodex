@@ -13,7 +13,9 @@ public enum class ToolWindowId(public val side: ToolWindowSide) {
     @SerialName("history_index")
     HistoryIndex(ToolWindowSide.Right),
     @SerialName("terminal_sessions")
-    TerminalSessions(ToolWindowSide.Right);
+    TerminalSessions(ToolWindowSide.Right),
+    @SerialName("acp_sessions")
+    AcpSessions(ToolWindowSide.Left);
 
     /** Clicking the active tool closes its own side; selecting another leaves that side open. */
     public fun toggle(current: ToolWindowId?): ToolWindowId? {

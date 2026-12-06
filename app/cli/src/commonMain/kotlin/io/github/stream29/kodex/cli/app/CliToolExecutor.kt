@@ -34,10 +34,12 @@ import io.github.stream29.kodex.openai.SearchCommands
 import io.github.stream29.kodex.openai.contextWindowTokenStatus
 import io.github.stream29.kodex.openai.effectiveContextWindow
 import io.github.stream29.kodex.openai.resolvedAutoCompactionTokenLimit
+import io.github.stream29.kodex.rpc.client.http.httpAcpBusiness
 import io.github.stream29.kodex.rpc.client.http.httpAgentBusiness
 import io.github.stream29.kodex.rpc.client.http.httpAgentPreview
 import io.github.stream29.kodex.rpc.client.http.httpGlobalBusiness
 import io.github.stream29.kodex.rpc.client.http.httpOAuthAttemptBusiness
+import io.github.stream29.kodex.rpc.contract.http.AcpBusiness
 import io.github.stream29.kodex.rpc.contract.http.AgentBusiness
 import io.github.stream29.kodex.rpc.contract.http.FrontendBusiness
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusiness
@@ -153,6 +155,7 @@ internal suspend fun dispatchCliWithToolRpc(
                     object : FrontendBusiness {
                         override val global: GlobalBusiness = httpGlobalBusiness(http, oauth)
                         override val agent: AgentBusiness = httpAgentBusiness(http, httpAgentPreview(http))
+                        override val acp: AcpBusiness = httpAcpBusiness(http)
                     },
                 )
             }
@@ -386,7 +389,8 @@ internal suspend fun executeCliToolCommand(
     env: (String) -> String? = ::environmentVariable,
     readStdin: () -> String = when (command) {
         is AgentSqlCommand -> { { readCliStdinTextStrict(AgentSqlInputBytes) } }
-        is SessionAgentOperation, is SettingsSetCommand -> { { readCliStdinTextStrict() } }
+        is SessionAgentOperation, is SettingsSetCommand, is AcpSpawnCommand, is AcpSubmitCommand ->
+            { { readCliStdinTextStrict() } }
         else -> ::readCliStdinText
     },
     writeStdout: (String) -> Unit = ::println,
@@ -395,6 +399,7 @@ internal suspend fun executeCliToolCommand(
     writeStderr: (String) -> Unit = { printCliMessage(it, true) },
 ): Int {
     when (command) {
+        is AcpToolCommand -> return executeAcpCommand(command, services, readStdin, writeStdout)
         is TerminalSpawnCommand -> {
             val result = services.global.spawnEnvironmentTerminal(
                 EnvironmentTerminalSpawnRequest(
@@ -579,6 +584,8 @@ internal suspend fun executeCliToolCommand(
                 ),
             )
         }
+        is McpAddCommand -> return executeMcpAdd(command, services.global, backendUrl, writeStdout, writeStderr)
+        is McpRemoveCommand -> return executeMcpRemove(command, services.global, writeStdout, writeStderr)
         is McpReconnectCommand -> {
             services.global.reconnectMcpServer(command.serverName)
             val state = services.global.getMcpServers().firstOrNull { it.serverName == command.serverName }
@@ -589,6 +596,8 @@ internal suspend fun executeCliToolCommand(
             val state = setMcpServerEnabled(services, command.serverName, enabled = command.enabled)
             writeStdout(CliToolJson.encodeToString(McpManagedServerState.serializer(), state))
         }
+        is McpLoginCommand -> return executeMcpLogin(command, services.global, writeStdout, writeStderr)
+        is McpLogoutCommand -> return executeMcpLogout(command, services.global, writeStdout, writeStderr)
         is McpServerToolCommand -> {
             val arguments = command.arguments.resolve(JsonObject.serializer(), readStdin)
             val rawResult = services.global.callMcpTool(command.tool.serverName, command.tool.toolName, arguments)
@@ -1109,7 +1118,7 @@ private suspend fun renameSessionTitle(
     conflict()
 }
 
-private fun CliPayloadInput<String>.readText(readStdin: () -> String): String =
+internal fun CliPayloadInput<String>.readText(readStdin: () -> String): String =
     (when (this) {
         is CliPayloadInput.Inline -> value
         CliPayloadInput.Stdin -> readStdin()

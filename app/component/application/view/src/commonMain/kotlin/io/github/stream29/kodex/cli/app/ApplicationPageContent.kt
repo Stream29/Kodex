@@ -2,6 +2,7 @@ package io.github.stream29.kodex.cli.app
 
 import androidx.compose.runtime.*
 import io.github.stream29.kodex.app.application.contract.ApplicationNavigationState
+import io.github.stream29.kodex.app.application.contract.ApplicationTabSelection
 import io.github.stream29.kodex.app.application.contract.ApplicationViewModel
 import io.github.stream29.kodex.app.session.contract.NewSessionViewModel
 import io.github.stream29.kodex.app.session.contract.AgentTabViewModel
@@ -18,9 +19,8 @@ public actual fun ApplicationPageContent(
 ) {
     val scope = rememberCoroutineScope()
     val report by rememberUpdatedState(onOperationFailure)
-    val selected = navigation.selectedTab
-    if (selected == null) {
-        key(ApplicationChildKey(viewModel.newSession)) {
+    when (navigation.selection) {
+        ApplicationTabSelection.NewSession -> key(ApplicationChildKey(viewModel.newSession)) {
             newSession(viewModel.newSession) { revision ->
                 scope.launch {
                     try { viewModel.submitNewSession(revision) }
@@ -29,7 +29,9 @@ public actual fun ApplicationPageContent(
                 }
             }
         }
-    } else {
-        key(ApplicationChildKey(selected)) { agentTab(selected) }
+        ApplicationTabSelection.NewAcpSession -> Unit
+        is ApplicationTabSelection.SelectedTab -> navigation.selectedTab?.let { selected ->
+            key(ApplicationChildKey(selected)) { agentTab(selected) }
+        }
     }
 }

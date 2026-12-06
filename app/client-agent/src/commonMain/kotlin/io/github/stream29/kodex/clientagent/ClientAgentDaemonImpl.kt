@@ -7,6 +7,7 @@ import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.env.protocol.ConnectionGeneration
 import io.github.stream29.kodex.env.protocol.EnvironmentCallOutcome
 import io.github.stream29.kodex.env.protocol.EnvironmentControlFrame
+import io.github.stream29.kodex.env.protocol.EnvironmentAcpClientProfilesHeader
 import io.github.stream29.kodex.env.protocol.EnvironmentControlJson
 import io.github.stream29.kodex.env.protocol.EnvironmentControlProtocolVersion
 import io.github.stream29.kodex.env.protocol.EnvironmentOperation
@@ -107,6 +108,7 @@ public actual class ClientAgentDaemon internal constructor(
     private var supervisorJob: Job? = null
     private var activeSessionJob: Job? = null
     private var stdioMcpHost: ClientAgentStdioMcpHost? = null
+    private var acpHost: ClientAgentAcpHost? = null
     private var shuttingDown: Boolean = false
     private var drainReason: String? = null
 
@@ -224,6 +226,8 @@ public actual class ClientAgentDaemon internal constructor(
             withContext(NonCancellable) {
                 runCatching { stdioMcpHost?.releaseConfigurationAndJoin() }
                 stdioMcpHost = null
+                runCatching { acpHost?.shutdownAndJoin() }
+                acpHost = null
                 if (shuttingDown) {
                     runCatching { executor.cleanupDisconnected() }
                     mutableState.value = ClientAgentSessionState.Closed
@@ -233,9 +237,11 @@ public actual class ClientAgentDaemon internal constructor(
     }
 
     private suspend fun runSingleSession() {
+        val defaultExecutor = executor as? DefaultClientAgentExecutor
         val socket = withTimeout(ConnectTimeoutMillis) {
             httpClient.webSocketSession(wsUrl) {
                 header(HttpHeaders.Authorization, "Bearer ${config.token}")
+                if (defaultExecutor != null) header(EnvironmentAcpClientProfilesHeader, "1")
             }
         }
         val sendMutex = Mutex()
@@ -250,10 +256,12 @@ public actual class ClientAgentDaemon internal constructor(
         var activeGeneration: ConnectionGeneration? = null
         val callsScope = CoroutineScope(currentCoroutineContext()).supervisorChildScope()
         var connectionCalls: ConnectionCallRegistry? = null
-        val defaultExecutor = executor as? DefaultClientAgentExecutor
         var mcpHost: ClientAgentStdioMcpHost? = null
+        var currentAcpHost: ClientAgentAcpHost? = null
 
         try {
+            val agyAvailable = config.capabilities.agyAcp ||
+                (defaultExecutor != null && isAgyExecutableAvailableOnPath(config.osPlatform))
             val hello = EnvironmentControlFrame.AgentHello(
                 protocolVersion = EnvironmentControlProtocolVersion,
                 expectedBackendInstanceId = config.expectedBackendInstanceId,
@@ -261,7 +269,10 @@ public actual class ClientAgentDaemon internal constructor(
                 displayName = config.displayName,
                 osPlatform = config.osPlatform,
                 hostname = config.hostname,
-                capabilities = config.capabilities.copy(mcpStdio = defaultExecutor != null),
+                capabilities = config.capabilities.copy(
+                    mcpStdio = defaultExecutor != null,
+                    agyAcp = agyAvailable,
+                ),
             )
             sendFrame(hello)
 
@@ -293,6 +304,21 @@ public actual class ClientAgentDaemon internal constructor(
                             // The WebSocket receive loop owns teardown.
                         } catch (_: Exception) {
                             socket.cancel(CancellationException("Could not send stdio MCP state"))
+                        }
+                    }
+                }
+            }
+            if (defaultExecutor != null || agyAvailable) {
+                currentAcpHost = (acpHost ?: ClientAgentAcpHost(daemonScope).also { acpHost = it }).also { host ->
+                    host.attachSession(welcome.connectionGeneration) { frame ->
+                        try {
+                            sendFrame(frame)
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (_: ClosedSendChannelException) {
+                            // The WebSocket receive loop owns teardown.
+                        } catch (_: Exception) {
+                            socket.cancel(CancellationException("Could not send ACP bridge frame"))
                         }
                     }
                 }
@@ -390,6 +416,9 @@ public actual class ClientAgentDaemon internal constructor(
                         throw HandshakeTerminalRejection(decoded.code, decoded.message)
                     }
                     is EnvironmentControlFrame.McpStdioConfigSync -> mcpHost?.apply(decoded)
+                    is EnvironmentControlFrame.AcpBridgeOpen -> currentAcpHost?.handleOpen(decoded)
+                    is EnvironmentControlFrame.AcpBridgeClose -> currentAcpHost?.handleClose(decoded)
+                    is EnvironmentControlFrame.AcpStreamChunk -> currentAcpHost?.handleChunk(decoded)
                     is EnvironmentControlFrame.AgentDraining -> {
                         if (decoded.generation == welcome.connectionGeneration) break
                     }
@@ -399,6 +428,7 @@ public actual class ClientAgentDaemon internal constructor(
                     is EnvironmentControlFrame.TerminalOutputPush,
                     is EnvironmentControlFrame.TerminalExitedPush,
                     is EnvironmentControlFrame.McpStdioStatePush,
+                    is EnvironmentControlFrame.AcpBridgeStatePush,
                     -> Unit
                 }
             }
@@ -429,6 +459,7 @@ public actual class ClientAgentDaemon internal constructor(
                 callsScope.cancelAndJoin()
                 if (activeGeneration != null) {
                     mcpHost?.detachSession(activeGeneration)
+                    currentAcpHost?.detachSession(activeGeneration)
                 }
                 connectionCalls?.clear()
                 runCatching { executor.cleanupDisconnected() }

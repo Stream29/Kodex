@@ -4,23 +4,30 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.openai.ResponseItem
 import io.github.stream29.kodex.openai.ResponseItemId
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventArguments
+import kotlinx.serialization.EncodeDefault
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlin.time.Instant
 
-/** `await_event` call and its execution-only deadline, anchored when the call first lands. */
+/** `await_event` call with execution-only deadline and ACP turn anchors. */
 @Serializable
 @SerialName("await_event")
 public data class PendingAwait(
     @SerialName("call_id")
-    override val callId: String,
+    public override val callId: String,
     @SerialName("item_id")
-    override val itemId: ResponseItemId? = null,
+    public override val itemId: ResponseItemId? = null,
     public val arguments: AwaitEventArguments,
     @SerialName("timeout_at")
     public val timeoutAt: Instant? = null,
     @SerialName("armed_for_agent_id")
     public val armedForAgentId: AgentId? = null,
+    /** ACP session IDs mapped to the turn IDs observed when the wait was armed. */
+    @OptIn(ExperimentalSerializationApi::class)
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    @SerialName("acp_targets")
+    public val acpTargets: Map<Int, String> = emptyMap(),
 ) : PendingToolCall {
     init {
         require((arguments.timeoutDelay != null) == (timeoutAt != null)) {
@@ -31,10 +38,10 @@ public data class PendingAwait(
         }
     }
 
-    override val toolName: String = "await_event"
-    override val toolNamespace: String? = null
+    public override val toolName: String = "await_event"
+    public override val toolNamespace: String? = null
 
-    override fun toResponseHistoryItems(): List<ResponseItem.HistoryItem> =
+    public override fun toResponseHistoryItems(): List<ResponseItem.HistoryItem> =
         listOf(
             pendingFunctionCall(
                 callId = callId,

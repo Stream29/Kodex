@@ -1,5 +1,16 @@
 package io.github.stream29.kodex.rpc.contract.http
 
+import io.github.stream29.kodex.acp.contract.AcpEnvironmentSummary
+import io.github.stream29.kodex.acp.contract.AcpClientConfig
+import io.github.stream29.kodex.acp.contract.AcpEventPage
+import io.github.stream29.kodex.acp.contract.AcpPromptPart
+import io.github.stream29.kodex.acp.contract.AcpProvider
+import io.github.stream29.kodex.acp.contract.AcpReadView
+import io.github.stream29.kodex.acp.contract.AcpSessionId
+import io.github.stream29.kodex.acp.contract.AcpSessionStreamEvent
+import io.github.stream29.kodex.acp.contract.AcpSessionSummary
+import io.github.stream29.kodex.acp.contract.AcpSourceConfig
+import io.github.stream29.kodex.acp.contract.AcpSubmitResult
 import io.github.stream29.kodex.agentcontext.contract.ContextPathEvaluation
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRecord
 import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
@@ -37,6 +48,8 @@ import kotlinx.serialization.json.JsonObject
 public interface FrontendBusiness {
     public val global: GlobalBusiness
     public val agent: AgentBusiness
+    public val acp: AcpBusiness
+        get() = error("ACP business is unavailable.")
 }
 
 /**
@@ -199,4 +212,82 @@ public interface AgentBusiness {
     public fun getRunningTurnFlow(agentId: AgentId): Flow<Boolean>
     /** Requests cancellation of the current turn; does not wait for the slot to clear. */
     public suspend fun cancelRunningTurn(agentId: AgentId)
+}
+
+/**
+ * Parallel ACP Session Remote Control business capabilities (`P01`..`P23`).
+ * Completely independent from built-in [AgentBusiness] and `agent_commits`.
+ */
+public interface AcpBusiness {
+    /** Current catalog revision followed by invalidations. Re-read the catalog on each revision. */
+    public fun streamCatalogNonce(): Flow<Long> =
+        throw UnsupportedOperationException("ACP catalog streaming is not supported by this implementation.")
+
+    /** Current accumulated text, then appended chunks until this key is finalized. */
+    public fun followText(textKey: String): Flow<String> =
+        throw UnsupportedOperationException("ACP text streaming is not supported by this implementation.")
+
+    public suspend fun listEnvironments(): List<AcpEnvironmentSummary>
+    public suspend fun listConfigs(): List<AcpSourceConfig>
+    public suspend fun upsertConfig(provider: AcpProvider, defaults: Map<String, String>): AcpSourceConfig
+    public suspend fun listClientConfigs(): List<AcpClientConfig> =
+        throw UnsupportedOperationException("ACP client profiles are not supported by this implementation.")
+    public suspend fun upsertClientConfig(
+        id: String? = null,
+        name: String,
+        environmentId: String,
+        command: String,
+        args: List<String> = emptyList(),
+        defaults: Map<String, String> = emptyMap(),
+    ): AcpClientConfig = throw UnsupportedOperationException("ACP client profiles are not supported by this implementation.")
+    public suspend fun deleteClientConfig(id: String): Boolean =
+        throw UnsupportedOperationException("ACP client profiles are not supported by this implementation.")
+    public suspend fun probeClientConfigOptions(id: String, cwd: String? = null): AcpClientConfig =
+        throw UnsupportedOperationException("ACP client profiles are not supported by this implementation.")
+    public suspend fun listSessions(
+        environmentName: String? = null,
+        includeArchived: Boolean = false,
+    ): List<AcpSessionSummary>
+    public suspend fun spawnSession(
+        environmentName: String? = null,
+        provider: AcpProvider = AcpProvider.Agy,
+        cwd: String,
+        configOverrides: Map<String, String> = emptyMap(),
+        initialParts: List<AcpPromptPart>? = null,
+    ): AcpSessionSummary
+    /** The profile supplies the environment. If [environmentName] is given, it must match. */
+    public suspend fun spawnSession(
+        environmentName: String? = null,
+        provider: AcpProvider = AcpProvider.Agy,
+        cwd: String,
+        configOverrides: Map<String, String> = emptyMap(),
+        initialParts: List<AcpPromptPart>? = null,
+        clientConfigId: String? = null,
+    ): AcpSessionSummary {
+        if (clientConfigId != null) throw UnsupportedOperationException("ACP client profiles are not supported by this implementation.")
+        return spawnSession(environmentName, provider, cwd, configOverrides, initialParts)
+    }
+    public suspend fun getSession(sessionId: AcpSessionId): AcpSessionSummary
+    public suspend fun readEvents(
+        sessionId: AcpSessionId,
+        afterSeq: Int? = null,
+        beforeSeq: Int? = null,
+        limit: Int = 100,
+        view: AcpReadView = AcpReadView.Full,
+    ): AcpEventPage
+    public fun streamSession(sessionId: AcpSessionId, afterSeq: Int? = null): Flow<AcpSessionStreamEvent>
+    public suspend fun submitPrompt(sessionId: AcpSessionId, parts: List<AcpPromptPart>): AcpSubmitResult
+    public suspend fun stopSession(sessionId: AcpSessionId)
+    /** Renews an ACP session's residency TTL and asynchronously prewarms attachment when online. */
+    public suspend fun keepSessionAlive(sessionId: AcpSessionId) {}
+    public suspend fun setSessionConfig(
+        sessionId: AcpSessionId,
+        configId: String,
+        value: String,
+    ): AcpSessionSummary
+    public suspend fun renameSession(sessionId: AcpSessionId, title: String): AcpSessionSummary
+    public suspend fun setArchived(sessionId: AcpSessionId, archived: Boolean): AcpSessionSummary
+    public suspend fun deleteSession(sessionId: AcpSessionId): Boolean
+    public suspend fun queryAcpSql(sql: String): AgentSqlQueryResult
+    public suspend fun getAcpSqlSchema(): AgentSqlSchemaResult
 }

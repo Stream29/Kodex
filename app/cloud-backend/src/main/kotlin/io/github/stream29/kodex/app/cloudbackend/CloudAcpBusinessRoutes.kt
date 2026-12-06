@@ -1,0 +1,109 @@
+package io.github.stream29.kodex.app.cloudbackend
+
+import io.github.stream29.kodex.acp.backend.AcpEnvironmentBridgeProvider
+import io.github.stream29.kodex.acp.backend.AcpSessionService
+import io.github.stream29.kodex.acp.backend.AcpSqlQueryService
+import io.github.stream29.kodex.acp.contract.AcpSessionId
+import io.github.stream29.kodex.acp.contract.AcpSessionStateValue
+import io.github.stream29.kodex.backend.http.BusinessErrorCode.*
+import io.github.stream29.kodex.rpc.contract.http.AcpBusinessRoutes as P
+import kotlinx.coroutines.CancellationException
+
+internal fun CloudBusinessRoutes.registerAcpDomains(
+    sessions: AcpSessionService,
+    environments: AcpEnvironmentBridgeProvider,
+    sql: AcpSqlQueryService?,
+) {
+    stream(P.streamCatalogNonce) { _, _ -> sessions.streamCatalogNonce() }
+    stream(P.followText) { p, _ -> sessions.followActiveText(p.textKey) }
+    unary(P.listEnvironments) { _, _ -> sessions.listEnvironments().filter { it.online } }
+    unary(P.listConfigs) { _, _ -> sessions.listConfigs() }
+    unary(P.upsertConfig) { _, input -> sessions.upsertConfig(input.provider, input.defaults) }
+    unary(P.listClientConfigs) { _, _ -> sessions.listClientConfigs() }
+    unary(P.upsertClientConfig) { _, input ->
+        try {
+            sessions.upsertClientConfig(input.id, input.name, input.environmentId, input.command, input.args, input.defaults)
+        } catch (_: IllegalArgumentException) {
+            rejectBusiness(INVALID_REQUEST)
+        }
+    }
+    unary(P.deleteClientConfig) { _, input -> sessions.deleteClientConfig(input.id) }
+    unary(P.probeClientConfigOptions) { _, input -> acpCommand { sessions.probeClientConfigOptions(input.id, input.cwd) } }
+    unary(P.listSessions) { _, input -> sessions.listSessions(input.environmentName, input.includeArchived) }
+    unary(P.spawnSession) { _, input ->
+        if (input.cwd.isBlank()) rejectBusiness(INVALID_ENVIRONMENT_OR_DIRECTORY)
+        val environmentName = input.environmentName
+        val targetId = when {
+            environmentName != null -> environments.resolveEnvironmentByName(environmentName)?.environmentId
+                ?: rejectBusiness(INVALID_ENVIRONMENT_OR_DIRECTORY)
+            input.clientConfigId != null -> null
+            identity.host != null -> identity.host.environmentId.value
+            else -> environments.listAcpEnvironments().singleOrNull { it.online && it.agyAcp }?.environmentId
+                ?: rejectBusiness(INVALID_ENVIRONMENT_OR_DIRECTORY)
+        }
+        try {
+            sessions.spawnSession(targetId, input.provider, input.cwd, input.configOverrides, input.initialParts, input.clientConfigId)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: IllegalArgumentException) {
+            rejectBusiness(INVALID_ENVIRONMENT_OR_DIRECTORY)
+        } catch (_: IllegalStateException) {
+            // An ACP request may already have reached the daemon.
+            throw BusinessRejected(UNAVAILABLE)
+        }
+    }
+    unary(P.getSession) { p, _ -> sessions.requireSummary(p.acpSessionId) }
+    unary(P.readEvents) { p, input ->
+        sessions.requireSummary(p.acpSessionId)
+        if (input.limit !in 1..1000) rejectBusiness(INVALID_REQUEST)
+        sessions.readEvents(p.acpSessionId, input.afterSeq, input.beforeSeq, input.limit, input.view)
+    }
+    stream(P.streamSession) { p, _ ->
+        sessions.requireSummary(p.acpSessionId)
+        sessions.streamSession(p.acpSessionId, p.afterSeq)
+    }
+    unary(P.submitPrompt) { p, input ->
+        if (input.parts.isEmpty()) rejectBusiness(INVALID_REQUEST)
+        acpCommand { sessions.submitPrompt(p.acpSessionId, input.parts) }
+    }
+    unary(P.stopSession) { p, _ -> acpCommand { sessions.stopSession(p.acpSessionId) } }
+    unary(P.keepSessionAlive) { p, _ -> acpCommand { sessions.keepSessionAlive(p.acpSessionId) } }
+    unary(P.setSessionConfig) { p, input ->
+        if (input.configId.isBlank()) rejectBusiness(INVALID_REQUEST)
+        acpCommand { sessions.setConfigOption(p.acpSessionId, input.configId, input.value) }
+        sessions.requireSummary(p.acpSessionId)
+    }
+    unary(P.renameSession) { p, input ->
+        if (input.title.isBlank()) rejectBusiness(INVALID_REQUEST)
+        acpCommand { sessions.renameSession(p.acpSessionId, input.title) }
+    }
+    unary(P.setArchived) { p, input -> acpCommand { sessions.setArchived(p.acpSessionId, input.archived) } }
+    unary(P.deleteSession) { p, _ ->
+        if (sessions.requireSummary(p.acpSessionId).state is AcpSessionStateValue.Running) rejectBusiness(TURN_BUSY)
+        try {
+            if (!sessions.deleteSession(p.acpSessionId)) rejectBusiness(SESSION_NOT_FOUND)
+            true
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: IllegalStateException) {
+            rejectBusiness(TURN_BUSY)
+        }
+    }
+    unary(P.queryAcpSql) { _, input -> runCloudAcpSql(sql, input.sql) }
+    unary(P.getAcpSqlSchema) { _, _ -> CloudAcpSqlSchema }
+}
+
+private suspend fun AcpSessionService.requireSummary(id: AcpSessionId) =
+    getSessionSummary(id) ?: rejectBusiness(SESSION_NOT_FOUND)
+
+private inline fun <T> acpCommand(block: () -> T): T = try {
+    block()
+} catch (cancelled: CancellationException) {
+    throw cancelled
+} catch (_: NoSuchElementException) {
+    rejectBusiness(SESSION_NOT_FOUND)
+} catch (_: IllegalArgumentException) {
+    rejectBusiness(INVALID_REQUEST)
+} catch (_: IllegalStateException) {
+    throw BusinessRejected(UNAVAILABLE)
+}

@@ -40,6 +40,7 @@ val offscreenRunningSpinnerTest by testSuite {
                 onContextMenu = { _, _ -> },
                 onToggleEnvironment = {},
                 onNewInEnvironment = {},
+                onToggleEnvironmentArchived = {},
             )
         }
         try {

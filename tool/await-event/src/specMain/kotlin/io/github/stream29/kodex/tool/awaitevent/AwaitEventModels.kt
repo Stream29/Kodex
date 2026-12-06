@@ -62,6 +62,16 @@ public sealed interface AwaitEventInput {
     ) : AwaitEventInput
 
     @Serializable
+    @SerialName("acp_session_stopped")
+    public data class AcpSessionStopped(
+        @SerialName("acp_session_id") public val acpSessionId: Int,
+    ) : AwaitEventInput {
+        init {
+            require(acpSessionId >= 1) { "await_event acp_session_id must be a positive Int." }
+        }
+    }
+
+    @Serializable
     @SerialName("timeout")
     public data class Timeout(
         @SerialName("duration_ms") public val durationMillis: Long,
@@ -93,6 +103,7 @@ public fun decodeAwaitEventArguments(input: String): AwaitEventArguments {
         require(tag?.isString == true) { "await_event event type must be a string." }
         val integerField = when (tag.content) {
             "terminal_exited" -> "session_id"
+            "acp_session_stopped" -> "acp_session_id"
             "timeout" -> "duration_ms"
             else -> continue
         }
@@ -100,9 +111,9 @@ public fun decodeAwaitEventArguments(input: String): AwaitEventArguments {
         require(value != null && !value.isString && value.content.all { it in '0'..'9' }) {
             "await_event $integerField must be a positive JSON integer."
         }
-        if (integerField == "session_id") {
+        if (integerField == "session_id" || integerField == "acp_session_id") {
             require(value.content.toIntOrNull()?.let { it > 0 } == true) {
-                "await_event session_id must be a positive Int."
+                "await_event $integerField must be a positive Int."
             }
         }
     }
@@ -113,7 +124,7 @@ public fun decodeAwaitEventArguments(input: String): AwaitEventArguments {
  * Output returned by `await_event` when the Agent is woken.
  *
  * All wake payloads (direct user message, answered `ask_user` interaction,
- * fired schedule, or watched terminal exit) are delivered as dedicated
+ * fired schedule, watched terminal exit, or ACP session stop) are delivered as dedicated
  * steerable commits via `steer` and consumed immediately after `await_event`
  * completes. A timeout sends no steer. The tool output only records the wake [timestamp].
  */

@@ -1,10 +1,13 @@
 package io.github.stream29.kodex.app.settings
 
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.app.acp.AcpConfigState
+import io.github.stream29.kodex.app.acp.AcpConfigViewModel
 import io.github.stream29.kodex.app.settings.contract.*
 import io.github.stream29.kodex.app.test.*
 import io.github.stream29.kodex.cli.rpc.*
 import io.github.stream29.kodex.cli.settings.*
+import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.openai.*
 import io.github.stream29.kodex.rpc.models.*
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSystem
@@ -17,6 +20,51 @@ import kotlin.test.*
 /** Backend observations/CAS/auth/reset are exercised in RpcSettingsTest and BackendAccountStateTest. */
 @OptIn(ExperimentalCoroutinesApi::class)
 val settingsViewModelTest by testSuite {
+    test("ACP is a separate page that borrows one stable editor until Settings closes") {
+        withRpcFrontend {
+            val global = RpcGlobalSettings.open(services.global, this, 120)
+            val editor = RpcGlobalEditor(global, services.global, this, root.toString())
+            val session = createSessionSettingsViewModel(
+                SessionSettingsDependencies(UnavailableSessionSettingsDataSource, models), this,
+            )
+            var closes = 0
+            var inventory: StateFlow<List<EnvironmentDescriptor>>? = null
+            val acp = object : AcpConfigViewModel {
+                override val state = MutableStateFlow(AcpConfigState(loading = false))
+                override fun observeEnvironments(environments: StateFlow<List<EnvironmentDescriptor>>) {
+                    inventory = environments
+                }
+                override fun refresh() = Unit
+                override fun add(defaultEnvironmentId: String) = Unit
+                override fun details(clientId: String) = Unit
+                override fun edit(token: Long) = Unit
+                override fun updateDraft(
+                    token: Long, name: String, environmentId: String, command: String, argsText: String,
+                    defaults: Map<String, String>,
+                ) = Unit
+                override fun save(token: Long) = Unit
+                override fun probeOptions(token: Long) = Unit
+                override fun requestDelete(token: Long) = Unit
+                override fun confirmDelete(token: Long) = Unit
+                override fun dismiss(token: Long) = Unit
+                override fun close() { closes++ }
+            }
+            val vm = createSettingsViewModel(SettingsPage.Acp, editor, session, RpcNewSessionSettings(global, this), acp = acp)
+            try {
+                assertEquals(SettingsPage.Acp, vm.selectedPage.value)
+                assertSame(acp, vm.acp)
+                assertSame(editor.environmentSettings.environments, inventory)
+                vm.selectPage(SettingsPage.NewSession)
+                vm.selectPage(SettingsPage.Acp)
+                assertSame(acp, vm.acp)
+                assertEquals(0, closes)
+                vm.close()
+                vm.close()
+                assertEquals(1, closes)
+            } finally { vm.close(); global.close() }
+        }
+    }
+
     test("initial OpenAI refresh is single and closed navigation cannot refresh or retarget children") {
         withRpcFrontend {
             val refreshes = MutableStateFlow(0)
@@ -36,6 +84,7 @@ val settingsViewModelTest by testSuite {
                 assertSame(editor, vm.global)
                 assertSame(session, vm.session)
                 assertSame(defaults, vm.newSession)
+                assertNull(vm.acp)
                 vm.close()
                 for (page in SettingsPage.entries) vm.selectPage(page)
                 vm.close()

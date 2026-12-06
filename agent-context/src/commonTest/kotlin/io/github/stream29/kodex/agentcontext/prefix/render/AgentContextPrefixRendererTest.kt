@@ -110,12 +110,27 @@ val agentContextPrefixRendererTest by testSuite {
                 "`kodex session (rename | archive | unarchive | delete) --agent <root_agent_id>`",
                 message = mode.toString(),
             )
-            assertFalse(instructions.contains("--session"), message = mode.toString())
+            assertFalse(
+                instructions.lineSequence().any { it.startsWith("- `kodex session ") && "--session" in it },
+                message = mode.toString(),
+            )
             assertContains(
                 instructions,
                 "If child creation is unavailable or rejected, report the blocker; do not fall back to `kodex session spawn`.",
                 message = mode.toString(),
             )
+        }
+    }
+
+    test("documents ACP client profiles, session IDs, and event-driven waits in both question modes") {
+        for (mode in listOf(RequestUserInputMode.AskUser, RequestUserInputMode.NoQuestion)) {
+            val instructions = renderToolCliInstructions(mode)
+            assertContains(instructions, "kodex acp (envs | list | spawn | status | read | submit | stop | config | rename | archive | delete | sql)")
+            assertContains(instructions, "kodex acp client list|add|probe|delete")
+            assertContains(instructions, "kodex acp spawn --client <id> --cwd PATH")
+            assertContains(instructions, "`--session ID`")
+            assertContains(instructions, "Instead of polling, call `await_event`")
+            assertContains(instructions, """{"events":[{"type":"acp_session_stopped","acp_session_id":123}]}""")
         }
     }
 

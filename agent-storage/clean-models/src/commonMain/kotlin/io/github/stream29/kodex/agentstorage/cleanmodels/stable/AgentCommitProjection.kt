@@ -1,5 +1,7 @@
 package io.github.stream29.kodex.agentstorage.cleanmodels.stable
 
+import io.github.stream29.kodex.openai.ContentItem
+import io.github.stream29.kodex.openai.MessageRole
 import io.github.stream29.kodex.openai.ResponseItem
 
 public actual fun AgentCommit.toResponseHistoryItems(): List<ResponseItem.HistoryItem> =
@@ -8,6 +10,15 @@ public actual fun AgentCommit.toResponseHistoryItems(): List<ResponseItem.Histor
         is StableAskUserEvent -> toResponseHistoryItems()
         is StableScheduleEvent -> toResponseHistoryItems()
         is StableTerminalExitedEvent -> toResponseHistoryItems()
+        is StableAcpSessionStoppedEvent -> listOf(
+            ResponseItem.Message(
+                role = MessageRole.User,
+                content = listOf(ContentItem.InputText(buildString {
+                    append("ACP session #$acpSessionId stopped turn $turnId: $stopReason")
+                    summary?.let { append("\n").append(it) }
+                })),
+            ),
+        )
         is StableSubagentCreatedEvent -> toResponseHistoryItems()
         is StableSubagentCompletedEvent -> toResponseHistoryItems()
         is StableAssistantMessage -> toResponseHistoryItems()

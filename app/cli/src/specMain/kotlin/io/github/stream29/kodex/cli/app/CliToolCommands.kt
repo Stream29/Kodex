@@ -24,10 +24,14 @@ import com.github.ajalt.clikt.parameters.options.multiple
 import com.github.ajalt.clikt.parameters.options.option
 import com.github.ajalt.clikt.parameters.options.required
 import com.github.ajalt.clikt.parameters.options.switch
+import com.github.ajalt.clikt.parameters.types.choice
 import com.github.ajalt.clikt.parameters.types.int
 import com.github.ajalt.clikt.parameters.types.long
 import com.github.ajalt.clikt.parameters.types.uint
 import com.github.ajalt.clikt.parameters.types.ulong
+import io.github.stream29.kodex.acp.contract.AcpProvider
+import io.github.stream29.kodex.acp.contract.AcpReadView
+import io.github.stream29.kodex.acp.contract.AcpSessionId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.mcp.contract.McpCatalogTool
 import io.github.stream29.kodex.openai.SearchCommands
@@ -164,6 +168,173 @@ public class TerminalKillCommand : KodexToolLeafCommand(
     public val ref: EnvironmentTerminalRef by terminalRefArgument()
 }
 
+private fun ParameterHolder.acpSessionOption() =
+    option("--session", metavar = "ID", help = "Positive ACP session ID returned by Kodex.")
+        .int().convert { if (it > 0) AcpSessionId(it) else fail("Session ID must be positive.") }
+
+private fun ParameterHolder.acpProviderOption() =
+    option("--provider", metavar = "PROVIDER", help = "ACP provider (currently agy).")
+        .convert { AcpProvider.fromWireNameOrNull(it) ?: fail("Unknown ACP provider; expected agy.") }
+
+private fun ParameterHolder.acpClientIdOption(name: String, help: String) =
+    option(name, metavar = "ID", help = help).convert {
+        if (it.isBlank()) fail("ACP client profile ID must not be blank.")
+        it
+    }
+
+private fun ParameterHolder.acpCwdOption() =
+    option("--cwd", metavar = "DIR", help = "Working directory on the target environment.").convert {
+        if (it.isBlank() || '\u0000' in it) fail("Working directory must not be blank or contain NUL bytes.")
+        it
+    }
+
+private fun ParameterHolder.acpConfigOption(name: String, help: String) =
+    option(name, metavar = "KEY=VALUE", help = help).convert {
+        val separator = it.indexOf('=')
+        if (separator < 1 || it.substring(0, separator).isBlank()) fail("Expected KEY=VALUE with a nonblank key.")
+        it.substring(0, separator) to it.substring(separator + 1)
+    }
+
+private fun ParameterHolder.acpMessageOptions(help: String) = mutuallyExclusiveOptions(
+    option("--message", metavar = "TEXT", help = help).convert {
+        if (it.isBlank()) fail("Message must not be blank.")
+        CliPayloadInput.Inline(it)
+    },
+    option(help = "Read raw UTF-8 message text from standard input.").switch("--stdin" to CliPayloadInput.Stdin),
+).single()
+
+public class AcpCommand : KodexGroupCommand(
+    "acp",
+    "Manage ACP client profiles and Kodex-tracked sessions.",
+    AcpEnvsCommand(),
+    AcpListCommand(),
+    AcpSpawnCommand(),
+    AcpStatusCommand(),
+    AcpReadCommand(),
+    AcpSubmitCommand(),
+    AcpStopCommand(),
+    AcpConfigCommand(),
+    AcpRenameCommand(),
+    AcpArchiveCommand(),
+    AcpDeleteCommand(),
+    AcpSqlCommand(),
+    AcpClientCommand(),
+    isToolGroup = true,
+)
+
+public sealed class AcpToolCommand(name: String, summary: String) : KodexToolLeafCommand(name, summary)
+
+public class AcpClientCommand : KodexGroupCommand(
+    "client",
+    "Manage ACP client profiles.",
+    AcpClientListCommand(),
+    AcpClientAddCommand(),
+    AcpClientProbeCommand(),
+    AcpClientDeleteCommand(),
+    isToolGroup = true,
+)
+
+public class AcpClientListCommand : AcpToolCommand("list", "List ACP client profiles.")
+
+public class AcpClientAddCommand : AcpToolCommand("add", "Create or update an ACP client profile.") {
+    public val id: String? by acpClientIdOption("--id", "Client profile ID to update; omit to generate an ID.")
+    public val name: String by option("--name", metavar = "NAME", help = "Client profile name.")
+        .required().check("Client profile name must not be blank.") { it.isNotBlank() }
+    public val environment: String by option("--env", metavar = "ENV", help = "Target environment name or ID.")
+        .required().check("Environment name or ID must not be blank.") { it.isNotBlank() }
+    public val command: String by option("--command", metavar = "CMD", help = "ACP client executable.")
+        .required().check("Command must not be blank or contain NUL bytes.") { it.isNotBlank() && '\u0000' !in it }
+    public val args: List<String> by option("--arg", metavar = "ARG", help = "Executable argument (repeatable).")
+        .multiple().check("Arguments must not contain NUL bytes.") { args -> args.none { '\u0000' in it } }
+    public val defaults: List<Pair<String, String>> by acpConfigOption("--default", "Default config option (repeatable).").multiple()
+    public val probe: Boolean by option("--probe", help = "Probe the saved profile and return its discovered config options.").flag()
+}
+
+public class AcpClientProbeCommand : AcpToolCommand("probe", "Discover and cache an ACP client profile's config options.") {
+    public val id: String by acpClientIdOption("--id", "ACP client profile ID.").required()
+    public val cwd: String? by acpCwdOption()
+}
+
+public class AcpClientDeleteCommand : AcpToolCommand("delete", "Delete an ACP client profile.") {
+    public val id: String by acpClientIdOption("--id", "ACP client profile ID.").required()
+}
+
+public sealed class AcpSessionTargetCommand(name: String, summary: String) : AcpToolCommand(name, summary) {
+    public val sessionId: AcpSessionId by acpSessionOption().required()
+}
+
+public class AcpEnvsCommand : AcpToolCommand("envs", "List online environments that support agy ACP.")
+
+public class AcpListCommand : AcpToolCommand("list", "List ACP sessions created through Kodex.") {
+    public val environmentName: String? by option("--env", metavar = "NAME", help = "Filter by environment name.")
+    public val includeArchived: Boolean by option("--include-archived", help = "Include archived sessions.").flag()
+}
+
+public class AcpSpawnCommand : AcpToolCommand("spawn", "Create an ACP session without waiting for its first turn.") {
+    public val environmentName: String? by option("--env", metavar = "NAME", help = "Target environment name; must match the profile when --client is used.")
+    public val clientConfigId: String? by acpClientIdOption("--client", "Use an ACP client profile and its bound environment.")
+    public val cwd: String by acpCwdOption().required()
+    public val provider: AcpProvider by acpProviderOption().default(AcpProvider.Agy)
+    public val configOverrides: List<Pair<String, String>> by acpConfigOption("--config", "Override an initial config option (repeatable).").multiple()
+    public val message: CliPayloadInput<String>? by acpMessageOptions("Initial prompt text.")
+}
+
+public class AcpStatusCommand : AcpSessionTargetCommand("status", "Show session state, usage, config, and pending input count.")
+
+public class AcpReadCommand : AcpSessionTargetCommand("read", "Read one page of persisted ACP events.") {
+    public val afterSeq: Int? by option("--after", metavar = "SEQ", help = "Exclusive lower sequence bound; -1 starts at the first event.")
+        .int().check("After sequence must be at least -1.") { it >= -1 }
+    public val beforeSeq: Int? by option("--before", metavar = "SEQ", help = "Exclusive upper sequence bound.")
+        .int().check("Before sequence must be non-negative.") { it >= 0 }
+    public val limit: Int by option("--limit", metavar = "N", help = "Maximum records to request (default 100; server caps pages at 500).")
+        .int().default(100).check("Limit must be positive.") { it > 0 }
+    public val view: AcpReadView by option("--view", help = "Event detail (default full).")
+        .choice("summary" to AcpReadView.Summary, "messages" to AcpReadView.Messages, "full" to AcpReadView.Full)
+        .default(AcpReadView.Full)
+}
+
+public class AcpSubmitCommand : AcpSessionTargetCommand("submit", "Submit a prompt or answer without waiting for the turn.") {
+    public val message: CliPayloadInput<String> by acpMessageOptions("Prompt or answer text.").required()
+}
+
+public class AcpStopCommand : AcpSessionTargetCommand("stop", "Request cancellation of the active turn and clear pending input.")
+
+public class AcpConfigCommand : AcpToolCommand("config", "Set one session option, or list or replace provider defaults.") {
+    public val sessionId: AcpSessionId? by acpSessionOption()
+    public val defaults: Boolean by option("--defaults", help = "Manage defaults for new sessions instead of a single session.").flag()
+    public val provider: AcpProvider? by acpProviderOption()
+    public val settings: List<Pair<String, String>> by acpConfigOption(
+        "--set", "Set one session option, or supply the replacement defaults (repeatable with --defaults).",
+    ).multiple()
+
+    public override fun validate() {
+        if (defaults == (sessionId != null)) throw UsageError("Specify exactly one of --session or --defaults.")
+        if (!defaults && provider != null) throw UsageError("--provider requires --defaults.", paramName = "--provider")
+        if (!defaults && settings.size != 1) throw UsageError("Session config requires exactly one --set KEY=VALUE.", paramName = "--set")
+    }
+}
+
+public class AcpRenameCommand : AcpSessionTargetCommand("rename", "Change the title of a tracked ACP session.") {
+    public val title: String by option("--title", metavar = "TITLE", help = "New session title.")
+        .required().check("Title must not be blank.") { it.isNotBlank() }
+}
+
+public class AcpArchiveCommand : AcpSessionTargetCommand("archive", "Archive or unarchive a tracked ACP session.") {
+    public val unarchive: Boolean by option("--unarchive", help = "Restore the session to the active catalog.").flag()
+}
+
+public class AcpDeleteCommand : AcpSessionTargetCommand("delete", "Permanently delete Kodex's session record and history without deleting remote files.")
+
+public class AcpSqlCommand : AcpToolCommand("sql", "Query the ACP tables with read-only SQL, or describe their schema.") {
+    public val schema: Boolean by option("--schema", help = "Show the ACP SQL schema without running a query.").flag()
+    public val query: String? by argument("query", help = "One quoted SQL statement (ACP tables only).")
+        .optional().check("SQL query must not be blank.") { it.isNotBlank() }
+
+    public override fun validate() {
+        if (schema == (query != null)) throw UsageError("Provide either --schema or a quoted SQL query.")
+    }
+}
+
 public class AskCommand : KodexGroupCommand(
     "ask",
     "Create, inspect, or answer structured user-input questions.",
@@ -281,15 +452,19 @@ public class ImageCommand : KodexAgentToolCommand(
     ).multiple()
 }
 
-/** `kodex mcp (list | status | reconnect | enable | disable)` — MCP server meta-management domain. */
+/** `kodex mcp (list | status | add | remove | reconnect | enable | disable | login | logout)` — MCP server meta-management domain. */
 public class McpCommand : KodexGroupCommand(
     "mcp",
-    "Inspect, enable, disable, or reconnect configured MCP servers.",
+    "Inspect, configure, authenticate, or reconnect MCP servers.",
     McpListCommand(),
     McpStatusCommand(),
+    McpAddCommand(),
+    McpRemoveCommand(),
     McpReconnectCommand(),
     McpEnableCommand(),
     McpDisableCommand(),
+    McpLoginCommand(),
+    McpLogoutCommand(),
     isToolGroup = true,
 )
 
@@ -301,6 +476,105 @@ public class McpListCommand : KodexToolLeafCommand(
 public class McpStatusCommand : KodexToolLeafCommand(
     "status",
     "Show sanitized status and published tools for one configured MCP server.",
+) {
+    public val serverName: String by argument("server", help = "Configured MCP server name.")
+}
+
+public class McpAddCommand : KodexToolLeafCommand(
+    "add",
+    "Add a Streamable HTTP or Stdio MCP server to backend settings (requires Operator access).",
+) {
+    public val serverName: String by argument(
+        "server",
+        help = "Unique MCP server name (must not match a built-in kodex command).",
+    )
+
+    public val url: String? by option(
+        "--url",
+        metavar = "URL",
+        help = "Streamable HTTP MCP endpoint URL.",
+    )
+
+    public val envName: String? by option(
+        "--env",
+        metavar = "ENV_NAME",
+        help = "Target client-agent environment name for a Stdio MCP server.",
+    )
+
+    public val command: String? by option(
+        "--command",
+        metavar = "COMMAND",
+        help = "Single-line shell command launching a Stdio MCP server.",
+    )
+
+    public val description: String by option(
+        "--description",
+        metavar = "TEXT",
+        help = "Optional user-facing summary.",
+    ).default("")
+
+    public val disabled: Boolean by option(
+        "--disabled",
+        help = "Add the server disabled instead of connecting immediately.",
+    ).flag(default = false)
+
+    public val headers: List<String> by option(
+        "--header",
+        metavar = "NAME=VALUE",
+        help = "HTTP header for Streamable HTTP transport (repeatable; stored as a secret).",
+    ).multiple()
+
+    public val oauth: Boolean by option(
+        "--oauth",
+        help = "Enable OAuth configuration on a Streamable HTTP server for 'kodex mcp login'.",
+    ).flag(default = false)
+
+    public val clientId: String? by option(
+        "--client-id",
+        metavar = "ID",
+        help = "Optional pre-registered OAuth client ID (defaults to dynamic registration).",
+    )
+
+    public val clientSecret: String? by option(
+        "--client-secret",
+        metavar = "SECRET",
+        help = "Optional pre-registered OAuth client secret (requires --client-id).",
+    )
+
+    public val redirectUri: String? by option(
+        "--redirect-uri",
+        metavar = "URI",
+        help = "Optional OAuth redirect URI (defaults to '<backend-url>/oauth/mcp/callback' when available).",
+    )
+
+    public val authorizationEndpoint: String? by option(
+        "--authorization-endpoint",
+        metavar = "URL",
+        help = "Optional explicit OAuth authorization endpoint URL.",
+    )
+
+    public val tokenEndpoint: String? by option(
+        "--token-endpoint",
+        metavar = "URL",
+        help = "Optional explicit OAuth token endpoint URL.",
+    )
+
+    public val resource: String? by option(
+        "--resource",
+        metavar = "URI",
+        help = "Optional explicit OAuth target resource URI.",
+    )
+
+    public val scopes: List<String> by option(
+        "--scope",
+        metavar = "SCOPE",
+        help = "Optional OAuth scope (repeatable or comma-separated).",
+    ).multiple()
+}
+
+public class McpRemoveCommand : KodexToolLeafCommand(
+    "remove",
+    "Remove a configured MCP server and any embedded credentials from backend settings (requires Operator access).",
 ) {
     public val serverName: String by argument("server", help = "Configured MCP server name.")
 }
@@ -331,6 +605,20 @@ public class McpDisableCommand : McpSetEnabledCommand(
     "Disable a configured MCP server in backend settings while retaining its credentials.",
     enabled = false,
 )
+
+public class McpLoginCommand : KodexToolLeafCommand(
+    "login",
+    "Authenticate a configured Streamable HTTP MCP server using OAuth (requires Operator access).",
+) {
+    public val serverName: String by argument("server", help = "Configured OAuth MCP server name.")
+}
+
+public class McpLogoutCommand : KodexToolLeafCommand(
+    "logout",
+    "Clear stored OAuth credentials from a configured MCP server and close its connection (requires Operator access).",
+) {
+    public val serverName: String by argument("server", help = "Configured MCP server name.")
+}
 
 /**
  * Dynamic top-level domain mounted as `kodex <server>` for one enabled MCP server, exposing each

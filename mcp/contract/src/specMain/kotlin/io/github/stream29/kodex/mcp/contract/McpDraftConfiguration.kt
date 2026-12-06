@@ -22,6 +22,7 @@ public val ReservedMcpServerNames: Set<String> = setOf(
     "schedule",
     "session",
     "agent",
+    "acp",
     "search",
     "image",
     "mcp",

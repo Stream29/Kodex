@@ -18,7 +18,7 @@ html, body, #kodex-app {
     font: 1rem/1.5 system-ui, -apple-system, "Noto Sans SC", sans-serif;
 }
 
-#kodex-gate [hidden] { display: none; }
+#kodex-gate[hidden], #kodex-gate [hidden] { display: none; }
 
 .auth-card {
     box-sizing: border-box;

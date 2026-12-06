@@ -92,6 +92,7 @@ private class ComposeSessionGroupsRenderer(
         onContextMenu: (SessionGroupRow.Entry, SessionCatalogMenuOrigin) -> Unit,
         onToggleEnvironment: (String) -> Unit,
         onNewInEnvironment: (String) -> Unit,
+        onToggleEnvironmentArchived: (String) -> Unit,
     ) {
         val fallback = remember { FocusRequester() }
         val colors = MaterialTheme.colorScheme
@@ -121,9 +122,9 @@ private class ComposeSessionGroupsRenderer(
                     when (row) {
                         SessionGroupRow.Loading -> CatalogListNotice("Loading sessions…")
                         SessionGroupRow.Empty -> CatalogListNotice("No persisted sessions")
-                        SessionGroupRow.OnlyArchived -> CatalogListNotice("No unarchived sessions")
                         is SessionGroupRow.EnvironmentHeader -> SessionEnvironmentHeader(
-                            row, onToggleEnvironment, onNewInEnvironment, endControlInset.value,
+                            row, fallback, restoration, groupHover, onToggleEnvironment,
+                            onNewInEnvironment, onToggleEnvironmentArchived, endControlInset.value,
                         )
                         is SessionGroupRow.LoadingEntries -> Box(
                             Modifier.fillMaxWidth()
@@ -190,8 +191,12 @@ private fun CatalogListNotice(text: String) {
 @Composable
 private fun SessionEnvironmentHeader(
     header: SessionGroupRow.EnvironmentHeader,
+    fallback: FocusRequester,
+    restoration: RowMenuFocusRestoration,
+    groupHover: MutableState<Any?>,
     onToggleEnvironment: (String) -> Unit,
     onNewInEnvironment: (String) -> Unit,
+    onToggleEnvironmentArchived: (String) -> Unit,
     endControlInset: Dp,
 ) {
     val colors = MaterialTheme.colorScheme
@@ -274,6 +279,10 @@ private fun SessionEnvironmentHeader(
                 size = 28.dp,
             )
         }
+        SessionArchiveOptions(
+            "Options for environment ${header.title}", "Show archived", header.showArchived,
+            fallback, restoration, onOpen = { groupHover.value = null }, size = 28.dp,
+        ) { onToggleEnvironmentArchived(header.environmentId) }
     }
 }
 
@@ -416,7 +425,7 @@ private fun SessionGroupPathPopup(path: String, bounds: Rect) {
 }
 
 @Composable
-private fun SessionArchiveOptions(
+internal fun SessionArchiveOptions(
     description: String,
     label: String,
     checked: Boolean,
@@ -474,11 +483,11 @@ private fun SessionArchiveOptions(
 }
 
 private fun SessionGroupRow.lazyKey(): String {
-    fun groupKey(key: SessionGroupKey) = "${key.environmentId}:${if (key.cwd == null) "unset" else "path:${key.cwd}"}"
+    fun groupKey(key: SessionGroupKey) =
+        "${key.environmentId.length}:${key.environmentId}:${if (key.cwd == null) "unset" else "path:${key.cwd}"}"
     return when (this) {
         SessionGroupRow.Loading -> "loading"
         SessionGroupRow.Empty -> "empty"
-        SessionGroupRow.OnlyArchived -> "onlyArchived"
         is SessionGroupRow.EnvironmentHeader -> "env:$environmentId"
         is SessionGroupRow.Header -> "header:${groupKey(key)}"
         is SessionGroupRow.LoadingEntries -> "loadingEntries:${groupKey(key)}"

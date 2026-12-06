@@ -52,15 +52,15 @@ internal suspend fun executeAuthList(rpc: GlobalBusiness, writeStdout: (String) 
     return 0
 }
 
-internal suspend fun executeAuthLogin(
-    command: AuthLoginCommand,
+internal suspend fun awaitOAuthAttempt(
     rpc: GlobalBusiness,
-    writeStdout: (String) -> Unit,
+    target: OAuthTarget,
+    subjectLabel: String,
+    unconfirmedHint: String,
     writeStderr: (String) -> Unit,
+    onCommitted: (OAuthChallenge) -> Int,
 ): Int {
-    val target = command.reloginCredentialId?.let { OpenAiOAuthTarget.Relogin(it.trim()) }
-        ?: OpenAiOAuthTarget.CreateNew(label = command.label?.trim())
-    val started = rpc.startOAuthAttempt(OAuthTarget.OpenAi(target))
+    val started = rpc.startOAuthAttempt(target)
     when (val challenge = started.challenge) {
         is OAuthChallenge.DeviceCode -> {
             writeStderr("Open ${challenge.verificationUrl} in your browser and enter code: ${challenge.userCode}")
@@ -87,34 +87,51 @@ internal suspend fun executeAuthLogin(
     }
 
     return when (val resolved = terminal) {
-        OAuthAttemptState.Committed -> {
-            writeStdout(
-                CliToolJson.encodeToString(
-                    CliAuthLoginOutput.serializer(),
-                    CliAuthLoginOutput(
-                        status = "committed",
-                        reloginCredentialId = (target as? OpenAiOAuthTarget.Relogin)?.credentialId,
-                    ),
-                ),
-            )
-            0
-        }
+        OAuthAttemptState.Committed -> onCommitted(started.challenge)
         OAuthAttemptState.Cancelled -> {
-            writeStderr("OpenAI sign-in was cancelled.")
+            writeStderr("$subjectLabel was cancelled.")
             1
         }
         OAuthAttemptState.Expired -> {
-            writeStderr("OpenAI sign-in expired before completion.")
+            writeStderr("$subjectLabel expired before completion.")
             1
         }
         is OAuthAttemptState.Failed -> {
-            writeStderr("OpenAI sign-in failed (${resolved.reason}).")
+            writeStderr("$subjectLabel failed (${resolved.reason}).")
             1
         }
         OAuthAttemptState.OutcomeUnknown, null -> {
-            writeStderr("OpenAI sign-in outcome could not be confirmed; check 'kodex auth list'.")
+            writeStderr("$subjectLabel outcome could not be confirmed; $unconfirmedHint.")
             1
         }
+    }
+}
+
+internal suspend fun executeAuthLogin(
+    command: AuthLoginCommand,
+    rpc: GlobalBusiness,
+    writeStdout: (String) -> Unit,
+    writeStderr: (String) -> Unit,
+): Int {
+    val target = command.reloginCredentialId?.let { OpenAiOAuthTarget.Relogin(it.trim()) }
+        ?: OpenAiOAuthTarget.CreateNew(label = command.label?.trim())
+    return awaitOAuthAttempt(
+        rpc = rpc,
+        target = OAuthTarget.OpenAi(target),
+        subjectLabel = "OpenAI sign-in",
+        unconfirmedHint = "check 'kodex auth list'",
+        writeStderr = writeStderr,
+    ) {
+        writeStdout(
+            CliToolJson.encodeToString(
+                CliAuthLoginOutput.serializer(),
+                CliAuthLoginOutput(
+                    status = "committed",
+                    reloginCredentialId = (target as? OpenAiOAuthTarget.Relogin)?.credentialId,
+                ),
+            ),
+        )
+        0
     }
 }
 

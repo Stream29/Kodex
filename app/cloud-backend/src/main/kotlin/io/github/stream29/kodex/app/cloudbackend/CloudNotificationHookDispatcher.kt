@@ -12,7 +12,6 @@ import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentOperation
 import io.github.stream29.kodex.rpc.models.Notification
 import io.github.stream29.kodex.rpc.models.NotificationHook
-import io.github.stream29.kodex.rpc.models.NotificationHookType
 import io.github.stream29.kodex.utils.coroutines.cancelAndJoin
 import io.github.stream29.kodex.utils.coroutines.supervisorChildScope
 import kotlinx.coroutines.CancellationException
@@ -68,7 +67,9 @@ internal class CloudNotificationHookDispatcher(
             notifications.collect { notification ->
                 val matchingHooks = hooksProvider().filter { notification.hookType in it.types }
                 if (matchingHooks.isEmpty()) return@collect
-                val cacheNonce = runCatching { captureCacheNonce(notification.agentId) }.getOrNull() ?: return@collect
+                val cacheNonce = notification.agentId?.let { id ->
+                    runCatching { captureCacheNonce(id) }.getOrNull() ?: return@collect
+                }
                 queue.trySend(
                     QueuedNotificationHook(
                         notification = notification,
@@ -116,7 +117,8 @@ internal class CloudNotificationHookDispatcher(
         }
 
     private suspend fun isQueuedItemStillValid(item: QueuedNotificationHook): Boolean {
-        val agentId = item.notification.agentId
+        if (item.notification is Notification.AcpSessionStopped) return true
+        val agentId = item.notification.agentId ?: return false
         return database.suspendTransaction(database.ioDispatcher) {
             val currentNonce = AgentsTable
                 .select(AgentsTable.cacheNonce)
@@ -167,6 +169,7 @@ internal class CloudNotificationHookDispatcher(
                         .any()
                 }
                 is Notification.Stop.UnhandledError -> true
+                is Notification.AcpSessionStopped -> error("ACP notifications are not bound to built-in agents.")
             }
         }
     }
@@ -194,10 +197,3 @@ internal class CloudNotificationHookDispatcher(
         }
     }
 }
-
-private val Notification.hookType: NotificationHookType
-    get() = when (this) {
-        is Notification.Stop.AssistantMessage -> NotificationHookType.StopAssistantMessage
-        is Notification.AskUserCreated -> NotificationHookType.AskUserCreated
-        is Notification.Stop.UnhandledError -> NotificationHookType.StopUnhandledError
-    }

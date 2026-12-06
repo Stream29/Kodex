@@ -184,6 +184,7 @@ dependencies {
     api(libs.kotlinx.coroutines.core)
     api(libs.kotlinx.serialization.json)
     implementation(project(":app-rpc-protocol"))
+    implementation(project(":acp-backend"))
     implementation(project(":agent-context-settings"))
     implementation(project(":agent-eventbus"))
     implementation(project(":agent-runtime-contract"))

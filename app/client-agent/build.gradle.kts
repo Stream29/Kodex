@@ -30,6 +30,7 @@ kotlin {
             implementation(project(":utils-kotlinx-io-coroutines"))
             implementation(project(":utils-ktor-client-ext"))
             implementation(project(":utils-os-environment"))
+            implementation(project(":utils-process-client"))
             implementation(project(":utils-shell-client"))
             implementation(project(":utils-shell-client-system"))
             implementation(libs.kaml)

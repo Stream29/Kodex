@@ -7,6 +7,7 @@ import io.github.stream29.kodex.env.protocol.AuthenticatedTokenContext
 import io.github.stream29.kodex.env.protocol.BackendInstanceId
 import io.github.stream29.kodex.env.protocol.ConnectionGeneration
 import io.github.stream29.kodex.env.protocol.DisconnectReason
+import io.github.stream29.kodex.env.protocol.EnvironmentAcpClientProfilesHeader
 import io.github.stream29.kodex.env.protocol.EnvironmentCallOutcome
 import io.github.stream29.kodex.env.protocol.EnvironmentCapabilities
 import io.github.stream29.kodex.env.protocol.EnvironmentControlFrame
@@ -63,11 +64,13 @@ internal class LiveAgentSession(
     @Volatile var lastActivityEpochMillis: Long,
     @Volatile var sessionJob: Job? = null,
     @Volatile var closed: Boolean = false,
+    val supportsAcpClientProfiles: Boolean = false,
 ) {
     val maxConcurrentCalls: Int = capabilities.maxConcurrentCalls
     val pendingCalls: MutableMap<ExecutionCallId, PendingCallHandle> = mutableMapOf()
     val terminals: MutableMap<Int, RemoteTerminalHandle> = mutableMapOf()
     // Accessed only under the hub state lock.
+    val acpBridges: MutableMap<String, EnvironmentAcpTransport> = mutableMapOf()
     var stdioSync: EnvironmentControlFrame.McpStdioConfigSync? = null
     var stdioSyncFailed: Boolean = false
     var stdioStates: Map<String, RemoteStdioMcpState> = emptyMap()
@@ -132,13 +135,14 @@ internal suspend fun EnvironmentConnectionHub.runAgentWebSocketSession(
                 return@withLock null
             }
 
+            val capabilities = if (hello.protocolVersion >= 4) hello.capabilities else hello.capabilities.copy(agyAcp = false)
             withContext(tokenStore.ioDispatcher) {
                 tokenStore.upsertEnvironment(
                     environmentId = hello.environmentId,
                     displayName = hello.displayName,
                     osPlatform = hello.osPlatform,
                     hostname = hello.hostname,
-                    capabilities = hello.capabilities,
+                    capabilities = capabilities,
                 )
             }
             val revokedAfterUpsert = withContext(tokenStore.ioDispatcher) {
@@ -157,7 +161,7 @@ internal suspend fun EnvironmentConnectionHub.runAgentWebSocketSession(
                 allocateNextGenerationLocked(hello.environmentId)
             }
             val welcome = EnvironmentControlFrame.BackendWelcome(
-                protocolVersion = EnvironmentControlProtocolVersion,
+                protocolVersion = hello.protocolVersion,
                 backendInstanceId = backendInstanceId,
                 environmentId = hello.environmentId,
                 connectionGeneration = nextGeneration,
@@ -179,10 +183,12 @@ internal suspend fun EnvironmentConnectionHub.runAgentWebSocketSession(
                 environmentId = hello.environmentId,
                 tokenId = tokenContext.tokenId,
                 generation = nextGeneration,
-                capabilities = hello.capabilities,
+                capabilities = capabilities,
                 wsSession = session,
                 lastActivityEpochMillis = nowMs,
                 sessionJob = loopJob,
+                supportsAcpClientProfiles =
+                    session.call.request.headers[EnvironmentAcpClientProfilesHeader] == "1",
             )
             val previousSession = synchronized(stateLock) {
                 val prev = liveSessions[hello.environmentId]
@@ -195,6 +201,7 @@ internal suspend fun EnvironmentConnectionHub.runAgentWebSocketSession(
                 detachSession(previousSession, DisconnectReason.GenerationSuperseded)
             }
             withContext(tokenStore.ioDispatcher) { refreshEnvironments() }
+            acpSessions?.onEnvironmentConnected(created.environmentId.value)
             created
         } ?: return
 
@@ -459,6 +466,8 @@ private suspend fun CoroutineScope.processIncomingAgentFrames(
             }
 
             is EnvironmentControlFrame.McpStdioStatePush -> hub.stdioMcp.accept(receivingSession, controlFrame)
+            is EnvironmentControlFrame.AcpStreamChunk -> hub.acceptAcpChunk(receivingSession, controlFrame)
+            is EnvironmentControlFrame.AcpBridgeStatePush -> hub.acceptAcpState(receivingSession, controlFrame)
 
             is EnvironmentControlFrame.AgentHello,
             is EnvironmentControlFrame.BackendWelcome,
@@ -466,6 +475,8 @@ private suspend fun CoroutineScope.processIncomingAgentFrames(
             is EnvironmentControlFrame.DispatchCall,
             is EnvironmentControlFrame.CancelCall,
             is EnvironmentControlFrame.McpStdioConfigSync,
+            is EnvironmentControlFrame.AcpBridgeOpen,
+            is EnvironmentControlFrame.AcpBridgeClose,
             -> wsSessionLogger.warn {
                 "Ignoring unexpected control frame ${controlFrame::class.simpleName} " +
                     "from '${receivingSession.environmentId}' generation=${receivingSession.generation}"

@@ -96,11 +96,13 @@ private class MosaicSessionGroupsRendererImpl(
         onContextMenu: (SessionGroupRow.Entry, SessionCatalogMenuOrigin) -> Unit,
         onToggleEnvironment: (String) -> Unit,
         onNewInEnvironment: (String) -> Unit,
+        onToggleEnvironmentArchived: (String) -> Unit,
     ) {
         val width = columns.value
         if (width == 0) return
         val listState = rememberLazyListState()
         val latestToggleArchived = rememberUpdatedState(onToggleArchived)
+        val latestToggleEnvironmentArchived = rememberUpdatedState(onToggleEnvironmentArchived)
         val panelMenuAnchor = rememberTuiPopupAnchor()
         val directoriesChecked = rememberUpdatedState(showArchivedDirectories)
         val toggleDirectories = rememberUpdatedState(onToggleArchivedDirectories)
@@ -137,9 +139,9 @@ private class MosaicSessionGroupsRendererImpl(
                     when (row) {
                         SessionGroupRow.Loading -> SessionCatalogLoadingIndicator()
                         SessionGroupRow.Empty -> Text("No persisted sessions", color = TuiTheme.colorScheme.onSurface)
-                        SessionGroupRow.OnlyArchived -> Text("No unarchived sessions", color = TuiTheme.colorScheme.onSurface)
                         is SessionGroupRow.EnvironmentHeader -> EnvironmentHeader(
-                            row, width, runningFrame, onToggleEnvironment, onNewInEnvironment,
+                            row, width, runningFrame, listState, onToggleEnvironment,
+                            onNewInEnvironment, latestToggleEnvironmentArchived,
                         )
                         is SessionGroupRow.Header -> GroupHeader(
                             row, width, runningFrame, listState, latestToggleArchived, onToggleGroup, onNewInGroup,
@@ -193,10 +195,14 @@ private class MosaicSessionGroupsRendererImpl(
         row: SessionGroupRow.EnvironmentHeader,
         width: Int,
         runningFrame: State<String>,
+        listState: LazyListState,
         onToggleEnvironment: (String) -> Unit,
         onNewInEnvironment: (String) -> Unit,
+        onToggleEnvironmentArchived: State<(String) -> Unit>,
     ) {
         val colors = TuiTheme.colorScheme
+        val menuAnchor = rememberTuiPopupAnchor()
+        val checked = rememberUpdatedState(row.showArchived)
         val isWarning = row.status == EnvironmentStatus.Offline || row.status == EnvironmentStatus.Revoked
         val dot = if (row.status == null) "○ " else "● "
         val statusSuffix = when (row.status) {
@@ -204,8 +210,9 @@ private class MosaicSessionGroupsRendererImpl(
             EnvironmentStatus.Revoked -> " (revoked)"
             EnvironmentStatus.Online, null -> ""
         }
-        val newFits = row.environmentId.isNotBlank() && width >= 6
-        val titleFits = width > (if (newFits) 3 else 0)
+        val newFits = row.environmentId.isNotBlank() && width >= 7
+        val menuFits = width >= 4
+        val titleFits = width > (if (newFits) 3 else 0) + (if (menuFits) 3 else 0)
         Row(Modifier.fillMaxWidth().height(1).background(colors.surfaceContainerHigh)) {
             TuiPressable(
                 modifier = Modifier.weight(1f),
@@ -230,6 +237,17 @@ private class MosaicSessionGroupsRendererImpl(
             }
             if (newFits) {
                 TuiButton(label = "+", color = colors.onSurface, onClick = { onNewInEnvironment(row.environmentId) })
+            }
+            if (menuFits) {
+                fun isVisible() = listState.contains(row)
+                TuiButton(label = "…", modifier = Modifier.tuiPopupAnchor(menuAnchor), color = colors.onSurface) {
+                    if (menuAnchor.isPlaced && isVisible()) {
+                        pathHover = null
+                        archiveMenu = ArchiveMenu(menuAnchor, "Show archived", checked, ::isVisible) {
+                            onToggleEnvironmentArchived.value(row.environmentId)
+                        }
+                    }
+                }
             }
         }
     }
@@ -536,7 +554,7 @@ private fun SessionsPanelHeader(
 private const val SessionDirectoryIndent = 1
 private const val SessionGroupIndent = 2
 
-private enum class GroupRowType { Loading, Empty, OnlyArchived, EnvironmentHeader, Header, LoadingEntries, Entry, Limit }
+private enum class GroupRowType { Loading, Empty, EnvironmentHeader, Header, LoadingEntries, Entry, Limit }
 
 private data class EnvRowKey(val environmentId: String)
 
@@ -545,7 +563,6 @@ private data class CwdRowKey(val type: GroupRowType, val key: SessionGroupKey)
 private fun SessionGroupRow.mosaicType(): GroupRowType = when (this) {
     SessionGroupRow.Loading -> GroupRowType.Loading
     SessionGroupRow.Empty -> GroupRowType.Empty
-    SessionGroupRow.OnlyArchived -> GroupRowType.OnlyArchived
     is SessionGroupRow.EnvironmentHeader -> GroupRowType.EnvironmentHeader
     is SessionGroupRow.Header -> GroupRowType.Header
     is SessionGroupRow.LoadingEntries -> GroupRowType.LoadingEntries
@@ -554,7 +571,7 @@ private fun SessionGroupRow.mosaicType(): GroupRowType = when (this) {
 }
 
 private fun SessionGroupRow.mosaicKey(): Any = when (this) {
-    SessionGroupRow.Loading, SessionGroupRow.Empty, SessionGroupRow.OnlyArchived -> mosaicType()
+    SessionGroupRow.Loading, SessionGroupRow.Empty -> mosaicType()
     is SessionGroupRow.EnvironmentHeader -> EnvRowKey(environmentId)
     is SessionGroupRow.Header -> CwdRowKey(GroupRowType.Header, key)
     is SessionGroupRow.LoadingEntries -> CwdRowKey(GroupRowType.LoadingEntries, key)

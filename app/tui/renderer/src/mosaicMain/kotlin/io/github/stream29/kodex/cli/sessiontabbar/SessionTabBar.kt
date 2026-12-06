@@ -10,9 +10,99 @@ import com.jakewharton.mosaic.modifier.Modifier
 import com.jakewharton.mosaic.ui.Box
 import com.jakewharton.mosaic.ui.Row
 import com.jakewharton.mosaic.ui.Text
+import io.github.stream29.kodex.acp.contract.AcpSessionStateValue
+import io.github.stream29.kodex.app.acp.AcpSessionTabViewModel
+import io.github.stream29.kodex.app.application.contract.ApplicationNavigationState
+import io.github.stream29.kodex.app.application.contract.ApplicationTab
+import io.github.stream29.kodex.app.application.contract.ApplicationTabSelection
+import io.github.stream29.kodex.app.application.contract.ApplicationViewModel
 import io.github.stream29.kodex.app.sessiontabbar.contract.*
+import io.github.stream29.kodex.cli.acp.displayTitle
+import io.github.stream29.kodex.cli.app.ApplicationTabBarProjection
+import io.github.stream29.kodex.cli.app.ApplicationTabMenuTarget
 import io.github.stream29.kodex.cli.components.*
 import io.github.stream29.kodex.utils.terminaltext.terminalCellWidth
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.launch
+
+@Composable
+public actual fun MosaicApplicationTabBar(
+    viewModel: ApplicationViewModel,
+    navigation: ApplicationNavigationState,
+    builtIn: ApplicationTabBarProjection,
+    columns: Int,
+    onOperationFailure: (Throwable) -> Unit,
+    onOpenTabMenu: (ApplicationTabMenuTarget) -> Unit,
+    onOpenAcpTabMenu: (AcpSessionTabViewModel, MosaicSessionTabMenuPlacement) -> Unit,
+) {
+    val scope = rememberCoroutineScope()
+    val report by rememberUpdatedState(onOperationFailure)
+    val acpKeys = remember(viewModel) { AcpTabKeys() }
+    acpKeys.retain(navigation.tabs.filterIsInstance<ApplicationTab.AcpSession>().map { it.tab })
+    var builtInIndex = 0
+    val presentations = navigation.tabs.map { tab ->
+        when (tab) {
+            is ApplicationTab.BuiltInAgent -> builtIn.state.tabs[builtInIndex++]
+            is ApplicationTab.AcpSession -> key(acpKeys.identityFor(tab.tab)) {
+                val session = tab.tab.state.collectAsState().value.session
+                val title = session?.displayTitle() ?: "Session ${tab.tab.sessionId.value}"
+                SessionTabPresentation(
+                    acpKeys.identityFor(tab.tab), "ACP: $title", session?.state is AcpSessionStateValue.Running,
+                )
+            }
+        }
+    }
+    val launcher = if (navigation.selection == ApplicationTabSelection.NewAcpSession) {
+        SessionTabPresentation(SessionTabIdentity("new-acp"), "New ACP Session")
+    } else null
+    val selected = (navigation.selection as? ApplicationTabSelection.SelectedTab)?.index
+        ?.let { presentations[it].identity } ?: launcher?.identity
+    val targets by rememberUpdatedState(presentations.map { it.identity }.zip(navigation.tabs).toMap())
+    val runningFrame = rememberRunningIndicatorFrame(presentations.any { it.running })
+    SessionTabBarContent(
+        SessionTabBarState(presentations + listOfNotNull(launcher), selected),
+        object : SessionTabBarCallbacks {
+            override fun select(identity: SessionTabIdentity) {
+                val target = targets[identity] ?: return
+                scope.launch {
+                    try {
+                        when (target) {
+                            is ApplicationTab.BuiltInAgent -> viewModel.selectTab(target.tab)
+                            is ApplicationTab.AcpSession -> viewModel.selectAcpTab(target.tab)
+                        }
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (failure: Throwable) {
+                        report(failure)
+                    }
+                }
+            }
+        },
+        rememberMosaicSessionTabBarRenderer(columns, runningFrame),
+        onOpenTabMenu = { request ->
+            when (val target = targets[request.identity]) {
+                is ApplicationTab.BuiltInAgent ->
+                    onOpenTabMenu(ApplicationTabMenuTarget(target.tab, request.label, request.placement))
+                is ApplicationTab.AcpSession -> onOpenAcpTabMenu(target.tab, request.placement as MosaicSessionTabMenuPlacement)
+                null -> Unit
+            }
+        },
+    )
+}
+
+/** Never reuses a renderer identity for a new admission of the same persisted session. */
+private class AcpTabKeys {
+    private val keys = mutableListOf<Pair<AcpSessionTabViewModel, SessionTabIdentity>>()
+    private var serial = 0
+
+    fun retain(tabs: List<AcpSessionTabViewModel>) {
+        keys.removeAll { (target, _) -> tabs.none { it === target } }
+    }
+
+    fun identityFor(tab: AcpSessionTabViewModel): SessionTabIdentity =
+        keys.firstOrNull { it.first === tab }?.second
+            ?: SessionTabIdentity("acp-${++serial}").also { keys += tab to it }
+}
 
 internal data class SessionTabBounds(
     val start: Int,

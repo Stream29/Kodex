@@ -59,6 +59,7 @@ public interface SessionGroupsViewModel : AutoCloseable {
     /** Show or hide archive-only groups without changing the per-group archive filters. */
     public fun toggleArchivedDirectories()
     public fun toggleEnvironment(environmentId: String, focus: SessionGroupFocus?): Unit = Unit
+    public fun toggleEnvironmentArchived(environmentId: String)
     public fun toggleGroup(key: SessionGroupKey, focus: SessionGroupFocus?)
     public fun toggleGroup(cwd: String?, focus: SessionGroupFocus?): Unit =
         toggleGroup(SessionGroupKey(cwd = cwd), focus)

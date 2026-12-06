@@ -153,7 +153,7 @@ val offscreenApplicationRootCommandsTest by testSuite {
             override val popup = MutableStateFlow<ApplicationPopupState>(ApplicationPopupState.Closed)
             override suspend fun openSession(rootAgentId: AgentId): PersistedSessionViewModel { opened += rootAgentId; return session }
         }
-        app.navigation.value = ApplicationNavigationState(listOf(session), ApplicationTabSelection.SelectedTab(0))
+        app.navigation.value = builtInNavigation(listOf(session), ApplicationTabSelection.SelectedTab(0))
         var opening by mutableStateOf<ApplicationHistoryMenuOpening?>(null)
         val renderer = RootCommandSlots()
         val focused = mutableListOf<AgentViewModel>()
@@ -253,7 +253,7 @@ val offscreenApplicationRootCommandsTest by testSuite {
             hiddenTab.rootAgent.value = hidden
             scene.settle { tabs.last().agent === hidden }
             assertNotSame(hiddenState, applicationHistoryWidgetStateFor(states, hidden.history, ::ComposeHistoryViewState))
-            app.navigation.value = ApplicationNavigationState(listOf(firstTab), ApplicationTabSelection.NewSession)
+            app.navigation.value = builtInNavigation(listOf(firstTab), ApplicationTabSelection.NewSession)
             scene.settle { states.size == 1 }
             assertEquals(0, first.closeCount + hidden.closeCount + replacement.closeCount)
             scene.frame()
