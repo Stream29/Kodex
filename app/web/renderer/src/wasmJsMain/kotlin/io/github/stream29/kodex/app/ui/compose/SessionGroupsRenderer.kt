@@ -16,9 +16,13 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.onPointerEvent
 import androidx.compose.ui.layout.boundsInWindow
@@ -33,6 +37,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.semantics.toggleableState
 import androidx.compose.ui.state.ToggleableState
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -44,6 +49,21 @@ import io.github.stream29.kodex.cli.sessioncatalog.SessionGroupRow
 import io.github.stream29.kodex.cli.sessioncatalog.SessionGroupsRenderer
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import kotlinx.coroutines.delay
+
+internal val SidebarLevel2Indent: Dp = 10.dp
+internal val SidebarLevel3Indent: Dp = 22.dp
+
+internal fun Modifier.sidebarTreeGuides(depth: Int, color: Color): Modifier = drawBehind {
+    val stroke = 1.dp.toPx()
+    if (depth >= 1) {
+        val x1 = 6.dp.toPx()
+        drawLine(color.copy(alpha = 0.30f), Offset(x1, 0f), Offset(x1, size.height), strokeWidth = stroke)
+    }
+    if (depth >= 2) {
+        val x2 = 16.dp.toPx()
+        drawLine(color.copy(alpha = 0.22f), Offset(x2, 0f), Offset(x2, size.height), strokeWidth = stroke)
+    }
+}
 
 @Composable
 internal fun rememberComposeSessionGroupsRenderer(endControlInset: Dp = 0.dp): SessionGroupsRenderer {
@@ -70,6 +90,8 @@ private class ComposeSessionGroupsRenderer(
         onToggleLimit: (SessionGroupKey) -> Unit,
         onOpen: (SessionGroupRow.Entry) -> Unit,
         onContextMenu: (SessionGroupRow.Entry, SessionCatalogMenuOrigin) -> Unit,
+        onToggleEnvironment: (String) -> Unit,
+        onNewInEnvironment: (String) -> Unit,
     ) {
         val fallback = remember { FocusRequester() }
         val colors = MaterialTheme.colorScheme
@@ -100,22 +122,39 @@ private class ComposeSessionGroupsRenderer(
                         SessionGroupRow.Loading -> CatalogListNotice("Loading sessions…")
                         SessionGroupRow.Empty -> CatalogListNotice("No persisted sessions")
                         SessionGroupRow.OnlyArchived -> CatalogListNotice("No unarchived sessions")
-                        is SessionGroupRow.LoadingEntries -> Box(Modifier.padding(start = 16.dp)) {
+                        is SessionGroupRow.EnvironmentHeader -> SessionEnvironmentHeader(
+                            row, onToggleEnvironment, onNewInEnvironment, endControlInset.value,
+                        )
+                        is SessionGroupRow.LoadingEntries -> Box(
+                            Modifier.fillMaxWidth()
+                                .sidebarTreeGuides(depth = 2, color = colors.outline)
+                                .padding(start = SidebarLevel3Indent),
+                        ) {
                             CatalogListNotice("Loading sessions…")
                         }
                         is SessionGroupRow.Header -> SessionGroupHeader(
                             row, fallback, restoration, groupHover, onToggleGroup, onNewInGroup, onToggleArchived, endControlInset.value,
                         )
-                        is SessionGroupRow.Entry -> Box(Modifier.fillMaxWidth().padding(start = 16.dp, end = endControlInset.value)) {
+                        is SessionGroupRow.Entry -> Box(
+                            Modifier.fillMaxWidth()
+                                .sidebarTreeGuides(depth = 2, color = colors.outline)
+                                .padding(start = SidebarLevel3Indent, end = endControlInset.value),
+                        ) {
                             CatalogRow(row.entry, fallback, { onOpen(row) }, selected = row.selected) {
                                 groupHover.value = null
                                 onContextMenu(row, it)
                             }
                         }
-                        is SessionGroupRow.Limit -> CompactTextButton(
-                            { onToggleLimit(row.key) }, Modifier.fillMaxWidth().padding(start = 16.dp, end = endControlInset.value),
+                        is SessionGroupRow.Limit -> Box(
+                            Modifier.fillMaxWidth()
+                                .sidebarTreeGuides(depth = 2, color = colors.outline)
+                                .padding(start = SidebarLevel3Indent, end = endControlInset.value),
                         ) {
-                            Text(row.hiddenCount?.let { "Show more ($it)" } ?: "Show less", Modifier.weight(1f))
+                            CompactTextButton(
+                                { onToggleLimit(row.key) }, Modifier.fillMaxWidth(),
+                            ) {
+                                Text(row.hiddenCount?.let { "Show more ($it)" } ?: "Show less", Modifier.weight(1f))
+                            }
                         }
                     }
                 }
@@ -149,6 +188,96 @@ private fun CatalogListNotice(text: String) {
 }
 
 @Composable
+private fun SessionEnvironmentHeader(
+    header: SessionGroupRow.EnvironmentHeader,
+    onToggleEnvironment: (String) -> Unit,
+    onNewInEnvironment: (String) -> Unit,
+    endControlInset: Dp,
+) {
+    val colors = MaterialTheme.colorScheme
+    val isWarningStatus = header.status == EnvironmentStatus.Offline || header.status == EnvironmentStatus.Revoked
+    val statusSuffix = when (header.status) {
+        EnvironmentStatus.Offline -> "(offline)"
+        EnvironmentStatus.Revoked -> "(revoked)"
+        EnvironmentStatus.Online, null -> null
+    }
+    Row(
+        Modifier.fillMaxWidth()
+            .padding(top = 2.dp, end = endControlInset)
+            .clip(RoundedCornerShape(8.dp))
+            .background(colors.onSurface.copy(alpha = 0.03f)),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        CompactTextButton(
+            { onToggleEnvironment(header.environmentId) },
+            Modifier.weight(1f).semantics {
+                contentDescription = header.title
+                heading()
+                stateDescription = buildList {
+                    add(if (header.expanded) "Expanded" else "Collapsed")
+                    if (header.hasRunning) add("Running")
+                    when (header.status) {
+                        EnvironmentStatus.Offline -> add("Offline")
+                        EnvironmentStatus.Revoked -> add("Revoked")
+                        else -> Unit
+                    }
+                }.joinToString("; ")
+            },
+            colors = ButtonDefaults.textButtonColors(contentColor = colors.onSurface),
+            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp),
+        ) {
+            Icon(
+                (if (header.expanded) ToolWindowIcon.ChevronDown else ToolWindowIcon.ChevronRight).vector,
+                contentDescription = null,
+                tint = colors.onSurfaceVariant,
+            )
+            Spacer(Modifier.width(4.dp))
+            EnvironmentStatusDot(environmentStatusDotColor(header.status, colors))
+            Spacer(Modifier.width(6.dp))
+            if (!header.expanded && header.hasRunning) {
+                RunningSpinner()
+                Spacer(Modifier.width(4.dp))
+            }
+            Text(
+                header.title,
+                Modifier.weight(1f, fill = false),
+                color = if (isWarningStatus) colors.error else colors.onSurface,
+                style = MaterialTheme.typography.labelLarge,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (statusSuffix != null) {
+                Spacer(Modifier.width(4.dp))
+                Text(
+                    statusSuffix,
+                    color = colors.error,
+                    style = MaterialTheme.typography.bodySmall,
+                    maxLines = 1,
+                )
+            }
+            Spacer(Modifier.weight(1f))
+            if (!header.expanded) {
+                Text(
+                    header.directoryCount.toString(),
+                    color = colors.outline,
+                    style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
+                    maxLines = 1,
+                )
+            }
+        }
+        if (header.environmentId.isNotBlank()) {
+            ToolWindowIconButton(
+                "New session in ${header.title}",
+                ToolWindowIcon.New,
+                { onNewInEnvironment(header.environmentId) },
+                size = 28.dp,
+            )
+        }
+    }
+}
+
+@Composable
 @OptIn(ExperimentalComposeUiApi::class)
 private fun SessionGroupHeader(
     header: SessionGroupRow.Header,
@@ -170,14 +299,7 @@ private fun SessionGroupHeader(
         baseTarget
     }
     val resolvedStatus = header.environmentStatus
-    val isWarningStatus = resolvedStatus == EnvironmentStatus.Offline || resolvedStatus == EnvironmentStatus.Revoked
-    val subtitleText = header.subtitle ?: envTag?.let {
-        when (resolvedStatus) {
-            EnvironmentStatus.Offline -> "$envTag (offline)"
-            EnvironmentStatus.Revoked -> "$envTag (revoked)"
-            else -> envTag
-        }
-    }
+    val subtitleText = header.subtitle?.takeIf(String::isNotBlank)
     val hoverOwner = remember { Any() }
     var rowBounds by remember { mutableStateOf<Rect?>(null) }
     fun clearHover() {
@@ -199,9 +321,11 @@ private fun SessionGroupHeader(
         }
     }
     Row(
-        Modifier.fillMaxWidth().onGloballyPositioned { rowBounds = it.boundsInWindow() }
-            // Keep the full row as the popup's anchor; only move the controls away from the splitter.
-            .padding(end = endControlInset),
+        Modifier.fillMaxWidth()
+            .sidebarTreeGuides(depth = 1, color = colors.outline)
+            .onGloballyPositioned { rowBounds = it.boundsInWindow() }
+            // Keep the full row as the popup's anchor; indent level-2 directory and move controls away from the splitter.
+            .padding(start = SidebarLevel2Indent, end = endControlInset),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Box(
@@ -225,13 +349,14 @@ private fun SessionGroupHeader(
                     }.joinToString("; ")
                 },
                 colors = ButtonDefaults.textButtonColors(contentColor = colors.onSurface),
+                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp),
             ) {
                 Icon(
                     (if (header.expanded) ToolWindowIcon.ChevronDown else ToolWindowIcon.ChevronRight).vector,
                     contentDescription = null,
                     tint = colors.onSurfaceVariant,
                 )
-                if (header.hasRunning) {
+                if (!header.expanded && header.hasRunning) {
                     RunningSpinner()
                     Spacer(Modifier.width(4.dp))
                 }
@@ -241,35 +366,24 @@ private fun SessionGroupHeader(
                         maxLines = 1, overflow = TextOverflow.Ellipsis,
                     )
                     subtitleText?.let { subtitle ->
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(4.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            if (resolvedStatus != null) {
-                                EnvironmentStatusDot(
-                                    environmentStatusDotColor(resolvedStatus, colors),
-                                    Modifier.padding(top = 1.dp),
-                                )
-                            }
-                            Text(
-                                subtitle,
-                                Modifier.weight(1f),
-                                color = if (isWarningStatus) colors.error else colors.onSurfaceVariant,
-                                style = MaterialTheme.typography.bodySmall,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
+                        Text(
+                            subtitle,
+                            Modifier.fillMaxWidth(),
+                            color = colors.onSurfaceVariant,
+                            style = MaterialTheme.typography.bodySmall,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
                     }
                 }
             }
         }
-        ToolWindowIconButton("New session in $fullPath", ToolWindowIcon.New, { onNewInGroup(header.key) })
+        ToolWindowIconButton("New session in $fullPath", ToolWindowIcon.New, { onNewInGroup(header.key) }, size = 28.dp)
         if (header.canToggleArchived) {
             SessionArchiveOptions(
                 "Options for $fullPath", "Show archived", header.showArchived, fallback, restoration,
                 onOpen = { groupHover.value = null },
+                size = 28.dp,
             ) {
                 onToggleArchived(header.key)
             }
@@ -309,6 +423,7 @@ private fun SessionArchiveOptions(
     fallback: FocusRequester,
     restoration: RowMenuFocusRestoration,
     onOpen: () -> Unit,
+    size: Dp = 32.dp,
     onToggle: () -> Unit,
 ) {
     val optionsFocus = remember { FocusRequester() }
@@ -328,6 +443,7 @@ private fun SessionArchiveOptions(
             opening = Any()
         },
         modifier = Modifier.focusRequester(optionsFocus).onGloballyPositioned { bounds = it.boundsInWindow() },
+        size = size,
     )
     opening?.let { request ->
         fun isPlaced() = bounds?.let { it.width > 0 && it.height > 0 } == true
@@ -363,6 +479,7 @@ private fun SessionGroupRow.lazyKey(): String {
         SessionGroupRow.Loading -> "loading"
         SessionGroupRow.Empty -> "empty"
         SessionGroupRow.OnlyArchived -> "onlyArchived"
+        is SessionGroupRow.EnvironmentHeader -> "env:$environmentId"
         is SessionGroupRow.Header -> "header:${groupKey(key)}"
         is SessionGroupRow.LoadingEntries -> "loadingEntries:${groupKey(key)}"
         is SessionGroupRow.Limit -> "limit:${groupKey(key)}"

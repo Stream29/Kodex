@@ -60,16 +60,28 @@ public data class SessionGroupsState(
     public val expandedLimitGroups: Set<SessionGroupKey> = emptySet(),
     public val showArchivedGroups: Set<SessionGroupKey> = emptySet(),
     public val showArchivedDirectories: Boolean = false,
+    public val manualEnvironmentExpansion: Map<String, Boolean> = emptyMap(),
 ) {
     public val visibleGroups: List<SessionGroupSummary>? =
         if (showArchivedDirectories) groups else groups?.filter { it.hasUnarchived }
 
+    public val visibleEnvironmentIds: List<String> =
+        visibleGroups.orEmpty().map { it.environmentId }.distinct()
+
     public fun includesArchived(group: SessionGroupSummary): Boolean =
         if (group.hasUnarchived) group.key in showArchivedGroups else showArchivedDirectories
 
-    public fun isExpanded(key: SessionGroupKey, focus: SessionGroupFocus?): Boolean =
+    public fun isEnvironmentExpanded(environmentId: String, focus: SessionGroupFocus?): Boolean =
+        manualEnvironmentExpansion[environmentId]
+            ?: ((focus != null && focus.environmentId == environmentId) ||
+                visibleEnvironmentIds.take(2).any { it == environmentId })
+
+    public fun isDirectoryExpanded(key: SessionGroupKey, focus: SessionGroupFocus?): Boolean =
         manualExpansion[key]
             ?: ((focus != null && focus.key == key) || visibleGroups.orEmpty().take(2).any { it.key == key })
+
+    public fun isExpanded(key: SessionGroupKey, focus: SessionGroupFocus?): Boolean =
+        isEnvironmentExpanded(key.environmentId, focus) && isDirectoryExpanded(key, focus)
 
     public fun isExpanded(cwd: String?, focus: SessionGroupFocus?): Boolean =
         isExpanded(SessionGroupKey(cwd = cwd), focus)

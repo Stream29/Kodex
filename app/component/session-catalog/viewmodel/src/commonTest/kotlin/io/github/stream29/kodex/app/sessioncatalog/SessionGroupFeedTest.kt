@@ -244,6 +244,17 @@ val sessionGroupFeedTest by testSuite {
             assertEquals("revision 1", feed.state.value.pages.getValue(envA).entries.single().name)
             assertEquals("revision 0", feed.state.value.pages.getValue(envB).entries.single().name)
 
+            // Collapsing the parent environment unsubscribes all of its directories without losing manual directory choices.
+            feed.toggleEnvironment("local", focus.value)
+            runCurrent()
+            assertEquals(setOf(envA, envB), reads.activeGroups)
+            assertFalse(localTop in feed.state.value.pages)
+            assertFalse(localSecond in feed.state.value.pages)
+
+            feed.toggleEnvironment("local", focus.value)
+            runCurrent()
+            assertEquals(setOf(localTop, localSecond, envA, envB), reads.activeGroups)
+
             mount.cancelAndJoin()
         }
     }

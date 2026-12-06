@@ -18,6 +18,15 @@ public sealed interface SessionGroupRow {
     /** Sessions exist, but every group is hidden by the panel archive filter. */
     public data object OnlyArchived : SessionGroupRow
 
+    public data class EnvironmentHeader(
+        public val environmentId: String,
+        public val title: String,
+        public val status: EnvironmentStatus?,
+        public val expanded: Boolean,
+        public val hasRunning: Boolean,
+        public val directoryCount: Int,
+    ) : SessionGroupRow
+
     public data class Header(
         public val cwd: String?,
         public val title: String,
@@ -76,6 +85,8 @@ public interface SessionGroupsRenderer {
         onToggleLimit: (SessionGroupKey) -> Unit,
         onOpen: (SessionGroupRow.Entry) -> Unit,
         onContextMenu: (SessionGroupRow.Entry, SessionCatalogMenuOrigin) -> Unit,
+        onToggleEnvironment: (String) -> Unit,
+        onNewInEnvironment: (String) -> Unit,
     )
 
     @Composable

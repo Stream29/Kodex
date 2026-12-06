@@ -41,7 +41,7 @@ val mosaicSessionGroupsRendererTest by testSuite {
                     Row {
                         renderer.Panel(
                             listOf(groupHeader().copy(cwd = path), sessionRow(3, "Adjacent session")),
-                            false, {}, {}, {}, { created = it }, {}, {}, {}, { _, _ -> },
+                            false, {}, {}, {}, { created = it }, {}, {}, {}, { _, _ -> }, {}, {},
                         )
                         Text(List(8) { row ->
                             if (row == 7 && created != null) "Created session" else "#".repeat(available + 1)
@@ -82,7 +82,7 @@ val mosaicSessionGroupsRendererTest by testSuite {
                         Spacer(Modifier.width(inset))
                         renderer.Panel(
                             listOf(groupHeader().copy(cwd = path)),
-                            false, {}, {}, {}, {}, {}, {}, {}, { _, _ -> },
+                            false, {}, {}, {}, {}, {}, {}, {}, { _, _ -> }, {}, {},
                         )
                     }
                     renderer.Overlays()
@@ -97,7 +97,7 @@ val mosaicSessionGroupsRendererTest by testSuite {
             hostWidth = PanelWidth + 1
             inset = 0
             val noRoom = awaitText("[+][…]", absent = "/flip-path/")
-            assertTrue(noRoom.lines()[1].startsWith("▾ No directory"), noRoom)
+            assertTrue(noRoom.lines()[1].startsWith(" ▾ No directory"), noRoom)
         }
     }
 
@@ -125,6 +125,8 @@ val mosaicSessionGroupsRendererTest by testSuite {
                                 onToggleLimit = {},
                                 onOpen = {},
                                 onContextMenu = { _, _ -> },
+                                onToggleEnvironment = {},
+                                onNewInEnvironment = {},
                             )
                         } else {
                             Text("Panel closed")
@@ -191,6 +193,8 @@ val mosaicSessionGroupsRendererTest by testSuite {
                             onToggleLimit = {},
                             onOpen = { opened += it.entry.rootAgentId },
                             onContextMenu = { row, origin -> context = row to origin },
+                            onToggleEnvironment = {},
+                            onNewInEnvironment = {},
                         )
                         context?.let { (row, origin) ->
                             renderer.ContextMenu(
@@ -256,6 +260,8 @@ val mosaicSessionGroupsRendererTest by testSuite {
                         onToggleLimit = {},
                         onOpen = {},
                         onContextMenu = { _, _ -> },
+                        onToggleEnvironment = {},
+                        onNewInEnvironment = {},
                     )
                     renderer.Overlays()
                 }
@@ -265,15 +271,25 @@ val mosaicSessionGroupsRendererTest by testSuite {
         }
     }
 
-    test("same cwd across local and macbook environments renders distinct non-merged group rows and + keys") {
+    test("three-level env-path-session rows render distinct environments, directories, and + targets") {
         val sharedCwd = "/workspace/app"
         val createdInGroups = mutableListOf<SessionGroupKey>()
+        val createdInEnvs = mutableListOf<String>()
+        val toggledEnvs = mutableListOf<String>()
         val toggledGroups = mutableListOf<SessionGroupKey>()
         val rows = listOf(
+            SessionGroupRow.EnvironmentHeader(
+                environmentId = "local",
+                title = "local",
+                status = EnvironmentStatus.Online,
+                expanded = true,
+                hasRunning = false,
+                directoryCount = 1,
+            ),
             SessionGroupRow.Header(
                 cwd = sharedCwd,
                 title = "app",
-                subtitle = "local",
+                subtitle = null,
                 expanded = true,
                 showArchived = false,
                 hasRunning = false,
@@ -287,10 +303,18 @@ val mosaicSessionGroupsRendererTest by testSuite {
                 selected = false,
                 environmentId = "local",
             ),
+            SessionGroupRow.EnvironmentHeader(
+                environmentId = "macbook",
+                title = "macbook",
+                status = EnvironmentStatus.Offline,
+                expanded = true,
+                hasRunning = false,
+                directoryCount = 1,
+            ),
             SessionGroupRow.Header(
                 cwd = sharedCwd,
                 title = "app",
-                subtitle = "macbook (offline)",
+                subtitle = null,
                 expanded = true,
                 showArchived = false,
                 hasRunning = false,
@@ -320,24 +344,30 @@ val mosaicSessionGroupsRendererTest by testSuite {
                         onToggleLimit = {},
                         onOpen = {},
                         onContextMenu = { _, _ -> },
+                        onToggleEnvironment = { toggledEnvs += it },
+                        onNewInEnvironment = { createdInEnvs += it },
                     )
                     renderer.Overlays()
                 }
             }
             val lines = screen.lines()
-            assertTrue("[local]" in lines[1], screen)
-            assertTrue("  [Local session]" in lines[2], screen)
-            assertTrue("[macbook offline]" in lines[3], screen)
-            assertTrue("  [Mac session]" in lines[4], screen)
+            assertTrue("▾ ● local" in lines[1], screen)
+            assertTrue(lines[2].startsWith(" ▾ app"), screen)
+            assertTrue("  [Local session]" in lines[3], screen)
+            assertTrue("▾ ● macbook (offline)" in lines[4], screen)
+            assertTrue(lines[5].startsWith(" ▾ app"), screen)
+            assertTrue("  [Mac session]" in lines[6], screen)
             assertTrue(lines.all { it.length <= 34 }, screen)
 
-            val plusColLocal = lines[1].indexOf("[+]") + 1
-            val plusColMac = lines[3].indexOf("[+]") + 1
-            click(plusColLocal, 1)
-            click(plusColMac, 3)
-            click(2, 3)
-            awaitText("[macbook offline]")
+            click(lines[1].indexOf("[+]") + 1, 1)
+            click(lines[2].indexOf("[+]") + 1, 2)
+            click(lines[5].indexOf("[+]") + 1, 5)
+            click(2, 4)
+            click(2, 5)
+            awaitText("▾ ● macbook (offline)")
         }
+        assertEquals(listOf("local"), createdInEnvs)
+        assertEquals(listOf("macbook"), toggledEnvs)
         assertEquals(
             listOf(
                 SessionGroupKey(environmentId = "local", cwd = sharedCwd),

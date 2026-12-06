@@ -25,6 +25,7 @@ public actual fun SessionGroupsContent(
     onNewSession: suspend () -> Unit,
     onNewInGroup: suspend (SessionGroupKey) -> Unit,
     onFailure: (Throwable) -> Unit,
+    onNewInEnvironment: suspend (String) -> Unit,
 ) {
     key(viewModel) {
         val scope = rememberCoroutineScope()
@@ -32,6 +33,7 @@ public actual fun SessionGroupsContent(
         val failure = rememberUpdatedState(onFailure)
         val requestNewSession = rememberUpdatedState(onNewSession)
         val requestNew = rememberUpdatedState(onNewInGroup)
+        val requestNewInEnvironment = rememberUpdatedState(onNewInEnvironment)
         val state by viewModel.state.collectAsState()
         val environments by viewModel.environments.collectAsState()
         val delete by viewModel.deleteTarget.collectAsState()
@@ -81,6 +83,14 @@ public actual fun SessionGroupsContent(
             },
             onContextMenu = { row, origin ->
                 if (origin.isPlaced && contains(row)) menu = SessionGroupMenu(row, origin)
+            },
+            onToggleEnvironment = { envId -> viewModel.toggleEnvironment(envId, focused.value) },
+            onNewInEnvironment = { envId ->
+                runCommand {
+                    if (envId.isNotBlank() && viewModel.state.value.visibleGroups.orEmpty().any { it.environmentId == envId }) {
+                        requestNewInEnvironment.value(envId)
+                    }
+                }
             },
         )
         menu?.let { captured ->

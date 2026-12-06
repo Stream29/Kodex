@@ -23,4 +23,5 @@ public expect fun SessionGroupsContent(
     onNewSession: suspend () -> Unit,
     onNewInGroup: suspend (SessionGroupKey) -> Unit,
     onFailure: (Throwable) -> Unit,
+    onNewInEnvironment: suspend (String) -> Unit,
 )

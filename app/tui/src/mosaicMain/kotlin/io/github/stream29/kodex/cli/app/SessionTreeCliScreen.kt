@@ -330,6 +330,10 @@ public actual fun SessionTreeCliScreen(
                                                 else viewModel.selectNewSessionInDirectory(groupCwd, group.environmentId)
                                             },
                                             onFailure = onOperationFailure,
+                                            onNewInEnvironment = { environmentId ->
+                                                overlays.clear()
+                                                viewModel.selectNewSessionInEnvironment(environmentId)
+                                            },
                                         )
                                     }
                                 }

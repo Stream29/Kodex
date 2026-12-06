@@ -38,6 +38,8 @@ val offscreenRunningSpinnerTest by testSuite {
                 onToggleLimit = {},
                 onOpen = {},
                 onContextMenu = { _, _ -> },
+                onToggleEnvironment = {},
+                onNewInEnvironment = {},
             )
         }
         try {

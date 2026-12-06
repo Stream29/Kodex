@@ -58,7 +58,7 @@ val offscreenSessionGroupsTest by testSuite {
                 Box(Modifier.width(240.dp)) {
                     renderer.Panel(
                         listOf(header, entry), false, {}, {}, {}, { created += it.cwd }, {}, {}, {},
-                        { row, origin -> menu = row to origin },
+                        { row, origin -> menu = row to origin }, {}, {},
                     )
                 }
             }
@@ -118,7 +118,7 @@ val offscreenSessionGroupsTest by testSuite {
                 Box(Modifier.width(240.dp)) {
                     rememberComposeSessionGroupsRenderer().Panel(
                         listOf(SessionGroupRow.Header(path, "project", null, true, false, false)),
-                        false, {}, {}, {}, {}, {}, {}, {}, { _, _ -> },
+                        false, {}, {}, {}, {}, {}, {}, {}, { _, _ -> }, {}, {},
                     )
                 }
             }
@@ -141,7 +141,7 @@ val offscreenSessionGroupsTest by testSuite {
         val scene = OffscreenScene.create(width = 240, height = 210) {
             rememberComposeSessionGroupsRenderer().Panel(
                 listOf(SessionGroupRow.Header(path, "project", null, true, false, false)),
-                false, {}, {}, {}, {}, {}, {}, {}, { _, _ -> },
+                false, {}, {}, {}, {}, {}, {}, {}, { _, _ -> }, {}, {},
             )
         }
         try {
@@ -248,6 +248,8 @@ val offscreenSessionGroupsTest by testSuite {
                 onToggleLimit = { if (it.cwd == path) showAll = !showAll },
                 onOpen = { events += "open" to it.cwd },
                 onContextMenu = { _, _ -> error("Primary click must not open a context menu") },
+                onToggleEnvironment = {},
+                onNewInEnvironment = {},
             )
         }
         try {
@@ -310,26 +312,36 @@ val offscreenSessionGroupsTest by testSuite {
         } finally { scene.close() }
     } }
 
-    test("collapsed and expanded groups keep accessible running indicators") { offscreenTest {
+    test("collapsed and expanded groups keep accessible running indicators without duplicate spinners") { offscreenTest {
+        var envExpanded by mutableStateOf(false)
         var expanded by mutableStateOf(false)
-        val scene = OffscreenScene.create(width = 210, height = 215) {
+        val scene = OffscreenScene.create(width = 210, height = 240) {
             rememberComposeSessionGroupsRenderer().Panel(
                 buildList {
-                    add(SessionGroupRow.Header("/running", "running", null, expanded, false, true))
-                    if (expanded) add(SessionGroupRow.Entry("/running", SessionCatalogEntry(AgentId(3), "Working", running = true), false))
+                    add(SessionGroupRow.EnvironmentHeader("env-run", "Mac", EnvironmentStatus.Online, envExpanded, true, 1))
+                    if (envExpanded) {
+                        add(SessionGroupRow.Header("/running", "running", null, expanded, false, true, environmentId = "env-run", environmentLabel = "Mac"))
+                        if (expanded) {
+                            add(SessionGroupRow.Entry("/running", SessionCatalogEntry(AgentId(3), "Working", running = true), false, environmentId = "env-run"))
+                        }
+                    }
                 },
-                false, {}, {}, { expanded = !expanded }, {}, {}, {}, {}, { _, _ -> },
+                false, {}, {}, { expanded = !expanded }, {}, {}, {}, {}, { _, _ -> }, { envExpanded = !envExpanded }, {},
             )
         }
         try {
             fun indicators() = scene.nodes().count {
                 it.config.getOrNull(SemanticsProperties.ProgressBarRangeInfo) == ProgressBarRangeInfo.Indeterminate
             }
-            scene.settle(waitForIdle = false) { scene.hasDescription("/running") && indicators() == 1 }
-            assertEquals("Collapsed; Running", scene.control("/running").config.getOrNull(SemanticsProperties.StateDescription))
-            scene.clickDescription("/running")
-            scene.settle(waitForIdle = false) { scene.hasText("Working") && indicators() == 2 }
-            assertEquals("Expanded; Running", scene.control("/running").config.getOrNull(SemanticsProperties.StateDescription))
+            scene.settle(waitForIdle = false) { scene.hasDescription("Mac") && indicators() == 1 }
+            assertEquals("Collapsed; Running", scene.control("Mac").config.getOrNull(SemanticsProperties.StateDescription))
+            scene.clickDescription("Mac")
+            scene.settle(waitForIdle = false) { scene.hasDescription("/running (Mac)") && indicators() == 1 }
+            assertEquals("Expanded; Running", scene.control("Mac").config.getOrNull(SemanticsProperties.StateDescription))
+            assertEquals("Collapsed; Running", scene.control("/running (Mac)").config.getOrNull(SemanticsProperties.StateDescription))
+            scene.clickDescription("/running (Mac)")
+            scene.settle(waitForIdle = false) { scene.hasText("Working") && indicators() == 1 }
+            assertEquals("Expanded; Running", scene.control("/running (Mac)").config.getOrNull(SemanticsProperties.StateDescription))
             assertEquals("Running", scene.control("Working").config.getOrNull(SemanticsProperties.StateDescription))
         } finally { scene.close() }
     } }
@@ -360,6 +372,8 @@ val offscreenSessionGroupsTest by testSuite {
                     false, {}, {}, {}, {}, {}, {},
                     onOpen = { commands += "open" to it.entry.rootAgentId },
                     onContextMenu = { row, origin -> menu = row to origin },
+                    onToggleEnvironment = {},
+                    onNewInEnvironment = {},
                 )
                 menu?.let { request ->
                     fun dismiss() { if (menu === request) menu = null }
@@ -426,16 +440,26 @@ val offscreenSessionGroupsTest by testSuite {
         }
     }
 
-    test("identical cwd across local and macbook environments renders distinct non-merged groups and + targets") {
+    test("three-level env-path-session renders distinct environment headers, directory rows, and + targets") {
         offscreenTest {
             val sharedPath = "/workspace/app"
+            val createdInEnvs = mutableListOf<String>()
+            val toggledEnvs = mutableListOf<String>()
             val createdInGroups = mutableListOf<SessionGroupKey>()
             val toggledGroups = mutableListOf<SessionGroupKey>()
             val rows = listOf(
+                SessionGroupRow.EnvironmentHeader(
+                    environmentId = "local",
+                    title = "local (localhost)",
+                    status = EnvironmentStatus.Online,
+                    expanded = true,
+                    hasRunning = false,
+                    directoryCount = 1,
+                ),
                 SessionGroupRow.Header(
                     cwd = sharedPath,
                     title = "app",
-                    subtitle = "local (localhost)",
+                    subtitle = null,
                     expanded = true,
                     showArchived = false,
                     hasRunning = false,
@@ -449,10 +473,18 @@ val offscreenSessionGroupsTest by testSuite {
                     selected = false,
                     environmentId = "local",
                 ),
+                SessionGroupRow.EnvironmentHeader(
+                    environmentId = "macbook",
+                    title = "MacBook Pro",
+                    status = EnvironmentStatus.Offline,
+                    expanded = true,
+                    hasRunning = false,
+                    directoryCount = 1,
+                ),
                 SessionGroupRow.Header(
                     cwd = sharedPath,
                     title = "app",
-                    subtitle = "MacBook Pro (offline)",
+                    subtitle = null,
                     expanded = true,
                     showArchived = false,
                     hasRunning = false,
@@ -467,7 +499,7 @@ val offscreenSessionGroupsTest by testSuite {
                     environmentId = "macbook",
                 ),
             )
-            val scene = OffscreenScene.create(width = 280, height = 360) {
+            val scene = OffscreenScene.create(width = 280, height = 420) {
                 rememberComposeSessionGroupsRenderer().Panel(
                     rows = rows,
                     showArchivedDirectories = false,
@@ -479,6 +511,8 @@ val offscreenSessionGroupsTest by testSuite {
                     onToggleLimit = {},
                     onOpen = {},
                     onContextMenu = { _, _ -> },
+                    onToggleEnvironment = { toggledEnvs += it },
+                    onNewInEnvironment = { createdInEnvs += it },
                 )
             }
             try {
@@ -486,14 +520,21 @@ val offscreenSessionGroupsTest by testSuite {
                     scene.hasText("Local build") &&
                         scene.hasText("Mac iOS test") &&
                         scene.hasText("local (localhost)") &&
-                        scene.hasText("MacBook Pro (offline)")
+                        scene.hasText("MacBook Pro") &&
+                        scene.hasText("(offline)")
                 }
+                assertEquals(
+                    "Expanded; Offline",
+                    scene.control("MacBook Pro").config.getOrNull(SemanticsProperties.StateDescription),
+                )
                 assertEquals(
                     "Expanded; Offline",
                     scene.control("$sharedPath (MacBook Pro)").config.getOrNull(SemanticsProperties.StateDescription),
                 )
+                scene.clickDescription("New session in local (localhost)")
                 scene.clickDescription("New session in $sharedPath (local (localhost))")
                 scene.clickDescription("New session in $sharedPath (MacBook Pro)")
+                assertEquals(listOf("local"), createdInEnvs)
                 assertEquals(
                     listOf(
                         SessionGroupKey(environmentId = "local", cwd = sharedPath),
@@ -501,7 +542,9 @@ val offscreenSessionGroupsTest by testSuite {
                     ),
                     createdInGroups,
                 )
-                scene.clickDescription("$sharedPath (macbook)".let { "$sharedPath (MacBook Pro)" })
+                scene.clickDescription("MacBook Pro")
+                scene.clickDescription("$sharedPath (MacBook Pro)")
+                assertEquals(listOf("macbook"), toggledEnvs)
                 assertEquals(listOf(SessionGroupKey(environmentId = "macbook", cwd = sharedPath)), toggledGroups)
             } finally { scene.close() }
         }

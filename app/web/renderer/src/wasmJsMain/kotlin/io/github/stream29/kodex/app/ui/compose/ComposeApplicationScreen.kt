@@ -241,6 +241,10 @@ private fun GraphicalApplication(
                                         else viewModel.selectNewSessionInDirectory(groupCwd, group.environmentId)
                                     },
                                     onFailure = onOperationFailure,
+                                    onNewInEnvironment = { environmentId ->
+                                        overlays.clear()
+                                        viewModel.selectNewSessionInEnvironment(environmentId)
+                                    },
                                 )
                             } else {
                                 Row(

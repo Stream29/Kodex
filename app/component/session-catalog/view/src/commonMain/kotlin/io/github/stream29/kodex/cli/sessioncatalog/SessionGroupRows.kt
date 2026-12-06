@@ -7,6 +7,8 @@ import io.github.stream29.kodex.app.sessioncatalog.contract.key
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 
+internal const val UnboundEnvironmentTitle: String = "未绑定环境"
+
 internal fun SessionGroupsState.rows(
     focus: SessionGroupFocus?,
     environments: List<EnvironmentDescriptor> = emptyList(),
@@ -16,93 +18,72 @@ internal fun SessionGroupsState.rows(
         return listOf(if (this.groups.orEmpty().isEmpty()) SessionGroupRow.Empty else SessionGroupRow.OnlyArchived)
     }
     val envById = environments.associateBy { it.environmentId.value }
-    val labels = sessionGroupLabels(groups.map { it.key }, envById)
+    val groupsByEnv = groups.groupBy { it.environmentId }
     return buildList {
-        groups.forEach { group ->
-            val key = group.key
-            val cwd = group.cwd
-            val envId = group.environmentId
+        groupsByEnv.forEach { (envId, envGroups) ->
             val descriptor = envById[envId]
             val envLabel = environmentLabel(envId, descriptor)
-            val (title, subtitle) = labels.getValue(key)
-            val expanded = isExpanded(key, focus)
-            val showArchived = includesArchived(group)
+            val envTitle = envLabel ?: UnboundEnvironmentTitle
+            val envExpanded = isEnvironmentExpanded(envId, focus)
             add(
-                SessionGroupRow.Header(
-                    cwd = cwd,
-                    title = title,
-                    subtitle = subtitle,
-                    expanded = expanded,
-                    showArchived = showArchived,
-                    hasRunning = group.hasRunning,
-                    canToggleArchived = group.hasUnarchived,
+                SessionGroupRow.EnvironmentHeader(
                     environmentId = envId,
-                    environmentLabel = envLabel,
-                    environmentStatus = descriptor?.status,
+                    title = envTitle,
+                    status = descriptor?.status,
+                    expanded = envExpanded,
+                    hasRunning = envGroups.any { it.hasRunning },
+                    directoryCount = envGroups.size,
                 ),
             )
-            if (!expanded) return@forEach
-            val page = pages[key]
-            if (page == null) {
-                add(SessionGroupRow.LoadingEntries(cwd, envId))
-                return@forEach
+            if (!envExpanded) return@forEach
+            // Disambiguate duplicate directory basenames only within the same environment.
+            val labels = groupLabels(envGroups.map { it.cwd })
+            envGroups.forEach { group ->
+                val key = group.key
+                val cwd = group.cwd
+                val (title, subtitle) = labels.getValue(cwd)
+                val expanded = isDirectoryExpanded(key, focus)
+                val showArchived = includesArchived(group)
+                add(
+                    SessionGroupRow.Header(
+                        cwd = cwd,
+                        title = title,
+                        subtitle = subtitle,
+                        expanded = expanded,
+                        showArchived = showArchived,
+                        hasRunning = group.hasRunning,
+                        canToggleArchived = group.hasUnarchived,
+                        environmentId = envId,
+                        environmentLabel = envLabel,
+                        environmentStatus = descriptor?.status,
+                    ),
+                )
+                if (!expanded) return@forEach
+                val page = pages[key]
+                if (page == null) {
+                    add(SessionGroupRow.LoadingEntries(cwd, envId))
+                    return@forEach
+                }
+                // Keep successful rows until the new request completes, but never
+                // expose archived entries after the user disables their visibility.
+                val visible = if (showArchived) page.entries else page.entries.filterNot { it.archived }
+                val all = key in expandedLimitGroups
+                val entries = if (all) visible else visible.take(5)
+                entries.forEach { entry ->
+                    add(SessionGroupRow.Entry(cwd, entry, focus?.agentId == entry.rootAgentId, envId))
+                }
+                val hidden = page.hiddenCount + (visible.size - entries.size)
+                if (all) add(SessionGroupRow.Limit(cwd, null, envId))
+                else if (hidden > 0) add(SessionGroupRow.Limit(cwd, hidden, envId))
             }
-            // Keep successful rows until the new request completes, but never
-            // expose archived entries after the user disables their visibility.
-            val visible = if (showArchived) page.entries else page.entries.filterNot { it.archived }
-            val all = key in expandedLimitGroups
-            val entries = if (all) visible else visible.take(5)
-            entries.forEach { entry ->
-                add(SessionGroupRow.Entry(cwd, entry, focus?.agentId == entry.rootAgentId, envId))
-            }
-            val hidden = page.hiddenCount + (visible.size - entries.size)
-            if (all) add(SessionGroupRow.Limit(cwd, null, envId))
-            else if (hidden > 0) add(SessionGroupRow.Limit(cwd, hidden, envId))
         }
     }
 }
 
 internal data class SessionDirectoryLabel(val title: String, val subtitle: String?)
 
-/** Exact keys remain unchanged; paths and environments are used only to disambiguate display labels. */
-internal fun sessionGroupLabels(
-    keys: List<SessionGroupKey>,
-    environments: Map<String, EnvironmentDescriptor> = emptyMap(),
-): Map<SessionGroupKey, SessionDirectoryLabel> {
-    val keysByTitle = keys.groupBy { directoryTitle(it.cwd) }
-    return buildMap {
-        keysByTitle.forEach { (title, matchingKeys) ->
-            val distinctPaths = matchingKeys.map { it.cwd }.distinct()
-            val pathLabels = if (distinctPaths.size > 1) {
-                groupLabels(distinctPaths)
-            } else {
-                emptyMap()
-            }
-            matchingKeys.forEach { key ->
-                val pathSubtitle = pathLabels[key.cwd]?.subtitle
-                val envName = formatEnvironmentBadge(key.environmentId, environments[key.environmentId])
-                val subtitle = when {
-                    envName == null -> pathSubtitle
-                    pathSubtitle == null -> envName
-                    else -> "$envName · $pathSubtitle"
-                }
-                put(key, SessionDirectoryLabel(title, subtitle))
-            }
-        }
-    }
-}
-
 private fun environmentLabel(environmentId: String, descriptor: EnvironmentDescriptor?): String? =
     descriptor?.displayName?.takeIf(String::isNotBlank) ?: environmentId.takeIf(String::isNotBlank)
-
-private fun formatEnvironmentBadge(environmentId: String, descriptor: EnvironmentDescriptor?): String? {
-    val baseName = environmentLabel(environmentId, descriptor) ?: return null
-    return when (descriptor?.status) {
-        EnvironmentStatus.Offline -> "$baseName (offline)"
-        EnvironmentStatus.Revoked -> "$baseName (revoked)"
-        EnvironmentStatus.Online, null -> baseName
-    }
-}
 
 /** Exact keys remain unchanged; paths are parsed only to choose display labels. */
 internal fun groupLabels(cwds: List<String?>): Map<String?, SessionDirectoryLabel> {

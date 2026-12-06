@@ -40,9 +40,17 @@ internal class SessionGroupFeed(private val reads: SessionGroupReads) {
     fun toggleArchivedDirectories() =
         mutableState.update { it.copy(showArchivedDirectories = !it.showArchivedDirectories) }
 
+    fun toggleEnvironment(environmentId: String, focus: SessionGroupFocus?) = mutableState.update { state ->
+        if (state.visibleGroups.orEmpty().none { it.environmentId == environmentId }) state
+        else state.copy(
+            manualEnvironmentExpansion = state.manualEnvironmentExpansion +
+                (environmentId to !state.isEnvironmentExpanded(environmentId, focus)),
+        )
+    }
+
     fun toggleGroup(key: SessionGroupKey, focus: SessionGroupFocus?) = mutableState.update { state ->
         if (state.visibleGroups.orEmpty().none { it.key == key }) state
-        else state.copy(manualExpansion = state.manualExpansion + (key to !state.isExpanded(key, focus)))
+        else state.copy(manualExpansion = state.manualExpansion + (key to !state.isDirectoryExpanded(key, focus)))
     }
 
     fun toggleArchived(key: SessionGroupKey) = mutableState.update { state ->
@@ -61,7 +69,9 @@ internal class SessionGroupFeed(private val reads: SessionGroupReads) {
                 launch { observeSummaries(onFailure) }
                 val jobs = mutableMapOf<SessionGroupKey, Job>()
                 val expansion = state.distinctUntilChanged { old, new ->
-                    old.groups === new.groups && old.manualExpansion === new.manualExpansion &&
+                    old.groups === new.groups &&
+                        old.manualEnvironmentExpansion === new.manualEnvironmentExpansion &&
+                        old.manualExpansion === new.manualExpansion &&
                         old.showArchivedDirectories == new.showArchivedDirectories
                 }
                 combine(expansion, focus) { state, focused ->
