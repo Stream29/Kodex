@@ -51,7 +51,6 @@ import io.github.stream29.kodex.cli.components.tuiColorSchemeFor
 import io.github.stream29.kodex.cli.sessioncatalog.SessionGroupsContent
 import io.github.stream29.kodex.cli.sessioncatalog.rememberMosaicSessionGroupsRenderer
 import io.github.stream29.kodex.cli.sessiontabbar.MosaicApplicationTabBar
-import io.github.stream29.kodex.cli.sessiontabbar.MosaicSessionTabMenuPlacement
 import io.github.stream29.kodex.cli.settings.NewLineKey
 import io.github.stream29.kodex.cli.settings.SidebarContent
 import io.github.stream29.kodex.cli.settings.ToolWindowId
@@ -103,10 +102,6 @@ public actual fun SessionTreeCliScreen(
     val acpHistoryStates = remember(viewModel) { mutableListOf<Pair<AcpSessionTabViewModel, LazyListState>>() }
     acpHistoryStates.removeAll { (owner, _) -> acpTabs.none { it === owner } }
     val selectedAcpTab = (navigation.selectedApplicationTab as? ApplicationTab.AcpSession)?.tab
-    var acpTabMenu by remember(viewModel) { mutableStateOf<Pair<AcpSessionTabViewModel, MosaicSessionTabMenuPlacement>?>(null) }
-    LaunchedEffect(acpTabs, popup) {
-        if (popup != ApplicationPopupState.Closed || acpTabs.none { it === acpTabMenu?.first }) acpTabMenu = null
-    }
     val agentSummary = summarizeOpenAgents(tabStates)
     TerminalTitleEffect(agentSummary.agentCount, agentSummary.runningAgentCount)
 
@@ -251,13 +246,11 @@ public actual fun SessionTreeCliScreen(
                     builtIn = tabProjection,
                     columns = columns,
                     onOperationFailure = onOperationFailure,
-                    onOpenTabMenu = { request ->
-                        acpTabMenu = null
-                        overlays.openMenu(ApplicationOverlayMenu.Tab(request))
-                    },
-                    onOpenAcpTabMenu = { tab, placement ->
-                        overlays.clear()
-                        acpTabMenu = tab to placement
+                    onOpenTabMenu = { overlays.openMenu(ApplicationOverlayMenu.Tab(it)) },
+                    onOpenAcpTabMenu = {
+                        if (viewModel.popup.value == ApplicationPopupState.Closed) {
+                            overlays.openMenu(ApplicationOverlayMenu.AcpTab(it))
+                        }
                     },
                 )
                 if (rows >= ApplicationTopBarRows) {
@@ -572,6 +565,11 @@ public actual fun SessionTreeCliScreen(
                     val current = overlays.menu as? ApplicationOverlayMenu.History
                     if (current?.opening === expected) overlays.dismissMenu(current) else false
                 },
+                acpTabOpening = (overlays.menu as? ApplicationOverlayMenu.AcpTab)?.opening,
+                admitAcpTab = { expected ->
+                    val current = overlays.menu as? ApplicationOverlayMenu.AcpTab
+                    if (current?.opening === expected) overlays.dismissMenu(current) else false
+                },
                 focusEditedComposer = { owner ->
                     if (currentSelectedAgent === owner) currentComposerFocusRequester.requestFocus()
                 },
@@ -582,20 +580,6 @@ public actual fun SessionTreeCliScreen(
                     viewModel = runtimeConfiguration,
                     dropdowns = runtimeDropdowns,
                 )
-            }
-            acpTabMenu?.let { opening ->
-                val (tab, placement) = opening
-                if (popup == ApplicationPopupState.Closed && acpTabs.any { it === tab }) {
-                    TuiContextMenu(
-                        expanded = true,
-                        onDismissRequest = { acpTabMenu = null },
-                        anchor = placement.anchor,
-                        clickPosition = placement.clickPosition,
-                        backgroundColor = TuiTheme.colorScheme.surfaceContainer,
-                    ) {
-                        TuiPopupMenuItem("close", { runWindowCommand { viewModel.closeAcpTab(tab) } }) { Text("Close tab") }
-                    }
-                }
             }
             ApplicationPopupContent(
                 viewModel, popup, rememberMosaicApplicationPopupRenderer(), onOperationFailure, openMcpUrl,

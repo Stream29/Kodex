@@ -54,12 +54,18 @@ private class ComposeApplicationPopups(
         SettingsContent(viewModel, withAcpSettings(settings, viewModel.acp), onClose, onLogin, LocalGraphicalHostCapabilities.current)
     }
     @Composable
-    override fun Rename(viewModel: SessionRenameViewModel, onClose: () -> Unit) { settings.Rename(viewModel, onClose) }
+    override fun Rename(viewModel: SessionRenameViewModel, onClose: () -> Unit, onFailure: (Throwable) -> Unit) {
+        ComposeSessionRenamePopup(viewModel, onClose, onFailure)
+    }
     @Composable
     override fun Delete(viewModel: SessionDeleteViewModel, onClose: () -> Unit) {
         SessionDeleteContent(viewModel, onClose, onResult = { onClose() }) { content ->
             ApplicationDialog("Delete Session", onClose, content)
         }
+    }
+    @Composable
+    override fun DeleteAcp(onClose: () -> Unit, content: @Composable () -> Unit) {
+        ApplicationDialog("Delete ACP Session", onClose, content)
     }
     @Composable
     override fun Login(viewModel: OpenAiLoginViewModel, onClose: () -> Unit) {

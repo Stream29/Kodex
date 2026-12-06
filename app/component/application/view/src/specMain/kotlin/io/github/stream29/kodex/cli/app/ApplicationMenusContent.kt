@@ -25,4 +25,6 @@ public expect fun ApplicationMenusContent(
     admitHistory: (ApplicationHistoryMenuOpening) -> Boolean,
     focusEditedComposer: (AgentViewModel) -> Unit,
     onOperationFailure: (Throwable) -> Unit,
+    acpTabOpening: ApplicationAcpTabMenuTarget? = null,
+    admitAcpTab: (ApplicationAcpTabMenuTarget) -> Boolean = { false },
 ): Unit

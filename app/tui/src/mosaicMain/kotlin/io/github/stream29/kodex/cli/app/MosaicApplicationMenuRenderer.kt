@@ -62,7 +62,9 @@ private fun TuiPopupMenuScope.appendApplicationEntries(entries: List<Application
             is ApplicationMenuEntry.Information -> TuiPopupMenuItem(entry.key, {}, enabled = false) {
                 Column { entry.lines.forEach { Text(it) } }
             }
-            is ApplicationMenuEntry.Action -> TuiPopupMenuItem(entry.key, entry.onClick, dismissOnClick = false) { Text(entry.label) }
+            is ApplicationMenuEntry.Action -> TuiPopupMenuItem(
+                entry.key, entry.onClick, enabled = entry.enabled, dismissOnClick = false,
+            ) { Text(entry.label) }
         }
     }
 }

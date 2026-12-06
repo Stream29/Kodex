@@ -16,6 +16,8 @@ import io.github.stream29.kodex.app.pathpicker.contract.*
 import io.github.stream29.kodex.app.pathpicker.createDirectoryPickerViewModel
 import io.github.stream29.kodex.app.session.contract.AgentTabViewModel
 import io.github.stream29.kodex.app.session.contract.PersistedSessionViewModel
+import io.github.stream29.kodex.app.sessionrename.contract.SessionRenameViewModel
+import io.github.stream29.kodex.app.sessionrename.createSessionRenameViewModel
 import io.github.stream29.kodex.app.settings.contract.SettingsPage
 import io.github.stream29.kodex.app.settings.contract.SettingsViewModel
 import io.github.stream29.kodex.app.ui.WithMosaicComponentRenderers
@@ -58,6 +60,10 @@ val acpTuiTest by testSuite(compartment = { TestCompartment.RealTime }) {
                 resolveClientDefaultDirectory = { "/workspace" },
             )
             val clients = createAcpConfigViewModel(scope, business)
+            val tabCommands = mutableListOf<String>()
+            val failures = mutableListOf<Throwable>()
+            val rejectedRename = IllegalStateException("Rename unavailable")
+            var rejectRename = true
             val root = object : ApplicationViewModel by app.viewModel {
                 override val navigation = MutableStateFlow(app.viewModel.navigation.value)
                 override val popup = MutableStateFlow<ApplicationPopupState>(ApplicationPopupState.Closed)
@@ -92,6 +98,54 @@ val acpTuiTest by testSuite(compartment = { TestCompartment.RealTime }) {
                         tabs = navigation.value.tabs.take(1), selection = ApplicationTabSelection.SelectedTab(0),
                     )
                     return true
+                }
+
+                override suspend fun closeAndArchiveAcpSession(target: AcpSessionTabViewModel): Boolean {
+                    assertSame(acp, target)
+                    tabCommands += "archive"
+                    target.applySessionMetadata(fixtureTime, archived = true)
+                    return closeAcpTab(target)
+                }
+
+                override suspend fun unarchiveAcpSession(target: AcpSessionTabViewModel): Boolean {
+                    assertSame(acp, target)
+                    tabCommands += "unarchive"
+                    target.applySessionMetadata(fixtureTime, archived = false)
+                    return true
+                }
+
+                override suspend fun openRenameAcpSessionPopup(target: AcpSessionTabViewModel): ApplicationPopupState.RenameSession {
+                    assertSame(acp, target)
+                    tabCommands += "open rename"
+                    val child = createSessionRenameViewModel(checkNotNull(target.state.value.session).title) {
+                        if (rejectRename) throw rejectedRename
+                        tabCommands += "rename"
+                        target.applySessionMetadata(fixtureTime, title = it)
+                    }
+                    return ApplicationPopupState.RenameSession(object : RenameSessionPopupViewModel, SessionRenameViewModel by child {
+                        override val target: PersistedSessionViewModel? = null
+                    }).also { popup.value = it }
+                }
+
+                override suspend fun openDeleteAcpSessionPopup(target: AcpSessionTabViewModel): ApplicationPopupState.DeleteAcpSession {
+                    assertSame(acp, target)
+                    assertIs<AcpSessionStateValue.Idle>(target.state.value.session?.state)
+                    tabCommands += "open delete"
+                    val child = object : AcpSessionDeleteViewModel {
+                        override val sessionId = target.sessionId
+                        override val name = target.state.value.session?.title
+                        override var isActive = true
+                            private set
+                        override suspend fun delete(): Boolean {
+                            tabCommands += "delete"
+                            closeAcpTab(target)
+                            close()
+                            popup.value = ApplicationPopupState.Closed
+                            return true
+                        }
+                        override fun close() { isActive = false }
+                    }
+                    return ApplicationPopupState.DeleteAcpSession(child).also { popup.value = it }
                 }
 
                 override suspend fun openNewAcpWorkingDirectoryPopup(): ApplicationPopupState.WorkingDirectory {
@@ -135,7 +189,7 @@ val acpTuiTest by testSuite(compartment = { TestCompartment.RealTime }) {
             try { runSettingsRootTest {
                 state.size.value = Terminal.Size(120, 40)
                 val newLineKey = MutableStateFlow(NewLineKey.ShiftEnter)
-                setContentAndSnapshot { SessionTreeCliScreen(root, newLineKey, app.sidebarSettings) }
+                setContentAndSnapshot { SessionTreeCliScreen(root, newLineKey, app.sidebarSettings, onOperationFailure = failures::add) }
                 clickText(awaitRootText("[ACP Sessions]"), "[ACP Sessions]")
                 clickText(awaitRootText("[+]"), "[+]")
                 val launcherScreen = awaitRootText("Start a new ACP session")
@@ -202,12 +256,72 @@ val acpTuiTest by testSuite(compartment = { TestCompartment.RealTime }) {
                 awaitRootText("ACP clients")
                 clickText(awaitRootText("[Close]"), "[Close]")
 
-                val row = awaitRootText("[ACP: ACP demo]").lineSequence().first()
-                val col = row.indexOf("[ACP: ACP demo]") + 1
-                sendMouseEvent(MouseEvent(col, 0, MouseEvent.Type.Press, MouseEvent.Button.Right))
-                sendMouseEvent(MouseEvent(col, 0, MouseEvent.Type.Release))
-                clickText(awaitRootText("Close tab"), "Close tab")
+                suspend fun openTabMenu(title: String): String {
+                    val label = "ACP: $title]"
+                    val row = awaitRootText(label).lineSequence().first()
+                    val col = row.indexOf(label) + 1
+                    assertTrue(col > 0, row)
+                    sendMouseEvent(MouseEvent(col, 0, MouseEvent.Type.Press, MouseEvent.Button.Right))
+                    sendMouseEvent(MouseEvent(col, 0, MouseEvent.Type.Release))
+                    return awaitRootText("Close ACP tab")
+                }
+                val menu = openTabMenu("ACP demo")
+                assertTrue(listOf("ACP Session #1", "Environment: sandbox", "Created at:", "Updated at:",
+                    "Rename Session", "Archive Session and close tab", "Delete Session").all { it in menu }, menu)
+                assertFalse("Stop Session" in menu)
+                clickText(menu, "Close ACP tab")
                 assertSame(builtIn, assertIs<ApplicationTab.BuiltInAgent>(root.navigation.value.tabs.single()).tab)
+                assertEquals(0, acp.stops)
+
+                root.acpCatalog.openSession(acp.sessionId)
+                clickText(openTabMenu("ACP demo"), "Rename Session")
+                awaitRootText("Rename session")
+                val rename = assertIs<ApplicationPopupState.RenameSession>(root.popup.value)
+                assertEquals("ACP demo", rename.viewModel.draftName.value)
+                sendKeyEvent(KeyboardEvent(codepoint = '!'.code))
+                awaitRootText("ACP demo!")
+                sendKeyEvent(KeyboardEvent(codepoint = 13))
+                awaitRootText("Rename session")
+                assertSame(rename, root.popup.value)
+                assertTrue(rename.viewModel.isActive)
+                assertSame(rejectedRename, failures.single())
+                rejectRename = false
+                sendKeyEvent(KeyboardEvent(codepoint = 13))
+                awaitRootText("[ACP: ACP demo!]")
+                assertSame(ApplicationPopupState.Closed, root.popup.value)
+
+                val idle = checkNotNull(acp.state.value.session)
+                acp.state.value = acp.state.value.copy(session = idle.copy(
+                    state = AcpSessionStateValue.Running("turn", AcpRunningPhase.Started),
+                ))
+                awaitRootText("Running…")
+                val runningMenu = openTabMenu("ACP demo!")
+                assertTrue("Delete Session" in runningMenu)
+                assertSame(ApplicationPopupState.Closed, root.popup.value)
+                sendKeyEvent(KeyboardEvent(codepoint = KeyboardEvent.Up)) // Wrap from Rename; skip disabled Delete.
+                awaitSnapshot()
+                sendKeyEvent(KeyboardEvent(codepoint = 13))
+                awaitRootText(builtInLabel)
+                assertEquals(listOf("open rename", "rename", "archive"), tabCommands)
+                assertSame(builtIn, root.navigation.value.selectedTab)
+
+                acp.state.value = acp.state.value.copy(session = idle.copy(archived = true))
+                root.acpCatalog.openSession(acp.sessionId)
+                clickText(openTabMenu("ACP demo!"), "Unarchive Session")
+                assertFalse(checkNotNull(acp.state.value.session).archived)
+                assertSame(acp, assertIs<ApplicationTab.AcpSession>(root.navigation.value.selectedApplicationTab).tab)
+
+                clickText(openTabMenu("ACP demo!"), "Delete Session")
+                val confirmation = awaitRootText("Delete ACP demo!?")
+                assertTrue("Permanently deletes Kodex's session record" in confirmation, confirmation)
+                sendKeyEvent(KeyboardEvent(codepoint = 13)) // Cancel has initial focus.
+                awaitRootText("[ACP: ACP demo!]")
+                assertSame(ApplicationPopupState.Closed, root.popup.value)
+                assertEquals(listOf("open rename", "rename", "archive", "unarchive", "open delete"), tabCommands)
+                clickText(openTabMenu("ACP demo!"), "Delete Session")
+                clickText(awaitRootText("Delete ACP demo!?"), "[Delete]")
+                assertSame(builtIn, root.navigation.value.selectedTab)
+                assertEquals(listOf("open rename", "rename", "archive", "unarchive", "open delete", "open delete", "delete"), tabCommands)
                 assertEquals(0, acp.stops)
             } } finally {
                 (root.popup.value as? ApplicationPopupState.WorkingDirectory)?.viewModel?.close()
@@ -444,6 +558,12 @@ private class RecordingAcpTab(summary: AcpSessionSummary) : AcpSessionTabViewMod
     }
     override fun renameSession(title: String) = error("Unexpected rename")
     override fun setArchived(archived: Boolean) = error("Unexpected archive")
+    override fun applySessionMetadata(updatedAt: Instant, title: String?, archived: Boolean?) {
+        val session = checkNotNull(state.value.session)
+        state.value = state.value.copy(session = session.copy(
+            title = title ?: session.title, archived = archived ?: session.archived, updatedAt = updatedAt,
+        ))
+    }
     override fun close() = Unit
 }
 

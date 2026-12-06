@@ -6,6 +6,8 @@ import io.github.stream29.kodex.app.agent.contract.AgentLifecycleState
 import io.github.stream29.kodex.app.application.contract.ApplicationPopupState
 import io.github.stream29.kodex.app.application.contract.ApplicationViewModel
 import io.github.stream29.kodex.app.application.contract.ApplicationNavigationState
+import io.github.stream29.kodex.app.application.contract.ApplicationTab
+import io.github.stream29.kodex.app.acp.AcpSessionTabViewModel
 import io.github.stream29.kodex.app.session.contract.PersistedSessionViewModel
 import io.github.stream29.kodex.app.session.contract.AgentTabViewModel
 import io.github.stream29.kodex.cli.agent.canEditHistory
@@ -25,9 +27,12 @@ public actual fun ApplicationMenusContent(
     admitHistory: (ApplicationHistoryMenuOpening) -> Boolean,
     focusEditedComposer: (AgentViewModel) -> Unit,
     onOperationFailure: (Throwable) -> Unit,
+    acpTabOpening: ApplicationAcpTabMenuTarget?,
+    admitAcpTab: (ApplicationAcpTabMenuTarget) -> Boolean,
 ) {
     val scope = rememberCoroutineScope()
     val acceptTab by rememberUpdatedState(admitTab)
+    val acceptAcpTab by rememberUpdatedState(admitAcpTab)
     val acceptHistory by rememberUpdatedState(admitHistory)
     val currentAgent by rememberUpdatedState(selectedAgent)
     val focus by rememberUpdatedState(focusEditedComposer)
@@ -49,6 +54,23 @@ public actual fun ApplicationMenusContent(
             catch (cancelled: CancellationException) { throw cancelled }
             catch (failure: Throwable) { report(failure) }
         }
+    }
+    if (acpTabOpening != null) {
+        val target = acpTabOpening.target
+        fun acpCommand(block: suspend () -> Unit) {
+            if (viewModel.popup.value == ApplicationPopupState.Closed && renderer.isTabPlaced(acpTabOpening.placement) &&
+                viewModel.navigation.value.containsAcpTab(target) && acceptAcpTab(acpTabOpening)
+            ) command(block)
+        }
+        ApplicationAcpTabMenuContent(
+            acpTabOpening, navigation.containsAcpTab(target), renderer,
+            onDismiss = { acceptAcpTab(acpTabOpening) },
+            onClose = { acpCommand { viewModel.closeAcpTab(target) } },
+            onCloseAndArchive = { acpCommand { viewModel.closeAndArchiveAcpSession(target) } },
+            onUnarchive = { acpCommand { viewModel.unarchiveAcpSession(target) } },
+            onRename = { acpCommand { viewModel.openRenameAcpSessionPopup(target) } },
+            onDelete = { acpCommand { viewModel.openDeleteAcpSessionPopup(target) } },
+        )
     }
     ApplicationTabMenuContent(
         tabOpening, navigation.builtInTabs.any { it === tabOpening?.target }, renderer,
@@ -94,6 +116,9 @@ public actual fun ApplicationMenusContent(
     )
     AgentHistoryRevertContent(selectedAgent, renderer)
 }
+
+private fun ApplicationNavigationState.containsAcpTab(target: AcpSessionTabViewModel): Boolean =
+    tabs.any { it is ApplicationTab.AcpSession && it.tab === target }
 
 internal fun ApplicationViewModel.isSelectedHistoryAgent(tab: AgentTabViewModel, agent: AgentViewModel): Boolean =
     navigation.value.selectedTab === tab && tab.agent.value === agent &&

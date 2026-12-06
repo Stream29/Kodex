@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.app.application.contract
 
+import io.github.stream29.kodex.acp.contract.AcpSessionId
 import io.github.stream29.kodex.app.workingdirectory.contract.WorkingDirectoryViewModel
 import io.github.stream29.kodex.app.session.contract.PersistedSessionViewModel
 import io.github.stream29.kodex.app.session.contract.AgentTabViewModel
@@ -48,6 +49,9 @@ public sealed interface ApplicationPopupState {
         public val viewModel: SessionDeleteViewModel,
     ) : Open
 
+    /** Deletes Kodex's ACP record and history, not files on the remote device. */
+    public class DeleteAcpSession(public val viewModel: AcpSessionDeleteViewModel) : Open
+
     /** Render Login instead of Settings; dismissal restores the same Settings child. */
     public class Login(
         public val viewModel: OpenAiLoginViewModel,
@@ -64,4 +68,15 @@ public sealed interface ApplicationPopupState {
 public interface RenameSessionPopupViewModel : SessionRenameViewModel {
     /** Optional exact tab owner; directory Rename need not open or select a tab. */
     public val target: PersistedSessionViewModel?
+}
+
+/** A deletion confirmation bound to one exact ACP tab opening. */
+public interface AcpSessionDeleteViewModel : AutoCloseable {
+    public val sessionId: AcpSessionId
+    public val name: String?
+    public val isActive: Boolean
+
+    /** Returns false if deletion is rejected or the record no longer exists. Failures propagate. */
+    public suspend fun delete(): Boolean
+    override fun close()
 }

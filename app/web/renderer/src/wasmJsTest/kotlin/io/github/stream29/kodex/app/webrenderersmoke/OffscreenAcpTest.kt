@@ -5,6 +5,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsNode
@@ -14,10 +15,15 @@ import androidx.compose.ui.text.AnnotatedString
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.acp.contract.*
 import io.github.stream29.kodex.app.acp.*
-import io.github.stream29.kodex.app.application.contract.ApplicationTab
-import io.github.stream29.kodex.app.application.contract.ApplicationTabSelection
+import io.github.stream29.kodex.app.application.contract.*
+import io.github.stream29.kodex.app.history.contract.item.MessageHistoryItemState
+import io.github.stream29.kodex.app.history.contract.item.MessageHistoryItemViewModel
 import io.github.stream29.kodex.app.pathpicker.contract.*
 import io.github.stream29.kodex.app.pathpicker.createDirectoryPickerViewModel
+import io.github.stream29.kodex.app.session.contract.PersistedSessionLifecycleState
+import io.github.stream29.kodex.app.session.contract.PersistedSessionViewModel
+import io.github.stream29.kodex.app.sessionrename.contract.SessionRenameViewModel
+import io.github.stream29.kodex.app.sessionrename.createSessionRenameViewModel
 import io.github.stream29.kodex.app.settings.contract.SettingsPage
 import io.github.stream29.kodex.app.ui.BrowserUiRenderer
 import io.github.stream29.kodex.app.ui.UiRenderer
@@ -26,8 +32,14 @@ import io.github.stream29.kodex.app.ui.WithUiRenderer
 import io.github.stream29.kodex.app.ui.compose.*
 import io.github.stream29.kodex.app.workingdirectory.contract.WorkspaceDirectoryViewModel
 import io.github.stream29.kodex.app.workingdirectory.createWorkspaceDirectoryViewModel
-import io.github.stream29.kodex.cli.app.collectApplicationTabBar
+import io.github.stream29.kodex.cli.app.*
+import io.github.stream29.kodex.cli.historyindex.HistoryIndexInteraction
+import io.github.stream29.kodex.cli.historyindex.HistoryIndexMenuOpening
+import io.github.stream29.kodex.cli.historyindex.HistoryIndexTarget
 import io.github.stream29.kodex.cli.settings.NewLineKey
+import io.github.stream29.kodex.cli.settings.SidebarContent
+import io.github.stream29.kodex.cli.settings.SidebarSettings
+import io.github.stream29.kodex.cli.settings.ToolWindowId
 import io.github.stream29.kodex.cli.settings.SettingsNavigationEntry
 import io.github.stream29.kodex.cli.settings.SubmitKey
 import io.github.stream29.kodex.cli.workingdirectory.WorkingDirectoryContent
@@ -85,10 +97,12 @@ val offscreenAcpTest by testSuite {
     } }
 
     test("mixed tabs use the same strip and closing ACP does not stop its session") { offscreenTest {
-        val builtIn = NavigationAgentTab(1, "Built-in", NavigationAgent())
+        val agent = NavigationAgent()
+        val builtIn = NavigationAgentTab(1, "Built-in", agent)
         val acp = AcpTabProbe()
         val acpEntry = ApplicationTab.AcpSession(acp)
         val app = object : NavigationApplication(listOf(builtIn)) {
+            override val popup = MutableStateFlow<ApplicationPopupState>(ApplicationPopupState.Closed)
             override suspend fun selectAcpTab(target: AcpSessionTabViewModel): Boolean {
                 assertSame(acp, target)
                 navigation.value = navigation.value.copy(selection = ApplicationTabSelection.SelectedTab(1))
@@ -103,13 +117,25 @@ val offscreenAcpTest by testSuite {
         app.navigation.value = app.navigation.value.let { current ->
             current.copy(tabs = current.tabs + acpEntry, selection = ApplicationTabSelection.NewAcpSession)
         }
+        lateinit var overlays: ApplicationOverlayState
         val scene = OffscreenScene.create {
             val navigation = app.navigation.collectAsState().value
             val scope = rememberCoroutineScope()
+            overlays = rememberApplicationOverlays(null, SidebarContent.None, SidebarContent.None, app.popup.collectAsState().value)
             ComposeApplicationTabBar(
-                app, navigation, collectApplicationTabBar(navigation), rememberComposeApplicationMenuRenderer(),
+                app, navigation, collectApplicationTabBar(navigation),
                 command = { work -> scope.launch { work() } },
-                onOpenBuiltInMenu = {},
+                onOpenBuiltInMenu = { overlays.openMenu(ApplicationOverlayMenu.Tab(it)) },
+                onOpenAcpMenu = { overlays.openMenu(ApplicationOverlayMenu.AcpTab(it)) },
+            )
+            ApplicationMenusContent(
+                app, navigation, null, null, null, rememberComposeApplicationMenuRenderer(),
+                admitTab = { false }, admitHistory = { false }, focusEditedComposer = {}, onOperationFailure = { throw it },
+                acpTabOpening = (overlays.menu as? ApplicationOverlayMenu.AcpTab)?.opening,
+                admitAcpTab = { expected ->
+                    val current = overlays.menu as? ApplicationOverlayMenu.AcpTab
+                    current?.opening === expected && overlays.dismissMenu(current)
+                },
             )
         }
         try {
@@ -119,11 +145,196 @@ val offscreenAcpTest by testSuite {
             assertEquals(builtInBounds.top, scene.text("New ACP").boundsInWindow.top)
             scene.click("ACP · Example")
             scene.settle { app.navigation.value.selectedApplicationTab === acpEntry && !scene.hasText("New ACP") }
-            scene.contextText("ACP · Example")
-            scene.settle { scene.hasText("Close Tab") }
-            scene.click("Close Tab")
+            scene.contextText("Built-in")
+            scene.settle { overlays.menu is ApplicationOverlayMenu.Tab }
+            val builtInMenu = assertIs<ApplicationOverlayMenu.Tab>(overlays.menu)
+            val history = ApplicationOverlayMenu.History(ApplicationHistoryMenuOpening(
+                builtIn, agent, 0, 0,
+                object : MessageHistoryItemViewModel {
+                    override val index = 0
+                    override val state = MutableStateFlow<MessageHistoryItemState>(MessageHistoryItemState.Failed)
+                    override suspend fun readTimestamp(): Instant? = null
+                },
+                object : ApplicationHistoryMenuPlacement {},
+            ))
+            val sidebar = ApplicationOverlayMenu.Index(SessionSidebarSide.Right, HistoryIndexMenuOpening(
+                object : HistoryIndexInteraction {
+                    override val target: HistoryIndexTarget get() = error("Only the ACP layer is rendered in this fixture.")
+                    override val isPlaced = true
+                },
+            ))
+            // Seed competing openings without mounting their pointer-capturing popup layers.
+            for ((index, previous) in listOf(builtInMenu, history, sidebar).withIndex()) {
+                overlays.openMenu(previous)
+                scene.contextText("ACP · Example")
+                scene.settle { scene.hasText("Close ACP tab") }
+                assertIs<ApplicationOverlayMenu.AcpTab>(overlays.menu)
+                assertFalse(overlays.dismissMenu(previous))
+                if (index < 2) {
+                    scene.escape()
+                    scene.settle { overlays.menu == null && !scene.hasText("Close ACP tab") }
+                }
+            }
+            scene.click("Close ACP tab")
             scene.settle { app.navigation.value.selectedTab === builtIn && !scene.hasText("ACP · Example") }
             assertEquals(0, acp.stops)
+        } finally { scene.close() }
+    } }
+
+    test("the Web root arbitrates ACP tab menus, blocks resize, and renders Rename and Delete confirmations") { offscreenTest {
+        val builtIn = object : NavigationSession(3, "Built-in", NavigationAgent()) {
+            override val lifecycle = MutableStateFlow<PersistedSessionLifecycleState>(PersistedSessionLifecycleState.Loading)
+        }.also { it.rootAgent.value = null }
+        val acp = AcpTabProbe()
+        val summary = checkNotNull(acp.state.value.session)
+        val calls = mutableListOf<String>()
+        val app = object : NavigationApplication(listOf(builtIn)) {
+            override val popup = MutableStateFlow<ApplicationPopupState>(ApplicationPopupState.Closed)
+            fun reopen() {
+                navigation.value = navigation.value.copy(tabs = navigation.value.tabs + ApplicationTab.AcpSession(acp))
+            }
+            override suspend fun closeAcpTab(target: AcpSessionTabViewModel): Boolean {
+                assertSame(acp, target)
+                navigation.value = builtInNavigation(listOf(builtIn), ApplicationTabSelection.SelectedTab(0))
+                return true
+            }
+            override suspend fun closeAndArchiveAcpSession(target: AcpSessionTabViewModel): Boolean {
+                assertSame(acp, target)
+                calls += "archive"
+                target.applySessionMetadata(summary.updatedAt, archived = true)
+                return closeAcpTab(target)
+            }
+            override suspend fun unarchiveAcpSession(target: AcpSessionTabViewModel): Boolean {
+                assertSame(acp, target)
+                calls += "unarchive"
+                target.applySessionMetadata(summary.updatedAt, archived = false)
+                return true
+            }
+            override suspend fun openRenameAcpSessionPopup(target: AcpSessionTabViewModel): ApplicationPopupState.RenameSession {
+                assertSame(acp, target)
+                calls += "open rename"
+                val rename = createSessionRenameViewModel(summary.title) { error("Unexpected submit") }
+                val child = object : RenameSessionPopupViewModel, SessionRenameViewModel by rename {
+                    override val target: PersistedSessionViewModel? = null
+                }
+                return ApplicationPopupState.RenameSession(child).also { popup.value = it }
+            }
+            override suspend fun openDeleteAcpSessionPopup(target: AcpSessionTabViewModel): ApplicationPopupState.DeleteAcpSession {
+                assertSame(acp, target)
+                calls += "open delete"
+                val child = object : AcpSessionDeleteViewModel {
+                    override val sessionId = target.sessionId
+                    override val name = summary.title
+                    override var isActive = true
+                        private set
+                    override suspend fun delete(): Boolean {
+                        calls += "delete"
+                        closeAcpTab(target)
+                        close()
+                        popup.value = ApplicationPopupState.Closed
+                        return true
+                    }
+                    override fun close() { isActive = false }
+                }
+                return ApplicationPopupState.DeleteAcpSession(child).also { popup.value = it }
+            }
+            override fun dismissPopup(expected: ApplicationPopupState.Open): Boolean =
+                popup.compareAndSet(expected, ApplicationPopupState.Closed)
+        }
+        app.selectTab(builtIn)
+        app.reopen()
+        val sidebars = TestSidebarPreferences(SidebarSettings(leftWidth = 30, activeLeft = ToolWindowId.Sessions))
+        val newLineKey = MutableStateFlow(NewLineKey.Enter)
+        val rasterEditors = object : UiRenderer by BrowserUiRenderer {
+            @Composable
+            override fun UiEditor(
+                text: String, cursorOffset: Int, onChange: (String, Int) -> Long?, onSubmit: (String, Int) -> Unit,
+                label: String, enabled: Boolean, readOnly: Boolean, autoFocus: Boolean, multiline: Boolean,
+                maximumLines: Int, submitKey: SubmitKey, revision: Long?,
+            ) {
+                UiText(label)
+            }
+        }
+        val scene = OffscreenScene.create(width = 1400, height = 650) {
+            WithUiRenderer(rasterEditors) {
+                ComposeApplicationScreen(app, newLineKey, sidebars, { throw it }, { false })
+            }
+        }
+        fun description(label: String) = scene.nodes().single {
+            it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains(label) == true
+        }
+        suspend fun openAcpMenu() {
+            scene.settle { scene.hasText("ACP · Example") }
+            scene.contextText("ACP · Example")
+            scene.settle("ACP tab menu") { scene.hasText("ACP Session #1") && scene.hasText("Close ACP tab") }
+        }
+        try {
+            scene.settle { scene.hasDescription("Resize left sidebar") }
+            val resize = description("Resize left sidebar")
+            val resizeBeforeMenu = assertNotNull(resize.config.getOrNull(SemanticsActions.SetProgress)?.action)
+            scene.contextText("Built-in")
+            scene.settle { scene.hasText("Close Agent tab") }
+            // The existing focusable popup consumes an outside press when it dismisses.
+            scene.contextText("ACP · Example")
+            scene.settle { !scene.hasText("Close Agent tab") }
+            openAcpMenu()
+            assertFalse(scene.hasText("Close Agent tab"))
+            assertTrue(scene.hasText("Environment: daemon"))
+            assertFalse(scene.hasText("Stop Session"))
+            assertNotNull(description("Resize left sidebar").config.getOrNull(SemanticsProperties.Disabled))
+            assertFalse(resizeBeforeMenu(41f))
+            assertTrue(sidebars.resized.isEmpty())
+
+            scene.click("Rename Session")
+            scene.settle { scene.hasText("Rename session") && scene.hasText("Session name") && !scene.hasText("Close ACP tab") }
+            val rename = assertIs<ApplicationPopupState.RenameSession>(app.popup.value)
+            assertEquals("Example", rename.viewModel.draftName.value)
+            scene.escape()
+            scene.settle { app.popup.value == ApplicationPopupState.Closed && !rename.viewModel.isActive }
+
+            openAcpMenu()
+            scene.click("Archive Session and close tab")
+            scene.settle { !scene.hasText("ACP · Example") }
+            app.reopen()
+            openAcpMenu()
+            assertFalse(scene.hasText("Archive Session and close tab"))
+            scene.click("Unarchive Session")
+            scene.settle { acp.state.value.session?.archived == false && !scene.hasText("Unarchive Session") }
+
+            acp.state.value = acp.state.value.copy(session = summary.copy(
+                state = AcpSessionStateValue.Running("turn", AcpRunningPhase.Started),
+            ))
+            openAcpMenu()
+            val delete = "Application menu action: delete"
+            assertNotNull(description(delete).config.getOrNull(SemanticsProperties.Disabled))
+            scene.settle { description("Application menu action: rename").config.getOrNull(SemanticsProperties.Focused) == true }
+            scene.key(Key.MoveEnd)
+            scene.settle { description("Application menu action: close-and-archive").config.getOrNull(SemanticsProperties.Focused) == true }
+            scene.click("Delete Session")
+            assertEquals(listOf("open rename", "archive", "unarchive"), calls)
+            assertSame(ApplicationPopupState.Closed, app.popup.value)
+
+            acp.state.value = acp.state.value.copy(session = summary)
+            scene.settle { description(delete).config.getOrNull(SemanticsProperties.Disabled) == null }
+            scene.click("Delete Session")
+            scene.settle("Delete dialog has initial focus on Cancel") {
+                scene.hasText("Delete Example?") && !scene.hasText("Close ACP tab") && scene.nodes().any { node ->
+                    node.config.getOrNull(SemanticsProperties.Focused) == true && node.children.any { child ->
+                        child.config.getOrNull(SemanticsProperties.Text)?.any { it.text == "Cancel" } == true
+                    }
+                }
+            }
+            assertTrue(scene.hasText("Permanently deletes Kodex's session record and history without deleting remote files."))
+            scene.key(Key.Enter) // Cancel has initial focus.
+            scene.settle { app.popup.value == ApplicationPopupState.Closed && !scene.hasText("Delete Example?") }
+            assertEquals(listOf("open rename", "archive", "unarchive", "open delete"), calls)
+            openAcpMenu()
+            scene.click("Delete Session")
+            scene.settle { scene.hasText("Delete Example?") }
+            scene.click("Delete")
+            scene.settle { !scene.hasText("ACP · Example") && !scene.hasText("Delete Example?") }
+            assertEquals(listOf("open rename", "archive", "unarchive", "open delete", "open delete", "delete"), calls)
+            assertSame(builtIn, app.navigation.value.selectedTab)
         } finally { scene.close() }
     } }
 
@@ -675,5 +886,11 @@ private class AcpTabProbe : AcpSessionTabViewModel {
     override fun setSessionConfig(configId: String, value: String) = Unit
     override fun renameSession(title: String) = Unit
     override fun setArchived(archived: Boolean) = Unit
+    override fun applySessionMetadata(updatedAt: Instant, title: String?, archived: Boolean?) {
+        val session = checkNotNull(state.value.session)
+        state.value = state.value.copy(session = session.copy(
+            title = title ?: session.title, archived = archived ?: session.archived, updatedAt = updatedAt,
+        ))
+    }
     override fun close() = Unit
 }

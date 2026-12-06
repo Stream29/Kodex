@@ -83,7 +83,7 @@ private class ComposeApplicationMenuRenderer : ApplicationMenuRenderer {
 @Composable
 private fun ApplicationMenu(bounds: Rect, point: Offset?, entries: List<ApplicationMenuEntry>, onDismiss: () -> Unit) {
     val position = remember(bounds, point) { PointerPopupPosition(bounds, preferAfter = true, point) }
-    val actionKeys = entries.filterIsInstance<ApplicationMenuEntry.Action>().map { it.key }
+    val actionKeys = entries.filterIsInstance<ApplicationMenuEntry.Action>().filter { it.enabled }.map { it.key }
     val requesters = remember { mutableMapOf<String, FocusRequester>() }
     requesters.keys.retainAll(actionKeys.toSet())
     actionKeys.forEach { requesters.getOrPut(it) { FocusRequester() } }
@@ -138,8 +138,11 @@ private fun ApplicationMenu(bounds: Rect, point: Offset?, entries: List<Applicat
                             }
                             is ApplicationMenuEntry.Action -> CompactTextButton(
                                 onClick = entry.onClick,
-                                modifier = Modifier.fillMaxWidth().focusRequester(requesters.getValue(entry.key))
-                                    .onFocusChanged { if (it.isFocused) focusedKey = entry.key }
+                                enabled = entry.enabled,
+                                modifier = Modifier.fillMaxWidth().then(
+                                    if (entry.enabled) Modifier.focusRequester(requesters.getValue(entry.key))
+                                        .onFocusChanged { if (it.isFocused) focusedKey = entry.key } else Modifier,
+                                )
                                     .semantics { contentDescription = "Application menu action: ${entry.key}" },
                             ) { Text(entry.label, Modifier.weight(1f), style = MaterialTheme.typography.labelLarge) }
                         }

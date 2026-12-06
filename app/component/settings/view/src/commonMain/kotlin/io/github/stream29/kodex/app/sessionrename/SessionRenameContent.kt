@@ -16,6 +16,7 @@ import io.github.stream29.kodex.app.ui.UiEditor
 import io.github.stream29.kodex.app.ui.UiText
 import io.github.stream29.kodex.app.ui.UiTextRole
 import io.github.stream29.kodex.cli.sessionrename.SessionRenamePresentation
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.launch
 
@@ -24,11 +25,13 @@ public actual fun SessionRenameContent(
     viewModel: SessionRenameViewModel,
     onSubmitted: () -> Unit,
     presentation: SessionRenamePresentation,
+    onFailure: (Throwable) -> Unit,
     frame: @Composable (content: @Composable () -> Unit) -> Unit,
 ) {
     val draft by viewModel.draftName.collectAsState()
     val scope = rememberCoroutineScope()
     val currentOnSubmitted by rememberUpdatedState(onSubmitted)
+    val reportFailure by rememberUpdatedState(onFailure)
     DisposableEffect(viewModel) { onDispose(viewModel::close) }
     frame {
         UiColumn {
@@ -49,7 +52,9 @@ public actual fun SessionRenameContent(
                     onSubmit = { _, _ ->
                         if (viewModel.draftName.value.isNotBlank()) {
                             scope.launch(start = CoroutineStart.UNDISPATCHED) {
-                                viewModel.rename()
+                                try { viewModel.rename() }
+                                catch (cancelled: CancellationException) { throw cancelled }
+                                catch (failure: Throwable) { reportFailure(failure); return@launch }
                                 if (viewModel.isActive) currentOnSubmitted()
                             }
                         }

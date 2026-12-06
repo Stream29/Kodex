@@ -4,12 +4,16 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import com.jakewharton.mosaic.LocalTerminalState
 import com.jakewharton.mosaic.ui.BoxScope
+import com.jakewharton.mosaic.layout.background
+import com.jakewharton.mosaic.layout.width
+import com.jakewharton.mosaic.modifier.Modifier
 import io.github.stream29.kodex.app.sessiondelete.contract.SessionDeleteViewModel
 import io.github.stream29.kodex.app.sessionrename.contract.SessionRenameViewModel
 import io.github.stream29.kodex.app.settings.contract.OpenAiLoginViewModel
 import io.github.stream29.kodex.app.settings.contract.SettingsViewModel
 import io.github.stream29.kodex.app.workingdirectory.contract.WorkingDirectoryViewModel
 import io.github.stream29.kodex.cli.components.TuiTheme
+import io.github.stream29.kodex.cli.components.TuiDialog
 import io.github.stream29.kodex.cli.components.tuiColorSchemeFor
 import io.github.stream29.kodex.cli.sessiondelete.SessionDeletePopup
 import io.github.stream29.kodex.cli.sessionrename.SessionRenamePopup
@@ -32,12 +36,20 @@ private class MosaicApplicationPopups(private val scope: BoxScope) : Application
         }
     }
     @Composable
-    override fun Rename(viewModel: SessionRenameViewModel, onClose: () -> Unit) {
-        with(scope) { SessionRenamePopup(viewModel, onClose, onClose) }
+    override fun Rename(viewModel: SessionRenameViewModel, onClose: () -> Unit, onFailure: (Throwable) -> Unit) {
+        with(scope) { SessionRenamePopup(viewModel, onClose, onClose, onFailure = onFailure) }
     }
     @Composable
     override fun Delete(viewModel: SessionDeleteViewModel, onClose: () -> Unit) {
         with(scope) { SessionDeletePopup(viewModel, onClose, onResult = { onClose() }) }
+    }
+    @Composable
+    override fun DeleteAcp(onClose: () -> Unit, content: @Composable () -> Unit) {
+        with(scope) {
+            TuiDialog(onDismissRequest = onClose, modifier = Modifier.width(52).background(TuiTheme.colorScheme.surfaceContainer)) {
+                content()
+            }
+        }
     }
     @Composable
     override fun Login(viewModel: OpenAiLoginViewModel, onClose: () -> Unit) {

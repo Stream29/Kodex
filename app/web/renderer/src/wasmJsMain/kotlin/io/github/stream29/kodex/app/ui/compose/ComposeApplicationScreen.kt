@@ -141,9 +141,14 @@ private fun GraphicalApplication(
                 Column(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surfaceContainer)) {
                     Box(Modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = 4.dp)) {
                         ComposeApplicationTabBar(
-                            viewModel, frame.navigation, frame.tabs, applicationMenuRenderer,
+                            viewModel, frame.navigation, frame.tabs,
                             command = { command(it) },
                             onOpenBuiltInMenu = { overlays.openMenu(ApplicationOverlayMenu.Tab(it)) },
+                            onOpenAcpMenu = {
+                                if (viewModel.popup.value == ApplicationPopupState.Closed) {
+                                    overlays.openMenu(ApplicationOverlayMenu.AcpTab(it))
+                                }
+                            },
                         )
                     }
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
@@ -471,6 +476,11 @@ private fun GraphicalApplication(
                 },
                 admitHistory = { expected ->
                     val current = overlays.menu as? ApplicationOverlayMenu.History
+                    if (current?.opening === expected) overlays.dismissMenu(current) else false
+                },
+                acpTabOpening = (overlays.menu as? ApplicationOverlayMenu.AcpTab)?.opening,
+                admitAcpTab = { expected ->
+                    val current = overlays.menu as? ApplicationOverlayMenu.AcpTab
                     if (current?.opening === expected) overlays.dismissMenu(current) else false
                 },
                 focusEditedComposer = { owner -> if (frame.selectedAgent === owner) composerFocus.requestFocus() },

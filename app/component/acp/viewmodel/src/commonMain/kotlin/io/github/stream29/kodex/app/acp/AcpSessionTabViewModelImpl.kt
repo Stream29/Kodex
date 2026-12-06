@@ -19,6 +19,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlin.time.Instant
 
 public actual fun createAcpSessionTabViewModel(
     scope: CoroutineScope,
@@ -240,6 +241,12 @@ private class AcpSessionTabViewModelImpl(
             val updated = business.setArchived(sessionId, archived)
             ensureActive()
             updateSummary { if (it.archived == before.archived) it.copy(archived = updated.archived) else it }
+        }
+    }
+
+    override fun applySessionMetadata(updatedAt: Instant, title: String?, archived: Boolean?) {
+        updateSummary {
+            it.copy(title = title ?: it.title, archived = archived ?: it.archived, updatedAt = maxOf(it.updatedAt, updatedAt))
         }
     }
 

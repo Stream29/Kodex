@@ -3,7 +3,7 @@ package io.github.stream29.kodex.cli.sessiontabbar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.State
 import com.jakewharton.mosaic.ui.unit.IntOffset
-import io.github.stream29.kodex.app.acp.AcpSessionTabViewModel
+import io.github.stream29.kodex.cli.app.ApplicationAcpTabMenuTarget
 import io.github.stream29.kodex.app.application.contract.ApplicationNavigationState
 import io.github.stream29.kodex.app.application.contract.ApplicationViewModel
 import io.github.stream29.kodex.app.sessiontabbar.contract.SessionTabBarRenderer
@@ -32,5 +32,5 @@ public expect fun MosaicApplicationTabBar(
     columns: Int,
     onOperationFailure: (Throwable) -> Unit,
     onOpenTabMenu: (ApplicationTabMenuTarget) -> Unit,
-    onOpenAcpTabMenu: (AcpSessionTabViewModel, MosaicSessionTabMenuPlacement) -> Unit,
+    onOpenAcpTabMenu: (ApplicationAcpTabMenuTarget) -> Unit,
 ): Unit

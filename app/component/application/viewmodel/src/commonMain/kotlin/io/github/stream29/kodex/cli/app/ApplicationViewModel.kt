@@ -2,6 +2,8 @@ package io.github.stream29.kodex.cli.app
 
 import io.github.stream29.kodex.acp.contract.AcpEnvironmentSummary
 import io.github.stream29.kodex.acp.contract.AcpSessionId
+import io.github.stream29.kodex.acp.contract.AcpSessionStateValue
+import io.github.stream29.kodex.app.application.contract.AcpSessionDeleteViewModel
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.app.acp.AcpSessionTabViewModel
 import io.github.stream29.kodex.app.acp.createAcpCatalogViewModel
@@ -209,6 +211,7 @@ internal class ApplicationViewModelImpl(
     private val mutablePopup =
         MutableStateFlow<ApplicationPopupState>(ApplicationPopupState.Closed)
     private var workingDirectoryOwner: Pair<ApplicationPopupState.WorkingDirectory, AgentTabViewModel>? = null
+    private var acpPopupOwner: Pair<ApplicationPopupState.Open, AcpSessionTabViewModel>? = null
 
     override val navigation: StateFlow<ApplicationNavigationState> =
         mutableNavigation.asStateFlow()
@@ -528,14 +531,48 @@ internal class ApplicationViewModelImpl(
 
     private suspend fun closeAcpTabMatching(matches: (AcpSessionTabViewModel) -> Boolean): Boolean = commandMutex.withLock {
         ensureOpen()
+        closeAcpTabLocked(matches)
+    }
+
+    private fun closeAcpTabLocked(matches: (AcpSessionTabViewModel) -> Boolean): Boolean {
         val current = mutableNavigation.value
         val index = current.tabs.indexOfFirst { it is ApplicationTab.AcpSession && matches(it.tab) }
-        if (index < 0) return@withLock false
+        if (index < 0) return false
         val remaining = current.tabs.toMutableList()
         val removed = remaining.removeAt(index) as ApplicationTab.AcpSession
+        acpPopupOwner?.let { (popup, owner) -> if (owner === removed.tab) dismissPopup(popup) }
         mutableNavigation.value = current.afterRemoval(remaining)
         removed.tab.close()
+        return true
+    }
+
+    private fun ownsAcpTab(target: AcpSessionTabViewModel): Boolean =
+        mutableNavigation.value.tabs.any { it is ApplicationTab.AcpSession && it.tab === target }
+
+    override suspend fun closeAndArchiveAcpSession(target: AcpSessionTabViewModel): Boolean =
+        setAcpArchived(target, archived = true)
+
+    override suspend fun unarchiveAcpSession(target: AcpSessionTabViewModel): Boolean =
+        setAcpArchived(target, archived = false)
+
+    private suspend fun setAcpArchived(target: AcpSessionTabViewModel, archived: Boolean): Boolean = commandMutex.withLock {
+        ensureOpen()
+        val business = acpBusiness ?: return@withLock false
+        if (!ownsAcpTab(target)) return@withLock false
+        val summary = target.state.value.session ?: return@withLock false
+        if (summary.archived == archived) return@withLock false
+        val updated = business.setArchived(target.sessionId, archived)
+        if (archived) {
+            closeAcpTabLocked { it === target }
+        } else {
+            target.applySessionMetadata(updated.updatedAt, archived = updated.archived)
+        }
+        refreshAcpCatalog()
         true
+    }
+
+    private fun refreshAcpCatalog() {
+        if (lazyAcpCatalog.isInitialized()) acpCatalog?.refresh()
     }
 
     override suspend fun closeAndArchiveSession(
@@ -666,6 +703,60 @@ internal class ApplicationViewModelImpl(
         installPopup(
             ApplicationPopupState.RenameSession(ApplicationSessionRenameAdapter(target)),
         )
+    }
+
+    override suspend fun openRenameAcpSessionPopup(
+        target: AcpSessionTabViewModel,
+    ): ApplicationPopupState.RenameSession? = commandMutex.withLock {
+        ensureOpen()
+        val business = acpBusiness ?: return@withLock null
+        if (!ownsAcpTab(target)) return@withLock null
+        val summary = target.state.value.session ?: return@withLock null
+        lateinit var popup: ApplicationPopupState.RenameSession
+        val child = createSessionRenameViewModel(summary.title, SessionRenameDependencies { title ->
+            commandMutex.withLock {
+                ensureOpen()
+                if (mutablePopup.value !== popup || !ownsAcpTab(target)) {
+                    throw CancellationException("ACP Rename confirmation is no longer current.")
+                }
+                val updated = business.renameSession(target.sessionId, title)
+                target.applySessionMetadata(updated.updatedAt, title = updated.title)
+                refreshAcpCatalog()
+            }
+        })
+        popup = ApplicationPopupState.RenameSession(object : RenameSessionPopupViewModel, SessionRenameViewModel by child {
+            override val target: PersistedSessionViewModel? = null
+        })
+        installAcpPopup(popup, target)
+    }
+
+    override suspend fun openDeleteAcpSessionPopup(
+        target: AcpSessionTabViewModel,
+    ): ApplicationPopupState.DeleteAcpSession? = commandMutex.withLock {
+        ensureOpen()
+        val business = acpBusiness ?: return@withLock null
+        if (!ownsAcpTab(target)) return@withLock null
+        val summary = target.state.value.session ?: return@withLock null
+        if (summary.state is AcpSessionStateValue.Running) return@withLock null
+        lateinit var popup: ApplicationPopupState.DeleteAcpSession
+        val child = ApplicationAcpSessionDelete(target.sessionId, summary.title.takeUnless { it.isBlank() }) {
+            commandMutex.withLock confirm@{
+                ensureOpen()
+                if (mutablePopup.value !== popup || !ownsAcpTab(target)) return@confirm false
+                val state = target.state.value.session?.state ?: return@confirm false
+                if (state is AcpSessionStateValue.Running || !business.deleteSession(target.sessionId)) return@confirm false
+                closeAcpTabLocked { it === target }
+                refreshAcpCatalog()
+                true
+            }
+        }
+        popup = ApplicationPopupState.DeleteAcpSession(child)
+        installAcpPopup(popup, target)
+    }
+
+    private fun <T : ApplicationPopupState.Open> installAcpPopup(popup: T, target: AcpSessionTabViewModel): T {
+        acpPopupOwner = popup to target
+        return installPopup(popup)
     }
 
     override suspend fun openDeleteSessionPopup(
@@ -837,7 +928,7 @@ internal class ApplicationViewModelImpl(
                 workingDirectoryOwner?.let { (popup, owner) -> popup === current && owner === target } == true
 
             is ApplicationPopupState.Login -> current.returnTo.owner === target
-            is ApplicationPopupState.DeleteSession -> false
+            is ApplicationPopupState.DeleteSession, is ApplicationPopupState.DeleteAcpSession -> false
         }
         if (ownsTarget) {
             mutablePopup.value = ApplicationPopupState.Closed
@@ -928,8 +1019,10 @@ internal class ApplicationViewModelImpl(
         if (workingDirectoryOwner?.first === popup) {
             workingDirectoryOwner = null
         }
+        if (acpPopupOwner?.first === popup) acpPopupOwner = null
         when (popup) {
             is ApplicationPopupState.DeleteSession -> popup.viewModel.close()
+            is ApplicationPopupState.DeleteAcpSession -> popup.viewModel.close()
             is ApplicationPopupState.Login -> {
                 popup.viewModel.close()
                 popup.returnTo.viewModel.close()
@@ -953,3 +1046,21 @@ private class ApplicationSessionRenameAdapter(
         SessionRenameDependencies(target::rename),
     ),
 ) : RenameSessionPopupViewModel, SessionRenameViewModel by child
+
+private class ApplicationAcpSessionDelete(
+    override val sessionId: AcpSessionId,
+    override val name: String?,
+    private val deleteRecord: suspend () -> Boolean,
+) : AcpSessionDeleteViewModel {
+    override var isActive: Boolean = true
+        private set
+
+    override suspend fun delete(): Boolean {
+        check(isActive) { "Delete ACP Session popup is closed." }
+        return deleteRecord()
+    }
+
+    override fun close() {
+        isActive = false
+    }
+}

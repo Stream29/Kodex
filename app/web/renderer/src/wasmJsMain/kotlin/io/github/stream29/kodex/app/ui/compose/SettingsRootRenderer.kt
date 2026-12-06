@@ -214,26 +214,34 @@ private class ComposeSettingsRoot(
     }
 
     @Composable
-    override fun Rename(viewModel: SessionRenameViewModel, onDismiss: () -> Unit) {
-        SessionRenameContent(viewModel, onDismiss, SessionRenamePresentation.Labeled, frame = { content ->
-            ComposeDialog(onDismissRequest = onDismiss) {
-                Surface(
-                    modifier = Modifier.semantics { paneTitle = "Rename session" },
-                    shape = RoundedCornerShape(10.dp),
-                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                ) {
-                    Column(
-                        Modifier.widthIn(max = 600.dp).heightIn(max = 640.dp)
-                            .semantics { contentDescription = "Rename dialog content" }.verticalScroll(rememberScrollState()).padding(16.dp),
-                    ) { content() }
-                }
-            }
-        })
-    }
+    override fun Rename(viewModel: SessionRenameViewModel, onDismiss: () -> Unit) =
+        ComposeSessionRenamePopup(viewModel, onDismiss)
 
     @Composable
     override fun Directory(viewModel: WorkingDirectoryViewModel, onDismiss: () -> Unit) {
         WorkingDirectoryContent(viewModel, directory, onDismiss, onSelected = {})
     }
+}
+
+@Composable
+internal fun ComposeSessionRenamePopup(
+    viewModel: SessionRenameViewModel,
+    onDismiss: () -> Unit,
+    onFailure: (Throwable) -> Unit = { throw it },
+) {
+    SessionRenameContent(viewModel, onDismiss, SessionRenamePresentation.Labeled, onFailure, frame = { content ->
+        ComposeDialog(onDismissRequest = onDismiss) {
+            Surface(
+                modifier = Modifier.semantics { paneTitle = "Rename session" },
+                shape = RoundedCornerShape(10.dp),
+                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+            ) {
+                Column(
+                    Modifier.widthIn(max = 600.dp).heightIn(max = 640.dp)
+                        .semantics { contentDescription = "Rename dialog content" }.verticalScroll(rememberScrollState()).padding(16.dp),
+                ) { content() }
+            }
+        }
+    })
 }

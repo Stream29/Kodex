@@ -1,6 +1,8 @@
 package io.github.stream29.kodex.cli.app
 
 import androidx.compose.runtime.Composable
+import io.github.stream29.kodex.acp.contract.AcpSessionId
+import io.github.stream29.kodex.acp.contract.AcpSessionSummary
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.app.agent.contract.AgentViewModel
 import io.github.stream29.kodex.app.history.contract.item.HistoryItemViewModel
@@ -40,12 +42,16 @@ public class ApplicationStreamingHistoryMenuOpening(
 public sealed interface ApplicationMenuEntry {
     public val key: String
     public data class Information(override val key: String, public val lines: List<String>) : ApplicationMenuEntry
-    public data class Action(override val key: String, public val label: String, public val onClick: () -> Unit) : ApplicationMenuEntry
+    public data class Action(
+        override val key: String, public val label: String, public val enabled: Boolean = true,
+        public val onClick: () -> Unit,
+    ) : ApplicationMenuEntry
 }
 
 /**
  * Menu DSL, focus, origin liveness and modal geometry; no command or optional-field authority.
  * Leaf callbacks admit and dismiss their exact opening before starting work, not after an automatic close.
+ * Disabled actions are visible but cannot receive focus or be invoked.
  */
 public interface ApplicationMenuRenderer {
     public fun isTabPlaced(placement: SessionTabMenuPlacement): Boolean
@@ -66,6 +72,12 @@ public interface ApplicationMenuRenderer {
 public expect fun applicationTabMenuEntries(
     rootAgentId: AgentId, createdAt: String?, updatedAt: String?,
     onRename: () -> Unit, onClose: () -> Unit, onCloseAndArchive: () -> Unit, onDelete: () -> Unit,
+): List<ApplicationMenuEntry>
+
+public expect fun applicationAcpTabMenuEntries(
+    sessionId: AcpSessionId, summary: AcpSessionSummary?,
+    onRename: () -> Unit, onClose: () -> Unit, onCloseAndArchive: () -> Unit,
+    onUnarchive: () -> Unit, onDelete: () -> Unit,
 ): List<ApplicationMenuEntry>
 
 public expect fun applicationHistoryMenuEntries(

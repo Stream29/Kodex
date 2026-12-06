@@ -7,6 +7,7 @@ import io.github.stream29.kodex.acp.contract.AcpSessionSummary
 import io.github.stream29.kodex.rpc.contract.http.AcpBusiness
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.StateFlow
+import kotlin.time.Instant
 
 public enum class AcpStreamStatus { Loading, Connecting, Live, Reconnecting }
 
@@ -55,6 +56,9 @@ public interface AcpSessionTabViewModel : AutoCloseable {
     public fun setSessionConfig(configId: String, value: String)
     public fun renameSession(title: String)
     public fun setArchived(archived: Boolean)
+
+    /** Applies fields from a successful metadata write without replacing live runtime state. */
+    public fun applySessionMetadata(updatedAt: Instant, title: String? = null, archived: Boolean? = null)
 }
 
 /** Call intents on the serial frontend scope, which also owns observation and commands. */

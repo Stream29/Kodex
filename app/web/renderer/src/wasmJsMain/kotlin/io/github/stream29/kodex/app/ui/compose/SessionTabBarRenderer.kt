@@ -36,8 +36,7 @@ import io.github.stream29.kodex.app.application.contract.ApplicationTab
 import io.github.stream29.kodex.app.application.contract.ApplicationTabSelection
 import io.github.stream29.kodex.app.application.contract.ApplicationViewModel
 import io.github.stream29.kodex.app.sessiontabbar.contract.*
-import io.github.stream29.kodex.cli.app.ApplicationMenuEntry
-import io.github.stream29.kodex.cli.app.ApplicationMenuRenderer
+import io.github.stream29.kodex.cli.app.ApplicationAcpTabMenuTarget
 import io.github.stream29.kodex.cli.app.ApplicationTabBarProjection
 import io.github.stream29.kodex.cli.app.ApplicationTabMenuTarget
 import kotlinx.coroutines.CoroutineStart
@@ -50,9 +49,9 @@ internal fun ComposeApplicationTabBar(
     viewModel: ApplicationViewModel,
     navigation: ApplicationNavigationState,
     builtIn: ApplicationTabBarProjection,
-    menus: ApplicationMenuRenderer,
     command: (suspend () -> Unit) -> Unit,
     onOpenBuiltInMenu: (ApplicationTabMenuTarget) -> Unit,
+    onOpenAcpMenu: (ApplicationAcpTabMenuTarget) -> Unit,
 ) {
     val serial = remember { TabSerial() }
     val builtInPresentations = builtIn.state.tabs.iterator()
@@ -81,12 +80,10 @@ internal fun ComposeApplicationTabBar(
             viewModel.navigation.value.tabs.any { it === target }
         }
 
-    var acpMenu by remember { mutableStateOf<SessionTabMenuRequest?>(null) }
     SessionTabBarContent(
         state,
         object : SessionTabBarCallbacks {
             override fun select(identity: SessionTabIdentity) {
-                acpMenu = null
                 when (val target = resolve(identity)) {
                     is ApplicationTab.BuiltInAgent -> command { viewModel.selectTab(target.tab) }
                     is ApplicationTab.AcpSession -> command { viewModel.selectAcpTab(target.tab) }
@@ -98,24 +95,11 @@ internal fun ComposeApplicationTabBar(
         onOpenTabMenu = { request ->
             when (val target = resolve(request.identity)) {
                 is ApplicationTab.BuiltInAgent -> onOpenBuiltInMenu(ApplicationTabMenuTarget(target.tab, request.label, request.placement))
-                is ApplicationTab.AcpSession -> acpMenu = request
+                is ApplicationTab.AcpSession -> onOpenAcpMenu(ApplicationAcpTabMenuTarget(target.tab, request.label, request.placement))
                 null -> Unit
             }
         },
     )
-    acpMenu?.let { request ->
-        val target = resolve(request.identity) as? ApplicationTab.AcpSession
-        val valid = target != null && menus.isTabPlaced(request.placement)
-        LaunchedEffect(request, valid) { if (!valid && acpMenu === request) acpMenu = null }
-        if (valid) {
-            menus.Tab(request.placement, listOf(ApplicationMenuEntry.Action("close-tab", "Close Tab") {
-                if (acpMenu === request && resolve(request.identity) === target) {
-                    acpMenu = null
-                    command { viewModel.closeAcpTab(target.tab) }
-                }
-            })) { if (acpMenu === request) acpMenu = null }
-        }
-    }
 }
 
 private class TabSerial(var next: Int = 0)

@@ -95,6 +95,18 @@ public interface ApplicationViewModel : AutoCloseable {
     /** Closes an exact captured tab for renderer callbacks that may outlive that tab. */
     public suspend fun closeAcpTab(target: AcpSessionTabViewModel): Boolean = false
 
+    /** Archives before closing the exact tab. A stale or loading handle is not written. */
+    public suspend fun closeAndArchiveAcpSession(target: AcpSessionTabViewModel): Boolean = false
+
+    /** Updates the exact tab and catalog without closing the tab. */
+    public suspend fun unarchiveAcpSession(target: AcpSessionTabViewModel): Boolean = false
+
+    /** Captures the exact loaded tab; closing that tab invalidates the confirmation. */
+    public suspend fun openRenameAcpSessionPopup(target: AcpSessionTabViewModel): ApplicationPopupState.RenameSession? = null
+
+    /** Captures the exact loaded non-running tab and rechecks it at confirmation. */
+    public suspend fun openDeleteAcpSessionPopup(target: AcpSessionTabViewModel): ApplicationPopupState.DeleteAcpSession? = null
+
     /** Validates the exact creation row both before and after opening its child. */
     public suspend fun enterChild(
         source: AgentPageActionTarget, index: Int, generation: Long, revision: Long, childAgentId: AgentId,

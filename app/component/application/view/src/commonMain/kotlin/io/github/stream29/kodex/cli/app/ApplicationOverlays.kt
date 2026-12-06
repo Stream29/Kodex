@@ -25,9 +25,7 @@ public actual fun rememberApplicationOverlays(
     LaunchedEffect(ApplicationChildKey(selectedAgent)) { state.clearSidebar() }
     LaunchedEffect(left) { state.clearSide(SessionSidebarSide.Left) }
     LaunchedEffect(right) { state.clearSide(SessionSidebarSide.Right) }
-    LaunchedEffect(popup) {
-        if (popup != ApplicationPopupState.Closed) state.clear()
-    }
+    LaunchedEffect(popup) { state.onPopupChanged(popup) }
     return state
 }
 
@@ -37,16 +35,23 @@ internal class ApplicationOverlayStateImpl(private val scope: CoroutineScope) : 
     override var hover by mutableStateOf<ApplicationOverlayHover?>(null)
         private set
     private var popupHovered = false
+    private var popupOpen = false
     private var closeJob: Job? = null
 
+    fun onPopupChanged(popup: ApplicationPopupState) {
+        popupOpen = popup is ApplicationPopupState.Open
+        if (popupOpen) clear()
+    }
+
     override fun openMenu(opening: ApplicationOverlayMenu) {
+        if (popupOpen) return
         clearHover()
         menu = opening
     }
     override fun openShellOutput(
         expected: ApplicationOverlayMenu.Shell, agent: AgentViewModel, placement: SidebarShellOutputPlacement,
     ): Boolean {
-        if (menu !== expected || !expected.isAvailableFrom(agent)) return false
+        if (popupOpen || menu !== expected || !expected.isAvailableFrom(agent)) return false
         openMenu(ApplicationOverlayMenu.ShellOutput(expected, agent, placement))
         return true
     }
@@ -64,7 +69,7 @@ internal class ApplicationOverlayStateImpl(private val scope: CoroutineScope) : 
     }
     override fun hoverChanged(candidate: ApplicationOverlayHover, entered: Boolean) {
         if (entered) {
-            if (menu != null) return
+            if (popupOpen || menu != null) return
             closeJob?.cancel()
             popupHovered = false
             if (!sameRow(hover, candidate)) hover = candidate
