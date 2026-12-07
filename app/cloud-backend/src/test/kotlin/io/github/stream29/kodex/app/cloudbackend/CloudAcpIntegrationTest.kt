@@ -9,9 +9,12 @@ import io.github.stream29.kodex.acp.contract.AcpAskUserAnswer
 import io.github.stream29.kodex.acp.contract.AcpAskUserArgs
 import io.github.stream29.kodex.acp.contract.AcpAskUserQuestion
 import io.github.stream29.kodex.acp.contract.AcpAskUserQuestionAnswer
+import io.github.stream29.kodex.acp.contract.AcpAskUserQuestionOption
 import io.github.stream29.kodex.acp.contract.AcpAskUserSource
+import io.github.stream29.kodex.acp.contract.AcpAskUserSnapshot
 import io.github.stream29.kodex.acp.contract.AcpCommitDirection
 import io.github.stream29.kodex.acp.contract.AcpCommitType
+import io.github.stream29.kodex.acp.contract.AcpContractJson
 import io.github.stream29.kodex.acp.contract.AcpEnvironmentSummary
 import io.github.stream29.kodex.acp.contract.AcpPromptPart
 import io.github.stream29.kodex.acp.contract.AcpReadView
@@ -486,6 +489,7 @@ val cloudAcpIntegrationTest by testSuite(
                                     assertEquals("Continue?", nativeHook.second.entry.arguments.questions.single().question)
                                     val nativeAsk = assertNotNull(acp.getSession(session.sessionId).pendingAsk)
                                     assertEquals(AcpAskUserSource.AcpNative, nativeAsk.source)
+                                    assertTrue(nativeAsk.arguments.questions.single().isOther)
                                     acp.streamSession(session.sessionId).first { event ->
                                         when (event) {
                                             is AcpSessionStreamEvent.Snapshot -> event.summary.state
@@ -498,10 +502,11 @@ val cloudAcpIntegrationTest by testSuite(
                                         AcpAskUserAnswer(mapOf(questionId to AcpAskUserQuestionAnswer(listOf("Continue")))),
                                     )
                                     peer.prompts.receive() // Answer resumes via session/prompt; no extra composer message.
-                                    peer.replies.send("failed")
+                                    peer.replies.send("failed-after-answer")
                                     val failed = peer.nextAcpHook<Notification.AcpSessionStopped>()
                                     assertEquals("failed", failed.first)
                                     assertIs<Notification.AcpSessionStopped.Outcome.TurnFailed>(failed.second.outcome)
+                                    assertEquals(0, acp.countCommitsIn(session.sessionId, 0, Int.MAX_VALUE, setOf(AcpCommitType.ToolCall)))
                                     verifyStopAndSubmitViaHttp(acp, peer, secondAcp.sessionId)
                                     peer.exitBridges.send(secondBridge)
                                     while (cloud.environmentHub.acpCliRegistry.verify(secondToken) != null) delay(10)
@@ -552,6 +557,7 @@ val cloudAcpIntegrationTest by testSuite(
                                             olderSocket.cancelAndJoin()
                                         }
                                     }
+                                    verifyOfflineOtherAnswer(acp, session.sessionId)
                                 }
                             } finally {
                                 socket.cancelAndJoin()
@@ -562,6 +568,25 @@ val cloudAcpIntegrationTest by testSuite(
             }
         }
     }
+}
+
+private suspend fun verifyOfflineOtherAnswer(acp: AcpBusiness, sid: AcpSessionId) {
+    while (acp.getSession(sid).online) delay(10)
+    val legacyAsk = acp.createAcpAskUser(sid, AcpAskUserArgs(listOf(
+        AcpAskUserQuestion("choice", "", "Which branch?", isOther = false,
+            options = listOf(AcpAskUserQuestionOption("main", ""))),
+    )))
+    assertEquals(legacyAsk, acp.getSession(sid).pendingAsk)
+    val otherAnswer = AcpAskUserAnswer(mapOf("choice" to AcpAskUserQuestionAnswer(listOf("next"))))
+    val answered = acp.submitAcpAskUserAnswer(sid, legacyAsk.askId, otherAnswer)
+    val persisted = acp.queryCommits(sid, 0, Int.MAX_VALUE,
+        setOf(AcpCommitType.AskUserSnapshot), AcpCommitDirection.Desc, 1).records.single()
+    val history = AcpContractJson.decodeFromString(AcpAskUserSnapshot.serializer(), persisted.payloadJson)
+    assertEquals(legacyAsk.copy(answer = otherAnswer), answered)
+    assertEquals(answered, history.entries.single { it.askId == legacyAsk.askId })
+    val offline = acp.getSession(sid)
+    assertFalse(offline.online)
+    assertNull(offline.pendingAsk)
 }
 
 private suspend fun verifyStopAndSubmitViaHttp(acp: AcpBusiness, peer: AcpTestPeer, sid: AcpSessionId) {
@@ -924,7 +949,8 @@ private class AcpTestPeer {
                                                 finishLiveText.receive()
                                             }
                                             "question" -> reply("""{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"test-session","update":{"sessionUpdate":"tool_call","toolCallId":"question","name":"ask_question","status":"pending","args":{"questions":[{"question":"Continue?"}]}}}}""")
-                                            "failed" -> {
+                                            "failed-after-answer" -> {
+                                                reply("""{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"test-session","update":{"sessionUpdate":"tool_call_update","toolCallId":"question","status":"completed"}}}""")
                                                 reply("""{"jsonrpc":"2.0","id":$id,"error":{"code":-32000,"message":"fixture failure"}}""")
                                                 return@launch
                                             }

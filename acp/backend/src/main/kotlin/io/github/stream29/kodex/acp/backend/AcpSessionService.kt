@@ -82,6 +82,7 @@ private const val BridgeCancelWriteTimeoutMs = 3_000L
 private const val BridgePromptWriteTimeoutMs = 20_000L
 private const val ContinuationPrompt = "Connection was briefly interrupted; please continue your previous task."
 private val ActiveToolStatuses = setOf("pending", "in_progress", "running")
+private const val MaxNormalizedAskCallsPerSession = 256
 private class AcpTurnLeaseLost : IllegalStateException("ACP turn lease expired.")
 
 /** Environment lookup and transport factory injected by Cloud Backend's `EnvironmentConnectionHub`. */
@@ -154,6 +155,8 @@ public class AcpSessionService(
     private val prewarming = ConcurrentHashMap.newKeySet<AcpSessionId>()
     private val lastAutoResumeSeq = ConcurrentHashMap<AcpSessionId, Int>()
     private val askWaiters = ConcurrentHashMap<AcpSessionId, MutableMap<Int, MutableSet<CompletableDeferred<AcpAskUserAnswer>>>>()
+    // Under the session mutex; a provider can finish an ask call in a later turn.
+    private val normalizedAskCalls = ConcurrentHashMap<AcpSessionId, LinkedHashSet<String>>()
 
     // Per-turn streaming accumulator (kept in memory during Running, flushed PG-first on block/turn end)
     private class ActiveTurnBuffer(
@@ -164,7 +167,6 @@ public class AcpSessionService(
         var activeTextKey: String? = null,
         var activeThoughtKey: String? = null,
         val toolCalls: LinkedHashMap<String, JsonObject> = linkedMapOf(),
-        val normalizedAskCalls: MutableSet<String> = mutableSetOf(),
         var latestUsage: AcpContextUsage? = null,
         var lastAssistantText: String? = null,
         val submitCommandId: String? = null,
@@ -483,6 +485,7 @@ public class AcpSessionService(
             hotState.commitState(sessionId, snap.detached(snap.latestSeq, AcpDetachReason.ExplicitlyClosed), clearQueue = true)
         }
         store.deleteSession(sessionId).also {
+            normalizedAskCalls.remove(sessionId)
             if (it) {
                 askWaiters.remove(sessionId)?.values?.flatten()?.forEach { waiter ->
                     waiter.completeExceptionally(NoSuchElementException("ACP session ${sessionId.value} was deleted."))
@@ -1478,23 +1481,25 @@ public class AcpSessionService(
             }
             "tool_call", "tool_call_update" -> {
                 val callId = obj.stringField("toolCallId") ?: return null
+                if (normalizedAskCalls[sid]?.contains(callId) == true) return null
                 appended = flushText(sid, buffer)
                 val merged = JsonObject(buffer.toolCalls[callId].orEmpty() + obj)
                 buffer.toolCalls[callId] = merged
                 val name = merged.stringField("name")
                 val status = merged.stringField("status")
-                if (name == "ask_question" && status == "pending" && callId !in buffer.normalizedAskCalls) {
+                if (name == "ask_question" && status == "pending") {
                     val args = merged.nativeAskArgs()
                     if (args != null) {
                         createdAsk = createAskLocked(sid, args, AcpAskUserSource.AcpNative, waitForAnswer = false, snap = snap)
-                        buffer.normalizedAskCalls.add(callId)
+                        val recent = normalizedAskCalls.computeIfAbsent(sid) { linkedSetOf() }
+                        recent.add(callId)
+                        if (recent.size > MaxNormalizedAskCallsPerSession) recent.removeFirst()
+                        buffer.toolCalls.remove(callId)
                         appended = true
                     }
                 }
                 activeTools = buffer.toolCalls.mapNotNull { (id, tool) ->
-                    if (id in buffer.normalizedAskCalls ||
-                        (tool.stringField("name") == "ask_question" && tool.stringField("status") == "pending")
-                    ) return@mapNotNull null
+                    if (tool.stringField("name") == "ask_question" && tool.stringField("status") == "pending") return@mapNotNull null
                     val toolStatus = tool.stringField("status")?.takeIf { it in ActiveToolStatuses } ?: return@mapNotNull null
                     AcpActiveToolCall(
                         id, tool.stringField("title") ?: tool.stringField("name") ?: id, toolStatus, tool.stringField("kind"),
@@ -1502,7 +1507,9 @@ public class AcpSessionService(
                             ?.take(512),
                     )
                 }
-                if (callId !in buffer.normalizedAskCalls && (status == "completed" || status == "failed")) {
+                // A full completion can replay after reattach/restart without a remembered call ID.
+                val nativeAskCompletion = name == "ask_question" && status == "completed" && merged.nativeAskArgs() != null
+                if ((status == "completed" || status == "failed") && !nativeAskCompletion) {
                     appendRecord(sid, AcpCommitType.ToolCall, merged.toString())
                     appended = true
                 }

@@ -7,6 +7,7 @@ import io.github.stream29.kodex.acp.contract.AcpAskUserArgs
 import io.github.stream29.kodex.acp.contract.AcpAskUserEntry
 import io.github.stream29.kodex.acp.contract.AcpAskUserQuestion
 import io.github.stream29.kodex.acp.contract.AcpAskUserQuestionAnswer
+import io.github.stream29.kodex.acp.contract.AcpAskUserQuestionOption
 import io.github.stream29.kodex.acp.contract.AcpAskUserSnapshot
 import io.github.stream29.kodex.acp.contract.AcpAskUserSource
 import io.github.stream29.kodex.acp.contract.AcpClientConfig
@@ -887,11 +888,18 @@ class AcpSessionServiceTest {
         val store = InMemoryAcpStore()
         val provider = FakeAcpBridgeProvider().apply { online = false }
         val sid = store.createSession(store.registerAgyFixture(), "offline", "/work", "Work").sessionId
+        val args = ContinueArgs.copy(questions = listOf(
+            ContinueArgs.questions.single().copy(options = listOf(AcpAskUserQuestionOption("Yes", ""))),
+        ))
+        val customAnswer = answer("continue", "After review")
         AcpSessionService(backgroundScope, store, InMemoryAcpHotStateBacking(), provider, enableWatchdog = false).use { service ->
-            val ask = service.createAcpAskUser(sid, ContinueArgs)
-            assertEquals(ask, service.getSessionSummary(sid)?.pendingAsk)
+            val ask = service.createAcpAskUser(sid, args)
+            val pending = assertNotNull(store.deriveTailAwaitingAnswer(sid))
+            assertEquals(ask, pending)
+            assertFalse(pending.arguments.questions.single().isOther)
             assertIs<AcpSessionStateValue.Detached>(service.getSessionSummary(sid)?.state)
-            service.submitAcpAskUserAnswer(sid, ask.askId, answer("continue", "yes"))
+            service.submitAcpAskUserAnswer(sid, ask.askId, customAnswer)
+            assertEquals(customAnswer, store.readAskLedger(sid).entries.single().answer)
             runCurrent()
             assertTrue(provider.transports.isEmpty())
         }
@@ -900,7 +908,7 @@ class AcpSessionServiceTest {
             service.onEnvironmentConnected("env-1")
             advanceTimeBy(100L)
             val transport = assertNotNull(provider.lastTransport)
-            assertTrue(transport.promptsReceived.single().contains("\"answers\":[\"yes\"]"))
+            assertTrue(transport.promptsReceived.single().contains("\"answers\":[\"After review\"]"))
             assertEquals(1, provider.transports.size)
             assertEquals(AcpSessionStateValue.Idle, service.getSessionSummary(sid)?.state)
             assertNull(service.getSessionSummary(sid)?.pendingAsk)
@@ -1127,6 +1135,7 @@ class AcpSessionServiceTest {
             assertEquals(AcpAskUserSource.AcpNative, pending.source)
             val question = pending.arguments.questions.single()
             assertEquals("Which branch?", question.question)
+            assertTrue(question.isOther)
             assertEquals(listOf("main", "dev"), question.options?.map { it.label })
             val queued = service.submitPrompt(created.sessionId, prompt("later"), "later")
             assertEquals(AcpSubmitDisposition.Queued, queued.disposition)
@@ -1144,12 +1153,44 @@ class AcpSessionServiceTest {
             assertTrue(prompts[1].contains("\"answers\":[\"main\"]"))
             assertEquals("later", prompts.last())
             val page = store.readEvents(created.sessionId, afterSeq = -1, limit = 100, view = AcpReadView.Full)
-            assertFalse(page.records.any { it.type == AcpCommitType.ToolCall && "ask_question" in it.payloadJson })
+            assertFalse(page.records.any { it.type == AcpCommitType.ToolCall && "call-ask-1" in it.payloadJson })
             assertTrue(page.records.any { it.type == AcpCommitType.AssistantMessage && "Which branch? main / dev" in it.payloadJson })
             assertEquals(2, page.records.count { it.type == AcpCommitType.AskUserSnapshot })
             assertNull(store.deriveTailAwaitingAnswer(created.sessionId))
         } finally {
             scope.cancel()
+        }
+    }
+
+    @Test
+    fun reattachedTurnSuppressesOnlyCompletedNativeAskWithValidQuestions() = runTest {
+        val store = InMemoryAcpStore()
+        val sid = store.createSession(store.registerAgyFixture(), "reattach", "/work", "Work").sessionId
+        val provider = FakeAcpBridgeProvider(promptBlockGate = CompletableDeferred())
+        AcpSessionService(backgroundScope, store, InMemoryAcpHotStateBacking(), provider, enableWatchdog = false).use { service ->
+            service.submitPrompt(sid, prompt("resume"), "resume")
+            runCurrent()
+            val peer = assertNotNull(provider.lastTransport)
+            assertTrue("session/resume" in peer.methods)
+            val questions = """{"questions":[{"question":"Which branch?","options":["main","dev"]}]}"""
+            peer.pushUpdate("""{"sessionUpdate":"tool_call","toolCallId":"replay","name":"ask_question","status":"in_progress","rawInput":$questions}""")
+            runCurrent()
+            val streaming = assertIs<AcpSessionStateValue.Running>(service.getSessionSummary(sid)?.state)
+            assertEquals(listOf("replay"), streaming.activeToolCalls.map { it.toolCallId })
+            peer.pushUpdate("""{"sessionUpdate":"tool_call_update","toolCallId":"replay","status":"completed"}""")
+            peer.pushUpdate("""{"sessionUpdate":"tool_call","toolCallId":"error","name":"ask_question","status":"failed","rawInput":$questions}""")
+            peer.pushUpdate("""{"sessionUpdate":"tool_call","toolCallId":"unknown","name":"ask_question","status":"completed"}""")
+            runCurrent()
+            val running = assertIs<AcpSessionStateValue.Running>(service.getSessionSummary(sid)?.state)
+            assertTrue(running.activeToolCalls.isEmpty())
+            peer.finishActivePrompt("end_turn")
+            runCurrent()
+
+            val records = store.readEvents(sid, afterSeq = -1, limit = 50, view = AcpReadView.Full).records
+            assertEquals(listOf("error", "unknown"), records.filter { it.type == AcpCommitType.ToolCall }.map {
+                it.parsePayload()?.stringField("toolCallId")
+            })
+            assertFalse(records.any { it.type == AcpCommitType.AskUserSnapshot })
         }
     }
 
@@ -1612,6 +1653,10 @@ private class FakeAcpTransport(
                         put("sessionUpdate", "agent_message_chunk")
                         put("content", buildJsonObject { put("type", "text"); put("text", "Which branch? main / dev") })
                     })
+                }
+                if (emitAskQuestionOnFirstPrompt && promptsReceived.size == 2) {
+                    // The answer continuation can finish the previous call with only its ID and status.
+                    pushUpdate("""{"sessionUpdate":"tool_call_update","toolCallId":"call-ask-1","status":"completed"}""")
                 }
                 if (id != null) {
                     emitJson(

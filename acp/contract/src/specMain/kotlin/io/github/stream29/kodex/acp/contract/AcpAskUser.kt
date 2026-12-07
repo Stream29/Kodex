@@ -18,6 +18,10 @@ public data class AcpAskUserArgs(
     public val autoResolutionMs: Long? = null,
 )
 
+/**
+ * @property isOther Compatibility metadata for the wire format and stored snapshots.
+ * Questions with options always offer a free-text Other choice, regardless of this value.
+ */
 @Serializable
 public data class AcpAskUserQuestion(
     public val id: String,

@@ -97,7 +97,7 @@ internal fun JsonObject.nativeAskArgs(): AcpAskUserArgs? {
             id = obj.stringField("id")?.takeIf { it.isNotBlank() } ?: "question-${index + 1}",
             header = obj.stringField("header").orEmpty(),
             question = question,
-            isOther = obj.boolean("isOther") || obj.boolean("is_other"),
+            isOther = true,
             isSecret = obj.boolean("isSecret") || obj.boolean("is_secret"),
             options = options,
             isMultiSelect = obj.boolean("isMultiSelect") || obj.boolean("is_multi_select"),
