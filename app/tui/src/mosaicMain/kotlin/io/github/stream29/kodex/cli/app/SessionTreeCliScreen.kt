@@ -31,6 +31,7 @@ import com.jakewharton.mosaic.ui.Text
 import io.github.stream29.kodex.app.acp.AcpSessionTabViewModel
 import io.github.stream29.kodex.app.agent.contract.AgentSettingsViewModel
 import io.github.stream29.kodex.app.agent.contract.AgentViewModel
+import io.github.stream29.kodex.app.agent.contract.AgentWorkspaceSyncState
 import io.github.stream29.kodex.app.application.contract.ApplicationViewModel
 import io.github.stream29.kodex.app.application.contract.ApplicationPopupState
 import io.github.stream29.kodex.app.application.contract.ApplicationTab
@@ -456,7 +457,9 @@ public actual fun SessionTreeCliScreen(
                                                 )))
                                             },
                                             onBrowseWorkingDirectory = {
-                                                rootActions.browseAgentWorkingDirectory(pageTarget)
+                                                if (agent.workspaceSyncState.value is AgentWorkspaceSyncState.Synced) {
+                                                    rootActions.browseAgentWorkingDirectory(pageTarget)
+                                                }
                                             },
                                             onOpenSettings = {
                                                 rootActions.openAgentSettings(pageTarget)

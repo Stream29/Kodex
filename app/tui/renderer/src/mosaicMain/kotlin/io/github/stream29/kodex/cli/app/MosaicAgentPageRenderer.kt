@@ -1,6 +1,7 @@
 package io.github.stream29.kodex.cli.app
 
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import com.jakewharton.mosaic.focus.FocusRequester
 import com.jakewharton.mosaic.layout.height
 import com.jakewharton.mosaic.layout.width
@@ -33,13 +34,29 @@ public actual fun AgentRuntimeScreen(
     composerFocusRequester: FocusRequester?,
     historyViewState: AgentHistoryViewState,
 ) {
+    val workspaceSyncState = viewModel.workspaceSyncState.collectAsState().value
     AgentPageContent(
         viewModel, newLineKey,
         MosaicAgentPageRenderer(
-            columns, rows, dropdowns, onOpenHistoryEntryContextMenu,
-            composerFocusRequester, historyViewState,
+            columns = columns,
+            rows = rows,
+            dropdowns = dropdowns,
+            workspaceSyncState = workspaceSyncState,
+            onRetryWorkspaceSync = {
+                if (viewModel.workspaceSyncState.value is AgentWorkspaceSyncState.Unsynced) {
+                    viewModel.retryWorkspaceSync()
+                }
+            },
+            onOpenHistoryEntryContextMenu = onOpenHistoryEntryContextMenu,
+            composerFocusRequester = composerFocusRequester,
+            historyViewState = historyViewState,
         ),
-        onBrowseWorkingDirectory, onOpenSettings,
+        onBrowseWorkingDirectory = {
+            if (viewModel.workspaceSyncState.value is AgentWorkspaceSyncState.Synced) {
+                onBrowseWorkingDirectory()
+            }
+        },
+        onOpenSettings = onOpenSettings,
     )
 }
 
@@ -47,16 +64,23 @@ private class MosaicAgentPageRenderer(
     private val columns: Int,
     private val rows: Int,
     dropdowns: RuntimeConfigurationDropdowns,
+    private val workspaceSyncState: AgentWorkspaceSyncState,
+    onRetryWorkspaceSync: () -> Unit,
     private val onOpenHistoryEntryContextMenu: (Long, Int, HistoryItemViewModel, TuiPopupAnchor, IntOffset?) -> Unit,
     private val composerFocusRequester: FocusRequester?,
     private val historyViewState: AgentHistoryViewState,
 ) : AgentPageRenderer {
-    override val status = MosaicAgentStatusRenderer(columns, dropdowns)
+    override val status = MosaicAgentStatusRenderer(
+        columns = columns,
+        dropdowns = dropdowns,
+        workspaceSyncState = workspaceSyncState,
+        onRetryWorkspaceSync = onRetryWorkspaceSync,
+    )
     override val separator = MosaicHistorySeparatorRenderer(columns)
 
     @Composable
     override fun Frame(inputs: AgentPageMeasureInputs, content: @Composable (AgentPageRenderScope) -> Unit) {
-        val layout = measureAgentPage(inputs, columns, rows)
+        val layout = measureAgentPage(inputs, columns, rows, workspaceSyncState)
         val slots = MosaicAgentPageScope(
             columns, layout, onOpenHistoryEntryContextMenu, composerFocusRequester, historyViewState,
         )
@@ -109,7 +133,12 @@ private data class AgentPageLayout(
     val historyRows: Int, val composerRows: Int, val toolRows: Int, val steerLines: List<String>,
 )
 
-private fun measureAgentPage(inputs: AgentPageMeasureInputs, columns: Int, rows: Int): AgentPageLayout {
+private fun measureAgentPage(
+    inputs: AgentPageMeasureInputs,
+    columns: Int,
+    rows: Int,
+    workspaceSyncState: AgentWorkspaceSyncState = AgentWorkspaceSyncState.Synced,
+): AgentPageLayout {
     val composerText = inputs.composer.text
     val fullComposerLayout = TextInputLayout.create(
         value = TextInputValue(text = composerText, cursorOffset = composerText.length),
@@ -124,6 +153,7 @@ private fun measureAgentPage(inputs: AgentPageMeasureInputs, columns: Int, rows:
         tokenCount = inputs.tokenCount,
         environmentId = inputs.environmentId,
         environment = inputs.environment,
+        workspaceSyncState = workspaceSyncState,
     )
     val flexibleRows =
         (rows - HistoryComposerSeparatorRows - statusBarRows - composerStatusRows).coerceAtLeast(0)

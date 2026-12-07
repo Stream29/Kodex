@@ -2,7 +2,9 @@ package io.github.stream29.kodex.app.agent.contract
 
 import io.github.stream29.kodex.tool.unifiedexec.ExecCommandArguments
 import io.github.stream29.kodex.utils.shellclient.StdoutSlice
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 
 /**
  * Observable process handle safe for frontend presentation and cancellation.
@@ -24,6 +26,20 @@ public interface AgentShellSession : AutoCloseable {
     override fun close(): Unit
 }
 
+/** Auxiliary loading state for an Agent's terminal list; unknown/failed reads are never shown as empty. */
+public sealed interface AgentShellSessionsLoadState {
+    public data object Loading : AgentShellSessionsLoadState
+    public data object Ready : AgentShellSessionsLoadState
+    public data class Failed(public val detail: String) : AgentShellSessionsLoadState {
+        init {
+            require(detail.isNotBlank()) { "A shell sessions failure detail must not be blank." }
+        }
+    }
+}
+
+private val DefaultReadyShellSessionsLoadState: StateFlow<AgentShellSessionsLoadState> =
+    MutableStateFlow<AgentShellSessionsLoadState>(AgentShellSessionsLoadState.Ready).asStateFlow()
+
 /**
  * Stable handle exposing only the process sessions owned by one Agent.
  *
@@ -38,6 +54,10 @@ public interface AgentShellSessionRegistry {
      * execution layer for final output reads.
      */
     public val activeSessions: StateFlow<Map<Int, AgentShellSession>>
+
+    /** Auxiliary loading state for [activeSessions]; defaults to [AgentShellSessionsLoadState.Ready]. */
+    public val loadState: StateFlow<AgentShellSessionsLoadState>
+        get() = DefaultReadyShellSessionsLoadState
 }
 
 /**
@@ -60,6 +80,39 @@ public sealed interface AgentHistoryActionState {
     ) : AgentHistoryActionState {
         init {
             require(requestId > 0) { "An Agent history request id must be positive." }
+        }
+    }
+}
+
+/**
+ * Synchronization status for an Agent's background workspace observation (`A35` / `G39`).
+ *
+ * When [Unsynced], the last confirmed workspace snapshot is retained for viewing only and must not
+ * be treated as a fresh baseline for workspace edits until synchronization is re-confirmed.
+ */
+public sealed interface AgentWorkspaceSyncState {
+    /** Workspace observation and change notifications are healthy and up to date. */
+    public data object Synced : AgentWorkspaceSyncState
+
+    /** A workspace refresh or recovery attempt is currently in progress. */
+    public data object Refreshing : AgentWorkspaceSyncState
+
+    /**
+     * Background workspace refresh or group-change notification failed; the last confirmed
+     * workspace snapshot is retained for viewing until re-confirmed.
+     *
+     * @property detail Safe diagnostic summary without raw sensitive payloads.
+     * @property errorCode Optional machine-readable error code when reported.
+     * @property requestId Optional backend request correlation ID when reported.
+     * @throws IllegalArgumentException when [detail] is blank.
+     */
+    public data class Unsynced(
+        public val detail: String,
+        public val errorCode: String? = null,
+        public val requestId: String? = null,
+    ) : AgentWorkspaceSyncState {
+        init {
+            require(detail.isNotBlank()) { "A workspace sync failure detail must not be blank." }
         }
     }
 }

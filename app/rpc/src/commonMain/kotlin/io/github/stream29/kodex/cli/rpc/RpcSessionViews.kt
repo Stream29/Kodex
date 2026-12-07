@@ -6,11 +6,16 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.app.agent.contract.AgentViewModel
+import io.github.stream29.kodex.app.agent.contract.AgentWorkspaceSyncState
+import io.github.stream29.kodex.app.agent.contract.defaultAgentWorkspaceSyncState
 import io.github.stream29.kodex.app.session.contract.AgentParentAnchor
 import io.github.stream29.kodex.app.session.contract.AgentTabViewModel
 import io.github.stream29.kodex.app.session.contract.PersistedSessionLifecycleState
 import io.github.stream29.kodex.app.session.contract.PersistedSessionViewModel
 import io.github.stream29.kodex.app.session.contract.PersistedSessionViewModelRegistry
+import io.github.stream29.kodex.backend.http.BusinessCallException
+import io.github.stream29.kodex.backend.http.BusinessCallFailure
+import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.openai.ModelInfo
 import io.github.stream29.kodex.openai.OpenAiModelId
@@ -20,6 +25,7 @@ import io.github.stream29.kodex.openai.ServiceTier
 import io.github.stream29.kodex.rpc.contract.http.AgentBusiness
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusiness
 import io.github.stream29.kodex.rpc.local.BackendConnectionLost
+import io.github.stream29.kodex.rpc.models.AgentWorkspaceSnapshot
 import io.github.stream29.kodex.rpc.models.DirectoryQuery
 import io.github.stream29.kodex.rpc.models.DirectoryValidationResult
 import io.github.stream29.kodex.utils.rpcexception.CacheNonceMismatch
@@ -36,9 +42,11 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
@@ -50,8 +58,6 @@ import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flow
-import kotlinx.coroutines.flow.map
-import kotlinx.coroutines.flow.merge
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -149,11 +155,14 @@ public actual class RpcSessionViews private constructor(
                     connectionAvailable: () -> Boolean,
                     afterActivation: suspend () -> Unit,
                     invalidate: (Throwable) -> Unit,
-                ): RpcSessionBinding {
-                    agent.keepAgentAlive(agentId)
-                    afterActivation()
-                    return RpcSessionBinding.createFromHttp(global, agent, scope, agentId, invalidate)
-                }
+                ): RpcSessionBinding = RpcSessionBinding.createFromHttp(
+                    global = global,
+                    runtime = agent,
+                    scope = scope,
+                    agentId = agentId,
+                    afterActivation = afterActivation,
+                    invalidate = invalidate,
+                )
             },
             legacyServices = null,
             models = models,
@@ -172,8 +181,45 @@ public actual class RpcSessionViews private constructor(
     actual override suspend fun open(rootAgentId: AgentId): RpcSessionView =
         openRoot(rootAgentId, unarchive = true)
 
-    internal suspend fun openCatalogEntry(rootAgentId: AgentId): RpcSessionView =
-        openRoot(rootAgentId, unarchive = true)
+    internal suspend fun openCatalogEntry(
+        rootAgentId: AgentId,
+        initialName: String? = null,
+        initialEnvironmentId: String? = null,
+    ): RpcSessionView = openImmediate(rootAgentId, initialName, initialEnvironmentId)
+
+    /**
+     * Returns or creates the tab handle immediately in [SessionViewStatus.Loading] without awaiting HTTP.
+     * Re-clicking an in-flight or open Session reuses the exact same handle and open task.
+     */
+    internal suspend fun openImmediate(
+        rootAgentId: AgentId,
+        initialName: String? = null,
+        initialEnvironmentId: String? = null,
+    ): RpcSessionView {
+        val (view, needsPostReadyUnarchive) = mutex.withLock {
+            check(!closed)
+            owner.ensureActive()
+            val current = views.getOrPut(rootAgentId) {
+                RpcSessionView(
+                    rootAgentId,
+                    models,
+                    newTab(
+                        isRoot = true,
+                        agentId = rootAgentId,
+                        unarchive = true,
+                        initialName = initialName,
+                        initialEnvironmentId = initialEnvironmentId,
+                    ),
+                )
+            }
+            val alreadyReadyOrNoInitialUnarchive = current.isInitiallyReady || !current.tab.unarchivesOnFirstOpen
+            current to alreadyReadyOrNoInitialUnarchive
+        }
+        if (needsPostReadyUnarchive && view.status.value == SessionViewStatus.Ready) {
+            view.tab.requestUnarchive()
+        }
+        return view
+    }
 
     private suspend fun openRoot(rootAgentId: AgentId, unarchive: Boolean): RpcSessionView {
         val (view, alreadyReady) = mutex.withLock {
@@ -233,8 +279,25 @@ public actual class RpcSessionViews private constructor(
         }
     }
 
-    private fun newTab(isRoot: Boolean, agentId: AgentId, unarchive: Boolean) =
-        RpcAgentTab(isRoot, agentId, unarchive, backend, localScope, models, environments, reportUnhandledError, connectionAvailable)
+    private fun newTab(
+        isRoot: Boolean,
+        agentId: AgentId,
+        unarchive: Boolean,
+        initialName: String? = null,
+        initialEnvironmentId: String? = null,
+    ) = RpcAgentTab(
+        isRoot = isRoot,
+        agentId = agentId,
+        unarchivesOnFirstOpen = unarchive,
+        backend = backend,
+        scope = localScope,
+        models = models,
+        environments = environments,
+        reportUnhandledError = reportUnhandledError,
+        connectionAvailable = connectionAvailable,
+        initialName = initialName,
+        initialEnvironmentId = initialEnvironmentId,
+    )
 
     actual override suspend fun releaseAgent(target: AgentTabViewModel) {
         when (target) {
@@ -321,21 +384,26 @@ internal class RpcAgentTab(
     private val environments: StateFlow<List<EnvironmentDescriptor>>,
     private val reportUnhandledError: (Throwable) -> Unit,
     private val connectionAvailable: () -> Boolean,
+    initialName: String? = null,
+    initialEnvironmentId: String? = null,
 ) : AgentTabViewModel {
     private val owner = SupervisorJob(scope.coroutineContext[Job])
     private val localScope = CoroutineScope(scope.coroutineContext + owner)
     private val initial = CompletableDeferred<Unit>()
+    private var unarchived: Boolean = false
     private val mutableBinding = MutableStateFlow<RpcSessionBinding?>(null)
     private val mutableStatus = MutableStateFlow<SessionViewStatus>(SessionViewStatus.Loading)
     val binding: StateFlow<RpcSessionBinding?> = mutableBinding.asStateFlow()
     val status: StateFlow<SessionViewStatus> = mutableStatus.asStateFlow()
     private val mutableAgent = MutableStateFlow<AgentViewModel?>(null)
     override val agent: StateFlow<AgentViewModel?> = mutableAgent.asStateFlow()
-    private val mutableEnvironmentId = MutableStateFlow("")
+    private val mutableEnvironmentId = MutableStateFlow(initialEnvironmentId?.trim().orEmpty())
     override val environmentId: StateFlow<String> = mutableEnvironmentId.asStateFlow()
     // Last-known read cache: recovery can withdraw the Agent/binding before publishing
     // the replacement. It must not blank the tab name or become a writable second truth.
-    private val mutableSettings = MutableStateFlow(KodexAgentSettings(model = OpenAiModelId("placeholder")))
+    private val mutableSettings = MutableStateFlow(
+        KodexAgentSettings(model = OpenAiModelId("placeholder"), name = initialName.orEmpty()),
+    )
     val settings: StateFlow<KodexAgentSettings> = mutableSettings.asStateFlow()
     override val name: StateFlow<String> = settings.projectState {
         it.name.ifBlank { "Agent #$agentId" }
@@ -368,6 +436,21 @@ internal class RpcAgentTab(
 
     suspend fun awaitReady() { initial.await(); owner.ensureActive() }
 
+    /** Re-unarchives an already-open root Session asynchronously without blocking selection. */
+    fun requestUnarchive() {
+        if (!isRoot || !owner.isActive) return
+        localScope.launch {
+            try {
+                backend.unarchiveSession(agentId)
+                unarchived = true
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Throwable) {
+                if (owner.isActive) reportUnhandledError(failure)
+            }
+        }
+    }
+
     private suspend fun coordinate() {
         while (true) {
             currentCoroutineContext().ensureActive()
@@ -383,14 +466,15 @@ internal class RpcAgentTab(
             try {
                 val next = withContext(bindingScope.coroutineContext) {
                     openBinding(agentId, bindingScope, failed) {
-                        if (isRoot && unarchivesOnFirstOpen && !initial.isCompleted) {
+                        if (isRoot && unarchivesOnFirstOpen && !unarchived) {
                             backend.unarchiveSession(agentId)
+                            unarchived = true
                         }
                     }
                 }
                 owner.ensureActive()
                 bindingJob.ensureActive()
-                val initialWorkspace = if (next.hasWorkspaceApi) next.getWorkspace() else null
+                val initialWorkspace = next.initialWorkspace ?: if (next.hasWorkspaceApi) next.getWorkspace() else null
                 val resolvedEnv = initialWorkspace?.environmentId?.trim() ?: try {
                     backend.getSessionEnvironmentId(agentId).trim()
                 } catch (cancelled: CancellationException) {
@@ -404,6 +488,18 @@ internal class RpcAgentTab(
                     next.settings.collect { mutableSettings.value = it }
                 }
                 mutableBinding.value = next
+                val workspaceSyncCoordinator = if (next.hasWorkspaceApi) {
+                    WorkspaceSyncCoordinator(
+                        parentScope = bindingScope,
+                        getWorkspace = next::getWorkspace,
+                        openGroupChangesFlow = backend::getSessionGroupsNonceFlow,
+                        latestIndex = next.latestIndex,
+                        isCurrentBinding = { isOpenBinding(next) },
+                        onTerminalFailure = { terminal -> failed.complete(terminal) },
+                    )
+                } else {
+                    null
+                }
                 val nextAgent = createRpcAgentViewModel(
                     next,
                     bindingScope,
@@ -412,23 +508,25 @@ internal class RpcAgentTab(
                     mutableEnvironmentId,
                     environments,
                     initialWorkspace = initialWorkspace,
-                    onWorkspaceUpdated = { updated -> mutableEnvironmentId.value = updated.environmentId.trim() },
-                )
-                if (next.hasWorkspaceApi) {
-                    bindingScope.launch {
-                        merge(
-                            backend.getSessionGroupsNonceFlow().map { },
-                            next.latestIndex.drop(1).map { },
-                        ).collect {
-                            val refreshed = next.getWorkspace()
-                            nextAgent.applyWorkspaceSnapshot(refreshed)
+                    onWorkspaceUpdated = { updated ->
+                        if (isOpenBinding(next)) {
+                            mutableEnvironmentId.value = updated.environmentId.trim()
                         }
-                    }
+                    },
+                    workspaceSyncState = workspaceSyncCoordinator?.syncState ?: defaultAgentWorkspaceSyncState(),
+                    onRetryWorkspaceSync = { workspaceSyncCoordinator?.retryWorkspaceSync() },
+                    onWorkspaceReadSuccess = { workspaceSyncCoordinator?.reportExternalWorkspaceReadSuccess() },
+                    onWorkspaceReadFailure = { error, startedGeneration ->
+                        workspaceSyncCoordinator?.reportExternalWorkspaceReadFailure(error, startedGeneration)
+                    },
+                )
+                if (workspaceSyncCoordinator != null) {
+                    workspaceSyncCoordinator.start(nextAgent)
                 } else {
                     bindingScope.launch {
                         // Directory settings and the root binding are stored separately. In particular,
                         // a move to the same path on another daemon need not change the settings value.
-                        backend.getSessionGroupsNonceFlow().collect {
+                        backend.getSessionGroupsNonceFlow().drop(1).collect {
                             mutableEnvironmentId.value = backend.getSessionEnvironmentId(agentId).trim()
                         }
                     }
@@ -578,7 +676,7 @@ private fun lifecycleStatus(status: SessionViewStatus, isRoot: Boolean): Persist
         SessionViewStatus.Loading -> PersistedSessionLifecycleState.Loading
         SessionViewStatus.Ready -> PersistedSessionLifecycleState.Open
         SessionViewStatus.Missing -> PersistedSessionLifecycleState.Failed(if (isRoot) "Session no longer exists." else "Agent no longer exists.")
-        is SessionViewStatus.Failed -> PersistedSessionLifecycleState.Failed(status.cause.message ?: "Agent view failed.")
+        is SessionViewStatus.Failed -> PersistedSessionLifecycleState.Failed(status.cause.businessDetailOr("Agent view failed."))
         SessionViewStatus.Closed -> PersistedSessionLifecycleState.Closed
     }
 
@@ -588,6 +686,351 @@ private fun Throwable.remoteReason(): Throwable {
         value = requireNotNull(value.cause)
     }
     return value.toKnownSessionRejectionOrNull() ?: value
+}
+
+/**
+ * Per-tab coordinator isolating background workspace reads (`A35`) and per-tab group-change
+ * notifications (`G39`) inside the active binding's lifetime without tearing down the tab on
+ * transient or auxiliary failures.
+ */
+private class WorkspaceSyncCoordinator(
+    parentScope: CoroutineScope,
+    private val getWorkspace: suspend () -> AgentWorkspaceSnapshot,
+    private val openGroupChangesFlow: () -> Flow<Long>,
+    private val latestIndex: StateFlow<Int>,
+    private val isCurrentBinding: () -> Boolean,
+    private val onTerminalFailure: (Throwable) -> Unit,
+) {
+    private sealed interface G39State {
+        data class Active(val subscriptionId: Long) : G39State
+        data class Reopening(val subscriptionId: Long, val recoveryEpoch: Long) : G39State
+        data class Stopped(val failure: AgentWorkspaceSyncState.Unsynced) : G39State
+    }
+
+    private val coordinatorJob = SupervisorJob(parentScope.coroutineContext[Job])
+    private val coordinatorScope = CoroutineScope(
+        parentScope.coroutineContext.minusKey(CoroutineExceptionHandler) +
+            coordinatorJob +
+            CoroutineExceptionHandler { _, _ -> },
+    )
+    private val stateMutex = Mutex()
+    private val mutableSyncState = MutableStateFlow<AgentWorkspaceSyncState>(AgentWorkspaceSyncState.Synced)
+    val syncState: StateFlow<AgentWorkspaceSyncState> = mutableSyncState.asStateFlow()
+
+    private lateinit var targetAgent: RpcAgentViewModel
+    private var g39State: G39State = G39State.Active(subscriptionId = 1L)
+    private var nextG39SubscriptionId: Long = 1L
+
+    private var a35Failure: AgentWorkspaceSyncState.Unsynced? = null
+    private var a35Job: Job? = null
+    private var a35RefreshPending: Boolean = false
+    private var manualRecoveryInFlight: Boolean = false
+    private var recoveryEpoch: Long = 0L
+    private var a35StartedForRecoveryEpoch: Long = 0L
+
+    fun start(agent: RpcAgentViewModel) {
+        targetAgent = agent
+        launchG39Collector(subscriptionId = 1L, isResubscribe = false, start = CoroutineStart.DEFAULT)
+        coordinatorScope.launch {
+            latestIndex.drop(1).collect {
+                onChangeNotification()
+            }
+        }
+    }
+
+    fun retryWorkspaceSync() {
+        if (!coordinatorJob.isActive || !isCurrentBinding()) return
+        coordinatorScope.launch(start = CoroutineStart.UNDISPATCHED) {
+            handleManualRetry()
+        }
+    }
+
+    suspend fun reportExternalWorkspaceReadSuccess() {
+        stateMutex.withLock {
+            if (!coordinatorJob.isActive) return
+            a35Failure = null
+            publishSyncStateLocked()
+        }
+    }
+
+    suspend fun reportExternalWorkspaceReadFailure(error: Throwable, startedGeneration: Long) {
+        val fatal = classifyFatalWorkspaceReadFailure(error)
+        if (fatal != null) {
+            onTerminalFailure(fatal)
+            return
+        }
+        val currentGeneration = targetAgent.currentWorkspaceGeneration()
+        stateMutex.withLock {
+            if (!coordinatorJob.isActive) return
+            if (currentGeneration == startedGeneration) {
+                a35Failure = error.toWorkspaceSyncUnsynced("Workspace refresh failed")
+                publishSyncStateLocked()
+            }
+        }
+    }
+
+    private suspend fun handleManualRetry() {
+        var g39SubIdToLaunch: Long? = null
+        var a35ToStart: Job? = null
+        stateMutex.withLock {
+            if (!coordinatorJob.isActive || !isCurrentBinding()) return
+            if (manualRecoveryInFlight) return
+            manualRecoveryInFlight = true
+            recoveryEpoch += 1L
+            val epoch = recoveryEpoch
+            if (g39State is G39State.Stopped) {
+                nextG39SubscriptionId += 1L
+                val subId = nextG39SubscriptionId
+                g39State = G39State.Reopening(subId, epoch)
+                g39SubIdToLaunch = subId
+            }
+            if (a35Job == null) {
+                val created = createLazyA35Job()
+                a35Job = created
+                a35ToStart = created
+            }
+            a35StartedForRecoveryEpoch = epoch
+            publishSyncStateLocked()
+        }
+        g39SubIdToLaunch?.let { subId ->
+            launchG39Collector(subscriptionId = subId, isResubscribe = true, start = CoroutineStart.UNDISPATCHED)
+        }
+        a35ToStart?.start()
+    }
+
+    private fun launchG39Collector(
+        subscriptionId: Long,
+        isResubscribe: Boolean,
+        start: CoroutineStart,
+    ): Job = coordinatorScope.launch(start = start) {
+        var receivedFirstFrame = false
+        try {
+            openGroupChangesFlow().collect {
+                currentCoroutineContext().ensureActive()
+                if (!receivedFirstFrame) {
+                    receivedFirstFrame = true
+                    if (isResubscribe) {
+                        onG39ResubscribeFirstFrame(subscriptionId)
+                    }
+                } else {
+                    onChangeNotification()
+                }
+            }
+            currentCoroutineContext().ensureActive()
+            onG39Stopped(
+                subscriptionId = subscriptionId,
+                failure = AgentWorkspaceSyncState.Unsynced(detail = "Workspace change notifications stopped."),
+            )
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Throwable) {
+            currentCoroutineContext().ensureActive()
+            onG39Stopped(
+                subscriptionId = subscriptionId,
+                failure = failure.toWorkspaceSyncUnsynced("Workspace change notifications stopped"),
+            )
+        }
+    }
+
+    private suspend fun onG39ResubscribeFirstFrame(subscriptionId: Long) {
+        var jobToStart: Job? = null
+        stateMutex.withLock {
+            val current = g39State as? G39State.Reopening ?: return
+            if (current.subscriptionId != subscriptionId) return
+            g39State = G39State.Active(subscriptionId)
+            val alreadyCoveredByRecovery = a35StartedForRecoveryEpoch == current.recoveryEpoch
+            if (a35Job == null && !alreadyCoveredByRecovery) {
+                val created = createLazyA35Job()
+                a35Job = created
+                jobToStart = created
+            }
+            maybeFinishManualRecoveryLocked()
+            publishSyncStateLocked()
+        }
+        jobToStart?.start()
+    }
+
+    private suspend fun onG39Stopped(
+        subscriptionId: Long,
+        failure: AgentWorkspaceSyncState.Unsynced,
+    ) {
+        stateMutex.withLock {
+            val currentId = when (val state = g39State) {
+                is G39State.Active -> state.subscriptionId
+                is G39State.Reopening -> state.subscriptionId
+                is G39State.Stopped -> return
+            }
+            if (currentId != subscriptionId) return
+            g39State = G39State.Stopped(failure)
+            maybeFinishManualRecoveryLocked()
+            publishSyncStateLocked()
+        }
+    }
+
+    private suspend fun onChangeNotification() {
+        var jobToStart: Job? = null
+        stateMutex.withLock {
+            if (!coordinatorJob.isActive || !isCurrentBinding()) return
+            if (a35Job != null) {
+                a35RefreshPending = true
+            } else {
+                val created = createLazyA35Job()
+                a35Job = created
+                jobToStart = created
+            }
+        }
+        jobToStart?.start()
+    }
+
+    private fun createLazyA35Job(): Job =
+        coordinatorScope.launch(start = CoroutineStart.LAZY) {
+            try {
+                while (true) {
+                    currentCoroutineContext().ensureActive()
+                    if (!isCurrentBinding()) break
+                    val startedGeneration = targetAgent.currentWorkspaceGeneration()
+                    try {
+                        val refreshed = getWorkspace()
+                        currentCoroutineContext().ensureActive()
+                        if (!isCurrentBinding()) break
+                        targetAgent.applyWorkspaceReadIfCurrent(refreshed, startedGeneration)
+                        val shouldContinue = stateMutex.withLock {
+                            a35Failure = null
+                            if (a35RefreshPending) {
+                                a35RefreshPending = false
+                                true
+                            } else {
+                                a35Job = null
+                                maybeFinishManualRecoveryLocked()
+                                publishSyncStateLocked()
+                                false
+                            }
+                        }
+                        if (!shouldContinue) break
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (error: Throwable) {
+                        currentCoroutineContext().ensureActive()
+                        val fatal = classifyFatalWorkspaceReadFailure(error)
+                        if (fatal != null) {
+                            stateMutex.withLock {
+                                a35RefreshPending = false
+                                a35Job = null
+                                manualRecoveryInFlight = false
+                            }
+                            onTerminalFailure(fatal)
+                            break
+                        }
+                        val currentGeneration = targetAgent.currentWorkspaceGeneration()
+                        val shouldContinue = stateMutex.withLock {
+                            if (currentGeneration == startedGeneration) {
+                                a35Failure = error.toWorkspaceSyncUnsynced("Workspace refresh failed")
+                            }
+                            if (a35RefreshPending) {
+                                a35RefreshPending = false
+                                true
+                            } else {
+                                a35Job = null
+                                maybeFinishManualRecoveryLocked()
+                                publishSyncStateLocked()
+                                false
+                            }
+                        }
+                        if (!shouldContinue) break
+                    }
+                }
+            } finally {
+                if (coordinatorJob.isActive) {
+                    withContext(NonCancellable) {
+                        stateMutex.withLock {
+                            if (a35Job === currentCoroutineContext()[Job]) {
+                                a35Job = null
+                                a35RefreshPending = false
+                                maybeFinishManualRecoveryLocked()
+                                publishSyncStateLocked()
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+    private fun maybeFinishManualRecoveryLocked() {
+        if (manualRecoveryInFlight && g39State !is G39State.Reopening && a35Job == null && !a35RefreshPending) {
+            manualRecoveryInFlight = false
+        }
+    }
+
+    private fun publishSyncStateLocked() {
+        if (manualRecoveryInFlight) {
+            mutableSyncState.value = AgentWorkspaceSyncState.Refreshing
+            return
+        }
+        val failure = a35Failure ?: (g39State as? G39State.Stopped)?.failure
+        mutableSyncState.value = failure ?: AgentWorkspaceSyncState.Synced
+    }
+}
+
+private fun classifyFatalWorkspaceReadFailure(error: Throwable): Throwable? {
+    if (error is AgentNotFound || error is SessionNotFound || error is AgentNotActive || error is SessionNotActive) {
+        return error
+    }
+    val reported = (error as? BusinessCallException)?.failure as? BusinessCallFailure.Reported ?: return null
+    return when (reported.error.code) {
+        BusinessErrorCode.AGENT_NOT_FOUND -> AgentNotFound()
+        BusinessErrorCode.SESSION_NOT_FOUND -> SessionNotFound()
+        BusinessErrorCode.AGENT_NOT_ACTIVE -> AgentNotActive()
+        BusinessErrorCode.UNAUTHENTICATED,
+        BusinessErrorCode.FORBIDDEN,
+        -> error
+        else -> null
+    }
+}
+
+private fun Throwable.toWorkspaceSyncUnsynced(fallbackPrefix: String): AgentWorkspaceSyncState.Unsynced {
+    val callFailure = (this as? BusinessCallException)?.failure
+    return when (callFailure) {
+        is BusinessCallFailure.Reported -> {
+            val code = callFailure.error.code.name
+            val requestId = callFailure.error.requestId.trim().takeIf(String::isNotBlank)
+            val label = code.lowercase().replace('_', ' ').replaceFirstChar { it.uppercase() }
+            val detail = buildString {
+                append(fallbackPrefix)
+                append(" (")
+                append(label)
+                if (requestId != null) {
+                    append(", request ")
+                    append(requestId)
+                }
+                append(").")
+            }
+            AgentWorkspaceSyncState.Unsynced(
+                detail = detail,
+                errorCode = code,
+                requestId = requestId,
+            )
+        }
+        BusinessCallFailure.Unconfirmed -> AgentWorkspaceSyncState.Unsynced(
+            detail = "$fallbackPrefix (Unconfirmed).",
+            errorCode = "UNCONFIRMED",
+            requestId = null,
+        )
+        BusinessCallFailure.NotSent -> AgentWorkspaceSyncState.Unsynced(
+            detail = "$fallbackPrefix (Not sent).",
+            errorCode = "NOT_SENT",
+            requestId = null,
+        )
+        BusinessCallFailure.Transient -> AgentWorkspaceSyncState.Unsynced(
+            detail = "$fallbackPrefix (Transient).",
+            errorCode = "TRANSIENT",
+            requestId = null,
+        )
+        null -> AgentWorkspaceSyncState.Unsynced(
+            detail = "$fallbackPrefix.",
+            errorCode = null,
+            requestId = null,
+        )
+    }
 }
 
 private fun legacySessionViewsBackend(services: RpcServices): SessionViewsBackend = object : SessionViewsBackend {
@@ -610,7 +1053,6 @@ private fun legacySessionViewsBackend(services: RpcServices): SessionViewsBacken
         invalidate: (Throwable) -> Unit,
     ): RpcSessionBinding {
         services.runtime.keepAgentAlive(agentId)
-        afterActivation()
         scope.launch {
             while (true) {
                 delay(20_000)
@@ -623,6 +1065,11 @@ private fun legacySessionViewsBackend(services: RpcServices): SessionViewsBacken
                 }
             }
         }
-        return RpcSessionBinding.create(services, scope, agentId = agentId, invalidate = invalidate)
+        return coroutineScope {
+            val unarchiveDeferred = async { afterActivation() }
+            val bindingDeferred = async { RpcSessionBinding.create(services, scope, agentId = agentId, invalidate = invalidate) }
+            unarchiveDeferred.await()
+            bindingDeferred.await()
+        }
     }
 }

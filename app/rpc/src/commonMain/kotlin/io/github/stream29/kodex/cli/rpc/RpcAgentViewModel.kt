@@ -7,7 +7,9 @@ import io.github.stream29.kodex.app.agent.contract.AgentHistoryActionState
 import io.github.stream29.kodex.app.agent.contract.AgentLifecycleState
 import io.github.stream29.kodex.app.agent.contract.AgentShellSession
 import io.github.stream29.kodex.app.agent.contract.AgentShellSessionRegistry
+import io.github.stream29.kodex.app.agent.contract.AgentShellSessionsLoadState
 import io.github.stream29.kodex.app.agent.contract.AgentViewModel
+import io.github.stream29.kodex.app.agent.contract.AgentWorkspaceSyncState
 import io.github.stream29.kodex.app.agent.contract.ComposerFailureReporter
 import io.github.stream29.kodex.app.agent.contract.ComposerViewModel
 import io.github.stream29.kodex.app.agent.contract.HistoryIndexDependencies
@@ -16,6 +18,7 @@ import io.github.stream29.kodex.app.agent.contract.RequestUserInputDependencies
 import io.github.stream29.kodex.app.agent.contract.RequestUserInputViewModel
 import io.github.stream29.kodex.app.agent.contract.defaultAgentEnvironmentIdState
 import io.github.stream29.kodex.app.agent.contract.defaultAgentWorkspaceState
+import io.github.stream29.kodex.app.agent.contract.defaultAgentWorkspaceSyncState
 import io.github.stream29.kodex.backend.http.BusinessCallException
 import io.github.stream29.kodex.backend.http.BusinessCallFailure
 import io.github.stream29.kodex.app.history.contract.AgentHistoryViewModel
@@ -58,6 +61,8 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.io.files.Path
 
 internal fun createRpcAgentViewModel(
@@ -69,8 +74,23 @@ internal fun createRpcAgentViewModel(
     environments: StateFlow<List<EnvironmentDescriptor>> = defaultSessionCatalogEnvironmentsState(),
     initialWorkspace: AgentWorkspaceSnapshot? = null,
     onWorkspaceUpdated: (AgentWorkspaceSnapshot) -> Unit = {},
+    workspaceSyncState: StateFlow<AgentWorkspaceSyncState> = defaultAgentWorkspaceSyncState(),
+    onRetryWorkspaceSync: () -> Unit = {},
+    onWorkspaceReadSuccess: suspend () -> Unit = {},
+    onWorkspaceReadFailure: suspend (Throwable, Long) -> Unit = { _, _ -> },
 ): RpcAgentViewModel = RpcAgentViewModel(
-    binding, scope, models, reportUnhandledError, environmentId, environments, initialWorkspace, onWorkspaceUpdated,
+    binding = binding,
+    scope = scope,
+    models = models,
+    reportUnhandledError = reportUnhandledError,
+    environmentId = environmentId,
+    environments = environments,
+    initialWorkspace = initialWorkspace,
+    onWorkspaceUpdated = onWorkspaceUpdated,
+    workspaceSyncState = workspaceSyncState,
+    onRetryWorkspaceSync = onRetryWorkspaceSync,
+    onWorkspaceReadSuccess = onWorkspaceReadSuccess,
+    onWorkspaceReadFailure = onWorkspaceReadFailure,
 )
 
 /** Original Agent behavior and children share one disposable, binding-scoped owner. */
@@ -83,9 +103,15 @@ internal class RpcAgentViewModel(
     private val environments: StateFlow<List<EnvironmentDescriptor>> = defaultSessionCatalogEnvironmentsState(),
     initialWorkspace: AgentWorkspaceSnapshot? = null,
     private val onWorkspaceUpdated: (AgentWorkspaceSnapshot) -> Unit = {},
+    override val workspaceSyncState: StateFlow<AgentWorkspaceSyncState> = defaultAgentWorkspaceSyncState(),
+    private val onRetryWorkspaceSync: () -> Unit = {},
+    private val onWorkspaceReadSuccess: suspend () -> Unit = {},
+    private val onWorkspaceReadFailure: suspend (Throwable, Long) -> Unit = { _, _ -> },
 ) : AgentViewModel {
     private val owner = Job(scope.coroutineContext[Job])
     private val local = CoroutineScope(scope.coroutineContext + owner)
+    private val workspaceMutex = Mutex()
+    private var workspaceGeneration: Long = 0L
     private val mutableWorkspace = MutableStateFlow(initialWorkspace)
     override val workspace: StateFlow<AgentWorkspaceSnapshot?> =
         if (initialWorkspace != null) mutableWorkspace.asStateFlow() else defaultAgentWorkspaceState()
@@ -101,7 +127,32 @@ internal class RpcAgentViewModel(
                 environments.value.firstOrNull { it.environmentId.value == initialId }
             },
         )
-    internal fun applyWorkspaceSnapshot(snapshot: AgentWorkspaceSnapshot) {
+
+    override fun retryWorkspaceSync() {
+        if (owner.isActive) onRetryWorkspaceSync()
+    }
+
+    internal suspend fun currentWorkspaceGeneration(): Long = workspaceMutex.withLock { workspaceGeneration }
+
+    internal suspend fun applyConfirmedWorkspaceUpdate(snapshot: AgentWorkspaceSnapshot) {
+        workspaceMutex.withLock {
+            if (!owner.isActive) return
+            workspaceGeneration += 1L
+            applyWorkspaceSnapshotUnlocked(snapshot)
+        }
+    }
+
+    internal suspend fun applyWorkspaceReadIfCurrent(
+        snapshot: AgentWorkspaceSnapshot,
+        startedGeneration: Long,
+    ): Boolean = workspaceMutex.withLock {
+        if (!owner.isActive || workspaceGeneration != startedGeneration) return false
+        workspaceGeneration += 1L
+        applyWorkspaceSnapshotUnlocked(snapshot)
+        true
+    }
+
+    private fun applyWorkspaceSnapshotUnlocked(snapshot: AgentWorkspaceSnapshot) {
         if (mutableWorkspace.value != null || binding.hasWorkspaceApi) {
             mutableWorkspace.value = snapshot
         }
@@ -130,6 +181,7 @@ internal class RpcAgentViewModel(
     private val mutableShells = MutableStateFlow<Map<Int, AgentShellSession>>(emptyMap())
     override val shellSessions: AgentShellSessionRegistry = object : AgentShellSessionRegistry {
         override val activeSessions: StateFlow<Map<Int, AgentShellSession>> = mutableShells.asStateFlow()
+        override val loadState: StateFlow<AgentShellSessionsLoadState> = binding.environmentTerminalsLoadState
     }
     private val environmentNames: StateFlow<Map<String, String>> = environments.projectState { list ->
         list.associate { it.environmentId.value to it.displayName }
@@ -279,8 +331,12 @@ internal class RpcAgentViewModel(
 
     override suspend fun updateModel(model: OpenAiModelId): Unit =
         edit({ it.model }, { it.copy(model = model) })
-    override suspend fun updateWorkingDirectory(workingDirectory: String): Unit =
+    override suspend fun updateWorkingDirectory(workingDirectory: String) {
+        check(workspaceSyncState.value is AgentWorkspaceSyncState.Synced) {
+            "Workspace is unsynced. Retry workspace sync before changing the working directory."
+        }
         edit({ it.cwd }, { it.copy(cwd = workingDirectory) })
+    }
 
     override suspend fun updateWorkspace(
         expectedEnvironmentId: String,
@@ -288,6 +344,9 @@ internal class RpcAgentViewModel(
         targetEnvironmentId: String,
         targetWorkingDirectory: String,
     ): AgentWorkspaceSnapshot {
+        check(workspaceSyncState.value is AgentWorkspaceSyncState.Synced) {
+            "Workspace is unsynced. Retry workspace sync before changing the working directory."
+        }
         if (!binding.hasWorkspaceApi) {
             return super.updateWorkspace(
                 expectedEnvironmentId,
@@ -305,19 +364,19 @@ internal class RpcAgentViewModel(
             )
         } catch (failure: BusinessCallException) {
             if (failure.failure is BusinessCallFailure.Unconfirmed) {
-                runCatching { binding.getWorkspace() }.getOrNull()?.let(::applyWorkspaceSnapshot)
+                refreshWorkspaceAfterAmbiguousWrite()
                 error("Could not confirm the working directory change; refreshed the current workspace.")
             }
             throw failure
         }
         return when (result) {
             is AgentWorkspaceUpdateResult.Updated -> {
-                applyWorkspaceSnapshot(result.workspace)
+                applyConfirmedWorkspaceUpdate(result.workspace)
                 result.workspace
             }
             is AgentWorkspaceUpdateResult.Rejected -> {
                 if (result.reason == AgentWorkspaceRejection.BaselineMismatch) {
-                    runCatching { binding.getWorkspace() }.getOrNull()?.let(::applyWorkspaceSnapshot)
+                    refreshWorkspaceAfterAmbiguousWrite()
                 }
                 val displayName = environments.value
                     .firstOrNull { it.environmentId.value == targetEnvironmentId }
@@ -326,6 +385,20 @@ internal class RpcAgentViewModel(
                 val targetLabel = displayName?.let { "$it:$targetWorkingDirectory" } ?: targetWorkingDirectory
                 error(result.reason.toUserMessage(targetLabel))
             }
+        }
+    }
+
+    private suspend fun refreshWorkspaceAfterAmbiguousWrite() {
+        val startedGeneration = currentWorkspaceGeneration()
+        try {
+            val refreshed = binding.getWorkspace()
+            applyWorkspaceReadIfCurrent(refreshed, startedGeneration)
+            onWorkspaceReadSuccess()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (refreshFailure: Throwable) {
+            currentCoroutineContext().ensureActive()
+            onWorkspaceReadFailure(refreshFailure, startedGeneration)
         }
     }
     override suspend fun updateReasoningEffort(reasoningEffort: ReasoningEffort): Unit =

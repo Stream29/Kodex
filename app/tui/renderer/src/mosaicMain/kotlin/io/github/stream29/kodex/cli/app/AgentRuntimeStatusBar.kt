@@ -4,6 +4,8 @@ import androidx.compose.runtime.Composable
 import com.jakewharton.mosaic.layout.background
 import com.jakewharton.mosaic.modifier.Modifier
 import com.jakewharton.mosaic.ui.Text as MosaicText
+import com.jakewharton.mosaic.ui.TextStyle
+import io.github.stream29.kodex.app.agent.contract.AgentWorkspaceSyncState
 import io.github.stream29.kodex.rpc.models.AgentStateValue
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfiguration
 import io.github.stream29.kodex.cli.runtimeconfiguration.RuntimeConfigurationDropdowns
@@ -34,6 +36,8 @@ import io.github.stream29.kodex.utils.terminaltext.terminalCellWidth
 internal class MosaicAgentStatusRenderer(
     private val columns: Int,
     private val dropdowns: RuntimeConfigurationDropdowns,
+    private val workspaceSyncState: AgentWorkspaceSyncState = AgentWorkspaceSyncState.Synced,
+    private val onRetryWorkspaceSync: () -> Unit = {},
 ) : AgentStatusRenderer {
     @Composable
     override fun Frame(regular: @Composable () -> Unit, settings: @Composable () -> Unit) {
@@ -91,21 +95,60 @@ internal class MosaicAgentStatusRenderer(
 
     @Composable
     override fun Directory(directory: String, onBrowse: () -> Unit) {
-        WorkingDirectoryStatusButton(columns, directory, enabled = true, onBrowse = onBrowse)
+        val browseEnabled = workspaceSyncState is AgentWorkspaceSyncState.Synced
+        WorkingDirectoryStatusButton(
+            columns = columns,
+            workingDirectory = directory,
+            enabled = browseEnabled,
+            onBrowse = { if (browseEnabled) onBrowse() },
+        )
     }
 
     @Composable
     override fun Workspace(
         environmentName: String?, directory: String, status: EnvironmentStatus?, onBrowse: () -> Unit,
     ) {
-        val warning = status == EnvironmentStatus.Offline || status == EnvironmentStatus.Revoked
+        val syncState = workspaceSyncState
+        val browseEnabled = syncState is AgentWorkspaceSyncState.Synced
+        val warning = status == EnvironmentStatus.Offline ||
+            status == EnvironmentStatus.Revoked ||
+            syncState is AgentWorkspaceSyncState.Unsynced
         val colors = TuiTheme.colorScheme
         TuiButton(
             label = workspaceButtonLabel(environmentName, directory, columns),
             modifier = Modifier.background(if (warning) colors.error else SessionButtonBackground),
             color = if (warning) colors.onError else SessionButtonForeground,
-            onClick = onBrowse,
+            enabled = browseEnabled,
+            onClick = { if (browseEnabled) onBrowse() },
         )
+        when (syncState) {
+            AgentWorkspaceSyncState.Synced -> Unit
+            AgentWorkspaceSyncState.Refreshing -> {
+                workspaceSyncStatusLabel(syncState, columns)?.let { label ->
+                    MosaicText(
+                        value = label,
+                        color = colors.onSurfaceVariant,
+                        textStyle = TextStyle.Dim,
+                    )
+                }
+            }
+            is AgentWorkspaceSyncState.Unsynced -> {
+                workspaceSyncStatusLabel(syncState, columns)?.let { label ->
+                    MosaicText(
+                        value = label,
+                        modifier = Modifier.background(colors.error),
+                        color = colors.onError,
+                    )
+                }
+                TuiButton(
+                    label = WorkspaceSyncRetryLabel,
+                    modifier = Modifier.background(SessionButtonBackground),
+                    color = SessionButtonForeground,
+                    enabled = true,
+                    onClick = onRetryWorkspaceSync,
+                )
+            }
+        }
     }
 
     @Composable
@@ -138,6 +181,7 @@ internal fun agentRuntimeStatusBarRows(
     tokenCount: Long?,
     environmentId: String = "",
     environment: EnvironmentDescriptor? = null,
+    workspaceSyncState: AgentWorkspaceSyncState = AgentWorkspaceSyncState.Synced,
 ): Int {
     val resolvedEnvironmentId = environmentId.trim()
     val descriptor = environment?.takeIf { it.environmentId.value == resolvedEnvironmentId }
@@ -153,6 +197,12 @@ internal fun agentRuntimeStatusBarRows(
         if (compactVisible(running)) add(buttonWidth("Compact"))
         addAll(runtimeConfigurationButtonWidths(configuration))
         add(buttonWidth(workspaceButtonLabel(descriptor?.displayName, settings.cwd, columns)))
+        workspaceSyncStatusLabel(workspaceSyncState, columns)?.let { label ->
+            add(label.terminalCellWidth())
+        }
+        if (workspaceSyncState is AgentWorkspaceSyncState.Unsynced) {
+            add(buttonWidth(WorkspaceSyncRetryLabel))
+        }
     }
     return statusBarLayoutPlan(
         width = statusBarWidth(columns),
@@ -160,6 +210,39 @@ internal fun agentRuntimeStatusBarRows(
         settingsWidth = buttonWidth(SettingsLabel),
     ).rowCount
 }
+
+internal const val WorkspaceSyncRetryLabel: String = "Retry"
+
+internal fun workspaceSyncStatusLabel(
+    syncState: AgentWorkspaceSyncState,
+    columns: Int,
+): String? {
+    val maximum = statusBarWidth(columns)
+    return when (syncState) {
+        AgentWorkspaceSyncState.Synced -> null
+        AgentWorkspaceSyncState.Refreshing ->
+            "Syncing workspace...".ellipsizeToTerminalWidth(maximum)
+        is AgentWorkspaceSyncState.Unsynced -> {
+            val metadata = buildList {
+                syncState.errorCode.sanitizeStatusToken()?.let(::add)
+                syncState.requestId.sanitizeStatusToken()?.let(::add)
+            }
+            val core = if (metadata.isEmpty()) {
+                "Workspace unsynced"
+            } else {
+                "Workspace unsynced (${metadata.joinToString(", ")})"
+            }
+            if (maximum <= 2) {
+                core.ellipsizeToTerminalWidth(maximum)
+            } else {
+                " ${core.ellipsizeToTerminalWidth(maximum - 2)} "
+            }
+        }
+    }
+}
+
+private fun String?.sanitizeStatusToken(): String? =
+    this?.replace(Regex("\\s+"), " ")?.trim()?.takeIf(String::isNotBlank)
 
 internal fun workspaceButtonLabel(environmentName: String?, directory: String, columns: Int): String {
     val workspace = formatWorkspaceDirectory(environmentName, directory)

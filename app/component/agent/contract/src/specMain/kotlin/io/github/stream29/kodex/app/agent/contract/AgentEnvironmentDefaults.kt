@@ -12,3 +12,6 @@ public expect fun defaultAgentEnvironmentDescriptorState(): StateFlow<Environmen
 
 /** Shared constant state flow carrying `null` when no combined workspace snapshot is exposed. */
 public expect fun defaultAgentWorkspaceState(): StateFlow<AgentWorkspaceSnapshot?>
+
+/** Shared constant state flow carrying [AgentWorkspaceSyncState.Synced] for non-workspace-synced views. */
+public expect fun defaultAgentWorkspaceSyncState(): StateFlow<AgentWorkspaceSyncState>

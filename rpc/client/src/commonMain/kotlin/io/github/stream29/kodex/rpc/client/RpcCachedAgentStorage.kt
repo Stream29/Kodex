@@ -13,8 +13,10 @@ import io.github.stream29.kodex.utils.rpcexception.AgentNotFound
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableJob
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.coroutineScope
@@ -85,14 +87,21 @@ internal suspend fun CoroutineScope.cachedAgentStorage(
     val binding = Job(owner)
     val scope = CoroutineScope(coroutineContext + binding)
     try {
-        val nonce = scope.rpcStateIn(
-            get = { binding.read(reads.getCacheNonce) },
-            getFlow = { reads.getCacheNonceFlow().untilBindingEnds(binding) },
-        )
-        val latest = scope.rpcStateIn(
-            get = { binding.read(reads.getLatestIndex) },
-            getFlow = { reads.getLatestIndexFlow().untilBindingEnds(binding) },
-        )
+        val (nonce, latest) = coroutineScope {
+            val nonceDeferred = async(start = CoroutineStart.UNDISPATCHED) {
+                scope.rpcStateIn(
+                    get = { binding.read(reads.getCacheNonce) },
+                    getFlow = { reads.getCacheNonceFlow().untilBindingEnds(binding) },
+                )
+            }
+            val latestDeferred = async(start = CoroutineStart.UNDISPATCHED) {
+                scope.rpcStateIn(
+                    get = { binding.read(reads.getLatestIndex) },
+                    getFlow = { reads.getLatestIndexFlow().untilBindingEnds(binding) },
+                )
+            }
+            nonceDeferred.await() to latestDeferred.await()
+        }
         currentCoroutineContext().ensureActive()
         binding.ensureActive()
         return RpcCachedAgentStorage(

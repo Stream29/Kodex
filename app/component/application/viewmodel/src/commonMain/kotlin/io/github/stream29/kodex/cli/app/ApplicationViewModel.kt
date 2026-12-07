@@ -13,6 +13,7 @@ import io.github.stream29.kodex.app.acp.createNewAcpSessionViewModel
 import io.github.stream29.kodex.app.agent.contract.AgentLifecycleState
 import io.github.stream29.kodex.app.agent.contract.AgentSettingsViewModel
 import io.github.stream29.kodex.app.agent.contract.AgentViewModel
+import io.github.stream29.kodex.app.agent.contract.AgentWorkspaceSyncState
 import io.github.stream29.kodex.app.application.contract.AgentPageActionTarget
 import io.github.stream29.kodex.app.application.contract.ApplicationNavigationState
 import io.github.stream29.kodex.app.application.contract.ApplicationTab
@@ -690,6 +691,9 @@ internal class ApplicationViewModelImpl(
             ensureOpen()
             if (!isCurrentPage(target)) return@withLock null
             val agent = target.agent
+            check(agent.workspaceSyncState.value is AgentWorkspaceSyncState.Synced) {
+                "Workspace is unsynced. Retry workspace sync before changing the working directory."
+            }
             val initialSnapshot = agent.workspace.value
             val envId = initialSnapshot?.environmentId ?: resolveEnvironmentId(target.tab, agent)
             val initialCwd = initialSnapshot?.workingDirectory ?: agent.settings.value.cwd
@@ -705,6 +709,9 @@ internal class ApplicationViewModelImpl(
                 createPicker = createDirectoryPicker,
             ) { chosenEnvId, cwd ->
                 check(isCurrentPage(target)) { "The working directory changed. Open the picker again." }
+                check(agent.workspaceSyncState.value is AgentWorkspaceSyncState.Synced) {
+                    "Workspace is unsynced. Retry workspace sync before changing the working directory."
+                }
                 if (chosenEnvId == envId && agent.workspace.value == null) {
                     check(resolveEnvironmentId(target.tab, agent) == envId && agent.settings.value.cwd == initialCwd) {
                         "The working directory changed. Open the picker again."
@@ -846,6 +853,12 @@ internal class ApplicationViewModelImpl(
     ): ApplicationPopupState.WorkingDirectory = commandMutex.withLock {
         ensureOpen()
         val sessionOwner = requireOwned(target)
+        val targetAgent = (target as? AgentViewModel) ?: sessionOwner?.agent?.value
+        if (target !== newSession && targetAgent != null) {
+            check(targetAgent.workspaceSyncState.value is AgentWorkspaceSyncState.Synced) {
+                "Workspace is unsynced. Retry workspace sync before changing the working directory."
+            }
+        }
         val draftWorkspace = if (target === newSession) newSession.workspace?.value else null
         val envId = when {
             target === newSession -> draftWorkspace?.environmentId ?: newSession.environmentId.value
@@ -877,7 +890,14 @@ internal class ApplicationViewModelImpl(
         } else {
             createWorkingDirectoryViewModel(
                 picker = createDirectoryPicker(initialCwd, envId),
-                dependencies = WorkingDirectoryDependencies(target::updateWorkingDirectory),
+                dependencies = WorkingDirectoryDependencies { cwd ->
+                    if (targetAgent != null) {
+                        check(targetAgent.workspaceSyncState.value is AgentWorkspaceSyncState.Synced) {
+                            "Workspace is unsynced. Retry workspace sync before changing the working directory."
+                        }
+                    }
+                    target.updateWorkingDirectory(cwd)
+                },
             )
         }
         val created = ApplicationPopupState.WorkingDirectory(selection)

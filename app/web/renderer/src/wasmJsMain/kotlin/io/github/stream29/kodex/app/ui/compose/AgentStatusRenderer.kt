@@ -25,6 +25,7 @@ import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import io.github.stream29.kodex.app.agent.contract.AgentWorkspaceSyncState
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationViewModel
 import io.github.stream29.kodex.cli.app.AgentEnvironmentStatus
 import io.github.stream29.kodex.cli.app.AgentHistorySeparatorRenderer
@@ -43,8 +44,14 @@ import androidx.compose.material3.Text as MaterialText
 internal val LocalFlatStatusControls = staticCompositionLocalOf { false }
 
 @Composable
-internal fun rememberComposeAgentStatusRenderer(): AgentStatusRenderer =
-    remember { ComposeAgentStatusRenderer() }
+internal fun rememberComposeAgentStatusRenderer(
+    workspaceSyncState: AgentWorkspaceSyncState = AgentWorkspaceSyncState.Synced,
+    onRetryWorkspaceSync: () -> Unit = {},
+): AgentStatusRenderer {
+    val currentSyncState = rememberUpdatedState(workspaceSyncState)
+    val currentRetry = rememberUpdatedState(onRetryWorkspaceSync)
+    return remember { ComposeAgentStatusRenderer(currentSyncState, currentRetry) }
+}
 
 @Composable
 internal fun rememberComposeAgentHistorySeparatorRenderer(): AgentHistorySeparatorRenderer =
@@ -110,7 +117,10 @@ internal fun RuntimeMenuButton(
     }
 }
 
-private class ComposeAgentStatusRenderer : AgentStatusRenderer {
+private class ComposeAgentStatusRenderer(
+    private val workspaceSyncState: State<AgentWorkspaceSyncState>,
+    private val onRetryWorkspaceSync: State<() -> Unit>,
+) : AgentStatusRenderer {
     @Composable
     override fun Frame(regular: @Composable () -> Unit, settings: @Composable () -> Unit) {
         StatusBarLayout(regular, settings)
@@ -317,35 +327,94 @@ private class ComposeAgentStatusRenderer : AgentStatusRenderer {
     override fun Workspace(
         environmentName: String?, directory: String, status: EnvironmentStatus?, onBrowse: () -> Unit,
     ) {
+        val syncState = workspaceSyncState.value
+        val isSynced = syncState is AgentWorkspaceSyncState.Synced
+        val isUnsynced = syncState is AgentWorkspaceSyncState.Unsynced
+        val isRefreshing = syncState is AgentWorkspaceSyncState.Refreshing
         val label = formatWorkspaceDirectory(environmentName, directory).ifBlank { "Select directory" }
-        val warning = status == EnvironmentStatus.Offline || status == EnvironmentStatus.Revoked
+        val warning = status == EnvironmentStatus.Offline || status == EnvironmentStatus.Revoked || isUnsynced
         val colors = MaterialTheme.colorScheme
         val flat = LocalFlatStatusControls.current
-        CompactTextButton(
-            onClick = onBrowse, enabled = LocalGraphicalHostCapabilities.current.directoryBrowsing,
-            shape = if (flat) RoundedCornerShape(50) else RoundedCornerShape(8.dp),
-            colors = ButtonDefaults.textButtonColors(
-                containerColor = when {
-                    warning -> colors.errorContainer.copy(alpha = 0.45f)
-                    flat -> Color.Transparent
-                    else -> colors.surfaceContainerLow
+        val canBrowse = LocalGraphicalHostCapabilities.current.directoryBrowsing && isSynced
+        val syncLabel = when (syncState) {
+            AgentWorkspaceSyncState.Synced -> null
+            AgentWorkspaceSyncState.Refreshing -> "Refreshing"
+            is AgentWorkspaceSyncState.Unsynced -> "Unsynced"
+        }
+        val stateDesc = listOfNotNull(status?.statusLabel(), syncLabel).joinToString(", ").ifEmpty { null }
+        val button: @Composable () -> Unit = {
+            CompactTextButton(
+                onClick = { if (workspaceSyncState.value is AgentWorkspaceSyncState.Synced) onBrowse() },
+                enabled = canBrowse,
+                shape = if (flat) RoundedCornerShape(50) else RoundedCornerShape(8.dp),
+                colors = ButtonDefaults.textButtonColors(
+                    containerColor = when {
+                        warning -> colors.errorContainer.copy(alpha = 0.45f)
+                        flat -> Color.Transparent
+                        else -> colors.surfaceContainerLow
+                    },
+                    contentColor = when {
+                        warning -> colors.onErrorContainer
+                        flat -> colors.onSurfaceVariant
+                        else -> colors.onSurface
+                    },
+                    disabledContainerColor = when {
+                        isUnsynced -> colors.errorContainer.copy(alpha = 0.35f)
+                        isRefreshing -> if (flat) Color.Transparent else colors.surfaceContainerLow
+                        else -> Color.Transparent
+                    },
+                    disabledContentColor = when {
+                        isUnsynced -> colors.onErrorContainer
+                        isRefreshing -> colors.onSurfaceVariant
+                        else -> colors.onSurface.copy(alpha = 0.38f)
+                    },
+                ),
+                border = if (flat && !warning) null else BorderStroke(
+                    1.dp,
+                    if (warning) colors.error.copy(alpha = 0.5f) else colors.outlineVariant.copy(alpha = 0.6f),
+                ),
+                modifier = Modifier.semantics {
+                    contentDescription = "Working directory: $label"
+                    if (stateDesc != null) stateDescription = stateDesc
                 },
-                contentColor = when {
-                    warning -> colors.onErrorContainer
-                    flat -> colors.onSurfaceVariant
-                    else -> colors.onSurface
-                },
-            ),
-            border = if (flat && !warning) null else BorderStroke(
-                1.dp,
-                if (warning) colors.error.copy(alpha = 0.5f) else colors.outlineVariant.copy(alpha = 0.6f),
-            ),
-            modifier = Modifier.semantics {
-                contentDescription = "Working directory: $label"
-                if (status != null) stateDescription = status.statusLabel()
-            },
-        ) {
-            MaterialText(label, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            ) {
+                MaterialText(label, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+        }
+        if (isUnsynced || isRefreshing) {
+            val tip = if (isUnsynced) {
+                "Workspace is unsynced. Retry workspace sync before changing the working directory."
+            } else {
+                "Refreshing workspace…"
+            }
+            ToolWindowTooltip(tip) { button() }
+        } else {
+            button()
+        }
+        when (syncState) {
+            AgentWorkspaceSyncState.Synced -> Unit
+            AgentWorkspaceSyncState.Refreshing -> WorkspaceSyncStatusPill(
+                summary = "Refreshing workspace…",
+                tooltip = "Refreshing workspace…",
+                isError = false,
+                retryEnabled = false,
+                onRetry = {},
+            )
+            is AgentWorkspaceSyncState.Unsynced -> {
+                val summary = formatWorkspaceUnsyncedSummary(syncState)
+                val detail = formatWorkspaceUnsyncedDetail(syncState)
+                WorkspaceSyncStatusPill(
+                    summary = summary,
+                    tooltip = detail,
+                    isError = true,
+                    retryEnabled = true,
+                    onRetry = {
+                        if (workspaceSyncState.value is AgentWorkspaceSyncState.Unsynced) {
+                            onRetryWorkspaceSync.value()
+                        }
+                    },
+                )
+            }
         }
     }
 
@@ -490,6 +559,93 @@ private fun EnvironmentDropdownItem(
                 style = MaterialTheme.typography.labelLarge,
                 color = colors.primary,
             )
+        }
+    }
+}
+
+internal fun formatWorkspaceUnsyncedSummary(state: AgentWorkspaceSyncState.Unsynced): String {
+    val code = state.errorCode?.trim()?.takeIf(String::isNotBlank)
+    val requestId = state.requestId?.trim()?.takeIf(String::isNotBlank)
+    val meta = listOfNotNull(
+        code,
+        requestId?.let { "req $it" },
+    ).joinToString(" · ")
+    return if (meta.isEmpty()) "Workspace unsynced" else "Workspace unsynced ($meta)"
+}
+
+internal fun formatWorkspaceUnsyncedDetail(state: AgentWorkspaceSyncState.Unsynced): String {
+    val detail = state.detail.trim()
+    val code = state.errorCode?.trim()?.takeIf(String::isNotBlank)
+    val requestId = state.requestId?.trim()?.takeIf(String::isNotBlank)
+    val extras = buildList {
+        if (code != null && !detail.contains(code, ignoreCase = true)) add(code)
+        if (requestId != null && !detail.contains(requestId, ignoreCase = true)) add("request $requestId")
+    }
+    return if (extras.isEmpty()) detail else "$detail (${extras.joinToString(", ")})"
+}
+
+@Composable
+private fun WorkspaceSyncStatusPill(
+    summary: String,
+    tooltip: String,
+    isError: Boolean,
+    retryEnabled: Boolean,
+    onRetry: () -> Unit,
+) {
+    val colors = MaterialTheme.colorScheme
+    val containerColor = if (isError) colors.errorContainer.copy(alpha = 0.45f) else colors.surfaceContainerHigh
+    val contentColor = if (isError) colors.onErrorContainer else colors.onSurfaceVariant
+    val borderColor = if (isError) colors.error.copy(alpha = 0.5f) else colors.outlineVariant.copy(alpha = 0.6f)
+    Surface(
+        shape = RoundedCornerShape(8.dp),
+        color = containerColor,
+        border = BorderStroke(1.dp, borderColor),
+        modifier = Modifier.defaultMinSize(minHeight = 32.dp),
+    ) {
+        Row(
+            modifier = Modifier.padding(start = 8.dp, end = 2.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            if (!isError) {
+                Icon(
+                    ToolWindowIcon.Refresh.vector,
+                    contentDescription = null,
+                    modifier = Modifier.size(14.dp),
+                    tint = contentColor,
+                )
+            }
+            Box(Modifier.weight(1f, fill = false)) {
+                ToolWindowTooltip(tooltip) {
+                    MaterialText(
+                        text = summary,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = contentColor,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.semantics {
+                            contentDescription = "Workspace sync status: $summary"
+                            stateDescription = tooltip
+                        },
+                    )
+                }
+            }
+            CompactTextButton(
+                onClick = onRetry,
+                enabled = retryEnabled,
+                shape = RoundedCornerShape(6.dp),
+                colors = ButtonDefaults.textButtonColors(
+                    containerColor = Color.Transparent,
+                    contentColor = contentColor,
+                    disabledContentColor = contentColor.copy(alpha = 0.5f),
+                ),
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                modifier = Modifier.semantics {
+                    contentDescription = "Retry workspace sync"
+                },
+            ) {
+                MaterialText("Retry", maxLines = 1)
+            }
         }
     }
 }

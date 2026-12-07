@@ -1,0 +1,1005 @@
+package io.github.stream29.kodex.cli.rpc
+
+import de.infix.testBalloon.framework.core.TestCompartment
+import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.agentcontext.contract.AgentContextSourceSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
+import io.github.stream29.kodex.app.agent.contract.AgentLifecycleState
+import io.github.stream29.kodex.app.agent.contract.AgentWorkspaceSyncState
+import io.github.stream29.kodex.app.application.contract.AgentPageActionTarget
+import io.github.stream29.kodex.app.application.contract.ApplicationPopupState
+import io.github.stream29.kodex.app.pathpicker.contract.DirectoryPickerLoadState
+import io.github.stream29.kodex.app.workingdirectory.contract.WorkspaceDirectoryViewModel
+import io.github.stream29.kodex.app.session.contract.PersistedSessionLifecycleState
+import io.github.stream29.kodex.app.settings.contract.SettingsAccountUsageState
+import io.github.stream29.kodex.app.settings.contract.SettingsAuthenticationState
+import io.github.stream29.kodex.backend.http.BusinessCallException
+import io.github.stream29.kodex.backend.http.BusinessCallFailure
+import io.github.stream29.kodex.backend.http.BusinessEffect
+import io.github.stream29.kodex.backend.http.BusinessError
+import io.github.stream29.kodex.backend.http.BusinessErrorCode
+import io.github.stream29.kodex.cli.app.httpFrontendServices
+import io.github.stream29.kodex.cli.app.withFrontendApplication
+import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
+import io.github.stream29.kodex.cli.settings.SessionTitleSettings
+import io.github.stream29.kodex.env.protocol.EnvironmentCapabilities
+import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
+import io.github.stream29.kodex.env.protocol.EnvironmentId
+import io.github.stream29.kodex.env.protocol.EnvironmentStatus
+import io.github.stream29.kodex.env.protocol.OsPlatform
+import io.github.stream29.kodex.openai.ContentItem
+import io.github.stream29.kodex.openai.OpenAiModelId
+import io.github.stream29.kodex.rpc.client.http.BusinessHttpClient
+import io.github.stream29.kodex.rpc.contract.http.AgentBusinessRoutes as A
+import io.github.stream29.kodex.rpc.contract.http.BusinessHttpRoute
+import io.github.stream29.kodex.rpc.contract.http.BusinessParameters
+import io.github.stream29.kodex.rpc.contract.http.BusinessRequests
+import io.github.stream29.kodex.rpc.contract.http.GlobalBusinessRoutes as G
+import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
+import io.github.stream29.kodex.rpc.models.AgentStateValue
+import io.github.stream29.kodex.rpc.models.AgentWorkspaceSnapshot
+import io.github.stream29.kodex.rpc.models.AgentWorkspaceUpdateResult
+import io.github.stream29.kodex.rpc.models.AttemptRef
+import io.github.stream29.kodex.rpc.models.BackendSettings
+import io.github.stream29.kodex.rpc.models.CliFrontendSettings
+import io.github.stream29.kodex.rpc.models.DirectoryListResult
+import io.github.stream29.kodex.rpc.models.DirectoryQuery
+import io.github.stream29.kodex.rpc.models.DirectoryValidationResult
+import io.github.stream29.kodex.rpc.models.EnvironmentTerminalSummary
+import io.github.stream29.kodex.rpc.models.OAuthAttemptState
+import io.github.stream29.kodex.utils.shellclient.Shell
+import io.github.stream29.kodex.utils.shellclient.ShellType
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.withTimeout
+import kotlinx.io.files.Path
+import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertIs
+import kotlin.test.assertNotNull
+import kotlin.test.assertNotSame
+import kotlin.test.assertNull
+import kotlin.test.assertSame
+import kotlin.test.assertTrue
+import kotlin.time.Duration.Companion.seconds
+import kotlin.time.Instant
+
+val workspaceRefreshIsolationTest by testSuite(compartment = { TestCompartment.RealTime }) {
+    test("A35 retry exhaustion isolates workspace sync, preserves tab/history/draft/subscriptions, blocks writes, and recovers on change or manual retry") {
+        val http = WorkspaceFaultHttpClient(
+            initialWorkspace = AgentWorkspaceSnapshot("local", "/workspace-1"),
+        )
+        val firstG39 = http.enqueueG39Stream(initialNonce = 1L)
+
+        withFrontendApplication(httpFrontendServices(http), workingDirectory = "/workspace-1") { app ->
+            val root = app.viewModel
+            val tab = root.openSession(WorkspaceTestSessionId)
+            val agent = withTimeout(5.seconds) { tab.rootAgent.first { it != null }!! }
+            withTimeout(5.seconds) { tab.lifecycle.first { it == PersistedSessionLifecycleState.Open } }
+            withTimeout(5.seconds) { firstG39.subscribed.await() }
+
+            // Wait for real history items to materialize so we can prove history remains intact.
+            val initialHistory = withTimeout(5.seconds) {
+                agent.history.historyItems.first { it.size >= 2 }
+            }
+            val initialFirstItem = initialHistory.peek(0)
+            val initialDraft = "unsent draft text"
+            agent.composer.update(initialDraft)
+
+            assertEquals(AgentWorkspaceSnapshot("local", "/workspace-1"), agent.workspace.value)
+            assertEquals(AgentWorkspaceSyncState.Synced, agent.workspaceSyncState.value)
+            assertEquals(1, http.count("A35"))
+            assertEquals(1, http.g39Opens)
+
+            // Inject A35 failure simulating normal HTTP read retry exhaustion (2 attempts: initial + 1 retry).
+            val exhaustedError = reportedError(
+                code = BusinessErrorCode.UNAVAILABLE,
+                requestId = "req-a35-exhausted",
+                effect = BusinessEffect.Unknown,
+            )
+            http.backendWorkspace = AgentWorkspaceSnapshot("remote", "/workspace-2")
+            http.a35Handler = {
+                http.recordA35RetryExhaustionAttempt()
+                throw exhaustedError
+            }
+
+            // Trigger a background workspace refresh via G39 change notification.
+            firstG39.emit(2L)
+
+            val unsynced = withTimeout(5.seconds) {
+                agent.workspaceSyncState.first { it is AgentWorkspaceSyncState.Unsynced }
+            }
+            assertIs<AgentWorkspaceSyncState.Unsynced>(unsynced)
+            assertEquals("UNAVAILABLE", unsynced.errorCode)
+            assertEquals("req-a35-exhausted", unsynced.requestId)
+            assertTrue("req-a35-exhausted" in unsynced.detail)
+
+            // Confirm no busy background retry loop after normal retries exhaust.
+            val a35CountAfterExhaustion = http.count("A35")
+            delay(80)
+            assertEquals(a35CountAfterExhaustion, http.count("A35"))
+            assertEquals(1, http.g39Opens)
+
+            // Same open tab, same AgentViewModel, intact history, intact draft, last confirmed workspace preserved.
+            assertEquals(PersistedSessionLifecycleState.Open, tab.lifecycle.value)
+            assertEquals(AgentLifecycleState.Open, agent.lifecycle.value)
+            assertSame(agent, tab.rootAgent.value)
+            assertEquals(initialHistory.size, agent.history.historyItems.value.size)
+            assertSame(initialFirstItem, agent.history.historyItems.value.peek(0))
+            assertEquals(initialDraft, agent.composer.state.value.text)
+            assertEquals(AgentWorkspaceSnapshot("local", "/workspace-1"), agent.workspace.value)
+            assertEquals("local", agent.environmentId.value)
+            assertEquals("local", tab.environmentId.value)
+
+            // Healthy subscriptions remain live while workspace is Unsynced.
+            http.runningFlow.value = true
+            withTimeout(5.seconds) { agent.running.first { it } }
+            http.stateFlow.value = AgentStateSnapshot.Compacting
+            withTimeout(5.seconds) { agent.state.first { it == AgentStateValue.Compacting } }
+            http.runningFlow.value = false
+            http.stateFlow.value = AgentStateSnapshot.AssistantMessage
+            withTimeout(5.seconds) { agent.running.first { !it } }
+            withTimeout(5.seconds) { agent.state.first { it == AgentStateValue.AssistantMessage } }
+
+            // Attempting workspace edits or opening directory picker while Unsynced is blocked with ZERO A36/A11 writes.
+            val pageTarget = AgentPageActionTarget(tab, agent) { root.navigation.value.selectedTab === tab }
+            assertFailsWith<IllegalStateException> {
+                agent.updateWorkspace("local", "/workspace-1", "local", "/workspace-edited")
+            }
+            assertFailsWith<IllegalStateException> {
+                agent.updateWorkingDirectory("/workspace-edited")
+            }
+            assertFailsWith<IllegalStateException> {
+                root.openAgentWorkingDirectoryPopup(pageTarget)
+            }
+            assertFailsWith<IllegalStateException> {
+                root.openWorkingDirectoryPopup(agent)
+            }
+            assertEquals(ApplicationPopupState.Closed, root.popup.value)
+            assertEquals(0, http.count("A36"))
+            assertEquals(0, http.count("A11"))
+
+            // Recovery Path 1: Subsequent normal G39 change notification syncs the new workspace and returns to Synced.
+            http.a35Handler = null
+            firstG39.emit(3L)
+            withTimeout(5.seconds) {
+                agent.workspaceSyncState.first { it is AgentWorkspaceSyncState.Synced }
+            }
+            assertEquals(AgentWorkspaceSnapshot("remote", "/workspace-2"), agent.workspace.value)
+            assertEquals("remote", agent.environmentId.value)
+            assertEquals("remote", tab.environmentId.value)
+            assertSame(agent, tab.rootAgent.value)
+            assertEquals(initialDraft, agent.composer.state.value.text)
+            assertEquals(initialHistory.size, agent.history.historyItems.value.size)
+            assertEquals(0, http.count("A36"))
+
+            // Recovery Path 2: Fail A35 with Unconfirmed, verify no background retry loop, then recover via retryWorkspaceSync().
+            http.backendWorkspace = AgentWorkspaceSnapshot("local", "/workspace-3")
+            http.a35Handler = { throw BusinessCallException(BusinessCallFailure.Unconfirmed) }
+            firstG39.emit(4L)
+            val unconfirmedState = withTimeout(5.seconds) {
+                agent.workspaceSyncState.first { it is AgentWorkspaceSyncState.Unsynced }
+            }
+            assertIs<AgentWorkspaceSyncState.Unsynced>(unconfirmedState)
+            assertEquals("UNCONFIRMED", unconfirmedState.errorCode)
+            assertNull(unconfirmedState.requestId)
+            val countAfterUnconfirmed = http.count("A35")
+            delay(80)
+            assertEquals(countAfterUnconfirmed, http.count("A35"))
+
+            // Gate A35 during manual retry so we can observe Refreshing state deterministically.
+            val manualGate = SimpleGate()
+            http.a35Handler = {
+                manualGate.entered.complete(Unit)
+                manualGate.release.await()
+                http.backendWorkspace
+            }
+            agent.retryWorkspaceSync()
+            withTimeout(5.seconds) { manualGate.entered.await() }
+            assertEquals(AgentWorkspaceSyncState.Refreshing, agent.workspaceSyncState.value)
+
+            manualGate.release.complete(Unit)
+            withTimeout(5.seconds) {
+                agent.workspaceSyncState.first { it is AgentWorkspaceSyncState.Synced }
+            }
+            assertEquals(AgentWorkspaceSnapshot("local", "/workspace-3"), agent.workspace.value)
+            assertEquals("local", agent.environmentId.value)
+            assertSame(agent, tab.rootAgent.value)
+            assertEquals(initialDraft, agent.composer.state.value.text)
+            // Healthy G39 was not needlessly reopened; zero A36 writes emitted.
+            assertEquals(1, http.g39Opens)
+            assertEquals(0, http.count("A36"))
+        }
+    }
+
+    test("G39 stream exhaustion and 429 BUSY stay isolated, keep latestIndex A35 working, coalesce manual retry with same-nonce first frame, and require both G39 and A35 to recover") {
+        val http = WorkspaceFaultHttpClient(
+            initialWorkspace = AgentWorkspaceSnapshot("local", "/w1"),
+        )
+        val stream1 = http.enqueueG39Stream(initialNonce = 10L)
+
+        withFrontendApplication(httpFrontendServices(http), workingDirectory = "/w1") { app ->
+            val root = app.viewModel
+            val tab = root.openSession(WorkspaceTestSessionId)
+            val agent = withTimeout(5.seconds) { tab.rootAgent.first { it != null }!! }
+            withTimeout(5.seconds) { tab.lifecycle.first { it == PersistedSessionLifecycleState.Open } }
+            withTimeout(5.seconds) { stream1.subscribed.await() }
+            agent.composer.update("keep-me-g39")
+
+            // 1. Fail G39 stream as if SSE reconnect budget exhausted (throws BusinessCallFailure.Unconfirmed).
+            stream1.fail(BusinessCallException(BusinessCallFailure.Unconfirmed))
+            val exhaustedUnsynced = withTimeout(5.seconds) {
+                agent.workspaceSyncState.first { it is AgentWorkspaceSyncState.Unsynced }
+            }
+            assertIs<AgentWorkspaceSyncState.Unsynced>(exhaustedUnsynced)
+            assertEquals("UNCONFIRMED", exhaustedUnsynced.errorCode)
+            assertEquals(PersistedSessionLifecycleState.Open, tab.lifecycle.value)
+            assertSame(agent, tab.rootAgent.value)
+            assertEquals("keep-me-g39", agent.composer.state.value.text)
+
+            // Confirm no busy G39 retry loop after exhaustion.
+            delay(80)
+            assertEquals(1, http.g39Opens)
+            assertEquals(0, http.activeG39Streams)
+
+            // 2. While G39 is stopped, latestIndex changes STILL trigger A35 workspace refresh!
+            http.backendWorkspace = AgentWorkspaceSnapshot("local", "/w2-via-latest-index")
+            val a35BeforeLatestIndex = http.count("A35")
+            http.latestIndexFlow.value = 3
+            withTimeout(5.seconds) {
+                agent.workspace.first { it == AgentWorkspaceSnapshot("local", "/w2-via-latest-index") }
+            }
+            assertEquals(a35BeforeLatestIndex + 1, http.count("A35"))
+            // G39 is still stopped, so workspaceSyncState MUST remain Unsynced!
+            assertIs<AgentWorkspaceSyncState.Unsynced>(agent.workspaceSyncState.value)
+
+            // 3. Partial recovery #1: retryWorkspaceSync() -> A35 succeeds, but G39 reopen fails with 429 BUSY.
+            // Unsynced must NOT clear because G39 failed; no busy retry loop.
+            val busyError = reportedError(
+                code = BusinessErrorCode.BUSY,
+                requestId = "req-g39-busy-1",
+                effect = BusinessEffect.NotApplied,
+            )
+            http.enqueueG39Failure(busyError)
+            http.backendWorkspace = AgentWorkspaceSnapshot("local", "/w2-busy")
+            agent.retryWorkspaceSync()
+            val busyUnsynced = withTimeout(5.seconds) {
+                agent.workspaceSyncState.first {
+                    it is AgentWorkspaceSyncState.Unsynced && it.errorCode == "BUSY"
+                }
+            }
+            assertIs<AgentWorkspaceSyncState.Unsynced>(busyUnsynced)
+            assertEquals("req-g39-busy-1", busyUnsynced.requestId)
+            assertEquals(PersistedSessionLifecycleState.Open, tab.lifecycle.value)
+            assertSame(agent, tab.rootAgent.value)
+            assertEquals(AgentWorkspaceSnapshot("local", "/w2-busy"), agent.workspace.value)
+            delay(80)
+            assertEquals(2, http.g39Opens)
+            assertEquals(0, http.activeG39Streams)
+
+            // 4. Partial recovery #2: retryWorkspaceSync() -> G39 reopens with SAME nonce (10L), while A35 fails.
+            // Unsynced must NOT clear because A35 failed even though G39 recovered!
+            val stream3 = http.enqueueG39Stream(initialNonce = 10L)
+            val partialA35Error = reportedError(
+                code = BusinessErrorCode.UNAVAILABLE,
+                requestId = "req-a35-partial",
+                effect = BusinessEffect.Unknown,
+            )
+            http.a35Handler = { throw partialA35Error }
+            agent.retryWorkspaceSync()
+            val partialUnsynced = withTimeout(5.seconds) {
+                agent.workspaceSyncState.first {
+                    it is AgentWorkspaceSyncState.Unsynced && it.errorCode == "UNAVAILABLE"
+                }
+            }
+            assertIs<AgentWorkspaceSyncState.Unsynced>(partialUnsynced)
+            assertEquals("req-a35-partial", partialUnsynced.requestId)
+            withTimeout(5.seconds) { stream3.subscribed.await() }
+            assertEquals(1, http.activeG39Streams)
+
+            // Now clear A35 failure and retry: G39 is already healthy (not reopened), A35 succeeds -> Synced!
+            http.a35Handler = null
+            http.backendWorkspace = AgentWorkspaceSnapshot("local", "/w3-recovered")
+            val g39OpensBeforeA35Only = http.g39Opens
+            agent.retryWorkspaceSync()
+            withTimeout(5.seconds) {
+                agent.workspaceSyncState.first { it is AgentWorkspaceSyncState.Synced }
+            }
+            assertEquals(g39OpensBeforeA35Only, http.g39Opens)
+            assertEquals(AgentWorkspaceSnapshot("local", "/w3-recovered"), agent.workspace.value)
+
+            // 5. Coalescing test (Ordering A: G39 emits SAME nonce 10L BEFORE A35 finishes) + repeated clicks while in flight.
+            stream3.fail(
+                reportedError(
+                    code = BusinessErrorCode.BUSY,
+                    requestId = "req-g39-busy-2",
+                    effect = BusinessEffect.NotApplied,
+                ),
+            )
+            withTimeout(5.seconds) {
+                agent.workspaceSyncState.first { it is AgentWorkspaceSyncState.Unsynced && it.errorCode == "BUSY" }
+            }
+            val g39GateA = SimpleGate()
+            val a35GateA = SimpleGate()
+            val stream4 = http.enqueueG39Stream(initialNonce = 10L, beforeFirstFrame = g39GateA)
+            http.backendWorkspace = AgentWorkspaceSnapshot("remote", "/w4-coalesced-a")
+            http.a35Handler = {
+                a35GateA.entered.complete(Unit)
+                a35GateA.release.await()
+                http.backendWorkspace
+            }
+
+            val g39BeforeA = http.g39Opens
+            val a35BeforeA = http.count("A35")
+            // Click retryWorkspaceSync() 3 times rapidly while in flight -> must coalesce into ONE recovery!
+            agent.retryWorkspaceSync()
+            agent.retryWorkspaceSync()
+            agent.retryWorkspaceSync()
+
+            withTimeout(5.seconds) { g39GateA.entered.await() }
+            withTimeout(5.seconds) { a35GateA.entered.await() }
+            assertEquals(AgentWorkspaceSyncState.Refreshing, agent.workspaceSyncState.value)
+
+            // Release G39 first (same nonce 10L!) while A35 is still in flight: stays Refreshing, NO duplicate A35.
+            g39GateA.release.complete(Unit)
+            delay(50)
+            assertEquals(AgentWorkspaceSyncState.Refreshing, agent.workspaceSyncState.value)
+            assertEquals(a35BeforeA + 1, http.count("A35"))
+
+            // Release A35 -> both recovered -> Synced, with EXACTLY 1 G39 reopen and 1 A35 call!
+            a35GateA.release.complete(Unit)
+            withTimeout(5.seconds) {
+                agent.workspaceSyncState.first { it is AgentWorkspaceSyncState.Synced }
+            }
+            delay(50)
+            assertEquals(AgentWorkspaceSnapshot("remote", "/w4-coalesced-a"), agent.workspace.value)
+            assertEquals(g39BeforeA + 1, http.g39Opens)
+            assertEquals(a35BeforeA + 1, http.count("A35"))
+            assertEquals(0, http.count("A36"))
+
+            // 6. Coalescing test (Ordering B: A35 finishes BEFORE G39 emits SAME nonce 10L).
+            stream4.fail(
+                reportedError(
+                    code = BusinessErrorCode.BUSY,
+                    requestId = "req-g39-busy-3",
+                    effect = BusinessEffect.NotApplied,
+                ),
+            )
+            withTimeout(5.seconds) {
+                agent.workspaceSyncState.first { it is AgentWorkspaceSyncState.Unsynced && it.errorCode == "BUSY" }
+            }
+            val g39GateB = SimpleGate()
+            val a35GateB = SimpleGate()
+            http.enqueueG39Stream(initialNonce = 10L, beforeFirstFrame = g39GateB)
+            http.backendWorkspace = AgentWorkspaceSnapshot("local", "/w5-coalesced-b")
+            http.a35Handler = {
+                a35GateB.entered.complete(Unit)
+                a35GateB.release.await()
+                http.backendWorkspace
+            }
+
+            val g39BeforeB = http.g39Opens
+            val a35BeforeB = http.count("A35")
+            agent.retryWorkspaceSync()
+            agent.retryWorkspaceSync()
+            withTimeout(5.seconds) { g39GateB.entered.await() }
+            withTimeout(5.seconds) { a35GateB.entered.await() }
+
+            // Release A35 first while G39 is still reopening: must stay Refreshing until G39 emits its first frame!
+            a35GateB.release.complete(Unit)
+            delay(50)
+            assertEquals(AgentWorkspaceSyncState.Refreshing, agent.workspaceSyncState.value)
+
+            // Release G39 (same nonce 10L) -> Synced with NO duplicate A35!
+            g39GateB.release.complete(Unit)
+            withTimeout(5.seconds) {
+                agent.workspaceSyncState.first { it is AgentWorkspaceSyncState.Synced }
+            }
+            delay(50)
+            assertEquals(AgentWorkspaceSnapshot("local", "/w5-coalesced-b"), agent.workspace.value)
+            assertEquals(g39BeforeB + 1, http.g39Opens)
+            assertEquals(a35BeforeB + 1, http.count("A35"))
+            assertEquals(0, http.count("A36"))
+            assertSame(agent, tab.rootAgent.value)
+            assertEquals("keep-me-g39", agent.composer.state.value.text)
+        }
+    }
+
+    test("terminal A35 errors follow session missing/failed path while single G39 FORBIDDEN or BUSY rejection does NOT terminate the session") {
+        // Case 1: Single G39 FORBIDDEN rejection keeps tab Open, same Agent, isolated as Unsynced.
+        run {
+            val http = WorkspaceFaultHttpClient(AgentWorkspaceSnapshot("local", "/w1"))
+            http.enqueueG39Failure(
+                reportedError(
+                    code = BusinessErrorCode.FORBIDDEN,
+                    requestId = "req-g39-forbidden",
+                    effect = BusinessEffect.NotApplied,
+                ),
+            )
+            withFrontendApplication(httpFrontendServices(http), workingDirectory = "/w1") { app ->
+                val tab = app.viewModel.openSession(WorkspaceTestSessionId)
+                val agent = withTimeout(5.seconds) { tab.rootAgent.first { it != null }!! }
+                val unsynced = withTimeout(5.seconds) {
+                    agent.workspaceSyncState.first { it is AgentWorkspaceSyncState.Unsynced }
+                }
+                assertIs<AgentWorkspaceSyncState.Unsynced>(unsynced)
+                assertEquals("FORBIDDEN", unsynced.errorCode)
+                assertEquals("req-g39-forbidden", unsynced.requestId)
+                delay(80)
+                assertEquals(PersistedSessionLifecycleState.Open, tab.lifecycle.value)
+                assertSame(agent, tab.rootAgent.value)
+                assertEquals(1, http.g39Opens)
+            }
+        }
+
+        // Case 2: Single G39 BUSY rejection keeps tab Open, same Agent, isolated as Unsynced.
+        run {
+            val http = WorkspaceFaultHttpClient(AgentWorkspaceSnapshot("local", "/w1"))
+            http.enqueueG39Failure(
+                reportedError(
+                    code = BusinessErrorCode.BUSY,
+                    requestId = "req-g39-busy",
+                    effect = BusinessEffect.NotApplied,
+                ),
+            )
+            withFrontendApplication(httpFrontendServices(http), workingDirectory = "/w1") { app ->
+                val tab = app.viewModel.openSession(WorkspaceTestSessionId)
+                val agent = withTimeout(5.seconds) { tab.rootAgent.first { it != null }!! }
+                val unsynced = withTimeout(5.seconds) {
+                    agent.workspaceSyncState.first { it is AgentWorkspaceSyncState.Unsynced }
+                }
+                assertIs<AgentWorkspaceSyncState.Unsynced>(unsynced)
+                assertEquals("BUSY", unsynced.errorCode)
+                assertEquals("req-g39-busy", unsynced.requestId)
+                delay(80)
+                assertEquals(PersistedSessionLifecycleState.Open, tab.lifecycle.value)
+                assertSame(agent, tab.rootAgent.value)
+                assertEquals(1, http.g39Opens)
+            }
+        }
+
+        // Case 3: Terminal A35 SESSION_NOT_FOUND transitions open tab to Missing/Failed and closes streams.
+        run {
+            val http = WorkspaceFaultHttpClient(AgentWorkspaceSnapshot("local", "/w1"))
+            val stream = http.enqueueG39Stream(initialNonce = 1L)
+            withFrontendApplication(httpFrontendServices(http), workingDirectory = "/w1") { app ->
+                val tab = app.viewModel.openSession(WorkspaceTestSessionId)
+                withTimeout(5.seconds) { tab.lifecycle.first { it == PersistedSessionLifecycleState.Open } }
+                withTimeout(5.seconds) { stream.subscribed.await() }
+
+                http.a35Handler = {
+                    throw reportedError(
+                        code = BusinessErrorCode.SESSION_NOT_FOUND,
+                        requestId = "req-a35-session-missing",
+                        effect = BusinessEffect.NotApplied,
+                    )
+                }
+                stream.emit(2L)
+                val failed = withTimeout(5.seconds) {
+                    tab.lifecycle.first { it is PersistedSessionLifecycleState.Failed }
+                }
+                assertIs<PersistedSessionLifecycleState.Failed>(failed)
+                assertEquals("Session no longer exists.", failed.detail)
+                assertNull(tab.rootAgent.value)
+                withTimeout(5.seconds) {
+                    while (http.activeG39Streams > 0 || http.activeAgentStreams > 0) delay(10)
+                }
+            }
+        }
+
+        // Case 4: Terminal A35 AGENT_NOT_FOUND transitions open root tab to Missing/Failed and closes streams.
+        run {
+            val http = WorkspaceFaultHttpClient(AgentWorkspaceSnapshot("local", "/w1"))
+            val stream = http.enqueueG39Stream(initialNonce = 1L)
+            withFrontendApplication(httpFrontendServices(http), workingDirectory = "/w1") { app ->
+                val tab = app.viewModel.openSession(WorkspaceTestSessionId)
+                withTimeout(5.seconds) { tab.lifecycle.first { it == PersistedSessionLifecycleState.Open } }
+                withTimeout(5.seconds) { stream.subscribed.await() }
+
+                http.a35Handler = {
+                    throw reportedError(
+                        code = BusinessErrorCode.AGENT_NOT_FOUND,
+                        requestId = "req-a35-agent-missing",
+                        effect = BusinessEffect.NotApplied,
+                    )
+                }
+                stream.emit(2L)
+                val failed = withTimeout(5.seconds) {
+                    tab.lifecycle.first { it is PersistedSessionLifecycleState.Failed }
+                }
+                assertIs<PersistedSessionLifecycleState.Failed>(failed)
+                assertEquals("Session no longer exists.", failed.detail)
+                assertNull(tab.rootAgent.value)
+                withTimeout(5.seconds) {
+                    while (http.activeG39Streams > 0 || http.activeAgentStreams > 0) delay(10)
+                }
+            }
+        }
+
+        // Case 5: Terminal A35 UNAUTHENTICATED transitions open tab to Failed and closes streams.
+        run {
+            val http = WorkspaceFaultHttpClient(AgentWorkspaceSnapshot("local", "/w1"))
+            val stream = http.enqueueG39Stream(initialNonce = 1L)
+            withFrontendApplication(httpFrontendServices(http), workingDirectory = "/w1") { app ->
+                val tab = app.viewModel.openSession(WorkspaceTestSessionId)
+                withTimeout(5.seconds) { tab.lifecycle.first { it == PersistedSessionLifecycleState.Open } }
+                withTimeout(5.seconds) { stream.subscribed.await() }
+
+                http.a35Handler = {
+                    throw reportedError(
+                        code = BusinessErrorCode.UNAUTHENTICATED,
+                        requestId = "req-a35-unauth",
+                        effect = BusinessEffect.NotApplied,
+                    )
+                }
+                stream.emit(2L)
+                val failed = withTimeout(5.seconds) {
+                    tab.lifecycle.first { it is PersistedSessionLifecycleState.Failed }
+                }
+                assertIs<PersistedSessionLifecycleState.Failed>(failed)
+                assertTrue("Unauthenticated" in failed.detail)
+                assertNull(tab.rootAgent.value)
+                withTimeout(5.seconds) {
+                    while (http.activeG39Streams > 0 || http.activeAgentStreams > 0) delay(10)
+                }
+            }
+        }
+    }
+
+    test("stale A35 responses never overwrite newer confirmed A36 updates or newer bindings, tab close cancels G39/A35 cleanly, popup confirm while unsynced is blocked, and retry emits zero A36 replays") {
+        val http = WorkspaceFaultHttpClient(AgentWorkspaceSnapshot("local", "/w1"))
+        val stream1 = http.enqueueG39Stream(initialNonce = 1L)
+
+        withFrontendApplication(httpFrontendServices(http), workingDirectory = "/w1") { app ->
+            val root = app.viewModel
+            val tab1 = root.openSession(WorkspaceTestSessionId)
+            val agent1 = withTimeout(5.seconds) { tab1.rootAgent.first { it != null }!! }
+            withTimeout(5.seconds) { tab1.lifecycle.first { it == PersistedSessionLifecycleState.Open } }
+            withTimeout(5.seconds) { stream1.subscribed.await() }
+
+            // 1. Stale/late A35 response arriving AFTER a newer confirmed updateWorkspace (A36) must NOT overwrite it.
+            val staleSuccessGate = SimpleGate()
+            http.a35Handler = {
+                staleSuccessGate.entered.complete(Unit)
+                staleSuccessGate.release.await()
+                AgentWorkspaceSnapshot("local", "/w1-stale-late-response")
+            }
+            stream1.emit(2L)
+            withTimeout(5.seconds) { staleSuccessGate.entered.await() }
+
+            // While stale A35 is in flight, perform a confirmed A36 updateWorkspace.
+            val confirmed2 = agent1.updateWorkspace("local", "/w1", "remote", "/w2-confirmed")
+            assertEquals(AgentWorkspaceSnapshot("remote", "/w2-confirmed"), confirmed2)
+            assertEquals(AgentWorkspaceSnapshot("remote", "/w2-confirmed"), agent1.workspace.value)
+            assertEquals("remote", tab1.environmentId.value)
+            assertEquals(1, http.count("A36"))
+
+            // Release the stale A35 response -> MUST NOT overwrite /w2-confirmed!
+            staleSuccessGate.release.complete(Unit)
+            delay(60)
+            assertEquals(AgentWorkspaceSnapshot("remote", "/w2-confirmed"), agent1.workspace.value)
+            assertEquals("remote", agent1.environmentId.value)
+            assertEquals("remote", tab1.environmentId.value)
+            assertEquals(AgentWorkspaceSyncState.Synced, agent1.workspaceSyncState.value)
+
+            // 2. Stale/late A35 FAILURE arriving AFTER a newer confirmed A36 update must NOT mark workspace Unsynced.
+            val staleFailGate = SimpleGate()
+            http.a35Handler = {
+                staleFailGate.entered.complete(Unit)
+                staleFailGate.release.await()
+                throw reportedError(
+                    code = BusinessErrorCode.UNAVAILABLE,
+                    requestId = "req-stale-fail",
+                    effect = BusinessEffect.Unknown,
+                )
+            }
+            stream1.emit(3L)
+            withTimeout(5.seconds) { staleFailGate.entered.await() }
+
+            val confirmed3 = agent1.updateWorkspace("remote", "/w2-confirmed", "local", "/w3-confirmed")
+            assertEquals(AgentWorkspaceSnapshot("local", "/w3-confirmed"), confirmed3)
+            assertEquals(2, http.count("A36"))
+
+            staleFailGate.release.complete(Unit)
+            delay(60)
+            assertEquals(AgentWorkspaceSnapshot("local", "/w3-confirmed"), agent1.workspace.value)
+            assertEquals(AgentWorkspaceSyncState.Synced, agent1.workspaceSyncState.value)
+
+            // 3. Open directory popup while Synced, then become Unsynced BEFORE confirming -> confirm is rejected cleanly & ZERO A36!
+            val pageTarget = AgentPageActionTarget(tab1, agent1) { root.navigation.value.selectedTab === tab1 }
+            val popup = assertNotNull(root.openAgentWorkingDirectoryPopup(pageTarget))
+            val workspacePopup = assertIs<WorkspaceDirectoryViewModel>(popup.viewModel)
+            withTimeout(5.seconds) {
+                workspacePopup.picker.state.first { it.loadState is DirectoryPickerLoadState.Ready }
+            }
+            http.a35Handler = { throw BusinessCallException(BusinessCallFailure.Unconfirmed) }
+            stream1.emit(4L)
+            withTimeout(5.seconds) {
+                agent1.workspaceSyncState.first { it is AgentWorkspaceSyncState.Unsynced }
+            }
+            assertEquals(false, workspacePopup.select(workspacePopup.picker, "/w3-edited"))
+            assertTrue(workspacePopup.isActive)
+            assertEquals(
+                "Workspace is unsynced. Retry workspace sync before changing the working directory.",
+                workspacePopup.draft.value.error,
+            )
+            assertEquals(2, http.count("A36"))
+            root.dismissPopup(popup)
+
+            // Recover sync back to Synced before closing tab1 (zero A36 replay during retry!).
+            http.a35Handler = null
+            agent1.retryWorkspaceSync()
+            withTimeout(5.seconds) {
+                agent1.workspaceSyncState.first { it is AgentWorkspaceSyncState.Synced }
+            }
+            assertEquals(2, http.count("A36"))
+
+            // 4. Closing tab cancels in-flight A35 AND G39 cleanly.
+            val cancelGate = SimpleGate()
+            val a35Cancelled = CompletableDeferred<Unit>()
+            http.a35Handler = {
+                cancelGate.entered.complete(Unit)
+                try {
+                    awaitCancellation()
+                } catch (cancelled: CancellationException) {
+                    a35Cancelled.complete(Unit)
+                    throw cancelled
+                }
+            }
+            stream1.emit(5L)
+            withTimeout(5.seconds) { cancelGate.entered.await() }
+            assertEquals(1, http.activeG39Streams)
+            assertTrue(http.activeAgentStreams > 0)
+
+            assertTrue(root.closeTab(tab1))
+            assertEquals(PersistedSessionLifecycleState.Closed, tab1.lifecycle.value)
+            assertEquals(AgentLifecycleState.Closed, agent1.lifecycle.value)
+            withTimeout(5.seconds) { a35Cancelled.await() }
+            withTimeout(5.seconds) {
+                while (http.activeG39Streams > 0 || http.activeAgentStreams > 0) delay(10)
+            }
+
+            // Old closed agent's retryWorkspaceSync() is a safe no-op.
+            val a35BeforeClosedRetry = http.count("A35")
+            val g39BeforeClosedRetry = http.g39Opens
+            agent1.retryWorkspaceSync()
+            delay(50)
+            assertEquals(a35BeforeClosedRetry, http.count("A35"))
+            assertEquals(g39BeforeClosedRetry, http.g39Opens)
+            assertEquals(2, http.count("A36"))
+
+            // 5. Reopen tab -> fresh binding with newer workspace, clean G39, and manual retry emits zero A36 replays.
+            http.a35Handler = null
+            http.backendWorkspace = AgentWorkspaceSnapshot("remote", "/w4-reopened")
+            val stream2 = http.enqueueG39Stream(initialNonce = 20L)
+            val tab2 = root.openSession(WorkspaceTestSessionId)
+            val agent2 = withTimeout(5.seconds) { tab2.rootAgent.first { it != null }!! }
+            withTimeout(5.seconds) { tab2.lifecycle.first { it == PersistedSessionLifecycleState.Open } }
+            withTimeout(5.seconds) { stream2.subscribed.await() }
+
+            assertNotSame(tab1, tab2)
+            assertNotSame(agent1, agent2)
+            assertEquals(AgentWorkspaceSnapshot("remote", "/w4-reopened"), agent2.workspace.value)
+            assertEquals("remote", tab2.environmentId.value)
+            assertEquals(AgentWorkspaceSyncState.Synced, agent2.workspaceSyncState.value)
+            assertEquals(1, http.activeG39Streams)
+
+            // 6. Binding replacement via AGENT_NOT_ACTIVE on A35 tears down old binding's G39 and binds newer workspace cleanly.
+            val stream3 = http.enqueueG39Stream(initialNonce = 30L)
+            var injectedNotActive = false
+            http.backendWorkspace = AgentWorkspaceSnapshot("local", "/w5-rebound")
+            http.a35Handler = {
+                if (!injectedNotActive) {
+                    injectedNotActive = true
+                    throw reportedError(
+                        code = BusinessErrorCode.AGENT_NOT_ACTIVE,
+                        requestId = "req-a35-not-active",
+                        effect = BusinessEffect.NotApplied,
+                    )
+                }
+                http.backendWorkspace
+            }
+            stream2.emit(21L)
+            val agent3 = withTimeout(5.seconds) {
+                tab2.rootAgent.first { it != null && it !== agent2 }!!
+            }
+            withTimeout(5.seconds) { tab2.lifecycle.first { it == PersistedSessionLifecycleState.Open } }
+            withTimeout(5.seconds) { stream3.subscribed.await() }
+            assertEquals(AgentLifecycleState.Closed, agent2.lifecycle.value)
+            assertEquals(AgentWorkspaceSnapshot("local", "/w5-rebound"), agent3.workspace.value)
+            assertEquals("local", tab2.environmentId.value)
+            assertEquals(AgentWorkspaceSyncState.Synced, agent3.workspaceSyncState.value)
+            assertEquals(1, http.activeG39Streams)
+
+            // Calling retryWorkspaceSync() on rebound tab refreshes A35 and never replays A36.
+            val a35BeforeReopenRetry = http.count("A35")
+            agent3.retryWorkspaceSync()
+            withTimeout(5.seconds) {
+                while (http.count("A35") <= a35BeforeReopenRetry) delay(10)
+            }
+            withTimeout(5.seconds) {
+                agent3.workspaceSyncState.first { it is AgentWorkspaceSyncState.Synced }
+            }
+            assertEquals(2, http.count("A36"))
+
+            // Clean close of reopened tab releases all subscriptions.
+            assertTrue(root.closeTab(tab2))
+            withTimeout(5.seconds) {
+                while (http.activeG39Streams > 0 || http.activeAgentStreams > 0) delay(10)
+            }
+        }
+    }
+}
+
+private val WorkspaceTestSessionId = AgentId(91)
+
+private class SimpleGate {
+    val entered = CompletableDeferred<Unit>()
+    val release = CompletableDeferred<Unit>()
+}
+
+private fun reportedError(
+    code: BusinessErrorCode,
+    requestId: String,
+    effect: BusinessEffect,
+): BusinessCallException = BusinessCallException(
+    BusinessCallFailure.Reported(BusinessError(code, requestId, effect)),
+)
+
+private class ScriptedG39Stream(
+    private val initialNonce: Long,
+    private val beforeFirstFrame: SimpleGate? = null,
+) {
+    val subscribed = CompletableDeferred<Unit>()
+    private val events = Channel<Result<Long>>(Channel.UNLIMITED)
+
+    fun emit(nonce: Long) {
+        events.trySend(Result.success(nonce))
+    }
+
+    fun fail(error: Throwable) {
+        events.trySend(Result.failure(error))
+    }
+
+    suspend fun collectInto(emitValue: suspend (Long) -> Unit) {
+        beforeFirstFrame?.let { gate ->
+            gate.entered.complete(Unit)
+            gate.release.await()
+        }
+        emitValue(initialNonce)
+        subscribed.complete(Unit)
+        for (event in events) {
+            event.fold(
+                onSuccess = { emitValue(it) },
+                onFailure = { throw it },
+            )
+        }
+    }
+}
+
+private sealed interface G39Behavior {
+    data class Stream(val stream: ScriptedG39Stream) : G39Behavior
+    data class FailImmediately(val error: Throwable) : G39Behavior
+}
+
+private class WorkspaceFaultHttpClient(
+    initialWorkspace: AgentWorkspaceSnapshot,
+) : BusinessHttpClient {
+    private val localEnv = EnvironmentDescriptor(
+        EnvironmentId("local"), "local", OsPlatform.Linux, "local",
+        EnvironmentCapabilities(), EnvironmentStatus.Online,
+    )
+    private val remoteEnv = EnvironmentDescriptor(
+        EnvironmentId("remote"), "remote", OsPlatform.Linux, "remote",
+        EnvironmentCapabilities(), EnvironmentStatus.Online,
+    )
+    private val ts = Instant.fromEpochMilliseconds(1_700_000_000_000L)
+    private val settingsCommit = IndexedAgentCommit(
+        0,
+        KodexAgentSettings(
+            model = OpenAiModelId("gpt-6.2-sol"),
+            name = "Workspace Session",
+            cwd = initialWorkspace.workingDirectory,
+        ),
+        ts,
+    )
+    private val userCommit = IndexedAgentCommit(
+        1,
+        StableUserMessage(listOf(ContentItem.InputText("Hello from user"))),
+        ts,
+    )
+    private val assistantCommit = IndexedAgentCommit(
+        2,
+        StableAssistantMessage(listOf(ContentItem.OutputText("Hello from assistant"))),
+        ts,
+    )
+    private val tokenCommit = IndexedAgentCommit(
+        3,
+        LlmRequestMeta.Legacy(totalTokens = 1_234L),
+        ts,
+    )
+    private val allCommits = listOf(settingsCommit, userCommit, assistantCommit, tokenCommit)
+
+    var backendWorkspace: AgentWorkspaceSnapshot = initialWorkspace
+    var a35Handler: (suspend () -> AgentWorkspaceSnapshot)? = null
+    val cacheNonceFlow = MutableStateFlow(100L)
+    val latestIndexFlow = MutableStateFlow(2)
+    val runningFlow = MutableStateFlow(false)
+    val stateFlow = MutableStateFlow<AgentStateSnapshot>(AgentStateSnapshot.AssistantMessage)
+
+    private val routeCounts = MutableStateFlow<List<String>>(emptyList())
+    private val g39Queue = ArrayDeque<G39Behavior>()
+    private val g39OpensState = MutableStateFlow(0)
+    private val activeG39StreamsState = MutableStateFlow(0)
+    private val activeAgentStreamsState = MutableStateFlow(0)
+
+    val g39Opens: Int get() = g39OpensState.value
+    val activeG39Streams: Int get() = activeG39StreamsState.value
+    val activeAgentStreams: Int get() = activeAgentStreamsState.value
+
+    fun count(routeId: String): Int = routeCounts.value.count { it == routeId }
+
+    fun recordA35RetryExhaustionAttempt() {
+        // Simulate the normal single HTTP retry before exhaustion in BusinessHttpClientImpl.
+        routeCounts.update { it + "A35" }
+    }
+
+    fun enqueueG39Stream(
+        initialNonce: Long,
+        beforeFirstFrame: SimpleGate? = null,
+    ): ScriptedG39Stream = ScriptedG39Stream(initialNonce, beforeFirstFrame).also {
+        g39Queue.addLast(G39Behavior.Stream(it))
+    }
+
+    fun enqueueG39Failure(error: Throwable) {
+        g39Queue.addLast(G39Behavior.FailImmediately(error))
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    override suspend fun <P, B, R> unary(
+        route: BusinessHttpRoute<P, B, R>,
+        parameters: P,
+        body: B,
+        mayRetry: () -> Boolean,
+    ): R {
+        routeCounts.update { it + route.id }
+        val result: Any = when (route) {
+            G.getFrontendSettings -> CliFrontendSettings()
+            G.getSettings -> BackendSettings(
+                activeCredentialId = null,
+                shell = Shell(ShellType.Bash, Path("/bin/bash")),
+                contextSources = AgentContextSourceSettings(),
+                newSession = KodexNewSessionSettings(),
+                sessionTitle = SessionTitleSettings(enabled = false),
+                mcpServers = emptyMap(),
+            )
+            G.getAuthentication -> SettingsAuthenticationState.Authenticated()
+            G.getAccountUsage -> SettingsAccountUsageState.Unavailable
+            G.getModels, G.listOpenAiCredentials, G.getMcpServers -> emptyList<Nothing>()
+            G.getEnvironments -> listOf(localEnv, remoteEnv)
+            G.unarchiveSession -> Unit
+            G.listEnvironmentTerminals -> emptyList<EnvironmentTerminalSummary>()
+            G.listDirectories -> {
+                val query = body as DirectoryQuery
+                DirectoryListResult.Directories(
+                    directory = query.path,
+                    parentDirectory = "/",
+                    children = emptyList(),
+                )
+            }
+            G.validateDirectory -> {
+                val query = body as DirectoryQuery
+                DirectoryValidationResult.Directory(query.path)
+            }
+            A.keepAgentAlive -> Unit
+            A.getCacheNonce -> cacheNonceFlow.value
+            A.getLatestIndex -> latestIndexFlow.value
+            A.getRunningTurn -> runningFlow.value
+            A.getPendingSteer -> emptyList<Nothing>()
+            A.getState -> stateFlow.value
+            A.getWorkspace -> {
+                val handler = a35Handler
+                if (handler != null) handler() else backendWorkspace
+            }
+            A.compareAndSetWorkspace -> {
+                val req = body as BusinessRequests.CompareAndSet<AgentWorkspaceSnapshot>
+                if (req.expect == backendWorkspace) {
+                    backendWorkspace = req.update
+                    AgentWorkspaceUpdateResult.Updated(backendWorkspace)
+                } else {
+                    AgentWorkspaceUpdateResult.Rejected(
+                        io.github.stream29.kodex.rpc.models.AgentWorkspaceRejection.BaselineMismatch,
+                    )
+                }
+            }
+            A.countCommitsIn -> {
+                val req = body as BusinessRequests.HistoryCount
+                allCommits.count { it.index in req.fromInclusive..req.toInclusive && it.commit.commitType in req.types }
+            }
+            A.getFirstCommitsIn -> {
+                val req = body as BusinessRequests.HistoryPage
+                allCommits
+                    .filter { it.index in req.fromInclusive..req.toInclusive && it.commit.commitType in req.types }
+                    .take(req.limit)
+            }
+            A.getLastCommitsIn -> {
+                val req = body as BusinessRequests.HistoryPage
+                allCommits
+                    .filter { it.index in req.fromInclusive..req.toInclusive && it.commit.commitType in req.types }
+                    .takeLast(req.limit)
+            }
+            else -> error("Unexpected route ${route.id}")
+        }
+        return result as R
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    override fun <P, B, R> snapshots(route: BusinessHttpRoute<P, B, R>, parameters: P, body: B): Flow<R> = flow {
+        if (route == G.getSessionGroupsNonceFlow) {
+            g39OpensState.update { it + 1 }
+            val behavior = if (g39Queue.isNotEmpty()) g39Queue.removeFirst() else null
+            activeG39StreamsState.update { it + 1 }
+            try {
+                when (behavior) {
+                    is G39Behavior.FailImmediately -> throw behavior.error
+                    is G39Behavior.Stream -> behavior.stream.collectInto { emit(it as R) }
+                    null -> {
+                        emit(1L as R)
+                        awaitCancellation()
+                    }
+                }
+            } finally {
+                activeG39StreamsState.update { it - 1 }
+            }
+            return@flow
+        }
+
+        val isAgentStream = route in setOf<BusinessHttpRoute<*, *, *>>(
+            A.getCacheNonceFlow, A.getLatestIndexFlow, A.getRunningTurnFlow, A.getPendingSteerFlow,
+            A.getStateFlow, G.listEnvironmentTerminalsFlow,
+        )
+        if (isAgentStream) activeAgentStreamsState.update { it + 1 }
+        try {
+            when (route) {
+                A.getCacheNonceFlow -> cacheNonceFlow.collect { emit(it as R) }
+                A.getLatestIndexFlow -> latestIndexFlow.collect { emit(it as R) }
+                A.getRunningTurnFlow -> runningFlow.collect { emit(it as R) }
+                A.getPendingSteerFlow -> {
+                    emit(emptyList<Nothing>() as R)
+                    awaitCancellation()
+                }
+                A.getStateFlow -> stateFlow.collect { emit(it as R) }
+                G.listEnvironmentTerminalsFlow -> {
+                    emit(emptyList<EnvironmentTerminalSummary>() as R)
+                    awaitCancellation()
+                }
+                else -> awaitCancellation()
+            }
+        } finally {
+            if (isAgentStream) activeAgentStreamsState.update { it - 1 }
+        }
+    }
+
+    override fun oauthAttemptStates(ref: AttemptRef): Flow<OAuthAttemptState> = emptyFlow()
+
+    override suspend fun followText(
+        start: BusinessParameters.Output,
+        isCurrent: () -> Boolean,
+        apply: (UInt, String) -> Unit,
+    ) = awaitCancellation()
+}

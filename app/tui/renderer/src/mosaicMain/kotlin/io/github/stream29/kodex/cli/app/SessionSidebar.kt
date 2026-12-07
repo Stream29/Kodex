@@ -646,6 +646,9 @@ private class MosaicSessionSidebarRenderer(
     @Composable override fun Shells(sessions: List<AgentShellSession>, content: (SidebarShellListScope) -> Unit) {
         LazyColumn(Modifier.width(columns).height((rows - 1).coerceAtLeast(0))) { content(MosaicSidebarShellListScope(this)) }
     }
+    @Composable override fun ShellStatus(message: String) {
+        EllipsizedText(message, color = TuiTheme.colorScheme.onSurfaceVariant)
+    }
     @Composable override fun Index(viewModel: HistoryIndexViewModel, side: HistoryIndexSide) {
         HistoryIndexSidebarBody(
             viewModel, columns, (rows - 1).coerceAtLeast(0), side, onHistoryIndexHoverChanged, onOpenHistoryIndexMenu,

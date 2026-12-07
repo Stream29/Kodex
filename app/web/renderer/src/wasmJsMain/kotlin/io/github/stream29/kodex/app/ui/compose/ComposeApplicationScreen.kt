@@ -18,6 +18,7 @@ import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.zIndex
+import io.github.stream29.kodex.app.agent.contract.AgentWorkspaceSyncState
 import io.github.stream29.kodex.app.application.contract.*
 import io.github.stream29.kodex.app.history.contract.AgentHistoryViewModel
 import io.github.stream29.kodex.app.history.contract.HistoryStreamingItem
@@ -396,6 +397,10 @@ private fun GraphicalApplication(
                                 },
                                 agentTab = { selected ->
                                     ApplicationPersistedSurfaceContent(frame, agent = { agent ->
+                                        val workspaceSyncState = agent.workspaceSyncState.collectAsState().value
+                                        val retryWorkspaceSync = remember(GraphicalRootOwnerKey(agent)) {
+                                            { agent.retryWorkspaceSync() }
+                                        }
                                         val retained = applicationHistoryWidgetStateFor(historyStates, agent.history, ::ComposeHistoryViewState)
                                         val renderer = rememberComposeAgentPageRenderer(
                                             retained, composerFocus = composerFocus,
@@ -428,11 +433,17 @@ private fun GraphicalApplication(
                                                     ))
                                                 }
                                             },
+                                            workspaceSyncState = workspaceSyncState,
+                                            onRetryWorkspaceSync = retryWorkspaceSync,
                                         )
                                         val pageTarget = rememberAgentPageActionTarget(selected, agent)
                                         AgentPageContent(
                                             agent, currentNewLineKey, renderer,
-                                            { actions.browseAgentWorkingDirectory(pageTarget) },
+                                            {
+                                                if (agent.workspaceSyncState.value is AgentWorkspaceSyncState.Synced) {
+                                                    actions.browseAgentWorkingDirectory(pageTarget)
+                                                }
+                                            },
                                             { openSettings { viewModel.openAgentSettingsPopup(pageTarget) } },
                                         )
                                     }, status = { Text(it, Modifier.padding(16.dp)) })

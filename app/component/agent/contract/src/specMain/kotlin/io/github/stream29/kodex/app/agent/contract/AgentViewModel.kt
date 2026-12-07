@@ -152,10 +152,26 @@ public interface AgentViewModel :
     /** Atomic `(environmentId, workingDirectory)` snapshot when backed by a workspace-aware store. */
     public val workspace: StateFlow<AgentWorkspaceSnapshot?>
         get() = defaultAgentWorkspaceState()
+    /** Synchronization state of background workspace reads and change notifications. */
+    public val workspaceSyncState: StateFlow<AgentWorkspaceSyncState>
+        get() = defaultAgentWorkspaceSyncState()
+
+    /**
+     * Requests manual recovery of background workspace synchronization for this exact Agent binding.
+     *
+     * Coalesces concurrent recovery attempts, reopens a stopped workspace change subscription when
+     * needed, and never replays workspace writes.
+     */
+    public fun retryWorkspaceSync(): Unit = Unit
 
     /**
      * Atomically updates workspace environment and directory when supported by the backend, or delegates
      * same-environment path updates to [updateWorkingDirectory].
+     *
+     * Rejects edits while [workspaceSyncState] is not [AgentWorkspaceSyncState.Synced] so an
+     * unconfirmed workspace snapshot is never used as a write baseline.
+     *
+     * @throws IllegalStateException when [workspaceSyncState] is not [AgentWorkspaceSyncState.Synced].
      */
     public suspend fun updateWorkspace(
         expectedEnvironmentId: String,
@@ -163,6 +179,9 @@ public interface AgentViewModel :
         targetEnvironmentId: String,
         targetWorkingDirectory: String,
     ): AgentWorkspaceSnapshot {
+        check(workspaceSyncState.value is AgentWorkspaceSyncState.Synced) {
+            "Workspace is unsynced. Retry workspace sync before changing the working directory."
+        }
         require(targetEnvironmentId == expectedEnvironmentId) {
             "Cross-environment workspace updates are not supported by this Agent view."
         }

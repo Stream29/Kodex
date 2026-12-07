@@ -27,7 +27,7 @@ internal class RpcApplicationSessionCatalog(
         services.global.isRootAgent(entry.rootAgentId)
 
     override suspend fun open(entry: SessionCatalogEntry) =
-        views.openCatalogEntry(entry.rootAgentId)
+        views.openCatalogEntry(entry.rootAgentId, initialName = entry.name, initialEnvironmentId = entry.environmentId)
 
     override suspend fun rename(entry: SessionCatalogEntry, name: String) {
         check(isCurrentRoot(entry)) { "The original Session no longer exists." }

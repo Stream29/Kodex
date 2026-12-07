@@ -90,7 +90,13 @@ public actual fun httpFrontendServices(client: BusinessHttpClient): FrontendAppl
         FrontendApplicationBinding(
             sessions = views,
             sessionGroups = domains.sessionGroups(
-                open = { entry -> views.open(entry.rootAgentId) },
+                open = { entry ->
+                    views.openImmediate(
+                        entry.rootAgentId,
+                        initialName = entry.name,
+                        initialEnvironmentId = entry.environmentId,
+                    )
+                },
                 rename = { entry, name -> renameHttpRootSession(global, agent, entry.rootAgentId, name) },
             ),
             newSession = draftFactory,

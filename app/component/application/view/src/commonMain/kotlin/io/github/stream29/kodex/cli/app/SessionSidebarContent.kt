@@ -32,9 +32,18 @@ public actual fun SessionSidebarContent(
             when (content) {
                 SidebarContent.None -> Unit
                 SidebarContent.TerminalSessions -> {
-                    val sessions = ongoingShellSessions(selectedAgent)
-                    renderer.Shells(sessions) { list ->
-                        list.Rows(sessions) { session -> ShellSessionSidebarContent(side, session, renderer) }
+                    val loadState = selectedAgent?.let { agent ->
+                        key(agent) { agent.shellSessions.loadState.collectAsState().value }
+                    } ?: AgentShellSessionsLoadState.Ready
+                    when (loadState) {
+                        AgentShellSessionsLoadState.Loading -> renderer.ShellStatus("Loading terminal sessions…")
+                        is AgentShellSessionsLoadState.Failed -> renderer.ShellStatus(loadState.detail)
+                        AgentShellSessionsLoadState.Ready -> {
+                            val sessions = ongoingShellSessions(selectedAgent)
+                            renderer.Shells(sessions) { list ->
+                                list.Rows(sessions) { session -> ShellSessionSidebarContent(side, session, renderer) }
+                            }
+                        }
                     }
                 }
                 SidebarContent.HistoryIndex -> selectedAgent?.let { agent ->

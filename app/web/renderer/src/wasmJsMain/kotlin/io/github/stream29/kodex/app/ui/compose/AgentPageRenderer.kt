@@ -32,8 +32,10 @@ internal fun rememberComposeAgentPageRenderer(
     onOpenHistoryContextMenu: ((generation: Long, storageIndex: Int, item: HistoryItemViewModel, placement: ApplicationHistoryMenuPlacement) -> Unit)? = null,
     composerFocus: UiEditorFocusHandle? = null,
     onOpenStreamingHistoryContextMenu: ((generation: Long, item: HistoryStreamingItem.Output, placement: ApplicationHistoryMenuPlacement) -> Unit)? = null,
+    workspaceSyncState: AgentWorkspaceSyncState = AgentWorkspaceSyncState.Synced,
+    onRetryWorkspaceSync: () -> Unit = {},
 ): AgentPageRenderer {
-    val status = rememberComposeAgentStatusRenderer()
+    val status = rememberComposeAgentStatusRenderer(workspaceSyncState, onRetryWorkspaceSync)
     val separator = rememberComposeAgentHistorySeparatorRenderer()
     return remember(historyState, onOpenHistoryContextMenu, onOpenStreamingHistoryContextMenu, status, separator, composerFocus) {
         ComposeAgentPageRenderer(historyState, onOpenHistoryContextMenu, status, separator, composerFocus, onOpenStreamingHistoryContextMenu)

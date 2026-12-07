@@ -14,6 +14,7 @@ import io.github.stream29.kodex.agentstorage.contract.getAskUsersAt
 import io.github.stream29.kodex.agentstorage.contract.getCommitAtOrBefore
 import io.github.stream29.kodex.agentstorage.contract.getLlmRequestMetaAtOrNull
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
+import io.github.stream29.kodex.app.agent.contract.AgentShellSessionsLoadState
 import io.github.stream29.kodex.backend.http.BusinessCallException
 import io.github.stream29.kodex.backend.http.BusinessCallFailure
 import io.github.stream29.kodex.backend.http.BusinessEffect
@@ -40,8 +41,12 @@ import io.github.stream29.kodex.utils.rpcexception.ShellSessionNotRegistered
 import io.github.stream29.kodex.utils.rpcexception.AgentNotActive
 import io.github.stream29.kodex.utils.rpcexception.AgentNotFound
 import io.github.stream29.kodex.utils.shellclient.StdoutSlice
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -49,7 +54,6 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onCompletion
 import kotlinx.coroutines.launch
 import kotlin.time.Instant
@@ -81,10 +85,12 @@ public actual class RpcSessionBinding private constructor(
     public actual val displayState: StateFlow<KodexAgentStateValue>,
     public actual val running: StateFlow<Boolean>,
     public actual val environmentTerminals: StateFlow<Map<Int, EnvironmentTerminalSummary>>,
+    internal val environmentTerminalsLoadState: StateFlow<AgentShellSessionsLoadState>,
     public actual val settings: SuspendMutableStateFlow<KodexAgentSettings>,
     public actual val pendingSteer: StateFlow<List<AgentCommit.Steerable>>,
     internal val pendingAskUser: StateFlow<AskUserEntry?>,
     public actual val tokenCount: StateFlow<LlmRequestMeta?>,
+    internal val initialWorkspace: AgentWorkspaceSnapshot?,
     private val owner: Job,
     private val actions: SessionBindingActions,
     private val invalidate: (Throwable) -> Unit,
@@ -131,32 +137,23 @@ public actual class RpcSessionBinding private constructor(
             runtime: AgentBusiness,
             scope: CoroutineScope,
             agentId: AgentId,
+            afterActivation: suspend () -> Unit,
             invalidate: (Throwable) -> Unit,
         ): RpcSessionBinding {
             val owner = requireNotNull(scope.coroutineContext[Job])
-            val httpBinding = scope.bindHttpAgentRuntimeWithPreview(agentId, runtime, invalidate)
+            val bootstrap = scope.bindHttpSessionBootstrap(
+                agentId = agentId,
+                global = global,
+                runtime = runtime,
+                afterActivation = afterActivation,
+                onOwnerInvalid = invalidate,
+            )
+            val httpBinding = bootstrap.binding
             val preview = requireNotNull(httpBinding.previewState) {
-                "bindHttpAgentRuntimeWithPreview must supply previewState."
+                "bindHttpSessionBootstrap must supply previewState."
             }
             val storage = httpBinding.storage
             val latest = storage.latestIndexFlow
-            val pendingAskUser = scope.visibleValue(storage) { position ->
-                if (position >= 0) {
-                    storage.getAskUsersAt(position)
-                        .filter { it.answer == null }
-                        .minByOrNull { it.askId }
-                } else {
-                    null
-                }
-            }
-            val settings = scope.visibleValue(storage) { position -> storage.getSettingsAt(position) }
-            val tokenCount = scope.visibleValue(storage) { position ->
-                if (position >= 0) storage.getLlmRequestMetaAtOrNull(position) else null
-            }
-            val terminals = scope.rpcStateIn(
-                { global.listEnvironmentTerminals(agentId = agentId).toAgentTerminalMap() },
-                { global.listEnvironmentTerminalsFlow(agentId = agentId).map { it.toAgentTerminalMap() } },
-            )
             val actions = object : SessionBindingActions {
                 override suspend fun submit(content: List<ContentItem>) = httpBinding.submit(content)
                 override suspend fun resume() = httpBinding.resume()
@@ -181,12 +178,24 @@ public actual class RpcSessionBinding private constructor(
                 ): AgentWorkspaceUpdateResult = runtime.compareAndSetWorkspace(agentId, expect, update)
             }
             return RpcSessionBinding(
-                agentId, storage, latest, preview.state, preview.displayState,
-                httpBinding.running, terminals,
-                settings.asSuspendMutableStateFlow { expect, update ->
+                agentId = agentId,
+                storage = storage,
+                latestIndex = latest,
+                state = preview.state,
+                displayState = preview.displayState,
+                running = httpBinding.running,
+                environmentTerminals = bootstrap.terminals,
+                environmentTerminalsLoadState = bootstrap.terminalsLoadState,
+                settings = bootstrap.settings.asSuspendMutableStateFlow { expect, update ->
                     runSessionCommand(owner, invalidate) { httpBinding.compareAndSetSettings(expect, update) }
                 },
-                httpBinding.pendingSteer, pendingAskUser, tokenCount, owner, actions, invalidate,
+                pendingSteer = httpBinding.pendingSteer,
+                pendingAskUser = bootstrap.pendingAskUser,
+                tokenCount = bootstrap.tokenCount,
+                initialWorkspace = bootstrap.workspace,
+                owner = owner,
+                actions = actions,
+                invalidate = invalidate,
             )
         }
 
@@ -198,34 +207,62 @@ public actual class RpcSessionBinding private constructor(
         ): RpcSessionBinding {
             val owner = requireNotNull(scope.coroutineContext[Job])
             val runtime = services.runtime
-            val storage = scope.rpcCachedAgentStorage(
-                agentId = agentId,
-                rpc = runtime,
-            )
-            val latest = storage.latestIndexFlow
-            val state = scope.rpcStateIn(
-                { runtime.getState(agentId) }, { runtime.getStateFlow(agentId).requiredState() },
-            )
-            val running = scope.rpcStateIn(
-                { runtime.getRunningTurn(agentId) }, { runtime.getRunningTurnFlow(agentId).requiredState() },
-            )
             val terminals = MutableStateFlow<Map<Int, EnvironmentTerminalSummary>>(emptyMap()).asStateFlow()
-            val pending = scope.rpcStateIn(
-                { runtime.getPendingSteer(agentId) }, { runtime.getPendingSteerFlow(agentId).requiredState() },
-            )
-            val pendingAskUser = scope.visibleValue(storage) { position ->
-                if (position >= 0) {
-                    storage.getAskUsersAt(position)
-                        .filter { it.answer == null }
-                        .minByOrNull { it.askId }
-                } else {
-                    null
+            val terminalsLoadState = MutableStateFlow<AgentShellSessionsLoadState>(AgentShellSessionsLoadState.Ready).asStateFlow()
+            val (storage, state, running, pending, pendingAskUser, settings, tokenCount) = coroutineScope {
+                val stateDeferred = async {
+                    scope.rpcStateIn(
+                        { runtime.getState(agentId) }, { runtime.getStateFlow(agentId).requiredState() },
+                    )
                 }
+                val runningDeferred = async {
+                    scope.rpcStateIn(
+                        { runtime.getRunningTurn(agentId) }, { runtime.getRunningTurnFlow(agentId).requiredState() },
+                    )
+                }
+                val pendingDeferred = async {
+                    scope.rpcStateIn(
+                        { runtime.getPendingSteer(agentId) }, { runtime.getPendingSteerFlow(agentId).requiredState() },
+                    )
+                }
+                val storageBundleDeferred = async {
+                    val storage = scope.rpcCachedAgentStorage(
+                        agentId = agentId,
+                        rpc = runtime,
+                    )
+                    val tokenCount = scope.auxiliaryVisibleValue(storage) { position ->
+                        if (position >= 0) storage.getLlmRequestMetaAtOrNull(position) else null
+                    }
+                    coroutineScope {
+                        val askDeferred = async {
+                            scope.visibleValue(storage) { position ->
+                                if (position >= 0) {
+                                    storage.getAskUsersAt(position)
+                                        .filter { it.answer == null }
+                                        .minByOrNull { it.askId }
+                                } else {
+                                    null
+                                }
+                            }
+                        }
+                        val settingsDeferred = async {
+                            scope.visibleValue(storage) { position -> storage.getSettingsAt(position) }
+                        }
+                        LegacyStorageBundle(storage, askDeferred.await(), settingsDeferred.await(), tokenCount)
+                    }
+                }
+                val bundle = storageBundleDeferred.await()
+                LegacyBootstrapBundle(
+                    storage = bundle.storage,
+                    state = stateDeferred.await(),
+                    running = runningDeferred.await(),
+                    pending = pendingDeferred.await(),
+                    pendingAskUser = bundle.pendingAskUser,
+                    settings = bundle.settings,
+                    tokenCount = bundle.tokenCount,
+                )
             }
-            val settings = scope.visibleValue(storage) { position -> storage.getSettingsAt(position) }
-            val tokenCount = scope.visibleValue(storage) { position ->
-                if (position >= 0) storage.getLlmRequestMetaAtOrNull(position) else null
-            }
+            val latest = storage.latestIndexFlow
             val actions = object : SessionBindingActions {
                 override suspend fun submit(content: List<ContentItem>) = services.runtime.submit(agentId, content)
                 override suspend fun resume() = services.runtime.resume(agentId)
@@ -244,21 +281,49 @@ public actual class RpcSessionBinding private constructor(
                     services.global.forkAgentHistory(agentId, untilExclusive, selectedCacheNonce)
             }
             return RpcSessionBinding(
-                agentId, storage, latest, state, scope.projectOutput(agentId, runtime, state), running, terminals,
-                settings.asSuspendMutableStateFlow { expect, update ->
+                agentId = agentId,
+                storage = storage,
+                latestIndex = latest,
+                state = state,
+                displayState = scope.projectOutput(agentId, runtime, state),
+                running = running,
+                environmentTerminals = terminals,
+                environmentTerminalsLoadState = terminalsLoadState,
+                settings = settings.asSuspendMutableStateFlow { expect, update ->
                     runSessionCommand(owner, invalidate) { runtime.compareAndSetSettings(agentId, expect, update) }
                 },
-                pending,
-                pendingAskUser,
-                tokenCount, owner, actions, invalidate,
+                pendingSteer = pending,
+                pendingAskUser = pendingAskUser,
+                tokenCount = tokenCount,
+                initialWorkspace = null,
+                owner = owner,
+                actions = actions,
+                invalidate = invalidate,
             )
         }
     }
 }
 
-private fun List<EnvironmentTerminalSummary>.toAgentTerminalMap(): Map<Int, EnvironmentTerminalSummary> =
+internal fun List<EnvironmentTerminalSummary>.toAgentTerminalMap(): Map<Int, EnvironmentTerminalSummary> =
     filter { it.status != EnvironmentTerminalStatus.Disconnected }
         .associateBy { it.agentSessionId ?: it.sessionId }
+
+private class LegacyStorageBundle(
+    val storage: ObservableKodexAgentStorage,
+    val pendingAskUser: StateFlow<AskUserEntry?>,
+    val settings: StateFlow<KodexAgentSettings>,
+    val tokenCount: StateFlow<LlmRequestMeta?>,
+)
+
+private data class LegacyBootstrapBundle(
+    val storage: ObservableKodexAgentStorage,
+    val state: StateFlow<AgentStateValue>,
+    val running: StateFlow<Boolean>,
+    val pending: StateFlow<List<AgentCommit.Steerable>>,
+    val pendingAskUser: StateFlow<AskUserEntry?>,
+    val settings: StateFlow<KodexAgentSettings>,
+    val tokenCount: StateFlow<LlmRequestMeta?>,
+)
 
 private suspend fun <R> runSessionCommand(
     owner: Job,
@@ -300,30 +365,96 @@ private fun <T> Flow<T>.requiredState(): Flow<T> = onCompletion { cause ->
     if (cause == null) error("A required Session state subscription ended.")
 }
 
+internal fun Throwable.businessDetailOr(fallback: String): String {
+    val callFailure = (this as? BusinessCallException)?.failure
+    return when (callFailure) {
+        BusinessCallFailure.Unconfirmed -> "Could not confirm backend operation result."
+        BusinessCallFailure.NotSent -> "Could not send request to backend."
+        BusinessCallFailure.Transient -> "Temporary backend communication error."
+        is BusinessCallFailure.Reported -> callFailure.error.code.name.lowercase().replace('_', ' ')
+            .replaceFirstChar { it.uppercase() }
+        null -> message?.takeIf(String::isNotBlank) ?: fallback
+    }
+}
+
 /**
  * A changed nonce retries a still-required read, never a command. Initial Get is not polled.
  * Keep null (absent token usage) distinct from an actual stored zero snapshot.
  */
-private suspend fun <T> CoroutineScope.visibleValue(
+internal suspend fun <T> CoroutineScope.visibleValue(
     storage: ObservableKodexAgentStorage,
     read: suspend (Int) -> T,
 ): StateFlow<T> {
-    suspend fun load(): T {
+    suspend fun load(): Pair<Pair<Long, Int>, T> {
         while (true) {
             val nonce = storage.cacheNonce.value
+            val tail = storage.latestIndexFlow.value
             try {
-                return read(storage.latestIndexFlow.value)
+                val loaded = read(tail)
+                if (storage.cacheNonce.value == nonce && storage.latestIndexFlow.value == tail) {
+                    return (nonce to tail) to loaded
+                }
             } catch (_: CacheNonceMismatch) {
                 storage.cacheNonce.first { it != nonce }
             }
         }
     }
-    val value = MutableStateFlow(load())
+    val (initialKey, initialValue) = load()
+    val value = MutableStateFlow(initialValue)
     launch {
+        var lastKey = initialKey
         combine(storage.cacheNonce, storage.latestIndexFlow) { nonce, tail ->
             nonce to tail
-        }.collect {
-            value.value = load()
+        }.collect { pair ->
+            if (pair == lastKey) return@collect
+            val (loadedKey, loadedValue) = load()
+            lastKey = loadedKey
+            value.value = loadedValue
+        }
+    }
+    return value.asStateFlow()
+}
+
+/**
+ * Non-blocking, failure-isolated visible value for auxiliary projections (e.g. token count).
+ * Starts as null while loading and never cancels the binding or fails the tab on auxiliary errors.
+ */
+internal fun <T> CoroutineScope.auxiliaryVisibleValue(
+    storage: ObservableKodexAgentStorage,
+    read: suspend (Int) -> T?,
+): StateFlow<T?> {
+    val value = MutableStateFlow<T?>(null)
+    launch {
+        var lastLoadedKey: Pair<Long, Int>? = null
+        var lastLoadedNonce: Long? = null
+        combine(storage.cacheNonce, storage.latestIndexFlow) { nonce, tail ->
+            nonce to tail
+        }.collect { pair ->
+            if (pair == lastLoadedKey) return@collect
+            if (lastLoadedNonce != null && pair.first != lastLoadedNonce) {
+                value.value = null
+            }
+            while (true) {
+                val nonce = storage.cacheNonce.value
+                val tail = storage.latestIndexFlow.value
+                try {
+                    val loaded = read(tail)
+                    if (storage.cacheNonce.value == nonce && storage.latestIndexFlow.value == tail) {
+                        value.value = loaded
+                        lastLoadedKey = nonce to tail
+                        lastLoadedNonce = nonce
+                        break
+                    }
+                } catch (_: CacheNonceMismatch) {
+                    storage.cacheNonce.first { it != nonce }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Throwable) {
+                    currentCoroutineContext().ensureActive()
+                    if (lastLoadedNonce != nonce) value.value = null
+                    break
+                }
+            }
         }
     }
     return value.asStateFlow()

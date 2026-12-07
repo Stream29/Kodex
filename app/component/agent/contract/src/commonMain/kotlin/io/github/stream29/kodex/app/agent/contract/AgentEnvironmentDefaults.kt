@@ -14,6 +14,9 @@ private val DefaultNullEnvironmentDescriptorFlow: StateFlow<EnvironmentDescripto
 private val DefaultNullWorkspaceFlow: StateFlow<AgentWorkspaceSnapshot?> =
     MutableStateFlow<AgentWorkspaceSnapshot?>(null).asStateFlow()
 
+private val DefaultSyncedWorkspaceFlow: StateFlow<AgentWorkspaceSyncState> =
+    MutableStateFlow<AgentWorkspaceSyncState>(AgentWorkspaceSyncState.Synced).asStateFlow()
+
 public actual fun defaultAgentEnvironmentIdState(): StateFlow<String> = UnboundEnvironmentIdFlow
 
 public actual fun defaultAgentEnvironmentDescriptorState(): StateFlow<EnvironmentDescriptor?> =
@@ -21,3 +24,6 @@ public actual fun defaultAgentEnvironmentDescriptorState(): StateFlow<Environmen
 
 public actual fun defaultAgentWorkspaceState(): StateFlow<AgentWorkspaceSnapshot?> =
     DefaultNullWorkspaceFlow
+
+public actual fun defaultAgentWorkspaceSyncState(): StateFlow<AgentWorkspaceSyncState> =
+    DefaultSyncedWorkspaceFlow

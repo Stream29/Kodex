@@ -135,6 +135,11 @@ private class ComposeSessionSidebarRenderer(
         } else LazyColumn(Modifier.fillMaxSize()) { content(ComposeSidebarShellListScope(this)) }
     }
 
+    @Composable override fun ShellStatus(message: String) {
+        Text(message, Modifier.padding(8.dp), style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant)
+    }
+
     @Composable override fun Index(viewModel: HistoryIndexViewModel, side: HistoryIndexSide) {
         HistoryIndexContent(viewModel, side, rememberComposeHistoryIndexRenderer(indexHover.value, indexMenu.value))
     }
