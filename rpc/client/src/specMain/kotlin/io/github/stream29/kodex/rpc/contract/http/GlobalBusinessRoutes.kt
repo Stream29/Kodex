@@ -324,6 +324,15 @@ public object GlobalBusinessRoutes {
         .post(noUrl, AwaitEventsRequest.serializer(), AwaitEventsResult.serializer(), S,
             recovery = BusinessRecovery.SingleSnapshot, response = BusinessHttpResponse.Snapshot)
 
+    public val openSubscriptionStream: BusinessHttpRoute<Unit, OpenSubscriptionStreamRequest, SubscriptionStreamFrame> =
+        BusinessOperation(BusinessFamily.Global, "G82", "openSubscriptionStream", "/subscriptions/streams", Global,
+            setOf(INVALID_REQUEST, BUSY), legacy = null)
+        .post(OpenSubscriptionStreamRequest.serializer(), SubscriptionStreamFrame.serializer(), S, response = BusinessHttpResponse.Snapshot)
+    public val updateSubscriptionStream: BusinessHttpRoute<BusinessParameters.SubscriptionStream, UpdateSubscriptionStreamRequest, Unit> =
+        BusinessOperation(BusinessFamily.Global, "G83", "updateSubscriptionStream", "/subscriptions/streams/{ref}/update", Global,
+            setOf(INVALID_REQUEST, SUBSCRIPTION_STREAM_NOT_FOUND, BUSY), legacy = null)
+        .command(subscriptionStreamUrl, UpdateSubscriptionStreamRequest.serializer(), Q)
+
     public val getOAuthAttempt: BusinessHttpRoute<BusinessParameters.Attempt, Unit, OAuthAttemptState> =
         g("OA-GET", GlobalBusiness::getOAuthAttempt, "/oauth/attempts/{ref}", OAuthAttempt,
         legacy = null, errors = arrayOf(OAUTH_RESULT_UNAVAILABLE)).get(attemptUrl, OAuthAttemptState.serializer(), Q)
@@ -353,6 +362,7 @@ public object GlobalBusinessRoutes {
         killEnvironmentTerminal, listEnvironmentTerminalsFlow,
         listAllSchedules, getSchedule, updateSchedule,
         runGlobalWebSearch, generateGlobalImage, createAcpSessionSchedule, listAcpSessionSchedules, awaitEvents,
+        openSubscriptionStream, updateSubscriptionStream,
         getOAuthAttempt, observeOAuthAttempt, releasePendingOAuthAttempt,
     )
 }

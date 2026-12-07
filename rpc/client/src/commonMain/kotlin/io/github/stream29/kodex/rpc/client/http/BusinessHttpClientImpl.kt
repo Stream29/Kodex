@@ -23,7 +23,10 @@ import kotlin.uuid.Uuid
 
 public actual fun businessHttpClient(transport: BusinessHttpTransport): BusinessHttpClient = HttpBusinessClient(transport)
 
-private class HttpBusinessClient(private val transport: BusinessHttpTransport) : SessionHttpAttempts {
+internal class HttpBusinessClient(
+    private val transport: BusinessHttpTransport,
+    private val mux: ClientSubscriptionMultiplexer? = null,
+) : SessionHttpAttempts {
     override suspend fun <P, B, R> unary(
         route: BusinessHttpRoute<P, B, R>, parameters: P, body: B, mayRetry: () -> Boolean,
     ): R {
@@ -63,9 +66,10 @@ private class HttpBusinessClient(private val transport: BusinessHttpTransport) :
     ): Flow<R> {
         require(route.response == BusinessHttpResponse.Snapshot && route.recovery == BusinessRecovery.RefreshSnapshot)
         return flow {
-            val request = prepare(route, parameters, body).request()
+            val prepared = prepare(route, parameters, body)
+            val request = prepared.request()
             sessionAttempt(route, request) {
-                stream(route, request, healthy) { deliver { emit(it) }; true }
+                stream(route, prepared, request, healthy) { deliver { emit(it) }; true }
             }
         }
     }
@@ -108,7 +112,7 @@ private class HttpBusinessClient(private val transport: BusinessHttpTransport) :
                     throw failure.publicFailure()
                 }
             } else {
-                recoverStream { _, healthy -> stream(route, prepared, healthy) { deliver { emit(it) }; true } }
+                recoverStream(mux) { _, healthy -> stream(route, prepared, healthy) { deliver { emit(it) }; true } }
             }
         }
     }
@@ -117,7 +121,7 @@ private class HttpBusinessClient(private val transport: BusinessHttpTransport) :
         val route = GlobalBusinessRoutes.observeOAuthAttempt
         val p = BusinessParameters.Attempt(ref)
         val prepared = prepare(route, p, Unit)
-        recoverStream { reconnect, healthy ->
+        recoverStream(mux) { reconnect, healthy ->
             if (reconnect) {
                 // Use a single GET inside the stream retry budget, not a second nested retry loop.
                 val read = GlobalBusinessRoutes.getOAuthAttempt
@@ -137,7 +141,7 @@ private class HttpBusinessClient(private val transport: BusinessHttpTransport) :
     ) {
         val route = AgentBusinessRoutes.followText
         var offset = start.offset
-        recoverStream { _, healthy ->
+        recoverStream(mux) { _, healthy ->
             if (!deliver(isCurrent)) return@recoverStream
             stream(route, prepare(route, start.copy(offset = offset), Unit), healthy) { text ->
                 if (!deliver(isCurrent)) return@stream false
@@ -156,14 +160,18 @@ private class HttpBusinessClient(private val transport: BusinessHttpTransport) :
         prepared: PreparedRequest,
         healthy: () -> Unit,
         onValue: suspend (R) -> Boolean,
-    ): Unit = stream(route, prepared.request(), healthy, onValue)
+    ): Unit = stream(route, prepared, prepared.request(), healthy, onValue)
 
     private suspend fun <P, B, R> stream(
         route: BusinessHttpRoute<P, B, R>,
+        prepared: PreparedRequest,
         request: BusinessHttpRequest,
         healthy: () -> Unit,
         onValue: suspend (R) -> Boolean,
     ) = coroutineScope {
+        if (mux != null && route.isMultiplexableStream()) {
+            if (mux.stream(route, prepared, request.requestId, healthy, onValue)) return@coroutineScope
+        }
         val first = TimeSource.Monotonic.markNow()
         // Server's admission/first payload clock wins; keep a small grace for its structured error.
         val firstBudget = route.wait + BusinessHttpClientDeadlineGrace
@@ -195,7 +203,7 @@ private class HttpBusinessClient(private val transport: BusinessHttpTransport) :
 private class CallbackFailure(val original: Throwable) : Exception()
 private inline fun <T> deliver(block: () -> T): T =
     try { block() } catch (failure: Throwable) { throw CallbackFailure(failure) }
-private class RejectedReply(
+internal class RejectedReply(
     val error: BusinessError?,
     val transient: Boolean,
     val ambiguousCommandError: BusinessError? = null,
@@ -227,7 +235,10 @@ private suspend inline fun <T> sessionAttempt(
     }
 }
 
-private suspend fun recoverStream(run: suspend (reconnect: Boolean, healthy: () -> Unit) -> Unit) {
+private suspend fun recoverStream(
+    mux: ClientSubscriptionMultiplexer?,
+    run: suspend (reconnect: Boolean, healthy: () -> Unit) -> Unit,
+) {
     var failures = 0
     var reconnect = false
     while (true) {
@@ -245,21 +256,21 @@ private suspend fun recoverStream(run: suspend (reconnect: Boolean, healthy: () 
         }
         currentCoroutineContext().ensureActive()
         if (++failures >= BusinessSseMaxConsecutiveFailures) throw last
-        delay(backoff(failures))
+        delay(backoff(failures, mux?.reconnectJitter() ?: Random.nextDouble(0.8, 1.2)))
         reconnect = true
     }
 }
 
-private fun backoff(failures: Int): Duration =
-    (BusinessSseInitialBackoff * (1 shl (failures - 1)) * Random.nextDouble(0.8, 1.2)).coerceAtMost(BusinessSseMaxBackoff)
+private fun backoff(failures: Int, jitter: Double = Random.nextDouble(0.8, 1.2)): Duration =
+    (BusinessSseInitialBackoff * (1 shl (failures - 1)) * jitter).coerceAtMost(BusinessSseMaxBackoff)
 
-private inline fun <T> decodeReply(decode: () -> T): T =
+internal inline fun <T> decodeReply(decode: () -> T): T =
     try { decode() } catch (_: IllegalArgumentException) { invalidReply() }
 
-private fun invalidReply(): Nothing = throw RejectedReply(null, transient = false)
+internal fun invalidReply(): Nothing = throw RejectedReply(null, transient = false)
 private fun unconfirmedReply(): RejectedReply = RejectedReply(null, transient = true)
 
-private suspend fun BusinessHttpReply.requireSuccess(route: BusinessHttpRoute<*, *, *>, request: BusinessHttpRequest) {
+internal suspend fun BusinessHttpReply.requireSuccess(route: BusinessHttpRoute<*, *, *>, request: BusinessHttpRequest) {
     val media = contentType?.substringBefore(';')?.trim()?.lowercase()
     if (status == route.response.status) {
         val expected = when (route.response) {
@@ -282,7 +293,7 @@ private suspend fun BusinessHttpReply.requireSuccess(route: BusinessHttpRoute<*,
     throw RejectedReply(null, transient = status == 502 || status == 503 || status == 504)
 }
 
-private fun reportedError(
+internal fun reportedError(
     route: BusinessHttpRoute<*, *, *>, request: BusinessHttpRequest, reply: BusinessHttpReply, error: BusinessError,
     committed: Boolean,
 ): RejectedReply {
@@ -305,7 +316,7 @@ private val CommandUnconfirmedCodes = setOf(
     BusinessErrorCode.REQUEST_TOO_LARGE, BusinessErrorCode.UNSUPPORTED_MEDIA_TYPE,
 )
 
-private val CommonErrors = setOf(
+internal val CommonErrors = setOf(
     BusinessErrorCode.INVALID_REQUEST, BusinessErrorCode.UNAUTHENTICATED, BusinessErrorCode.FORBIDDEN,
     BusinessErrorCode.SQL_REQUIRES_OPERATOR_BEARER, BusinessErrorCode.REQUEST_TOO_LARGE,
     BusinessErrorCode.UNSUPPORTED_MEDIA_TYPE, BusinessErrorCode.BUSY, BusinessErrorCode.INTERNAL,
@@ -324,7 +335,7 @@ private suspend fun BusinessHttpReply.readBounded(limit: Int): ByteArray {
     }
 }
 
-private class SseReader(private val reply: BusinessHttpReply) {
+internal class SseReader(private val reply: BusinessHttpReply) {
     private val chunk = ByteArray(8192)
     private var pos = 0
     private var end = 0
@@ -369,19 +380,25 @@ private fun prefixMatches(buffer: Buffer, bytes: ByteArray, start: Int, end: Int
         (start until end).all { bytes[it] == prefix[previous.size + it - start].code.toByte() }
 }
 
-private suspend fun <T> timed(wait: Duration, block: suspend () -> T): T =
+internal suspend fun <T> timed(wait: Duration, block: suspend () -> T): T =
     (withTimeoutOrNull(wait) { TimedResult(block()) } ?: throw BusinessTransportUnavailable()).value
 
 private class TimedResult<T>(val value: T)
 
-private class PreparedRequest(
-    val method: BusinessHttpMethod, val target: String, val body: String?, val accept: String,
-    val protocol: String, val commandNonce: String?,
+internal class PreparedRequest(
+    val method: BusinessHttpMethod,
+    val target: String,
+    val body: String?,
+    val accept: String,
+    val protocol: String,
+    val commandNonce: String?,
+    val pathParams: Map<String, String> = emptyMap(),
+    val queryParams: Map<String, String> = emptyMap(),
 ) {
     fun request() = BusinessHttpRequest(method, target, body, accept, protocol, Uuid.random().toString(), commandNonce)
 }
 
-private fun <P, B, R> prepare(route: BusinessHttpRoute<P, B, R>, parameters: P, body: B): PreparedRequest = try {
+internal fun <P, B, R> prepare(route: BusinessHttpRoute<P, B, R>, parameters: P, body: B): PreparedRequest = try {
     val fields = route.url.encode(parameters)
     val path = route.pathTemplate.split('/').joinToString("/") { segment ->
         if (segment.startsWith('{')) escape(fields.path.getValue(segment.substring(1, segment.length - 1))) else segment
@@ -396,6 +413,8 @@ private fun <P, B, R> prepare(route: BusinessHttpRoute<P, B, R>, parameters: P, 
         route.method, target, payload, if (route.response.event == null) BusinessJsonContentType else "text/event-stream",
         route.businessProtocol,
         if (route.recovery == BusinessRecovery.NeverReplay) "${Clock.System.now().toEpochMilliseconds()}.${Uuid.random()}" else null,
+        pathParams = fields.path,
+        queryParams = fields.query,
     )
 } catch (_: IllegalArgumentException) {
     throw BusinessCallException(BusinessCallFailure.NotSent)

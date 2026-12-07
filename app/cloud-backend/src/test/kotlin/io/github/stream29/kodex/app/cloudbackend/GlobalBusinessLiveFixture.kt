@@ -113,6 +113,7 @@ internal suspend fun withGlobalBusinessLiveFixture(block: suspend GlobalLiveFixt
                 val eofGroups = AtomicBoolean(false)
                 val eofGroup = AtomicBoolean(false)
                 val admission = CloudCommandAdmission(redis, "fhp04-${UUID.randomUUID()}")
+                val subscriptionMultiplexer = CloudSubscriptionMultiplexer(redis, "fhp04-mux-${UUID.randomUUID()}")
                 val envTerminalStore = checkNotNull(hub.terminalStore)
                 val notice = launch { listenForBrowserRevocations(database) { subscriptions.reverifyActive(browserOnly = true) } }
                 val netty = embeddedServer(Netty, configure = {
@@ -158,6 +159,7 @@ internal suspend fun withGlobalBusinessLiveFixture(block: suspend GlobalLiveFixt
                         }) {
                             registerGlobalDomains(services, checkNotNull(hub.acpSessions))
                             registerEnvironmentTerminalDomains(hub, envTerminalStore)
+                            registerSubscriptionMultiplexer(subscriptionMultiplexer)
                         }
                     }
                 }
@@ -172,7 +174,11 @@ internal suspend fun withGlobalBusinessLiveFixture(block: suspend GlobalLiveFixt
                         detachEnvTokens()
                         notice.cancelAndJoin()
                         subscriptions.stop()
-                        netty.stopSuspend(gracePeriodMillis = 0, timeoutMillis = 2_000)
+                        try {
+                            netty.stopSuspend(gracePeriodMillis = 0, timeoutMillis = 2_000)
+                        } finally {
+                            subscriptionMultiplexer.close()
+                        }
                     }
                 }
             }

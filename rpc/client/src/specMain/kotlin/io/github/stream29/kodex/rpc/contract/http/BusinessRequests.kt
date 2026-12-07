@@ -18,6 +18,7 @@ import io.github.stream29.kodex.rpc.models.AttemptRef
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef
 import io.github.stream29.kodex.rpc.models.ImageGenToolArguments
 import io.github.stream29.kodex.rpc.models.OAuthTarget
+import io.github.stream29.kodex.rpc.models.SubscriptionStreamRef
 import io.github.stream29.kodex.rpc.models.TextKey
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
@@ -32,6 +33,7 @@ public object BusinessParameters {
     @Serializable public data class Attempt(public val ref: AttemptRef)
     @Serializable public data class Terminal(public val ref: EnvironmentTerminalRef)
     @Serializable public data class TerminalFollow(public val ref: EnvironmentTerminalRef, public val offset: ULong = 0uL)
+    @Serializable public data class SubscriptionStream(public val ref: SubscriptionStreamRef)
     @Serializable public data class Catalog(public val includeArchived: Boolean)
     @Serializable public data class Output(
         public val agentId: AgentId, public val nonce: Long, public val textKey: TextKey, public val offset: UInt,

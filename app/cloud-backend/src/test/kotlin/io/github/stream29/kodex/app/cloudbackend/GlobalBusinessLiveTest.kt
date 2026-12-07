@@ -374,10 +374,13 @@ val globalBusinessLiveTest by testSuite(
 
                             // G79 is covered by its own HTTP fixture with both CLI identities.
                             val every = GlobalBusinessRoutes.all.filter { it.id.startsWith('G') && it.id !in setOf("G25", "G27", "G79") }
-                            assertEquals(77, every.size)
+                            assertEquals(79, every.size)
+                            val sampleOpaqueRef = "AAAAAAAAAAAAAAAAAAAAAA"
                             for (route in every) {
                                 val method = if (route.method == BusinessHttpMethod.GET) HttpMethod.Get else HttpMethod.Post
-                                val path = route.pathTemplate.replace(Regex("\\{[^}]+}"), owner.value.toString())
+                                val path = route.pathTemplate
+                                    .replace("{ref}", sampleOpaqueRef)
+                                    .replace(Regex("\\{[^}]+}"), owner.value.toString())
                                 assertError(BusinessErrorCode.UNAUTHENTICATED, request(path, method))
                                 assertError(BusinessErrorCode.FORBIDDEN, request(path, method, bearer = a.credential))
                             }

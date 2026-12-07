@@ -123,9 +123,14 @@ internal fun terminalRejectionMessageForStatus(statusCode: Int): String? =
 internal suspend fun <R> withCloudNativeBusinessClient(
     backendUrl: String,
     token: String,
+    multiplexSubscriptions: Boolean = false,
     block: suspend CoroutineScope.(BusinessHttpClient) -> R,
 ): R = withBearerBusinessHttpClient(
-    normalizeCloudBackendUrl(backendUrl), validateBackendTokenValue(token), ::createPlatformHttpClient, block,
+    normalizeCloudBackendUrl(backendUrl),
+    validateBackendTokenValue(token),
+    ::createPlatformHttpClient,
+    multiplexSubscriptions = multiplexSubscriptions,
+    block = block,
 )
 
 /**

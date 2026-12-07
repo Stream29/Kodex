@@ -54,7 +54,7 @@ private suspend fun runLeafCommand(
                     initializeTuiLogging(resolveCliLoggingHome(home)) { it == processId() }
                 }
                 preflightCloudBackendSession(config.backendUrl, config.token)
-                withCloudNativeBusinessClient(config.backendUrl, config.token) { http ->
+                withCloudNativeBusinessClient(config.backendUrl, config.token, multiplexSubscriptions = true) { http ->
                     withFrontendApplication(httpFrontendServices(http), backendUrl = config.backendUrl) { application ->
                         runTuiApplication(application)
                     }

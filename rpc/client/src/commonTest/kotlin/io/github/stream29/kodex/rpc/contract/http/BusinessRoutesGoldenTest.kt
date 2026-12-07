@@ -23,6 +23,7 @@ import io.github.stream29.kodex.tool.awaitevent.AwaitEventsRequest
 import io.github.stream29.kodex.tool.awaitevent.CliAwaitEventInput
 import io.github.stream29.kodex.utils.shellclient.StdoutSlice
 import kotlinx.serialization.SerializationException
+import io.github.stream29.kodex.rpc.client.http.isMultiplexableStream
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -36,26 +37,30 @@ class BusinessRoutesGoldenTest {
     @Test
     fun coversEachNumberedOperationAndOnlyOAuthExtensions() {
         val routes = BusinessRoutes.all
-        assertEquals(142, routes.size)
-        val expectedIds = ((1..68) + (70..81)).map { "G" + it.toString().padStart(2, '0') } +
+        assertEquals(144, routes.size)
+        val expectedIds = ((1..68) + (70..83)).map { "G" + it.toString().padStart(2, '0') } +
             ((1..26) + (32..36)).map { "A" + it.toString().padStart(2, '0') } +
             (listOf(1) + (4..8) + (10..31)).map { "P" + it.toString().padStart(2, '0') } +
             listOf("OA-GET", "OA-SSE", "OA-REL")
         assertEquals(expectedIds.toSet(), routes.map { it.id }.toSet())
         assertEquals(96, routes.mapNotNull { row -> row.legacyMethod?.let { row.family to it } }.toSet().size)
-        assertEquals(142, routes.map { it.family to it.businessMethod }.toSet().size)
-        assertEquals(284, routes.flatMap { listOf(it.positiveTestId, it.negativeTestId) }.toSet().size)
-        assertEquals(142, routes.map { it.method to it.pathTemplate }.toSet().size)
-        assertEquals(25, routes.count { it.response.event != null })
+        assertEquals(144, routes.map { it.family to it.businessMethod }.toSet().size)
+        assertEquals(288, routes.flatMap { listOf(it.positiveTestId, it.negativeTestId) }.toSet().size)
+        assertEquals(144, routes.map { it.method to it.pathTemplate }.toSet().size)
+        assertEquals(26, routes.count { it.response.event != null })
         assertEquals(setOf("A14"), routes.filter { it.response == BusinessHttpResponse.Text }.map { it.id }.toSet())
-        assertEquals(setOf("G41", "G71", "G79"), routes.filter { it.response.event != null && it.method == BusinessHttpMethod.POST }.map { it.id }.toSet())
+        assertEquals(setOf("G41", "G71", "G79", "G82"), routes.filter { it.response.event != null && it.method == BusinessHttpMethod.POST }.map { it.id }.toSet())
         val await = GlobalBusinessRoutes.awaitEvents
         assertEquals("/api/events/await", await.pathTemplate)
         assertEquals(BusinessHttpResponse.Snapshot, await.response)
         assertEquals(BusinessRecovery.SingleSnapshot, await.recovery)
+        assertEquals(
+            routes.filter { it.response.event != null }.map { it.id }.toSet() - setOf("G79", "G82"),
+            routes.filter { it.isMultiplexableStream() }.map { it.id }.toSet(),
+        )
         for (row in routes) {
             assertTrue(row.pathTemplate.startsWith("/api/"), row.id)
-            assertEquals("0.10.1", row.businessProtocol, row.id)
+            assertEquals("0.10.2", row.businessProtocol, row.id)
             val holes = Regex("\\{([a-zA-Z]+)}").findAll(row.pathTemplate).map { it.groupValues[1] }.toList()
             assertEquals(holes, row.url.path.map { it.name }, row.id)
             if (row.method == BusinessHttpMethod.GET) assertNull(row.requestSerializer, row.id)

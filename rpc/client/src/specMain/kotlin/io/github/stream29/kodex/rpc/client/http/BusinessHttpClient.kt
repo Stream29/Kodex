@@ -90,3 +90,12 @@ public interface BusinessHttpReply : AutoCloseable {
 public class BusinessTransportUnavailable : Exception("Business HTTP transport unavailable")
 
 public expect fun businessHttpClient(transport: BusinessHttpTransport): BusinessHttpClient
+
+/**
+ * Multiplexes snapshot, OAuth, and active-text subscriptions onto a single shared SSE stream
+ * scoped to [block] via canonical routes G82 and G83.
+ */
+public expect suspend fun <R> withMultiplexedBusinessHttpClient(
+    transport: BusinessHttpTransport,
+    block: suspend CoroutineScope.(BusinessHttpClient) -> R,
+): R

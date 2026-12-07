@@ -21,6 +21,7 @@ import io.github.stream29.kodex.rpc.contract.http.BusinessHttpRoute
 import io.github.stream29.kodex.rpc.contract.http.BusinessRecovery
 import io.github.stream29.kodex.rpc.contract.http.BusinessRequests
 import io.github.stream29.kodex.rpc.contract.http.BusinessRoutes
+import io.github.stream29.kodex.rpc.contract.http.GlobalBusinessRoutes
 import io.github.stream29.kodex.rpc.contract.http.decode
 import io.github.stream29.kodex.rpc.contract.http.encodeValue
 import io.ktor.http.ContentType
@@ -76,7 +77,7 @@ internal class CloudBusinessCall(
     val identity: CloudBusinessIdentity,
     legacyServices: () -> BusinessLegacyServices,
 ) {
-    val legacy by lazy(LazyThreadSafetyMode.NONE, legacyServices)
+    val legacy by lazy(LazyThreadSafetyMode.SYNCHRONIZED, legacyServices)
 
     /** A directory adapter may time the real daemon operation (not the HTTP caller's path). */
     suspend fun <T> daemon(block: suspend () -> T): T = observation.measure(BusinessStage.Daemon, block)
@@ -100,6 +101,11 @@ internal fun Route.installCloudBusinessRoutes(
     }
 }
 
+internal class RegisteredBusinessStream<P, B, R>(
+    val spec: BusinessHttpRoute<P, B, R>,
+    val open: suspend CloudBusinessCall.(P, B) -> Flow<R>,
+)
+
 internal class CloudBusinessRoutes(
     private val root: Route,
     private val authentication: BusinessAuthenticator,
@@ -110,6 +116,7 @@ internal class CloudBusinessRoutes(
     private val observe: (BusinessObservationEvent) -> Unit,
 ) {
     private val registered = mutableSetOf<BusinessHttpRoute<*, *, *>>()
+    private val streamHandlersById = mutableMapOf<String, RegisteredBusinessStream<*, *, *>>()
 
     /**
      * Cancel the HTTP wait, never launch or detach the work here. Use the original owner/admission
@@ -150,6 +157,7 @@ internal class CloudBusinessRoutes(
      */
     fun <P, B, R> stream(spec: BusinessHttpRoute<P, B, R>, open: suspend CloudBusinessCall.(P, B) -> Flow<R>) {
         require(spec.response.event != null)
+        streamHandlersById[spec.id] = RegisteredBusinessStream(spec, open)
         endpoint(spec) { observation ->
             val prepared = withTimeoutOrNull(observation.remaining(spec.wait)) { prepare(spec, observation) }
                 ?: throw BusinessRejected(BusinessErrorCode.DEADLINE_EXCEEDED)
@@ -159,6 +167,38 @@ internal class CloudBusinessRoutes(
                     observation.measure(BusinessStage.Handler) { context.open(parameters, body) }
                 }
             }
+        }
+    }
+
+    fun registerSubscriptionMultiplexer(multiplexer: CloudSubscriptionMultiplexer) {
+        val openSpec = GlobalBusinessRoutes.openSubscriptionStream
+        endpoint(openSpec) { observation ->
+            val prepared = withTimeoutOrNull(observation.remaining(openSpec.wait)) { prepare(openSpec, observation) }
+                ?: throw BusinessRejected(BusinessErrorCode.DEADLINE_EXCEEDED)
+            val (context, _, body) = prepared
+            if (body.subscriptions.map { it.subId }.toSet().size != body.subscriptions.size) {
+                rejectBusiness(BusinessErrorCode.INVALID_REQUEST)
+            }
+            subscriptions.registered(checkNotNull(context.identity.credential), observation.remaining(openSpec.wait)) { lease ->
+                multiplexer.serveStream(
+                    call = this,
+                    spec = openSpec,
+                    observation = observation,
+                    subscriptions = subscriptions,
+                    lease = lease,
+                    timing = timing,
+                    context = context,
+                    initialRequest = body,
+                    lookupStreamById = streamHandlersById::get,
+                )
+            }
+        }
+        unary(GlobalBusinessRoutes.updateSubscriptionStream) { params, body ->
+            val subIds = body.subscribe.map { it.subId }.toSet()
+            if (subIds.size != body.subscribe.size || body.unsubscribe.any { it in subIds }) {
+                rejectBusiness(BusinessErrorCode.INVALID_REQUEST)
+            }
+            multiplexer.updateStream(identity, params.ref, body)
         }
     }
 
@@ -389,17 +429,8 @@ internal class BusinessObservation(
         else -> BusinessOutcome.Error
     }
 
-    private fun classifyBusinessFailure(failure: Exception): BusinessError {
-        val code = when (failure) {
-            is BusinessRejected -> failure.code
-            is BusinessSubscriptionStopped -> failure.reason.code
-            is PostgresFailure -> BusinessErrorCode.UNAVAILABLE
-            else -> BusinessErrorCode.INTERNAL
-        }
-        val effect = if (spec.recovery == BusinessRecovery.NeverReplay && !admitted) BusinessEffect.Unknown
-            else (failure as? BusinessRejected)?.effect
-        return BusinessError(code, requestId, effect)
-    }
+    private fun classifyBusinessFailure(failure: Exception): BusinessError =
+        classifyBusinessException(failure, requestId, spec.recovery == BusinessRecovery.NeverReplay && !admitted)
 
     private fun record(
         stage: BusinessStage, outcome: BusinessOutcome, since: TimeMark,
@@ -407,4 +438,19 @@ internal class BusinessObservation(
     ) {
         observe(BusinessObservationEvent(spec.id, spec.pathTemplate, requestId, stage, outcome, since.elapsedNow().inWholeMilliseconds, status, code, sseLimit))
     }
+}
+
+internal fun classifyBusinessException(
+    failure: Exception,
+    requestId: String,
+    unconfirmedCommand: Boolean = false,
+): BusinessError {
+    val code = when (failure) {
+        is BusinessRejected -> failure.code
+        is BusinessSubscriptionStopped -> failure.reason.code
+        is PostgresFailure -> BusinessErrorCode.UNAVAILABLE
+        else -> BusinessErrorCode.INTERNAL
+    }
+    val effect = if (unconfirmedCommand) BusinessEffect.Unknown else (failure as? BusinessRejected)?.effect
+    return BusinessError(code, requestId, effect)
 }

@@ -24,7 +24,9 @@ import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.ModelsResponse
 import io.github.stream29.kodex.openai.OpenAiResult
 import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
+import io.github.stream29.kodex.rpc.client.http.withBearerBusinessHttpClient
 import io.github.stream29.kodex.rpc.contract.http.AgentBusinessRoutes
+import io.github.stream29.kodex.rpc.contract.http.BusinessParameters
 import io.github.stream29.kodex.rpc.contract.http.BusinessRequests
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusinessRoutes
 import io.github.stream29.kodex.rpc.contract.http.decodeValue
@@ -40,6 +42,7 @@ import io.github.stream29.kodex.rpc.server.withBackendServicesWithPersistence
 import io.github.stream29.kodex.utils.redis.awaitRedisCancellable
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.cio.CIO
+import io.ktor.client.engine.cio.endpoint
 import io.ktor.client.request.HttpRequestBuilder
 import io.ktor.client.request.bearerAuth
 import io.ktor.client.request.header
@@ -671,6 +674,9 @@ val frontendHttpFoundationTest by testSuite(
                     assertNull(source.readLineStrict()) // no data line or terminating blank line
                     BusinessUtf8.advance(0u, value)
                 }
+                assertEquals(1, f.directTextTears.get())
+                assertEquals(0, f.multiplexedTextTears.get())
+                assertEquals(8u, lastApplied)
                 client.prepareGet(f.baseUrl + textPath(lastApplied)) { bearerAuth(bearer) }.execute { response ->
                     assertEquals(FixtureSecondText, assertIs<BusinessSseFrame.Value<String>>(
                         response.bodyAsChannel().nextFrame(BusinessSseEvent.Text, String.serializer()),
@@ -890,6 +896,104 @@ val frontendHttpFoundationTest by testSuite(
                     }
                 }
                 eventually { f.subscriptions.isIdle() }
+            }
+        }
+    }
+
+    test("multiplexed SSE serves 10+ concurrent streams and unary calls under 3-connection HTTP/1.1 cap and perCredential = 1") {
+        withFrontendHttpFixture(perCredential = 1) { f ->
+            val bearer = f.operator.plaintextToken
+            withBearerBusinessHttpClient(
+                baseUrl = f.baseUrl,
+                token = bearer,
+                createClient = { cfg ->
+                    HttpClient(CIO) {
+                        engine {
+                            maxConnectionsCount = 3
+                            endpoint {
+                                maxConnectionsPerRoute = 3
+                            }
+                        }
+                        cfg()
+                    }
+                },
+                multiplexSubscriptions = true,
+            ) { http ->
+                // Open 10 concurrent long-lived subscriptions while capped at 3 total HTTP/1.1 connections and 1 SSE lease.
+                val ready = List(8) { CompletableDeferred<Long>() }
+                val stateReady = CompletableDeferred<AgentStateSnapshot>()
+                val modelsReady = CompletableDeferred<Int>()
+                val subJobs = buildList {
+                    for (idx in 0 until 8) {
+                        add(launch {
+                            http.snapshots(
+                                GlobalBusinessRoutes.getSessionGroupNonceFlow,
+                                Unit,
+                                BusinessRequests.SessionGroup("目录", "fixture"),
+                            ).collect { nonce ->
+                                ready[idx].complete(nonce)
+                            }
+                        })
+                    }
+                    add(launch {
+                        http.snapshots(
+                            AgentBusinessRoutes.getStateFlow,
+                            BusinessParameters.Agent(FixtureAgent),
+                            Unit,
+                        ).collect { snap ->
+                            stateReady.complete(snap)
+                        }
+                    })
+                    add(launch {
+                        http.snapshots(
+                            GlobalBusinessRoutes.getModelsFlow,
+                            Unit,
+                            Unit,
+                        ).collect { list ->
+                            modelsReady.complete(list.size)
+                        }
+                    })
+                }
+                try {
+                    withTimeout(5.seconds) {
+                        assertEquals(List(8) { FixtureNonce }, ready.map { it.await() })
+                        assertEquals(f.activeState(), stateReady.await())
+                        assertEquals(0, modelsReady.await())
+
+                        // Unary calls still succeed immediately without deadlocking on the 3-connection pool.
+                        assertEquals(emptyList(), http.unary(GlobalBusinessRoutes.getModels, Unit, Unit))
+                        assertIs<DirectoryValidationResult.Directory>(
+                            http.unary(GlobalBusinessRoutes.validateDirectory, Unit, DirectoryQuery(".", ".", "fixture")),
+                        )
+
+                        // SubError on a missing agent is isolated and does not tear down the multiplexed stream.
+                        val notFound = runCatching {
+                            var received: AgentStateSnapshot? = null
+                            http.snapshots(
+                                AgentBusinessRoutes.getStateFlow,
+                                BusinessParameters.Agent(AgentId(999)),
+                                Unit,
+                            ).collect { received = it }
+                            received
+                        }.exceptionOrNull()
+                        assertIs<io.github.stream29.kodex.backend.http.BusinessCallException>(notFound)
+
+                        // Follow active text over the same single multiplexed SSE stream while all 10 snapshots remain open.
+                        val collected = StringBuilder()
+                        val textJob = launch {
+                            http.followText(
+                                BusinessParameters.Output(FixtureAgent, FixtureNonce, FixtureTextKey, 0u),
+                                isCurrent = { collected.length < (FixtureFirstText + FixtureSecondText).length },
+                            ) { _, chunk ->
+                                collected.append(chunk)
+                            }
+                        }
+                        eventually(3.seconds) { collected.toString() == FixtureFirstText + FixtureSecondText }
+                        textJob.cancel()
+                    }
+                } finally {
+                    subJobs.forEach { it.cancel() }
+                }
             }
         }
     }

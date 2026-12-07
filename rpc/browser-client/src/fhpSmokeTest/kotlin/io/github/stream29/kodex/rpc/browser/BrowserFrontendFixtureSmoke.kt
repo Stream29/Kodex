@@ -38,7 +38,7 @@ class BrowserFrontendFixtureSmoke {
     @Test fun droppedCommandReceipt() = scenario { droppedCommandReceipt(expectTransparentReplay = true) }
     @Test fun explicitCommands() = scenario { explicitCommands() }
     @Test fun stateRecoveryAndIsolation() = scenario { stateRecoveryAndIsolation() }
-    @Test fun halfFrameAndOwnership() = scenario { halfFrameAndOwnership() }
+    @Test fun halfFrameAndOwnership() = scenario { halfFrameAndOwnership(multiplexed = true) }
     @Test fun structuredFailures() = scenario { structuredFailures() }
 
     @Test fun credentialTerminalStops() = runTest(timeout = 25.seconds) {

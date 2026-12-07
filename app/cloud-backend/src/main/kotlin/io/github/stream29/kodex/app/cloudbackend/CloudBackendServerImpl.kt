@@ -98,6 +98,7 @@ public suspend fun <R> withCloudBackendServer(
     val acpSql = acpDataSource?.let(::AcpSqlQueryService)
     val commandAdmission = CloudCommandAdmission(sharedRedis, config.commandAdmissionNamespace)
     val oauthAttemptStore = RedisOAuthAttemptStore(sharedRedis, namespace = config.commandAdmissionNamespace)
+    val subscriptionMultiplexer = CloudSubscriptionMultiplexer(sharedRedis, namespace = config.commandAdmissionNamespace)
     val environmentConnectStore = CloudEnvironmentConnectStore(
         sharedRedis = sharedRedis,
         tokenStore = tokenStore,
@@ -293,6 +294,7 @@ public suspend fun <R> withCloudBackendServer(
                 registerAwaitEventDomain(awaitEvents)
                 environmentTerminalStore?.let { registerEnvironmentTerminalDomains(activeHub, it) }
                 activeTextStore?.let { registerActiveTextDomains(services, it) }
+                registerSubscriptionMultiplexer(subscriptionMultiplexer)
             }
 
             route("/rpc/v1") {
@@ -427,6 +429,7 @@ public suspend fun <R> withCloudBackendServer(
                         activeHub.acpSessions = null
                         detachEnvTokenListener()
                         runCatching { oauthAttemptStore.close() }
+                        runCatching { subscriptionMultiplexer.close() }
                         runCatching { activeTextStore?.close() }
                         runCatching { environmentTerminalStore?.close() }
                         runCatching { acpSessions.close() }
