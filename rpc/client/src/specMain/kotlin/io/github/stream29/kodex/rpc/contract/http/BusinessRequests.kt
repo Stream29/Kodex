@@ -40,6 +40,7 @@ public object BusinessParameters {
         public val agentId: AgentId, public val nonce: Long, public val textKey: TextKey, public val offset: UInt,
     )
     @Serializable public data class AcpSession(public val acpSessionId: AcpSessionId)
+    @Serializable public data class AcpSubmitCommand(public val acpSessionId: AcpSessionId, public val commandId: String)
     @Serializable public data class AcpAsk(public val acpSessionId: AcpSessionId, public val askId: Int)
     @Serializable public data class AcpText(public val textKey: String)
     @Serializable public data class AcpSessionStream(
@@ -167,6 +168,10 @@ public object BusinessRequests {
     @Serializable public data class SubmitAcpAnswer(public val answers: AcpAskUserAnswer)
     @Serializable public data class SubmitAcpPrompt(
         public val parts: List<AcpPromptPart>,
+    )
+    @Serializable public data class SubmitAcpCommand(
+        public val parts: List<AcpPromptPart>,
+        public val commandId: String,
     )
     @Serializable public data class SetAcpConfigOption(
         public val configId: String,

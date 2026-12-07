@@ -36,16 +36,16 @@ class BusinessRoutesGoldenTest {
     @Test
     fun coversEachNumberedOperationAndOnlyOAuthExtensions() {
         val routes = BusinessRoutes.all
-        assertEquals(142, routes.size)
+        assertEquals(145, routes.size)
         val expectedIds = ((1..68) + (70..81)).map { "G" + it.toString().padStart(2, '0') } +
             ((1..26) + (32..36)).map { "A" + it.toString().padStart(2, '0') } +
-            (1..28).map { "P" + it.toString().padStart(2, '0') } +
+            (1..31).map { "P" + it.toString().padStart(2, '0') } +
             listOf("OA-GET", "OA-SSE", "OA-REL")
         assertEquals(expectedIds.toSet(), routes.map { it.id }.toSet())
         assertEquals(96, routes.mapNotNull { row -> row.legacyMethod?.let { row.family to it } }.toSet().size)
-        assertEquals(142, routes.map { it.family to it.businessMethod }.toSet().size)
-        assertEquals(284, routes.flatMap { listOf(it.positiveTestId, it.negativeTestId) }.toSet().size)
-        assertEquals(142, routes.map { it.method to it.pathTemplate }.toSet().size)
+        assertEquals(145, routes.map { it.family to it.businessMethod }.toSet().size)
+        assertEquals(290, routes.flatMap { listOf(it.positiveTestId, it.negativeTestId) }.toSet().size)
+        assertEquals(145, routes.map { it.method to it.pathTemplate }.toSet().size)
         assertEquals(25, routes.count { it.response.event != null })
         assertEquals(setOf("A14"), routes.filter { it.response == BusinessHttpResponse.Text }.map { it.id }.toSet())
         assertEquals(setOf("G41", "G71", "G79"), routes.filter { it.response.event != null && it.method == BusinessHttpMethod.POST }.map { it.id }.toSet())
@@ -127,7 +127,7 @@ class BusinessRoutesGoldenTest {
 
     @Test
     fun acpAsksAndCommitRangesHaveIndependentRoutes() {
-        val routes = AcpBusinessRoutes.all.takeLast(5)
+        val routes = AcpBusinessRoutes.all.slice(23..27)
         assertEquals(listOf("P24", "P25", "P26", "P27", "P28"), routes.map { it.id })
         assertEquals(listOf(
             "createAcpAskUser", "submitAcpAskUserAnswer", "awaitAcpAskUserAnswer", "countCommitsIn", "queryCommits",
@@ -148,6 +148,25 @@ class BusinessRoutesGoldenTest {
             BusinessRequests.QueryAcpCommits(0, 12, setOf(AcpCommitType.Reasoning), AcpCommitDirection.Desc, 2),
             BusinessJson.decode(query, """{"fromInclusive":0,"toInclusive":12,"types":["reasoning"],"direction":"Desc","limit":2}"""),
         )
+    }
+
+    @Test
+    fun acpSubmitCommandsUseSeparateWriteAndReadRoutes() = with(AcpBusinessRoutes) {
+        assertEquals("P09", submitPrompt.id)
+        assertEquals("P29", submitPromptCommand.id)
+        assertEquals(BusinessRecovery.NeverReplay, submitPromptCommand.recovery)
+        assertEquals(BusinessScope.AcpSession, getSubmitReceipt.scope)
+        assertEquals(BusinessRecovery.RetrySameQuery, getSubmitReceipt.recovery)
+        assertEquals("null", BusinessJson.encode(getLatestHandoff.responseSerializer, null))
+        assertEquals(
+            BusinessParameters.AcpSubmitCommand(AcpSessionId(4), "retry-1"),
+            getSubmitReceipt.url.decode(mapOf("acpSessionId" to listOf("4"), "commandId" to listOf("retry-1")), emptyMap()),
+        )
+        for (bad in listOf("..", "a/b", " ", "a".repeat(129))) {
+            assertFailsWith<SerializationException> {
+                getSubmitReceipt.url.decode(mapOf("acpSessionId" to listOf("4"), "commandId" to listOf(bad)), emptyMap())
+            }
+        }
     }
 
     @Test

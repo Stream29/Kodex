@@ -20,6 +20,9 @@ import io.github.stream29.kodex.acp.contract.AcpProvider
 import io.github.stream29.kodex.acp.contract.AcpSessionId
 import io.github.stream29.kodex.acp.contract.AcpSessionStateValue
 import io.github.stream29.kodex.acp.contract.AcpSessionStreamEvent
+import io.github.stream29.kodex.acp.contract.AcpSubmitDisposition
+import io.github.stream29.kodex.acp.contract.AcpSubmitReason
+import io.github.stream29.kodex.acp.contract.AcpSubmitStatus
 import io.github.stream29.kodex.agentschedule.contract.ScheduleTarget
 import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
 import io.github.stream29.kodex.agentruntime.contract.submitUserMessage
@@ -70,6 +73,7 @@ import io.github.stream29.kodex.rpc.client.http.BusinessHttpClient
 import io.github.stream29.kodex.rpc.client.http.httpAcpBusiness
 import io.github.stream29.kodex.rpc.client.http.withBearerBusinessHttpClient
 import io.github.stream29.kodex.rpc.contract.http.AcpBusinessRoutes as P
+import io.github.stream29.kodex.rpc.contract.http.AcpBusiness
 import io.github.stream29.kodex.rpc.contract.http.AgentBusinessRoutes as A
 import io.github.stream29.kodex.rpc.contract.http.BusinessHttpMethod
 import io.github.stream29.kodex.rpc.contract.http.BusinessParameters
@@ -117,6 +121,7 @@ import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.io.files.Path
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
@@ -475,6 +480,7 @@ val cloudAcpIntegrationTest by testSuite(
                                     val failed = peer.nextAcpHook<Notification.AcpSessionStopped>()
                                     assertEquals("failed", failed.first)
                                     assertIs<Notification.AcpSessionStopped.Outcome.TurnFailed>(failed.second.outcome)
+                                    verifyStopAndSubmitViaHttp(acp, peer, secondAcp.sessionId)
                                     peer.exitBridges.send(secondBridge)
                                     while (cloud.environmentHub.acpCliRegistry.verify(secondToken) != null) delay(10)
                                     assertAcpCliRevoked(url, secondToken)
@@ -497,6 +503,39 @@ val cloudAcpIntegrationTest by testSuite(
             }
         }
     }
+}
+
+private suspend fun verifyStopAndSubmitViaHttp(acp: AcpBusiness, peer: AcpTestPeer, sid: AcpSessionId) {
+    val old = listOf(AcpPromptPart.Text("original"))
+    val replacement = listOf(AcpPromptPart.Text("replacement"))
+    assertNull(acp.getLatestHandoff(sid))
+    val original = acp.submitPrompt(sid, old, "start")
+    assertEquals(AcpSubmitDisposition.Direct, original.disposition)
+    peer.prompts.receive()
+    val started = assertNotNull(acp.getSubmitReceipt(sid, "start"))
+    assertEquals(AcpSubmitStatus.Started, started.status)
+    // A client that lost the original response must not cancel the turn it just started.
+    assertEquals(started, acp.submitPrompt(sid, old, "start"))
+    assertNull(peer.cancels.tryReceive().getOrNull())
+    val handoff = acp.submitPrompt(sid, replacement, "replace")
+    assertEquals(AcpSubmitStatus.WaitingOld, handoff.status)
+    assertEquals(handoff, acp.getLatestHandoff(sid))
+    peer.cancels.receive()
+    assertEquals(handoff, acp.submitPrompt(sid, replacement, "replace"))
+    val conflict = acp.submitPrompt(sid, old, "second")
+    assertEquals(AcpSubmitReason.Conflict, conflict.reason)
+    assertEquals(0, acp.getSession(sid).pendingInputCount)
+    assertNull(withTimeoutOrNull(75L) { peer.prompts.receive() })
+    assertNull(peer.cancels.tryReceive().getOrNull())
+    peer.replies.send("cancelled")
+    peer.prompts.receive()
+    val next = assertNotNull(acp.getSubmitReceipt(sid, "replace"))
+    assertEquals(AcpSubmitStatus.Started, next.status)
+    assertNotNull(next.turnId)
+    assertTrue(started.turnId != next.turnId)
+    assertEquals(conflict, acp.submitPrompt(sid, old, "second"))
+    assertEquals(next, acp.getLatestHandoff(sid))
+    peer.replies.send("cancelled")
 }
 
 private fun FrameMessage.AcpBridgeOpen.scopedToken(url: String, sessionId: AcpSessionId): String {
@@ -618,19 +657,21 @@ private suspend fun verifyAcpRouteAuth(
         "P25" to """{"answers":{"answers":{"q":{"answers":["Yes"]}}}}""",
         "P27" to """{"fromInclusive":0,"toInclusive":0,"types":["user_message"]}""",
         "P28" to """{"fromInclusive":0,"toInclusive":0,"types":["user_message"],"direction":"Desc","limit":1}""",
+        "P29" to """{"parts":[{"type":"text","text":"test"}],"commandId":"command-1"}""",
     )
     for (route in P.all) {
         val sql = route == P.queryAcpSql || route == P.getAcpSqlSchema
         val expected = when (route.id) {
             "P05" -> BusinessErrorCode.INVALID_ENVIRONMENT_OR_DIRECTORY
             "P06", "P07", "P08", "P09", "P10", "P11", "P12", "P13", "P14", "P23",
-            "P24", "P25", "P26", "P27", "P28" -> missing
+            "P24", "P25", "P26", "P27", "P28", "P29", "P30", "P31" -> missing
             "P18", "P20" -> BusinessErrorCode.INVALID_REQUEST
             else -> null
         }
         val method = if (route.method == BusinessHttpMethod.GET) HttpMethod.Get else HttpMethod.Post
         val path = route.pathTemplate.replace("{acpSessionId}", "99999")
             .replace("{askId}", "0")
+            .replace("{commandId}", "command-1")
             .replace("{textKey}", "AAAAAAAAAAAAAAAAAAAAAA") + if (route == P.streamSession) "?afterSeq=-1" else ""
         for ((role, bearer) in listOf("operator" to operator, "cookie" to null, "cli" to agentCli, "environment" to environment)) {
             val error = when {
@@ -672,6 +713,7 @@ private suspend fun verifyAcpRouteAuth(
 private class AcpTestPeer {
     val connected = CompletableDeferred<FrameMessage.BackendWelcome>()
     val prompts = Channel<Unit>(1)
+    val cancels = Channel<Unit>(1)
     val replies = Channel<String>(1)
     val finishLiveText = Channel<Unit>(1)
     val defaultOpens = Channel<FrameMessage.AcpBridgeOpen>(8)
@@ -742,8 +784,13 @@ private class AcpTestPeer {
                         }
                         for (line in decoder.feed(Base64.getDecoder().decode(frame.dataBase64))) {
                             val request = Json.parseToJsonElement(line).jsonObject
+                            val method = request.getValue("method").jsonPrimitive.content
+                            if (method == "session/cancel") {
+                                cancels.send(Unit)
+                                continue
+                            }
                             val id = request["id"] ?: continue
-                            val result = when (request.getValue("method").jsonPrimitive.content) {
+                            val result = when (method) {
                                 "initialize" -> """{"protocolVersion":1}"""
                                 "session/new" -> {
                                     val cwd = request.getValue("params").jsonObject.getValue("cwd").jsonPrimitive.content
@@ -767,7 +814,8 @@ private class AcpTestPeer {
                                     // The same socket must keep serving the built-in agent's context scan.
                                     launch {
                                         prompts.send(Unit)
-                                        when (replies.receive()) {
+                                        val outcome = replies.receive()
+                                        when (outcome) {
                                             "completed" -> {
                                                 reply("""{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"test-session","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"réponse"}}}}""")
                                                 finishLiveText.receive()
@@ -778,7 +826,8 @@ private class AcpTestPeer {
                                                 return@launch
                                             }
                                         }
-                                        reply("""{"jsonrpc":"2.0","id":$id,"result":{"stopReason":"end_turn"}}""")
+                                        val stopReason = if (outcome == "cancelled") "cancelled" else "end_turn"
+                                        reply("""{"jsonrpc":"2.0","id":$id,"result":{"stopReason":"$stopReason"}}""")
                                     }
                                     continue
                                 }

@@ -84,6 +84,11 @@ public interface AcpHotStateBacking {
     ): Int
 
     public suspend fun enqueuePrompt(sessionId: AcpSessionId, prompt: QueuedAcpPrompt): Int
+
+    /** Append to the existing FIFO and leave proof of insertion even if the queue is later cleared. */
+    public suspend fun enqueueSubmitPrompt(sessionId: AcpSessionId, prompt: QueuedAcpPrompt, deadlineMs: Long): Boolean
+    /** Resolve a lost enqueue acknowledgement and revoke a potentially late enqueue. */
+    public suspend fun settleSubmitEnqueue(sessionId: AcpSessionId, messageId: String): Boolean
     /** Atomically records the schedule receipt and enqueues the input, at most once. */
     public suspend fun enqueueSchedulePrompt(sessionId: AcpSessionId, receipt: String, prompt: QueuedAcpPrompt): Boolean
     public suspend fun hasScheduleReceipt(sessionId: AcpSessionId, receipt: String): Boolean
@@ -133,6 +138,8 @@ public class RedisAcpHotStateBacking(
     private fun stateKey(sid: AcpSessionId): String = "$prefix:{${sid.value}}:state"
     private fun queueKey(sid: AcpSessionId): String = "$prefix:{${sid.value}}:queue"
     private fun scheduleReceiptsKey(sid: AcpSessionId): String = "$prefix:{${sid.value}}:schedule-receipts"
+    private fun submitEnqueueKey(sid: AcpSessionId, messageId: String): String =
+        "$prefix:{${sid.value}}:submit-enqueued:$messageId"
     private fun waitersKey(sid: AcpSessionId): String = "$prefix:{${sid.value}}:waiters"
     private fun envGenKey(envId: String, gen: Long): String = "$prefix:envgen:$envId:$gen"
     private fun pubChannel(sid: AcpSessionId): String = "$prefix:{${sid.value}}:pub"
@@ -295,6 +302,35 @@ public class RedisAcpHotStateBacking(
         getSnapshot(sessionId)?.let { publishSignal(sessionId, it.latestSeq, it.state, size) }
         return true
     }
+
+    override suspend fun enqueueSubmitPrompt(sessionId: AcpSessionId, prompt: QueuedAcpPrompt, deadlineMs: Long): Boolean {
+        val raw = AcpContractJson.encodeToString(QueuedAcpPrompt.serializer(), prompt)
+        return cmd().eval<Long>(
+            """
+            local proof = redis.call('GET', KEYS[1])
+            if proof then return tonumber(proof) end
+            local now = redis.call('TIME')
+            if tonumber(now[1]) * 1000 + tonumber(now[2]) / 1000 >= tonumber(ARGV[3]) then return 0 end
+            redis.call('RPUSH', KEYS[2], ARGV[1])
+            redis.call('PSETEX', KEYS[1], ARGV[2], '1')
+            return 1
+            """.trimIndent(),
+            ScriptOutputType.INTEGER,
+            arrayOf(submitEnqueueKey(sessionId, prompt.messageId), queueKey(sessionId)),
+            raw, SubmitRetentionMs.toString(), deadlineMs.toString(),
+        ).await() == 1L
+    }
+
+    override suspend fun settleSubmitEnqueue(sessionId: AcpSessionId, messageId: String): Boolean =
+        cmd().eval<Long>(
+            """
+            local proof = redis.call('GET', KEYS[1])
+            if proof then return tonumber(proof) end
+            redis.call('PSETEX', KEYS[1], ARGV[1], '0')
+            return 0
+            """.trimIndent(),
+            ScriptOutputType.INTEGER, arrayOf(submitEnqueueKey(sessionId, messageId)), SubmitRetentionMs.toString(),
+        ).await() == 1L
 
     override suspend fun hasScheduleReceipt(sessionId: AcpSessionId, receipt: String): Boolean =
         cmd().sismember(scheduleReceiptsKey(sessionId), receipt).await()
@@ -588,6 +624,26 @@ public class InMemoryAcpHotStateBacking : AcpHotStateBacking {
     }
 
     private val scheduleReceipts = mutableSetOf<Pair<AcpSessionId, String>>()
+    private data class SubmitEnqueueProof(val enqueued: Boolean, val expiresAtMs: Long)
+    private val submitEnqueueProofs = mutableMapOf<Pair<AcpSessionId, String>, SubmitEnqueueProof>()
+
+    override suspend fun enqueueSubmitPrompt(sessionId: AcpSessionId, prompt: QueuedAcpPrompt, deadlineMs: Long): Boolean =
+        mutex.withLock {
+            val now = System.currentTimeMillis()
+            submitEnqueueProofs.values.removeAll { it.expiresAtMs <= now }
+            val key = sessionId to prompt.messageId
+            submitEnqueueProofs[key]?.let { return@withLock it.enqueued }
+            if (now >= deadlineMs) return@withLock false
+            queues.getOrPut(sessionId) { ArrayDeque() }.addLast(prompt)
+            submitEnqueueProofs[key] = SubmitEnqueueProof(enqueued = true, expiresAtMs = now + SubmitRetentionMs)
+            true
+        }
+
+    override suspend fun settleSubmitEnqueue(sessionId: AcpSessionId, messageId: String): Boolean = mutex.withLock {
+        val now = System.currentTimeMillis()
+        submitEnqueueProofs.values.removeAll { it.expiresAtMs <= now }
+        submitEnqueueProofs.getOrPut(sessionId to messageId) { SubmitEnqueueProof(false, now + SubmitRetentionMs) }.enqueued
+    }
 
     override suspend fun enqueueSchedulePrompt(sessionId: AcpSessionId, receipt: String, prompt: QueuedAcpPrompt): Boolean {
         val (size, snap) = mutex.withLock {

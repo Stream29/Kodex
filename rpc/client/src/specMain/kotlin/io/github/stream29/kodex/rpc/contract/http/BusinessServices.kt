@@ -16,6 +16,7 @@ import io.github.stream29.kodex.acp.contract.AcpSessionId
 import io.github.stream29.kodex.acp.contract.AcpSessionStreamEvent
 import io.github.stream29.kodex.acp.contract.AcpSessionSummary
 import io.github.stream29.kodex.acp.contract.AcpSourceConfig
+import io.github.stream29.kodex.acp.contract.AcpSubmitReceipt
 import io.github.stream29.kodex.acp.contract.AcpSubmitResult
 import io.github.stream29.kodex.agentcontext.contract.ContextPathEvaluation
 import io.github.stream29.kodex.agentschedule.contract.ManagedScheduleEntry
@@ -339,7 +340,15 @@ public interface AcpBusiness {
         askId: Int,
     ): AcpAskUserAnswer = throw UnsupportedOperationException("ACP questions are not supported by this implementation.")
     public fun streamSession(sessionId: AcpSessionId, afterSeq: Int? = null): Flow<AcpSessionStreamEvent>
+    /** Legacy submit: a running session queues the prompt. */
     public suspend fun submitPrompt(sessionId: AcpSessionId, parts: List<AcpPromptPart>): AcpSubmitResult
+    public suspend fun submitPrompt(
+        sessionId: AcpSessionId,
+        parts: List<AcpPromptPart>,
+        commandId: String,
+    ): AcpSubmitReceipt = throw UnsupportedOperationException("ACP prompt commands are not supported by this implementation.")
+    public suspend fun getSubmitReceipt(sessionId: AcpSessionId, commandId: String): AcpSubmitReceipt? = null
+    public suspend fun getLatestHandoff(sessionId: AcpSessionId): AcpSubmitReceipt? = null
     public suspend fun stopSession(sessionId: AcpSessionId)
     /** Renews an ACP session's residency TTL and asynchronously prewarms attachment when online. */
     public suspend fun keepSessionAlive(sessionId: AcpSessionId) {}

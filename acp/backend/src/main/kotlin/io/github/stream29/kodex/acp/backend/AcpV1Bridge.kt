@@ -260,6 +260,16 @@ public class AcpV1Bridge(
     public suspend fun prompt(
         externalSessionId: String,
         parts: List<AcpPromptPart>,
+    ): AcpV1PromptResult = promptFenced(externalSessionId, parts) { send, _ -> send(); true }
+
+    /**
+     * The session owner controls just the transport write, not the lifetime of the RPC.
+     * Returning false proves that no write was attempted.
+     */
+    internal suspend fun promptFenced(
+        externalSessionId: String,
+        parts: List<AcpPromptPart>,
+        transmit: suspend (send: suspend () -> Unit, awaitingResponse: () -> Boolean) -> Boolean,
     ): AcpV1PromptResult {
         ensureInitialized()
         val params = buildJsonObject {
@@ -288,7 +298,7 @@ public class AcpV1Bridge(
             )
         }
         // Prompt turns can run for many minutes; no short RPC timeout on session/prompt.
-        val result = rpcCall("session/prompt", params, timeoutMs = null)
+        val result = rpcCall("session/prompt", params, timeoutMs = null, transmit = transmit)
         val stopReason = result["stopReason"]?.jsonPrimitive?.content ?: "end_turn"
         val usageObj = result["usage"] as? JsonObject
         val usage = usageObj?.let { u ->
@@ -322,6 +332,7 @@ public class AcpV1Bridge(
         method: String,
         params: JsonObject,
         timeoutMs: Long? = rpcTimeoutMs,
+        transmit: suspend (send: suspend () -> Unit, awaitingResponse: () -> Boolean) -> Boolean = { send, _ -> send(); true },
     ): JsonObject {
         val id = nextId.getAndIncrement()
         val deferred = CompletableDeferred<JsonObject>()
@@ -333,15 +344,17 @@ public class AcpV1Bridge(
             put("params", params)
         }
         try {
-            transport.sendLine(AcpContractJson.encodeToString(JsonObject.serializer(), req))
+            val line = AcpContractJson.encodeToString(JsonObject.serializer(), req)
+            if (!transmit({ transport.sendLine(line) }, { !deferred.isCompleted })) {
+                return buildJsonObject { put("stopReason", "cancelled") }
+            }
             return if (timeoutMs != null) {
                 withTimeout(timeoutMs) { deferred.await() }
             } else {
                 deferred.await()
             }
-        } catch (ex: Exception) {
+        } finally {
             pending.remove(id)
-            throw ex
         }
     }
 

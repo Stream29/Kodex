@@ -22,7 +22,10 @@ import io.github.stream29.kodex.acp.contract.AcpSessionStateValue
 import io.github.stream29.kodex.acp.contract.AcpSessionStreamEvent
 import io.github.stream29.kodex.acp.contract.AcpSessionSummary
 import io.github.stream29.kodex.acp.contract.AcpSourceConfig
+import io.github.stream29.kodex.acp.contract.AcpSubmitDisposition
+import io.github.stream29.kodex.acp.contract.AcpSubmitReceipt
 import io.github.stream29.kodex.acp.contract.AcpSubmitResult
+import io.github.stream29.kodex.acp.contract.AcpSubmitStatus
 import io.github.stream29.kodex.acp.contract.QueuedAcpPrompt
 import io.github.stream29.kodex.rpc.contract.http.AcpBusiness
 import io.github.stream29.kodex.rpc.models.AgentSqlQueryResult
@@ -116,6 +119,7 @@ internal class FakeAcpBusiness : AcpBusiness {
     val subscriptions = mutableListOf<Pair<AcpSessionId, Int?>>()
     val keepAlives = mutableListOf<AcpSessionId>()
     val submitted = mutableListOf<Submission>()
+    var handoff: AcpSubmitReceipt? = null
     val stopped = mutableListOf<AcpSessionId>()
     val configChanges = mutableListOf<Triple<AcpSessionId, String, String>>()
     val renames = mutableListOf<Pair<AcpSessionId, String>>()
@@ -262,6 +266,25 @@ internal class FakeAcpBusiness : AcpBusiness {
         val result = if (queued) current.state else testRunning
         return AcpSubmitResult(sessionId, "message", queued, result)
     }
+
+    override suspend fun submitPrompt(sessionId: AcpSessionId, parts: List<AcpPromptPart>, commandId: String): AcpSubmitReceipt {
+        val current = sessions.getValue(sessionId)
+        if (current.state is AcpSessionStateValue.Running && current.pendingAsk == null) {
+            submitFailure?.let { throw it }
+            submitGate?.await()
+            submitted += Submission(sessionId, parts, false)
+            return AcpSubmitReceipt(sessionId, commandId, AcpSubmitDisposition.StopAndSubmit, AcpSubmitStatus.WaitingOld)
+                .also { handoff = it }
+        }
+        val legacy = submitPrompt(sessionId, parts)
+        return if (legacy.queued) AcpSubmitReceipt(sessionId, commandId, AcpSubmitDisposition.Queued, AcpSubmitStatus.Queued)
+        else AcpSubmitReceipt(sessionId, commandId, AcpSubmitDisposition.Direct, AcpSubmitStatus.Started, "turn")
+    }
+
+    override suspend fun getLatestHandoff(sessionId: AcpSessionId) = handoff?.takeIf { it.sessionId == sessionId }
+
+    override suspend fun getSubmitReceipt(sessionId: AcpSessionId, commandId: String) =
+        getLatestHandoff(sessionId)?.takeIf { it.commandId == commandId }
 
     override suspend fun stopSession(sessionId: AcpSessionId) {
         stopped += sessionId

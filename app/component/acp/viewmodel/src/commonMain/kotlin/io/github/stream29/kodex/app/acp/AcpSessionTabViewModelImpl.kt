@@ -7,6 +7,7 @@ import io.github.stream29.kodex.acp.contract.AcpSessionStreamEvent
 import io.github.stream29.kodex.acp.contract.AcpSessionSummary
 import io.github.stream29.kodex.rpc.contract.http.AcpBusiness
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
@@ -44,16 +45,17 @@ private class AcpSessionTabViewModelImpl(
             updateSummary { if (it.pendingAsk?.askId == askId) it.copy(pendingAsk = null) else it }
         },
     )
-    private val composerModel = AcpComposerViewModelImpl(this.scope) { parts ->
-        val revision = lifecycleRevision
-        val receipt = business.submitPrompt(sessionId, parts)
-        currentCoroutineContext().ensureActive()
-        if (revision == lifecycleRevision) updateSummary { it.copy(state = receipt.state) }
-    }
+    private val refreshHandoff = Channel<Unit>(Channel.CONFLATED)
+    private val composerModel = AcpComposerViewModelImpl(
+        this.scope,
+        submitPrompt = { parts, commandId ->
+            business.submitPrompt(sessionId, parts, commandId).also { refreshHandoff.trySend(Unit) }
+        },
+        getReceipt = { commandId -> business.getSubmitReceipt(sessionId, commandId) },
+    )
     // SSE transports old event types. Only its sequence is used; typed commits supply all rows.
     private var cursor = -1
     private var stateSeq = -1
-    private var lifecycleRevision = 0L
     private val actions = mutableSetOf<Action>()
     override val state = model.asStateFlow()
     override val history: AcpHistoryViewModel = historyModel
@@ -64,6 +66,24 @@ private class AcpSessionTabViewModelImpl(
     init {
         this.scope.launch { observe() }
         this.scope.launch { keepAlive() }
+        this.scope.launch { observeHandoff() }
+    }
+
+    private suspend fun observeHandoff() {
+        for (ignored in refreshHandoff) {
+            do {
+                reportAcpFailure({}) {
+                    val composer = composerModel.state.value
+                    val before = composer.handoff
+                    val latest = if (before != null && composer.handoffPending) {
+                        business.getSubmitReceipt(sessionId, before.commandId)
+                    } else business.getLatestHandoff(sessionId)
+                    currentCoroutineContext().ensureActive()
+                    if (composerModel.state.value.handoff == before) composerModel.updateHandoff(latest)
+                }
+                if (composerModel.state.value.handoffPending) delay(ReconnectDelayMillis)
+            } while (composerModel.state.value.handoffPending)
+        }
     }
 
     private suspend fun keepAlive() {
@@ -84,6 +104,7 @@ private class AcpSessionTabViewModelImpl(
                         is AcpSessionStreamEvent.Snapshot -> {
                             val summary = event.summary
                             check(summary.sessionId == sessionId)
+                            if (model.value.streamStatus != AcpStreamStatus.Live) refreshHandoff.trySend(Unit)
                             applyStreamSummary(summary.latestSeq) { summary }
                             reconcileCursor(summary.latestSeq)
                         }
@@ -125,6 +146,7 @@ private class AcpSessionTabViewModelImpl(
         publishSummary(summary)
         updateLiveHistory(summary)
         publishCursor()
+        refreshHandoff.trySend(Unit)
         model.update { it.copy(streamStatus = AcpStreamStatus.Connecting, streamError = null) }
     }
 
@@ -137,7 +159,7 @@ private class AcpSessionTabViewModelImpl(
         stateSeq = latestSeq
         updateSummary { current ->
             val next = change(current)
-            if (next.state != current.state || next.online != current.online || latestSeq != current.latestSeq) lifecycleRevision++
+            if (next.state != current.state || next.online != current.online) refreshHandoff.trySend(Unit)
             next.copy(latestSeq = maxOf(current.latestSeq, latestSeq))
         }
         model.value.session?.let(::updateLiveHistory)
@@ -167,7 +189,8 @@ private class AcpSessionTabViewModelImpl(
             val session = model.value.session ?: return@runAction
             val running = session.state as? AcpSessionStateValue.Running
             if (session.online &&
-                (session.pendingInputCount > 0 || running != null && running.phase != AcpRunningPhase.Cancelling)
+                (session.pendingInputCount > 0 || composerModel.state.value.handoffPending ||
+                    running != null && running.phase != AcpRunningPhase.Cancelling)
             ) {
                 business.stopSession(sessionId)
             }

@@ -16,7 +16,10 @@ import io.github.stream29.kodex.acp.contract.AcpSessionStateValue
 import io.github.stream29.kodex.acp.contract.AcpSessionStreamEvent
 import io.github.stream29.kodex.acp.contract.AcpSessionSummary
 import io.github.stream29.kodex.acp.contract.AcpSourceConfig
+import io.github.stream29.kodex.acp.contract.AcpSubmitDisposition
+import io.github.stream29.kodex.acp.contract.AcpSubmitReceipt
 import io.github.stream29.kodex.acp.contract.AcpSubmitResult
+import io.github.stream29.kodex.acp.contract.AcpSubmitStatus
 import io.github.stream29.kodex.env.protocol.EnvironmentCapabilities
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentId
@@ -98,10 +101,13 @@ val cliAcpTest by testSuite {
         assertEquals(JsonPrimitive(7), spawned.jsonObject["session_id"])
         acp.run("spawn", "--cwd", "/work")
         acp.run("spawn", "--cwd", "/work", "--stdin", stdin = "first line\nsecond line\n")
-        val submitted = acp.run("submit", "--session", "7", "--stdin", stdin = "answer\n").jsonObject
-        assertEquals(JsonPrimitive("msg-1"), submitted["message_id"])
-        assertEquals(JsonPrimitive(true), submitted["queued"])
-        acp.run("submit", "--session", "7", "--message", "another prompt")
+        val submitted = acp.run("submit", "--session", "7", "--command-id", "retry-1", "--stdin", stdin = "answer\n").jsonObject
+        assertEquals(JsonPrimitive("retry-1"), submitted["command_id"])
+        assertEquals(JsonPrimitive("queued"), submitted["status"])
+        val status = acp.run("status", "--session", "7", "--command-id", "retry-1").jsonObject
+        assertEquals(JsonPrimitive("retry-1"), status["command_id"])
+        val generated = acp.run("submit", "--session", "7", "--message", "another prompt").jsonObject["command_id"]
+        assertTrue(generated is JsonPrimitive && generated.content.isNotBlank())
         assertEquals<List<List<Any?>>>(
             listOf(
                 listOf("spawn", "dev", AcpProvider.Agy, "/work", mapOf("model" to "test=v2", "mode" to "review"),
@@ -110,6 +116,7 @@ val cliAcpTest by testSuite {
                 listOf("spawn", null, AcpProvider.Agy, "/work", emptyMap<String, String>(),
                     listOf(AcpPromptPart.Text("first line\nsecond line\n"))),
                 listOf("submit", fixtureSessionId, listOf(AcpPromptPart.Text("answer\n"))),
+                listOf("receipt", fixtureSessionId, "retry-1"),
                 listOf("submit", fixtureSessionId, listOf(AcpPromptPart.Text("another prompt"))),
             ),
             acp.calls,
@@ -471,6 +478,14 @@ private class RecordingAcp : AcpBusiness {
 
     override suspend fun submitPrompt(sessionId: AcpSessionId, parts: List<AcpPromptPart>) =
         record(AcpSubmitResult(sessionId, "msg-1", true, summary.state), "submit", sessionId, parts)
+
+    override suspend fun submitPrompt(sessionId: AcpSessionId, parts: List<AcpPromptPart>, commandId: String) =
+        record(AcpSubmitReceipt(sessionId, commandId, AcpSubmitDisposition.Queued, AcpSubmitStatus.Queued),
+            "submit", sessionId, parts)
+
+    override suspend fun getSubmitReceipt(sessionId: AcpSessionId, commandId: String) =
+        record(AcpSubmitReceipt(sessionId, commandId, AcpSubmitDisposition.Queued, AcpSubmitStatus.Queued),
+            "receipt", sessionId, commandId)
 
     override suspend fun stopSession(sessionId: AcpSessionId) = record(Unit, "stop", sessionId)
 

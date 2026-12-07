@@ -59,6 +59,26 @@ what happened before retrying. `session delete --session ID` is permanent and
 does not ask for confirmation. Run `kodex session --help`, `kodex agent --help`
 and `kodex ask answer --help` for the full argument list.
 
+### ACP prompts
+
+```sh
+kodex acp submit --session 7 --command-id change-plan-1 --message 'Use the smaller test case.'
+kodex acp status --session 7 --command-id change-plan-1
+```
+
+Submitting to an eligible running ACP session requests cancellation and starts
+the new prompt only after the old turn finishes. The command returns a receipt,
+not a guarantee that the new prompt has started. `waiting_old` means the
+replacement was accepted; `queued` is the ordinary FIFO path (for example, when
+the session is still attaching or waiting for an answer). Use `kodex ask answer`
+for a structured answer and `kodex acp stop` to stop without sending a replacement.
+
+For scripts that may lose the first reply, choose a unique `--command-id`
+before submitting. Check its receipt with `status` before retrying. Reuse the
+ID only for the same input within the 24-hour receipt window. If delivery is
+unknown, check the session history rather than sending a new command.
+The original HTTP prompt route preserves FIFO behavior for older clients.
+
 ### Schedules
 
 ```sh

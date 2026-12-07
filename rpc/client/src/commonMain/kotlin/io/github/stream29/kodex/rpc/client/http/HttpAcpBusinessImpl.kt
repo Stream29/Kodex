@@ -130,6 +130,15 @@ private class HttpAcpBusiness(
     override suspend fun submitPrompt(sessionId: AcpSessionId, parts: List<AcpPromptPart>): AcpSubmitResult =
         http.unary(P.submitPrompt, Param.AcpSession(sessionId), Body.SubmitAcpPrompt(parts))
 
+    override suspend fun submitPrompt(sessionId: AcpSessionId, parts: List<AcpPromptPart>, commandId: String) =
+        http.unary(P.submitPromptCommand, Param.AcpSession(sessionId), Body.SubmitAcpCommand(parts, commandId))
+
+    override suspend fun getSubmitReceipt(sessionId: AcpSessionId, commandId: String) =
+        http.unary(P.getSubmitReceipt, Param.AcpSubmitCommand(sessionId, commandId), Unit)
+
+    override suspend fun getLatestHandoff(sessionId: AcpSessionId) =
+        http.unary(P.getLatestHandoff, Param.AcpSession(sessionId), Unit)
+
     override suspend fun stopSession(sessionId: AcpSessionId) {
         http.unary(P.stopSession, Param.AcpSession(sessionId), Unit)
     }

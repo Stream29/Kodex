@@ -3,15 +3,18 @@ package io.github.stream29.kodex.cli.app
 import io.github.stream29.kodex.acp.contract.AcpPromptPart
 import io.github.stream29.kodex.acp.contract.AcpProvider
 import io.github.stream29.kodex.acp.contract.AcpSessionId
+import io.github.stream29.kodex.acp.contract.AcpSubmitStatus
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.rpc.contract.http.FrontendBusiness
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusiness
 import io.github.stream29.kodex.rpc.models.AgentSqlResultJson
+import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonNamingStrategy
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+import kotlin.uuid.Uuid
 
 @OptIn(ExperimentalSerializationApi::class)
 private val AcpCliJson = Json(CliToolJson) {
@@ -60,11 +63,36 @@ internal suspend fun executeAcpCommand(
                 clientConfigId = command.clientConfigId,
             ),
         )
-        is AcpStatusCommand -> AcpCliJson.encodeToString(business.getSession(command.targetId()))
+        is AcpStatusCommand -> {
+            val sessionId = command.targetId()
+            val commandId = command.commandId
+            if (commandId == null) AcpCliJson.encodeToString(business.getSession(sessionId))
+            else {
+                val receipt = business.getSubmitReceipt(sessionId, commandId)
+                writeStdout(AcpCliJson.encodeToString(receipt))
+                return if (receipt == null) 1 else 0
+            }
+        }
         is AcpReadCommand -> AcpCliJson.encodeToString(
             business.readEvents(command.targetId(), command.afterSeq, command.beforeSeq, command.limit, command.view),
         )
-        is AcpSubmitCommand -> AcpCliJson.encodeToString(business.submitPrompt(command.targetId(), command.message.promptParts()))
+        is AcpSubmitCommand -> {
+            val sessionId = command.targetId()
+            val parts = command.message.promptParts()
+            val commandId = command.commandId ?: Uuid.random().toString()
+            val receipt = try {
+                business.submitPrompt(sessionId, parts, commandId)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                throw IllegalStateException(
+                    "No ACP submit receipt. Check `kodex acp status --session ${sessionId.value} --command-id $commandId` before resending.",
+                    failure,
+                )
+            }
+            writeStdout(AcpCliJson.encodeToString(receipt))
+            return if (receipt.status in setOf(AcpSubmitStatus.Rejected, AcpSubmitStatus.NotSent, AcpSubmitStatus.DeliveryUnknown)) 1 else 0
+        }
         is AcpStopCommand -> {
             val sessionId = command.targetId()
             business.stopSession(sessionId)

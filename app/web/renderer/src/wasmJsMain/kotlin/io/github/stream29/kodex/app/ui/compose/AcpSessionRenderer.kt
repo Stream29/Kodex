@@ -111,6 +111,8 @@ private fun AcpComposer(model: AcpComposerViewModel, online: Boolean, newLineKey
         )
         if (state.awaitingAnswer) UiText("Answer the questionnaire above to resume. New prompts will queue.", UiTextRole.Supporting)
         if (submitting) UiText("Sending…", UiTextRole.Supporting)
+        else if (state.submitStopsCurrentTurn) UiText("Submit to stop and continue", UiTextRole.Supporting)
+        state.handoffNotice?.let { UiText(it, UiTextRole.Supporting) }
         (state.submission as? AcpComposerSubmission.Failed)?.let { UiText(it.message, UiTextRole.Error) }
     }
 }
@@ -120,6 +122,7 @@ private fun AcpStatusBar(state: AcpSessionTabState, model: AcpSessionTabViewMode
     val status = rememberComposeAgentStatusRenderer()
     val session = state.session
     val running = session?.state as? AcpSessionStateValue.Running
+    val composer by model.composer.state.collectAsState()
     val canConfigure = session?.online == true && session.state != AcpSessionStateValue.Attaching && !state.configuring
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(2.dp)) {
         (state.actionError ?: state.streamError)?.let { UiText(it, UiTextRole.Error, maximumLines = 2) }
@@ -136,8 +139,9 @@ private fun AcpStatusBar(state: AcpSessionTabState, model: AcpSessionTabViewMode
                     else -> "Online"
                 })
                 status.Text(session?.usage?.let { "${it.used}/${it.size} tokens" } ?: "— tokens")
-                if (running != null) {
-                    status.Action("Stop", session.online && !state.stopping && running.phase != AcpRunningPhase.Cancelling, model::stopSession)
+                if (running != null || composer.handoffPending) {
+                    status.Action("Stop", session?.online == true && !state.stopping &&
+                        (composer.handoffPending || running?.phase != AcpRunningPhase.Cancelling), model::stopSession)
                 }
                 CompositionLocalProvider(LocalFlatStatusControls provides true) {
                     for (option in session?.configOptions.orEmpty()) {

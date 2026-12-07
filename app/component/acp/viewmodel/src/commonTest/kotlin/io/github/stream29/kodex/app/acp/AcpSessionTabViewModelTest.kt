@@ -20,6 +20,8 @@ import io.github.stream29.kodex.acp.contract.AcpPromptPart
 import io.github.stream29.kodex.acp.contract.AcpRunningPhase
 import io.github.stream29.kodex.acp.contract.AcpSessionStateValue
 import io.github.stream29.kodex.acp.contract.AcpSessionStreamEvent
+import io.github.stream29.kodex.acp.contract.AcpSubmitReason
+import io.github.stream29.kodex.acp.contract.AcpSubmitStatus
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -376,6 +378,42 @@ val acpSessionTabViewModelTest by testSuite {
                 assertEquals(AcpComposerSubmission.Failed("submit failed"), composer.state.value.submission)
                 assertEquals("New local edit", composer.state.value.text)
                 assertEquals(7, composer.state.value.cursorOffset)
+            }
+        }
+    }
+
+    test("a running submission has its own handoff state and restores only an untouched draft") {
+        runTest {
+            val business = FakeAcpBusiness()
+            business.sessions[testSessionId] = acpSession().copy(state = testRunning)
+            createAcpSessionTabViewModel(backgroundScope, business, testSessionId).use { vm ->
+                runCurrent()
+                val composer = vm.composer
+                val image = AcpPromptPart.Image("eA==", "image/png")
+                composer.update("Change approach")
+                composer.setImages(listOf(image))
+                assertTrue(composer.state.value.submitStopsCurrentTurn)
+                composer.submit(composer.state.value.revision)
+                runCurrent()
+                val receipt = assertNotNull(composer.state.value.handoff)
+                assertEquals(AcpSubmitStatus.WaitingOld, receipt.status)
+                assertEquals("Stopping current turn…", composer.state.value.handoffNotice)
+                assertTrue(composer.pendingInputs.value.isEmpty())
+                assertFalse(composer.state.value.canSubmit)
+                business.handoff = receipt.copy(status = AcpSubmitStatus.NotSent, reason = AcpSubmitReason.ExplicitStop)
+                advanceTimeBy(1_001)
+                runCurrent()
+                assertEquals("Change approach", composer.state.value.text)
+                assertEquals(listOf(image), composer.state.value.images)
+                composer.submit(composer.state.value.revision)
+                runCurrent()
+                val second = assertNotNull(composer.state.value.handoff)
+                composer.update("New draft")
+                business.handoff = second.copy(status = AcpSubmitStatus.NotSent, reason = AcpSubmitReason.AskPending)
+                advanceTimeBy(1_001)
+                runCurrent()
+                assertEquals("New draft", composer.state.value.text)
+                assertTrue(composer.state.value.images.isEmpty())
             }
         }
     }

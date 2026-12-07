@@ -50,8 +50,9 @@ public actual fun MosaicAcpSession(
         val notice = error ?: when {
             session == null -> "Loading session…"
             !online -> "Environment offline · read only"
+            composer.handoffPending -> composer.handoffNotice
             ask != null || composer.awaitingAnswer -> "Awaiting answer · new prompts are queued"
-            else -> null
+            else -> composer.handoffNotice
         }
         val choices = session?.configOptions.orEmpty().filter { it.type == "select" && it.options.isNotEmpty() }.map { option ->
             key(option.id) { option to rememberTuiDropdownState() }
@@ -146,12 +147,15 @@ private fun AcpStatusBar(
         Modifier.fillMaxWidth().height(1).horizontalScroll(rememberScrollState()),
         horizontalArrangement = Arrangement.spacedBy(1),
     ) {
-        TuiButton("Submit", enabled = composer.canSubmit, onClick = onSubmit)
+        TuiButton(
+            if (composer.submitStopsCurrentTurn) "Submit to stop and continue" else "Submit",
+            enabled = composer.canSubmit, onClick = onSubmit,
+        )
         Text(session?.usage?.let { "${it.used}/${it.size} tokens" } ?: "— tokens")
-        if (running != null || hasQueued) {
+        if (running != null || hasQueued || composer.handoffPending) {
             TuiButton(
                 "Stop", enabled = session?.online == true && !state.stopping &&
-                    (running?.phase != AcpRunningPhase.Cancelling || hasQueued),
+                    (running?.phase != AcpRunningPhase.Cancelling || hasQueued || composer.handoffPending),
                 onClick = onStop,
             )
         }

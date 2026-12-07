@@ -67,7 +67,7 @@ public enum class BusinessBudget(
 }
 
 public enum class BusinessFamily { Global, Agent, Acp }
-public enum class BusinessToken { AgentId, AskId, AcpSessionId, Int, Long, UInt, ULong, Boolean, Opaque128 }
+public enum class BusinessToken { AgentId, AskId, AcpSessionId, AcpSubmitCommandId, Int, Long, UInt, ULong, Boolean, Opaque128 }
 
 public data class BusinessUrlField(public val name: String, public val token: BusinessToken)
 

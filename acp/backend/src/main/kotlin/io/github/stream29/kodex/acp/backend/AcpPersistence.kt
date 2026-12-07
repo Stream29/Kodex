@@ -60,6 +60,7 @@ public data class AcpCatalogRow(public val session: StoredAcpSession, public val
 
 /** Layer 1 persistent store for ACP profiles, defaults, sessions, and commits. */
 public interface AcpStore : AcpConfigStore {
+    public val submitLedger: AcpSubmitLedger
     public suspend fun listClientConfigs(): List<AcpClientConfig>
     public suspend fun getClientConfig(id: String): AcpClientConfig?
     public suspend fun upsertClientConfig(
@@ -232,7 +233,9 @@ private suspend fun AcpStore.deriveInterruptedFromCommits(sessionId: AcpSessionI
         val page = queryCommits(sessionId, 0, until, TailBoundaryTypes, AcpCommitDirection.Desc, 32).records
         if (page.isEmpty()) return false
         val boundary = page.lastOrNull { it.isTerminalBoundary() }
-        if (boundary != null) return boundary.type == AcpCommitType.UserMessage
+        // A command-owned prompt has its own settlement. Do not issue a continuation for it on a new bridge.
+        if (boundary != null) return boundary.type == AcpCommitType.UserMessage &&
+            boundary.parsePayload()?.containsKey(SubmitCommandField) != true
         until = page.first().commitIndex - 1
     }
     return false
@@ -296,7 +299,7 @@ public object PostgresAcpSchema {
         "ALTER TABLE acp_session_commits ADD COLUMN IF NOT EXISTS schedule_receipt TEXT",
         "CREATE UNIQUE INDEX IF NOT EXISTS idx_acp_commits_schedule_receipt ON acp_session_commits(acp_session_id, schedule_receipt) WHERE schedule_receipt IS NOT NULL",
         "CREATE INDEX IF NOT EXISTS idx_acp_session_commits_session_type_index ON acp_session_commits(acp_session_id, type, commit_index DESC)",
-    )
+    ) + AcpSubmitSchema
 
     public fun ensureSchema(connection: Connection) {
         connection.createStatement().use { stmt ->
@@ -311,6 +314,7 @@ public object PostgresAcpSchema {
 public class PostgresAcpStore(
     private val dataSource: DataSource,
 ) : AcpStore {
+    override val submitLedger: AcpSubmitLedger = PostgresAcpSubmitLedger(dataSource)
     private val configListSerializer = ListSerializer(AcpConfigOption.serializer())
     private val stringListSerializer = ListSerializer(String.serializer())
     private val stringMapSerializer = MapSerializer(String.serializer(), String.serializer())
@@ -894,6 +898,8 @@ public class PostgresAcpStore(
 /** In-memory test double for [AcpStore] preserving identical PG-first and tail-derivation semantics. */
 public class InMemoryAcpStore : AcpStore {
     private val mutex = Mutex()
+    private val memorySubmitLedger = InMemoryAcpSubmitLedger(mutex)
+    override val submitLedger: AcpSubmitLedger get() = memorySubmitLedger
     private var nextId = 1
     private val configs = linkedMapOf<AcpProvider, AcpSourceConfig>()
     private val clientConfigs = linkedMapOf<String, AcpClientConfig>()
@@ -1053,6 +1059,7 @@ public class InMemoryAcpStore : AcpStore {
     override suspend fun deleteSession(sessionId: AcpSessionId): Boolean = mutex.withLock {
         commits.remove(sessionId)
         scheduleFailures.remove(sessionId)
+        memorySubmitLedger.deleteLocked(sessionId)
         sessions.remove(sessionId) != null
     }
 

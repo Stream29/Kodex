@@ -7,6 +7,7 @@ import io.github.stream29.kodex.acp.backend.AcpSessionService
 import io.github.stream29.kodex.acp.backend.AcpSqlQueryService
 import io.github.stream29.kodex.acp.contract.AcpSessionId
 import io.github.stream29.kodex.acp.contract.AcpSessionStateValue
+import io.github.stream29.kodex.acp.contract.isAcpSubmitCommandId
 import io.github.stream29.kodex.backend.http.BusinessErrorCode.*
 import io.github.stream29.kodex.rpc.contract.http.AcpBusinessRoutes as P
 import kotlinx.coroutines.CancellationException
@@ -90,6 +91,16 @@ internal fun CloudBusinessRoutes.registerAcpDomains(
     unary(P.submitPrompt) { p, input ->
         if (input.parts.isEmpty()) rejectBusiness(INVALID_REQUEST)
         acpCommand { sessions.submitPrompt(p.acpSessionId, input.parts) }
+    }
+    unary(P.submitPromptCommand) { p, input ->
+        if (input.parts.isEmpty() || !isAcpSubmitCommandId(input.commandId)) rejectBusiness(INVALID_REQUEST)
+        acpCommand { sessions.submitPrompt(p.acpSessionId, input.parts, input.commandId) }
+    }
+    unary(P.getSubmitReceipt) { p, _ ->
+        acpCommand { sessions.getSubmitReceipt(p.acpSessionId, p.commandId) }
+    }
+    unary(P.getLatestHandoff) { p, _ ->
+        acpCommand { sessions.getLatestHandoff(p.acpSessionId) }
     }
     unary(P.stopSession) { p, _ -> acpCommand { sessions.stopSession(p.acpSessionId) } }
     unary(P.keepSessionAlive) { p, _ -> acpCommand { sessions.keepSessionAlive(p.acpSessionId) } }
