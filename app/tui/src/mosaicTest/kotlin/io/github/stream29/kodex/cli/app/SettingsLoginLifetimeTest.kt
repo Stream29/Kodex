@@ -234,17 +234,19 @@ val settingsLoginLifetimeTest by testSuite(compartment = { TestCompartment.RealT
                     app.viewModel.popup.first { it is ApplicationPopupState.WorkingDirectory },
                 )
                 assertTrue(picker.viewModel.isActive)
+                awaitRootText("Select directory")
                 app.viewModel.dismissPopup(picker)
                 assertTrue(app.viewModel.selectTab(session))
-                clickText(awaitRootText("persisted settings target"), "[Settings]")
+                clickText(awaitRootText("persisted settings target", absent = "Select directory"), "[Settings]")
                 val settings = assertIs<ApplicationPopupState.Settings>(
                     app.viewModel.popup.first { it is ApplicationPopupState.Settings },
                 )
                 assertSame(session, settings.target)
                 assertEquals(SettingsPage.CurrentSession, settings.viewModel.selectedPage.value)
+                awaitRootText("Current session")
                 app.viewModel.dismissPopup(settings)
-                clickText(awaitRootText("[Sessions]"), "[Sessions]")
-                clickText(awaitRootText("[+][…]"), "[+]")
+                clickText(awaitRootText("[Sessions]", absent = "Current session"), "[Sessions]")
+                clickText(awaitRootText("[+][…]"), "[+]", onLineWith = "[+][…]")
                 awaitRootText("retained input")
                 assertSame(singleton, app.viewModel.newSession)
                 assertEquals(3, singleton.composer.state.value.cursorOffset)
@@ -293,7 +295,7 @@ val settingsLoginLifetimeTest by testSuite(compartment = { TestCompartment.RealT
                 assertEquals("", singleton.composer.state.value.text)
                 assertEquals(0, singleton.composer.state.value.cursorOffset)
                 clickText(awaitRootText("[Sessions]"), "[Sessions]")
-                clickText(awaitRootText("[+][…]"), "[+]")
+                clickText(awaitRootText("[+][…]"), "[+]", onLineWith = "[+][…]")
                 awaitRootText("[Settings]")
                 assertEquals(ApplicationTabSelection.NewSession, root.navigation.value.selection)
                 assertSame(singleton, root.newSession)
@@ -685,9 +687,9 @@ private class RootMcpPorts : McpSettingsDependencies {
     override fun dismissFailure() { operationFailure.value = false }
 }
 
-internal suspend fun TestMosaic<String>.clickText(snapshot: String, label: String) {
+internal suspend fun TestMosaic<String>.clickText(snapshot: String, label: String, onLineWith: String = label) {
     val lines = snapshot.lines()
-    val row = lines.indexOfFirst { label in it }
+    val row = lines.indexOfFirst { label in it && onLineWith in it }
     assertTrue(row >= 0, snapshot)
     val column = lines[row].indexOf(label) + 1
     sendMouseEvent(MouseEvent(column, row, MouseEvent.Type.Press, MouseEvent.Button.Left))
@@ -705,16 +707,17 @@ private suspend fun TestMosaic<String>.awaitRootCondition(condition: () -> Boole
     while (!condition()) withTimeoutOrNull(50) { awaitSnapshot() }
 }
 
-internal suspend fun TestMosaic<String>.awaitRootText(expected: String): String {
+internal suspend fun TestMosaic<String>.awaitRootText(expected: String, absent: String? = null): String {
     var snapshot = ""
     repeat(8) {
         snapshot = try { awaitSnapshot() } catch (_: TimeoutCancellationException) {
             draw().render(AnsiLevel.NONE, supportsKittyUnderlines = false)
         }
         assertFalse("ephemeral-authorization" in snapshot, snapshot)
-        if (expected in snapshot) return snapshot
+        if (expected in snapshot && (absent == null || absent !in snapshot)) return snapshot
     }
     assertTrue(expected in snapshot, "Expected '$expected':\n$snapshot")
+    assertTrue(absent == null || absent !in snapshot, "Expected no '$absent':\n$snapshot")
     return snapshot
 }
 
