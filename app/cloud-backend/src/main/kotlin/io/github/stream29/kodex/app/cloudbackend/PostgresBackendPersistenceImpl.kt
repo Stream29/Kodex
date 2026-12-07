@@ -20,10 +20,10 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.contract.StorageFrontier
-import io.github.stream29.kodex.agentstorage.postgres.AgentsTable
+import io.github.stream29.kodex.agentstorage.postgres.AcpClientConfigsTable
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.agentstorage.postgres.SchedulesTable
-import io.github.stream29.kodex.agentstorage.postgres.SessionCatalogViewTable
+import io.github.stream29.kodex.agentstorage.postgres.SessionsTable
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.rpc.models.DirectoryListResult
@@ -58,21 +58,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.jetbrains.exposed.v1.core.JoinType
 import org.jetbrains.exposed.v1.core.SortOrder
-import org.jetbrains.exposed.v1.core.Table
 import org.jetbrains.exposed.v1.jdbc.selectAll
-
-/** Read-only projection; the ACP store owns this table and its migrations. */
-private object AcpScheduleSessions : Table("acp_sessions") {
-    val id = integer("acp_session_id")
-    val title = text("title")
-    val cwd = text("cwd")
-    val clientConfigId = text("client_config_id")
-}
-
-private object AcpScheduleClients : Table("acp_client_configs") {
-    val id = text("config_id")
-    val environmentId = text("environment_id")
-}
 
 /** Creates a PostgreSQL-backed [BackendPersistence] borrowing caller-owned [database]. */
 public suspend fun createPostgresBackendPersistence(
@@ -109,8 +95,8 @@ public suspend fun createPostgresBackendPersistence(
             database = database,
             dependencies = effectiveDependencies,
             dispatcher = dispatcher,
-            onDeleteInTransaction = { tx, rootAgentId ->
-                schedules.deleteForSessionInTransaction(tx, rootAgentId)
+            onDeleteInTransaction = { _, _ ->
+                { schedules.refreshNextTriggerAt() }
             },
         )
     } catch (failure: Throwable) {
@@ -257,41 +243,26 @@ internal class PostgresBackendPersistence(
     override suspend fun listManagedSchedules(): List<ManagedScheduleEntry> {
         ensureAdmission()
         return database.suspendTransaction(dispatcher) {
-            val builtInJoin = SchedulesTable
-                .join(AgentsTable, JoinType.LEFT, SchedulesTable.agentId, AgentsTable.agentId)
-                .join(SessionCatalogViewTable, JoinType.LEFT, AgentsTable.rootAgentId, SessionCatalogViewTable.rootAgentId)
-            // Persistence is also used without the cloud ACP service, which owns schema initialization.
-            val acpTablePresent = exec("SELECT to_regclass('acp_sessions') IS NOT NULL") { rows ->
-                rows.next() && rows.getBoolean(1)
-            } == true
-            val catalog = if (acpTablePresent) {
-                builtInJoin.join(AcpScheduleSessions, JoinType.LEFT, SchedulesTable.acpSessionId, AcpScheduleSessions.id)
-                    .join(AcpScheduleClients, JoinType.LEFT, AcpScheduleSessions.clientConfigId, AcpScheduleClients.id)
-            } else {
-                builtInJoin
-            }
-            catalog
+            SchedulesTable
+                .join(SessionsTable, JoinType.INNER, SchedulesTable.sessionId, SessionsTable.sessionId)
+                .join(AcpClientConfigsTable, JoinType.LEFT, SessionsTable.clientConfigId, AcpClientConfigsTable.configId)
                 .selectAll()
                 .orderBy(SchedulesTable.triggerAt to SortOrder.ASC_NULLS_LAST, SchedulesTable.scheduleId to SortOrder.ASC)
                 .map { row ->
                     val record = decodeScheduleRow(row)
                     when (val target = record.target) {
-                        is ScheduleTarget.BuiltInAgent -> {
-                            val rootId = row.getOrNull(AgentsTable.rootAgentId)?.let(::AgentId) ?: target.agentId
-                            ManagedScheduleEntry(
-                                record = record,
-                                rootAgentId = rootId,
-                                sessionName = row.getOrNull(SessionCatalogViewTable.name),
-                                cwd = row.getOrNull(SessionCatalogViewTable.cwd),
-                                environmentId = row.getOrNull(SessionCatalogViewTable.environmentId).orEmpty(),
-                                isSubagent = rootId != target.agentId,
-                            )
-                        }
+                        is ScheduleTarget.BuiltInAgent -> ManagedScheduleEntry(
+                            record = record,
+                            rootAgentId = target.agentId,
+                            sessionName = row[SessionsTable.name],
+                            cwd = row[SessionsTable.cwd],
+                            environmentId = checkNotNull(row[SessionsTable.environmentId]),
+                        )
                         is ScheduleTarget.AcpSession -> ManagedScheduleEntry(
                             record = record,
-                            sessionName = row.getOrNull(AcpScheduleSessions.title),
-                            cwd = row.getOrNull(AcpScheduleSessions.cwd),
-                            environmentId = row.getOrNull(AcpScheduleClients.environmentId).orEmpty(),
+                            sessionName = row[SessionsTable.name].orEmpty(),
+                            cwd = row[SessionsTable.cwd],
+                            environmentId = checkNotNull(row.getOrNull(AcpClientConfigsTable.environmentId)),
                         )
                     }
                 }

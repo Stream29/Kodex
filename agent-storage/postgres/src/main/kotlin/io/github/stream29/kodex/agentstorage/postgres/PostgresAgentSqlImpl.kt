@@ -558,7 +558,7 @@ private val DefaultPostgresAgentSqlSchema = PostgresAgentSqlSchemaResult(
         ),
         PostgresAgentSqlRelation(
             name = "session_catalog_view",
-            derived = false,
+            derived = true,
             columns = listOf(
                 pgColumn("root_agent_id", "INTEGER"),
                 pgColumn("environment_id", "TEXT"),
@@ -568,10 +568,7 @@ private val DefaultPostgresAgentSqlSchema = PostgresAgentSqlSchemaResult(
                 pgColumn("updated_at", "TIMESTAMPTZ", nullable = true),
             ),
             primaryKey = listOf("root_agent_id"),
-            indices = listOf(
-                "idx_session_catalog_view_cwd_updated(cwd, updated_at DESC NULLS LAST, root_agent_id DESC)",
-                "idx_session_catalog_view_env_cwd_updated(environment_id, cwd, updated_at DESC NULLS LAST, root_agent_id DESC)",
-            ),
+            indices = emptyList(),
         ),
     ),
     functions = listOf(
@@ -592,10 +589,9 @@ private val DefaultPostgresAgentSqlSchema = PostgresAgentSqlSchemaResult(
     ),
     examples = listOf(
         PostgresAgentSqlExample(
-            title = "Recently updated archived sessions (root agents.completed = TRUE)",
-            sql = "SELECT a.agent_id AS root_agent_id, c.environment_id, c.name, c.cwd, c.updated_at " +
-                "FROM session_catalog_view AS c JOIN agents AS a ON a.agent_id = c.root_agent_id " +
-                "WHERE a.completed = TRUE ORDER BY c.updated_at DESC NULLS LAST, a.agent_id DESC LIMIT 30",
+            title = "Recently updated built-in sessions",
+            sql = "SELECT root_agent_id, environment_id, name, cwd, updated_at FROM session_catalog_view " +
+                "ORDER BY updated_at DESC NULLS LAST, root_agent_id DESC LIMIT 30",
         ),
         PostgresAgentSqlExample(
             title = "Latest settings name for Agent 12",

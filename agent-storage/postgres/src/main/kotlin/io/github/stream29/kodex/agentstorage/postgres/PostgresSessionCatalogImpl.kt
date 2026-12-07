@@ -23,14 +23,14 @@ public data class SessionCatalogGroup(
 
 /** Captures one root's `(environmentId, cwd)` group within the Exposed transaction that will change the catalog or archive flag. */
 public fun JdbcTransaction.sessionCatalogGroup(rootAgentId: AgentId): SessionCatalogGroup? =
-    SessionCatalogViewTable
-        .select(SessionCatalogViewTable.cwd, SessionCatalogViewTable.environmentId)
-        .where { SessionCatalogViewTable.rootAgentId eq rootAgentId.value }
+    SessionsTable
+        .select(SessionsTable.cwd, SessionsTable.environmentId)
+        .where { SessionsTable.rootAgentId eq rootAgentId.value }
         .singleOrNull()
         ?.let { row ->
             SessionCatalogGroup(
-                cwd = row[SessionCatalogViewTable.cwd],
-                environmentId = row[SessionCatalogViewTable.environmentId],
+                cwd = row[SessionsTable.cwd],
+                environmentId = checkNotNull(row[SessionsTable.environmentId]),
             )
         }
 
@@ -41,24 +41,24 @@ internal fun JdbcTransaction.appendSessionCatalog(
     settings: KodexAgentSettings?,
     environmentId: String? = null,
 ) {
-    val updated = SessionCatalogViewTable.update({ SessionCatalogViewTable.rootAgentId eq rootAgentId }) {
-        if (environmentId != null) it[SessionCatalogViewTable.environmentId] = environmentId
-        if (commitIndex == 0) it[SessionCatalogViewTable.createdAt] = timestamp
-        it[SessionCatalogViewTable.updatedAt] = timestamp
+    val updated = SessionsTable.update({ SessionsTable.rootAgentId eq rootAgentId }) {
+        if (environmentId != null) it[SessionsTable.environmentId] = environmentId
+        if (commitIndex == 0) it[SessionsTable.createdAt] = timestamp
+        it[SessionsTable.updatedAt] = timestamp
         if (settings != null) {
-            it[SessionCatalogViewTable.name] = settings.name
-            it[SessionCatalogViewTable.cwd] = settings.cwd
+            it[SessionsTable.name] = settings.name
+            it[SessionsTable.cwd] = settings.cwd
         }
     }
     check(updated == 1) { "Missing environment binding for root agent $rootAgentId." }
 }
 
-/** Rebuilds one existing root's `session_catalog_view` projection inside an active Exposed transaction. */
+/** Rebuilds one existing root's session metadata inside an active Exposed transaction. */
 public fun JdbcTransaction.recomputeSessionCatalog(rootAgentId: AgentId) {
     val id = rootAgentId.value
-    val exists = !SessionCatalogViewTable
-        .select(SessionCatalogViewTable.rootAgentId)
-        .where { SessionCatalogViewTable.rootAgentId eq id }
+    val exists = !SessionsTable
+        .select(SessionsTable.rootAgentId)
+        .where { SessionsTable.rootAgentId eq id }
         .limit(1)
         .empty()
     if (!exists) return
@@ -102,10 +102,10 @@ public fun JdbcTransaction.recomputeSessionCatalog(rootAgentId: AgentId) {
         .singleOrNull()
         ?.get(AgentCommitsTable.createdAt)
 
-    SessionCatalogViewTable.update({ SessionCatalogViewTable.rootAgentId eq id }) {
-        it[SessionCatalogViewTable.name] = name
-        it[SessionCatalogViewTable.cwd] = cwd
-        it[SessionCatalogViewTable.createdAt] = createdAt
-        it[SessionCatalogViewTable.updatedAt] = updatedAt
+    SessionsTable.update({ SessionsTable.rootAgentId eq id }) {
+        it[SessionsTable.name] = name
+        it[SessionsTable.cwd] = cwd
+        it[SessionsTable.createdAt] = createdAt
+        it[SessionsTable.updatedAt] = updatedAt
     }
 }

@@ -4,7 +4,7 @@ import io.github.stream29.kodex.agentsession.contract.StoredAgent
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.postgres.AgentCommitsTable
 import io.github.stream29.kodex.agentstorage.postgres.AgentsTable
-import io.github.stream29.kodex.agentstorage.postgres.SessionCatalogViewTable
+import io.github.stream29.kodex.agentstorage.postgres.SessionsTable
 import org.jetbrains.exposed.v1.core.CustomFunction
 import org.jetbrains.exposed.v1.core.LongColumnType
 import org.jetbrains.exposed.v1.core.ResultRow
@@ -15,7 +15,6 @@ import org.jetbrains.exposed.v1.core.and
 import org.jetbrains.exposed.v1.core.eq
 import org.jetbrains.exposed.v1.core.intLiteral
 import org.jetbrains.exposed.v1.core.isNotNull
-import org.jetbrains.exposed.v1.core.isNull
 import org.jetbrains.exposed.v1.core.neq
 import org.jetbrains.exposed.v1.core.notExists
 import org.jetbrains.exposed.v1.core.stringLiteral
@@ -85,20 +84,19 @@ internal object PostgresAgentRecords {
             it[rootAgentId] = nextId
             it[parentAgentId] = null
         }
-        SessionCatalogViewTable.insert {
+        SessionsTable.insert {
             it[rootAgentId] = nextId
-            it[SessionCatalogViewTable.environmentId] = environmentId
+            it[kind] = BuiltInKind
+            it[SessionsTable.environmentId] = environmentId
         }
         return AgentId(nextId)
     }
 
     fun JdbcTransaction.archiveRoot(rootAgentId: AgentId, archived: Boolean): Boolean =
-        AgentsTable.update({
-            (AgentsTable.agentId eq rootAgentId.value) and
-                AgentsTable.parentAgentId.isNull() and
-                (AgentsTable.completed neq archived)
+        SessionsTable.update({
+            (SessionsTable.rootAgentId eq rootAgentId.value) and (SessionsTable.archived neq archived)
         }) {
-            it[completed] = archived
+            it[SessionsTable.archived] = archived
         } != 0
 
     fun JdbcTransaction.createChild(parentAgentId: AgentId): StoredAgent {

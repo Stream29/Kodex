@@ -56,8 +56,8 @@ public interface AcpSubmitLedger {
 
 internal val AcpSubmitSchema = listOf(
     """
-    CREATE TABLE IF NOT EXISTS acp_submit_commands (
-        acp_session_id INTEGER NOT NULL REFERENCES acp_sessions(acp_session_id) ON DELETE CASCADE,
+    CREATE TABLE acp_submit_commands (
+        acp_session_id INTEGER NOT NULL REFERENCES sessions(acp_session_id) ON DELETE CASCADE,
         command_id TEXT NOT NULL,
         operation_id TEXT NOT NULL,
         admission_order BIGINT GENERATED ALWAYS AS IDENTITY,
@@ -70,10 +70,10 @@ internal val AcpSubmitSchema = listOf(
         PRIMARY KEY (acp_session_id, command_id)
     )
     """.trimIndent(),
-    "CREATE UNIQUE INDEX IF NOT EXISTS idx_acp_submit_handoff ON acp_submit_commands(acp_session_id) WHERE handoff",
-    "CREATE INDEX IF NOT EXISTS idx_acp_submit_latest_handoff ON acp_submit_commands(acp_session_id, admission_order DESC) WHERE stop_and_submit",
-    "CREATE INDEX IF NOT EXISTS idx_acp_submit_pending ON acp_submit_commands(acp_session_id) WHERE pending",
-    "CREATE INDEX IF NOT EXISTS idx_acp_submit_expiry ON acp_submit_commands(expires_at_ms) WHERE expires_at_ms IS NOT NULL",
+    "CREATE UNIQUE INDEX idx_acp_submit_handoff ON acp_submit_commands(acp_session_id) WHERE handoff",
+    "CREATE INDEX idx_acp_submit_latest_handoff ON acp_submit_commands(acp_session_id, admission_order DESC) WHERE stop_and_submit",
+    "CREATE INDEX idx_acp_submit_pending ON acp_submit_commands(acp_session_id) WHERE pending",
+    "CREATE INDEX idx_acp_submit_expiry ON acp_submit_commands(expires_at_ms) WHERE expires_at_ms IS NOT NULL",
 )
 
 internal class PostgresAcpSubmitLedger(private val dataSource: DataSource) : AcpSubmitLedger {

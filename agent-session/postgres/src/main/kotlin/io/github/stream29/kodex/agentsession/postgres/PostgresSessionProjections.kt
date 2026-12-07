@@ -11,7 +11,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.postgres.AgentsTable
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.agentstorage.postgres.SessionCatalogGroup
-import io.github.stream29.kodex.agentstorage.postgres.SessionCatalogViewTable
+import io.github.stream29.kodex.agentstorage.postgres.SessionsTable
 import io.github.stream29.kodex.agentstorage.postgres.StoredAgentAwaitDeadline
 import io.github.stream29.kodex.agentstorage.postgres.queryAgentAwaitDeadline
 import io.github.stream29.kodex.agentstorage.postgres.queryAllAgentAwaitDeadlines
@@ -39,7 +39,6 @@ import org.jetbrains.exposed.v1.core.and
 import org.jetbrains.exposed.v1.core.eq
 import org.jetbrains.exposed.v1.core.inList
 import org.jetbrains.exposed.v1.core.innerJoin
-import org.jetbrains.exposed.v1.core.isNull
 import org.jetbrains.exposed.v1.jdbc.JdbcTransaction
 import org.jetbrains.exposed.v1.jdbc.select
 
@@ -118,8 +117,8 @@ internal class PostgresSessionProjections(
         activeTurnIds: Set<AgentId> = lastKnownActiveTurnIds,
     ) {
         if (changes.isEmpty()) return
-        val hasRunning = activeTurnIds.isNotEmpty() || openSessions.value.values.any {
-            it.coroutineContext[Job]?.isActive == true && it.runtime.runningTurn.value != null
+        val hasRunning = activeTurnIds.isNotEmpty() || openSessions.value.any { (id, session) ->
+            id == session.rootAgentId && session.coroutineContext[Job]?.isActive == true && session.runtime.runningTurn.value != null
         }
         val running = if (hasRunning) {
             database.transaction { runningGroups(activeTurnIds) }
@@ -172,14 +171,13 @@ internal class PostgresSessionProjections(
         val activeTurnIds = queryActiveTurnIds()
         return database.suspendTransaction(dispatcher) {
             requireOpen()
-            AgentsTable
-                .innerJoin(SessionCatalogViewTable, { agentId }, { rootAgentId })
+            SessionsTable
                 .select(RootCatalogColumns)
                 .where {
-                    AgentsTable.parentAgentId.isNull() and
-                        if (includeArchived) Op.TRUE else (AgentsTable.completed eq false)
+                    (SessionsTable.kind eq SessionsTable.BuiltInKind) and
+                        if (includeArchived) Op.TRUE else (SessionsTable.archived eq false)
                 }
-                .orderBy(AgentsTable.agentId to SortOrder.ASC)
+                .orderBy(SessionsTable.rootAgentId to SortOrder.ASC)
                 .map { row -> toEntry(decodeCatalogEntryRow(row), activeSessions, activeTurnIds) }
         }
     }
@@ -192,10 +190,9 @@ internal class PostgresSessionProjections(
         return database.suspendTransaction(dispatcher) {
             requireOpen()
             requireRoot(rootAgentId)
-            val row = AgentsTable
-                .innerJoin(SessionCatalogViewTable, { AgentsTable.agentId }, { SessionCatalogViewTable.rootAgentId })
+            val row = SessionsTable
                 .select(RootCatalogColumns)
-                .where { AgentsTable.parentAgentId.isNull() and (AgentsTable.agentId eq rootAgentId.value) }
+                .where { SessionsTable.rootAgentId eq rootAgentId.value }
                 .single()
             toEntry(decodeCatalogEntryRow(row), activeSessions, activeTurnIds)
         }
@@ -274,26 +271,23 @@ internal class PostgresSessionProjections(
         val runningAgentIds = buildSet {
             addAll(activeTurnIds)
             for ((id, owner) in openSessions.value) {
-                if (owner.coroutineContext[Job]?.isActive == true && owner.runtime.runningTurn.value != null) {
+                if (id == owner.rootAgentId && owner.coroutineContext[Job]?.isActive == true && owner.runtime.runningTurn.value != null) {
                     add(id)
                 }
             }
         }
         if (runningAgentIds.isEmpty()) return emptyMap()
-        return AgentsTable
-            .innerJoin(SessionCatalogViewTable, { rootAgentId }, { rootAgentId })
+        return SessionsTable
             .select(
-                AgentsTable.rootAgentId,
-                SessionCatalogViewTable.cwd,
-                SessionCatalogViewTable.environmentId,
+                SessionsTable.rootAgentId,
+                SessionsTable.cwd,
+                SessionsTable.environmentId,
             )
-            .withDistinct()
-            .where { AgentsTable.agentId inList runningAgentIds.map { it.value } }
+            .where { SessionsTable.rootAgentId inList runningAgentIds.map { it.value } }
             .associate { row ->
-                val envId = row[SessionCatalogViewTable.environmentId]
-                AgentId(row[AgentsTable.rootAgentId]) to SessionCatalogGroup(
-                    cwd = row[SessionCatalogViewTable.cwd],
-                    environmentId = envId,
+                AgentId(checkNotNull(row[SessionsTable.rootAgentId])) to SessionCatalogGroup(
+                    cwd = row[SessionsTable.cwd],
+                    environmentId = checkNotNull(row[SessionsTable.environmentId]),
                 )
             }
     }
@@ -301,11 +295,12 @@ internal class PostgresSessionProjections(
     @OptIn(ExperimentalCoroutinesApi::class)
     private fun observedRunningFlow(): Flow<Set<AgentId>> =
         openSessions.flatMapLatest { sessions ->
-            if (sessions.isEmpty()) {
+            val roots = sessions.filter { (id, session) -> id == session.rootAgentId }
+            if (roots.isEmpty()) {
                 flowOf(emptySet())
             } else {
                 combine(
-                    sessions.map { (id, session) ->
+                    roots.map { (id, session) ->
                         session.runtime.runningTurn.map { if (it != null) id else null }.distinctUntilChanged()
                     },
                 ) { running -> running.filterNotNull().toSet() }
@@ -321,11 +316,11 @@ internal fun StoredAgentAwaitDeadline.toPendingAwaitDeadline(): PendingAwaitDead
 
 internal fun JdbcTransaction.queryAgentEnvironmentId(agentId: AgentId): String? =
     AgentsTable
-        .innerJoin(SessionCatalogViewTable, { rootAgentId }, { rootAgentId })
-        .select(SessionCatalogViewTable.environmentId)
+        .innerJoin(SessionsTable, { rootAgentId }, { rootAgentId })
+        .select(SessionsTable.environmentId)
         .where { AgentsTable.agentId eq agentId.value }
         .singleOrNull()
-        ?.get(SessionCatalogViewTable.environmentId)
+        ?.get(SessionsTable.environmentId)
 
 internal fun JdbcTransaction.queryAwaitDeadlines(): Map<AgentId, PendingAwaitDeadline> =
     queryAllAgentAwaitDeadlines().associate { stored ->

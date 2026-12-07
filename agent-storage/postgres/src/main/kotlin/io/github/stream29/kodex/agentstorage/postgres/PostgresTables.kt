@@ -62,30 +62,49 @@ public object AgentCommitsTable : Table("agent_commits") {
     override val primaryKey: PrimaryKey = PrimaryKey(agentId, commitIndex, type)
 }
 
-/** Canonical Exposed table mapping for `session_catalog_view`. */
+/** Read-only compatibility projection for built-in sessions. */
 public object SessionCatalogViewTable : Table("session_catalog_view") {
-    public val rootAgentId: Column<Int> =
-        integer("root_agent_id").references(AgentsTable.agentId, onDelete = ReferenceOption.CASCADE)
+    public val rootAgentId: Column<Int> = integer("root_agent_id")
     public val environmentId: Column<String> = text("environment_id")
     public val name: Column<String?> = text("name").nullable()
     public val cwd: Column<String?> = text("cwd").nullable()
     public val createdAt: Column<Instant?> = instantWithTimeZone("created_at").nullable()
     public val updatedAt: Column<Instant?> = instantWithTimeZone("updated_at").nullable()
+}
 
-    override val primaryKey: PrimaryKey = PrimaryKey(rootAgentId)
+/** Canonical mapping for both kinds of top-level sessions. */
+public object SessionsTable : Table("sessions") {
+    public const val BuiltInKind: String = "built_in"
+    public const val AcpKind: String = "acp"
+
+    public val sessionId: Column<Long> = long("session_id").autoIncrement()
+    public val kind: Column<String> = text("kind")
+    public val rootAgentId: Column<Int?> = integer("root_agent_id").nullable()
+    public val acpSessionId: Column<Int?> = integer("acp_session_id").nullable()
+    public val environmentId: Column<String?> = text("environment_id").nullable()
+    public val clientConfigId: Column<String?> = text("client_config_id").nullable()
+    public val name: Column<String?> = text("name").nullable()
+    public val cwd: Column<String?> = text("cwd").nullable()
+    public val archived: Column<Boolean> = bool("archived").default(false)
+    public val createdAt: Column<Instant?> = instantWithTimeZone("created_at").nullable()
+    public val updatedAt: Column<Instant?> = instantWithTimeZone("updated_at").nullable()
+
+    override val primaryKey: PrimaryKey = PrimaryKey(sessionId)
+}
+
+/** Client identity and its immutable environment binding. */
+public object AcpClientConfigsTable : Table("acp_client_configs") {
+    public val configId: Column<String> = text("config_id")
+    public val environmentId: Column<String> = text("environment_id")
+
+    override val primaryKey: PrimaryKey = PrimaryKey(configId)
 }
 
 /** Canonical Exposed table mapping for `schedules`. */
 public object SchedulesTable : Table("schedules") {
-    public const val AgentTargetType: String = "agent"
-    public const val AcpSessionTargetType: String = "acp_session"
-
     public val scheduleId: Column<Long> = long("schedule_id").autoIncrement()
-    public val agentId: Column<Int?> =
-        integer("agent_id").references(AgentsTable.agentId, onDelete = ReferenceOption.CASCADE).nullable()
-    public val targetType: Column<String> = text("target_type").default(AgentTargetType)
-    public val acpSessionId: Column<Int?> = integer("acp_session_id").nullable()
-    public val triggerAt: Column<Instant> = instantWithTimeZone("trigger_at")
+    public val sessionId: Column<Long> = long("session_id").references(SessionsTable.sessionId, onDelete = ReferenceOption.CASCADE)
+    public val triggerAt: Column<Instant?> = instantWithTimeZone("trigger_at").nullable()
     public val cron: Column<String?> = text("cron").nullable()
     public val description: Column<String> = text("description")
     public val createdAt: Column<Instant> = instantWithTimeZone("created_at")

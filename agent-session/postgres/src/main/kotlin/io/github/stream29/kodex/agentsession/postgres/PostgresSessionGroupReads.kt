@@ -1,8 +1,7 @@
 package io.github.stream29.kodex.agentsession.postgres
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.postgres.AgentsTable
-import io.github.stream29.kodex.agentstorage.postgres.SessionCatalogViewTable
+import io.github.stream29.kodex.agentstorage.postgres.SessionsTable
 import org.jetbrains.exposed.v1.core.BooleanColumnType
 import org.jetbrains.exposed.v1.core.CustomFunction
 import org.jetbrains.exposed.v1.core.Op
@@ -13,7 +12,6 @@ import org.jetbrains.exposed.v1.core.and
 import org.jetbrains.exposed.v1.core.case
 import org.jetbrains.exposed.v1.core.count
 import org.jetbrains.exposed.v1.core.eq
-import org.jetbrains.exposed.v1.core.innerJoin
 import org.jetbrains.exposed.v1.core.intLiteral
 import org.jetbrains.exposed.v1.core.isNull
 import org.jetbrains.exposed.v1.core.max
@@ -45,58 +43,58 @@ internal data class PostgresSessionGroupPage(
 )
 
 internal val RootCatalogColumns = listOf(
-    AgentsTable.agentId,
-    AgentsTable.completed,
-    SessionCatalogViewTable.name,
-    SessionCatalogViewTable.cwd,
-    SessionCatalogViewTable.createdAt,
-    SessionCatalogViewTable.updatedAt,
-    SessionCatalogViewTable.environmentId,
+    SessionsTable.rootAgentId,
+    SessionsTable.archived,
+    SessionsTable.name,
+    SessionsTable.cwd,
+    SessionsTable.createdAt,
+    SessionsTable.updatedAt,
+    SessionsTable.environmentId,
 )
 
 internal fun decodeCatalogEntryRow(row: ResultRow): CatalogEntryRow = CatalogEntryRow(
-    rootAgentId = AgentId(row[AgentsTable.agentId]),
-    archived = row[AgentsTable.completed],
-    name = row[SessionCatalogViewTable.name],
-    cwd = row[SessionCatalogViewTable.cwd],
-    createdAt = row[SessionCatalogViewTable.createdAt],
-    updatedAt = row[SessionCatalogViewTable.updatedAt],
-    environmentId = row[SessionCatalogViewTable.environmentId],
+    rootAgentId = AgentId(checkNotNull(row[SessionsTable.rootAgentId])),
+    archived = row[SessionsTable.archived],
+    name = row[SessionsTable.name],
+    cwd = row[SessionsTable.cwd],
+    createdAt = row[SessionsTable.createdAt],
+    updatedAt = row[SessionsTable.updatedAt],
+    environmentId = checkNotNull(row[SessionsTable.environmentId]),
 )
 
 internal fun JdbcTransaction.readSessionGroupHeads(): List<PostgresSessionGroupHead> {
-    val latestExpr = SessionCatalogViewTable.updatedAt.max().alias("latest")
+    val latestExpr = SessionsTable.updatedAt.max().alias("latest")
     val hasUnarchivedExpr = CustomFunction(
         "BOOL_OR",
         BooleanColumnType(),
-        not(AgentsTable.completed),
+        not(SessionsTable.archived),
     )
     val cwdIsNullOrder = case()
-        .When(SessionCatalogViewTable.cwd.isNull(), intLiteral(1))
+        .When(SessionsTable.cwd.isNull(), intLiteral(1))
         .Else(intLiteral(0))
 
-    return SessionCatalogViewTable
-        .innerJoin(AgentsTable, { rootAgentId }, { agentId })
+    return SessionsTable
         .select(
-            SessionCatalogViewTable.environmentId,
-            SessionCatalogViewTable.cwd,
+            SessionsTable.environmentId,
+            SessionsTable.cwd,
             latestExpr,
             hasUnarchivedExpr,
         )
+        .where { SessionsTable.kind eq SessionsTable.BuiltInKind }
         .groupBy(
-            SessionCatalogViewTable.environmentId,
-            SessionCatalogViewTable.cwd,
+            SessionsTable.environmentId,
+            SessionsTable.cwd,
         )
         .orderBy(
             cwdIsNullOrder to SortOrder.ASC,
             latestExpr to SortOrder.DESC_NULLS_LAST,
-            SessionCatalogViewTable.environmentId to SortOrder.ASC,
-            SessionCatalogViewTable.cwd to SortOrder.ASC,
+            SessionsTable.environmentId to SortOrder.ASC,
+            SessionsTable.cwd to SortOrder.ASC,
         )
         .map { row ->
             PostgresSessionGroupHead(
-                environmentId = row[SessionCatalogViewTable.environmentId],
-                cwd = row[SessionCatalogViewTable.cwd],
+                environmentId = checkNotNull(row[SessionsTable.environmentId]),
+                cwd = row[SessionsTable.cwd],
                 latestUpdatedAt = row[latestExpr],
                 hasUnarchived = row[hasUnarchivedExpr],
             )
@@ -117,27 +115,27 @@ internal fun JdbcTransaction.readSessionGroupPage(
     val normalizedEnv = environmentId.trim()
 
     val cwdMatch: Op<Boolean> = if (cwd == null) {
-        SessionCatalogViewTable.cwd.isNull()
+        SessionsTable.cwd.isNull()
     } else {
-        SessionCatalogViewTable.cwd eq cwd
+        SessionsTable.cwd eq cwd
     }
-    val filter = (SessionCatalogViewTable.environmentId eq normalizedEnv) and cwdMatch and
-        if (includeArchived) Op.TRUE else (AgentsTable.completed eq false)
+    val filter = (SessionsTable.kind eq SessionsTable.BuiltInKind) and
+        (SessionsTable.environmentId eq normalizedEnv) and cwdMatch and
+        if (includeArchived) Op.TRUE else (SessionsTable.archived eq false)
 
-    val joined = SessionCatalogViewTable.innerJoin(AgentsTable, { rootAgentId }, { agentId })
-    val baseQuery = joined
+    val baseQuery = SessionsTable
         .select(RootCatalogColumns)
         .where { filter }
         .orderBy(
-            SessionCatalogViewTable.updatedAt to SortOrder.DESC_NULLS_LAST,
-            SessionCatalogViewTable.rootAgentId to SortOrder.DESC,
+            SessionsTable.updatedAt to SortOrder.DESC_NULLS_LAST,
+            SessionsTable.sessionId to SortOrder.DESC,
         )
     val entries = (if (limit == null) baseQuery else baseQuery.limit(limit)).map(::decodeCatalogEntryRow)
     val hidden = if (entries.size != limit) {
         0
     } else {
-        val countExpr = AgentsTable.agentId.count()
-        val matching = joined.select(countExpr).where { filter }.single()[countExpr]
+        val countExpr = SessionsTable.sessionId.count()
+        val matching = SessionsTable.select(countExpr).where { filter }.single()[countExpr]
         (matching - entries.size).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
     }
     return PostgresSessionGroupPage(entries, hidden)

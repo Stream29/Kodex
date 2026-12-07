@@ -260,14 +260,14 @@ public class PostgresAgentStorage private constructor(
             require(locked.isRoot || expected.environmentId == updated.environmentId) {
                 "Only a root Agent can change its Session environment."
             }
-            val group = SessionCatalogViewTable
-                .select(SessionCatalogViewTable.environmentId)
-                .where { SessionCatalogViewTable.rootAgentId eq locked.rootAgentId.value }
+            val group = SessionsTable
+                .select(SessionsTable.environmentId)
+                .where { SessionsTable.rootAgentId eq locked.rootAgentId.value }
                 .forUpdate()
                 .single()
             val tail = tailUnsafe()
             val settings = checkNotNull(latestSettings()) { "Agent has no settings." }
-            matched = group[SessionCatalogViewTable.environmentId] == expected.environmentId && settings.cwd == expected.cwd
+            matched = group[SessionsTable.environmentId] == expected.environmentId && settings.cwd == expected.cwd
             if (!matched || updated == expected) {
                 return@writeTimeline WriteOutcome(TimelineState(tail, locked.cacheNonce), false, false)
             }
@@ -547,12 +547,12 @@ public class PostgresAgentStorage private constructor(
 
 private fun JdbcTransaction.readAgentWorkspaceUnsafe(sqlAgentId: Int): PostgresAgentWorkspace? {
     val row = AgentsTable
-        .innerJoin(SessionCatalogViewTable, { rootAgentId }, { rootAgentId })
-        .select(AgentsTable.parentAgentId, SessionCatalogViewTable.environmentId, SessionCatalogViewTable.cwd)
+        .innerJoin(SessionsTable, { rootAgentId }, { rootAgentId })
+        .select(AgentsTable.parentAgentId, SessionsTable.environmentId, SessionsTable.cwd)
         .where { AgentsTable.agentId eq sqlAgentId }
         .singleOrNull() ?: return null
-    val cwd = if (row[AgentsTable.parentAgentId] == null) row[SessionCatalogViewTable.cwd] else latestSettingsFor(sqlAgentId)?.cwd
-    return cwd?.let { PostgresAgentWorkspace(row[SessionCatalogViewTable.environmentId], it) }
+    val cwd = if (row[AgentsTable.parentAgentId] == null) row[SessionsTable.cwd] else latestSettingsFor(sqlAgentId)?.cwd
+    return cwd?.let { PostgresAgentWorkspace(checkNotNull(row[SessionsTable.environmentId]), it) }
 }
 
 private fun JdbcTransaction.latestSettingsFor(sqlAgentId: Int): KodexAgentSettings? =

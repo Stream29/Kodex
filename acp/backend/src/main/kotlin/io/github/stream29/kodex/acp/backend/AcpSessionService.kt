@@ -478,7 +478,6 @@ public class AcpSessionService(
         }
         idleReapJobs.remove(sessionId)?.cancel()
         closeGateway(sessionId)
-        onDeleteSession(sessionId)
         if (snap == null) {
             hotState.clearQueue(sessionId)
         } else {
@@ -492,6 +491,7 @@ public class AcpSessionService(
                 }
                 lastAutoResumeSeq.remove(sessionId)
                 catalogChanged()
+                withContext(NonCancellable) { onDeleteSession(sessionId) }
             }
         }
     }

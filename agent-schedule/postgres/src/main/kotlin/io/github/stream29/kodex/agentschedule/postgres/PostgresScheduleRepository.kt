@@ -12,6 +12,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.postgres.AgentsTable
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.agentstorage.postgres.SchedulesTable
+import io.github.stream29.kodex.agentstorage.postgres.SessionsTable
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
@@ -29,6 +30,7 @@ import org.jetbrains.exposed.v1.core.ResultRow
 import org.jetbrains.exposed.v1.core.SortOrder
 import org.jetbrains.exposed.v1.core.and
 import org.jetbrains.exposed.v1.core.eq
+import org.jetbrains.exposed.v1.core.innerJoin
 import org.jetbrains.exposed.v1.core.inSubQuery
 import org.jetbrains.exposed.v1.core.intLiteral
 import org.jetbrains.exposed.v1.core.isNotNull
@@ -43,6 +45,12 @@ import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Instant
 
 private val scheduleRepoLogger = KotlinLogging.logger {}
+
+/** A child agent cannot be the target of a schedule; map this to INVALID_SCHEDULE at ingress. */
+public class NonRootScheduleTargetException(public val agentId: AgentId) :
+    IllegalArgumentException("Agent ${agentId.value} is a child agent. Schedules require a root Session.")
+
+private val ScheduleSessions = SchedulesTable.innerJoin(SessionsTable, { sessionId }, { sessionId })
 
 /**
  * PostgreSQL-backed single-instance [ScheduleRepository] persisting the `schedules` table via Exposed DSL.
@@ -110,17 +118,10 @@ public class PostgresScheduleRepository internal constructor(
         }
         return checkNotNull(
             write {
+                val session = resolveSessionId(target)
+                    ?: throw IllegalArgumentException("Schedule target $target does not exist.")
                 val nextId = SchedulesTable.insertReturning(listOf(SchedulesTable.scheduleId)) {
-                    when (target) {
-                        is ScheduleTarget.BuiltInAgent -> {
-                            it[SchedulesTable.targetType] = SchedulesTable.AgentTargetType
-                            it[SchedulesTable.agentId] = target.agentId.value
-                        }
-                        is ScheduleTarget.AcpSession -> {
-                            it[SchedulesTable.targetType] = SchedulesTable.AcpSessionTargetType
-                            it[SchedulesTable.acpSessionId] = target.acpSessionId.value
-                        }
-                    }
+                    it[sessionId] = session
                     it[SchedulesTable.triggerAt] = triggerAt
                     it[SchedulesTable.cron] = normalizedCron
                     it[SchedulesTable.description] = description
@@ -139,14 +140,10 @@ public class PostgresScheduleRepository internal constructor(
     }
 
     public override suspend fun list(target: ScheduleTarget): List<ScheduleRecord> = read {
-        SchedulesTable
+        val sessionId = resolveSessionId(target) ?: return@read emptyList()
+        ScheduleSessions
             .selectAll()
-            .where {
-                when (target) {
-                    is ScheduleTarget.BuiltInAgent -> SchedulesTable.agentId eq target.agentId.value
-                    is ScheduleTarget.AcpSession -> SchedulesTable.acpSessionId eq target.acpSessionId.value
-                }
-            }
+            .where { SchedulesTable.sessionId eq sessionId }
             .orderBy(
                 SchedulesTable.triggerAt to SortOrder.ASC_NULLS_LAST,
                 SchedulesTable.scheduleId to SortOrder.ASC,
@@ -155,7 +152,7 @@ public class PostgresScheduleRepository internal constructor(
     }
 
     public override suspend fun listAll(): List<ScheduleRecord> = read {
-        SchedulesTable.selectAll()
+        ScheduleSessions.selectAll()
             .orderBy(SchedulesTable.triggerAt to SortOrder.ASC_NULLS_LAST, SchedulesTable.scheduleId to SortOrder.ASC)
             .map(::decodeScheduleRow)
     }
@@ -178,7 +175,7 @@ public class PostgresScheduleRepository internal constructor(
         }
 
     public override suspend fun listDue(now: Instant): List<ScheduleRecord> = read {
-        SchedulesTable
+        ScheduleSessions
             .selectAll()
             .where { SchedulesTable.triggerAt lessEq now }
             .orderBy(
@@ -246,13 +243,15 @@ public class PostgresScheduleRepository internal constructor(
     }
 
     /**
-     * Removes schedules while ACP holds its session lock for deletion. Do not take [handoffMutex]:
-     * the runner holds it before entering the ACP service, which takes the session lock.
+     * Refreshes the local projection after an ACP delete (whose foreign key already cascaded).
+     * Also supports explicit removal for callers of the schedule repository contract. Do not take
+     * [handoffMutex]: the runner holds it before entering the ACP service's session lock.
      */
     public override suspend fun deleteForAcpSession(acpSessionId: AcpSessionId) {
         write {
-            val deleted = SchedulesTable.deleteWhere { SchedulesTable.acpSessionId eq acpSessionId.value }
-            Unit.takeIf { deleted != 0 }
+            val session = SessionsTable.select(SessionsTable.sessionId).where { SessionsTable.acpSessionId eq acpSessionId.value }
+            SchedulesTable.deleteWhere { sessionId inSubQuery session }
+            Unit
         }
     }
 
@@ -284,30 +283,6 @@ public class PostgresScheduleRepository internal constructor(
                     delay((50L * attempt).milliseconds)
                 }
             }
-        }
-    }
-
-    /**
-     * Deletes schedules targeting [rootAgentId] or any child `agents` row belonging to [rootAgentId]
-     * inside an already-open Exposed [JdbcTransaction] [tx] (before `DELETE FROM agents` cascades).
-     *
-     * Returns an after-commit suspend callback that executes a canonical reread of `MIN(trigger_at)`
-     * inside [projectionMutex] when at least one schedule was deleted (never publishing a captured
-     * value outside [projectionMutex]). Call it only after the enclosing transaction commits.
-     */
-    public fun deleteForSessionInTransaction(
-        tx: JdbcTransaction,
-        rootAgentId: AgentId,
-    ): suspend () -> Unit = with(tx) {
-        val sessionAgents = AgentsTable
-            .select(AgentsTable.agentId)
-            .where { AgentsTable.rootAgentId eq rootAgentId.value }
-        val deleted = SchedulesTable.deleteWhere {
-            agentId inSubQuery sessionAgents
-        }
-        if (deleted == 0) return@with {}
-        return@with {
-            refreshNextTriggerAt()
         }
     }
 }
@@ -346,21 +321,38 @@ private fun JdbcTransaction.queryEarliestTrigger(): Instant? =
         ?.getOrNull(SchedulesTable.triggerAt)
 
 private fun findSchedule(scheduleId: Long): ScheduleRecord? =
-    SchedulesTable.selectAll()
+    ScheduleSessions.selectAll()
         .where { SchedulesTable.scheduleId eq scheduleId }
         .singleOrNull()
         ?.let(::decodeScheduleRow)
 
-/** Decodes a schedule row, including rows from a query joining the target's session metadata. */
+private fun resolveSessionId(target: ScheduleTarget): Long? {
+    val sessionId = SessionsTable.select(SessionsTable.sessionId)
+        .where {
+            when (target) {
+                is ScheduleTarget.BuiltInAgent -> SessionsTable.rootAgentId eq target.agentId.value
+                is ScheduleTarget.AcpSession -> SessionsTable.acpSessionId eq target.acpSessionId.value
+            }
+        }
+        .singleOrNull()?.get(SessionsTable.sessionId)
+    if (sessionId == null && target is ScheduleTarget.BuiltInAgent) {
+        val parent = AgentsTable.select(AgentsTable.parentAgentId)
+            .where { AgentsTable.agentId eq target.agentId.value }.singleOrNull()?.get(AgentsTable.parentAgentId)
+        if (parent != null) throw NonRootScheduleTargetException(target.agentId)
+    }
+    return sessionId
+}
+
+/** Decodes a row from `schedules JOIN sessions`, using the typed target ID, not `session_id`. */
 public fun decodeScheduleRow(row: ResultRow): ScheduleRecord = ScheduleRecord(
     scheduleId = row[SchedulesTable.scheduleId],
-    target = when (val type = row[SchedulesTable.targetType]) {
-        SchedulesTable.AgentTargetType -> ScheduleTarget.BuiltInAgent(AgentId(checkNotNull(row[SchedulesTable.agentId])))
-        SchedulesTable.AcpSessionTargetType ->
-            ScheduleTarget.AcpSession(AcpSessionId(checkNotNull(row[SchedulesTable.acpSessionId])))
-        else -> error("Unknown schedule target type '$type'.")
+    target = when (val kind = row[SessionsTable.kind]) {
+        SessionsTable.BuiltInKind -> ScheduleTarget.BuiltInAgent(AgentId(checkNotNull(row[SessionsTable.rootAgentId])))
+        SessionsTable.AcpKind ->
+            ScheduleTarget.AcpSession(AcpSessionId(checkNotNull(row[SessionsTable.acpSessionId])))
+        else -> error("Unknown session kind '$kind'.")
     },
-    triggerAt = row[SchedulesTable.triggerAt],
+    triggerAt = checkNotNull(row[SchedulesTable.triggerAt]) { "Schedule ${row[SchedulesTable.scheduleId]} has no trigger time." },
     cron = row[SchedulesTable.cron],
     description = row[SchedulesTable.description],
     createdAt = row[SchedulesTable.createdAt],

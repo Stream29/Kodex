@@ -33,7 +33,10 @@ public class AcpSqlQueryService(
         require(lower.startsWith("select") || lower.startsWith("with")) {
             "Only read-only SELECT / WITH queries are permitted."
         }
-        val forbidden = listOf("pg_catalog", "information_schema", "agents", "agent_commits", "session_catalog_view", "schedules")
+        val forbidden = listOf(
+            "pg_catalog", "information_schema", "agents", "agent_commits", "session_catalog_view",
+            "sessions", "acp_session_runtime", "schedules", "agent_await_deadlines",
+        )
         for (token in forbidden) {
             require(!Regex("\\b$token\\b").containsMatchIn(lower)) {
                 "Table or schema '$token' is not permitted in kodex acp sql."
