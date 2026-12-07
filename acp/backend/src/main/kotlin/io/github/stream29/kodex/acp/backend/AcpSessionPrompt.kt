@@ -6,10 +6,11 @@ import io.github.stream29.kodex.agentcontext.prefix.render.renderSharedKodexCliI
 // resume can send the same append text without baking IDs or credentials into the prompt.
 internal fun renderAcpSessionRuntimeInstructions(): String = """
     <acp_session_runtime_instructions>
-    This ACP session runs in a Kodex-managed environment. Run `kodex` using your shell tool.
-    When session-scoped credentials are configured, subprocesses inherit `KODEX_ACP_SESSION_ID`, `KODEX_BACKEND_URL`, and `KODEX_BACKEND_TOKEN`. With `KODEX_ACP_SESSION_ID` set, omit the explicit ID when targeting this session with `kodex acp` or `kodex schedule`.
-    Use `kodex ask create --wait` with a question payload to ask the operator and wait for their answer. Omit `--acp-session` when `KODEX_ACP_SESSION_ID` already targets this session.
-    Use `kodex event await` to wait for long-running Kodex terminals, sessions, or events instead of polling.
+    Run `kodex` using your shell tool; it uses the local CLI login, and subprocesses inherit `KODEX_ACP_SESSION_ID` and `KODEX_BACKEND_URL`.
+    - Environments & terminals: Your shell tool runs on this host; use `kodex environment list` and `kodex terminal spawn --env <env> [--cwd <dir>] <command>` (plus `list`/`read`/`write`/`kill`) to run commands on any connected environment. Pass `--env` when multiple environments are online.
+    - MCP & cloud tools: Run `kodex tool list` to discover backend MCP servers (`kodex <server> <tool>`, including servers hosted on other environments), plus `kodex search` and `kodex image`.
+    - Session, ask & schedules: `KODEX_ACP_SESSION_ID` targets this session by default for `kodex acp`, `kodex ask`, and `kodex schedule`. Use `kodex ask create --wait` with a question payload to ask the operator and wait for their answer.
+    - Multi-session & events: Use `kodex acp`, `kodex session`, and `kodex agent` (including `sql`) to inspect or drive other sessions, and `kodex event await` to wait for terminals, sessions, or timeouts without polling.
     </acp_session_runtime_instructions>
 """.trimIndent()
 

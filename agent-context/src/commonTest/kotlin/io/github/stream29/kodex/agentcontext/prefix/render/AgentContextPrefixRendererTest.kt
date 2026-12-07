@@ -150,9 +150,14 @@ val agentContextPrefixRendererTest by testSuite {
         }
     }
 
-    test("shares the complete terminal CLI and unified event await") {
+    test("shares environment discovery, cross-environment terminal syntax, and unified event await") {
         val shared = renderSharedKodexCliInstructions()
+        assertContains(shared, "<tool_cli_instructions>")
+        assertContains(shared, "`kodex environment (list | connect | rename | remove)`")
+        assertContains(shared, "`kodex environment list`")
         assertContains(shared, "kodex terminal (spawn | list | details | read | write | kill)")
+        assertContains(shared, "`spawn --env <env> [--cwd <dir>] <command>`")
+        assertContains(shared, "`list [--env <env>]`")
         assertContains(shared, "kodex terminal read --follow <terminal-id>")
         assertContains(shared, "kodex event await (--json JSON | --stdin)")
         assertContains(shared, "For ACP sessions only: `kodex ask create")
