@@ -163,8 +163,10 @@ internal class FrontendFixtureSmoke(
         }
     }
 
-    suspend fun halfFrameAndOwnership() = withTimeout(20.seconds) {
+    suspend fun halfFrameAndOwnership(multiplexed: Boolean = false) = withTimeout(20.seconds) {
         val started = status("textOpened")
+        val tearCounter = if (multiplexed) "multiplexedTextTears" else "directTextTears"
+        val tears = status(tearCounter)
         command("tear-text")
         val applied = mutableListOf<Pair<UInt, String>>()
         var visible = true
@@ -180,6 +182,7 @@ internal class FrontendFixtureSmoke(
             assertEquals(listOf(0u to "a中🙂", 8u to "\r\n终"), applied)
             assertEquals(started + 2, status("textOpened"))
             assertEquals(8, status("textOffset"))
+            assertEquals(tears + 1, status(tearCounter))
             // Second field has independent identity and cursor while the first remains at end.
             val separate = CompletableDeferred<String>()
             val secondaryReader = launch {

@@ -674,6 +674,9 @@ val frontendHttpFoundationTest by testSuite(
                     assertNull(source.readLineStrict()) // no data line or terminating blank line
                     BusinessUtf8.advance(0u, value)
                 }
+                assertEquals(1, f.directTextTears.get())
+                assertEquals(0, f.multiplexedTextTears.get())
+                assertEquals(8u, lastApplied)
                 client.prepareGet(f.baseUrl + textPath(lastApplied)) { bearerAuth(bearer) }.execute { response ->
                     assertEquals(FixtureSecondText, assertIs<BusinessSseFrame.Value<String>>(
                         response.bodyAsChannel().nextFrame(BusinessSseEvent.Text, String.serializer()),

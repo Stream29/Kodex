@@ -12,6 +12,9 @@ import io.github.stream29.kodex.agentstorage.postgres.grantReadOnlySqlRole
 import io.github.stream29.kodex.agentschedule.postgres.PostgresScheduleRepository
 import io.github.stream29.kodex.backend.http.BusinessCommandNonceHeader
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
+import io.github.stream29.kodex.backend.http.BusinessSse
+import io.github.stream29.kodex.backend.http.BusinessSseEvent
+import io.github.stream29.kodex.backend.http.BusinessSseFrame
 import io.github.stream29.kodex.backend.http.BusinessUtf8
 import io.github.stream29.kodex.env.protocol.ConnectionGeneration
 import io.github.stream29.kodex.env.protocol.EnvironmentId
@@ -30,6 +33,7 @@ import io.github.stream29.kodex.rpc.models.OutputPresentation
 import io.github.stream29.kodex.rpc.models.OutputSlot
 import io.github.stream29.kodex.rpc.models.SubagentSpawnRejection
 import io.github.stream29.kodex.rpc.models.SubagentSpawnResult
+import io.github.stream29.kodex.rpc.models.SubscriptionStreamFrame
 import io.github.stream29.kodex.rpc.models.TextKey
 import io.github.stream29.kodex.utils.redis.RedisConnectionConfig
 import io.github.stream29.kodex.utils.redis.SharedRedisClient
@@ -54,7 +58,6 @@ import io.ktor.server.routing.post
 import io.ktor.server.routing.routing
 import io.ktor.utils.io.ByteChannel
 import io.ktor.utils.io.ByteWriteChannel
-import io.ktor.utils.io.readByte
 import io.ktor.utils.io.readLineStrict
 import io.ktor.utils.io.writeFully
 import kotlinx.coroutines.CancellationException
@@ -133,7 +136,8 @@ internal class FrontendHttpFixture(
     fun recordHttp(path: String, requestId: String?, nonce: List<String>?) {
         if (path == "/api/agents/${FixtureAgent.value}/messages") {
             submitAttempts.add(SubmitAttempt(requestId, nonce?.singleOrNull()?.let { commandAdmissionKey(admissionNamespace, it) }))
-        } else if (nonce != null && (path.startsWith("/api/v1/") || path.startsWith("/api/directories/") ||
+        } else if (nonce != null && (path.startsWith(GlobalBusinessRoutes.openSubscriptionStream.pathTemplate) ||
+                path.startsWith("/api/v1/") || path.startsWith("/api/directories/") ||
                 path.endsWith("/state") || path.endsWith("/changes") || path.startsWith("/api/agents/${FixtureAgent.value}/outputs/"))) {
             nonCommandNonceHeaders.incrementAndGet()
         }
@@ -166,6 +170,8 @@ internal class FrontendHttpFixture(
     val groupReaders = AtomicInteger()
     val textOpened = AtomicInteger()
     val textOffset = AtomicReference<UInt?>(null)
+    val directTextTears = AtomicInteger()
+    val multiplexedTextTears = AtomicInteger()
     val accepted = AtomicInteger()
     val completed = AtomicInteger()
     val receiptEntered = CompletableDeferred<Unit>()
@@ -425,26 +431,57 @@ private fun Application.installFixtureFaults(fixture: FrontendHttpFixture) {
             finish()
             throw CancellationException("Fixture discarded the browser revocation receipt")
         }
-        if (path.startsWith("/api/agents/${FixtureAgent.value}/outputs/") &&
+        val multiplexed = path == GlobalBusinessRoutes.openSubscriptionStream.pathTemplate
+        if ((multiplexed || path.startsWith("/api/agents/${FixtureAgent.value}/outputs/")) &&
             content is OutgoingContent.WriteChannelContent &&
             content.contentType?.withoutParameters() == ContentType.Text.EventStream &&
-            fixture.tearText.compareAndSet(true, false)
+            fixture.tearText.get()
         ) {
-            // Apply a transport fault to the *real* outgoing frames: complete the keepalive and
-            // first text frame; forward a prefix of the next frame, then EOF.
+            // Forward all complete frames until the second text frame of the same subscription.
+            // G82 sends Opened and may interleave other subscriptions before that point.
             proceedWith(object : OutgoingContent.WriteChannelContent() {
                 override val status = content.status
                 override val contentType = content.contentType
                 override suspend fun writeTo(channel: ByteWriteChannel) = coroutineScope {
                     val conduit = ByteChannel(autoFlush = true)
-                    val writer = launch { content.writeTo(conduit) }
-                    try {
-                        repeat(5) {
-                            val line = checkNotNull(conduit.readLineStrict())
-                            channel.writeFully("$line\n".encodeToByteArray())
+                    val writer = launch {
+                        try {
+                            content.writeTo(conduit)
+                        } finally {
+                            conduit.flushAndClose()
                         }
-                        repeat(12) { channel.writeFully(byteArrayOf(conduit.readByte())) }
-                        channel.flush()
+                    }
+                    val seenText = mutableSetOf<Long>()
+                    try {
+                        while (true) {
+                            val first = conduit.readLineStrict() ?: break
+                            val frame = buildString {
+                                appendLine(first)
+                                if (first.isNotEmpty()) {
+                                    do {
+                                        val line = checkNotNull(conduit.readLineStrict())
+                                        appendLine(line)
+                                    } while (line.isNotEmpty())
+                                }
+                            }.encodeToByteArray()
+                            val textSubId = if (multiplexed) {
+                                val decoded = BusinessSse.decodeFrame(
+                                    frame, BusinessSseEvent.Snapshot, SubscriptionStreamFrame.serializer(),
+                                )
+                                ((decoded as? BusinessSseFrame.Value)?.value as? SubscriptionStreamFrame.Text)?.subId
+                            } else {
+                                0L.takeIf { first == "event: text" }
+                            }
+                            if (textSubId != null && !seenText.add(textSubId) && fixture.tearText.compareAndSet(true, false)) {
+                                val count = if (multiplexed) fixture.multiplexedTextTears else fixture.directTextTears
+                                count.incrementAndGet()
+                                channel.writeFully("$first\n".encodeToByteArray())
+                                channel.flush()
+                                break
+                            }
+                            channel.writeFully(frame)
+                            channel.flush()
+                        }
                     } finally {
                         writer.cancel()
                         conduit.cancel(null)
@@ -563,7 +600,8 @@ internal suspend fun <R> withFrontendHttpFixture(
                                     """"listWaiting":${fixture.listWaiting.get()},"listCancelled":${fixture.listCancelCount.get()},""" +
                                     """"stateOpened":${fixture.stateOpened.get()},"stateReaders":${fixture.stateReaders.get()},""" +
                                     """"groupReaders":${fixture.groupReaders.get()},"textOpened":${fixture.textOpened.get()},""" +
-                                    """"textOffset":${fixture.textOffset.get() ?: "null"},${fixture.admissionCounters()}}""",
+                                    """"textOffset":${fixture.textOffset.get() ?: "null"},"directTextTears":${fixture.directTextTears.get()},""" +
+                                    """"multiplexedTextTears":${fixture.multiplexedTextTears.get()},${fixture.admissionCounters()}}""",
                                 ContentType.Application.Json,
                             )
                         }
