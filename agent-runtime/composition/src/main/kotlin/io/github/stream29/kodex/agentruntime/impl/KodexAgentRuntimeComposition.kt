@@ -578,8 +578,20 @@ private class AgentRuntimeImpl(
         for (pending in awaits) {
             val missing = missingByCall[pending.callId]
             val unavailable = unavailableByCall[pending.callId]
-            val terminalIds = pending.arguments.legacyTerminalIds
-            val singleTerminalOnly = terminalIds.size == 1 && pending.arguments.events.all { it is AwaitEventInput.TerminalExited }
+            val terminalIds = pending.arguments.terminalIds
+            val legacyTerminalIds = pending.arguments.legacyTerminalIds
+            val singleTerminalOnly = pending.arguments.events.all { it is AwaitEventInput.TerminalExited } &&
+                terminalIds.size + legacyTerminalIds.size == 1
+            val singleTerminalRunning = singleTerminalOnly && when {
+                terminalIds.size == 1 -> lifecycleChecks[pending.callId]?.triggered.isNullOrEmpty()
+                else -> legacyTerminalIds.none { it in exitedIds } &&
+                    legacyTerminalIds.none { activeSessions[it]?.exitCode?.value != null }
+            }
+            val singleTerminalLabel = when {
+                !singleTerminalRunning -> null
+                terminalIds.size == 1 -> terminalIds.single().value
+                else -> legacyTerminalIds.single().toString()
+            }
             val result = when {
                 hasSteer -> StableAwaitEventResult.Output(AwaitEventOutput(now))
                 missing != null -> StableAwaitEventResult.Failure(
@@ -592,10 +604,9 @@ private class AgentRuntimeImpl(
                     StableAwaitEventResult.Failure(checkNotNull(lifecycleChecks.getValue(pending.callId).failure))
                 acpChecks[pending.callId]?.failure != null ->
                     StableAwaitEventResult.Failure(checkNotNull(acpChecks.getValue(pending.callId).failure))
-                singleTerminalOnly && terminalIds.none { it in exitedIds } &&
-                    terminalIds.none { activeSessions[it]?.exitCode?.value != null } ->
+                singleTerminalLabel != null ->
                     StableAwaitEventResult.Failure(
-                        "Awaiting only terminal ${terminalIds.single()} can wait indefinitely. Add a timeout event.",
+                        "Awaiting only terminal $singleTerminalLabel can wait indefinitely. Add a timeout event.",
                     )
                 completeBatch -> StableAwaitEventResult.Output(
                     AwaitEventOutput(now, triggered, timedOut = due && triggered.isEmpty() && exited.isEmpty()),
