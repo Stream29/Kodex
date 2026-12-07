@@ -208,7 +208,7 @@ private fun resolveEnvironmentDescriptor(
         if (requireOnline && match.status != EnvironmentStatus.Online) rejectBusiness(UNAVAILABLE)
         return match
     }
-    identity.boundEnvironmentId?.let { boundEnv ->
+    identity.host?.environmentId?.let { boundEnv ->
         val bound = all.firstOrNull { it.environmentId == boundEnv && it.status != EnvironmentStatus.Revoked }
             ?: rejectBusiness(INVALID_ENVIRONMENT_OR_DIRECTORY)
         if (requireOnline && bound.status != EnvironmentStatus.Online) rejectBusiness(UNAVAILABLE)

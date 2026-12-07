@@ -2,7 +2,6 @@ package io.github.stream29.kodex.app.cloudbackend
 
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
-import io.github.stream29.kodex.acp.contract.AcpSessionId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.env.protocol.ConnectionGeneration
@@ -46,7 +45,6 @@ val globalProviderToolsHttpTest by testSuite(compartment = { TestCompartment.Rea
             }
         }
         val cliHost = AgentCliHostKey(AgentId(42), "current", EnvironmentId("dev"), ConnectionGeneration(1L))
-        val acpHost = AcpCliHostKey(AcpSessionId(7), "bridge", EnvironmentId("dev"), ConnectionGeneration(1L))
         coroutineScope {
             val subscriptions = CloudBusinessSubscriptions(this, CloudBackendServerConfig())
             try {
@@ -63,11 +61,6 @@ val globalProviderToolsHttpTest by testSuite(compartment = { TestCompartment.Rea
                                             BusinessCredential(BusinessCredentialKey.AgentCli("fixture-cli"), null, null) { true },
                                             host = cliHost,
                                         )
-                                        "Bearer acp" -> CloudBusinessIdentity(
-                                            BusinessCaller.AcpCli,
-                                            BusinessCredential(BusinessCredentialKey.AcpCli("fixture-acp"), null, null) { true },
-                                            acpHost = acpHost,
-                                        )
                                         "Bearer env" -> CloudBusinessIdentity(BusinessCaller.EnvironmentAgent)
                                         else -> CloudBusinessIdentity(BusinessCaller.Unauthenticated)
                                     }
@@ -79,7 +72,7 @@ val globalProviderToolsHttpTest by testSuite(compartment = { TestCompartment.Rea
                             ) { registerGlobalProviderTools(provider) }
                         }
                     }
-                    for ((token, model) in listOf("operator" to null, "cli" to "custom", "acp" to "acp-model", "browser-fixture" to null)) {
+                    for ((token, model) in listOf("operator" to null, "cli" to "custom", "browser-fixture" to null)) {
                         withBearerBusinessHttpClient("http://localhost", token, { configure -> createClient { configure(this) } }) { http ->
                             val global = httpGlobalBusiness(http, httpOAuthAttemptBusiness(http))
                             assertEquals(SearchResponse(output = "search result"),
@@ -94,10 +87,10 @@ val globalProviderToolsHttpTest by testSuite(compartment = { TestCompartment.Rea
                         assertContains(denied.bodyAsText(), BusinessErrorCode.FORBIDDEN.name)
                         assertEquals(HttpStatusCode.Unauthorized, client.post(route.pathTemplate).status)
                     }
-                    assertEquals(8, nonces.size)
+                    assertEquals(6, nonces.size)
                     assertEquals(listOf(
                         "search:Kotlin:null", "image:landscape", "search:Kotlin:custom", "image:landscape",
-                        "search:Kotlin:acp-model", "image:landscape", "search:Kotlin:null", "image:landscape",
+                        "search:Kotlin:null", "image:landscape",
                     ), calls.toList())
                 }
             } finally {

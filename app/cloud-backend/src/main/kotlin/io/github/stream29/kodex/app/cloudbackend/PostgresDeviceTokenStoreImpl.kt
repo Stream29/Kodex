@@ -192,7 +192,6 @@ public class PostgresDeviceTokenStore(
             // FrontendClient may bind 1:1 to an enrolled EnvironmentId or stay null (pure frontend).
             TokenRole.FrontendClient -> Unit
             TokenRole.AgentCli -> Unit
-            TokenRole.AcpCli -> error("AcpCli credentials must be issued by a live ACP bridge.")
         }
         val now = clock.now()
         if (expiresAt != null) {

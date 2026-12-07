@@ -147,20 +147,11 @@ internal fun Routing.installCloudHttpRoutes(
                 call.respond(HttpStatusCode.BadRequest, CloudErrorResponse("Device token is required."))
                 return@post
             }
-            val cliRole = when {
-                activeHub.acpCliRegistry.verify(token) != null -> TokenRole.AcpCli
-                agentCliRegistry.verify(token) != null -> TokenRole.AgentCli
-                else -> null
-            }
-            if (cliRole != null) {
+            if (agentCliRegistry.verify(token) != null) {
                 call.respond(
                     HttpStatusCode.Forbidden,
-                    CloudErrorResponse("Token role $cliRole is not permitted for browser login."),
+                    CloudErrorResponse("Token role ${TokenRole.AgentCli} is not permitted for browser login."),
                 )
-                return@post
-            }
-            if (token.startsWith(AcpCliTokenPrefix)) {
-                call.respond(HttpStatusCode.Unauthorized, CloudErrorResponse("Invalid or revoked device token."))
                 return@post
             }
             val record = withContext(database.ioDispatcher) { tokenStore.verifyDeviceToken(token) }

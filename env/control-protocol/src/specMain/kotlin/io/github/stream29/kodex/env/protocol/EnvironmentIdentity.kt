@@ -130,7 +130,6 @@ public enum class TokenRole {
     FrontendClient,
     EnvironmentAgent,
     AgentCli,
-    AcpCli,
 }
 
 /**

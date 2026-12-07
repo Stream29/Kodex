@@ -21,6 +21,7 @@ import io.github.stream29.kodex.backend.http.BusinessCommandNonceHeader
 import io.github.stream29.kodex.backend.http.BusinessJson
 import io.github.stream29.kodex.cli.settings.SessionTitleSettings
 import io.github.stream29.kodex.clientagent.ClientAgentConfig
+import io.github.stream29.kodex.clientagent.ClientAgentConfigStore
 import io.github.stream29.kodex.clientagent.ClientAgentDaemon
 import io.github.stream29.kodex.clientagent.ClientAgentSessionState
 import io.github.stream29.kodex.env.protocol.EnvironmentId
@@ -85,7 +86,9 @@ val cloudAcpScheduleEndToEndTest by testSuite(
                         val script = fixture.root.resolve("scheduled_acp_fixture.py")
                         Files.writeString(script, scheduleTestProcess())
                         val cli = System.getenv("KODEX_TEST_CLOUD_CLI").orEmpty()
-                        withScheduleTestDaemon(url, environment, fixture, cli) { stopDaemon ->
+                        val auth = fixture.root.resolve("auth.yml")
+                        writeAcpCliLogin(auth, url, fixture.operator.plaintextToken)
+                        withScheduleTestDaemon(url, environment, fixture, cli, auth.toString()) { stopDaemon ->
                             cloud.environmentHub.environments.first { entries ->
                                 entries.any { it.environmentId == environment && cloud.environmentHub.activeGeneration(environment) != null }
                             }
@@ -93,7 +96,7 @@ val cloudAcpScheduleEndToEndTest by testSuite(
                                 val acp = httpAcpBusiness(ports.http)
                                 val profile = acp.upsertClientConfig(
                                     name = "schedule probe", environmentId = environment.value, command = "python3",
-                                    args = listOf(script.toString(), fixture.root.toString(), cli),
+                                    args = listOf(script.toString(), auth.toString(), cli),
                                 )
                                 val sid = acp.spawnSession(cwd = fixture.root.toString(), clientConfigId = profile.id).sessionId
                                 val receipt = acp.submitPrompt(sid, listOf(AcpPromptPart.Text("install schedule")), "install-schedule")
@@ -143,7 +146,7 @@ val cloudAcpScheduleEndToEndTest by testSuite(
 }
 
 private suspend fun CoroutineScope.withScheduleTestDaemon(
-    url: String, environment: EnvironmentId, fixture: FrontendHttpFixture, cli: String,
+    url: String, environment: EnvironmentId, fixture: FrontendHttpFixture, cli: String, auth: String,
     block: suspend (suspend () -> Unit) -> Unit,
 ) {
     if (cli.isEmpty()) {
@@ -159,30 +162,46 @@ private suspend fun CoroutineScope.withScheduleTestDaemon(
             withContext(NonCancellable) { daemon.shutdown() }
         }
     } else {
-        require(File(cli).canExecute()) { "KODEX_TEST_CLOUD_CLI must be an executable native CLI" }
-        val home = Files.createDirectory(fixture.root.resolve("native-daemon"))
-        val process = ProcessBuilder(
-            cli, "daemon", "run", "--backend-url", url, "--env-id", environment.value, "--name", "scheduled ACP fixture",
-            "--allow-insecure-local",
-        ).directory(home.toFile()).redirectErrorStream(true).redirectOutput(home.resolve("daemon.log").toFile()).apply {
-            environment()["HOME"] = home.toString()
-            environment()["KODEX_HOME"] = home.toString()
-            environment()["KODEX_AUTH_CONFIG"] = home.resolve("auth.yml").toString()
-            environment()["KODEX_AGENT_TOKEN"] = fixture.environment.plaintextToken
-            environment()["KODEX_AGENT_ID"] = "900"
-        }.start()
-        suspend fun stop() = withContext(NonCancellable + Dispatchers.IO) {
-            if (process.isAlive) process.destroy()
-            if (!process.waitFor(5, TimeUnit.SECONDS)) {
-                process.destroyForcibly()
-                process.waitFor()
-            }
+        withNativeAcpDaemon(url, environment, fixture, cli, auth, block)
+    }
+}
+
+internal fun writeAcpCliLogin(auth: java.nio.file.Path, url: String, token: String) {
+    Files.writeString(auth, "backend_url: $url\nclient_token: $token\n")
+}
+
+internal suspend fun withNativeAcpDaemon(
+    url: String, environment: EnvironmentId, fixture: FrontendHttpFixture, cli: String, auth: String,
+    block: suspend (suspend () -> Unit) -> Unit,
+) {
+    require(File(cli).canExecute()) { "KODEX_TEST_CLOUD_CLI must be an executable native CLI" }
+    val home = Files.createDirectory(fixture.root.resolve("native-daemon"))
+    val daemonConfig = Path(home.toString(), "daemon-auth.yml")
+    ClientAgentConfigStore.save(daemonConfig, ClientAgentConfig(
+        url, fixture.environment.plaintextToken, environment, "Native ACP fixture", allowInsecureLoopback = true,
+    ))
+    val process = ProcessBuilder(
+        cli, "daemon", "run", "--config", daemonConfig.toString(),
+    ).directory(home.toFile()).redirectErrorStream(true).redirectOutput(home.resolve("daemon.log").toFile()).apply {
+        environment().keys.removeIf { it.startsWith("KODEX_") }
+        environment()["HOME"] = home.toString()
+        environment()["KODEX_HOME"] = home.toString()
+        environment()["KODEX_AUTH_CONFIG"] = auth
+        environment()["KODEX_BACKEND_TOKEN"] = "fixture-daemon-inherited-sentinel"
+        environment()["KODEX_AGENT_TOKEN"] = fixture.environment.plaintextToken
+        environment()["KODEX_AGENT_ID"] = "900"
+    }.start()
+    suspend fun stop() = withContext(NonCancellable + Dispatchers.IO) {
+        if (process.isAlive) process.destroy()
+        if (!process.waitFor(5, TimeUnit.SECONDS)) {
+            process.destroyForcibly()
+            process.waitFor()
         }
-        try {
-            block { stop() }
-        } finally {
-            stop()
-        }
+    }
+    try {
+        block { stop() }
+    } finally {
+        stop()
     }
 }
 
@@ -195,12 +214,13 @@ private fun scheduleTestProcess(): String {
     return """
         import json, os, subprocess, sys, time, urllib.request, uuid
 
-        home, cli = sys.argv[1:]
+        auth, cli = sys.argv[1:]
         sid = os.environ["KODEX_ACP_SESSION_ID"]
         external = "test-process-" + sid
         assert not os.environ.get("KODEX_AGENT_ID")
         assert not os.environ.get("KODEX_AGENT_TOKEN")
-        os.environ.update(HOME=home, KODEX_HOME=home, KODEX_AUTH_CONFIG=home + "/no-auth.yml")
+        assert os.environ.get("KODEX_BACKEND_TOKEN") == ""
+        os.environ["KODEX_AUTH_CONFIG"] = auth
 
         def schedule():
             if cli:
@@ -212,7 +232,8 @@ private fun scheduleTestProcess(): String {
                 return
             url = os.environ["KODEX_BACKEND_URL"] + "$schedulePath".replace("{acpSessionId}", sid)
             headers = {
-                "Authorization": "Bearer " + os.environ["KODEX_BACKEND_TOKEN"],
+                "Authorization": "Bearer " + next(line.removeprefix("client_token: ").strip()
+                    for line in open(auth) if line.startswith("client_token: ")),
                 "X-Kodex-Protocol": "$BackendBusinessProtocol",
                 "Accept": "application/json",
                 "Content-Type": "application/json",

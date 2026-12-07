@@ -711,7 +711,7 @@ internal class LocalMultiplexedSession(
             BusinessCaller.OperatorCookie -> if (route.requiresBearer) {
                 rejectBusiness(BusinessErrorCode.SQL_REQUIRES_OPERATOR_BEARER)
             }
-            BusinessCaller.OperatorBearer, BusinessCaller.AgentCli, BusinessCaller.AcpCli -> Unit
+            BusinessCaller.OperatorBearer, BusinessCaller.AgentCli -> Unit
         }
     }
 }
@@ -720,5 +720,4 @@ private fun credentialDigest(key: BusinessCredentialKey): String = when (key) {
     is BusinessCredentialKey.Browser -> "browser:${key.sessionHash}"
     is BusinessCredentialKey.Device -> "device:${key.tokenId}"
     is BusinessCredentialKey.AgentCli -> "cli:${key.credentialId}"
-    is BusinessCredentialKey.AcpCli -> "acpcli:${key.credentialId}"
 }

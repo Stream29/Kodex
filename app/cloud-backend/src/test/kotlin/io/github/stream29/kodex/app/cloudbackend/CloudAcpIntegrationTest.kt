@@ -273,11 +273,7 @@ val cloudAcpIntegrationTest by testSuite(
                                     val mainBridge = peer.opens.receive()
                                     assertEquals(main.command, mainBridge.command)
                                     assertEquals(mainBridge.bridgeId to "/work", peer.directories.receive())
-                                    val acpCli = mainBridge.scopedToken(url, session.sessionId)
-                                    assertEquals(
-                                        AcpCliHostKey(session.sessionId, mainBridge.bridgeId, acpTestEnv, mainBridge.generation),
-                                        cloud.environmentHub.acpCliRegistry.verify(acpCli)?.hostKey,
-                                    )
+                                    mainBridge.assertManagedEnvironment(url, session.sessionId)
                                     assertTrue(acp.streamCatalogNonce().first() > beforeSpawn)
                                     assertEquals("ACP fixture", session.environmentName)
                                     assertEquals(main.id, session.clientConfigId)
@@ -305,12 +301,20 @@ val cloudAcpIntegrationTest by testSuite(
                                     val secondBridge = peer.opens.receive()
                                     assertEquals(main.command, secondBridge.command)
                                     assertEquals(secondBridge.bridgeId to "/agent-bound", peer.directories.receive())
-                                    val secondToken = secondBridge.scopedToken(url, secondAcp.sessionId)
-                                    assertTrue(secondToken != acpCli)
-                                    verifyAcpCliBusinessAuth(
-                                        it, url, acpCli, secondToken, cli, session.sessionId, secondAcp.sessionId, agentId,
+                                    secondBridge.assertManagedEnvironment(url, secondAcp.sessionId)
+                                    val localLogin = fixture.tokens.createToken("local ACP CLI login").plaintextToken
+                                    verifyAcpBusinessWithLocalLogin(
+                                        it, url, localLogin, operator, cli, session.sessionId, secondAcp.sessionId, agentId,
                                     )
-                                    assertEquals(403, http.get("$url/api/v1/auth/session") { bearerAuth(acpCli) }.status.value)
+                                    for (retired in listOf("kdx_acp_obsolete", "acpcli_obsolete")) {
+                                        withBearerBusinessHttpClient(url, retired, { config -> HttpClient(CIO) { config(this) } }) { retiredHttp ->
+                                            val failure = assertFailsWith<BusinessCallException> {
+                                                retiredHttp.unary(G.getEnvironments, Unit, Unit)
+                                            }
+                                            assertEquals(BusinessErrorCode.UNAUTHENTICATED,
+                                                assertIs<BusinessCallFailure.Reported>(failure.failure).error.code)
+                                        }
+                                    }
                                     val args = listOf("--acp", "two words")
                                     val profile = acp.upsertClientConfig(
                                         id = "fixture-custom", name = "Custom", environmentId = acpTestEnv.value,
@@ -338,7 +342,7 @@ val cloudAcpIntegrationTest by testSuite(
                                         cwd = "/profiled", clientConfigId = profile.id, configOverrides = mapOf("model" to "quality"),
                                     )
                                     val sessionBridge = peer.opens.receive()
-                                    val profileToken = sessionBridge.scopedToken(url, profiled.sessionId)
+                                    sessionBridge.assertManagedEnvironment(url, profiled.sessionId)
                                     assertTrue(sessionBridge.bridgeId != probeBridge.bridgeId)
                                     assertEquals(profile.command, sessionBridge.command)
                                     assertEquals(sessionBridge.bridgeId to "/profiled", peer.directories.receive())
@@ -378,7 +382,6 @@ val cloudAcpIntegrationTest by testSuite(
                                     assertTrue(acp.deleteSession(profiled.sessionId))
                                     assertTrue(acp.deleteClientConfig(profile.id))
                                     assertFalse(acp.deleteClientConfig(profile.id))
-                                    assertAcpCliRevoked(url, profileToken)
                                     assertEquals(sessionBridge.bridgeId, peer.bridgeCloses.receive())
                                     assertIs<AcpSessionStateValue.Idle>(acp.getSession(other.sessionId).state)
                                     acp.keepSessionAlive(session.sessionId)
@@ -402,9 +405,9 @@ val cloudAcpIntegrationTest by testSuite(
                                     assertEquals(1, acp.countCommitsIn(session.sessionId, 0, 0, userTypes))
                                     val first = acp.queryCommits(session.sessionId, 0, 0, userTypes, AcpCommitDirection.Desc, 1)
                                     assertEquals(0, first.records.single().commitIndex)
-                                    withBearerBusinessHttpClient(url, acpCli, { config -> HttpClient(CIO) { config(this) } }) { cliHttp ->
-                                        val scoped = httpAcpBusiness(cliHttp)
-                                        val ask = scoped.createAcpAskUser(
+                                    withBearerBusinessHttpClient(url, localLogin, { config -> HttpClient(CIO) { config(this) } }) { cliHttp ->
+                                        val local = httpAcpBusiness(cliHttp)
+                                        val ask = local.createAcpAskUser(
                                             session.sessionId,
                                             AcpAskUserArgs(listOf(AcpAskUserQuestion("q", "Choice", "Proceed?"))),
                                             waitForAnswer = true,
@@ -421,7 +424,7 @@ val cloudAcpIntegrationTest by testSuite(
                                         ).first()
                                         assertTrue(stillRunning.timedOut, "An ACP CLI wait for an answer does not stop the turn")
                                         val answer = AcpAskUserAnswer(mapOf("q" to AcpAskUserQuestionAnswer(listOf("Yes"))))
-                                        val waiting = async { scoped.awaitAcpAskUserAnswer(session.sessionId, ask.askId) }
+                                        val waiting = async { local.awaitAcpAskUserAnswer(session.sessionId, ask.askId) }
                                         assertEquals(answer, acp.submitAcpAskUserAnswer(session.sessionId, ask.askId, answer).answer)
                                         assertEquals(answer, waiting.await())
                                         assertNull(acp.getSession(session.sessionId).pendingAsk)
@@ -509,15 +512,14 @@ val cloudAcpIntegrationTest by testSuite(
                                     assertEquals(0, acp.countCommitsIn(session.sessionId, 0, Int.MAX_VALUE, setOf(AcpCommitType.ToolCall)))
                                     verifyStopAndSubmitViaHttp(acp, peer, secondAcp.sessionId)
                                     peer.exitBridges.send(secondBridge)
-                                    while (cloud.environmentHub.acpCliRegistry.verify(secondToken) != null) delay(10)
-                                    assertAcpCliRevoked(url, secondToken)
-                                    val otherToken = otherBridge.scopedToken(url, other.sessionId)
-                                    assertNotNull(cloud.environmentHub.acpCliRegistry.verify(otherToken))
+                                    while (acp.getSession(secondAcp.sessionId).state !is AcpSessionStateValue.Detached) delay(10)
+                                    otherBridge.assertManagedEnvironment(url, other.sessionId)
                                     checkNotNull(cloud.environmentHub.acpSessions).detachSession(other.sessionId)
-                                    assertAcpCliRevoked(url, otherToken)
                                     socket.cancelAndJoin()
                                     while (acp.getSession(session.sessionId).online) delay(10)
-                                    assertAcpCliRevoked(url, acpCli)
+                                    withBearerBusinessHttpClient(url, localLogin, { config -> HttpClient(CIO) { config(this) } }) { local ->
+                                        assertTrue(local.unary(G.getEnvironments, Unit, Unit).any { it.environmentId == acpTestEnv })
+                                    }
                                     assertIs<AcpSessionStateValue.Detached>(acp.getSession(session.sessionId).state)
                                     assertTrue(acp.listClientConfigs().none { it.online })
 
@@ -622,16 +624,14 @@ private suspend fun verifyStopAndSubmitViaHttp(acp: AcpBusiness, peer: AcpTestPe
     peer.replies.send("cancelled")
 }
 
-private fun FrameMessage.AcpBridgeOpen.scopedToken(url: String, sessionId: AcpSessionId): String {
-    assertEquals(sessionId.value.toString(), environment["KODEX_ACP_SESSION_ID"])
-    assertEquals(url, environment["KODEX_BACKEND_URL"])
-    return assertNotNull(environment["KODEX_BACKEND_TOKEN"]).also {
-        assertTrue(it.startsWith(AcpCliTokenPrefix))
-        assertFalse(toString().contains(it))
-    }
+private fun FrameMessage.AcpBridgeOpen.assertManagedEnvironment(url: String, sessionId: AcpSessionId) {
+    assertEquals(
+        mapOf("KODEX_ACP_SESSION_ID" to sessionId.value.toString(), "KODEX_BACKEND_URL" to url, "KODEX_BACKEND_TOKEN" to ""),
+        environment,
+    )
 }
 
-private suspend fun verifyAcpCliBusinessAuth(
+private suspend fun verifyAcpBusinessWithLocalLogin(
     operator: BusinessHttpClient, url: String, bearer: String, otherBearer: String,
     agentBearer: String, own: AcpSessionId, other: AcpSessionId, agentId: AgentId,
 ) {
@@ -701,17 +701,6 @@ private suspend fun verifyAcpCliBusinessAuth(
         }
         assertTrue(operator.unary(G.listAllSchedules, Unit, Unit).none { it.record.scheduleId == schedule.scheduleId })
     }
-}
-
-private suspend fun assertAcpCliRevoked(url: String, bearer: String) {
-    withBearerBusinessHttpClient(url, bearer, { config -> HttpClient(CIO) { config(this) } }) { http ->
-        assertAcpCliError(BusinessErrorCode.UNAUTHENTICATED) { http.unary(G.getEnvironments, Unit, Unit) }
-    }
-}
-
-private inline fun assertAcpCliError(code: BusinessErrorCode, call: () -> Unit) {
-    val failure = assertFailsWith<BusinessCallException> { call() }
-    assertEquals(code, assertIs<BusinessCallFailure.Reported>(failure.failure).error.code)
 }
 
 private inline fun assertAcpClientConfigConflict(call: () -> Unit) {

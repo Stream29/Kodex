@@ -61,7 +61,6 @@ import io.ktor.server.sessions.Sessions
 import io.ktor.server.sessions.cookie
 import io.ktor.server.sessions.get
 import io.ktor.server.sessions.sessions
-import io.ktor.util.AttributeKey
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.EncodeDefault
@@ -78,11 +77,6 @@ internal const val CloudSessionCookieName: String = "kodex_session"
 internal const val MaxJsonBodyBytes: Int = 16_384
 
 internal const val AgentBearerAuth: String = "agent-bearer"
-
-private val AcpCliRegistryKey = AttributeKey<AcpCliCredentialRegistry>("AcpCliCredentialRegistry")
-
-internal val ApplicationCall.acpCliRegistry: AcpCliCredentialRegistry?
-    get() = application.attributes.getOrNull(AcpCliRegistryKey)
 
 internal val ApplicationWasm: ContentType = ContentType("application", "wasm")
 
@@ -126,7 +120,6 @@ internal data class AuthenticatedPrincipal(
     val viaCookie: Boolean,
     val sessionId: String? = null,
     val agentCliCredential: ActiveAgentCliCredential? = null,
-    val acpCliCredential: ActiveAcpCliCredential? = null,
     val expiresAt: Instant? = null,
 )
 
@@ -246,11 +239,7 @@ internal fun Application.installCloudCallObservabilityAndCompression() {
     }
 }
 
-internal fun Application.installCloudSessionCredentials(
-    config: CloudBackendServerConfig,
-    acpCliRegistry: AcpCliCredentialRegistry?,
-) {
-    acpCliRegistry?.let { attributes.put(AcpCliRegistryKey, it) }
+internal fun Application.installCloudSessionCredentials(config: CloudBackendServerConfig) {
     install(Sessions) {
         cookie<CloudSessionCookie>(CloudSessionCookieName) {
             serializer = object : SessionSerializer<CloudSessionCookie> {
@@ -273,12 +262,11 @@ internal fun Application.installCloudSecurityAndAuthPlugins(
     database: PostgresDatabase,
     tokenStore: PostgresDeviceTokenStore,
     agentCliRegistry: AgentCliCredentialRegistry,
-    acpCliRegistry: AcpCliCredentialRegistry? = null,
 ) {
     install(DefaultHeaders) {
         header("X-Content-Type-Options", "nosniff")
     }
-    installCloudSessionCredentials(config, acpCliRegistry)
+    installCloudSessionCredentials(config)
     install(Authentication) {
         bearer(AgentBearerAuth) {
             authHeader { call -> call.singleAuthHeaderOrNull() }
@@ -286,16 +274,6 @@ internal fun Application.installCloudSecurityAndAuthPlugins(
                 val rawToken = credential.token.trim()
                 if (rawToken.isEmpty()) {
                     return@authenticate rejectAuth(HttpStatusCode.Unauthorized, "EnvironmentAgent Bearer token is required.")
-                }
-                if (rawToken.startsWith(AcpCliTokenPrefix)) {
-                    return@authenticate if (acpCliRegistry?.verify(rawToken) == null) {
-                        rejectAuth(HttpStatusCode.Unauthorized, "Invalid or revoked EnvironmentAgent token.")
-                    } else {
-                        rejectAuth(
-                            HttpStatusCode.Forbidden,
-                            "Token role ${TokenRole.AcpCli} is forbidden on $AgentConnectWebSocketPath.",
-                        )
-                    }
                 }
                 if (agentCliRegistry.verify(rawToken) != null) {
                     return@authenticate rejectAuth(
@@ -427,18 +405,6 @@ internal suspend fun ApplicationCall.resolveOptionalSessionPrincipal(
         ?.blob
         ?.trim()
     if (!bearer.isNullOrEmpty()) {
-        if (bearer.startsWith(AcpCliTokenPrefix)) {
-            val activeCli = acpCliRegistry?.verify(bearer) ?: return null
-            return AuthenticatedPrincipal(
-                tokenId = activeCli.credentialId,
-                label = null,
-                role = TokenRole.AcpCli,
-                boundEnvironmentId = activeCli.hostKey.environmentId,
-                viaCookie = false,
-                acpCliCredential = activeCli,
-                expiresAt = activeCli.expiresAt,
-            )
-        }
         agentCliRegistry.verify(bearer)?.let { activeCli ->
             return AuthenticatedPrincipal(
                 tokenId = activeCli.credentialId,

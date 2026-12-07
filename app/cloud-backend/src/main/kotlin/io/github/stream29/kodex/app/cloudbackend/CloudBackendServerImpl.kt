@@ -183,7 +183,6 @@ public suspend fun <R> withCloudBackendServer(
     )
     val awaitEvents = AwaitEventsCoordinator(awaitEventSources::observe, activeHub.clock)
     val businessSubscriptions = CloudBusinessSubscriptions(backgroundScope, config)
-    activeHub.acpCliRegistry.onRevoked = businessSubscriptions::revokeAcpCli
     val businessAuthentication = CloudBusinessAuthentication(
         config, trustedProxies, database, tokenStore, effectiveRegistry,
     ) { host ->
@@ -246,7 +245,7 @@ public suspend fun <R> withCloudBackendServer(
         installTrustedForwardedHeaders(trustedProxies)
         installCloudJsonAndStatusPages()
         installCloudCallObservabilityAndCompression()
-        installCloudSecurityAndAuthPlugins(config, trustedProxies, database, tokenStore, effectiveRegistry, activeHub.acpCliRegistry)
+        installCloudSecurityAndAuthPlugins(config, trustedProxies, database, tokenStore, effectiveRegistry)
 
         install(WebSockets) {
             maxFrameSize = 16L * 1024L * 1024L
@@ -413,7 +412,6 @@ public suspend fun <R> withCloudBackendServer(
                         turnWorkerScope?.cancelAndJoin()
                         drainSessionsOnShutdown()
                     } finally {
-                        activeHub.acpCliRegistry.onRevoked = null
                         effectiveRegistry.setRevocationListener(null)
                         effectiveRegistry.revokeAll()
                         runCatching { notificationHookDispatcher.closeAndJoin() }

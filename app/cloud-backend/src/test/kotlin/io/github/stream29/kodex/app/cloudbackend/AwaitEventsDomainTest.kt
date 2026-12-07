@@ -2,7 +2,6 @@ package io.github.stream29.kodex.app.cloudbackend
 
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
-import io.github.stream29.kodex.acp.contract.AcpSessionId
 import io.github.stream29.kodex.acp.contract.AcpSessionStateValue
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.backend.BackendBusinessProtocol
@@ -186,11 +185,11 @@ val awaitEventsCoordinatorTest by testSuite(compartment = { TestCompartment.Real
 }
 
 val awaitEventsHttpTest by testSuite(compartment = { TestCompartment.RealTime }) {
-    test("G79 permits operator bearer/cookie and both CLI credentials but rejects environment agents") {
+    test("G79 permits operator bearer/cookie and AgentCli but rejects daemon and former ACP credentials") {
         val coordinator = TestAwaitSources(ready = true).coordinator
         withAwaitHttp(coordinator) { f ->
             val request = AwaitEventsRequest(examples.keys.toList())
-            val auth = listOf("operator", "cookie", f.agentCli, f.acpCli)
+            val auth = listOf("operator", "cookie", f.agentCli)
             for (credential in auth) {
                 val response = f.client.post(f.url) { f.request(this, credential, request) }
                 assertEquals(HttpStatusCode.OK, response.status)
@@ -199,6 +198,7 @@ val awaitEventsHttpTest by testSuite(compartment = { TestCompartment.RealTime })
                 assertEquals(false, result.timedOut)
             }
             f.assertError("environment", request.toWire(), BusinessErrorCode.FORBIDDEN)
+            f.assertError("kdx_acp_obsolete", request.toWire(), BusinessErrorCode.UNAUTHENTICATED)
             f.assertError(null, request.toWire(), BusinessErrorCode.UNAUTHENTICATED)
             f.assertError("cookie", request.toWire(), BusinessErrorCode.FORBIDDEN, csrf = false)
         }
@@ -272,7 +272,6 @@ private class AwaitHttpFixture(
     val client: HttpClient,
     private val origin: String,
     val agentCli: String,
-    val acpCli: String,
 ) {
     val url = "$origin${GlobalBusinessRoutes.awaitEvents.pathTemplate}"
 
@@ -331,10 +330,7 @@ private suspend fun withAwaitHttp(
     val environment = EnvironmentId("await-event-fixture")
     val generation = ConnectionGeneration(1)
     val agentHost = AgentCliHostKey(AgentId(11), "invocation", environment, generation)
-    val acpHost = AcpCliHostKey(AcpSessionId(13), "bridge", environment, generation)
-    val acpRegistry = AcpCliCredentialRegistry(Any(), isLiveBridge = { it == acpHost })
     val agentToken = agentRegistry.issue(agentHost).plaintextToken
-    val acpToken = acpRegistry.issue(acpHost)
     val operator = DeviceTokenRecord("op", "operator", createdAt = clock.now())
     val daemon = DeviceTokenRecord("env", "environment", TokenRole.EnvironmentAgent, environment, clock.now())
     val browser = VerifiedBrowserSession(BrowserAuthMethod.DeviceToken, operator, Clock.System.now() + 60.seconds)
@@ -353,7 +349,7 @@ private suspend fun withAwaitHttp(
     )
     val subscriptions = CloudBusinessSubscriptions(this, config)
     val netty = embeddedServer(Netty, configure = { connector { host = config.host; port = config.port } }) {
-        installCloudSessionCredentials(config, acpRegistry)
+        installCloudSessionCredentials(config)
         routing {
             installCloudBusinessRoutes(
                 authentication, subscriptions, CloudCommandAdmission(null, "await-http-fixture"),
@@ -367,7 +363,7 @@ private suspend fun withAwaitHttp(
     try {
         netty.startSuspend(wait = false)
         val origin = "http://127.0.0.1:${netty.engine.resolvedConnectors().single().port}"
-        HttpClient(CIO).use { test(AwaitHttpFixture(it, origin, agentToken, acpToken)) }
+        HttpClient(CIO).use { test(AwaitHttpFixture(it, origin, agentToken)) }
     } finally {
         withContext(NonCancellable) {
             subscriptions.stop()

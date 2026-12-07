@@ -54,32 +54,27 @@ internal class HubAcpEnvironmentBridgeProvider(
         sessionId: AcpSessionId?,
     ): Pair<Long, AcpTransport> {
         require(command.isNotBlank()) { "ACP bridge command must not be blank." }
-        val (live, transport, environment) = synchronized(hub.stateLock) {
+        val environment = sessionId?.let {
+            val backendUrl = backendUrlProvider().trim()
+            check(backendUrl.isNotEmpty()) { "The ACP backend URL is not available." }
+            mapOf(
+                "KODEX_ACP_SESSION_ID" to it.value.toString(),
+                "KODEX_BACKEND_URL" to backendUrl,
+                // Override a token inherited from the daemon so the CLI uses its local login.
+                "KODEX_BACKEND_TOKEN" to "",
+            )
+        }.orEmpty()
+        val (live, transport) = synchronized(hub.stateLock) {
             val live = hub.liveSessions[EnvironmentId(environmentId)]?.takeIf { !it.closed }
                 ?: error("The ACP environment is no longer available.")
             check(live.supportsAcpClientProfiles && live.supportsAcpBridgeEnvironment) {
                 "The environment daemon must be upgraded to open ACP bridges."
             }
-            val transport = EnvironmentAcpTransport(live, sessionId) { closed ->
+            val transport = EnvironmentAcpTransport(live) { closed ->
                 synchronized(hub.stateLock) { live.acpBridges.remove(closed.bridgeId, closed) }
-                closed.hostKey?.let(hub.acpCliRegistry::revoke)
             }
             live.acpBridges[transport.bridgeId] = transport
-            try {
-                val environment = transport.hostKey?.let { host ->
-                    val backendUrl = backendUrlProvider().trim()
-                    check(backendUrl.isNotEmpty()) { "The ACP backend URL is not available." }
-                    mapOf(
-                        "KODEX_ACP_SESSION_ID" to host.sessionId.value.toString(),
-                        "KODEX_BACKEND_URL" to backendUrl,
-                        "KODEX_BACKEND_TOKEN" to hub.acpCliRegistry.issue(host),
-                    )
-                }.orEmpty()
-                Triple(live, transport, environment)
-            } catch (failure: Throwable) {
-                transport.end("Failed to prepare ACP bridge", notifyDaemon = false)
-                throw failure
-            }
+            live to transport
         }
         try {
             val ready = withTimeoutOrNull(10_000) {
@@ -101,11 +96,9 @@ internal class HubAcpEnvironmentBridgeProvider(
 /** One ordered byte stream, bound to the socket and never redirected to a replacement connection. */
 internal class EnvironmentAcpTransport(
     private val live: LiveAgentSession,
-    sessionId: AcpSessionId?,
     private val release: (EnvironmentAcpTransport) -> Unit,
 ) : AcpTransport {
     override val bridgeId: String = UUID.randomUUID().toString()
-    val hostKey: AcpCliHostKey? = sessionId?.let { AcpCliHostKey(it, bridgeId, live.environmentId, live.generation) }
     private val open = AtomicBoolean(true)
     private val ready = CompletableDeferred<Unit>()
     private val bytes = Channel<ByteArray>(32)

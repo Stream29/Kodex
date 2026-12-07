@@ -250,7 +250,7 @@ internal class CloudBusinessRoutes(
                 BusinessCaller.OperatorCookie -> if (spec.requiresBearer) {
                     rejectBusiness(BusinessErrorCode.SQL_REQUIRES_OPERATOR_BEARER)
                 }
-                BusinessCaller.OperatorBearer, BusinessCaller.AgentCli, BusinessCaller.AcpCli -> Unit
+                BusinessCaller.OperatorBearer, BusinessCaller.AgentCli -> Unit
             }
             identity
         }
