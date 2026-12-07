@@ -38,7 +38,8 @@ private fun BoxScope.DirectoryDialog(
     val width = (terminal.size.columns - 4).coerceIn(1, 84)
     val listRows = (terminal.size.rows - 9).coerceIn(1, 16)
     val choices = presentation.environmentChoices
-    val chooseEnvironment = presentation.onChooseEnvironment?.takeIf { choices.isNotEmpty() }
+    val manageClients = presentation.onManageAcpClients
+    val chooseEnvironment = presentation.onChooseEnvironment?.takeIf { choices.isNotEmpty() || manageClients != null }
     val environmentDropdown = if (chooseEnvironment != null) rememberTuiDropdownState() else null
     val selectFocus = remember { FocusRequester() }
     val envBadge = presentation.environmentLabel?.takeIf(String::isNotBlank)
@@ -141,6 +142,10 @@ private fun BoxScope.DirectoryDialog(
                     },
                 ) { Text(option.label) }
             }
+            if (manageClients != null) TuiPopupMenuItem(key = "manage-acp-clients", onClick = {
+                environmentDropdown.dismiss()
+                manageClients()
+            }) { Text("Manage ACP clients in Settings…") }
         }
     }
 }

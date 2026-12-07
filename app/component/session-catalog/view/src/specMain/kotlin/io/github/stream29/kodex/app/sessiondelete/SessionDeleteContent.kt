@@ -14,5 +14,6 @@ public expect fun SessionDeleteContent(
     viewModel: SessionDeleteViewModel,
     onCancel: () -> Unit,
     onResult: (Boolean) -> Unit,
+    onFailure: (Throwable) -> Unit = { throw it },
     frame: @Composable (content: @Composable () -> Unit) -> Unit = { it() },
 ): Unit

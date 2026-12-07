@@ -11,7 +11,7 @@ import com.jakewharton.mosaic.ui.BoxScope
 import com.jakewharton.mosaic.ui.Column
 import com.jakewharton.mosaic.ui.Text
 import com.jakewharton.mosaic.ui.unit.IntOffset
-import io.github.stream29.kodex.app.sessioncatalog.contract.SessionCatalogEntry
+import io.github.stream29.kodex.app.sessioncatalog.contract.SessionCatalogRow
 import io.github.stream29.kodex.cli.components.RunningIndicatorFrames
 import io.github.stream29.kodex.cli.components.TuiButton
 import io.github.stream29.kodex.cli.components.TuiContextMenu
@@ -26,7 +26,7 @@ import io.github.stream29.kodex.cli.components.tuiPopupAnchor
 /** Row helper: primary click opens; secondary click/Menu/Shift-F10 supplies its exact anchor. */
 @Composable
 internal fun SessionCatalogRow(
-    entry: SessionCatalogEntry,
+    entry: SessionCatalogRow,
     maximumLabelColumns: Int,
     runningIndicatorFrame: String = RunningIndicatorFrames.first(),
     indentColumns: Int = 0,
@@ -62,13 +62,13 @@ internal fun SessionCatalogRow(
  */
 @Composable
 internal fun BoxScope.SessionCatalogContextMenuPopup(
-    entry: SessionCatalogEntry,
+    entry: SessionCatalogRow,
     anchor: TuiPopupAnchor,
     clickPosition: IntOffset?,
     onDismissRequest: () -> Unit,
     onArchive: () -> Unit,
     onUnarchive: () -> Unit,
-    onDelete: () -> Unit,
+    onDelete: (() -> Unit)?,
     createdAt: String? = null,
     updatedAt: String? = null,
     onRename: (() -> Unit)? = null,
@@ -82,8 +82,8 @@ internal fun BoxScope.SessionCatalogContextMenuPopup(
     ) {
         TuiPopupMenuItem(key = "session-index-information", onClick = {}, enabled = false) {
             Column {
-                Text("Index: ${entry.rootAgentId}")
-                if (!entry.environmentId.isNullOrBlank()) Text("Environment: ${entry.environmentId}")
+                Text("Index: ${entry.displayId}")
+                if (entry.environmentId.isNotBlank()) Text("Environment: ${entry.environmentId}")
                 if (createdAt != null) Text("Created at: $createdAt")
                 if (updatedAt != null) Text("Updated at: $updatedAt")
             }
@@ -98,7 +98,7 @@ internal fun BoxScope.SessionCatalogContextMenuPopup(
         ) { Text(if (entry.archived) "Unarchive" else "Archive") }
         // Exact menu admission clears its own request. Generic pre-action dismissal
         // would clear that identity before consume() and reject every valid command.
-        TuiPopupMenuItem(key = "delete", onClick = onDelete, dismissOnClick = false) { Text("Delete") }
+        if (onDelete != null) TuiPopupMenuItem(key = "delete", onClick = onDelete, dismissOnClick = false) { Text("Delete") }
     }
 }
 

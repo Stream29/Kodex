@@ -13,7 +13,8 @@ import io.github.stream29.kodex.app.acp.AcpSessionTabState
 import io.github.stream29.kodex.app.acp.AcpSessionTabViewModel
 import io.github.stream29.kodex.app.agent.contract.AgentShellSession
 import io.github.stream29.kodex.app.agent.contract.AgentViewModel
-import io.github.stream29.kodex.app.application.contract.AcpSessionDeleteViewModel
+import io.github.stream29.kodex.app.sessiondelete.contract.SessionDeleteViewModel
+import io.github.stream29.kodex.app.sessioncatalog.contract.SessionRef
 import io.github.stream29.kodex.app.application.contract.ApplicationPopupState
 import io.github.stream29.kodex.app.session.contract.AgentTabViewModel
 import io.github.stream29.kodex.app.session.contract.PersistedSessionLifecycleState
@@ -50,8 +51,8 @@ val applicationOverlaysTest by testSuite {
         }
         assertFalse(state.dismissMenu(builtIn))
         assertFalse(state.dismissMenu(side))
-        val popup = ApplicationPopupState.DeleteAcpSession(object : AcpSessionDeleteViewModel {
-            override val sessionId = OverlayAcpTab.sessionId
+        val popup = ApplicationPopupState.DeleteSession(object : SessionDeleteViewModel {
+            override val ref = SessionRef.Acp(OverlayAcpTab.sessionId)
             override val name = null
             override val isActive = true
             override suspend fun delete() = error("The overlay does not run commands")

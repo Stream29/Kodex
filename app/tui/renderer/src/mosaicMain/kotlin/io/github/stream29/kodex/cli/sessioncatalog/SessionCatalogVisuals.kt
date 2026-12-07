@@ -5,22 +5,22 @@ import com.jakewharton.mosaic.text.SpanStyle
 import com.jakewharton.mosaic.text.buildAnnotatedString
 import com.jakewharton.mosaic.text.withStyle
 import com.jakewharton.mosaic.ui.TextStyle
-import io.github.stream29.kodex.app.sessioncatalog.contract.SessionCatalogEntry
+import io.github.stream29.kodex.app.sessioncatalog.contract.SessionCatalogRow
 import io.github.stream29.kodex.cli.components.RunningIndicatorFrames
 import io.github.stream29.kodex.cli.components.ellipsizeToTerminalWidth
 import io.github.stream29.kodex.utils.terminaltext.terminalCellWidth
 import kotlin.time.Clock
 import kotlin.time.Instant
 
-internal fun SessionCatalogEntry.sessionBrowserLabel(
+internal fun SessionCatalogRow.sessionBrowserLabel(
     maximumColumns: Int,
     now: Instant = Clock.System.now(),
     runningFrame: String = RunningIndicatorFrames.first(),
     showEnvironmentTag: Boolean = false,
 ): AnnotatedString {
-    val label = name ?: "Session $rootAgentId"
+    val label = title
     val title = if (running) runningFrame + label else label
-    val envPart = environmentId?.takeIf { showEnvironmentTag && it.isNotBlank() }?.let { " [$it]" }.orEmpty()
+    val envPart = environmentId.takeIf { showEnvironmentTag && it.isNotBlank() }?.let { " [$it]" }.orEmpty()
     val timePart = updatedAt?.relativeTimeFrom(now)?.let { " $it" }.orEmpty()
     val suffix = envPart + timePart
     if (suffix.isEmpty()) {

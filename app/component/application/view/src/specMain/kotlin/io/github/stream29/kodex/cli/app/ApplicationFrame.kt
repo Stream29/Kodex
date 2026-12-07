@@ -7,6 +7,7 @@ import io.github.stream29.kodex.app.application.contract.*
 import io.github.stream29.kodex.app.session.contract.PersistedSessionLifecycleState
 import io.github.stream29.kodex.app.session.contract.PersistedSessionViewModel
 import io.github.stream29.kodex.app.session.contract.AgentTabViewModel
+import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupFocus
 import io.github.stream29.kodex.cli.historyindex.HistoryIndexNavigation
 
 /** Read-only observations frozen for one root composition; no registry, execution or writable state. */
@@ -22,6 +23,10 @@ public interface ApplicationFrame {
 @Composable
 public expect fun collectApplicationFrame(viewModel: ApplicationViewModel): ApplicationFrame
 
+/** Focus by typed root/ACP identity, with a group key when the current workspace is known. */
+@Composable
+public expect fun collectSessionGroupFocus(viewModel: ApplicationViewModel, frame: ApplicationFrame): SessionGroupFocus?
+
 /** Borrowed Agent surface or the existing loading/failure/closed message; never creates a Session. */
 @Composable
 public expect fun ApplicationPersistedSurfaceContent(
@@ -32,6 +37,7 @@ public expect fun ApplicationPersistedSurfaceContent(
 
 /** Captured root targets; callers never replace them with the selected tab after suspension. */
 public interface ApplicationRootActions {
+    public fun openNewSession()
     public fun browseWorkingDirectory(owner: AgentSettingsViewModel): Unit
     /** Opens Current Session for a captured target, or New Session for the singleton draft. */
     public fun openSettings(target: PersistedSessionViewModel?): Unit

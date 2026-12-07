@@ -7,7 +7,7 @@ import io.github.stream29.kodex.app.sessioncatalog.contract.key
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 
-internal const val UnboundEnvironmentTitle: String = "未绑定环境"
+internal const val UnboundEnvironmentTitle: String = "Unbound environment"
 
 internal fun SessionGroupsState.rows(
     focus: SessionGroupFocus?,
@@ -15,7 +15,7 @@ internal fun SessionGroupsState.rows(
 ): List<SessionGroupRow> {
     val groups = visibleGroups ?: return listOf(SessionGroupRow.Loading)
     val envById = environments.associateBy { it.environmentId.value }
-    val environmentIds = (sessionEnvironmentIds + envById.keys).distinct()
+    val environmentIds = groups.map { it.environmentId }.distinct()
     if (environmentIds.isEmpty()) return listOf(SessionGroupRow.Empty)
     val groupsByEnv = groups.groupBy { it.environmentId }
     return buildList {
@@ -33,47 +33,40 @@ internal fun SessionGroupsState.rows(
                     expanded = envExpanded,
                     hasRunning = envGroups.any { it.hasRunning },
                     directoryCount = envGroups.size,
-                    showArchived = showsArchivedInEnvironment(envId),
                 ),
             )
             if (!envExpanded) return@forEach
             // Disambiguate duplicate directory basenames only within the same environment.
             val labels = groupLabels(envGroups.map { it.cwd })
-            envGroups.forEach { group ->
+            envGroups.forEach groupRows@{ group ->
                 val key = group.key
                 val cwd = group.cwd
                 val (title, subtitle) = labels.getValue(cwd)
                 val expanded = isDirectoryExpanded(key, focus)
-                val showArchived = includesArchived(group)
                 add(
                     SessionGroupRow.Header(
                         cwd = cwd,
                         title = title,
                         subtitle = subtitle,
                         expanded = expanded,
-                        showArchived = showArchived,
                         hasRunning = group.hasRunning,
-                        canToggleArchived = group.hasUnarchived,
                         environmentId = envId,
                         environmentLabel = envLabel,
                         environmentStatus = descriptor?.status,
                     ),
                 )
-                if (!expanded) return@forEach
+                if (!expanded) return@groupRows
                 val page = pages[key]
                 if (page == null) {
                     add(SessionGroupRow.LoadingEntries(cwd, envId))
-                    return@forEach
+                    return@groupRows
                 }
-                // Keep successful rows until the new request completes, but never
-                // expose archived entries after the user disables their visibility.
-                val visible = if (showArchived) page.entries else page.entries.filterNot { it.archived }
                 val all = key in expandedLimitGroups
-                val entries = if (all) visible else visible.take(5)
+                val entries = if (all) page.entries else page.entries.take(5)
                 entries.forEach { entry ->
-                    add(SessionGroupRow.Entry(cwd, entry, focus?.agentId == entry.rootAgentId, envId))
+                    add(SessionGroupRow.Entry(cwd, entry, focus?.ref == entry.ref, envId))
                 }
-                val hidden = page.hiddenCount + (visible.size - entries.size)
+                val hidden = page.hiddenCount + (page.entries.size - entries.size)
                 if (all) add(SessionGroupRow.Limit(cwd, null, envId))
                 else if (hidden > 0) add(SessionGroupRow.Limit(cwd, hidden, envId))
             }
@@ -109,7 +102,7 @@ internal fun groupLabels(cwds: List<String?>): Map<String?, SessionDirectoryLabe
 }
 
 private fun directoryTitle(path: String?): String {
-    if (path == null) return "未设置目录"
+    if (path == null) return "No directory"
     val trimmed = path.trimEnd('/', '\\')
     if (trimmed.isEmpty() || trimmed.length == 2 && trimmed[0].isLetter() && trimmed[1] == ':' && trimmed != path) {
         return path

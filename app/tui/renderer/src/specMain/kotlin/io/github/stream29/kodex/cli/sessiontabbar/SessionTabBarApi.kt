@@ -27,8 +27,7 @@ public expect fun rememberMosaicSessionTabBarRenderer(
 @Composable
 public expect fun MosaicApplicationTabBar(
     viewModel: ApplicationViewModel,
-    navigation: ApplicationNavigationState,
-    builtIn: ApplicationTabBarProjection,
+    tabs: ApplicationTabBarProjection,
     columns: Int,
     onOperationFailure: (Throwable) -> Unit,
     onOpenTabMenu: (ApplicationTabMenuTarget) -> Unit,

@@ -13,7 +13,7 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
-import io.github.stream29.kodex.agentschedule.contract.ScheduleRecord
+import io.github.stream29.kodex.app.schedules.ScheduleItem
 import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
 import io.github.stream29.kodex.app.schedules.ScheduleEditDraft
 import io.github.stream29.kodex.app.schedules.ScheduleEditMode
@@ -28,7 +28,7 @@ import io.github.stream29.kodex.app.ui.UiTextRole
 
 @Composable
 internal fun EditScheduleDialog(
-    record: ScheduleRecord,
+    record: ScheduleItem,
     onDismiss: () -> Unit,
     onSave: (Long, ScheduleTriggerSpec?, String?) -> Unit,
 ) {
@@ -94,7 +94,7 @@ internal fun EditScheduleDialog(
 
 @Composable
 internal fun DeleteScheduleDialog(
-    record: ScheduleRecord,
+    record: ScheduleItem,
     sessionTitle: String,
     onDismiss: () -> Unit,
     onDelete: (Long) -> Unit,
@@ -111,4 +111,4 @@ internal fun DeleteScheduleDialog(
     }
 }
 
-internal fun ScheduleRecord.scheduleDisplayTitle(): String = description.ifBlank { "Schedule #$scheduleId" }
+internal fun ScheduleItem.scheduleDisplayTitle(): String = description.ifBlank { "Schedule #$scheduleId" }

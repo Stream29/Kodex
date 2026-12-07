@@ -74,11 +74,11 @@ internal fun toolWindowBarButtons(
     activeRight: ToolWindowId?,
 ): List<ToolWindowBarItem> {
     val labels = when {
-        columns >= 54 -> listOf("[Sessions]", "[ACP Sessions]", "[Schedules]", "[History]", "[Terminal]")
-        columns >= 41 -> listOf("[Sessions]", "[ACP]", "[Sched]", "[History]", "[Terminal]")
-        columns >= 27 -> listOf("[Sess]", "[ACP]", "[Sch]", "[Idx]", "[Term]")
-        columns >= 15 -> listOf("[S]", "[A]", "[C]", "[H]", "[T]")
-        else -> listOf("S", "A", "C", "H", "T")
+        columns >= 54 -> listOf("[Sessions]", "[Tasks]", "[Schedules]", "[History]", "[Terminal]")
+        columns >= 41 -> listOf("[Sessions]", "[Tasks]", "[Sched]", "[History]", "[Terminal]")
+        columns >= 27 -> listOf("[Sess]", "[Task]", "[Sch]", "[Idx]", "[Term]")
+        columns >= 15 -> listOf("[S]", "[T]", "[C]", "[H]", "[X]")
+        else -> listOf("S", "T", "C", "H", "X")
     }
     val left = listOf(
         ToolWindowBarItem(ToolWindowId.Sessions, labels[0]),

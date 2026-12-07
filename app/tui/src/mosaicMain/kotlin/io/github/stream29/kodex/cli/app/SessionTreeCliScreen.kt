@@ -37,14 +37,11 @@ import io.github.stream29.kodex.app.application.contract.ApplicationPopupState
 import io.github.stream29.kodex.app.application.contract.ApplicationTab
 import io.github.stream29.kodex.app.application.contract.ApplicationTabSelection
 import io.github.stream29.kodex.app.application.contract.SidebarSettingsViewModel
-import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupFocus
 import io.github.stream29.kodex.app.session.contract.NewSessionViewModel
 import io.github.stream29.kodex.app.settings.contract.SettingsPage
-import io.github.stream29.kodex.cli.acp.MosaicAcpCatalog
 import io.github.stream29.kodex.cli.acp.MosaicAcpHistoryIndexPreview
 import io.github.stream29.kodex.cli.acp.MosaicAcpHistoryIndexState
 import io.github.stream29.kodex.cli.acp.MosaicAcpSession
-import io.github.stream29.kodex.cli.acp.MosaicNewAcpSession
 import io.github.stream29.kodex.cli.components.LazyListState
 import io.github.stream29.kodex.cli.components.TuiContextMenu
 import io.github.stream29.kodex.cli.components.TuiPopupHost
@@ -53,6 +50,7 @@ import io.github.stream29.kodex.cli.components.TuiTheme
 import io.github.stream29.kodex.cli.components.tuiColorSchemeFor
 import io.github.stream29.kodex.cli.schedules.rememberMosaicSchedulesCatalog
 import io.github.stream29.kodex.cli.sessioncatalog.SessionGroupsContent
+import io.github.stream29.kodex.cli.sessioncatalog.TasksCatalogContent
 import io.github.stream29.kodex.cli.sessioncatalog.rememberMosaicSessionGroupsRenderer
 import io.github.stream29.kodex.cli.sessiontabbar.MosaicApplicationTabBar
 import io.github.stream29.kodex.cli.settings.NewLineKey
@@ -77,15 +75,6 @@ public actual fun SessionTreeCliScreen(
     val frame = collectApplicationFrame(viewModel)
     val navigation = frame.navigation
     val popup = frame.popup
-    var acpLauncherSettingsOpen by remember(viewModel) { mutableStateOf(false) }
-    LaunchedEffect(viewModel, navigation.selection, popup) {
-        val onLauncher = navigation.selection == ApplicationTabSelection.NewAcpSession
-        if (onLauncher && popup == ApplicationPopupState.Closed && acpLauncherSettingsOpen) {
-            viewModel.newAcpSession?.refresh()
-        }
-        acpLauncherSettingsOpen = onLauncher && (popup is ApplicationPopupState.Settings ||
-            (popup != ApplicationPopupState.Closed && acpLauncherSettingsOpen))
-    }
     val rootActions = rememberApplicationRootActions(viewModel, onOperationFailure)
     val currentNewLineKey by newLineKey.collectAsState()
     val sidebarConfiguration by sidebarSettings.state.collectAsState()
@@ -248,13 +237,12 @@ public actual fun SessionTreeCliScreen(
                 columns = (leftSidebarColumns - SessionSidebarSplitterColumns).coerceAtLeast(0),
             )
             val schedulesRenderer = if (leftPanelVisible && activeLeft == ToolWindowId.Schedules) {
-                viewModel.schedulesCatalog?.let { rememberMosaicSchedulesCatalog(it) }
+                viewModel.schedulesCatalog?.let { rememberMosaicSchedulesCatalog(it, onOperationFailure) }
             } else null
             Column(modifier = Modifier.width(columns).height(rows)) {
                 MosaicApplicationTabBar(
                     viewModel = viewModel,
-                    navigation = navigation,
-                    builtIn = tabProjection,
+                    tabs = tabProjection,
                     columns = columns,
                     onOperationFailure = onOperationFailure,
                     onOpenTabMenu = { overlays.openMenu(ApplicationOverlayMenu.Tab(it)) },
@@ -331,11 +319,10 @@ public actual fun SessionTreeCliScreen(
                                     }
                                 },
                             ) { panelColumns ->
-                                // Keep legacy ACP access until the unified Sessions renderer lands.
                                 if (leftPanelVisible && activeLeft == ToolWindowId.Tasks) {
-                                    val catalog = viewModel.acpCatalog
-                                    if (catalog == null) Text("ACP Sessions unavailable", Modifier.width(panelColumns))
-                                    else MosaicAcpCatalog(catalog, selectedAcpTab?.sessionId, panelColumns)
+                                    val catalog = viewModel.tasksCatalog
+                                    if (catalog == null) Text("Tasks unavailable", Modifier.width(panelColumns))
+                                    else TasksCatalogContent(catalog, navigation.selectedSessionRef, groupsRenderer, onOperationFailure)
                                 } else if (leftPanelVisible && activeLeft == ToolWindowId.Schedules) {
                                     if (schedulesRenderer == null) Text("Schedules unavailable", Modifier.width(panelColumns))
                                     else schedulesRenderer.Content(panelColumns)
@@ -343,60 +330,28 @@ public actual fun SessionTreeCliScreen(
                                     val catalog = viewModel.sessionCatalog
                                     if (catalog == null) Text("Sessions unavailable", Modifier.width(panelColumns))
                                     else {
-                                        val selectedTab = navigation.selectedTab
-                                        val focus = if (selectedAgent != null && selectedTab != null) {
-                                            key(selectedAgent.settings, selectedAgent.environmentId) {
-                                                val agentSettings by selectedAgent.settings.collectAsState()
-                                                val agentEnvId by selectedAgent.environmentId.collectAsState()
-                                                SessionGroupFocus(
-                                                    cwd = agentSettings.cwd,
-                                                    agentId = selectedTab.agentId,
-                                                    environmentId = agentEnvId,
-                                                )
-                                            }
-                                        } else null
+                                        val focus = collectSessionGroupFocus(viewModel, frame)
                                         SessionGroupsContent(
                                             viewModel = catalog,
                                             focus = focus,
                                             renderer = groupsRenderer,
-                                            onNewSession = {
-                                                overlays.clear()
-                                                viewModel.selectNewSession()
-                                            },
-                                            onNewInGroup = { group ->
-                                                overlays.clear()
-                                                val groupCwd = group.cwd
-                                                if (groupCwd == null) viewModel.selectNewSessionInEnvironment(group.environmentId)
-                                                else viewModel.selectNewSessionInDirectory(groupCwd, group.environmentId)
-                                            },
                                             onFailure = onOperationFailure,
-                                            onNewInEnvironment = { environmentId ->
-                                                overlays.clear()
-                                                viewModel.selectNewSessionInEnvironment(environmentId)
-                                            },
                                         )
                                     }
                                 }
                             }
                         }
                         Box(modifier = Modifier.width(contentColumns).height(contentRows)) {
-                            if (navigation.selection == ApplicationTabSelection.NewAcpSession) {
-                                val draft = viewModel.newAcpSession
-                                if (draft == null) Text("ACP session creation unavailable")
-                                else MosaicNewAcpSession(
-                                    draft, contentColumns, contentRows, currentNewLineKey,
-                                    onBrowseWorkingDirectory = { runWindowCommand { viewModel.openNewAcpWorkingDirectoryPopup() } },
-                                    onOpenSettings = { runWindowCommand { viewModel.openSettingsPopup(null, SettingsPage.Acp) } },
-                                )
-                            } else if (selectedAcpTab != null && selectedAcpRender != null) {
-                                val history = selectedAcpRender.history
-                                key(history) {
-                                    MosaicAcpSession(selectedAcpTab, history, contentColumns, contentRows, currentNewLineKey) {
-                                        runWindowCommand { viewModel.openSettingsPopup(null, SettingsPage.Acp) }
-                                    }
-                                }
-                            } else ApplicationPageContent(
+                            ApplicationPageContent(
                                 viewModel, navigation, onOperationFailure,
+                                acpTab = { tab ->
+                                    val history = selectedAcpRender?.history
+                                    if (history != null) key(history) {
+                                        MosaicAcpSession(tab, history, contentColumns, contentRows, currentNewLineKey) {
+                                            runWindowCommand { viewModel.openSettingsPopup(null, SettingsPage.Acp) }
+                                        }
+                                    }
+                                },
                                 newSession = { draft, submit ->
                                     val settings by draft.settings.collectAsState()
                                     val workspace = draft.workspace?.collectAsState()?.value
@@ -421,8 +376,7 @@ public actual fun SessionTreeCliScreen(
                                         statusBar = { width ->
                                             NewSessionStatusBar(
                                                 columns = width,
-                                                settings = draftSettings,
-                                                runtimeConfiguration = draft.runtimeConfiguration,
+                                                viewModel = draft,
                                                 dropdowns = runtimeDropdowns,
                                                 onBrowseWorkingDirectory = {
                                                     rootActions.browseWorkingDirectory(draft)
@@ -430,8 +384,6 @@ public actual fun SessionTreeCliScreen(
                                                 onOpenSettings = {
                                                     rootActions.openSettings(null)
                                                 },
-                                                selectedEnvironmentId = selectedEnvId,
-                                                environments = availableEnvironments,
                                             )
                                         },
                                     )

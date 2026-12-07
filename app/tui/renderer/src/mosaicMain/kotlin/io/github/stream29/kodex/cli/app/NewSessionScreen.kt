@@ -23,6 +23,7 @@ import io.github.stream29.kodex.cli.components.verticalScroll
 import io.github.stream29.kodex.cli.components.wrapToTerminalWidth
 import io.github.stream29.kodex.cli.settings.NewLineKey
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
+import io.github.stream29.kodex.app.workingdirectory.contract.WorkspaceTarget
 import kotlin.io.encoding.Base64
 
 @Composable
@@ -48,8 +49,12 @@ public actual fun NewSessionScreen(
         }
         return
     }
-    val selectedId = viewModel.environmentId.collectAsState().value
-    val selectedOnline = environments.any { it.status == EnvironmentStatus.Online && it.environmentId.value == selectedId }
+    val workspace = viewModel.workspace?.collectAsState()?.value
+    val selectedId = workspace?.environmentId ?: viewModel.environmentId.collectAsState().value
+    val target = workspace?.selectedTarget ?: WorkspaceTarget.BuiltIn(selectedId)
+    val targets by viewModel.workspaceTargets.collectAsState()
+    val selectedOnline = targets.firstOrNull { it.target == target }?.online ?: (target is WorkspaceTarget.BuiltIn &&
+        environments.any { it.status == EnvironmentStatus.Online && it.environmentId.value == selectedId })
     if (!selectedOnline) {
         val scroll = remember { ScrollState() }
         Box(modifier = Modifier.width(columns).height(rows).clipToBounds(), contentAlignment = Alignment.Center) {
@@ -81,9 +86,8 @@ public actual fun NewSessionScreen(
             if (showTitle) Text(title, textStyle = TuiTheme.typography.title)
             if (showDescription) Text(description, textStyle = TuiTheme.typography.supporting)
             val submit: (Long) -> Unit = { revision ->
-                if (viewModel.environmentId.value == selectedId &&
-                    viewModel.environments.value.any { it.status == EnvironmentStatus.Online && it.environmentId.value == selectedId }
-                ) onSubmit(revision)
+                if ((viewModel.workspace?.value?.selectedTarget ?: WorkspaceTarget.BuiltIn(viewModel.environmentId.value)) == target &&
+                    selectedOnline) onSubmit(revision)
             }
             NewSessionDraft(viewModel.composer, newLineKey, submit, maximumEditorLines = editorRows) { content ->
                 Box(Modifier.width(groupWidth).newSessionComposerBorder(bordered, borderColor)) { content() }

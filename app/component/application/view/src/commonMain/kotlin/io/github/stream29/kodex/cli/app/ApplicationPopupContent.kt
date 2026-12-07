@@ -3,7 +3,8 @@ package io.github.stream29.kodex.cli.app
 import androidx.compose.runtime.*
 import io.github.stream29.kodex.app.application.contract.ApplicationPopupState
 import io.github.stream29.kodex.app.application.contract.ApplicationViewModel
-import io.github.stream29.kodex.app.ui.*
+import io.github.stream29.kodex.app.settings.contract.SettingsPage
+import io.github.stream29.kodex.app.workingdirectory.contract.TargetDirectoryViewModel
 import io.github.stream29.kodex.cli.settings.McpSettingsEffects
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
@@ -43,38 +44,21 @@ public actual fun ApplicationPopupContent(
             is ApplicationPopupState.RenameSession -> renderer.Rename(
                 popup.viewModel, onClose = { viewModel.dismissPopup(popup) }, onFailure = { report(it) },
             )
-            is ApplicationPopupState.DeleteSession -> renderer.Delete(popup.viewModel) { viewModel.dismissPopup(popup) }
-            is ApplicationPopupState.DeleteAcpSession -> {
-                val child = popup.viewModel
-                var deleting by remember { mutableStateOf(false) }
-                DisposableEffect(child) { onDispose(child::close) }
-                val close = { viewModel.dismissPopup(popup); Unit }
-                renderer.DeleteAcp(close) {
-                    UiColumn {
-                        UiText("Delete ${child.name ?: "Session ${child.sessionId.value}"}?", UiTextRole.Title)
-                        UiText(
-                            "Permanently deletes Kodex's session record and history without deleting remote files.",
-                            UiTextRole.Supporting,
-                        )
-                        UiActions {
-                            UiAction("Cancel", onClick = close, autoFocus = true)
-                            UiAction("Delete", role = UiActionRole.Destructive, enabled = !deleting, onClick = {
-                                if (!deleting && child.isActive && viewModel.popup.value === popup) {
-                                    deleting = true
-                                    scope.launch {
-                                        try { child.delete() }
-                                        catch (cancelled: CancellationException) { throw cancelled }
-                                        catch (failure: Throwable) { report(failure) }
-                                        finally { deleting = false }
-                                    }
-                                }
-                            })
+            is ApplicationPopupState.DeleteSession -> renderer.Delete(popup.viewModel, { report(it) }) { viewModel.dismissPopup(popup) }
+            is ApplicationPopupState.Login -> renderer.Login(popup.viewModel) { viewModel.dismissPopup(popup) }
+            is ApplicationPopupState.WorkingDirectory -> renderer.Directory(
+                popup.viewModel,
+                onManageAcpClients = if (popup.viewModel is TargetDirectoryViewModel && viewModel.newSession.supportsAcp) ({
+                    scope.launch {
+                        if (viewModel.popup.value === popup) {
+                            try { viewModel.openSettingsPopup(null, SettingsPage.Acp) }
+                            catch (cancelled: CancellationException) { throw cancelled }
+                            catch (failure: Exception) { report(failure) }
                         }
                     }
-                }
-            }
-            is ApplicationPopupState.Login -> renderer.Login(popup.viewModel) { viewModel.dismissPopup(popup) }
-            is ApplicationPopupState.WorkingDirectory -> renderer.Directory(popup.viewModel) { viewModel.dismissPopup(popup) }
+                }) else null,
+                onClose = { viewModel.dismissPopup(popup) },
+            )
         }
     }
 }

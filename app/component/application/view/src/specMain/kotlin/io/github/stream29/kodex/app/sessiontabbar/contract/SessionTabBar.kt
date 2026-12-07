@@ -1,5 +1,7 @@
 package io.github.stream29.kodex.app.sessiontabbar.contract
 
+import androidx.compose.runtime.Composable
+
 /**
  * Exact stable identity of one tab admission. Labels are not identities:
  * renaming, ordering and selected-index changes must not redirect callbacks.
@@ -64,4 +66,6 @@ public interface SessionTabBarCallbacks {
 
     /** Opens the Application-owned session catalog popup. */
     public val sessionsAction: (() -> Unit)? get() = null
+    /** Renderer control placed before the tabs, such as the singleton New Session action. */
+    public val leadingAction: (@Composable () -> Unit)? get() = null
 }

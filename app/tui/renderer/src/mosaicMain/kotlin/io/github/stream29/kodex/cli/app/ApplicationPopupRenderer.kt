@@ -40,23 +40,15 @@ private class MosaicApplicationPopups(private val scope: BoxScope) : Application
         with(scope) { SessionRenamePopup(viewModel, onClose, onClose, onFailure = onFailure) }
     }
     @Composable
-    override fun Delete(viewModel: SessionDeleteViewModel, onClose: () -> Unit) {
-        with(scope) { SessionDeletePopup(viewModel, onClose, onResult = { onClose() }) }
-    }
-    @Composable
-    override fun DeleteAcp(onClose: () -> Unit, content: @Composable () -> Unit) {
-        with(scope) {
-            TuiDialog(onDismissRequest = onClose, modifier = Modifier.width(52).background(TuiTheme.colorScheme.surfaceContainer)) {
-                content()
-            }
-        }
+    override fun Delete(viewModel: SessionDeleteViewModel, onFailure: (Throwable) -> Unit, onClose: () -> Unit) {
+        with(scope) { SessionDeletePopup(viewModel, onClose, onResult = { if (it) onClose() }, onFailure = onFailure) }
     }
     @Composable
     override fun Login(viewModel: OpenAiLoginViewModel, onClose: () -> Unit) {
         with(scope) { OpenAiLoginPopup(viewModel, onClose) }
     }
     @Composable
-    override fun Directory(viewModel: WorkingDirectoryViewModel, onClose: () -> Unit) {
-        with(scope) { WorkingDirectoryPopup(viewModel, onClose, onClose) }
+    override fun Directory(viewModel: WorkingDirectoryViewModel, onManageAcpClients: (() -> Unit)?, onClose: () -> Unit) {
+        with(scope) { WorkingDirectoryPopup(viewModel, onClose, onClose, onManageAcpClients) }
     }
 }

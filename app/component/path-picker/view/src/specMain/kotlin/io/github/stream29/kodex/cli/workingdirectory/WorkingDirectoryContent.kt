@@ -11,4 +11,5 @@ public expect fun WorkingDirectoryContent(
     renderer: DirectoryPickerRenderer,
     onDismissRequest: () -> Unit,
     onSelected: () -> Unit = {},
+    onManageAcpClients: (() -> Unit)? = null,
 ): Unit

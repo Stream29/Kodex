@@ -15,8 +15,9 @@ internal fun BoxScope.SessionDeletePopup(
     viewModel: SessionDeleteViewModel,
     onDismissRequest: () -> Unit,
     onResult: (Boolean) -> Unit,
+    onFailure: (Throwable) -> Unit = { throw it },
 ) {
-    SessionDeleteContent(viewModel, onDismissRequest, onResult, frame = { content ->
+    SessionDeleteContent(viewModel, onDismissRequest, onResult, onFailure, frame = { content ->
         TuiDialog(
             onDismissRequest = onDismissRequest,
             modifier = Modifier.width(52).background(TuiTheme.colorScheme.surfaceContainer),

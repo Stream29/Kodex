@@ -17,4 +17,5 @@ public interface MosaicSchedulesCatalogRenderer {
 @Composable
 public expect fun BoxScope.rememberMosaicSchedulesCatalog(
     viewModel: SchedulesCatalogViewModel,
+    onFailure: (Throwable) -> Unit,
 ): MosaicSchedulesCatalogRenderer

@@ -59,14 +59,10 @@ private class ComposeApplicationPopups(
         ComposeSessionRenamePopup(viewModel, onClose, onFailure)
     }
     @Composable
-    override fun Delete(viewModel: SessionDeleteViewModel, onClose: () -> Unit) {
-        SessionDeleteContent(viewModel, onClose, onResult = { onClose() }) { content ->
+    override fun Delete(viewModel: SessionDeleteViewModel, onFailure: (Throwable) -> Unit, onClose: () -> Unit) {
+        SessionDeleteContent(viewModel, onClose, onResult = { if (it) onClose() }, onFailure = onFailure) { content ->
             ApplicationDialog("Delete Session", onClose, content)
         }
-    }
-    @Composable
-    override fun DeleteAcp(onClose: () -> Unit, content: @Composable () -> Unit) {
-        ApplicationDialog("Delete ACP Session", onClose, content)
     }
     @Composable
     override fun Login(viewModel: OpenAiLoginViewModel, onClose: () -> Unit) {
@@ -88,8 +84,8 @@ private class ComposeApplicationPopups(
         }
     }
     @Composable
-    override fun Directory(viewModel: WorkingDirectoryViewModel, onClose: () -> Unit) {
-        WorkingDirectoryContent(viewModel, directory, onClose, onSelected = onClose)
+    override fun Directory(viewModel: WorkingDirectoryViewModel, onManageAcpClients: (() -> Unit)?, onClose: () -> Unit) {
+        WorkingDirectoryContent(viewModel, directory, onClose, onSelected = onClose, onManageAcpClients = onManageAcpClients)
     }
 }
 

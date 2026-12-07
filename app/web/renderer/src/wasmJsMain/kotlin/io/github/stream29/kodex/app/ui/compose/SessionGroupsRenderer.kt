@@ -81,18 +81,19 @@ private class ComposeSessionGroupsRenderer(
     @Composable
     override fun Panel(
         rows: List<SessionGroupRow>,
-        showArchivedDirectories: Boolean,
-        onToggleArchivedDirectories: () -> Unit,
-        onNewSession: () -> Unit,
+        title: String,
+        showArchived: Boolean,
+        showScheduled: Boolean,
+        onShowArchived: (Boolean) -> Unit,
+        onShowScheduled: (Boolean) -> Unit,
+        onNewSession: (() -> Unit)?,
         onToggleGroup: (SessionGroupKey) -> Unit,
         onNewInGroup: (SessionGroupKey) -> Unit,
-        onToggleArchived: (SessionGroupKey) -> Unit,
         onToggleLimit: (SessionGroupKey) -> Unit,
         onOpen: (SessionGroupRow.Entry) -> Unit,
         onContextMenu: (SessionGroupRow.Entry, SessionCatalogMenuOrigin) -> Unit,
         onToggleEnvironment: (String) -> Unit,
         onNewInEnvironment: (String) -> Unit,
-        onToggleEnvironmentArchived: (String) -> Unit,
     ) {
         val fallback = remember { FocusRequester() }
         val colors = MaterialTheme.colorScheme
@@ -102,14 +103,18 @@ private class ComposeSessionGroupsRenderer(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
-                    "Sessions", Modifier.weight(1f).padding(start = 4.dp).semantics { heading() },
+                    title, Modifier.weight(1f).padding(start = 4.dp).semantics { heading() },
                     color = colors.onSurface, style = MaterialTheme.typography.titleSmall,
                     maxLines = 1, overflow = TextOverflow.Ellipsis,
                 )
-                ToolWindowIconButton("New session", ToolWindowIcon.New, onNewSession, Modifier.focusRequester(fallback))
+                if (onNewSession != null) ToolWindowIconButton("New session", ToolWindowIcon.New, onNewSession, Modifier.focusRequester(fallback))
                 SessionArchiveOptions(
-                    "Sessions options", "Show archived directories", showArchivedDirectories,
-                    fallback, restoration, onOpen = { groupHover.value = null }, onToggle = onToggleArchivedDirectories,
+                    "$title archive options", "Show archived", showArchived,
+                    fallback, restoration, onOpen = { groupHover.value = null }, onToggle = { onShowArchived(!showArchived) },
+                )
+                SessionArchiveOptions(
+                    "$title schedule options", "Show scheduled", showScheduled,
+                    fallback, restoration, onOpen = { groupHover.value = null }, onToggle = { onShowScheduled(!showScheduled) },
                 )
             }
             HorizontalDivider(color = colors.outlineVariant)
@@ -122,9 +127,9 @@ private class ComposeSessionGroupsRenderer(
                     when (row) {
                         SessionGroupRow.Loading -> CatalogListNotice("Loading sessions…")
                         SessionGroupRow.Empty -> CatalogListNotice("No persisted sessions")
+                        is SessionGroupRow.TaskHeader -> CatalogListNotice(row.title)
                         is SessionGroupRow.EnvironmentHeader -> SessionEnvironmentHeader(
-                            row, fallback, restoration, groupHover, onToggleEnvironment,
-                            onNewInEnvironment, onToggleEnvironmentArchived, endControlInset.value,
+                            row, onToggleEnvironment, onNewInEnvironment, endControlInset.value,
                         )
                         is SessionGroupRow.LoadingEntries -> Box(
                             Modifier.fillMaxWidth()
@@ -134,12 +139,13 @@ private class ComposeSessionGroupsRenderer(
                             CatalogListNotice("Loading sessions…")
                         }
                         is SessionGroupRow.Header -> SessionGroupHeader(
-                            row, fallback, restoration, groupHover, onToggleGroup, onNewInGroup, onToggleArchived, endControlInset.value,
+                            row, groupHover, onToggleGroup, onNewInGroup, endControlInset.value,
                         )
                         is SessionGroupRow.Entry -> Box(
                             Modifier.fillMaxWidth()
-                                .sidebarTreeGuides(depth = 2, color = colors.outline)
-                                .padding(start = SidebarLevel3Indent, end = endControlInset.value),
+                                .then(if (row.taskStatus == null) Modifier.sidebarTreeGuides(depth = 2, color = colors.outline)
+                                    .padding(start = SidebarLevel3Indent) else Modifier)
+                                .padding(end = endControlInset.value),
                         ) {
                             CatalogRow(row.entry, fallback, { onOpen(row) }, selected = row.selected) {
                                 groupHover.value = null
@@ -170,14 +176,12 @@ private class ComposeSessionGroupsRenderer(
         onDismiss: () -> Unit,
         onRename: () -> Unit,
         onToggleArchived: () -> Unit,
-        onDelete: () -> Unit,
+        onDelete: (() -> Unit)?,
     ) = CatalogContextMenu(
         row.entry, origin, restoration, onDismiss, onToggleArchived, onDelete,
         onRename = onRename, mayRestore = LocalSidebarFocusRestoreAllowed.current,
     )
 
-    @Composable
-    override fun Delete(viewModel: SessionDeleteViewModel, onDismiss: () -> Unit) = CatalogDelete(viewModel, onDismiss)
 }
 
 @Composable
@@ -191,12 +195,8 @@ private fun CatalogListNotice(text: String) {
 @Composable
 private fun SessionEnvironmentHeader(
     header: SessionGroupRow.EnvironmentHeader,
-    fallback: FocusRequester,
-    restoration: RowMenuFocusRestoration,
-    groupHover: MutableState<Any?>,
     onToggleEnvironment: (String) -> Unit,
     onNewInEnvironment: (String) -> Unit,
-    onToggleEnvironmentArchived: (String) -> Unit,
     endControlInset: Dp,
 ) {
     val colors = MaterialTheme.colorScheme
@@ -280,10 +280,6 @@ private fun SessionEnvironmentHeader(
                 size = 28.dp,
             )
         }
-        SessionArchiveOptions(
-            "Options for environment ${header.title}", "Show archived", header.showArchived,
-            fallback, restoration, onOpen = { groupHover.value = null }, size = 28.dp,
-        ) { onToggleEnvironmentArchived(header.environmentId) }
     }
 }
 
@@ -291,12 +287,9 @@ private fun SessionEnvironmentHeader(
 @OptIn(ExperimentalComposeUiApi::class)
 private fun SessionGroupHeader(
     header: SessionGroupRow.Header,
-    fallback: FocusRequester,
-    restoration: RowMenuFocusRestoration,
     groupHover: MutableState<Any?>,
     onToggleGroup: (SessionGroupKey) -> Unit,
     onNewInGroup: (SessionGroupKey) -> Unit,
-    onToggleArchived: (SessionGroupKey) -> Unit,
     endControlInset: Dp,
 ) {
     val colors = MaterialTheme.colorScheme
@@ -389,15 +382,6 @@ private fun SessionGroupHeader(
             }
         }
         ToolWindowIconButton("New session in $fullPath", ToolWindowIcon.New, { onNewInGroup(header.key) }, size = 28.dp)
-        if (header.canToggleArchived) {
-            SessionArchiveOptions(
-                "Options for $fullPath", "Show archived", header.showArchived, fallback, restoration,
-                onOpen = { groupHover.value = null },
-                size = 28.dp,
-            ) {
-                onToggleArchived(header.key)
-            }
-        }
     }
     if (showPath && bounds != null) SessionGroupPathPopup(fullPath, bounds)
 }
@@ -493,6 +477,7 @@ private fun SessionGroupRow.lazyKey(): String {
         is SessionGroupRow.Header -> "header:${groupKey(key)}"
         is SessionGroupRow.LoadingEntries -> "loadingEntries:${groupKey(key)}"
         is SessionGroupRow.Limit -> "limit:${groupKey(key)}"
-        is SessionGroupRow.Entry -> "entry:${entry.rootAgentId}:${groupKey(key)}"
+        is SessionGroupRow.Entry -> "entry:${entry.ref}:${groupKey(key)}"
+        is SessionGroupRow.TaskHeader -> "task:${status.name}"
     }
 }

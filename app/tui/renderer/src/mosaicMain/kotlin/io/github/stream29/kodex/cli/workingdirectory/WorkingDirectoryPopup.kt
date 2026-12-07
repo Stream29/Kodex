@@ -9,6 +9,7 @@ import io.github.stream29.kodex.cli.pathpicker.MosaicDirectoryPickerRenderer
 @Composable
 internal fun BoxScope.WorkingDirectoryPopup(
     viewModel: WorkingDirectoryViewModel, onDismissRequest: () -> Unit, onSelected: () -> Unit,
+    onManageAcpClients: (() -> Unit)? = null,
 ) {
-    WorkingDirectoryContent(viewModel, remember(this) { MosaicDirectoryPickerRenderer(this) }, onDismissRequest, onSelected)
+    WorkingDirectoryContent(viewModel, remember(this) { MosaicDirectoryPickerRenderer(this) }, onDismissRequest, onSelected, onManageAcpClients)
 }

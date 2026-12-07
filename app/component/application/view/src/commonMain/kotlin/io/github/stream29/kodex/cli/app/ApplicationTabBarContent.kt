@@ -1,8 +1,10 @@
 package io.github.stream29.kodex.cli.app
 
 import androidx.compose.runtime.*
+import io.github.stream29.kodex.acp.contract.AcpSessionStateValue
 import io.github.stream29.kodex.app.history.contract.AgentHistoryViewModel
 import io.github.stream29.kodex.app.application.contract.ApplicationNavigationState
+import io.github.stream29.kodex.app.application.contract.ApplicationTab
 import io.github.stream29.kodex.app.application.contract.ApplicationViewModel
 import io.github.stream29.kodex.app.session.contract.AgentTabViewModel
 import io.github.stream29.kodex.app.sessiontabbar.contract.*
@@ -40,20 +42,34 @@ public actual fun collectApplicationTabBar(navigation: ApplicationNavigationStat
     val builtInTabs = navigation.builtInTabs
     val selectedIndex = builtInTabs.indexOfFirst { it === navigation.selectedTab }.takeIf { it >= 0 }
     val tabs = collectSessionTabRenderStates(builtInTabs, selectedIndex)
-    val identities = remember { SessionTabKeys<AgentTabViewModel>() }.identify(builtInTabs)
-    val presentations = tabs.mapIndexed { index, tab ->
-        SessionTabPresentation(identities[index].second, tab.sessionName, tab.running)
+    val identities = remember { SessionTabKeys<ApplicationTab>() }.identify(navigation.tabs)
+    val builtIn = tabs.iterator()
+    val presentations = identities.map { (tab, identity) ->
+        when (tab) {
+            is ApplicationTab.BuiltInAgent -> builtIn.next().let {
+                SessionTabPresentation(identity, it.sessionName, it.running)
+            }
+            is ApplicationTab.AcpSession -> key(identity) {
+                val session = tab.tab.state.collectAsState().value.session
+                val title = session?.title?.takeIf { it.isNotBlank() } ?: "Session ${tab.tab.sessionId.value}"
+                SessionTabPresentation(identity, "ACP: $title", session?.state is AcpSessionStateValue.Running)
+            }
+        }
     }
-    val state = SessionTabBarState(presentations, selectedIndex?.let { presentations[it].identity })
+    val selected = (navigation.selection as? io.github.stream29.kodex.app.application.contract.ApplicationTabSelection.SelectedTab)?.index
+    val state = SessionTabBarState(presentations, selected?.let { presentations[it].identity })
     return ApplicationTabProjection(tabs, state, identities)
 }
 
 private class ApplicationTabProjection(
     override val tabs: List<SessionTabRenderState>,
     override val state: SessionTabBarState,
-    private val identities: List<Pair<AgentTabViewModel, SessionTabIdentity>>,
+    private val identities: List<Pair<ApplicationTab, SessionTabIdentity>>,
 ) : ApplicationTabBarProjection {
     override fun targetFor(identity: SessionTabIdentity): AgentTabViewModel? =
+        (applicationTargetFor(identity) as? ApplicationTab.BuiltInAgent)?.tab
+
+    override fun applicationTargetFor(identity: SessionTabIdentity): ApplicationTab? =
         identities.firstOrNull { it.second == identity }?.first
 }
 

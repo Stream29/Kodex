@@ -50,37 +50,16 @@ import kotlinx.coroutines.launch
 @Composable
 internal fun ComposeApplicationTabBar(
     viewModel: ApplicationViewModel,
-    navigation: ApplicationNavigationState,
     builtIn: ApplicationTabBarProjection,
     command: (suspend () -> Unit) -> Unit,
     onOpenBuiltInMenu: (ApplicationTabMenuTarget) -> Unit,
     onOpenAcpMenu: (ApplicationAcpTabMenuTarget) -> Unit,
     onOpenSettings: () -> Unit,
 ) {
-    val serial = remember { TabSerial() }
-    val builtInPresentations = builtIn.state.tabs.iterator()
-    val targets = navigation.tabs.map { target ->
-        val presentation = when (target) {
-            is ApplicationTab.BuiltInAgent -> builtInPresentations.next()
-            is ApplicationTab.AcpSession -> key(target) {
-                val identity = remember { SessionTabIdentity("acp-${++serial.next}") }
-                val summary = target.tab.state.collectAsState().value.session
-                val title = summary?.displayTitle() ?: "Session ${target.tab.sessionId.value}"
-                SessionTabPresentation(identity, "ACP · $title", summary?.state is AcpSessionStateValue.Running)
-            }
-        }
-        presentation to target
-    }
-    val newAcp = SessionTabPresentation(SessionTabIdentity("new-acp"), "New ACP")
-        .takeIf { navigation.selection == ApplicationTabSelection.NewAcpSession }
-    val state = SessionTabBarState(
-        targets.map { it.first } + listOfNotNull(newAcp),
-        (navigation.selection as? ApplicationTabSelection.SelectedTab)?.let { targets[it.index].first.identity }
-            ?: newAcp?.identity,
-    )
-    val currentTargets by rememberUpdatedState(targets)
+    val state = builtIn.state
+    val projection by rememberUpdatedState(builtIn)
     fun resolve(identity: SessionTabIdentity): ApplicationTab? =
-        currentTargets.firstOrNull { it.first.identity == identity }?.second?.takeIf { target ->
+        projection.applicationTargetFor(identity)?.takeIf { target ->
             viewModel.navigation.value.tabs.any { it === target }
         }
 
@@ -88,6 +67,9 @@ internal fun ComposeApplicationTabBar(
         SessionTabBarContent(
             state,
             object : SessionTabBarCallbacks {
+                override val leadingAction: @Composable () -> Unit = {
+                    ToolWindowIconButton("New session", ToolWindowIcon.New, { command { viewModel.openNewSession() } })
+                }
                 override fun select(identity: SessionTabIdentity) {
                     when (val target = resolve(identity)) {
                         is ApplicationTab.BuiltInAgent -> command { viewModel.selectTab(target.tab) }
@@ -129,7 +111,6 @@ internal fun WorkspaceTopBar(
     }
 }
 
-private class TabSerial(var next: Int = 0)
 private val MaximumTabWidth = 260.dp
 
 @Composable

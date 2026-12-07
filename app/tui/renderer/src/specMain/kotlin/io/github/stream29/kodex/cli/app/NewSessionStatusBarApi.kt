@@ -1,5 +1,7 @@
 package io.github.stream29.kodex.cli.app
 
+import io.github.stream29.kodex.app.session.contract.NewSessionViewModel
+
 import androidx.compose.runtime.Composable
 import com.jakewharton.mosaic.ui.BoxScope
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationViewModel
@@ -36,3 +38,11 @@ public expect fun BoxScope.NewSessionEnvironmentMenu(
     dropdowns: RuntimeConfigurationDropdowns,
     onSelectEnvironment: (String) -> Unit,
 ): Unit
+@Composable
+public expect fun NewSessionStatusBar(
+    columns: Int,
+    viewModel: NewSessionViewModel,
+    dropdowns: RuntimeConfigurationDropdowns,
+    onBrowseWorkingDirectory: () -> Unit,
+    onOpenSettings: () -> Unit,
+)

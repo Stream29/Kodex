@@ -14,7 +14,7 @@ public actual fun SessionTabBarContent(
     val currentOnOpenTabMenu by rememberUpdatedState(onOpenTabMenu)
     renderer.Frame(
         state,
-        sessions = if (callbacks.sessionsAction != null) ({
+        sessions = callbacks.leadingAction ?: if (callbacks.sessionsAction != null) ({
             renderer.Sessions { currentCallbacks.sessionsAction?.invoke() }
         }) else null,
         tab = { tab, index ->

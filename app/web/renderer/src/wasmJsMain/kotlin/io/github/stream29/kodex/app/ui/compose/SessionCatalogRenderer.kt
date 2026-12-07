@@ -35,7 +35,7 @@ import androidx.compose.ui.window.PopupProperties
 import androidx.navigationevent.NavigationEventInfo
 import androidx.navigationevent.compose.NavigationBackHandler
 import androidx.navigationevent.compose.rememberNavigationEventState
-import io.github.stream29.kodex.app.sessioncatalog.contract.SessionCatalogEntry
+import io.github.stream29.kodex.app.sessioncatalog.contract.SessionCatalogRow
 import io.github.stream29.kodex.app.sessiondelete.SessionDeleteContent
 import io.github.stream29.kodex.app.sessiondelete.contract.SessionDeleteViewModel
 import io.github.stream29.kodex.app.ui.*
@@ -48,12 +48,12 @@ import kotlin.time.Instant
 
 @Composable
 internal fun CatalogContextMenu(
-    entry: SessionCatalogEntry,
+    entry: SessionCatalogRow,
     origin: SessionCatalogMenuOrigin,
     restoration: RowMenuFocusRestoration,
     onDismiss: () -> Unit,
     onToggleArchived: () -> Unit,
-    onDelete: () -> Unit,
+    onDelete: (() -> Unit)?,
     onRename: (() -> Unit)? = null,
     mayRestore: () -> Boolean = { true },
 ) {
@@ -72,9 +72,9 @@ internal fun CatalogContextMenu(
             command()
         }
         CatalogMenuPopup(origin, bounds, graphical.point, onDismiss = { run(onDismiss) }) { first ->
-            UiText(entry.name ?: "Session ${entry.rootAgentId}", UiTextRole.Title)
-            UiText("Index: ${entry.rootAgentId}", UiTextRole.Supporting)
-            entry.environmentId?.takeIf(String::isNotBlank)?.let { UiText("Environment: $it", UiTextRole.Supporting) }
+            UiText(entry.title, UiTextRole.Title)
+            UiText("Index: ${entry.displayId}", UiTextRole.Supporting)
+            entry.environmentId.takeIf(String::isNotBlank)?.let { UiText("Environment: $it", UiTextRole.Supporting) }
             val zone = TimeZone.currentSystemDefault()
             entry.createdAt?.let { UiText("Created at: ${formatPopupTimestamp(it, zone)}", UiTextRole.Supporting) }
             entry.updatedAt?.let { UiText("Updated at: ${formatPopupTimestamp(it, zone)}", UiTextRole.Supporting) }
@@ -88,11 +88,13 @@ internal fun CatalogContextMenu(
                 { run(onToggleArchived) },
                 Modifier.fillMaxWidth().then(if (onRename == null) Modifier.focusRequester(first) else Modifier),
             ) { Text(if (entry.archived) "Unarchive" else "Archive", Modifier.weight(1f)) }
-            HorizontalDivider(Modifier.padding(vertical = 4.dp), color = MaterialTheme.colorScheme.outlineVariant)
-            CompactTextButton(
-                { run(onDelete) }, Modifier.fillMaxWidth(),
-                colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error),
-            ) { Text("Delete", Modifier.weight(1f)) }
+            if (onDelete != null) {
+                HorizontalDivider(Modifier.padding(vertical = 4.dp), color = MaterialTheme.colorScheme.outlineVariant)
+                CompactTextButton(
+                    { run(onDelete) }, Modifier.fillMaxWidth(),
+                    colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error),
+                ) { Text("Delete", Modifier.weight(1f)) }
+            }
         }
     }
 }
@@ -153,14 +155,14 @@ internal fun CatalogDelete(viewModel: SessionDeleteViewModel, onDismiss: () -> U
 
 @Composable
 internal fun CatalogRow(
-    entry: SessionCatalogEntry,
+    entry: SessionCatalogRow,
     fallback: FocusRequester,
     onOpen: () -> Unit,
     selected: Boolean? = null,
     showEnvironmentBadge: Boolean = false,
     onMenu: (SessionCatalogMenuOrigin) -> Unit,
 ) {
-    val anchor = remember(entry.rootAgentId, fallback) { CatalogRowAnchor(entry, fallback) }
+    val anchor = remember(entry.ref, fallback) { CatalogRowAnchor(entry, fallback) }
     SideEffect { anchor.entry = entry }
     val focus = remember(anchor) { FocusRequester() }
     DisposableEffect(anchor) { onDispose { anchor.bounds = null } }
@@ -194,8 +196,8 @@ internal fun CatalogRow(
         CompactTextButton(
             onOpen,
             Modifier.weight(1f).focusRequester(focus).semantics {
-                contentDescription = entry.name ?: "Session ${entry.rootAgentId}"
-                testTag = "session-catalog-row-${entry.rootAgentId}"
+                contentDescription = entry.title
+                testTag = "session-catalog-row-${entry.ref}"
                 if (selected != null) this.selected = selected
                 stateDescription = buildList {
                     if (entry.running) add("Running")
@@ -210,9 +212,9 @@ internal fun CatalogRow(
                 null -> ButtonDefaults.textButtonColors()
             },
         ) {
-            val envBadge = entry.environmentId?.takeIf { showEnvironmentBadge && it.isNotBlank() }
+            val envBadge = entry.environmentId.takeIf { showEnvironmentBadge && it.isNotBlank() }
             Column(Modifier.fillMaxWidth()) {
-                Text(entry.name ?: "Session ${entry.rootAgentId}", maxLines = 1, overflow = TextOverflow.Ellipsis,
+                Text(entry.title, maxLines = 1, overflow = TextOverflow.Ellipsis,
                     style = MaterialTheme.typography.labelLarge)
                 if (entry.running || (selected != null && entry.archived) || envBadge != null) {
                     Row(
@@ -250,7 +252,7 @@ internal fun CatalogRow(
                 }
             }
         }
-        SemanticRowMenuAction("Open menu for session ${entry.rootAgentId}") {
+        SemanticRowMenuAction("Open menu for ${entry.title}") {
             if (!focusRow()) false else {
                 showMenu()
                 true
@@ -259,7 +261,7 @@ internal fun CatalogRow(
     }
 }
 
-private class CatalogRowAnchor(entry: SessionCatalogEntry, val fallback: FocusRequester) {
+private class CatalogRowAnchor(entry: SessionCatalogRow, val fallback: FocusRequester) {
     var entry by mutableStateOf(entry)
     var bounds by mutableStateOf<Rect?>(null)
     var windowOrigin = Offset.Zero
@@ -267,7 +269,7 @@ private class CatalogRowAnchor(entry: SessionCatalogEntry, val fallback: FocusRe
 
 private class ComposeCatalogOrigin(
     private val anchor: CatalogRowAnchor,
-    val entry: SessionCatalogEntry,
+    val entry: SessionCatalogRow,
     val point: Offset?,
 ) : SessionCatalogMenuOrigin {
     val fallback: FocusRequester get() = anchor.fallback

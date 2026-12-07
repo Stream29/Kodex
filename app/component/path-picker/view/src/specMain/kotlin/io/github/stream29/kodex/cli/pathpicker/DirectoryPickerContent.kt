@@ -27,6 +27,7 @@ public data class DirectoryPickerPresentation(
     public val environmentChoices: List<DirectoryPickerEnvironmentOption> = emptyList(),
     public val onChooseEnvironment: ((String) -> Unit)? = null,
     public val selectionEnabled: Boolean = true,
+    public val onManageAcpClients: (() -> Unit)? = null,
 )
 
 public data class DirectoryPickerEnvironmentOption(
@@ -41,6 +42,7 @@ public data class DirectoryPickerWorkspacePresentation(
     public val onChooseEnvironment: ((String) -> Unit)?,
     public val selectionEnabled: Boolean,
     public val error: String?,
+    public val onManageAcpClients: (() -> Unit)? = null,
 )
 
 /** Owns list geometry, selection/focus, filter input and modal mounting, not the browser capability. */

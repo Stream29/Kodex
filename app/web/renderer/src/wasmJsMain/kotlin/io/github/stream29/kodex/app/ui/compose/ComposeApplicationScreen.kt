@@ -23,12 +23,12 @@ import io.github.stream29.kodex.app.application.contract.*
 import io.github.stream29.kodex.app.history.contract.AgentHistoryViewModel
 import io.github.stream29.kodex.app.history.contract.HistoryStreamingItem
 import io.github.stream29.kodex.app.settings.contract.SettingsPage
-import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupFocus
 import io.github.stream29.kodex.app.ui.UiEditorOverlay
 import io.github.stream29.kodex.app.ui.rememberUiEditorFocusHandle
 import io.github.stream29.kodex.cli.app.*
 import io.github.stream29.kodex.cli.historyindex.LocalHistoryIndexNavigation
 import io.github.stream29.kodex.cli.sessioncatalog.SessionGroupsContent
+import io.github.stream29.kodex.cli.sessioncatalog.TasksCatalogContent
 import io.github.stream29.kodex.cli.settings.NewLineKey
 import io.github.stream29.kodex.cli.settings.SettingsHostCapabilities
 import io.github.stream29.kodex.cli.settings.SidebarContent
@@ -36,7 +36,6 @@ import io.github.stream29.kodex.cli.settings.ToolWindowId
 import io.github.stream29.kodex.cli.settings.ToolWindowSide
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.io.files.Path
 import kotlin.math.ceil
@@ -163,7 +162,7 @@ private fun GraphicalApplication(
         Box(Modifier.fillMaxSize()) {
             Column(Modifier.fillMaxSize()) {
                 ComposeApplicationTabBar(
-                    viewModel, frame.navigation, frame.tabs,
+                    viewModel, frame.tabs,
                     command = { command(it) },
                     onOpenBuiltInMenu = { overlays.openMenu(ApplicationOverlayMenu.Tab(it)) },
                     onOpenAcpMenu = {
@@ -253,20 +252,20 @@ private fun GraphicalApplication(
                     }
                     val leftPanel: @Composable (Modifier) -> Unit = { modifier ->
                         Box(modifier.semantics { contentDescription = "Left sidebar" }) {
-                            // Keep legacy ACP access until the unified Sessions renderer lands.
                             if (configuration.activeLeft == ToolWindowId.Tasks) {
-                                val catalog = viewModel.acpCatalog
+                                val catalog = viewModel.tasksCatalog
                                 if (catalog != null) {
-                                    ComposeAcpCatalog(catalog, selectedAcp?.tab?.sessionId, leftControlInset)
+                                    TasksCatalogContent(catalog, frame.navigation.selectedSessionRef,
+                                        rememberComposeSessionGroupsRenderer(leftControlInset), onOperationFailure)
                                 } else {
-                                    Text("ACP sessions unavailable", Modifier.padding(8.dp), style = MaterialTheme.typography.bodySmall)
+                                    Text("Tasks unavailable", Modifier.padding(8.dp), style = MaterialTheme.typography.bodySmall)
                                 }
                                 return@Box
                             }
                             if (configuration.activeLeft == ToolWindowId.Schedules) {
                                 val catalog = viewModel.schedulesCatalog
                                 if (catalog != null) {
-                                    ComposeSchedulesCatalog(catalog, leftControlInset)
+                                    ComposeSchedulesCatalog(catalog, leftControlInset, onOperationFailure)
                                 } else {
                                     Text("Schedules unavailable", Modifier.padding(8.dp), style = MaterialTheme.typography.bodySmall)
                                 }
@@ -274,28 +273,10 @@ private fun GraphicalApplication(
                             }
                             val catalog = viewModel.sessionCatalog
                             if (catalog != null) {
-                                val focus = frame.selectedAgent?.let { agent ->
-                                    val cwd = agent.settings.collectAsState().value.cwd
-                                    val envId = agent.environmentId.collectAsState().value
-                                    frame.navigation.selectedTab?.let { SessionGroupFocus(cwd, it.agentId, envId) }
-                                }
+                                val focus = collectSessionGroupFocus(viewModel, frame)
                                 SessionGroupsContent(
                                     catalog, focus, rememberComposeSessionGroupsRenderer(leftControlInset),
-                                    onNewSession = {
-                                        overlays.clear()
-                                        viewModel.selectNewSession()
-                                    },
-                                    onNewInGroup = { group ->
-                                        overlays.clear()
-                                        val groupCwd = group.cwd
-                                        if (groupCwd == null) viewModel.selectNewSessionInEnvironment(group.environmentId)
-                                        else viewModel.selectNewSessionInDirectory(groupCwd, group.environmentId)
-                                    },
                                     onFailure = onOperationFailure,
-                                    onNewInEnvironment = { environmentId ->
-                                        overlays.clear()
-                                        viewModel.selectNewSessionInEnvironment(environmentId)
-                                    },
                                 )
                             } else {
                                 Row(
@@ -360,32 +341,12 @@ private fun GraphicalApplication(
                             }
                         }
                         Box(Modifier.weight(1f).fillMaxHeight().semantics { contentDescription = "Session surface" }) {
-                            if (selectedAcp != null && acpWidget != null) {
-                                key(GraphicalRootOwnerKey(selectedAcp.tab)) {
-                                    ComposeAcpSession(
-                                        selectedAcp.tab, acpWidget, currentNewLineKey,
-                                        onOpenSettings = { openSettings { viewModel.openSettingsPopup(null, SettingsPage.Acp) } },
-                                    )
-                                }
-                            } else if (frame.navigation.selection == ApplicationTabSelection.NewAcpSession) {
-                                viewModel.newAcpSession?.let { draft ->
-                                    ComposeNewAcpSession(
-                                        draft, currentNewLineKey,
-                                        onBrowseWorkingDirectory = { command { viewModel.openNewAcpWorkingDirectoryPopup() } },
-                                        onOpenSettings = {
-                                            openSettings(afterOpen = { settings ->
-                                                viewModel.popup.first {
-                                                    it !== settings && (it !is ApplicationPopupState.Login || it.returnTo !== settings)
-                                                }
-                                                if (viewModel.navigation.value.selection == ApplicationTabSelection.NewAcpSession) {
-                                                    draft.refresh()
-                                                }
-                                            }) { viewModel.openSettingsPopup(null, SettingsPage.Acp) }
-                                        },
-                                    )
-                                }
-                            } else ApplicationPageContent(
+                            ApplicationPageContent(
                                 viewModel, frame.navigation, onOperationFailure,
+                                acpTab = { tab ->
+                                    if (acpWidget != null) ComposeAcpSession(tab, acpWidget, currentNewLineKey,
+                                        onOpenSettings = { openSettings { viewModel.openSettingsPopup(null, SettingsPage.Acp) } })
+                                },
                                 newSession = { draft, submit ->
                                     ComposeNewSessionScreen(
                                         viewModel = draft,
@@ -393,7 +354,6 @@ private fun GraphicalApplication(
                                         onSubmit = submit,
                                         onBrowseWorkingDirectory = { actions.browseWorkingDirectory(draft) },
                                         onOpenSettings = { openSettings { viewModel.openSettingsPopup(null, SettingsPage.NewSession) } },
-                                        onSelectEnvironment = { envId -> command { draft.selectEnvironment(envId) } },
                                     )
                                 },
                                 agentTab = { selected ->

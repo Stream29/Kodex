@@ -9,8 +9,7 @@ import androidx.compose.runtime.setValue
 import com.jakewharton.mosaic.layout.fillMaxWidth
 import com.jakewharton.mosaic.modifier.Modifier
 import com.jakewharton.mosaic.ui.BoxScope
-import io.github.stream29.kodex.agentschedule.contract.ManagedScheduleEntry
-import io.github.stream29.kodex.agentschedule.contract.ScheduleRecord
+import io.github.stream29.kodex.app.schedules.ScheduleItem
 import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
 import io.github.stream29.kodex.app.schedules.ScheduleEditDraft
 import io.github.stream29.kodex.app.schedules.ScheduleEditMode
@@ -31,7 +30,7 @@ import io.github.stream29.kodex.cli.settings.SettingsPrimaryButton
 
 @Composable
 internal fun BoxScope.EditScheduleDialog(
-    record: ScheduleRecord,
+    record: ScheduleItem,
     onDismiss: () -> Unit,
     onSave: (ScheduleTriggerSpec?, String?) -> Unit,
 ) {
@@ -77,12 +76,12 @@ internal fun BoxScope.EditScheduleDialog(
 @Composable
 internal fun BoxScope.DeleteScheduleDialog(
     group: ScheduleSessionGroup,
-    entry: ManagedScheduleEntry,
+    entry: ScheduleItem,
     onDismiss: () -> Unit,
     onDelete: () -> Unit,
 ) {
     SettingsModalDialogFrame("Delete schedule", 56, onDismiss, scrollContent = true, content = {
-        WrappedHistoryText("Delete “${entry.title().asSingleLine()}” from ${group.title().asSingleLine()}?")
+        WrappedHistoryText("Delete “${entry.title().asSingleLine()}” from ${group.title.asSingleLine()}?")
         TuiDialogActionRow(Modifier.fillMaxWidth()) {
             SettingsActionButton("Cancel", autoFocus = true, onClick = onDismiss)
             SettingsDangerButton("Delete", onClick = onDelete)

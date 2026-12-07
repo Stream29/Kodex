@@ -4,6 +4,7 @@ import androidx.compose.runtime.Composable
 import io.github.stream29.kodex.app.agent.contract.AgentViewModel
 import io.github.stream29.kodex.app.history.contract.AgentHistoryViewModel
 import io.github.stream29.kodex.app.application.contract.ApplicationNavigationState
+import io.github.stream29.kodex.app.application.contract.ApplicationTab
 import io.github.stream29.kodex.app.application.contract.ApplicationViewModel
 import io.github.stream29.kodex.app.session.contract.AgentTabViewModel
 import io.github.stream29.kodex.app.sessiontabbar.contract.*
@@ -32,6 +33,7 @@ public interface ApplicationTabBarProjection {
     public val tabs: List<SessionTabRenderState>
     public val state: SessionTabBarState
     public fun targetFor(identity: SessionTabIdentity): AgentTabViewModel?
+    public fun applicationTargetFor(identity: SessionTabIdentity): ApplicationTab?
 }
 
 /** Retains renderer keys by exact child; an observed departure retires its key before readmission. */

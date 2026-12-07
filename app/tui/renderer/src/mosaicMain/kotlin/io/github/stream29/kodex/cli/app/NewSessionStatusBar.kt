@@ -20,6 +20,16 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettin
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.env.protocol.OsPlatform
+import io.github.stream29.kodex.app.session.contract.NewSessionViewModel
+
+@Composable
+public actual fun NewSessionStatusBar(
+    columns: Int,
+    viewModel: NewSessionViewModel,
+    dropdowns: RuntimeConfigurationDropdowns,
+    onBrowseWorkingDirectory: () -> Unit,
+    onOpenSettings: () -> Unit,
+): Unit = NewSessionStatusContent(viewModel, MosaicAgentStatusRenderer(columns, dropdowns), onBrowseWorkingDirectory, onOpenSettings)
 
 @Composable
 public actual fun NewSessionStatusBar(

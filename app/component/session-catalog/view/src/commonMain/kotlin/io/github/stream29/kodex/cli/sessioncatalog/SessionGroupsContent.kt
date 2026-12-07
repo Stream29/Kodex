@@ -1,20 +1,13 @@
 package io.github.stream29.kodex.cli.sessioncatalog
 
 import androidx.compose.runtime.*
-import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupFocus
-import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupKey
-import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupTarget
-import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupsState
-import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupsViewModel
-import io.github.stream29.kodex.app.sessioncatalog.contract.key
+import io.github.stream29.kodex.app.sessioncatalog.contract.*
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
 public actual fun sessionGroupRows(
-    state: SessionGroupsState,
-    focus: SessionGroupFocus?,
-    environments: List<EnvironmentDescriptor>,
+    state: SessionGroupsState, focus: SessionGroupFocus?, environments: List<EnvironmentDescriptor>,
 ): List<SessionGroupRow> = state.rows(focus, environments)
 
 @Composable
@@ -22,104 +15,82 @@ public actual fun SessionGroupsContent(
     viewModel: SessionGroupsViewModel,
     focus: SessionGroupFocus?,
     renderer: SessionGroupsRenderer,
-    onNewSession: suspend () -> Unit,
-    onNewInGroup: suspend (SessionGroupKey) -> Unit,
     onFailure: (Throwable) -> Unit,
-    onNewInEnvironment: suspend (String) -> Unit,
+): Unit = key(viewModel) {
+    val focused = rememberUpdatedState(focus)
+    val failure = rememberUpdatedState(onFailure)
+    val state by viewModel.state.collectAsState()
+    val environments by viewModel.environments.collectAsState()
+    LaunchedEffect(viewModel) { viewModel.observeGroups(snapshotFlow { focused.value }) { failure.value(it) } }
+    SessionCatalogPanel(
+        "Sessions", remember(state, focus, environments) { state.rows(focus, environments) },
+        state.showArchived, state.showScheduled, viewModel::setShowArchived, viewModel::setShowScheduled,
+        renderer, viewModel, onFailure, viewModel::requestNewSession,
+        onToggleGroup = { viewModel.toggleGroup(it, focused.value) },
+        onToggleEnvironment = { viewModel.toggleEnvironment(it, focused.value) },
+        onToggleLimit = viewModel::toggleLimit,
+        current = { row -> viewModel.state.value.let {
+            it.isEnvironmentExpanded(row.environmentId, focused.value) && it.isDirectoryExpanded(row.key, focused.value) &&
+                it.visibleEntries(row.key).any { entry -> entry.ref == row.entry.ref }
+        } },
+    )
+}
+
+@Composable
+internal fun SessionCatalogPanel(
+    title: String,
+    rows: List<SessionGroupRow>,
+    showArchived: Boolean,
+    showScheduled: Boolean,
+    onShowArchived: (Boolean) -> Unit,
+    onShowScheduled: (Boolean) -> Unit,
+    renderer: SessionGroupsRenderer,
+    actions: SessionRowActions,
+    onFailure: (Throwable) -> Unit,
+    newSession: (suspend (String?, String?) -> Unit)? = null,
+    onToggleGroup: (SessionGroupKey) -> Unit = {},
+    onToggleEnvironment: (String) -> Unit = {},
+    onToggleLimit: (SessionGroupKey) -> Unit = {},
+    current: (SessionGroupRow.Entry) -> Boolean,
 ) {
-    key(viewModel) {
-        val scope = rememberCoroutineScope()
-        val focused = rememberUpdatedState(focus)
-        val failure = rememberUpdatedState(onFailure)
-        val requestNewSession = rememberUpdatedState(onNewSession)
-        val requestNew = rememberUpdatedState(onNewInGroup)
-        val requestNewInEnvironment = rememberUpdatedState(onNewInEnvironment)
-        val state by viewModel.state.collectAsState()
-        val environments by viewModel.environments.collectAsState()
-        val delete by viewModel.deleteTarget.collectAsState()
-        var menu by remember { mutableStateOf<SessionGroupMenu?>(null) }
-        LaunchedEffect(viewModel) {
-            viewModel.observeGroups(snapshotFlow { focused.value }) { failure.value(it) }
+    val scope = rememberCoroutineScope()
+    val latestFailure by rememberUpdatedState(onFailure)
+    val isCurrent by rememberUpdatedState(current)
+    var menu by remember { mutableStateOf<SessionGroupMenu?>(null) }
+    fun runCommand(command: suspend () -> Unit) {
+        scope.launch {
+            try { command() }
+            catch (cancelled: CancellationException) { throw cancelled }
+            catch (failure: Exception) { latestFailure(failure) }
         }
-        DisposableEffect(viewModel) {
-            onDispose { viewModel.deleteTarget.value?.let(viewModel::dismissDelete) }
-        }
-        fun runCommand(command: suspend () -> Unit) {
-            scope.launch {
-                try {
-                    command()
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (error: Exception) {
-                    failure.value(error)
-                }
+    }
+    renderer.Panel(
+        rows, title, showArchived, showScheduled, onShowArchived, onShowScheduled,
+        newSession?.let { action -> { runCommand { action(null, null) } } },
+        onToggleGroup, { key -> runCommand { newSession?.invoke(key.environmentId, key.cwd) } },
+        onToggleLimit,
+        { row -> runCommand { if (isCurrent(row)) { menu = null; actions.open(row.entry.ref) } } },
+        { row, origin -> if (origin.isPlaced && isCurrent(row)) menu = SessionGroupMenu(row, origin) },
+        onToggleEnvironment, { id -> runCommand { newSession?.invoke(id, null) } },
+    )
+    menu?.let { captured ->
+        val row = rows.filterIsInstance<SessionGroupRow.Entry>().firstOrNull { it.entry.ref == captured.row.entry.ref }
+        val valid = row != null && captured.origin.isPlaced
+        fun dismiss() { if (menu === captured) menu = null }
+        LaunchedEffect(captured, valid) { if (!valid) dismiss() }
+        if (row != null && valid) {
+            fun consume(command: suspend (SessionRef) -> Unit) {
+                if (menu !== captured || !captured.origin.isPlaced || !isCurrent(row)) return
+                dismiss()
+                runCommand { if (isCurrent(row)) command(row.entry.ref) }
             }
+            renderer.ContextMenu(row, captured.origin, ::dismiss,
+                onRename = { consume(actions::rename) },
+                onToggleArchived = { consume { actions.setArchived(it, !row.entry.archived) } },
+                onDelete = if (row.entry.running) null else ({ consume(actions::requestDelete) }),
+            )
         }
-        fun contains(row: SessionGroupRow.Entry): Boolean = viewModel.state.value.let {
-            it.isExpanded(row.key, focused.value) && row.entry in it.visibleEntries(row.key)
-        }
-        renderer.Panel(
-            rows = remember(state, focus, environments) { state.rows(focus, environments) },
-            showArchivedDirectories = state.showArchivedDirectories,
-            onToggleArchivedDirectories = viewModel::toggleArchivedDirectories,
-            onNewSession = { runCommand { requestNewSession.value() } },
-            onToggleGroup = { viewModel.toggleGroup(it, focused.value) },
-            onNewInGroup = { groupKey ->
-                runCommand {
-                    if (viewModel.state.value.visibleGroups.orEmpty().any { it.key == groupKey }) {
-                        requestNew.value(groupKey)
-                    }
-                }
-            },
-            onToggleArchived = viewModel::toggleArchived,
-            onToggleLimit = viewModel::toggleLimit,
-            onOpen = { row ->
-                runCommand {
-                    if (contains(row)) {
-                        menu = null
-                        viewModel.requestOpen(row.target())
-                    }
-                }
-            },
-            onContextMenu = { row, origin ->
-                if (origin.isPlaced && contains(row)) menu = SessionGroupMenu(row, origin)
-            },
-            onToggleEnvironment = { envId -> viewModel.toggleEnvironment(envId, focused.value) },
-            onToggleEnvironmentArchived = viewModel::toggleEnvironmentArchived,
-            onNewInEnvironment = { envId ->
-                runCommand {
-                    if (envId.isNotBlank() && (envId in viewModel.state.value.sessionEnvironmentIds ||
-                            viewModel.environments.value.any { it.environmentId.value == envId })
-                    ) {
-                        requestNewInEnvironment.value(envId)
-                    }
-                }
-            },
-        )
-        menu?.let { captured ->
-            val valid = state.isExpanded(captured.row.key, focus) &&
-                captured.row.entry in state.visibleEntries(captured.row.key) && captured.origin.isPlaced
-            fun dismiss() { if (menu === captured) menu = null }
-            LaunchedEffect(captured, valid) { if (!valid) dismiss() }
-            if (valid) {
-                fun consume(command: (SessionGroupTarget) -> Unit) {
-                    if (menu !== captured || !captured.origin.isPlaced || !contains(captured.row)) return
-                    dismiss()
-                    command(captured.row.target())
-                }
-                renderer.ContextMenu(
-                    captured.row, captured.origin,
-                    onDismiss = ::dismiss,
-                    onRename = { consume { runCommand { viewModel.requestRename(it) } } },
-                    onToggleArchived = { consume { runCommand { viewModel.requestArchive(it) } } },
-                    onDelete = { consume { viewModel.requestDelete(it) } },
-                )
-            }
-        }
-        delete?.let { handle -> renderer.Delete(handle.viewModel) { viewModel.dismissDelete(handle) } }
     }
 }
 
 private class SessionGroupMenu(val row: SessionGroupRow.Entry, val origin: SessionCatalogMenuOrigin)
-
-private fun SessionGroupRow.Entry.target() = SessionGroupTarget(key, entry)

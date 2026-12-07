@@ -17,7 +17,8 @@ import io.github.stream29.kodex.app.session.contract.NewSessionViewModel
 import io.github.stream29.kodex.app.ui.UiAction
 import io.github.stream29.kodex.app.ui.UiActionRole
 import io.github.stream29.kodex.app.ui.browser.browserMonospaceFontFamily
-import io.github.stream29.kodex.cli.app.ApplicationDraftStatusContent
+import io.github.stream29.kodex.cli.app.NewSessionStatusContent
+import io.github.stream29.kodex.app.workingdirectory.contract.WorkspaceTarget
 import io.github.stream29.kodex.cli.app.NewSessionDraft
 import io.github.stream29.kodex.cli.settings.NewLineKey
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
@@ -29,7 +30,6 @@ internal fun ComposeNewSessionScreen(
     onSubmit: (Long) -> Unit,
     onBrowseWorkingDirectory: () -> Unit,
     onOpenSettings: () -> Unit,
-    onSelectEnvironment: (String) -> Unit,
 ) {
     val environments by viewModel.environments.collectAsState()
     Box(
@@ -49,17 +49,15 @@ internal fun ComposeNewSessionScreen(
             } else {
                 val workspace = viewModel.workspace?.collectAsState()?.value
                 val selectedId = workspace?.environmentId ?: viewModel.environmentId.collectAsState().value
-                val settings by viewModel.settings.collectAsState()
                 val composerState by viewModel.composer.state.collectAsState()
-                val selectedOnline = environments.any {
+                val targets by viewModel.workspaceTargets.collectAsState()
+                val target = workspace?.selectedTarget ?: WorkspaceTarget.BuiltIn(selectedId)
+                val selectedOnline = targets.firstOrNull { it.target == target }?.online ?: (target is WorkspaceTarget.BuiltIn && environments.any {
                     it.status == EnvironmentStatus.Online && it.environmentId.value == selectedId
-                }
+                })
                 fun submitRevision(revision: Long) {
-                    if (viewModel.environmentId.value == selectedId &&
-                        viewModel.environments.value.any {
-                            it.status == EnvironmentStatus.Online && it.environmentId.value == selectedId
-                        }
-                    ) onSubmit(revision)
+                    if (selectedOnline && (viewModel.workspace?.value?.selectedTarget ?: WorkspaceTarget.BuiltIn(viewModel.environmentId.value)) ==
+                        target) onSubmit(revision)
                 }
                 Text(
                     if (selectedOnline) "Describe a task to work on together." else "Select an online daemon to continue.",
@@ -81,17 +79,9 @@ internal fun ComposeNewSessionScreen(
                         ) {
                             Box(Modifier.weight(1f)) {
                                 CompositionLocalProvider(LocalFlatStatusControls provides true) {
-                                    ApplicationDraftStatusContent(
-                                        if (workspace == null) settings else settings.copy(cwd = workspace.directory),
-                                        viewModel.runtimeConfiguration, rememberComposeAgentStatusRenderer(),
+                                    NewSessionStatusContent(
+                                        viewModel, rememberComposeAgentStatusRenderer(),
                                         onBrowseWorkingDirectory, onOpenSettings,
-                                        selectedEnvironmentId = selectedId,
-                                        environments = environments,
-                                        onSelectEnvironment = { id ->
-                                            if (viewModel.environments.value.any {
-                                                it.status == EnvironmentStatus.Online && it.environmentId.value == id
-                                            }) onSelectEnvironment(id)
-                                        },
                                     )
                                 }
                             }
