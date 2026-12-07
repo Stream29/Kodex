@@ -73,7 +73,7 @@ private fun AcpClientsPage(viewModel: AcpConfigViewModel, fields: SettingsRender
                 key(client.id) {
                     fields.Entry(
                         label = client.name,
-                        supportingText = "${client.environmentName} · ${client.command}",
+                        supportingText = "${client.command} on ${client.environmentName}",
                         trailingText = if (client.online) "Online" else "Offline",
                         enabled = true,
                     ) {

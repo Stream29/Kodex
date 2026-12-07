@@ -141,8 +141,8 @@ private fun AcpStatusBar(
             ) {
                 status.Text(when {
                     session == null -> "Loading session…"
-                    !session.online && hasPendingAsk -> "Environment offline · you can still answer"
-                    !session.online -> "Environment offline · read only"
+                    !session.online && hasPendingAsk -> "Environment offline. You can still answer."
+                    !session.online -> "Environment offline (read-only)"
                     state.streamStatus == AcpStreamStatus.Reconnecting -> "Reconnecting…"
                     state.streamStatus == AcpStreamStatus.Connecting || session.state == AcpSessionStateValue.Attaching -> "Connecting…"
                     else -> "Online"

@@ -103,7 +103,7 @@ private fun AcpClientEditor(
                 val id = environment.environmentId.value
                 val name = environment.displayName
                 val label = if (name.isBlank() || name == id) id else "$name ($id)"
-                UiChoiceOption(id, if (environment.status == EnvironmentStatus.Offline) "$label · Offline" else label)
+                UiChoiceOption(id, if (environment.status == EnvironmentStatus.Offline) "$label (offline)" else label)
             },
             selectedKey = dialog.environmentId.ifBlank { "Select an environment" },
             onSelect = { id -> change { copy(environmentId = id) } },

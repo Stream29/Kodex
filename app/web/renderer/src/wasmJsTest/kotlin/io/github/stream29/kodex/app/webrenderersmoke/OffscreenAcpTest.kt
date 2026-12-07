@@ -26,6 +26,8 @@ import io.github.stream29.kodex.app.pathpicker.contract.*
 import io.github.stream29.kodex.app.pathpicker.createDirectoryPickerViewModel
 import io.github.stream29.kodex.app.session.contract.PersistedSessionLifecycleState
 import io.github.stream29.kodex.app.session.contract.PersistedSessionViewModel
+import io.github.stream29.kodex.app.sessioncatalog.contract.SessionRef
+import io.github.stream29.kodex.app.sessiondelete.contract.SessionDeleteViewModel
 import io.github.stream29.kodex.app.sessionrename.contract.SessionRenameViewModel
 import io.github.stream29.kodex.app.sessionrename.createSessionRenameViewModel
 import io.github.stream29.kodex.app.settings.contract.SettingsPage
@@ -34,8 +36,6 @@ import io.github.stream29.kodex.app.ui.UiRenderer
 import io.github.stream29.kodex.app.ui.UiText
 import io.github.stream29.kodex.app.ui.WithUiRenderer
 import io.github.stream29.kodex.app.ui.compose.*
-import io.github.stream29.kodex.app.workingdirectory.contract.WorkspaceDirectoryViewModel
-import io.github.stream29.kodex.app.workingdirectory.createWorkspaceDirectoryViewModel
 import io.github.stream29.kodex.cli.app.*
 import io.github.stream29.kodex.cli.historyindex.HistoryIndexInteraction
 import io.github.stream29.kodex.cli.historyindex.HistoryIndexMenuOpening
@@ -46,7 +46,6 @@ import io.github.stream29.kodex.cli.settings.SidebarSettings
 import io.github.stream29.kodex.cli.settings.ToolWindowId
 import io.github.stream29.kodex.cli.settings.SettingsNavigationEntry
 import io.github.stream29.kodex.cli.settings.SubmitKey
-import io.github.stream29.kodex.cli.workingdirectory.WorkingDirectoryContent
 import io.github.stream29.kodex.env.protocol.EnvironmentCapabilities
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentId
@@ -149,7 +148,7 @@ val offscreenAcpTest by testSuite {
             }
         }
         app.navigation.value = app.navigation.value.let { current ->
-            current.copy(tabs = current.tabs + acpEntry, selection = ApplicationTabSelection.NewAcpSession)
+            current.copy(tabs = current.tabs + acpEntry, selection = ApplicationTabSelection.NewSession)
         }
         lateinit var overlays: ApplicationOverlayState
         val scene = OffscreenScene.create {
@@ -157,7 +156,7 @@ val offscreenAcpTest by testSuite {
             val scope = rememberCoroutineScope()
             overlays = rememberApplicationOverlays(null, SidebarContent.None, SidebarContent.None, app.popup.collectAsState().value)
             ComposeApplicationTabBar(
-                app, navigation, collectApplicationTabBar(navigation),
+                app, collectApplicationTabBar(navigation),
                 command = { work -> scope.launch { work() } },
                 onOpenBuiltInMenu = { overlays.openMenu(ApplicationOverlayMenu.Tab(it)) },
                 onOpenAcpMenu = { overlays.openMenu(ApplicationOverlayMenu.AcpTab(it)) },
@@ -174,12 +173,12 @@ val offscreenAcpTest by testSuite {
             )
         }
         try {
-            scene.settle { scene.hasText("New ACP") && scene.hasText("ACP · Example") && scene.hasText("Built-in") }
+            scene.settle { scene.hasDescription("New session") && scene.hasText("ACP: Example") && scene.hasText("Built-in") }
             val builtInBounds = scene.text("Built-in").boundsInWindow
-            assertEquals(builtInBounds.top, scene.text("ACP · Example").boundsInWindow.top)
-            assertEquals(builtInBounds.top, scene.text("New ACP").boundsInWindow.top)
-            scene.click("ACP · Example")
-            scene.settle { app.navigation.value.selectedApplicationTab === acpEntry && !scene.hasText("New ACP") }
+            assertEquals(builtInBounds.top, scene.text("ACP: Example").boundsInWindow.top)
+            assertFalse(scene.hasText("New ACP"))
+            scene.click("ACP: Example")
+            scene.settle { app.navigation.value.selectedApplicationTab === acpEntry }
             scene.contextText("Built-in")
             scene.settle { overlays.menu is ApplicationOverlayMenu.Tab }
             val builtInMenu = assertIs<ApplicationOverlayMenu.Tab>(overlays.menu)
@@ -201,7 +200,7 @@ val offscreenAcpTest by testSuite {
             // Seed competing openings without mounting their pointer-capturing popup layers.
             for ((index, previous) in listOf(builtInMenu, history, sidebar).withIndex()) {
                 overlays.openMenu(previous)
-                scene.contextText("ACP · Example")
+                scene.contextText("ACP: Example")
                 scene.settle { scene.hasText("Close ACP tab") }
                 assertIs<ApplicationOverlayMenu.AcpTab>(overlays.menu)
                 assertFalse(overlays.dismissMenu(previous))
@@ -211,7 +210,7 @@ val offscreenAcpTest by testSuite {
                 }
             }
             scene.click("Close ACP tab")
-            scene.settle { app.navigation.value.selectedTab === builtIn && !scene.hasText("ACP · Example") }
+            scene.settle { app.navigation.value.selectedTab === builtIn && !scene.hasText("ACP: Example") }
             assertEquals(0, acp.stops)
         } finally { scene.close() }
     } }
@@ -254,11 +253,11 @@ val offscreenAcpTest by testSuite {
                 }
                 return ApplicationPopupState.RenameSession(child).also { popup.value = it }
             }
-            override suspend fun openDeleteAcpSessionPopup(target: AcpSessionTabViewModel): ApplicationPopupState.DeleteAcpSession {
+            override suspend fun openDeleteAcpSessionPopup(target: AcpSessionTabViewModel): ApplicationPopupState.DeleteSession {
                 assertSame(acp, target)
                 calls += "open delete"
-                val child = object : AcpSessionDeleteViewModel {
-                    override val sessionId = target.sessionId
+                val child = object : SessionDeleteViewModel {
+                    override val ref = SessionRef.Acp(target.sessionId)
                     override val name = summary.title
                     override var isActive = true
                         private set
@@ -271,7 +270,7 @@ val offscreenAcpTest by testSuite {
                     }
                     override fun close() { isActive = false }
                 }
-                return ApplicationPopupState.DeleteAcpSession(child).also { popup.value = it }
+                return ApplicationPopupState.DeleteSession(child).also { popup.value = it }
             }
             override fun dismissPopup(expected: ApplicationPopupState.Open): Boolean =
                 popup.compareAndSet(expected, ApplicationPopupState.Closed)
@@ -299,8 +298,8 @@ val offscreenAcpTest by testSuite {
             it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains(label) == true
         }
         suspend fun openAcpMenu() {
-            scene.settle { scene.hasText("ACP · Example") }
-            scene.contextText("ACP · Example")
+            scene.settle { scene.hasText("ACP: Example") }
+            scene.contextText("ACP: Example")
             scene.settle("ACP tab menu") { scene.hasText("ACP Session #1") && scene.hasText("Close ACP tab") }
         }
         try {
@@ -310,7 +309,7 @@ val offscreenAcpTest by testSuite {
             scene.contextText("Built-in")
             scene.settle { scene.hasText("Close Agent tab") }
             // The existing focusable popup consumes an outside press when it dismisses.
-            scene.contextText("ACP · Example")
+            scene.contextText("ACP: Example")
             scene.settle { !scene.hasText("Close Agent tab") }
             openAcpMenu()
             assertFalse(scene.hasText("Close Agent tab"))
@@ -329,7 +328,7 @@ val offscreenAcpTest by testSuite {
 
             openAcpMenu()
             scene.click("Archive Session and close tab")
-            scene.settle { !scene.hasText("ACP · Example") }
+            scene.settle { !scene.hasText("ACP: Example") }
             app.reopen()
             openAcpMenu()
             assertFalse(scene.hasText("Archive Session and close tab"))
@@ -359,7 +358,7 @@ val offscreenAcpTest by testSuite {
                     }
                 }
             }
-            assertTrue(scene.hasText("Permanently deletes Kodex's session record and history without deleting remote files."))
+            assertTrue(scene.hasText("This removes Kodex's session record and history, not workspace files."))
             scene.key(Key.Enter) // Cancel has initial focus.
             scene.settle { app.popup.value == ApplicationPopupState.Closed && !scene.hasText("Delete Example?") }
             assertEquals(listOf("open rename", "archive", "unarchive", "open delete"), calls)
@@ -367,7 +366,7 @@ val offscreenAcpTest by testSuite {
             scene.click("Delete Session")
             scene.settle { scene.hasText("Delete Example?") }
             scene.click("Delete")
-            scene.settle { !scene.hasText("ACP · Example") && !scene.hasText("Delete Example?") }
+            scene.settle { !scene.hasText("ACP: Example") && !scene.hasText("Delete Example?") }
             assertEquals(listOf("open rename", "archive", "unarchive", "open delete", "open delete", "delete"), calls)
             assertSame(builtIn, app.navigation.value.selectedTab)
         } finally { scene.close() }
@@ -396,8 +395,8 @@ val offscreenAcpTest by testSuite {
                 scene.text("Answer the questionnaire above to resume. New prompts will queue.").boundsInRoot.top)
             val session = assertNotNull(acp.state.value.session)
             acp.state.value = acp.state.value.copy(session = session.copy(online = false, state = AcpSessionStateValue.Detached()))
-            scene.settle { scene.hasText("Environment offline · you can still answer") }
-            assertFalse(scene.hasText("Environment offline · read only"))
+            scene.settle { scene.hasText("Environment offline. You can still answer.") }
+            assertFalse(scene.hasText("Environment offline (read-only)"))
             assertFalse(scene.hasText("Answer the questionnaire above to resume. New prompts will queue."))
             assertTrue(scene.hasText("Submit to save your answers. The session resumes when the environment reconnects."))
             scene.click("Source")
@@ -664,8 +663,8 @@ val offscreenAcpTest by testSuite {
         }
         try {
             scene.settle { scene.hasDescription("ACP History Index") && scene.hasText("First prompt summary") && 0 in acp.historyIndex.shown }
-            assertTrue(scene.hasText("Plan · #349"))
-            assertTrue(scene.hasText("Assistant · #350"))
+            assertTrue(scene.hasText("Plan #349"))
+            assertTrue(scene.hasText("Assistant #350"))
             assertFalse(scene.hasText(first.text))
             scene.scene.sendPointerEvent(PointerEventType.Move, scene.text("First prompt summary").boundsInWindow.center)
             scene.settle { scene.hasText("Index: 0") && scene.hasText("Detailed prompt past the preview.") }
@@ -675,135 +674,6 @@ val offscreenAcpTest by testSuite {
             sidebars.toggle(ToolWindowId.TerminalSessions)
             scene.settle { scene.hasText("ACP sessions do not have built-in terminal sessions.") && !scene.hasDescription("ACP History Index") }
         } finally { scene.close() }
-    } }
-
-    test("New ACP uses the multiline editor and working directory, settings, and send controls") { offscreenTest {
-        val business = AcpWebBusiness()
-        val model = createNewAcpSessionViewModel(CoroutineScope(currentCoroutineContext()), business, { "/project" }, {})
-        var browsed = false
-        var settingsOpened = 0
-        val scene = OffscreenScene.create(width = 1000, height = 650) {
-            WithUiRenderer(AcpEditorProbe) {
-                ComposeNewAcpSession(model, NewLineKey.Enter, { browsed = true }, { settingsOpened++ })
-            }
-        }
-        try {
-            scene.settle { scene.hasText("Add an ACP client in Settings before starting a session.") }
-            model.setWorkingDirectory("/ignored")
-            model.setInitialPrompt("Cannot send without a client")
-            assertFalse(model.state.value.canSend)
-            scene.click("Send")
-            assertNull(business.spawn)
-            model.setInitialPrompt("")
-            business.clients["desktop-acp"] = acpClient("desktop-acp", "desktop")
-            model.refresh()
-            scene.settle { scene.hasDescription("Working directory: desktop:/project") }
-            assertFalse(scene.hasDescription("Environment: desktop"))
-            assertTrue(scene.hasText("Describe a task to work on together."))
-            scene.clickDescription("Working directory: desktop:/project")
-            scene.click("Settings")
-            assertTrue(browsed)
-            assertEquals(1, settingsOpened)
-            scene.click("Send")
-            assertNull(business.spawn)
-            model.setInitialPrompt("Two lines\nof prompt")
-            scene.settle { model.state.value.canSend }
-            scene.click("Send")
-            scene.settle { business.spawn != null }
-            assertEquals(listOf(AcpPromptPart.Text("Two lines\nof prompt")), business.spawn?.parts)
-            assertEquals("desktop-acp", business.spawn?.clientId)
-        } finally { scene.close(); model.close() }
-    } }
-
-    test("New ACP pairs model and thought level and selects client and directory through one picker") { offscreenTest {
-        val probe = CompletableDeferred<List<AcpConfigOption>>()
-        val business = AcpWebBusiness().apply {
-            probedOptions = { probe.await() }
-            clients["agy"] = acpClient("agy", "Agy", defaults = mapOf("model" to "fast"))
-            clients["other"] = acpClient("other", "Other client", options = listOf(acpOptions.last()))
-                .copy(environmentId = "laptop-id", environmentName = "laptop")
-            clients["offline"] = acpClient("offline", "Spare").copy(online = false)
-        }
-        val scope = CoroutineScope(currentCoroutineContext())
-        val model = createNewAcpSessionViewModel(scope, business, { "/project" }, {})
-        val popup = MutableStateFlow<WorkspaceDirectoryViewModel?>(null)
-        fun dismissPicker() { popup.value = null }
-        val scene = OffscreenScene.create(width = 1000, height = 650) {
-            WithUiRenderer(AcpEditorProbe) {
-                ComposeNewAcpSession(model, NewLineKey.Enter, {
-                    val state = model.state.value
-                    popup.value = createWorkspaceDirectoryViewModel(
-                        state.selectedClient!!.id, state.cwd,
-                        MutableStateFlow(state.clients.map { client ->
-                            acpEnvironment(client.id, if (client.online) EnvironmentStatus.Online else EnvironmentStatus.Offline)
-                                .copy(displayName = "ACP Client: ${client.name}" + if (client.online) " · Online" else "")
-                        }),
-                        canChangeEnvironment = true,
-                        createPicker = { path, id ->
-                            val host = business.clients.getValue(id).environmentId
-                            acpWebPicker(scope, path, host)
-                        },
-                    ) { id, dir ->
-                        model.selectClient(business.clients.getValue(id))
-                        model.setWorkingDirectory(dir)
-                    }
-                }, {})
-                popup.collectAsState().value?.let {
-                    WorkingDirectoryContent(it, rememberComposeDirectoryPickerRenderer(), ::dismissPicker, ::dismissPicker)
-                }
-            }
-        }
-        try {
-            scene.settle { scene.hasDescription("Working directory: Agy:/project") && scene.hasText("Loading options…") }
-            assertFalse(scene.hasDescription("ACP client: Agy"))
-            probe.complete(acpOptions)
-            scene.settle { scene.hasDescription("Style: Brief") && scene.hasDescription("Model: Fast Low") }
-            assertFalse(scene.hasDescription("Thinking Level: Low"))
-            assertTrue(scene.text("Settings").boundsInWindow.right < scene.text("Send").boundsInWindow.left)
-            scene.clickDescription("Model: Fast Low")
-            scene.settle { scene.hasDescription("Model: Pro") }
-            scene.clickDescription("Model: Pro")
-            scene.settle { scene.hasDescription("Model: High") }
-            assertTrue(model.state.value.configOverrides.isEmpty())
-            scene.clickDescription("Model: High")
-            scene.settle { scene.hasDescription("Model: Pro High") }
-            scene.selectAcpMenu("Mode", "Plan", "Act")
-            scene.selectAcpMenu("Style", "Brief", "Full")
-            assertEquals(mapOf("model" to "pro", "thought_level" to "high", "mode" to "act", "style" to "full"),
-                model.state.value.configOverrides)
-
-            suspend fun chooseOtherClient() {
-                scene.clickDescription("Working directory: Agy:/project")
-                val selector = "Target environment: ACP Client: Agy · Online"
-                scene.settle { scene.hasDescription(selector) }
-                scene.clickDescription(selector)
-                scene.settle { scene.hasText("ACP Client: Other client · Online") && scene.hasText("ACP Client: Spare (offline)") }
-                scene.click("ACP Client: Other client · Online")
-                scene.settle { scene.hasText("review/") }
-                assertEquals("agy", model.state.value.selectedClient?.id)
-                assertEquals("/project", model.state.value.cwd)
-            }
-            chooseOtherClient()
-            scene.click("Cancel")
-            scene.settle { popup.value == null && !scene.hasText("Select directory") }
-            chooseOtherClient()
-            scene.click("review/")
-            scene.settle { scene.hasText("ACP Client: Other client · Online:/laptop-id/home/review") }
-            scene.click("Select")
-            scene.settle {
-                popup.value == null && scene.hasDescription("Working directory: Other client:/laptop-id/home/review") &&
-                    scene.hasDescription("Style: Brief") && !scene.hasDescription("Model: Pro High")
-            }
-            assertTrue(model.state.value.configOverrides.isEmpty())
-            scene.selectAcpMenu("Style", "Brief", "Full")
-            model.setInitialPrompt("Start with this config")
-            scene.settle { model.state.value.canSend }
-            scene.click("Send")
-            scene.settle { business.spawn != null }
-            assertEquals("other", business.spawn?.clientId)
-            assertEquals("/laptop-id/home/review", business.spawn?.cwd)
-            assertEquals(mapOf("style" to "full"), business.spawn?.overrides)
-        } finally { scene.close(); popup.value?.close(); model.close() }
     } }
 
     test("ACP settings adds, probes, edits and deletes a client profile") { offscreenTest {
@@ -837,11 +707,11 @@ val offscreenAcpTest by testSuite {
             scene.editAcpField("Arguments", "serve --stdio")
             scene.editAcpField("model", "fast")
             scene.clickDescription("Environment: online")
-            scene.awaitAcp { scene.hasDescription("Environment: offline · Offline") }
-            scene.clickDescription("Environment: offline · Offline")
+            scene.awaitAcp { scene.hasDescription("Environment: offline (offline)") }
+            scene.clickDescription("Environment: offline (offline)")
             scene.awaitAcp { (model.state.value.dialog as? AcpClientDialog.Editing)?.environmentId == "offline" }
             scene.click("Save")
-            scene.settle { scene.hasText("offline · example-agent") && scene.hasText("Offline") }
+            scene.settle { scene.hasText("example-agent on offline") && scene.hasText("Offline") }
             val saved = business.clients.values.single()
             assertEquals(listOf("serve", "--stdio"), saved.args)
             assertEquals(mapOf("model" to "fast"), saved.defaults)
@@ -857,15 +727,15 @@ val offscreenAcpTest by testSuite {
 
             scene.click("Edit")
             scene.awaitAcp { scene.hasText("Add a new ACP client to use a different environment, command, or arguments.") }
-            scene.clickDescription("Environment: offline · Offline")
+            scene.clickDescription("Environment: offline (offline)")
             assertFalse(scene.hasDescription("Environment: online"))
             assertEquals("offline", assertIs<AcpClientDialog.Editing>(model.state.value.dialog).environmentId)
             scene.click("Cancel")
-            scene.settle { scene.hasText("offline · example-agent") && scene.hasText("Offline") }
+            scene.settle { scene.hasText("example-agent on offline") && scene.hasText("Offline") }
 
             business.clients[saved.id] = saved.copy(online = true)
             model.refresh()
-            scene.settle { scene.hasText("offline · example-agent") && scene.hasText("Online") }
+            scene.settle { scene.hasText("example-agent on offline") && scene.hasText("Online") }
             scene.click("Example ACP")
             scene.settle { scene.hasText("Probe options") }
             scene.click("Probe options")
@@ -900,127 +770,6 @@ val offscreenAcpTest by testSuite {
         } finally { scene.close(); model.close() }
     } }
 
-    test("ACP catalog renders three-level acp-path-session tree with client headers, disambiguation, and client-scoped +") {
-        offscreenTest {
-            val agySessionPush = AcpSessionSummary(
-                sessionId = AcpSessionId(11),
-                clientName = "agy-macbook",
-                environmentName = "macbook-pro",
-                cwd = "/Users/stream/push/BuildKodex",
-                title = "Agy push task",
-                online = true,
-                state = AcpSessionStateValue.Running("turn-1", AcpRunningPhase.Streaming),
-                createdAt = Instant.fromEpochSeconds(10),
-                updatedAt = Instant.fromEpochSeconds(20),
-                clientConfigId = "cfg-agy",
-            )
-            val agySessionWork = AcpSessionSummary(
-                sessionId = AcpSessionId(12),
-                clientName = "agy-macbook",
-                environmentName = "macbook-pro",
-                cwd = "/Users/stream/work/BuildKodex",
-                title = "Agy work task",
-                online = true,
-                state = AcpSessionStateValue.Idle,
-                createdAt = Instant.fromEpochSeconds(10),
-                updatedAt = Instant.fromEpochSeconds(15),
-                clientConfigId = "cfg-agy",
-            )
-            val offlineSession = AcpSessionSummary(
-                sessionId = AcpSessionId(13),
-                clientName = "agy-ubuntu",
-                environmentName = "ubuntu",
-                cwd = "/home/stream/BuildKodex",
-                title = "Offline task",
-                online = false,
-                state = AcpSessionStateValue.Detached(AcpDetachReason.Disconnected),
-                createdAt = Instant.fromEpochSeconds(5),
-                updatedAt = Instant.fromEpochSeconds(5),
-                clientConfigId = "cfg-ubuntu",
-            )
-            val newClientRequests = mutableListOf<Pair<String, String?>>()
-            val archiveToggles = mutableListOf<String>()
-            val catalog = object : AcpCatalogViewModel {
-                override val state = MutableStateFlow(
-                    AcpCatalogState(
-                        groups = listOf(
-                            AcpEnvironmentGroup(
-                                environmentName = "macbook-pro",
-                                online = true,
-                                directories = listOf(
-                                    AcpDirectoryGroup(agySessionPush.cwd, listOf(agySessionPush), title = "BuildKodex", disambiguation = "push"),
-                                    AcpDirectoryGroup(agySessionWork.cwd, listOf(agySessionWork), title = "BuildKodex", disambiguation = "work"),
-                                ),
-                                displayName = "agy-macbook",
-                                clientConfigId = "cfg-agy",
-                            ),
-                            AcpEnvironmentGroup(
-                                environmentName = "ubuntu",
-                                online = false,
-                                directories = listOf(
-                                    AcpDirectoryGroup(offlineSession.cwd, listOf(offlineSession), title = "BuildKodex"),
-                                ),
-                                displayName = "agy-ubuntu",
-                                clientConfigId = "cfg-ubuntu",
-                            ),
-                        ),
-                        loading = false,
-                    ),
-                )
-                override fun refresh() = Unit
-                override fun toggleGroupArchived(groupId: String) {
-                    archiveToggles += groupId
-                    state.value = state.value.copy(groups = state.value.groups.map {
-                        if (it.groupId == groupId) it.copy(showArchived = !it.showArchived) else it
-                    })
-                }
-                override fun openSession(sessionId: AcpSessionId) = Unit
-                override fun requestNewSession() = Unit
-                override fun requestNewSessionForClient(clientConfigId: String, cwd: String?) {
-                    newClientRequests += clientConfigId to cwd
-                }
-                override fun stopSession(sessionId: AcpSessionId) = Unit
-                override fun renameSession(sessionId: AcpSessionId, title: String) = Unit
-                override fun setArchived(sessionId: AcpSessionId, archived: Boolean) = Unit
-                override fun deleteSession(sessionId: AcpSessionId) = Unit
-                override fun close() = Unit
-            }
-            val scene = OffscreenScene.create(width = 280, height = 520) {
-                ComposeAcpCatalog(catalog, selected = agySessionPush.sessionId, endInset = androidx.compose.ui.unit.Dp(0f))
-            }
-            try {
-                scene.settle(waitForIdle = false) {
-                    scene.hasText("agy-macbook") &&
-                        scene.hasText("@macbook-pro") &&
-                        scene.hasText("push") &&
-                        scene.hasText("work") &&
-                        scene.hasText("Agy push task") &&
-                        scene.hasText("agy-ubuntu") &&
-                        scene.hasText("(offline)")
-                }
-                val options = "Options for ACP client agy-ubuntu"
-                scene.clickDescription(options)
-                scene.settle { scene.overlayTextFocused("Show archived") }
-                scene.click("Show archived")
-                scene.settle { !scene.hasText("Show archived") }
-                assertEquals(listOf("client:cfg-ubuntu"), archiveToggles)
-                assertFalse(catalog.state.value.groups.first().showArchived)
-                assertTrue(catalog.state.value.groups.last().showArchived)
-                scene.clickDescription("New ACP session with agy-macbook")
-                // Move pointer off the level-1 "+" button so its hover tooltip dismisses before clicking the row below.
-                scene.scene.sendPointerEvent(PointerEventType.Move, Offset(1f, 1f))
-                scene.settle(waitForIdle = false) { scene.semanticsOwnerCount() == 1 }
-                scene.clickDescription("New ACP session in agy-macbook:${agySessionPush.cwd}")
-                assertEquals(
-                    listOf("cfg-agy" to null, "cfg-agy" to agySessionPush.cwd),
-                    newClientRequests,
-                )
-                // Collapsing Level 1 client header hides its directories and sessions.
-                scene.clickDescription("agy-macbook")
-                scene.settle(waitForIdle = false) { !scene.hasText("Agy push task") && scene.hasText("Offline task") }
-            } finally { scene.close() }
-        }
-    }
 }
 
 private object AcpEditorProbe : UiRenderer by BrowserUiRenderer {
@@ -1035,13 +784,6 @@ private object AcpEditorProbe : UiRenderer by BrowserUiRenderer {
         assertEquals("", label)
         assertEquals(6, maximumLines)
     }
-}
-
-private suspend fun OffscreenScene.selectAcpMenu(field: String, from: String, to: String) {
-    clickDescription("$field: $from")
-    settle { hasDescription("$field: $to") }
-    clickDescription("$field: $to")
-    settle { !hasDescription("$field: $from") && hasDescription("$field: $to") }
 }
 
 private suspend fun OffscreenScene.awaitAcp(until: () -> Boolean) = settle(waitForIdle = false, until = until)
@@ -1059,17 +801,17 @@ private fun OffscreenScene.editAcpField(label: String, text: String) {
     assertTrue(assertNotNull(action(root))(AnnotatedString(text)))
 }
 
-private val acpOptions = listOf(
+internal val acpOptions = listOf(
     AcpConfigOption("model", "Model", currentValue = "pro", options = listOf(AcpConfigChoice("fast", "Fast"), AcpConfigChoice("pro", "Pro"))),
     AcpConfigOption("thought_level", "Thinking Level", currentValue = "low", options = listOf(AcpConfigChoice("low", "Low"), AcpConfigChoice("high", "High"))),
     AcpConfigOption("mode", "Mode", currentValue = "plan", options = listOf(AcpConfigChoice("plan", "Plan"), AcpConfigChoice("act", "Act"))),
     AcpConfigOption("style", "Style", currentValue = "brief", options = listOf(AcpConfigChoice("brief", "Brief"), AcpConfigChoice("full", "Full"))),
 )
 
-private fun acpEnvironment(id: String, status: EnvironmentStatus) =
+internal fun acpEnvironment(id: String, status: EnvironmentStatus) =
     EnvironmentDescriptor(EnvironmentId(id), id, OsPlatform.Linux, id, EnvironmentCapabilities(), status)
 
-private fun acpWebPicker(scope: CoroutineScope, path: String, host: String) =
+internal fun newSessionWebPicker(scope: CoroutineScope, path: String, host: String) =
     createDirectoryPickerViewModel(path, object : DirectoryPickerDependencies {
         override val browser = object : DirectoryPickerBrowser {
             override suspend fun load(directory: String): DirectoryPickerLoadResult {
@@ -1081,14 +823,14 @@ private fun acpWebPicker(scope: CoroutineScope, path: String, host: String) =
         }
     }, scope, environmentId = host)
 
-private fun acpClient(
+internal fun acpClient(
     id: String, name: String, defaults: Map<String, String> = emptyMap(), options: List<AcpConfigOption> = emptyList(),
 ) = AcpClientConfig(
     id, name, "desktop-id", "desktop", "example-agent",
     defaults = defaults, cachedConfigOptions = options, online = true, updatedAt = Instant.fromEpochSeconds(0),
 )
 
-private class AcpWebBusiness : AcpBusiness {
+internal class AcpWebBusiness : AcpBusiness {
     override fun streamCatalogNonce() = MutableStateFlow(0L)
     override fun followText(textKey: String): Nothing = unexpected()
     override suspend fun countCommitsIn(sessionId: AcpSessionId, fromInclusive: Int, toInclusive: Int, types: Set<AcpCommitType>): Nothing =

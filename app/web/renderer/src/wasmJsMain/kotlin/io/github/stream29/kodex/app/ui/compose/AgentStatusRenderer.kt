@@ -48,10 +48,11 @@ internal val LocalFlatStatusControls = staticCompositionLocalOf { false }
 internal fun rememberComposeAgentStatusRenderer(
     workspaceSyncState: AgentWorkspaceSyncState = AgentWorkspaceSyncState.Synced,
     onRetryWorkspaceSync: () -> Unit = {},
+    heroComposer: Boolean = false,
 ): AgentStatusRenderer {
     val currentSyncState = rememberUpdatedState(workspaceSyncState)
     val currentRetry = rememberUpdatedState(onRetryWorkspaceSync)
-    return remember { ComposeAgentStatusRenderer(currentSyncState, currentRetry) }
+    return remember(heroComposer) { ComposeAgentStatusRenderer(currentSyncState, currentRetry, heroComposer) }
 }
 
 @Composable
@@ -121,6 +122,7 @@ internal fun RuntimeMenuButton(
 private class ComposeAgentStatusRenderer(
     private val workspaceSyncState: State<AgentWorkspaceSyncState>,
     private val onRetryWorkspaceSync: State<() -> Unit>,
+    private val heroComposer: Boolean,
 ) : AgentStatusRenderer {
     @Composable
     override fun Frame(regular: @Composable () -> Unit, settings: @Composable () -> Unit) {
@@ -181,7 +183,7 @@ private class ComposeAgentStatusRenderer(
         }
         val dotColor = environmentStatusDotColor(environment.status, colors)
         val badgeText = when {
-            isOffline || isRevoked -> "env: ${environment.displayName} · $statusText"
+            isOffline || isRevoked -> "env: ${environment.displayName} ($statusText)"
             else -> "env: ${environment.displayName}"
         }
         Surface(
@@ -255,7 +257,7 @@ private class ComposeAgentStatusRenderer(
                 EnvironmentStatusDot(environmentStatusDotColor(status, colors))
                 Spacer(Modifier.width(6.dp))
                 MaterialText(
-                    text = if (resolvedId.isEmpty()) displayName else "$displayName · $statusText",
+                    text = if (resolvedId.isEmpty()) displayName else "$displayName ($statusText)",
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
@@ -279,7 +281,7 @@ private class ComposeAgentStatusRenderer(
                             add(env.osPlatform.platformLabel())
                             if (env.hostname.isNotBlank()) add(env.hostname)
                             add(optionStatus)
-                        }.joinToString(" · ")
+                        }.joinToString("\n")
                         EnvironmentDropdownItem(
                             environmentId = envId,
                             displayName = optionName,
@@ -329,7 +331,11 @@ private class ComposeAgentStatusRenderer(
         val isSynced = syncState is AgentWorkspaceSyncState.Synced
         val isUnsynced = syncState is AgentWorkspaceSyncState.Unsynced
         val isRefreshing = syncState is AgentWorkspaceSyncState.Refreshing
-        val label = formatWorkspaceDirectory(environmentName, directory).ifBlank { "Select directory" }
+        val label = if (heroComposer && !environmentName.isNullOrBlank() && directory.isNotBlank()) {
+            "$environmentName: $directory"
+        } else {
+            formatWorkspaceDirectory(environmentName, directory).ifBlank { "Select directory" }
+        }
         val warning = status == EnvironmentStatus.Offline || status == EnvironmentStatus.Revoked || isUnsynced
         val colors = MaterialTheme.colorScheme
         val flat = LocalFlatStatusControls.current
@@ -376,6 +382,10 @@ private class ComposeAgentStatusRenderer(
                     if (stateDesc != null) stateDescription = stateDesc
                 },
             ) {
+                if (status != null) {
+                    EnvironmentStatusDot(environmentStatusDotColor(status, colors))
+                    Spacer(Modifier.width(6.dp))
+                }
                 MaterialText(label, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
         }
@@ -418,7 +428,8 @@ private class ComposeAgentStatusRenderer(
 
     @Composable
     override fun Settings(onOpen: () -> Unit) {
-        SettingsEntry(onOpen, Modifier.semantics { contentDescription = "Session settings" })
+        if (heroComposer) SettingsEntry(onOpen, label = "Session settings", iconOnly = true)
+        else SettingsEntry(onOpen, Modifier.semantics { contentDescription = "Session settings" })
     }
 }
 
@@ -567,7 +578,7 @@ internal fun formatWorkspaceUnsyncedSummary(state: AgentWorkspaceSyncState.Unsyn
     val meta = listOfNotNull(
         code,
         requestId?.let { "req $it" },
-    ).joinToString(" · ")
+    ).joinToString(", ")
     return if (meta.isEmpty()) "Workspace unsynced" else "Workspace unsynced ($meta)"
 }
 

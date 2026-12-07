@@ -13,13 +13,17 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.BiasAlignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
+import io.github.stream29.kodex.app.session.contract.AcpNewSessionConfiguration
 import io.github.stream29.kodex.app.session.contract.NewSessionViewModel
 import io.github.stream29.kodex.app.ui.UiAction
 import io.github.stream29.kodex.app.ui.UiActionRole
+import io.github.stream29.kodex.app.ui.UiText
+import io.github.stream29.kodex.app.ui.UiTextRole
 import io.github.stream29.kodex.app.ui.browser.browserMonospaceFontFamily
 import io.github.stream29.kodex.cli.app.NewSessionStatusContent
 import io.github.stream29.kodex.app.workingdirectory.contract.WorkspaceTarget
 import io.github.stream29.kodex.cli.app.NewSessionDraft
+import io.github.stream29.kodex.cli.runtimeconfiguration.RuntimeMenuEntry
 import io.github.stream29.kodex.cli.settings.NewLineKey
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 
@@ -60,7 +64,7 @@ internal fun ComposeNewSessionScreen(
                         target) onSubmit(revision)
                 }
                 Text(
-                    if (selectedOnline) "Describe a task to work on together." else "Select an online daemon to continue.",
+                    if (selectedOnline) "Describe a task to work on together." else "Select an online workspace to send.",
                     style = MaterialTheme.typography.bodyLarge,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -78,26 +82,52 @@ internal fun ComposeNewSessionScreen(
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Box(Modifier.weight(1f)) {
+                                val status = rememberComposeAgentStatusRenderer(heroComposer = true)
                                 CompositionLocalProvider(LocalFlatStatusControls provides true) {
                                     NewSessionStatusContent(
-                                        viewModel, rememberComposeAgentStatusRenderer(),
+                                        viewModel, status,
                                         onBrowseWorkingDirectory, onOpenSettings,
-                                    )
+                                    ) { configuration, onOverride -> NewSessionAcpOptions(configuration, onOverride) }
                                 }
                             }
-                            if (selectedOnline) {
-                                UiAction(
-                                    label = "Send",
-                                    enabled = composerState.text.isNotBlank(),
-                                    role = UiActionRole.Primary,
-                                    onClick = { submitRevision(composerState.revision) },
-                                )
-                            }
+                            UiAction(
+                                label = "Send",
+                                enabled = selectedOnline && composerState.text.isNotEmpty(),
+                                role = UiActionRole.Primary,
+                                onClick = { submitRevision(composerState.revision) },
+                            )
                         }
                     },
                 )
             }
         }
+    }
+}
+
+@Composable
+private fun NewSessionAcpOptions(
+    configuration: AcpNewSessionConfiguration,
+    onOverride: (String, String?) -> Unit,
+) {
+    val error = configuration.probeError
+    when {
+        !configuration.online -> UiText("Offline", UiTextRole.Supporting)
+        configuration.probingOptions -> UiText("Loading client options…", UiTextRole.Supporting)
+        error != null -> UiText(error, UiTextRole.Error)
+    }
+    for (option in configuration.configOptions) key(configuration.target, option.id) {
+        val value = configuration.effectiveValue(option)
+        val label = option.options.firstOrNull { it.value == value }?.name ?: value
+        RuntimeMenuButton(
+            field = option.name, label = label,
+            roots = option.options.map { choice ->
+                RuntimeMenuEntry.Command(choice.value, choice.name, choice.value == value) {
+                    onOverride(option.id, choice.value)
+                }
+            },
+            enabled = configuration.online && !configuration.probingOptions && option.type == "select",
+            modifier = Modifier,
+        )
     }
 }
 

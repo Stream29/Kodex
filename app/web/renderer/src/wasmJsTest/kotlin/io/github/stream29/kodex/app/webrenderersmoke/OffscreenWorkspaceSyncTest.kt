@@ -127,7 +127,7 @@ val offscreenWorkspaceSyncTest by testSuite {
                     requestId = "req-42",
                 )
                 val expectedSummary = formatWorkspaceUnsyncedSummary(unsynced)
-                assertEquals("Workspace unsynced (BUSY · req req-42)", expectedSummary)
+                assertEquals("Workspace unsynced (BUSY, req req-42)", expectedSummary)
                 syncStateFlow.value = unsynced
                 scene.settle("unsynced state shown without disrupting session") {
                     scene.hasText(initialWorkspace) &&

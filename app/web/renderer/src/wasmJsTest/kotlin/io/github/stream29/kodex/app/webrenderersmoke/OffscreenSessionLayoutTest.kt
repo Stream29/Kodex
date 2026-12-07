@@ -216,7 +216,14 @@ val offscreenSessionLayoutTest by testSuite {
             override val runtimeConfiguration = runtime
             override val environments = inventory
             override val environmentId = selection
-            override suspend fun submit(expectedRevision: Long): PersistedSessionViewModel? = error("Unexpected submission")
+            override val workspaceTargets = MutableStateFlow(emptyList<io.github.stream29.kodex.app.workingdirectory.contract.WorkspaceTargetOption>())
+            override val acpConfiguration = MutableStateFlow<AcpNewSessionConfiguration?>(null)
+            override fun refreshWorkspaceTargets() = Unit
+            override fun setAcpConfigOverride(target: io.github.stream29.kodex.app.workingdirectory.contract.WorkspaceTarget.AcpClient,
+                configId: String, value: String?) = error("Unexpected override")
+            override suspend fun selectWorkspace(target: io.github.stream29.kodex.app.workingdirectory.contract.WorkspaceTarget,
+                directory: String?) = error("Unexpected workspace change")
+            override suspend fun submit(expectedRevision: Long): CreatedSession? = error("Unexpected submission")
             override fun close() = Unit
         }
         val app = object : NavigationApplication(emptyList()) {
@@ -303,27 +310,10 @@ private object LayoutRasterRenderer : UiRenderer by BrowserUiRenderer {
     ) { Text(label) }
 }
 
-private object LayoutCatalog : SessionGroupReads, SessionGroupActions {
-    private val nonce = MutableStateFlow(1L)
-    override fun getSessionGroupsNonceFlow() = nonce
-    override fun getSessionGroupNonceFlow(cwd: String?, environmentId: String) = nonce
-    override suspend fun listSessionGroups() = listOf(SessionGroupSummary("/opaque/project", null, false, true))
-    override suspend fun listSessionsInGroup(
-        cwd: String?,
-        includeArchived: Boolean,
-        limit: Int?,
-        environmentId: String,
-    ) = SessionGroupPage(
-        cwd,
-        listOf(SessionCatalogEntry(io.github.stream29.kodex.agentstorage.cleanmodels.AgentId(1), "Saved session")),
-        0,
-        environmentId = environmentId,
-    )
-    override suspend fun open(entry: SessionCatalogEntry): Unit = error("Unexpected open")
-    override suspend fun rename(entry: SessionCatalogEntry): Unit = error("Unexpected rename")
-    override suspend fun setArchived(entry: SessionCatalogEntry, archived: Boolean): Unit = error("Unexpected archive")
-    override suspend fun delete(entry: SessionCatalogEntry): Boolean = error("Unexpected delete")
-}
+private val LayoutCatalog = UnifiedCatalogFixture(listOf(unifiedFixtureEntry(
+    SessionRef.BuiltIn(io.github.stream29.kodex.agentstorage.cleanmodels.AgentId(1)),
+    "Saved session", cwd = "/opaque/project", environmentId = "",
+)))
 
 internal class TestSidebarPreferences(initial: SidebarSettings) : SidebarSettingsViewModel {
     override val state = MutableStateFlow(initial)

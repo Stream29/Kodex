@@ -57,7 +57,7 @@ internal fun ComposeToolWindowRail(
             if (id.side != side) continue
             val label = when (id) {
                 ToolWindowId.Sessions -> "Sessions"
-                ToolWindowId.Tasks -> "ACP Sessions"
+                ToolWindowId.Tasks -> "Tasks"
                 ToolWindowId.Schedules -> "Schedules"
                 ToolWindowId.HistoryIndex -> "History Index"
                 ToolWindowId.TerminalSessions -> "Terminal"
@@ -150,10 +150,10 @@ internal enum class ToolWindowIcon(val vector: ImageVector) {
         lineTo(18f, 16f); lineTo(2f, 16f); close()
     }),
     Tasks(toolWindowVector("Tasks") {
-        moveTo(2f, 5f); lineTo(8f, 5f); lineTo(10f, 7f); lineTo(18f, 7f)
-        lineTo(18f, 16f); lineTo(2f, 16f); close()
-        moveTo(6f, 10f); lineTo(8f, 12f); lineTo(6f, 14f)
-        moveTo(11f, 14f); lineTo(14f, 14f)
+        moveTo(2f, 5f); lineTo(4f, 7f); lineTo(7f, 3f)
+        moveTo(10f, 6f); lineTo(18f, 6f)
+        moveTo(2f, 13f); lineTo(4f, 15f); lineTo(7f, 11f)
+        moveTo(10f, 14f); lineTo(18f, 14f)
     }),
     Schedules(toolWindowVector("Schedules") {
         moveTo(10f, 2.5f)
@@ -189,6 +189,17 @@ internal enum class ToolWindowIcon(val vector: ImageVector) {
     New(toolWindowVector("New") {
         moveTo(5f, 10f); lineTo(15f, 10f)
         moveTo(10f, 5f); lineTo(10f, 15f)
+    }),
+    Settings(toolWindowVector("Settings") {
+        moveTo(3f, 5f); lineTo(7f, 5f)
+        moveTo(11f, 5f); lineTo(17f, 5f)
+        moveTo(7f, 3f); lineTo(11f, 3f); lineTo(11f, 7f); lineTo(7f, 7f); close()
+        moveTo(3f, 10f); lineTo(11f, 10f)
+        moveTo(15f, 10f); lineTo(17f, 10f)
+        moveTo(11f, 8f); lineTo(15f, 8f); lineTo(15f, 12f); lineTo(11f, 12f); close()
+        moveTo(3f, 15f); lineTo(5f, 15f)
+        moveTo(9f, 15f); lineTo(17f, 15f)
+        moveTo(5f, 13f); lineTo(9f, 13f); lineTo(9f, 17f); lineTo(5f, 17f); close()
     }),
     Options(toolWindowVector("Options", strokeWidth = 2f) {
         moveTo(5f, 10f); lineTo(5.1f, 10f)

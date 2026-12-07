@@ -28,7 +28,9 @@ import androidx.compose.ui.state.ToggleableState
 import androidx.compose.ui.unit.dp
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.app.sessioncatalog.contract.SessionCatalogEntry
+import io.github.stream29.kodex.app.sessioncatalog.contract.SessionCatalogRow
+import io.github.stream29.kodex.app.sessioncatalog.contract.SessionRef
+import io.github.stream29.kodex.app.ui.compose.rememberComposeApplicationPopupRenderer
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupKey
 import io.github.stream29.kodex.app.sessiondelete.contract.SessionDeleteViewModel
 import io.github.stream29.kodex.app.sessiondelete.createSessionDeleteViewModel
@@ -48,8 +50,8 @@ import kotlin.time.Instant
 val offscreenSessionGroupsTest by testSuite {
     test("group hover uses the sidebar edge, preserves heading semantics, and clears for actions") { offscreenTest {
         val path = "/workspace/" + "very-long-directory-segment/".repeat(6) + "project"
-        val header = SessionGroupRow.Header(path, "project", null, true, false, false)
-        val entry = SessionGroupRow.Entry(path, SessionCatalogEntry(AgentId(7), "Adjacent session"), false)
+        val header = SessionGroupRow.Header(path, "project", null, true, false)
+        val entry = SessionGroupRow.Entry(path, catalogFixtureRow(AgentId(7), "Adjacent session"), false)
         val created = mutableListOf<String?>()
         var menu by mutableStateOf<Pair<SessionGroupRow.Entry, SessionCatalogMenuOrigin>?>(null)
         val scene = OffscreenScene.create(width = 780, height = 260) {
@@ -57,8 +59,8 @@ val offscreenSessionGroupsTest by testSuite {
             Row(Modifier.fillMaxSize()) {
                 Box(Modifier.width(240.dp)) {
                     renderer.Panel(
-                        listOf(header, entry), false, {}, {}, {}, { created += it.cwd }, {}, {}, {},
-                        { row, origin -> menu = row to origin }, {}, {}, {},
+                        listOf(header, entry), "Sessions", false, false, {}, {}, {}, {}, { created += it.cwd }, {}, {},
+                        { row, origin -> menu = row to origin }, {}, {},
                     )
                 }
             }
@@ -66,7 +68,7 @@ val offscreenSessionGroupsTest by testSuite {
         }
         try {
             val plus = "New session in $path"
-            val options = "Options for $path"
+            val options = "Sessions options"
             scene.settle { scene.hasDescription(options) && scene.hasText("Adjacent session") }
             fun hover(label: String) =
                 scene.scene.sendPointerEvent(PointerEventType.Move, scene.control(label).boundsInWindow.center)
@@ -80,7 +82,7 @@ val offscreenSessionGroupsTest by testSuite {
             assertFalse(scene.hasText(path), "Group path must not appear immediately on hover")
             scene.settle("delayed group path") { scene.hasText(path) }
             val popup = scene.text(path).boundsInWindow
-            assertTrue(popup.left >= 240f && popup.left >= scene.control(options).boundsInWindow.right, "$popup")
+            assertTrue(popup.left >= 240f, "$popup")
             assertTrue(popup.width > 200f && popup.right <= 720f, "$popup")
             assertTrue(scene.control(plus).boundsInWindow.right < popup.left)
 
@@ -117,8 +119,8 @@ val offscreenSessionGroupsTest by testSuite {
                 Spacer(Modifier.width(72.dp))
                 Box(Modifier.width(240.dp)) {
                     rememberComposeSessionGroupsRenderer().Panel(
-                        listOf(SessionGroupRow.Header(path, "project", null, true, false, false)),
-                        false, {}, {}, {}, {}, {}, {}, {}, { _, _ -> }, {}, {}, {},
+                        listOf(SessionGroupRow.Header(path, "project", null, true, false)),
+                        "Sessions", false, false, {}, {}, {}, {}, {}, {}, {}, { _, _ -> }, {}, {},
                     )
                 }
             }
@@ -140,8 +142,8 @@ val offscreenSessionGroupsTest by testSuite {
         val path = "/workspace/project"
         val scene = OffscreenScene.create(width = 240, height = 210) {
             rememberComposeSessionGroupsRenderer().Panel(
-                listOf(SessionGroupRow.Header(path, "project", null, true, false, false)),
-                false, {}, {}, {}, {}, {}, {}, {}, { _, _ -> }, {}, {}, {},
+                listOf(SessionGroupRow.Header(path, "project", null, true, false)),
+                "Sessions", false, false, {}, {}, {}, {}, {}, {}, {}, { _, _ -> }, {}, {},
             )
         }
         try {
@@ -163,7 +165,7 @@ val offscreenSessionGroupsTest by testSuite {
             val neutralSurface = "Neutral test surface"
             val controls = mapOf(
                 "Sessions" to ToolWindowId.Sessions,
-                "ACP Sessions" to ToolWindowId.Tasks,
+                "Tasks" to ToolWindowId.Tasks,
                 "Schedules" to ToolWindowId.Schedules,
                 "History Index" to ToolWindowId.HistoryIndex,
                 "Terminal" to ToolWindowId.TerminalSessions,
@@ -205,7 +207,7 @@ val offscreenSessionGroupsTest by testSuite {
                     assertFalse(scene.hasText(label))
                 }
                 assertTrue(scene.control("Sessions").boundsInWindow.right <= 40)
-                assertTrue(scene.control("ACP Sessions").boundsInWindow.right <= 40)
+                assertTrue(scene.control("Tasks").boundsInWindow.right <= 40)
                 assertTrue(scene.control("Schedules").boundsInWindow.right <= 40)
                 assertTrue(scene.control("History Index").boundsInWindow.left >= 200)
                 scene.clickDescription("Sessions")
@@ -214,8 +216,8 @@ val offscreenSessionGroupsTest by testSuite {
                 assertTrue(scene.isFocused("History Index"))
                 scene.key(Key.Enter)
                 expectSelection("Enter on History Index", ToolWindowId.Sessions, ToolWindowId.HistoryIndex)
-                scene.clickDescription("ACP Sessions")
-                expectSelection("Click ACP Sessions", ToolWindowId.Tasks, ToolWindowId.HistoryIndex)
+                scene.clickDescription("Tasks")
+                expectSelection("Click Tasks", ToolWindowId.Tasks, ToolWindowId.HistoryIndex)
                 scene.clickDescription("Schedules")
                 expectSelection("Click Schedules", ToolWindowId.Schedules, ToolWindowId.HistoryIndex)
                 scene.clickDescription("Sessions")
@@ -229,60 +231,61 @@ val offscreenSessionGroupsTest by testSuite {
         } }
     }
 
-    test("narrow panel keeps group actions visible, archives scoped to cwd, and row open does not collapse") { offscreenTest {
+    test("narrow panel keeps group actions visible, filters independent, and row open does not collapse") { offscreenTest {
         val path = "/one/very/long/directory/project"
         val other = "/two/project"
         var expanded by mutableStateOf(true)
         var showAll by mutableStateOf(false)
-        var archived by mutableStateOf(setOf<String?>())
-        var archivedDirectories by mutableStateOf(false)
+        var archived by mutableStateOf(false)
+        var scheduled by mutableStateOf(false)
         val events = mutableListOf<Pair<String, String?>>()
-        val entry = SessionGroupRow.Entry(path, SessionCatalogEntry(AgentId(7), "Row seven"), selected = true)
+        val entry = SessionGroupRow.Entry(path, catalogFixtureRow(AgentId(7), "Row seven"), selected = true)
         val scene = OffscreenScene.create(width = 216, height = 310) {
             rememberComposeSessionGroupsRenderer().Panel(
                 buildList {
-                    add(SessionGroupRow.Header(path, "project", "directory", expanded, path in archived, false))
+                    add(SessionGroupRow.Header(path, "project", "directory", expanded, false))
                     if (expanded) {
                         add(entry)
                         add(SessionGroupRow.Limit(path, if (showAll) null else 13))
                     }
-                    add(SessionGroupRow.Header(other, "project", "two", false, other in archived, false))
-                    add(SessionGroupRow.Header(null, "未设置目录", null, false, null in archived, false))
+                    add(SessionGroupRow.Header(other, "project", "two", false, false))
+                    add(SessionGroupRow.Header(null, "No directory", null, false, false))
                 },
-                showArchivedDirectories = archivedDirectories,
-                onToggleArchivedDirectories = { archivedDirectories = !archivedDirectories },
+                title = "Sessions",
+                showArchived = archived,
+                showScheduled = scheduled,
+                onShowArchived = { archived = it },
+                onShowScheduled = { scheduled = it },
                 onNewSession = { events += "new-global" to null },
                 onToggleGroup = { if (it.cwd == path) expanded = !expanded },
                 onNewInGroup = { events += "new" to it.cwd },
-                onToggleArchived = { archived = if (it.cwd in archived) archived - it.cwd else archived + it.cwd },
                 onToggleLimit = { if (it.cwd == path) showAll = !showAll },
                 onOpen = { events += "open" to it.cwd },
                 onContextMenu = { _, _ -> error("Primary click must not open a context menu") },
                 onToggleEnvironment = {},
                 onNewInEnvironment = {},
-                onToggleEnvironmentArchived = {},
             )
         }
         try {
-            scene.settle { scene.hasDescription("Options for 未设置目录") }
+            scene.settle { scene.hasDescription("New session in No directory") }
             assertTrue(scene.hasText("directory") && scene.hasText("two"))
             assertFalse(scene.hasText("Show archived"))
             assertTrue(scene.isSelected("Row seven"))
             val panelOptions = "Sessions options"
-            val panelArchive = "Show archived directories"
+            val panelArchive = "Show archived"
             scene.clickDescription(panelOptions)
             scene.settle { scene.overlayTextFocused(panelArchive) }
             assertEquals(ToggleableState.Off, scene.archiveToggleState(panelArchive))
             scene.key(Key.Enter)
             scene.settle { !scene.hasText(panelArchive) && scene.isFocused(panelOptions) }
-            assertTrue(archivedDirectories)
-            assertTrue(archived.isEmpty())
+            assertTrue(archived)
+            assertFalse(scheduled)
             scene.clickDescription(panelOptions)
             scene.settle { scene.overlayTextFocused(panelArchive) }
             assertEquals(ToggleableState.On, scene.archiveToggleState(panelArchive))
             scene.escape()
             scene.settle { !scene.hasText(panelArchive) }
-            assertTrue(archivedDirectories)
+            assertTrue(archived)
 
             assertFalse(scene.hasDescription("Refresh sessions"))
             assertFalse(scene.hasDescription("Collapse Sessions"))
@@ -293,7 +296,7 @@ val offscreenSessionGroupsTest by testSuite {
             // An exact semantics action avoids the standing hover popup in this narrow raster scene.
             assertTrue(assertNotNull(directoryNew.config.getOrNull(SemanticsActions.OnClick)?.action)())
             scene.settle("directory New action") { events.lastOrNull() == ("new" to path) }
-            scene.clickDescription("New session in 未设置目录")
+            scene.clickDescription("New session in No directory")
             scene.settle("unassigned directory New action") { events.lastOrNull() == ("new" to null) }
             scene.clickDescription("Row seven")
             scene.settle("directory row open") { events.lastOrNull() == ("open" to path) }
@@ -304,26 +307,15 @@ val offscreenSessionGroupsTest by testSuite {
             scene.click("Show less")
             scene.settle { scene.hasText("Show more (13)") }
 
-            val options = "Options for $path"
-            val anchor = scene.control(options).boundsInWindow
-            scene.clickDescription(options)
+            val anchor = scene.control(panelOptions).boundsInWindow
+            scene.clickDescription(panelOptions)
             scene.settle { scene.overlayTextFocused("Show archived") }
-            val menuItemBounds = scene.text("Show archived").boundsInWindow
+            val menuItemBounds = scene.text("Show scheduled").boundsInWindow
             assertTrue(menuItemBounds.top >= anchor.bottom && menuItemBounds.right <= 216f)
-            assertEquals(ToggleableState.Off, scene.archiveToggleState())
-            scene.key(Key.Enter)
-            scene.settle { !scene.hasText("Show archived") && scene.isFocused(options) }
-            assertEquals(setOf<String?>(path), archived)
-
-            scene.clickDescription("Options for $other")
-            scene.settle { scene.overlayTextFocused("Show archived") }
-            assertEquals(ToggleableState.Off, scene.archiveToggleState())
-            scene.escape()
+            assertEquals(ToggleableState.Off, scene.archiveToggleState("Show scheduled"))
+            scene.click("Show scheduled")
             scene.settle { !scene.hasText("Show archived") }
-            scene.clickDescription(options)
-            scene.settle { scene.hasText("Show archived") && scene.archiveToggleState() == ToggleableState.On }
-            scene.escape()
-            scene.settle { !scene.hasText("Show archived") }
+            assertTrue(archived && scheduled)
 
             scene.clickDescription(path)
             scene.settle { !scene.hasText("Row seven") }
@@ -338,13 +330,13 @@ val offscreenSessionGroupsTest by testSuite {
                 buildList {
                     add(SessionGroupRow.EnvironmentHeader("env-run", "Mac", EnvironmentStatus.Online, envExpanded, true, 1))
                     if (envExpanded) {
-                        add(SessionGroupRow.Header("/running", "running", null, expanded, false, true, environmentId = "env-run", environmentLabel = "Mac"))
+                        add(SessionGroupRow.Header("/running", "running", null, expanded, true, environmentId = "env-run", environmentLabel = "Mac"))
                         if (expanded) {
-                            add(SessionGroupRow.Entry("/running", SessionCatalogEntry(AgentId(3), "Working", running = true), false, environmentId = "env-run"))
+                            add(SessionGroupRow.Entry("/running", catalogFixtureRow(AgentId(3), "Working", running = true), false, environmentId = "env-run"))
                         }
                     }
                 },
-                false, {}, {}, { expanded = !expanded }, {}, {}, {}, {}, { _, _ -> }, { envExpanded = !envExpanded }, {}, {},
+                "Sessions", false, false, {}, {}, {}, { expanded = !expanded }, {}, {}, {}, { _, _ -> }, { envExpanded = !envExpanded }, {},
             )
         }
         try {
@@ -368,11 +360,11 @@ val offscreenSessionGroupsTest by testSuite {
 
     test("one expanded directory virtualizes 1501 rows and exact context targets survive neither change nor reuse") {
         offscreenTest {
-            val header = SessionGroupRow.Header("/bulk", "bulk", null, true, true, false)
+            val header = SessionGroupRow.Header("/bulk", "bulk", null, true, false)
             val timestamp = Instant.parse("2026-10-20T01:02:03Z")
             val entries = List(1501) { index ->
                 SessionGroupRow.Entry(
-                    header.cwd, SessionCatalogEntry(
+                    header.cwd, catalogFixtureRow(
                         AgentId(index), "Bulk row $index",
                         createdAt = timestamp.takeIf { index == 1500 },
                         updatedAt = timestamp.takeIf { index == 1500 },
@@ -384,35 +376,36 @@ val offscreenSessionGroupsTest by testSuite {
             var last by mutableStateOf(entries.last())
             var menu by mutableStateOf<Pair<SessionGroupRow.Entry, SessionCatalogMenuOrigin>?>(null)
             var pendingDelete by mutableStateOf<SessionDeleteViewModel?>(null)
-            val commands = mutableListOf<Pair<String, AgentId>>()
+            val commands = mutableListOf<Pair<String, SessionRef>>()
             val scene = OffscreenScene.create(width = 320, height = 270) {
                 val renderer = rememberComposeSessionGroupsRenderer()
                 renderer.Panel(
                     listOf(header) + entries.dropLast(1) + last,
-                    false, {}, {}, {}, {}, {}, {},
-                    onOpen = { commands += "open" to it.entry.rootAgentId },
+                    "Sessions", false, false, {}, {}, {}, {}, {}, {},
+                    onOpen = { commands += "open" to it.entry.ref },
                     onContextMenu = { row, origin -> menu = row to origin },
                     onToggleEnvironment = {},
                     onNewInEnvironment = {},
-                    onToggleEnvironmentArchived = {},
                 )
                 menu?.let { request ->
                     fun dismiss() { if (menu === request) menu = null }
                     val (row, origin) = request
                     renderer.ContextMenu(
                         row, origin, ::dismiss,
-                        onRename = { dismiss(); commands += "rename" to row.entry.rootAgentId },
-                        onToggleArchived = { dismiss(); commands += "unarchive" to row.entry.rootAgentId },
+                        onRename = { dismiss(); commands += "rename" to row.entry.ref },
+                        onToggleArchived = { dismiss(); commands += "unarchive" to row.entry.ref },
                         onDelete = {
                             dismiss()
-                            pendingDelete = createSessionDeleteViewModel(row.entry.rootAgentId, row.entry.name) {
+                            pendingDelete = createSessionDeleteViewModel(row.entry.ref, row.entry.name) {
                                 commands += "delete" to it
                                 true
                             }
                         },
                     )
                 }
-                pendingDelete?.let { child -> renderer.Delete(child) { pendingDelete = null } }
+                pendingDelete?.let { child ->
+                    rememberComposeApplicationPopupRenderer { false }.Delete(child, { throw it }) { pendingDelete = null }
+                }
             }
             try {
                 scene.settle { scene.hasText("Bulk row 0") }
@@ -433,18 +426,19 @@ val offscreenSessionGroupsTest by testSuite {
                 assertFalse(scene.hasText("Fork"))
                 scene.key(Key.Enter)
                 scene.settle { !scene.hasText("Rename") && scene.isFocused("Bulk row 1500") }
-                assertEquals(listOf("rename" to AgentId(1500)), commands)
+                val lastRef: SessionRef = SessionRef.BuiltIn(AgentId(1500))
+                assertEquals(listOf("rename" to lastRef), commands)
 
                 scene.key(Key.F10, shift = true)
                 scene.settle { scene.overlayTextFocused("Rename") }
                 scene.click("Unarchive")
                 scene.settle { !scene.hasText("Rename") && scene.isFocused("Bulk row 1500") }
-                val expected = listOf("rename" to AgentId(1500), "unarchive" to AgentId(1500))
+                val expected = listOf("rename" to lastRef, "unarchive" to lastRef)
                 assertEquals(expected, commands)
                 scene.key(Key.F10, shift = true)
                 scene.settle { scene.overlayTextFocused("Rename") }
                 val stale = scene.controlText("Unarchive").config[SemanticsActions.OnClick].action!!
-                last = last.copy(entry = last.entry.copy(name = "Replacement", rootAgentId = AgentId(9000)))
+                last = last.copy(entry = last.entry.copy(name = "Replacement", ref = SessionRef.BuiltIn(AgentId(9000))))
                 scene.settle { !scene.hasText("Rename") && scene.isFocused("New session") }
                 stale()
                 assertEquals(expected, commands)
@@ -453,7 +447,7 @@ val offscreenSessionGroupsTest by testSuite {
                 scene.settle { scene.overlayTextFocused("Rename") }
                 scene.click("Delete")
                 scene.settle { scene.hasText("Delete Replacement?") && scene.overlayTextFocused("Cancel") }
-                assertEquals(AgentId(9000), pendingDelete?.rootAgentId)
+                assertEquals(SessionRef.BuiltIn(AgentId(9000)), pendingDelete?.ref)
                 scene.click("Cancel")
                 scene.settle { !scene.hasText("Delete Replacement?") }
                 assertEquals(expected, commands)
@@ -466,7 +460,6 @@ val offscreenSessionGroupsTest by testSuite {
             val sharedPath = "/workspace/app"
             val createdInEnvs = mutableListOf<String>()
             val toggledEnvs = mutableListOf<String>()
-            val archiveToggles = mutableListOf<String>()
             val createdInGroups = mutableListOf<SessionGroupKey>()
             val toggledGroups = mutableListOf<SessionGroupKey>()
             val rows = listOf(
@@ -483,7 +476,6 @@ val offscreenSessionGroupsTest by testSuite {
                     title = "app",
                     subtitle = null,
                     expanded = true,
-                    showArchived = false,
                     hasRunning = false,
                     environmentId = "local",
                     environmentLabel = "local",
@@ -491,7 +483,7 @@ val offscreenSessionGroupsTest by testSuite {
                 ),
                 SessionGroupRow.Entry(
                     cwd = sharedPath,
-                    entry = SessionCatalogEntry(AgentId(101), "Local build", environmentId = "local"),
+                    entry = catalogFixtureRow(AgentId(101), "Local build", environmentId = "local"),
                     selected = false,
                     environmentId = "local",
                 ),
@@ -508,7 +500,6 @@ val offscreenSessionGroupsTest by testSuite {
                     title = "app",
                     subtitle = null,
                     expanded = true,
-                    showArchived = false,
                     hasRunning = false,
                     environmentId = "macbook",
                     environmentLabel = "MacBook Pro",
@@ -516,7 +507,7 @@ val offscreenSessionGroupsTest by testSuite {
                 ),
                 SessionGroupRow.Entry(
                     cwd = sharedPath,
-                    entry = SessionCatalogEntry(AgentId(202), "Mac iOS test", environmentId = "macbook"),
+                    entry = catalogFixtureRow(AgentId(202), "Mac iOS test", environmentId = "macbook"),
                     selected = true,
                     environmentId = "macbook",
                 ),
@@ -524,18 +515,19 @@ val offscreenSessionGroupsTest by testSuite {
             val scene = OffscreenScene.create(width = 280, height = 420) {
                 rememberComposeSessionGroupsRenderer().Panel(
                     rows = rows,
-                    showArchivedDirectories = false,
-                    onToggleArchivedDirectories = {},
+                    title = "Sessions",
+                    showArchived = false,
+                    showScheduled = false,
+                    onShowArchived = {},
+                    onShowScheduled = {},
                     onNewSession = {},
                     onToggleGroup = { toggledGroups += it },
                     onNewInGroup = { createdInGroups += it },
-                    onToggleArchived = {},
                     onToggleLimit = {},
                     onOpen = {},
                     onContextMenu = { _, _ -> },
                     onToggleEnvironment = { toggledEnvs += it },
                     onNewInEnvironment = { createdInEnvs += it },
-                    onToggleEnvironmentArchived = { archiveToggles += it },
                 )
             }
             try {
@@ -580,15 +572,16 @@ val offscreenSessionGroupsTest by testSuite {
                 scene.clickDescription("$sharedPath (MacBook Pro)")
                 assertEquals(listOf("macbook"), toggledEnvs)
                 assertEquals(listOf(SessionGroupKey(environmentId = "macbook", cwd = sharedPath)), toggledGroups)
-                scene.clickDescription("Options for environment MacBook Pro")
-                scene.settle { scene.overlayTextFocused("Show archived") }
-                assertEquals(ToggleableState.Off, scene.archiveToggleState())
-                scene.click("Show archived")
-                assertEquals(listOf("macbook"), archiveToggles)
             } finally { scene.close() }
         }
     }
 }
+
+internal fun catalogFixtureRow(
+    id: AgentId, name: String, environmentId: String = "", archived: Boolean = false,
+    running: Boolean = false, updatedAt: Instant? = null, createdAt: Instant? = null,
+) = SessionCatalogRow(SessionRef.BuiltIn(id), name, null, environmentId, archived, false,
+    running, false, false, updatedAt, createdAt)
 
 private fun OffscreenScene.control(label: String) = nodes().single {
     it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains(label) == true

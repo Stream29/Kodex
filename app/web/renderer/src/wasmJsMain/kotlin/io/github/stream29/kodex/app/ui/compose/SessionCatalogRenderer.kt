@@ -13,6 +13,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.input.key.*
@@ -22,13 +23,13 @@ import androidx.compose.ui.input.pointer.onPointerEvent
 import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.SemanticsPropertyReceiver
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.semantics.testTag
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.*
-import io.github.stream29.kodex.app.ui.compose.EditorDialog as ComposeDialog
 import io.github.stream29.kodex.app.ui.compose.EditorPopup as Popup
 import androidx.compose.ui.window.PopupPositionProvider
 import androidx.compose.ui.window.PopupProperties
@@ -36,15 +37,14 @@ import androidx.navigationevent.NavigationEventInfo
 import androidx.navigationevent.compose.NavigationBackHandler
 import androidx.navigationevent.compose.rememberNavigationEventState
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionCatalogRow
-import io.github.stream29.kodex.app.sessiondelete.SessionDeleteContent
-import io.github.stream29.kodex.app.sessiondelete.contract.SessionDeleteViewModel
+import io.github.stream29.kodex.app.sessioncatalog.contract.TaskSessionStatus
 import io.github.stream29.kodex.app.ui.*
 import io.github.stream29.kodex.cli.components.formatPopupTimestamp
 import io.github.stream29.kodex.cli.sessioncatalog.SessionCatalogMenuOrigin
 import kotlinx.datetime.TimeZone
-import kotlinx.datetime.toLocalDateTime
 import kotlin.math.roundToInt
 import kotlin.time.Instant
+import kotlin.time.Clock
 
 @Composable
 internal fun CatalogContextMenu(
@@ -58,8 +58,8 @@ internal fun CatalogContextMenu(
     mayRestore: () -> Boolean = { true },
 ) {
     val graphical = origin as ComposeCatalogOrigin
-    val valid = graphical.isPlaced && graphical.entry == entry
-    restoration.Track(origin, graphical.fallback, mayRestore) { graphical.isPlaced && graphical.entry == entry }
+    val valid = graphical.isPlaced && graphical.item == entry
+    restoration.Track(origin, graphical.fallback, mayRestore) { graphical.isPlaced && graphical.item == entry }
     LaunchedEffect(origin, valid) { if (!valid) onDismiss() }
     if (!valid) return
     val bounds = graphical.bounds ?: return
@@ -67,7 +67,7 @@ internal fun CatalogContextMenu(
         var available by remember { mutableStateOf(true) }
         DisposableEffect(Unit) { onDispose { available = false } }
         fun run(command: () -> Unit) {
-            if (!available || !graphical.isPlaced || graphical.entry != entry) return
+            if (!available || !graphical.isPlaced || graphical.item != entry) return
             available = false
             command()
         }
@@ -79,24 +79,38 @@ internal fun CatalogContextMenu(
             entry.createdAt?.let { UiText("Created at: ${formatPopupTimestamp(it, zone)}", UiTextRole.Supporting) }
             entry.updatedAt?.let { UiText("Updated at: ${formatPopupTimestamp(it, zone)}", UiTextRole.Supporting) }
             HorizontalDivider(Modifier.padding(vertical = 4.dp), color = MaterialTheme.colorScheme.outlineVariant)
-            if (onRename != null) {
-                CompactTextButton({ run(onRename) }, Modifier.fillMaxWidth().focusRequester(first)) {
-                    Text("Rename", Modifier.weight(1f))
-                }
-            }
-            CompactTextButton(
-                { run(onToggleArchived) },
-                Modifier.fillMaxWidth().then(if (onRename == null) Modifier.focusRequester(first) else Modifier),
-            ) { Text(if (entry.archived) "Unarchive" else "Archive", Modifier.weight(1f)) }
-            if (onDelete != null) {
-                HorizontalDivider(Modifier.padding(vertical = 4.dp), color = MaterialTheme.colorScheme.outlineVariant)
-                CompactTextButton(
-                    { run(onDelete) }, Modifier.fillMaxWidth(),
-                    colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error),
-                ) { Text("Delete", Modifier.weight(1f)) }
-            }
+            SessionMenuActions(entry.archived, first, onRename?.let { { run(it) } },
+                { run(onToggleArchived) }, onDelete?.let { { run(it) } })
         }
     }
+}
+
+@Composable
+internal fun SessionMenuActions(
+    archived: Boolean,
+    first: FocusRequester?,
+    onRename: (() -> Unit)?,
+    onToggleArchived: () -> Unit,
+    onDelete: (() -> Unit)?,
+) {
+    if (onRename != null) SidebarMenuAction("Rename", onRename, first)
+    SidebarMenuAction(if (archived) "Unarchive" else "Archive", onToggleArchived, first.takeIf { onRename == null })
+    if (onDelete != null) {
+        HorizontalDivider(Modifier.padding(vertical = 4.dp), color = MaterialTheme.colorScheme.outlineVariant)
+        SidebarMenuAction("Delete", onDelete, destructive = true)
+    }
+}
+
+@Composable
+internal fun SidebarMenuAction(
+    label: String, onClick: () -> Unit, focus: FocusRequester? = null, destructive: Boolean = false,
+) {
+    CompactTextButton(
+        onClick, Modifier.fillMaxWidth().then(if (focus == null) Modifier else Modifier.focusRequester(focus)),
+        colors = ButtonDefaults.textButtonColors(
+            contentColor = if (destructive) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface,
+        ),
+    ) { Text(label, Modifier.weight(1f)) }
 }
 
 @Composable
@@ -136,35 +150,57 @@ internal fun CatalogMenuPopup(
 }
 
 @Composable
-internal fun CatalogDelete(viewModel: SessionDeleteViewModel, onDismiss: () -> Unit) {
-    SessionDeleteContent(viewModel, onDismiss, {}, frame = { content ->
-        ComposeDialog(onDismissRequest = onDismiss) {
-            Surface(
-                shape = RoundedCornerShape(10.dp),
-                color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-            ) {
-                Column(
-                    Modifier.widthIn(max = 560.dp).heightIn(max = 560.dp)
-                        .verticalScroll(rememberScrollState()).padding(16.dp),
-                ) { content() }
-            }
-        }
-    })
-}
-
-@Composable
 internal fun CatalogRow(
     entry: SessionCatalogRow,
     fallback: FocusRequester,
     onOpen: () -> Unit,
-    selected: Boolean? = null,
-    showEnvironmentBadge: Boolean = false,
+    selected: Boolean,
+    taskStatus: TaskSessionStatus?,
+    environmentLabel: String?,
     onMenu: (SessionCatalogMenuOrigin) -> Unit,
 ) {
-    val anchor = remember(entry.ref, fallback) { CatalogRowAnchor(entry, fallback) }
-    SideEffect { anchor.entry = entry }
+    val time = entry.updatedAt?.let { sidebarRelativeTime(it, Clock.System.now()) }
+    val awaitingEvent = taskStatus == TaskSessionStatus.AwaitingEvent
+    SidebarMenuRow(
+        title = entry.title, identity = entry.ref, item = entry, fallback = fallback, onOpen = onOpen,
+        selected = selected, onMenu = onMenu,
+        semantics = {
+            testTag = "session-catalog-row-${entry.ref}"
+            stateDescription = buildList {
+                if (entry.running) add("Running")
+                if (entry.hasPendingAsk) add("Awaiting reply")
+                if (awaitingEvent) add("Awaiting event")
+                if (entry.offline) add("Offline")
+                if (entry.archived) add("Archived")
+                if (entry.hasSchedule) add("Scheduled")
+            }.joinToString("; ")
+        },
+    ) {
+        SidebarSessionTitle(entry.title, entry.running, time)
+        SidebarSessionStatus(taskStatus == null && entry.hasPendingAsk, entry.archived, entry.hasSchedule,
+            offline = taskStatus != null && entry.offline, awaitingEvent = awaitingEvent)
+        if (taskStatus != null) TaskDirectoryContext(entry.cwd, environmentLabel ?: entry.environmentId)
+    }
+}
+
+@Composable
+internal fun SidebarMenuRow(
+    title: String,
+    identity: Any,
+    item: Any,
+    fallback: FocusRequester,
+    onOpen: () -> Unit,
+    onMenu: (ComposeCatalogOrigin) -> Unit,
+    selected: Boolean = false,
+    semantics: SemanticsPropertyReceiver.() -> Unit = {},
+    leading: @Composable () -> Unit = {},
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    val anchor = remember(identity, fallback) { CatalogRowAnchor(item, fallback) }
+    SideEffect { anchor.item = item }
     val focus = remember(anchor) { FocusRequester() }
+    var hovered by remember(anchor) { mutableStateOf(false) }
+    var focused by remember(anchor) { mutableStateOf(false) }
     DisposableEffect(anchor) { onDispose { anchor.bounds = null } }
     fun focusRow(): Boolean =
         anchor.bounds?.let { it.width > 0 && it.height > 0 } == true &&
@@ -172,7 +208,7 @@ internal fun CatalogRow(
     fun showMenu(point: Offset? = null) {
         val bounds = anchor.bounds ?: return
         val relativePoint = point?.let { anchor.windowOrigin + it - bounds.topLeft }
-        onMenu(ComposeCatalogOrigin(anchor, entry, relativePoint))
+        onMenu(ComposeCatalogOrigin(anchor, item, relativePoint))
     }
     val colors = MaterialTheme.colorScheme
     Row(
@@ -181,9 +217,12 @@ internal fun CatalogRow(
                 anchor.windowOrigin = it.localToWindow(Offset.Zero)
                 anchor.bounds = it.boundsInWindow()
             }
+            .onPointerEvent(PointerEventType.Enter) { hovered = true }
+            .onPointerEvent(PointerEventType.Exit) { hovered = false }
+            .onFocusChanged { focused = it.hasFocus }
             .onPointerEvent(PointerEventType.Press) {
                 if (it.buttons.isSecondaryPressed) {
-                    if (selected != null) focusRow()
+                    focusRow()
                     showMenu(it.changes.firstOrNull()?.position)
                 }
             }
@@ -193,98 +232,96 @@ internal fun CatalogRow(
                 } else false
             }, verticalAlignment = Alignment.CenterVertically,
     ) {
+        leading()
         CompactTextButton(
             onOpen,
             Modifier.weight(1f).focusRequester(focus).semantics {
-                contentDescription = entry.title
-                testTag = "session-catalog-row-${entry.ref}"
-                if (selected != null) this.selected = selected
-                stateDescription = buildList {
-                    if (entry.running) add("Running")
-                    if (entry.archived) add("Archived")
-                }.joinToString("; ")
+                contentDescription = title
+                this.selected = selected
+                semantics()
             },
-            colors = when (selected) {
-                true -> ButtonDefaults.textButtonColors(
+            colors = if (selected) ButtonDefaults.textButtonColors(
                     containerColor = colors.secondaryContainer, contentColor = colors.onSecondaryContainer,
-                )
-                false -> ButtonDefaults.textButtonColors(contentColor = colors.onSurface)
-                null -> ButtonDefaults.textButtonColors()
-            },
+            ) else ButtonDefaults.textButtonColors(contentColor = colors.onSurface),
+            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp),
         ) {
-            val envBadge = entry.environmentId.takeIf { showEnvironmentBadge && it.isNotBlank() }
-            Column(Modifier.fillMaxWidth()) {
-                Text(entry.title, maxLines = 1, overflow = TextOverflow.Ellipsis,
-                    style = MaterialTheme.typography.labelLarge)
-                if (entry.running || (selected != null && entry.archived) || envBadge != null) {
-                    Row(
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        if (entry.running) {
-                            RunningSpinner()
-                            Text("Running", style = MaterialTheme.typography.bodySmall)
-                        }
-                        if (selected != null && entry.archived) Text("Archived", style = MaterialTheme.typography.bodySmall)
-                        if (envBadge != null) {
-                            Text(
-                                text = "env: $envBadge",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = colors.onSurfaceVariant,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                    }
-                }
-                entry.updatedAt?.let {
-                    Text(
-                        if (selected == null) {
-                            "Updated: ${formatPopupTimestamp(it, TimeZone.currentSystemDefault())}"
-                        } else {
-                            formatCompactSidebarTimestamp(it, TimeZone.currentSystemDefault())
-                        },
-                        style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
-                        color = if (selected == true) colors.onSecondaryContainer.copy(alpha = 0.8f) else colors.onSurfaceVariant,
-                        maxLines = if (selected == null) Int.MAX_VALUE else 1,
-                        overflow = if (selected == null) TextOverflow.Clip else TextOverflow.Ellipsis,
-                    )
-                }
-            }
+            Column(Modifier.fillMaxWidth(), content = content)
         }
-        SemanticRowMenuAction("Open menu for ${entry.title}") {
-            if (!focusRow()) false else {
-                showMenu()
-                true
+        Box(Modifier.width(26.dp), contentAlignment = Alignment.Center) {
+            val label = "Open menu for $title"
+            if (hovered || focused) {
+                ToolWindowIconButton(label, ToolWindowIcon.Options, { focusRow(); showMenu() }, size = 26.dp)
+            } else {
+                SemanticRowMenuAction(label) {
+                    if (!focusRow()) false else { showMenu(); true }
+                }
             }
         }
     }
 }
 
-private class CatalogRowAnchor(entry: SessionCatalogRow, val fallback: FocusRequester) {
-    var entry by mutableStateOf(entry)
+@Composable
+internal fun SidebarSessionTitle(title: String, running: Boolean, trailing: String?) {
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        if (running) {
+            RunningSpinner()
+            Spacer(Modifier.width(4.dp))
+        }
+        Text(title, Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis,
+            style = MaterialTheme.typography.labelLarge)
+        if (trailing != null) Text(
+            trailing, Modifier.padding(start = 6.dp), maxLines = 1,
+            style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+    }
+}
+
+@OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
+@Composable
+internal fun SidebarSessionStatus(
+    awaitingReply: Boolean, archived: Boolean, scheduled: Boolean = false,
+    offline: Boolean = false, awaitingEvent: Boolean = false,
+    modifier: Modifier = Modifier, alignment: Alignment.Horizontal = Alignment.Start,
+) {
+    if (!awaitingReply && !archived && !scheduled && !offline && !awaitingEvent) return
+    val colors = MaterialTheme.colorScheme
+    FlowRow(modifier, horizontalArrangement = Arrangement.spacedBy(6.dp, alignment)) {
+        val style = MaterialTheme.typography.bodySmall
+        if (awaitingReply) Text("Awaiting reply", style = style, color = colors.primary)
+        if (awaitingEvent) Text("Awaiting event", style = style, color = colors.primary)
+        if (offline) Text("Offline", style = style, color = colors.error)
+        if (archived) Text("Archived", style = style, color = colors.onSurfaceVariant)
+        if (scheduled) Text("Scheduled", style = style, color = colors.onSurfaceVariant)
+    }
+}
+
+internal class CatalogRowAnchor(item: Any, val fallback: FocusRequester) {
+    var item by mutableStateOf(item)
     var bounds by mutableStateOf<Rect?>(null)
     var windowOrigin = Offset.Zero
 }
 
-private class ComposeCatalogOrigin(
+internal class ComposeCatalogOrigin(
     private val anchor: CatalogRowAnchor,
-    val entry: SessionCatalogRow,
+    val item: Any,
     val point: Offset?,
 ) : SessionCatalogMenuOrigin {
     val fallback: FocusRequester get() = anchor.fallback
     val bounds: Rect? get() = anchor.bounds
     override val isPlaced: Boolean
-        get() = anchor.entry == entry && bounds?.let { it.width > 0 && it.height > 0 } == true
+        get() = anchor.item == item && bounds?.let { it.width > 0 && it.height > 0 } == true
 }
 
-private fun formatCompactSidebarTimestamp(timestamp: Instant, timeZone: TimeZone): String {
-    val local = timestamp.toLocalDateTime(timeZone)
-    val month = (local.month.ordinal + 1).toString().padStart(2, '0')
-    val day = local.day.toString().padStart(2, '0')
-    val hour = local.hour.toString().padStart(2, '0')
-    val minute = local.minute.toString().padStart(2, '0')
-    return "$month-$day $hour:$minute"
+internal fun sidebarRelativeTime(timestamp: Instant, now: Instant): String {
+    val age = now - timestamp
+    return when {
+        age.inWholeMinutes < 1 -> "Now"
+        age.inWholeHours < 1 -> "${age.inWholeMinutes}m"
+        age.inWholeDays < 1 -> "${age.inWholeHours}h"
+        age.inWholeDays < 365 -> "${age.inWholeDays}d"
+        else -> "${age.inWholeDays / 365}y"
+    }
 }
 
 private class CatalogMenuPosition(private val bounds: Rect, private val point: Offset?) : PopupPositionProvider {

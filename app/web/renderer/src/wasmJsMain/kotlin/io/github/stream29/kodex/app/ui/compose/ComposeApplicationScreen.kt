@@ -28,7 +28,6 @@ import io.github.stream29.kodex.app.ui.rememberUiEditorFocusHandle
 import io.github.stream29.kodex.cli.app.*
 import io.github.stream29.kodex.cli.historyindex.LocalHistoryIndexNavigation
 import io.github.stream29.kodex.cli.sessioncatalog.SessionGroupsContent
-import io.github.stream29.kodex.cli.sessioncatalog.TasksCatalogContent
 import io.github.stream29.kodex.cli.settings.NewLineKey
 import io.github.stream29.kodex.cli.settings.SettingsHostCapabilities
 import io.github.stream29.kodex.cli.settings.SidebarContent
@@ -255,8 +254,8 @@ private fun GraphicalApplication(
                             if (configuration.activeLeft == ToolWindowId.Tasks) {
                                 val catalog = viewModel.tasksCatalog
                                 if (catalog != null) {
-                                    TasksCatalogContent(catalog, frame.navigation.selectedSessionRef,
-                                        rememberComposeSessionGroupsRenderer(leftControlInset), onOperationFailure)
+                                    ComposeTasksCatalog(catalog, frame.navigation.selectedSessionRef,
+                                        leftControlInset, onOperationFailure)
                                 } else {
                                     Text("Tasks unavailable", Modifier.padding(8.dp), style = MaterialTheme.typography.bodySmall)
                                 }
@@ -265,7 +264,13 @@ private fun GraphicalApplication(
                             if (configuration.activeLeft == ToolWindowId.Schedules) {
                                 val catalog = viewModel.schedulesCatalog
                                 if (catalog != null) {
-                                    ComposeSchedulesCatalog(catalog, leftControlInset, onOperationFailure)
+                                    val environments = viewModel.sessionCatalog?.environments?.collectAsState()?.value.orEmpty()
+                                    val labels = remember(environments) {
+                                        environments.associate { it.environmentId.value to it.displayName }
+                                    }
+                                    ComposeSchedulesCatalog(
+                                        catalog, leftControlInset, onOperationFailure, frame.navigation.selectedSessionRef, labels,
+                                    )
                                 } else {
                                     Text("Schedules unavailable", Modifier.padding(8.dp), style = MaterialTheme.typography.bodySmall)
                                 }

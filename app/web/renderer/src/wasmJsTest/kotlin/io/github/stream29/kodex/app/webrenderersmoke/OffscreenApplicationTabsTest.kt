@@ -45,7 +45,9 @@ val offscreenApplicationTabsTest by testSuite {
             firstAgent.running.value = true
             scene.advance()
             assertFalse(scene.hasDescription("Running"))
-            app.navigation.value = builtInNavigation(listOf(second, first), ApplicationTabSelection.SelectedTab(0))
+            app.navigation.value = app.navigation.value.let {
+                it.copy(tabs = it.tabs.reversed(), selection = ApplicationTabSelection.SelectedTab(0))
+            }
             scene.settle { probe.projection?.tabs?.firstOrNull()?.target === second }
             assertEquals(secondIdentity, assertNotNull(probe.projection).state.tabs.first().identity)
             assertNotNull(probe.firstSelect).invoke()
@@ -57,10 +59,13 @@ val offscreenApplicationTabsTest by testSuite {
             assertNotEquals(probe.menus[0], probe.menus[1])
             assertSame(first, probe.menus.first().target)
             assertSame(placement, probe.menus.first().placement)
-            app.navigation.value = builtInNavigation(listOf(second, replacement), ApplicationTabSelection.NewSession)
+            app.navigation.value = app.navigation.value.let {
+                it.copy(tabs = listOf(it.tabs.first(), ApplicationTab.BuiltInAgent(replacement)), selection = ApplicationTabSelection.NewSession)
+            }
             scene.settle { probe.projection?.tabs?.lastOrNull()?.target === replacement }
             val current = assertNotNull(probe.projection)
             assertNull(current.targetFor(firstIdentity))
+            assertEquals(secondIdentity, current.state.tabs.first().identity)
             val replacementIdentity = current.state.tabs.last().identity
             assertNotEquals(firstIdentity, replacementIdentity)
             val before = app.selected.toList()
@@ -187,11 +192,10 @@ internal open class NavigationApplication(tabs: List<AgentTabViewModel>) : Appli
         navigation.value = current.copy(selection = ApplicationTabSelection.SelectedTab(index))
         return true
     }
-    override suspend fun selectNewSession() {
+    override suspend fun openNewSession(environmentId: String?, cwd: String?) {
         newSessionIntents++
         navigation.value = navigation.value.copy(selection = ApplicationTabSelection.NewSession)
     }
-    override suspend fun selectNewSessionInDirectory(cwd: String): Unit = unused()
     override fun close() { closeCount++ }
     override suspend fun openSession(rootAgentId: AgentId): PersistedSessionViewModel = unused()
     override suspend fun openAgent(agentId: AgentId): AgentTabViewModel = unused()
@@ -201,7 +205,7 @@ internal open class NavigationApplication(tabs: List<AgentTabViewModel>) : Appli
     override suspend fun returnToParent(source: AgentPageActionTarget, anchor: AgentParentAnchor): Unit = unused()
     override suspend fun closeTab(target: AgentTabViewModel): Boolean = unused()
     override suspend fun closeAndArchiveSession(target: PersistedSessionViewModel): Boolean = unused()
-    override suspend fun submitNewSession(expectedRevision: Long): PersistedSessionViewModel? = unused()
+    override suspend fun submitNewSession(expectedRevision: Long): ApplicationTab? = unused()
     override suspend fun openSettingsPopup(target: PersistedSessionViewModel?, initialPage: SettingsPage): ApplicationPopupState.Settings = unused()
     override suspend fun openRenameSessionPopup(target: PersistedSessionViewModel): ApplicationPopupState.RenameSession = unused()
     override suspend fun openDeleteSessionPopup(rootAgentId: AgentId): ApplicationPopupState.DeleteSession = unused()

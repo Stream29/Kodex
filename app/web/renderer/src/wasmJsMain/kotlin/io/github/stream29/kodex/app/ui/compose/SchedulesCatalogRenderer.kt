@@ -1,74 +1,109 @@
 package io.github.stream29.kodex.app.ui.compose
 
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import io.github.stream29.kodex.app.schedules.ScheduleItem
+import io.github.stream29.kodex.app.schedules.ScheduleSessionGroup
 import io.github.stream29.kodex.app.schedules.SchedulesCatalogViewModel
-import io.github.stream29.kodex.app.schedules.scheduleTriggerTimeLabel
+import io.github.stream29.kodex.app.schedules.view.SchedulesCatalogActions
 import io.github.stream29.kodex.app.schedules.view.SchedulesCatalogContent
+import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupKey
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionRef
 import io.github.stream29.kodex.app.ui.UiAction
+import io.github.stream29.kodex.app.ui.UiText
+import io.github.stream29.kodex.app.ui.UiTextRole
+import kotlinx.datetime.TimeZone
+import kotlinx.datetime.toLocalDateTime
+import kotlin.time.Clock
+import kotlin.time.Instant
 
 @Composable
 internal fun ComposeSchedulesCatalog(
     viewModel: SchedulesCatalogViewModel,
     endInset: Dp,
     onFailure: (Throwable) -> Unit,
-) {
+    selected: SessionRef? = null,
+    environmentLabels: Map<String, String> = emptyMap(),
+) = key(viewModel) {
+    val collapsedEnvironments = remember { mutableStateMapOf<String, Unit>() }
+    val collapsedDirectories = remember { mutableStateMapOf<SessionGroupKey, Unit>() }
+    val fallback = remember { FocusRequester() }
+    val scope = rememberCoroutineScope()
+    val restoration = remember(scope) { RowMenuFocusRestoration(scope) }
+    var dialog by remember { mutableStateOf<ScheduleDialog?>(null) }
+
     SchedulesCatalogContent(viewModel, onFailure) { state, actions ->
-        var dialog by remember { mutableStateOf<ScheduleDialog?>(null) }
-        Column(Modifier.fillMaxSize().padding(end = endInset)) {
-            Text("Schedules", Modifier.padding(6.dp))
-            UiAction(if (state.showArchived) "Hide archived" else "Show archived",
-                onClick = { actions.showArchived(!state.showArchived) })
+        val colors = MaterialTheme.colorScheme
+        Column(Modifier.fillMaxSize().background(colors.surfaceContainerLow)) {
+            SidebarCatalogHeader("Schedules", endInset) {
+                SidebarFilterOptions("Schedules options", fallback, restoration,
+                    listOf(SidebarFilter("Show archived", state.showArchived, actions::showArchived)))
+            }
             state.loadError?.let {
-                Text(it)
+                UiText(it, UiTextRole.Error)
                 UiAction("Retry", actions::refresh)
             }
-            state.actionError?.let { Text(it) }
-            LazyColumn(Modifier.weight(1f)) {
-                if (state.loading) item { Text("Loading schedules…") }
-                if (!state.loading && state.groups.isEmpty() && state.loadError == null) item { Text("No schedules") }
+            state.actionError?.let { UiText(it, UiTextRole.Error) }
+            LazyColumn(
+                Modifier.weight(1f).fillMaxWidth(),
+                contentPadding = PaddingValues(start = 4.dp, end = 4.dp + endInset, top = 4.dp, bottom = 4.dp),
+            ) {
+                if (state.loading) item { CatalogListNotice("Loading schedules…") }
+                if (!state.loading && state.groups.isEmpty() && state.loadError == null) item { CatalogListNotice("No schedules") }
                 for (environment in state.groups) {
-                    item { Text(environment.environmentId.ifBlank { "Unbound environment" }) }
+                    val envId = environment.environmentId
+                    val envExpanded = envId !in collapsedEnvironments
+                    item(key = "env:$envId") {
+                        val label = environmentLabels[envId]?.takeUnless(String::isBlank) ?: envId.ifBlank { "Unbound environment" }
+                        ScheduleGroupHeading(label, envExpanded) {
+                            if (envExpanded) collapsedEnvironments[envId] = Unit else collapsedEnvironments.remove(envId)
+                        }
+                    }
+                    if (!envExpanded) continue
                     for (directory in environment.directories) {
-                        item { Text(directory.cwd ?: "No directory", Modifier.padding(start = 8.dp)) }
-                        for (session in directory.sessions) {
-                            item {
-                                Column(Modifier.padding(start = 16.dp)) {
-                                    Row {
-                                        UiAction(if (session.expanded) "▾" else "▸ (${session.scheduleCount})",
-                                            onClick = { actions.toggleSession(session.ref) })
-                                        if (session.running) RunningSpinner()
-                                        UiAction(session.title, onClick = { actions.openSession(session.ref) })
-                                    }
-                                    Row {
-                                        if (session.hasPendingAsk) Text("Awaiting reply")
-                                        if (session.archived) Text("Archived")
-                                        if (!session.environmentOnline) Text("Offline")
-                                    }
-                                    Row {
-                                        UiAction("Rename", onClick = { actions.renameSession(session.ref) })
-                                        UiAction(if (session.archived) "Unarchive" else "Archive",
-                                            onClick = { actions.archiveSession(session.ref, !session.archived) })
-                                        if (!session.running) UiAction("Delete", onClick = { actions.deleteSession(session.ref) })
-                                    }
+                        val cwd = directory.cwd
+                        val dirKey = SessionGroupKey(envId, cwd)
+                        val dirExpanded = dirKey !in collapsedDirectories
+                        item(key = "dir:${envId.length}:$envId:${cwd?.let { "path:$it" } ?: "unset"}") {
+                            Box(Modifier.sidebarTreeGuides(1, colors.outline).padding(start = SidebarLevel2Indent)) {
+                                ScheduleGroupHeading(sidebarDirectoryName(cwd), dirExpanded, directory = true, path = cwd) {
+                                    if (dirExpanded) collapsedDirectories[dirKey] = Unit else collapsedDirectories.remove(dirKey)
                                 }
                             }
-                            if (session.expanded) for (schedule in session.items) {
+                        }
+                        if (!dirExpanded) continue
+                        for (session in directory.sessions) {
+                            item(key = "session:${session.ref}") {
+                                Box(Modifier.sidebarTreeGuides(2, colors.outline).padding(start = SidebarLevel3Indent)) {
+                                    ScheduleSessionRow(session, session.ref == selected, actions, fallback, restoration)
+                                }
+                            }
+                            if (!session.expanded) continue
+                            for (schedule in session.items) {
                                 item(key = "schedule:${schedule.scheduleId}") {
-                                    Column(Modifier.padding(start = 24.dp)) {
-                                        UiAction(schedule.scheduleDisplayTitle(), onClick = { actions.openSession(session.ref) })
-                                        Text("${schedule.periodLabel}   Next ${scheduleTriggerTimeLabel(schedule.nextTriggerAt)}")
-                                        Row {
-                                            UiAction("Edit…", onClick = { dialog = ScheduleDialog(session.ref, schedule, false) })
-                                            UiAction("Delete…", onClick = { dialog = ScheduleDialog(session.ref, schedule, true) })
-                                        }
+                                    Box(Modifier.sidebarTreeGuides(3, colors.outline).padding(start = SidebarLevel4Indent)) {
+                                        ScheduleChildRow(
+                                            schedule, { actions.openSession(session.ref) }, fallback, restoration,
+                                            edit = { dialog = ScheduleDialog(session.ref, schedule, false) },
+                                            delete = { dialog = ScheduleDialog(session.ref, schedule, true) },
+                                        )
                                     }
                                 }
                             }
@@ -83,12 +118,131 @@ internal fun ComposeSchedulesCatalog(
             val live = session?.items?.any { it.scheduleId == opening.item.scheduleId } == true
             val dismiss = { if (dialog === opening) dialog = null }
             LaunchedEffect(opening, live) { if (!live) dismiss() }
-            if (live) {
+            if (session != null && live) {
                 if (opening.deleting) DeleteScheduleDialog(opening.item, session.title, dismiss, actions::deleteSchedule)
                 else EditScheduleDialog(opening.item, dismiss, actions::updateSchedule)
             }
         }
     }
+}
+
+@Composable
+private fun ScheduleGroupHeading(
+    label: String, expanded: Boolean, directory: Boolean = false, path: String? = null, onToggle: () -> Unit,
+) {
+    val colors = MaterialTheme.colorScheme
+    CompactTextButton(
+        onToggle, Modifier.fillMaxWidth().semantics {
+            heading()
+            if (path != null) contentDescription = path
+            stateDescription = if (expanded) "Expanded" else "Collapsed"
+        }, contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp),
+    ) {
+        Icon(disclosureIcon(expanded).vector, contentDescription = null, tint = colors.onSurfaceVariant)
+        if (directory) FolderVectorIcon(colors.onSurfaceVariant)
+        Spacer(Modifier.width(4.dp))
+        Column(Modifier.weight(1f)) {
+            Text(label, style = MaterialTheme.typography.labelLarge, color = colors.onSurface,
+                fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            if (path != null && path != label) Text(
+                path, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant,
+                maxLines = 1, overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
+@Composable
+private fun ScheduleSessionRow(
+    session: ScheduleSessionGroup, selected: Boolean, actions: SchedulesCatalogActions,
+    fallback: FocusRequester, restoration: RowMenuFocusRestoration,
+) {
+    var menu by remember { mutableStateOf<ComposeCatalogOrigin?>(null) }
+    val toggle = { actions.toggleSession(session.ref) }
+    val toggleLabel = if (session.expanded) "Collapse schedules" else "Expand schedules"
+    SidebarMenuRow(
+        title = session.title, identity = session.ref, item = session, fallback = fallback, selected = selected,
+        onOpen = { actions.openSession(session.ref) }, onMenu = { menu = it },
+        leading = {
+            ToolWindowIconButton("$toggleLabel for ${session.title}", disclosureIcon(session.expanded), toggle, size = 22.dp)
+        },
+    ) {
+        val count = session.scheduleCount
+        SidebarSessionTitle(session.title, session.running, if (!session.expanded) "$count" else null)
+        SidebarSessionStatus(session.hasPendingAsk, session.archived, offline = !session.environmentOnline,
+            modifier = Modifier.fillMaxWidth(), alignment = Alignment.End)
+    }
+    ScheduleRowMenu(menu, restoration, { menu = null }) { first, run ->
+        SidebarMenuAction(toggleLabel, { run(toggle) }, first)
+        SessionMenuActions(session.archived, null, { run { actions.renameSession(session.ref) } },
+            { run { actions.archiveSession(session.ref, !session.archived) } },
+            if (session.running) null else { { run { actions.deleteSession(session.ref) } } })
+    }
+}
+
+@Composable
+private fun ScheduleChildRow(
+    item: ScheduleItem, onOpen: () -> Unit, fallback: FocusRequester, restoration: RowMenuFocusRestoration,
+    edit: () -> Unit, delete: () -> Unit,
+) {
+    var menu by remember { mutableStateOf<ComposeCatalogOrigin?>(null) }
+    val colors = MaterialTheme.colorScheme
+    val style = MaterialTheme.typography.bodySmall
+    SidebarMenuRow(item.scheduleDisplayTitle(), item.scheduleId, item, fallback, onOpen, onMenu = { menu = it }) {
+        Text(item.scheduleDisplayTitle(), maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelLarge)
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Icon(ToolWindowIcon.Schedules.vector, contentDescription = null,
+                modifier = Modifier.size(14.dp), tint = colors.onSurfaceVariant)
+            Spacer(Modifier.width(3.dp))
+            Text(item.periodLabel, Modifier.weight(1f), color = colors.onSurfaceVariant, style = style,
+                maxLines = 2, overflow = TextOverflow.Ellipsis)
+            Text(nextScheduleLabel(item.nextTriggerAt, Clock.System.now(), TimeZone.currentSystemDefault()),
+                Modifier.weight(1f).padding(start = 4.dp), color = colors.onSurfaceVariant,
+                style = style.copy(fontFeatureSettings = "tnum"), textAlign = TextAlign.End, maxLines = 2,
+                overflow = TextOverflow.Ellipsis)
+        }
+    }
+    ScheduleRowMenu(menu, restoration, { menu = null }) { first, run ->
+        SidebarMenuAction("Edit…", { run(edit) }, first)
+        SidebarMenuAction("Delete…", { run(delete) }, destructive = true)
+    }
+}
+
+@Composable
+private fun ScheduleRowMenu(
+    origin: ComposeCatalogOrigin?, restoration: RowMenuFocusRestoration, onDismiss: () -> Unit,
+    content: @Composable (FocusRequester, (() -> Unit) -> Unit) -> Unit,
+) {
+    if (origin == null) return
+    val valid = origin.isPlaced
+    restoration.Track(origin, origin.fallback, LocalSidebarFocusRestoreAllowed.current) { origin.isPlaced }
+    LaunchedEffect(origin, valid) { if (!valid) onDismiss() }
+    if (!valid) return
+    var available by remember(origin) { mutableStateOf(true) }
+    DisposableEffect(origin) { onDispose { available = false } }
+    fun admit(command: () -> Unit) {
+        if (available && origin.isPlaced) {
+            available = false
+            onDismiss()
+            command()
+        }
+    }
+    CatalogMenuPopup(origin, checkNotNull(origin.bounds), origin.point, { admit {} }) { first ->
+        content(first, ::admit)
+    }
+}
+
+private fun disclosureIcon(expanded: Boolean) = if (expanded) ToolWindowIcon.ChevronDown else ToolWindowIcon.ChevronRight
+
+private fun nextScheduleLabel(at: Instant, now: Instant, zone: TimeZone): String {
+    val local = at.toLocalDateTime(zone)
+    val day = when (local.date.toEpochDays() - now.toLocalDateTime(zone).date.toEpochDays()) {
+        0L -> "Today"
+        1L -> "Tomorrow"
+        else -> local.date.toString()
+    }
+    val time = local.time.toString().take(5)
+    return "Next $day $time"
 }
 
 private class ScheduleDialog(val ref: SessionRef, val item: ScheduleItem, val deleting: Boolean)

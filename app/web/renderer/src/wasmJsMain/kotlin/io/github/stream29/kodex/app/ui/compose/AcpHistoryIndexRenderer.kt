@@ -146,7 +146,7 @@ private fun AcpIndexRow(
     ) {
         Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(2.dp)) {
             Text(
-                "$category · #${entry.commitIndex}", maxLines = 1, overflow = TextOverflow.Ellipsis,
+                "$category #${entry.commitIndex}", maxLines = 1, overflow = TextOverflow.Ellipsis,
                 style = MaterialTheme.typography.labelSmall,
                 color = if (entry.type == AcpCommitType.Error) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
             )

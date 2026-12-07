@@ -40,6 +40,7 @@ import io.github.stream29.kodex.cli.app.SessionSidebarSide
 import io.github.stream29.kodex.cli.settings.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.serialization.json.Json
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.MessageRole
 import io.github.stream29.kodex.openai.ResponseItem
@@ -292,6 +293,13 @@ val offscreenGraphicalRootTest by testSuite {
             assertEquals(ToolWindowSide.Left, sidebars.resized.single().first)
             assertTrue(columns in 31.0..42.0, "Expected columns near the original 30, not a raw pixel value: $columns")
             assertTrue(scene.descriptionBounds("Left sidebar").width > initial)
+            scene.clickDescription("Tasks")
+            scene.settle { scene.hasText("Tasks unavailable") && scene.railSelected("Tasks") }
+            assertFalse(scene.hasDescription("ACP Sessions"))
+            scene.clickDescription("Schedules")
+            scene.settle { scene.hasText("Schedules unavailable") && scene.railSelected("Schedules") }
+            scene.clickDescription("Sessions")
+            scene.settle { scene.railSelected("Sessions") }
             sidebars.resizeLeft(46)
             scene.settle("integer Settings width change") { scene.descriptionBounds("Left sidebar").width > initial * 1.4f }
             assertFalse(scene.hasDescription("Sidebar content right"))
@@ -317,7 +325,8 @@ val offscreenGraphicalRootTest by testSuite {
         }
         app.navigation.value = app.navigation.value.copy(selection = ApplicationTabSelection.SelectedTab(0))
         val sidebars = TestSidebarPreferences(
-            SidebarSettings(leftWidth = 12, rightWidth = 12, activeLeft = ToolWindowId.Sessions, activeRight = ToolWindowId.HistoryIndex),
+            SidebarSettings(leftWidth = 12, rightWidth = 12, activeLeft = Json.decodeFromString<ToolWindowId>("\"acp_sessions\""),
+                activeRight = ToolWindowId.HistoryIndex),
         )
         val failures = mutableListOf<Throwable>()
         val newLineKey = MutableStateFlow(NewLineKey.Enter)

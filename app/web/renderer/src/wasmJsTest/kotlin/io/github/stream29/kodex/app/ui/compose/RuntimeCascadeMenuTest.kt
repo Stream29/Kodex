@@ -306,9 +306,10 @@ val runtimeCascadeMenuTest by testSuite {
                     }
                 }
                 fun element(label: String) = checkNotNull(cascadeDomElement(host, "Test: $label"))
+                fun canvas() = checkNotNull(cascadeDomCanvas(host))
                 fun click(label: String) {
                     val rect = element(label).getBoundingClientRect()
-                    cascadeDomPress(host, rect.left + rect.width / 2, rect.top + rect.height / 2)
+                    cascadeDomPress(canvas(), rect.left + rect.width / 2, rect.top + rect.height / 2)
                 }
                 await("root") { cascadeDomElement(host, "Test: model") != null }
                 click("model")
@@ -338,21 +339,26 @@ val runtimeCascadeMenuTest by testSuite {
                 // Above the vertically staggered child is transparent popup space.
                 val first = element("first").getBoundingClientRect()
                 val low = element("low").getBoundingClientRect()
-                cascadeDomPress(host, low.left + 12, first.top + 12)
-                await("gap dismiss") { !fixture.expanded && !fixture.obscured }
+                cascadeDomPress(canvas(), low.left + 12, first.top + 12)
+                await("gap dismiss") {
+                    !fixture.expanded && !fixture.obscured && cascadeDomElement(host, "Test: model") == null
+                }
                 assertEquals(1, fixture.dismissals)
                 assertEquals(0, fixture.restorations)
                 assertEquals(0, fixture.underlyingClicks)
+                // A pointer-dismissed popup need not restore focus. Reopen from an explicitly
+                // focused viewport so the keyboard helper doesn't steal focus after it mounts.
+                canvas().focus()
                 fixture.expanded = true
                 await("reopen") { cascadeDomElement(host, "Test: model") != null }
                 awaitPopupFocusFrames()
-                cascadeDomKey(host, "ArrowRight", 39)
+                cascadeDomKey(canvas(), "ArrowRight", 39)
                 await("keyboard expand") { cascadeDomElement(host, "Test: high") != null }
                 awaitPopupFocusFrames()
-                cascadeDomKey(host, "Escape", 27)
+                cascadeDomKey(canvas(), "Escape", 27)
                 await("keyboard back") { cascadeDomElement(host, "Test: high") == null }
                 awaitPopupFocusFrames()
-                cascadeDomKey(host, "Escape", 27)
+                cascadeDomKey(canvas(), "Escape", 27)
                 await("keyboard dismiss") { fixture.restorations == 1 && !fixture.obscured }
             } finally {
                 mounted = false
@@ -545,48 +551,31 @@ private external fun cascadeDomElement(host: HTMLElement, label: String): HTMLEl
 }""")
 private external fun cascadeDomLabels(host: HTMLElement): String
 
-@JsFun("""(host, x, y) => {
-    function canvas(root) {
-        const direct = root.querySelector("canvas");
-        if (direct) return direct;
-        for (const n of root.querySelectorAll("*")) if (n.shadowRoot) {
-            const found = canvas(n.shadowRoot); if (found) return found;
-        }
-        return null;
-    }
-    const target = canvas(host);
-    if (!target) throw new Error("No cascade canvas");
+@JsFun("""(target, x, y) => {
     target.focus();
     for (const type of ["pointerenter", "pointermove", "pointerdown", "pointerup"])
         target.dispatchEvent(new PointerEvent(type, {pointerId: 1, pointerType: "mouse",
             clientX:x, clientY:y, button:0, buttons:type === "pointerdown" ? 1 : 0,
             bubbles:true, cancelable:true, isPrimary:true}));
 }""")
-private external fun cascadeDomPress(host: HTMLElement, x: Double, y: Double)
+private external fun cascadeDomPress(target: HTMLElement, x: Double, y: Double)
 
-@JsFun("""(host, key, keyCode) => {
+@JsFun("""(host) => {
     function canvas(root) {
         const direct = root.querySelector("canvas");
         if (direct) return direct;
-        for (const n of root.querySelectorAll("*")) if (n.shadowRoot) {
-            const found = canvas(n.shadowRoot); if (found) return found;
+        for (const node of root.querySelectorAll("*")) if (node.shadowRoot) {
+            const found = canvas(node.shadowRoot); if (found) return found;
         }
         return null;
     }
-    function focusInHost() {
-        const active = document.activeElement;
-        if (!active || !host.contains(active)) return null;
-        let target = active;
-        while (target.shadowRoot?.activeElement) target = target.shadowRoot.activeElement;
-        return target;
-    }
-    const fallback = canvas(host);
-    if (!fallback) throw new Error("No cascade canvas");
-    // Focusing the root canvas can take focus back from the reopened popup.
-    if (!focusInHost()) fallback.focus();
-    const target = focusInHost() ?? fallback;
+    return canvas(host);
+}""")
+private external fun cascadeDomCanvas(host: HTMLElement): HTMLElement?
+
+@JsFun("""(target, key, keyCode) => {
     for (const type of ["keydown", "keyup"])
         target.dispatchEvent(new KeyboardEvent(type, {key, code:key, keyCode, which:keyCode,
-            bubbles:true, cancelable:true}));
+            bubbles:true, composed:true, cancelable:true}));
 }""")
-private external fun cascadeDomKey(host: HTMLElement, key: String, keyCode: Int)
+private external fun cascadeDomKey(target: HTMLElement, key: String, keyCode: Int)

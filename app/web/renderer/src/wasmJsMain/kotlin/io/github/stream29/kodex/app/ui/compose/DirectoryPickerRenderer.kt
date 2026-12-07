@@ -120,8 +120,8 @@ private class ComposeDirectoryPicker : DirectoryPickerRenderer {
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        UiText("Select directory", UiTextRole.Title)
-                        DirectoryEnvironmentBadge(presentation)
+                        Box(Modifier.weight(1f)) { UiText("Select directory", UiTextRole.Title) }
+                        DirectoryEnvironmentBadge(presentation, Modifier.widthIn(max = 220.dp))
                     }
                     // Top Bar: Current Path Box + Right-aligned Select button (Plan B)
                     Row(
@@ -259,7 +259,7 @@ private class ComposeDirectoryPicker : DirectoryPickerRenderer {
 }
 
 @Composable
-private fun DirectoryEnvironmentBadge(presentation: DirectoryPickerPresentation) {
+private fun DirectoryEnvironmentBadge(presentation: DirectoryPickerPresentation, modifier: Modifier) {
     val choices = presentation.environmentChoices
     val manageClients = presentation.onManageAcpClients
     val chooseEnvironment = presentation.onChooseEnvironment?.takeIf { choices.isNotEmpty() || manageClients != null }
@@ -267,7 +267,7 @@ private fun DirectoryEnvironmentBadge(presentation: DirectoryPickerPresentation)
         ?: presentation.environmentId.takeIf(String::isNotBlank)
         ?: if (chooseEnvironment != null) choices.firstOrNull { it.selected }?.label ?: "Environment" else return
     var expanded by remember(chooseEnvironment != null) { mutableStateOf(false) }
-    Box {
+    Box(modifier) {
         Surface(
             shape = RoundedCornerShape(4.dp),
             color = MaterialTheme.colorScheme.secondaryContainer,
@@ -286,6 +286,7 @@ private fun DirectoryEnvironmentBadge(presentation: DirectoryPickerPresentation)
                     color = MaterialTheme.colorScheme.onSecondaryContainer,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false),
                 )
                 if (chooseEnvironment != null) {
                     Text("▾", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSecondaryContainer)
@@ -457,7 +458,7 @@ private fun ParentDirectoryVectorIcon(color: Color) {
 }
 
 @Composable
-private fun FolderVectorIcon(color: Color) {
+internal fun FolderVectorIcon(color: Color) {
     Canvas(Modifier.size(14.dp)) {
         val stroke = 1.4.dp.toPx()
         val w = size.width

@@ -11,7 +11,7 @@ import androidx.compose.ui.semantics.SemanticsNode
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
 import de.infix.testBalloon.framework.core.testSuite
-import io.github.stream29.kodex.app.sessioncatalog.contract.SessionCatalogEntry
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.app.sessiontabbar.contract.SessionTabIdentity
 import io.github.stream29.kodex.app.sessiontabbar.contract.SessionTabPresentation
 import io.github.stream29.kodex.app.ui.compose.rememberComposeSessionGroupsRenderer
@@ -25,22 +25,23 @@ import kotlin.test.assertTrue
 
 val offscreenRunningSpinnerTest by testSuite {
     test("catalog draws an animated running spinner and removes it for idle resident or archived rows") { offscreenTest {
-        var entry by mutableStateOf(SessionCatalogEntry(io.github.stream29.kodex.agentstorage.cleanmodels.AgentId(7), "catalog spinner", isActive = true))
+        var entry by mutableStateOf(catalogFixtureRow(AgentId(7), "catalog spinner"))
         val scene = OffscreenScene.create(width = 320, height = 240) {
             rememberComposeSessionGroupsRenderer().Panel(
                 rows = listOf(SessionGroupRow.Entry(null, entry, selected = false)),
-                showArchivedDirectories = false,
-                onToggleArchivedDirectories = {},
+                title = "Sessions",
+                showArchived = false,
+                showScheduled = false,
+                onShowArchived = {},
+                onShowScheduled = {},
                 onNewSession = {},
                 onToggleGroup = {},
                 onNewInGroup = {},
-                onToggleArchived = {},
                 onToggleLimit = {},
                 onOpen = {},
                 onContextMenu = { _, _ -> },
                 onToggleEnvironment = {},
                 onNewInEnvironment = {},
-                onToggleEnvironmentArchived = {},
             )
         }
         try {
@@ -50,9 +51,9 @@ val offscreenRunningSpinnerTest by testSuite {
             scene.settle("catalog must draw a spinner, not only Running text") {
                 scene.runningSpinners().size == 1
             }
-            assertTrue(scene.hasText("Running"))
+            assertTrue(scene.runningSpinners().single().boundsInWindow.right <= scene.text("catalog spinner").boundsInWindow.left)
             scene.assertRunningSpinnerAnimates()
-            entry = entry.copy(running = false, archived = true, isActive = false)
+            entry = entry.copy(running = false, archived = true)
             scene.settle { scene.runningSpinners().isEmpty() && !scene.hasText("Running") }
             scene.assertIdleFrameIsStable()
         } finally { scene.close() }

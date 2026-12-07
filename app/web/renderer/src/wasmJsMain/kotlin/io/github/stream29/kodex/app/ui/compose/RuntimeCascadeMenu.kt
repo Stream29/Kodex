@@ -161,9 +161,15 @@ internal fun RuntimeCascadeMenu(
                 row, panel.scroll.value, panel.viewportHeight,
             ))
         }
-        withFrameNanos { }
-        panel.requesters[target.key]?.let { requester ->
-            try { requester.requestFocus() } catch (_: IllegalStateException) { }
+        // The browser popup may still be mounting its focus tree after its first layout.
+        repeat(4) {
+            withFrameNanos { }
+            val admitted = try { panel.requesters[target.key]?.requestFocus() == true }
+                catch (_: IllegalStateException) { false }
+            if (admitted) {
+                requested = null
+                return@LaunchedEffect
+            }
         }
         requested = null
     }

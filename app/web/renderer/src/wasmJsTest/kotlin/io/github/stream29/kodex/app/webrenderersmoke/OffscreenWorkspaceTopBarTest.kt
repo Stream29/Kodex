@@ -216,7 +216,7 @@ val offscreenWorkspaceTopBarTest by testSuite {
                 scene.clickDescription("Dismiss settings")
                 scene.settle { app.popup.value == ApplicationPopupState.Closed && sessionSettings().isFocused }
 
-                scene.click("ACP · Example")
+                scene.click("ACP: Example")
                 scene.settle { scene.hasText("ACP row 47") && scene.hasText("unsent ACP draft") }
                 scene.wheelAt(scene.text("ACP row 47").boundsInWindow.center, -50_000f)
                 scene.settle { !scene.hasText("ACP row 47") }
@@ -224,7 +224,7 @@ val offscreenWorkspaceTopBarTest by testSuite {
                 val anchorY = scene.text(anchor).boundsInWindow.top
                 scene.click("Built-in")
                 scene.settle { scene.hasText("retained builtin draft") && !scene.hasText("unsent ACP draft") }
-                scene.click("ACP · Example")
+                scene.click("ACP: Example")
                 scene.settle { scene.hasText("unsent ACP draft") && scene.hasText(anchor) }
                 assertEquals(anchorY, scene.text(anchor).boundsInWindow.top, 1f)
 
@@ -244,10 +244,10 @@ val offscreenWorkspaceTopBarTest by testSuite {
                 scene.click("Close Agent tab")
                 scene.settle { !scene.hasText("Spare Agent") }
                 assertSame(spare, app.closed.single())
-                scene.contextText("ACP · Example")
+                scene.contextText("ACP: Example")
                 scene.settle { scene.hasText("Close ACP tab") }
                 scene.click("Close ACP tab")
-                scene.settle { !scene.hasText("ACP · Example") }
+                scene.settle { !scene.hasText("ACP: Example") }
                 assertSame(acp, app.closed.last())
                 assertSame(builtIn, app.navigation.value.selectedTab)
             } finally {

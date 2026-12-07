@@ -57,7 +57,7 @@ internal fun AcpHistoryRow(
                 if (widget.rawAssistantRows[item.commitIndex] == true) widget.rawAssistantRows.remove(item.commitIndex)
                 else widget.rawAssistantRows[item.commitIndex] = true
             }
-            item.turnDuration?.let { AcpTurnMarker("Worked for ${it.formatWebDuration()}") }
+            item.turnDuration?.let { AcpTurnMarker(listOf("Worked for ${it.formatWebDuration()}")) }
         }
         is AcpHistoryItem.Plan -> Column {
             history.Heading("Plan", HistoryTextStyle.Bold)
@@ -78,7 +78,7 @@ internal fun AcpHistoryRow(
                 else -> stop.replace('_', ' ').replaceFirstChar { it.uppercase() }
             }
             val duration = item.turnDuration?.let { "Worked for ${it.formatWebDuration()}" }
-            AcpTurnMarker(listOfNotNull(duration, reason).ifEmpty { listOf("Turn ended") }.joinToString(" · "))
+            AcpTurnMarker(listOfNotNull(duration, reason).ifEmpty { listOf("Turn ended") })
         }
         is AcpReasoningItem -> {
             if (item.text.isBlank()) history.Heading("Think", HistoryTextStyle.Dim)
@@ -122,10 +122,12 @@ internal fun AcpHistoryRow(
 }
 
 @Composable
-private fun AcpTurnMarker(label: String) {
+private fun AcpTurnMarker(labels: List<String>) {
     Column(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 8.dp),
         verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        Text(label, style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        for (label in labels) {
+            Text(label, style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
     }
 }

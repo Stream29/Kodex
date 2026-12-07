@@ -43,7 +43,6 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.PopupProperties
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupKey
-import io.github.stream29.kodex.app.sessiondelete.contract.SessionDeleteViewModel
 import io.github.stream29.kodex.cli.sessioncatalog.SessionCatalogMenuOrigin
 import io.github.stream29.kodex.cli.sessioncatalog.SessionGroupRow
 import io.github.stream29.kodex.cli.sessioncatalog.SessionGroupsRenderer
@@ -52,16 +51,14 @@ import kotlinx.coroutines.delay
 
 internal val SidebarLevel2Indent: Dp = 10.dp
 internal val SidebarLevel3Indent: Dp = 22.dp
+internal val SidebarLevel4Indent: Dp = 54.dp
 
 internal fun Modifier.sidebarTreeGuides(depth: Int, color: Color): Modifier = drawBehind {
     val stroke = 1.dp.toPx()
-    if (depth >= 1) {
-        val x1 = 6.dp.toPx()
-        drawLine(color.copy(alpha = 0.30f), Offset(x1, 0f), Offset(x1, size.height), strokeWidth = stroke)
-    }
-    if (depth >= 2) {
-        val x2 = 16.dp.toPx()
-        drawLine(color.copy(alpha = 0.22f), Offset(x2, 0f), Offset(x2, size.height), strokeWidth = stroke)
+    for (level in 1..depth) {
+        val x = when (level) { 1 -> 6.dp; 2 -> 16.dp; else -> 34.dp }.toPx()
+        drawLine(color.copy(alpha = if (level == 1) 0.30f else 0.22f),
+            Offset(x, 0f), Offset(x, size.height), strokeWidth = stroke)
     }
 }
 
@@ -98,26 +95,19 @@ private class ComposeSessionGroupsRenderer(
         val fallback = remember { FocusRequester() }
         val colors = MaterialTheme.colorScheme
         Column(Modifier.fillMaxSize().background(colors.surfaceContainerLow)) {
-            Row(
-                Modifier.fillMaxWidth().padding(horizontal = 4.dp).padding(end = endControlInset.value),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    title, Modifier.weight(1f).padding(start = 4.dp).semantics { heading() },
-                    color = colors.onSurface, style = MaterialTheme.typography.titleSmall,
-                    maxLines = 1, overflow = TextOverflow.Ellipsis,
-                )
-                if (onNewSession != null) ToolWindowIconButton("New session", ToolWindowIcon.New, onNewSession, Modifier.focusRequester(fallback))
-                SessionArchiveOptions(
-                    "$title archive options", "Show archived", showArchived,
-                    fallback, restoration, onOpen = { groupHover.value = null }, onToggle = { onShowArchived(!showArchived) },
-                )
-                SessionArchiveOptions(
-                    "$title schedule options", "Show scheduled", showScheduled,
-                    fallback, restoration, onOpen = { groupHover.value = null }, onToggle = { onShowScheduled(!showScheduled) },
+            SidebarCatalogHeader(title, endControlInset.value) {
+                if (onNewSession != null) {
+                    ToolWindowIconButton("New session", ToolWindowIcon.New, onNewSession, Modifier.focusRequester(fallback))
+                }
+                SidebarFilterOptions(
+                    "$title options", if (onNewSession == null) fallback else remember { FocusRequester() },
+                    restoration, onOpen = { groupHover.value = null },
+                    filters = listOf(
+                        SidebarFilter("Show archived", showArchived, onShowArchived),
+                        SidebarFilter("Show scheduled", showScheduled, onShowScheduled),
+                    ),
                 )
             }
-            HorizontalDivider(color = colors.outlineVariant)
             LazyColumn(
                 Modifier.weight(1f).fillMaxWidth(),
                 contentPadding = PaddingValues(horizontal = 4.dp, vertical = 4.dp),
@@ -125,9 +115,9 @@ private class ComposeSessionGroupsRenderer(
             ) {
                 items(rows, key = { it.lazyKey() }, contentType = { it::class }) { row ->
                     when (row) {
-                        SessionGroupRow.Loading -> CatalogListNotice("Loading sessions…")
-                        SessionGroupRow.Empty -> CatalogListNotice("No persisted sessions")
-                        is SessionGroupRow.TaskHeader -> CatalogListNotice(row.title)
+                        SessionGroupRow.Loading -> CatalogListNotice(if (title == "Tasks") "Loading tasks…" else "Loading sessions…")
+                        SessionGroupRow.Empty -> CatalogListNotice(if (title == "Tasks") "No tasks" else "No persisted sessions")
+                        is SessionGroupRow.TaskHeader -> TaskGroupHeading(row.title)
                         is SessionGroupRow.EnvironmentHeader -> SessionEnvironmentHeader(
                             row, onToggleEnvironment, onNewInEnvironment, endControlInset.value,
                         )
@@ -147,7 +137,7 @@ private class ComposeSessionGroupsRenderer(
                                     .padding(start = SidebarLevel3Indent) else Modifier)
                                 .padding(end = endControlInset.value),
                         ) {
-                            CatalogRow(row.entry, fallback, { onOpen(row) }, selected = row.selected) {
+                            CatalogRow(row.entry, fallback, { onOpen(row) }, row.selected, row.taskStatus, row.environmentLabel) {
                                 groupHover.value = null
                                 onContextMenu(row, it)
                             }
@@ -185,7 +175,7 @@ private class ComposeSessionGroupsRenderer(
 }
 
 @Composable
-private fun CatalogListNotice(text: String) {
+internal fun CatalogListNotice(text: String) {
     Text(
         text, Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
         color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall,
@@ -410,17 +400,32 @@ private fun SessionGroupPathPopup(path: String, bounds: Rect) {
 }
 
 @Composable
-internal fun SessionArchiveOptions(
+internal fun SidebarCatalogHeader(title: String, endInset: Dp, controls: @Composable RowScope.() -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    Row(
+        Modifier.fillMaxWidth().padding(horizontal = 4.dp).padding(end = endInset),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            title, Modifier.weight(1f).padding(start = 4.dp).semantics { heading() },
+            color = colors.onSurface, style = MaterialTheme.typography.titleSmall,
+            maxLines = 1, overflow = TextOverflow.Ellipsis,
+        )
+        controls()
+    }
+    HorizontalDivider(color = colors.outlineVariant)
+}
+
+internal class SidebarFilter(val label: String, val checked: Boolean, val setChecked: (Boolean) -> Unit)
+
+@Composable
+internal fun SidebarFilterOptions(
     description: String,
-    label: String,
-    checked: Boolean,
     fallback: FocusRequester,
     restoration: RowMenuFocusRestoration,
-    onOpen: () -> Unit,
-    size: Dp = 32.dp,
-    onToggle: () -> Unit,
+    filters: List<SidebarFilter>,
+    onOpen: () -> Unit = {},
 ) {
-    val optionsFocus = remember { FocusRequester() }
     var bounds by remember { mutableStateOf<Rect?>(null) }
     var opening by remember { mutableStateOf<Any?>(null) }
     DisposableEffect(Unit) {
@@ -433,11 +438,10 @@ internal fun SessionArchiveOptions(
         description, ToolWindowIcon.Options,
         onClick = {
             onOpen()
-            try { optionsFocus.requestFocus() } catch (_: IllegalStateException) { }
+            try { fallback.requestFocus() } catch (_: IllegalStateException) { }
             opening = Any()
         },
-        modifier = Modifier.focusRequester(optionsFocus).onGloballyPositioned { bounds = it.boundsInWindow() },
-        size = size,
+        modifier = Modifier.focusRequester(fallback).onGloballyPositioned { bounds = it.boundsInWindow() },
     )
     opening?.let { request ->
         fun isPlaced() = bounds?.let { it.width > 0 && it.height > 0 } == true
@@ -447,20 +451,24 @@ internal fun SessionArchiveOptions(
         LaunchedEffect(request, placed) { if (!placed) dismiss() }
         if (placed) {
             CatalogMenuPopup(request, checkNotNull(bounds), point = null, onDismiss = ::dismiss) { first ->
-                CompactTextButton(
-                    onClick = {
-                        if (opening === request && isPlaced()) {
-                            dismiss()
-                            onToggle()
-                        }
-                    },
-                    modifier = Modifier.fillMaxWidth().focusRequester(first).semantics {
-                        role = Role.Checkbox
-                        toggleableState = if (checked) ToggleableState.On else ToggleableState.Off
-                    },
-                ) {
-                    Text(label, Modifier.weight(1f))
-                    if (checked) Icon(ToolWindowIcon.Check.vector, contentDescription = null)
+                filters.forEachIndexed { index, filter ->
+                    CompactTextButton(
+                        onClick = {
+                            if (opening === request && isPlaced()) {
+                                dismiss()
+                                filter.setChecked(!filter.checked)
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                            .then(if (index == 0) Modifier.focusRequester(first) else Modifier)
+                            .semantics {
+                                role = Role.Checkbox
+                                toggleableState = if (filter.checked) ToggleableState.On else ToggleableState.Off
+                            },
+                    ) {
+                        Text(filter.label, Modifier.weight(1f))
+                        if (filter.checked) Icon(ToolWindowIcon.Check.vector, contentDescription = null)
+                    }
                 }
             }
         }

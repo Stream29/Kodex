@@ -6,6 +6,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.unit.dp
 import io.github.stream29.kodex.app.application.contract.ApplicationPopupState
 
 internal val LocalSettingsEntryFocus = staticCompositionLocalOf<SettingsEntryFocus?> { null }
@@ -15,16 +16,20 @@ internal fun SettingsEntry(
     onOpen: () -> Unit,
     modifier: Modifier = Modifier,
     label: String = "Settings",
+    iconOnly: Boolean = false,
 ) {
     val restore = LocalSettingsEntryFocus.current
     val entry = remember { SettingsEntryFocus.Entry() }
     DisposableEffect(entry) { onDispose { entry.placed = false } }
-    CompactTextButton(
-        onClick = { if (restore != null) restore.invokeFrom(entry, onOpen) else onOpen() },
-        modifier = modifier.focusRequester(entry.requester).onGloballyPositioned {
-            entry.placed = it.isAttached && it.size.width > 0 && it.size.height > 0
-        },
-    ) { Text(label, maxLines = 1) }
+    val open = { if (restore != null) restore.invokeFrom(entry, onOpen) else onOpen() }
+    val trigger = modifier.focusRequester(entry.requester).onGloballyPositioned {
+        entry.placed = it.isAttached && it.size.width > 0 && it.size.height > 0
+    }
+    if (iconOnly) {
+        ToolWindowIconButton(label, ToolWindowIcon.Settings, open, trigger, size = 32.dp)
+    } else {
+        CompactTextButton(open, trigger) { Text(label, maxLines = 1) }
+    }
 }
 
 /** A return target belongs to the exact Settings popup opened by the button, not to its pages. */
