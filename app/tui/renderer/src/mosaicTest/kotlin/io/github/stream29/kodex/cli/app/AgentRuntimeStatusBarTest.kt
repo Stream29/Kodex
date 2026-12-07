@@ -1,21 +1,31 @@
 package io.github.stream29.kodex.cli.app
 
+import com.jakewharton.mosaic.layout.height
+import com.jakewharton.mosaic.layout.width
+import com.jakewharton.mosaic.modifier.Modifier
 import de.infix.testBalloon.framework.core.testSuite
 import com.jakewharton.mosaic.terminal.MouseEvent
 import com.jakewharton.mosaic.testing.runMosaicTest
 import io.github.stream29.kodex.app.agent.contract.AgentCoreSyncState
 import io.github.stream29.kodex.app.agent.contract.AgentViewModel
+import io.github.stream29.kodex.app.agent.contract.ResponseTpsSample
 import io.github.stream29.kodex.app.faketest.startFakeRpcFrontendFixture as startRpcFrontendFixture
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingReadMedia
+import io.github.stream29.kodex.app.ui.WithMosaicComponentRenderers
+import io.github.stream29.kodex.cli.components.TuiPopupHost
 import io.github.stream29.kodex.cli.runtimeconfiguration.RuntimeConfigurationDropdowns
+import io.github.stream29.kodex.cli.settings.NewLineKey
 import io.github.stream29.kodex.env.protocol.EnvironmentCapabilities
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.env.protocol.OsPlatform
+import io.github.stream29.kodex.openai.ContentItem
+import io.github.stream29.kodex.openai.ModelInfo
 import io.github.stream29.kodex.rpc.models.AgentStateValue
 import io.github.stream29.kodex.tool.readmedia.ReadMediaToolArguments
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.withTimeout
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
@@ -35,7 +45,7 @@ val agentRuntimeStatusBarTest by testSuite {
                     val snapshot = setContentAndSnapshot {
                         io.github.stream29.kodex.app.ui.WithMosaicComponentRenderers {
                             AgentRuntimeStatusContent(
-                                agent, state, true, settings, 123L,
+                                agent, state, true, settings, AgentStatusMetrics(123L, null, null),
                                 MosaicAgentStatusRenderer(columns, RuntimeConfigurationDropdowns.remember(agent)),
                                 {}, {},
                             )
@@ -45,7 +55,7 @@ val agentRuntimeStatusBarTest by testSuite {
                     assertFalse("[Stop]" in snapshot || "123t" in snapshot, snapshot)
                     assertEquals(
                         agentRuntimeStatusBarRows(
-                            columns, state, true, settings, 123L,
+                            columns, state, true, settings, AgentStatusMetrics(123L, null, null),
                             agent.environmentId.value, agent.environment.value, coreSync = AgentCoreSyncState.Busy,
                         ),
                         snapshot.lines().size,
@@ -80,12 +90,12 @@ val agentRuntimeStatusBarTest by testSuite {
                 Triple(AgentStateValue.Compacting, true, listOf("Stop" to "stop")),
                 Triple(pending, false, listOf("Clear pending" to "clear")),
             ).forEach { (state, running, actions) ->
-                listOf(40, 60, 80, 120).forEach { columns ->
+                listOf(44, 60, 80, 120).forEach { columns ->
                     runMosaicTest {
                         val snapshot = setContentAndSnapshot {
                             io.github.stream29.kodex.app.ui.WithMosaicComponentRenderers {
                             AgentRuntimeStatusContent(
-                                agent, state, running, settings, 123L,
+                                agent, state, running, settings, AgentStatusMetrics(123L, null, null),
                                 MosaicAgentStatusRenderer(columns, RuntimeConfigurationDropdowns.remember(agent)),
                                 {}, {},
                             )
@@ -94,7 +104,7 @@ val agentRuntimeStatusBarTest by testSuite {
                         assertTrue("123t" in snapshot, snapshot)
                         assertEquals(
                             agentRuntimeStatusBarRows(
-                                columns, state, running, settings, 123L,
+                                columns, state, running, settings, AgentStatusMetrics(123L, null, null),
                                 agent.environmentId.value, agent.environment.value,
                             ),
                             snapshot.lines().size,
@@ -116,6 +126,65 @@ val agentRuntimeStatusBarTest by testSuite {
                             assertEquals(command, commands.last())
                         }
                     }
+                }
+            }
+        } finally { fixture.closeAndJoin() }
+    }
+
+    test("real Agent page fits four metric labels without displacing controls or miscounting content rows") {
+        val fixture = startRpcFrontendFixture(this)
+        try {
+            val tab = fixture.create()
+            val real = requireNotNull(tab.rootAgent.value)
+            fixture.services.runtime.submit(tab.rootAgentId, listOf(ContentItem.InputText("Metrics history")))
+            real.composer.update("Metrics draft")
+            val settings = real.settings.value
+            val sample = ResponseTpsSample(40, 2_000_000_000)
+            val agent = object : AgentViewModel by real {
+                override val state = MutableStateFlow<AgentStateValue>(AgentStateValue.AssistantMessage)
+                override val running = MutableStateFlow(false)
+                override val models = MutableStateFlow(listOf(
+                    ModelInfo(settings.model, "Test", contextWindow = 256_000, effectiveContextWindowPercent = 100),
+                ))
+                override val tokenCount = MutableStateFlow<Long?>(64_000)
+                override val latestResponseTpsSample = MutableStateFlow<ResponseTpsSample?>(sample)
+            }
+            val rows = 18
+            val metrics = AgentStatusMetrics(64_000, 256_000, sample)
+            for ((columns, label) in listOf(
+                60 to "64000t/256000t(25%) 20tps",
+                52 to "64k/256k(25%) 20tps",
+                43 to "25% 20tps",
+                36 to "25%",
+                32 to "2",
+            )) {
+                runMosaicTest {
+                    var snapshot = setContentAndSnapshot {
+                        WithMosaicComponentRenderers {
+                            TuiPopupHost(Modifier.width(columns).height(rows)) {
+                                AgentRuntimeScreen(
+                                    agent, columns, rows, NewLineKey.ShiftEnter,
+                                    RuntimeConfigurationDropdowns.remember(agent), { _, _, _, _, _ -> }, {}, {},
+                                )
+                            }
+                        }
+                    }
+                    withTimeout(5_000) {
+                        while ("Metrics history" !in snapshot) snapshot = awaitSnapshot()
+                    }
+                    val measured = agentRuntimeStatusBarRows(
+                        columns, agent.state.value, false, settings, metrics, agent.environmentId.value, agent.environment.value,
+                    )
+                    val lines = snapshot.lines()
+                    val statusIndex = lines.indexOfFirst { "[Settings]" in it }
+                    assertEquals(rows - measured, statusIndex, snapshot)
+                    assertTrue(lines[statusIndex].startsWith("$label "), snapshot)
+                    assertTrue("[Resume]" in lines[statusIndex] && "[Compact]" in lines[statusIndex], snapshot)
+                    val composerIndex = lines.indexOfFirst { "> Metrics draft" in it }
+                    assertEquals(statusIndex - 1, composerIndex, snapshot)
+                    val historyIndex = lines.indexOfFirst { "Metrics history" in it }
+                    assertTrue(historyIndex in 0 until composerIndex, snapshot)
+                    assertTrue(lines.all { it.length <= columns }, snapshot)
                 }
             }
         } finally { fixture.closeAndJoin() }
@@ -144,7 +213,7 @@ val agentRuntimeStatusBarTest by testSuite {
                                     state = AgentStateValue.AssistantMessage,
                                     running = false,
                                     settings = settings,
-                                    tokenCount = 256L,
+                                    metrics = AgentStatusMetrics(256L, null, null),
                                     renderer = MosaicAgentStatusRenderer(columns, RuntimeConfigurationDropdowns.remember(agent)),
                                     onBrowseWorkingDirectory = {},
                                     onOpenSettings = {},
@@ -159,7 +228,7 @@ val agentRuntimeStatusBarTest by testSuite {
                                 state = AgentStateValue.AssistantMessage,
                                 running = false,
                                 settings = settings,
-                                tokenCount = 256L,
+                                metrics = AgentStatusMetrics(256L, null, null),
                                 environmentId = "macbook",
                                 environment = descriptor,
                             ),

@@ -16,7 +16,7 @@ public data class AgentPageMeasureInputs(
     public val state: AgentStateValue,
     public val running: Boolean,
     public val settings: KodexAgentSettings,
-    public val tokenCount: Long?,
+    public val statusMetrics: AgentStatusMetrics?,
     /** Number of pending panels mounted by this shared frame, used only for height allocation. */
     public val pendingToolPanelCount: Int = 0,
     public val environmentId: String = "",

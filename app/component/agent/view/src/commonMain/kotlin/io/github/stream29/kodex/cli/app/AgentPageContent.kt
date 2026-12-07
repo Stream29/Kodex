@@ -23,6 +23,11 @@ public actual fun AgentPageContent(
         val settings = viewModel.settings.collectAsState().value
         val workspaceSnapshot = viewModel.workspace.collectAsState().value
         val tokenCount = viewModel.tokenCount.collectAsState().value
+        val models = viewModel.models.collectAsState().value
+        val latestResponseTpsSample = viewModel.latestResponseTpsSample.collectAsState().value
+        val metrics = remember(tokenCount, settings.model, models, latestResponseTpsSample) {
+            agentPageStatusMetrics(tokenCount, settings.model, models, latestResponseTpsSample)
+        }
         val composer = viewModel.composer.state.collectAsState().value
         val duration = viewModel.history.activeTurnDuration.collectAsState().value
         val followsLatest = viewModel.history.followsLatest.collectAsState().value
@@ -40,7 +45,7 @@ public actual fun AgentPageContent(
             state = state,
             running = running,
             settings = effectiveSettings,
-            tokenCount = tokenCount,
+            statusMetrics = metrics,
             pendingToolPanelCount = if (coreReady && pendingRequest != null) 1 else 0,
             environmentId = environmentId,
             environment = environment,
@@ -53,10 +58,11 @@ public actual fun AgentPageContent(
             AgentHistorySeparatorContent(duration.takeIf { coreReady }, !followsLatest, viewModel.history::requestScrollToLatest, renderer.separator)
             slots.Composer(viewModel.composer, newLineKey, autoFocus = !coreReady || pendingRequest == null)
             AgentRuntimeStatusContent(
-                viewModel, state, running, effectiveSettings, tokenCount, renderer.status,
+                viewModel, state, running, effectiveSettings, metrics, renderer.status,
                 onBrowseWorkingDirectory, onOpenSettings,
                 environmentId = environmentId,
                 environment = environment,
+                coreSync = coreSync,
             )
         }
     }

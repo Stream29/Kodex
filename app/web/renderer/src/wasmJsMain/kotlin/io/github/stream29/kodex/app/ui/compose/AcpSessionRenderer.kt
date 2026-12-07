@@ -21,6 +21,7 @@ import io.github.stream29.kodex.app.acp.*
 import io.github.stream29.kodex.app.ui.UiEditor
 import io.github.stream29.kodex.app.ui.UiText
 import io.github.stream29.kodex.app.ui.UiTextRole
+import io.github.stream29.kodex.cli.app.AgentStatusMetrics
 import io.github.stream29.kodex.cli.runtimeconfiguration.RuntimeMenuEntry
 import io.github.stream29.kodex.cli.settings.NewLineKey
 
@@ -146,7 +147,7 @@ private fun AcpStatusBar(
                     state.streamStatus == AcpStreamStatus.Connecting || session.state == AcpSessionStateValue.Attaching -> "Connecting…"
                     else -> "Online"
                 })
-                status.Text(session?.usage?.let { "${it.used}/${it.size} tokens" } ?: "— tokens")
+                session?.usage?.let { status.Metrics(AgentStatusMetrics(it.used, it.size, null)) }
                 if (running != null || composer.handoffPending) {
                     status.Action("Stop", session?.online == true && !state.stopping &&
                         (composer.handoffPending || running?.phase != AcpRunningPhase.Cancelling), model::stopSession)

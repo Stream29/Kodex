@@ -21,22 +21,23 @@ public actual fun AgentRuntimeStatusContent(
     state: AgentStateValue,
     running: Boolean,
     settings: KodexAgentSettings,
-    tokenCount: Long?,
+    metrics: AgentStatusMetrics?,
     renderer: AgentStatusRenderer,
     onBrowseWorkingDirectory: () -> Unit,
     onOpenSettings: () -> Unit,
     environmentId: String,
     environment: EnvironmentDescriptor?,
+    coreSync: AgentCoreSyncState?,
 ) {
     val resolvedEnvironmentId = environmentId.trim()
     val descriptor = environment?.takeIf { it.environmentId.value == resolvedEnvironmentId }
-    val sync = viewModel.coreSync.collectAsState().value
+    val sync = coreSync ?: viewModel.coreSync.collectAsState().value
     renderer.Frame(
         regular = {
             val reconnecting = agentCoreSyncStatusLabel(sync)
             if (reconnecting != null) renderer.Text(reconnecting)
             else {
-                tokenCount?.let { renderer.Text("${it}t") }
+                metrics?.let { renderer.Metrics(it) }
                 val control = state.runtimeControl(running)
                 renderer.Action(control.label(), true) {
                     when (control) {

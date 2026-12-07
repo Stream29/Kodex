@@ -1,6 +1,7 @@
 package io.github.stream29.kodex.cli.app
 
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.collectAsState
 import com.jakewharton.mosaic.focus.FocusRequester
 import com.jakewharton.mosaic.layout.height
@@ -84,7 +85,9 @@ private class MosaicAgentPageRenderer(
         val slots = MosaicAgentPageScope(
             columns, layout, onOpenHistoryEntryContextMenu, composerFocusRequester, historyViewState,
         )
-        Column(Modifier.width(columns).height(rows)) { content(slots) }
+        CompositionLocalProvider(LocalStatusMetricsActionWidths provides agentStatusActionWidths(inputs.state, inputs.running)) {
+            Column(Modifier.width(columns).height(rows)) { content(slots) }
+        }
     }
 }
 
@@ -150,7 +153,7 @@ private fun measureAgentPage(
         state = inputs.state,
         running = inputs.running,
         settings = inputs.settings,
-        tokenCount = inputs.tokenCount,
+        metrics = inputs.statusMetrics,
         environmentId = inputs.environmentId,
         environment = inputs.environment,
         workspaceSyncState = workspaceSyncState,

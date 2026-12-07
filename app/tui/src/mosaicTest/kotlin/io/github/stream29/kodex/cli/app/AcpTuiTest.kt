@@ -393,6 +393,32 @@ val acpTuiTest by testSuite(compartment = { TestCompartment.RealTime }) {
         }
     }
 
+    test("ACP footer fits narrow usage without hiding controls and omits missing usage") {
+        val summary = acpSummary(AcpSessionStateValue.Running("turn", AcpRunningPhase.Started))
+        val model = RecordingAcpTab(summary)
+        runSettingsRootTest {
+            val columns = 36
+            state.size.value = Terminal.Size(columns, 18)
+            val history = LazyListState()
+            model.state.value = AcpSessionTabState(summary.copy(usage = AcpContextUsage(64_000, 256_000)))
+            val withPercent = setContentAndSnapshot {
+                WithMosaicComponentRenderers { MosaicAcpSession(model, history, columns, 18, NewLineKey.ShiftEnter) {} }
+            }
+            assertTrue("[Submit] [Stop] 25%" in withPercent && "[Settings]" in withPercent, withPercent)
+            assertFalse("64k/256k" in withPercent, withPercent)
+
+            model.state.value = AcpSessionTabState(summary.copy(usage = AcpContextUsage(64_000, 0)))
+            val unknown = awaitRootText("64000t")
+            assertTrue("[Stop] 64000t" in unknown, unknown)
+            assertFalse("25%" in unknown, unknown)
+
+            model.state.value = AcpSessionTabState(summary.copy(usage = null))
+            val absent = awaitSnapshot()
+            assertFalse("64000t" in absent || "— tokens" in absent, absent)
+            assertTrue("[Stop]" in absent && "[Settings]" in absent, absent)
+        }
+    }
+
     test("offline structured Ask focuses Other, masks secrets, and submits independently of the composer") {
         val model = RecordingAcpTab(acpSummary(AcpSessionStateValue.Detached(), online = false))
         model.composer.update("Unsent composer draft")
@@ -417,7 +443,7 @@ val acpTuiTest by testSuite(compartment = { TestCompartment.RealTime }) {
             val snapshot = setContentAndSnapshot {
                 WithMosaicComponentRenderers { MosaicAcpSession(model, history, 100, 42, NewLineKey.ShiftEnter) {} }
             }
-            for (text in listOf("User", "Assistant", "Choose colors", "12/100 tokens", "Unsent composer draft",
+            for (text in listOf("User", "Assistant", "Choose colors", "12t/100t(12%)", "Unsent composer draft",
                 "Queued (1)", "Previously queued prompt", "[Submit answer]", "[Submit]",
                 "Environment offline · you can still answer", "The session resumes when the environment reconnects.")) {
                 assertTrue(text in snapshot, snapshot)

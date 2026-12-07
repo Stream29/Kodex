@@ -29,6 +29,7 @@ import io.github.stream29.kodex.app.agent.contract.AgentWorkspaceSyncState
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationViewModel
 import io.github.stream29.kodex.cli.app.AgentEnvironmentStatus
 import io.github.stream29.kodex.cli.app.AgentHistorySeparatorRenderer
+import io.github.stream29.kodex.cli.app.AgentStatusMetrics
 import io.github.stream29.kodex.cli.app.AgentStatusRenderer
 import io.github.stream29.kodex.cli.runtimeconfiguration.RuntimeConfigurationMenu
 import io.github.stream29.kodex.cli.runtimeconfiguration.RuntimeConfigurationMenuContent
@@ -129,21 +130,18 @@ private class ComposeAgentStatusRenderer(
     @Composable
     override fun Text(value: String) {
         val colors = MaterialTheme.colorScheme
-        val tokenTip = value.removeSuffix("t").toLongOrNull()?.let { "Context window: $it tokens" }
-        val badge: @Composable () -> Unit = {
-            Box(Modifier.defaultMinSize(minHeight = 32.dp), contentAlignment = Alignment.CenterStart) {
-                MaterialText(
-                    value,
-                    style = MaterialTheme.typography.labelLarge.copy(fontFeatureSettings = "tnum"),
-                    color = colors.onSurfaceVariant,
-                )
-            }
+        Box(Modifier.defaultMinSize(minHeight = 32.dp), contentAlignment = Alignment.CenterStart) {
+            MaterialText(
+                value,
+                style = MaterialTheme.typography.labelLarge.copy(fontFeatureSettings = "tnum"),
+                color = colors.onSurfaceVariant,
+            )
         }
-        if (tokenTip != null) {
-            ToolWindowTooltip(tokenTip) { badge() }
-        } else {
-            badge()
-        }
+    }
+
+    @Composable
+    override fun Metrics(metrics: AgentStatusMetrics) {
+        ToolWindowTooltip(metrics.tooltipText()) { Text(metrics.fullLabel()) }
     }
 
     @Composable

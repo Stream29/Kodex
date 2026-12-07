@@ -64,6 +64,34 @@ import kotlin.time.Duration.Companion.seconds
 import kotlin.time.Instant
 
 val offscreenAcpTest by testSuite {
+    test("ACP usage shares the context label and hover help without implying a speed sample") { offscreenTest {
+        val acp = AcpTabProbe()
+        val idle = checkNotNull(acp.state.value.session)
+        val scene = OffscreenScene.create(width = 760, height = 420) {
+            WithUiRenderer(AcpEditorProbe) { ComposeAcpSession(acp, remember { ComposeAcpSessionState() }, NewLineKey.Enter) {} }
+        }
+        try {
+            fun usage(used: AcpContextUsage?) { acp.state.value = acp.state.value.copy(session = idle.copy(usage = used)) }
+            usage(AcpContextUsage(12, 100))
+            val known = "12t/100t(12%)"
+            val knownTip = "Current context: 12 of 100 tokens (12% of the effective context window)."
+            scene.settle { scene.hasText(known) }
+            scene.scene.sendPointerEvent(PointerEventType.Move, scene.text(known).boundsInWindow.center)
+            scene.settle("ACP known capacity hover") { scene.hasText(knownTip) }
+            scene.scene.sendPointerEvent(PointerEventType.Move, Offset(0f, 0f))
+            scene.settle { !scene.hasText(knownTip) }
+
+            usage(AcpContextUsage(12, 0))
+            scene.settle { scene.hasText("12t") }
+            scene.scene.sendPointerEvent(PointerEventType.Move, scene.text("12t").boundsInWindow.center)
+            scene.settle("ACP unknown capacity hover") {
+                scene.hasText("Current context: 12 tokens (context window size unknown).")
+            }
+            usage(null)
+            scene.settle { !scene.hasText("12t") }
+            assertFalse(scene.hasText("— tokens"))
+        } finally { scene.close() }
+    } }
     test("ACP shows running feedback before tokens and renders the live tail below history") { offscreenTest {
         val acp = AcpTabProbe()
         val idle = checkNotNull(acp.state.value.session)

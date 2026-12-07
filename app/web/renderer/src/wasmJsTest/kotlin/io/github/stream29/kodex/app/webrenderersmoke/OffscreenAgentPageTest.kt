@@ -34,6 +34,32 @@ import kotlin.test.*
 import kotlin.time.Instant
 
 val offscreenAgentPageTest by testSuite {
+    test("model selection and compaction update usage without replacing the latest response speed") { runtimeScene { _, runtime, owner ->
+        val agent = pageAgent("usage", runtime, owner)
+        val first = ModelInfo(agent.settings.value.model, "First", contextWindow = 320_000, effectiveContextWindowPercent = 80)
+        val second = first.copy(slug = OpenAiModelId("second"), contextWindow = 160_000)
+        agent.models.value = listOf(first, second)
+        agent.tokenCount.value = 64_000
+        agent.latestResponseTpsSample.value = ResponseTpsSample(40, 2_000_000_000)
+        val scene = OffscreenScene.create { ProbedAgentPage(agent, AgentPageProbe()) }
+        try {
+            scene.settle { scene.hasText("64000t/256000t(25%) 20tps") }
+            agent.settings.value = agent.settings.value.copy(model = second.slug)
+            scene.settle { scene.hasText("64000t/128000t(50%) 20tps") }
+            agent.running.value = true
+            agent.state.value = AgentStateValue.Compacting
+            agent.tokenCount.value = 32_000
+            scene.settle { scene.hasText("32000t/128000t(25%) 20tps") && scene.hasText("Stop") }
+            agent.latestResponseTpsSample.value = ResponseTpsSample(0, 1_000_000_000)
+            scene.settle { scene.hasText("32000t/128000t(25%) 0tps") }
+            agent.latestResponseTpsSample.value = null
+            scene.settle { scene.hasText("32000t/128000t(25%)") }
+            agent.tokenCount.value = null
+            scene.settle { !scene.hasText("32000t/128000t(25%)") }
+        } finally {
+            try { scene.close() } finally { agent.closeFixture() }
+        }
+    } }
     test("reconnecting Agent keeps history and composer mounted and hides stale controls") { runtimeScene { _, runtime, owner ->
         val agent = pageAgent("recovery", runtime, owner)
         val probe = AgentPageProbe()
@@ -297,6 +323,8 @@ internal class PageTestAgent(
     override val pendingSteer = MutableStateFlow<List<AgentCommit.Steerable>>(emptyList())
     override val historyAction = MutableStateFlow<AgentHistoryActionState>(AgentHistoryActionState.None)
     override val tokenCount = MutableStateFlow<Long?>(null)
+    override val latestResponseTpsSample = MutableStateFlow<ResponseTpsSample?>(null)
+    override val models = MutableStateFlow<List<ModelInfo>>(emptyList())
     override val settings = MutableStateFlow(KodexAgentSettings(OpenAiModelId("test-model"), cwd = "/opaque/$name"))
     val inputPorts = InputPorts().also { it.pending.value = null }
     var inputCloses = 0

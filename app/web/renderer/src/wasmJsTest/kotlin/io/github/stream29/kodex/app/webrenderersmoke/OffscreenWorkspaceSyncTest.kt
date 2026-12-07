@@ -32,6 +32,7 @@ import io.github.stream29.kodex.app.ui.compose.ComposeApplicationScreen
 import io.github.stream29.kodex.app.ui.compose.formatWorkspaceUnsyncedSummary
 import io.github.stream29.kodex.app.ui.compose.rememberComposeAgentStatusRenderer
 import io.github.stream29.kodex.cli.app.AgentRuntimeStatusContent
+import io.github.stream29.kodex.cli.app.AgentStatusMetrics
 import io.github.stream29.kodex.cli.settings.NewLineKey
 import io.github.stream29.kodex.cli.settings.SidebarSettings
 import io.github.stream29.kodex.cli.settings.SubmitKey
@@ -227,7 +228,7 @@ val offscreenWorkspaceSyncTest by testSuite {
                                 state = AgentStateValue.AssistantMessage,
                                 running = false,
                                 settings = KodexAgentSettings(model = child.state.value.configuration.model, cwd = "/repo/kodex"),
-                                tokenCount = 12L,
+                                metrics = AgentStatusMetrics(12L, null, null),
                                 renderer = rememberComposeAgentStatusRenderer(
                                     workspaceSyncState = syncState,
                                     onRetryWorkspaceSync = { retryCalls++ },

@@ -8,6 +8,7 @@ import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
@@ -16,6 +17,7 @@ import androidx.compose.ui.unit.dp
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingReadMedia
+import io.github.stream29.kodex.app.agent.contract.ResponseTpsSample
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationViewModel
 import io.github.stream29.kodex.app.ui.compose.*
 import io.github.stream29.kodex.cli.app.*
@@ -40,7 +42,7 @@ val offscreenAgentStatusTest by testSuite {
                 AgentRuntimeStatusContent(
                     agent, AgentStateValue.AssistantMessage, false,
                     KodexAgentSettings(model = child.state.value.configuration.model, cwd = "/cwd"),
-                    123, rememberComposeAgentStatusRenderer(), {}, {},
+                    AgentStatusMetrics(123, null, null), rememberComposeAgentStatusRenderer(), {}, {},
                 )
             }
         }
@@ -70,7 +72,8 @@ val offscreenAgentStatusTest by testSuite {
         var settings = 0
         val scene = OffscreenScene.create {
             AgentRuntimeStatusContent(
-                agent, phase, running, KodexAgentSettings(model = ports.configuration.value.model, cwd = "/opaque/backend/cwd"), tokens,
+                agent, phase, running, KodexAgentSettings(model = ports.configuration.value.model, cwd = "/opaque/backend/cwd"),
+                tokens?.let { AgentStatusMetrics(it, null, null) },
                 rememberComposeAgentStatusRenderer(), { browse++ }, { settings++ },
             )
         }
@@ -141,6 +144,25 @@ val offscreenAgentStatusTest by testSuite {
             assertEquals(listOf("resume"), second.commands)
         } finally { scene.close() }
         assertEquals(0, first.closeCount + second.closeCount)
+    } }
+    test("metrics badge explains client-observed speed on hover, including true zero") { offscreenTest {
+        val scene = OffscreenScene.create(width = 550, height = 180) {
+            Box(Modifier.width(400.dp)) {
+                rememberComposeAgentStatusRenderer().Metrics(
+                    AgentStatusMetrics(64_000, 256_000, ResponseTpsSample(0, 1_000_000_000)),
+                )
+            }
+        }
+        try {
+            val label = "64000t/256000t(25%) 0tps"
+            scene.settle { scene.hasText(label) }
+            val tip = "Current context: 64000 of 256000 tokens (25% of the effective context window).\n" +
+                "Estimated output speed of the latest completed response: 0 tps " +
+                "(based on client-observed response time, not live generation speed)."
+            assertFalse(scene.hasText(tip))
+            scene.scene.sendPointerEvent(PointerEventType.Move, scene.text(label).boundsInWindow.center)
+            scene.settle("usage and TPS hover explanation") { scene.hasText(tip) }
+        } finally { scene.close() }
     } }
     test("live separator toggles controlled latest action and rounds shared duration") { offscreenTest {
         var duration by mutableStateOf<kotlin.time.Duration?>(null)
@@ -222,7 +244,7 @@ val offscreenAgentStatusTest by testSuite {
                         state = AgentStateValue.AssistantMessage,
                         running = false,
                         settings = KodexAgentSettings(model = child.state.value.configuration.model, cwd = "/workspace/app"),
-                        tokenCount = 42L,
+                        metrics = AgentStatusMetrics(42L, null, null),
                         renderer = rememberComposeAgentStatusRenderer(),
                         onBrowseWorkingDirectory = {},
                         onOpenSettings = {},

@@ -1,6 +1,7 @@
 package io.github.stream29.kodex.cli.app
 
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.compositionLocalOf
 import com.jakewharton.mosaic.layout.background
 import com.jakewharton.mosaic.modifier.Modifier
 import com.jakewharton.mosaic.ui.Text as MosaicText
@@ -34,6 +35,8 @@ import io.github.stream29.kodex.env.protocol.formatWorkspaceDirectory
 import io.github.stream29.kodex.utils.terminaltext.takeLastFittingTerminalWidth
 import io.github.stream29.kodex.utils.terminaltext.terminalCellWidth
 
+internal val LocalStatusMetricsActionWidths = compositionLocalOf<List<Int>> { emptyList() }
+
 internal class MosaicAgentStatusRenderer(
     private val columns: Int,
     private val dropdowns: RuntimeConfigurationDropdowns,
@@ -47,6 +50,14 @@ internal class MosaicAgentStatusRenderer(
 
     @Composable
     override fun Text(value: String) { MosaicText(value.ellipsizeToTerminalWidth(statusBarWidth(columns))) }
+
+    @Composable
+    override fun Metrics(metrics: AgentStatusMetrics) {
+        val label = terminalStatusMetricsLabel(
+            metrics, statusBarWidth(columns), LocalStatusMetricsActionWidths.current, buttonWidth(SettingsLabel),
+        )
+        if (label.isNotEmpty()) MosaicText(label)
+    }
 
     @Composable
     override fun Action(label: String, enabled: Boolean, onClick: () -> Unit) {
@@ -174,18 +185,45 @@ internal fun agentEnvironmentBadgeText(
     return "env: $name$statusSuffix"
 }
 
+internal fun agentStatusActionWidths(state: AgentStateValue, running: Boolean): List<Int> = buildList {
+    add(buttonWidth(state.runtimeControl(running).label()))
+    if (compactVisible(running)) add(buttonWidth("Compact"))
+}
+
+/** Preserve space for the actions and Settings before selecting the longest fitting metrics label. */
+internal fun terminalStatusMetricsLabel(
+    metrics: AgentStatusMetrics,
+    width: Int,
+    actionWidths: List<Int>,
+    settingsWidth: Int,
+): String {
+    // One cell separates the metric from each neighboring control. Below this budget,
+    // retain a one-cell fallback and let the Agent footer wrap / the ACP footer scroll.
+    val budget = (width - settingsWidth - 1 - actionWidths.sumOf { it + 1 }).coerceAtLeast(1)
+    var shortest = ""
+    for (format in AgentStatusMetricsFormat.entries) {
+        val label = metrics.label(format)
+        if (label.isEmpty()) continue
+        if (label.terminalCellWidth() <= budget) return label
+        shortest = label
+    }
+    return shortest.ellipsizeToTerminalWidth(budget)
+}
+
 internal fun agentRuntimeStatusBarRows(
     columns: Int,
     state: AgentStateValue,
     running: Boolean,
     settings: KodexAgentSettings,
-    tokenCount: Long?,
+    metrics: AgentStatusMetrics?,
     environmentId: String = "",
     environment: EnvironmentDescriptor? = null,
     workspaceSyncState: AgentWorkspaceSyncState = AgentWorkspaceSyncState.Synced,
     coreSync: AgentCoreSyncState = AgentCoreSyncState.Ready,
 ): Int {
     val resolvedEnvironmentId = environmentId.trim()
+    val width = statusBarWidth(columns)
+    val settingsWidth = buttonWidth(SettingsLabel)
     val descriptor = environment?.takeIf { it.environmentId.value == resolvedEnvironmentId }
     val configuration = RuntimeConfiguration(
         model = settings.model,
@@ -195,11 +233,14 @@ internal fun agentRuntimeStatusBarRows(
     )
     val widths = buildList {
         val reconnecting = agentCoreSyncStatusLabel(coreSync)
-        if (reconnecting != null) add(reconnecting.ellipsizeToTerminalWidth(statusBarWidth(columns)).terminalCellWidth())
+        if (reconnecting != null) add(reconnecting.ellipsizeToTerminalWidth(width).terminalCellWidth())
         else {
-            tokenCount?.let { add("${it}t".terminalCellWidth()) }
-            add(buttonWidth(state.runtimeControl(running).label()))
-            if (compactVisible(running)) add(buttonWidth("Compact"))
+            val actionWidths = agentStatusActionWidths(state, running)
+            metrics?.let {
+                val label = terminalStatusMetricsLabel(it, width, actionWidths, settingsWidth)
+                if (label.isNotEmpty()) add(label.terminalCellWidth())
+            }
+            addAll(actionWidths)
         }
         addAll(runtimeConfigurationButtonWidths(configuration))
         add(buttonWidth(workspaceButtonLabel(descriptor?.displayName, settings.cwd, columns)))
@@ -211,9 +252,9 @@ internal fun agentRuntimeStatusBarRows(
         }
     }
     return statusBarLayoutPlan(
-        width = statusBarWidth(columns),
+        width = width,
         itemWidths = widths,
-        settingsWidth = buttonWidth(SettingsLabel),
+        settingsWidth = settingsWidth,
     ).rowCount
 }
 

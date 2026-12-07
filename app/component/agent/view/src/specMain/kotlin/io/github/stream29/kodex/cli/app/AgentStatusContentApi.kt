@@ -26,6 +26,7 @@ public data class AgentEnvironmentStatus(
 public interface AgentStatusRenderer {
     @Composable public fun Frame(regular: @Composable () -> Unit, settings: @Composable () -> Unit)
     @Composable public fun Text(value: String)
+    @Composable public fun Metrics(metrics: AgentStatusMetrics) { Text(metrics.fullLabel()) }
     @Composable public fun Action(label: String, enabled: Boolean, onClick: () -> Unit)
     @Composable public fun Configuration(viewModel: RuntimeConfigurationViewModel)
     @Composable public fun Environment(environment: AgentEnvironmentStatus)
@@ -50,12 +51,13 @@ public expect fun AgentRuntimeStatusContent(
     state: AgentStateValue,
     running: Boolean,
     settings: KodexAgentSettings,
-    tokenCount: Long?,
+    metrics: AgentStatusMetrics?,
     renderer: AgentStatusRenderer,
     onBrowseWorkingDirectory: () -> Unit,
     onOpenSettings: () -> Unit,
     environmentId: String = viewModel.environmentId.value,
     environment: EnvironmentDescriptor? = viewModel.environment.value,
+    coreSync: AgentCoreSyncState? = null,
 ): Unit
 
 public expect fun compactVisible(running: Boolean): Boolean

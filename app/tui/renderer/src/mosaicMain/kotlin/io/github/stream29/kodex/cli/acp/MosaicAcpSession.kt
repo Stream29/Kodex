@@ -16,8 +16,10 @@ import io.github.stream29.kodex.acp.contract.QueuedAcpPrompt
 import io.github.stream29.kodex.app.acp.*
 import io.github.stream29.kodex.app.acp.view.AcpSessionContent
 import io.github.stream29.kodex.app.ui.UiEditor
+import io.github.stream29.kodex.cli.app.AgentStatusMetrics
 import io.github.stream29.kodex.cli.app.MosaicHistorySeparatorRenderer
 import io.github.stream29.kodex.cli.app.liveTurnDurationLabel
+import io.github.stream29.kodex.cli.app.terminalStatusMetricsLabel
 import io.github.stream29.kodex.cli.components.*
 import io.github.stream29.kodex.cli.settings.NewLineKey
 
@@ -106,7 +108,7 @@ public actual fun MosaicAcpSession(
                     )
                 }
                 AcpStatusBar(
-                    state, composer, choices, canConfigure, queued.size,
+                    columns, state, composer, choices, canConfigure, queued.size,
                     onSubmit = submit, onStop = model::stopSession, onOpenSettings = onOpenSettings,
                 )
             }
@@ -132,6 +134,7 @@ private fun AcpQueuePreview(queued: List<QueuedAcpPrompt>, rows: Int) {
 
 @Composable
 private fun AcpStatusBar(
+    columns: Int,
     state: AcpSessionTabState,
     composer: AcpComposerState,
     choices: List<Pair<AcpConfigOption, TuiDropdownState>>,
@@ -144,30 +147,42 @@ private fun AcpStatusBar(
     val session = state.session
     val running = session?.state as? AcpSessionStateValue.Running
     val hasQueued = queuedCount > 0 || (session?.pendingInputCount ?: 0) > 0
+    val showStop = running != null || hasQueued || composer.handoffPending
+    val submitLabel = if (composer.submitStopsCurrentTurn) "Submit to stop and continue" else "Submit"
+    val metricsLabel = session?.usage?.let {
+        terminalStatusMetricsLabel(
+            AgentStatusMetrics(it.used, it.size, null),
+            columns,
+            if (showStop) listOf(buttonWidth(submitLabel), buttonWidth("Stop")) else listOf(buttonWidth(submitLabel)),
+            buttonWidth(SettingsLabel),
+        )
+    }
     Row(
-        Modifier.fillMaxWidth().height(1).horizontalScroll(rememberScrollState()),
+        Modifier.fillMaxWidth().height(1),
         horizontalArrangement = Arrangement.spacedBy(1),
     ) {
-        TuiButton(
-            if (composer.submitStopsCurrentTurn) "Submit to stop and continue" else "Submit",
-            enabled = composer.canSubmit, onClick = onSubmit,
-        )
-        Text(session?.usage?.let { "${it.used}/${it.size} tokens" } ?: "— tokens")
-        if (running != null || hasQueued || composer.handoffPending) {
-            TuiButton(
-                "Stop", enabled = session?.online == true && !state.stopping &&
-                    (running?.phase != AcpRunningPhase.Cancelling || hasQueued || composer.handoffPending),
-                onClick = onStop,
-            )
-        }
-        for ((option, dropdown) in choices) {
-            key(option.id) {
-                val value = option.options.firstOrNull { it.value == option.currentValue }?.name ?: option.currentValue
-                TuiDropdownTrigger(dropdown, "${option.name}: $value".ellipsizeToTerminalWidth(24), enabled = canConfigure)
+        Row(
+            Modifier.weight(1f).horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(1),
+        ) {
+            TuiButton(submitLabel, enabled = composer.canSubmit, onClick = onSubmit)
+            if (showStop) {
+                TuiButton(
+                    "Stop", enabled = session?.online == true && !state.stopping &&
+                        (running?.phase != AcpRunningPhase.Cancelling || hasQueued || composer.handoffPending),
+                    onClick = onStop,
+                )
             }
+            if (!metricsLabel.isNullOrEmpty()) Text(metricsLabel)
+            for ((option, dropdown) in choices) {
+                key(option.id) {
+                    val value = option.options.firstOrNull { it.value == option.currentValue }?.name ?: option.currentValue
+                    TuiDropdownTrigger(dropdown, "${option.name}: $value".ellipsizeToTerminalWidth(24), enabled = canConfigure)
+                }
+            }
+            if (session != null) Text(session.cwd.ellipsizeToTerminalWidth(24), textStyle = TuiTheme.typography.supporting)
         }
-        if (session != null) Text(session.cwd.ellipsizeToTerminalWidth(24), textStyle = TuiTheme.typography.supporting)
-        TuiButton("Settings", onClick = onOpenSettings)
+        TuiButton(SettingsLabel, onClick = onOpenSettings)
     }
 }
 
