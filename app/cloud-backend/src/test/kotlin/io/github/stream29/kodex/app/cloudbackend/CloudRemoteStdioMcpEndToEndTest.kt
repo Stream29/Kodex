@@ -398,7 +398,7 @@ private class StdioControlWire {
 }
 
 /** Stateless Streamable HTTP MCP peer, deliberately sharing the tool name with stdio. */
-private fun startHttpMcp(): HttpServer = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0).apply {
+internal fun startHttpMcp(): HttpServer = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0).apply {
     createContext("/mcp") { exchange ->
         exchange.use {
             if (it.requestMethod != "POST") {
