@@ -10,17 +10,18 @@ import com.jakewharton.mosaic.ui.Column
 import com.jakewharton.mosaic.ui.Text
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.cli.settings.ToolWindowId
+import kotlinx.serialization.json.Json
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
 
 val toolWindowBarTest by testSuite {
-    test("shows Schedules at each width tier and never exceeds terminal width") {
+    test("shows Sessions, Tasks and Schedules in order without exceeding terminal width") {
         val tiers = mapOf(
-            54 to listOf("[Sessions]", "[ACP Sessions]", "[Schedules]", "[History]", "[Terminal]"),
-            53 to listOf("[Sessions]", "[ACP]", "[Sched]", "[History]", "[Terminal]"),
-            40 to listOf("[Sess]", "[ACP]", "[Sch]", "[Idx]", "[Term]"),
-            26 to listOf("[S]", "[A]", "[C]", "[H]", "[T]"),
-            14 to listOf("S", "A", "C", "H", "T"),
+            47 to listOf("[Sessions]", "[Tasks]", "[Schedules]", "[History]", "[Terminal]"),
+            46 to listOf("[Sessions]", "[Tasks]", "[Sched]", "[History]", "[Terminal]"),
+            42 to listOf("[Sess]", "[Task]", "[Sch]", "[Idx]", "[Term]"),
+            27 to listOf("[S]", "[T]", "[C]", "[H]", "[X]"),
+            14 to listOf("S", "T", "C", "H", "X"),
         )
         for ((columns, labels) in tiers) {
             assertEquals(labels, toolWindowBarButtons(columns, null, null).map { it.label })
@@ -38,6 +39,12 @@ val toolWindowBarTest by testSuite {
             listOf(ToolWindowId.Sessions, ToolWindowId.TerminalSessions),
             toolWindowBarButtons(2, ToolWindowId.Sessions, ToolWindowId.TerminalSessions).map { it.id },
         )
+    }
+
+    test("legacy left window preference falls back to Sessions") {
+        val restored = Json.decodeFromString<ToolWindowId>("\"acp_sessions\"")
+        assertEquals(ToolWindowId.Sessions, restored)
+        assertEquals("[Sessions]", toolWindowBarButtons(80, restored, null).first().label)
     }
 
     test("mouse and keyboard target the visible toggles at opposite edges") {

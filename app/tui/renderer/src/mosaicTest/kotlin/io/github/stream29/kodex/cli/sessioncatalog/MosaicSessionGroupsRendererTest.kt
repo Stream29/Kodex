@@ -17,8 +17,9 @@ import com.jakewharton.mosaic.ui.Text
 import com.jakewharton.mosaic.ui.unit.IntOffset
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.app.sessioncatalog.contract.SessionCatalogEntry
+import io.github.stream29.kodex.acp.contract.AcpSessionId
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupKey
+import io.github.stream29.kodex.app.sessioncatalog.contract.SessionRef
 import io.github.stream29.kodex.cli.components.TuiPopupHost
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import kotlinx.coroutines.TimeoutCancellationException
@@ -41,7 +42,7 @@ val mosaicSessionGroupsRendererTest by testSuite {
                     Row {
                         renderer.Panel(
                             listOf(groupHeader().copy(cwd = path), sessionRow(3, "Adjacent session")),
-                            false, {}, {}, {}, { created = it }, {}, {}, {}, { _, _ -> }, {}, {}, {},
+                            "Sessions", false, false, {}, {}, {}, {}, { created = it }, {}, {}, { _, _ -> }, {}, {},
                         )
                         Text(List(8) { row ->
                             if (row == 7 && created != null) "Created session" else "#".repeat(available + 1)
@@ -53,19 +54,19 @@ val mosaicSessionGroupsRendererTest by testSuite {
             fun move(x: Int, y: Int) = sendMouseEvent(MouseEvent(x, y, MouseEvent.Type.Motion))
             move(3, 1)
             val popup = awaitText(firstLine)
-            assertEquals("[+][…]#$firstLine", popup.lines()[1].drop(PanelWidth - 6))
+            assertEquals("[+]#$firstLine", popup.lines()[1].drop(PanelWidth - 3))
             assertEquals(lastLine.padEnd(available), popup.lines()[2].padEnd(80).drop(PanelWidth + 1))
             assertTrue(popup.lines()[2].startsWith("  [Adjacent session]"), popup)
 
-            move(19, 1)
-            awaitText("[+][…]", absent = "/group-hover/")
-            click(19, 1)
+            move(22, 1)
+            awaitText("[+]", absent = "/group-hover/")
+            click(22, 1)
             awaitText("Created session")
             assertEquals(path, created?.cwd)
 
             move(3, 1)
             awaitText(firstLine)
-            click(22, 1)
+            click(22, 0)
             awaitText("Show archived", absent = "/group-hover/")
         }
     }
@@ -82,7 +83,7 @@ val mosaicSessionGroupsRendererTest by testSuite {
                         Spacer(Modifier.width(inset))
                         renderer.Panel(
                             listOf(groupHeader().copy(cwd = path)),
-                            false, {}, {}, {}, {}, {}, {}, {}, { _, _ -> }, {}, {}, {},
+                            "Sessions", false, false, {}, {}, {}, {}, {}, {}, {}, { _, _ -> }, {}, {},
                         )
                     }
                     renderer.Overlays()
@@ -91,23 +92,22 @@ val mosaicSessionGroupsRendererTest by testSuite {
             sendMouseEvent(MouseEvent(14, 1, MouseEvent.Type.Motion))
             val popup = awaitText("/flip-path/")
             assertTrue(popup.lines()[1].startsWith("/flip-path/ "), popup)
-            assertTrue(popup.lines()[1].endsWith("[+][…]"), popup)
+            assertTrue(popup.lines()[1].endsWith("[+]"), popup)
             assertTrue(popup.lines()[0].startsWith("            Sessions"), popup)
 
             hostWidth = PanelWidth + 1
             inset = 0
-            val noRoom = awaitText("[+][…]", absent = "/flip-path/")
+            val noRoom = awaitText("[+]", absent = "/flip-path/")
             assertTrue(noRoom.lines()[1].startsWith(" ▾ No directory"), noRoom)
         }
     }
 
-    test("nullable directory actions stay anchored and pass null to the caller") {
+    test("panel filters are independent and a new session in the null directory keeps its exact key") {
         var archived by mutableStateOf(false)
-        var archivedDirectories by mutableStateOf(false)
+        var scheduled by mutableStateOf(false)
         var panelMounted by mutableStateOf(true)
-        val created = mutableListOf<String?>()
-        val toggled = mutableListOf<String?>()
-        val panelActions = mutableListOf<String>()
+        var created by mutableStateOf(emptyList<String?>())
+        var panelActions by mutableStateOf(emptyList<String>())
         runMosaicTest {
             val first = setContentAndSnapshot {
                 TuiPopupHost(Modifier.width(60).height(8)) {
@@ -115,23 +115,25 @@ val mosaicSessionGroupsRendererTest by testSuite {
                     Row {
                         if (panelMounted) {
                             renderer.Panel(
-                                rows = listOf(groupHeader(showArchived = archived)),
-                                showArchivedDirectories = archivedDirectories,
-                                onToggleArchivedDirectories = { archivedDirectories = !archivedDirectories },
+                                rows = listOf(groupHeader()),
+                                title = "Sessions",
+                                showArchived = archived,
+                                showScheduled = scheduled,
+                                onShowArchived = { archived = it },
+                                onShowScheduled = { scheduled = it },
                                 onNewSession = { panelActions += "new" },
                                 onToggleGroup = {},
                                 onNewInGroup = { created += it.cwd },
-                                onToggleArchived = { toggled += it.cwd; archived = !archived },
                                 onToggleLimit = {},
                                 onOpen = {},
                                 onContextMenu = { _, _ -> },
                                 onToggleEnvironment = {},
                                 onNewInEnvironment = {},
-                                onToggleEnvironmentArchived = {},
                             )
                         } else {
                             Text("Panel closed")
                         }
+                        Text("Created: ${created.size}  New: ${panelActions.size}")
                     }
                     renderer.Overlays()
                 }
@@ -139,34 +141,36 @@ val mosaicSessionGroupsRendererTest by testSuite {
             assertTrue(first.lineSequence().first().contains("[+][…]"), first)
             assertFalse(first.lineSequence().first().contains("↻"), first)
             assertFalse(first.lineSequence().first().contains("—"), first)
-            assertTrue(first.lineSequence().drop(1).first().contains("[+][…]"), first)
+            assertTrue(first.lineSequence().drop(1).first().endsWith("[+]"), first)
 
             click(22, 0)
-            awaitText("[ ] Show archived directories")
+            awaitText("[ ] Show archived")
             sendKeyEvent(KeyboardEvent(codepoint = 13))
-            awaitText("[+][…]", absent = "Show archived directories")
-            assertTrue(archivedDirectories)
-            assertFalse(archived)
+            awaitText("[+][…]", absent = "Show archived")
+            assertTrue(archived)
+            assertFalse(scheduled)
             click(22, 0)
-            awaitText("[x] Show archived directories")
-            sendKeyEvent(KeyboardEvent(codepoint = 27))
-            awaitText("[+][…]", absent = "Show archived directories")
-            assertTrue(archivedDirectories)
+            val archivedMenu = awaitText("[x] Show archived")
+            assertTrue("[ ] Show scheduled" in archivedMenu, archivedMenu)
+            sendKeyEvent(KeyboardEvent(KeyboardEvent.Down))
+            sendKeyEvent(KeyboardEvent(codepoint = 13))
+            awaitText("[+][…]", absent = "Show scheduled")
+            assertTrue(archived && scheduled)
 
             click(19, 0)
-            click(19, 1)
             click(22, 1)
-            val menu = awaitText("[ ] Show archived")
-            // The narrow panel ends at 24, so this popup is drawn in the wider root host.
-            assertTrue(menu.lineSequence().any { it.indexOf("Show archived") >= PanelWidth }, menu)
+            awaitText("Created: 1  New: 1")
             assertEquals(listOf("new"), panelActions)
             assertEquals(listOf<String?>(null), created)
 
+            click(22, 0)
+            awaitText("[x] Show archived")
             sendKeyEvent(KeyboardEvent(codepoint = 13))
             awaitText("[+][…]", absent = "Show archived")
-            assertEquals(listOf<String?>(null), toggled)
-            click(22, 1)
-            awaitText("[x] Show archived")
+            assertFalse(archived)
+            assertTrue(scheduled)
+            click(22, 0)
+            awaitText("[x] Show scheduled")
             panelMounted = false
             awaitText("Panel closed", absent = "Show archived")
         }
@@ -174,10 +178,12 @@ val mosaicSessionGroupsRendererTest by testSuite {
 
     test("session rows indent twice; pointer and keyboard menus retain the exact target") {
         var context by mutableStateOf<Pair<SessionGroupRow.Entry, SessionCatalogMenuOrigin>?>(null)
-        val opened = mutableListOf<AgentId>()
-        val renamed = mutableListOf<AgentId>()
+        val opened = mutableListOf<SessionRef>()
+        val renamed = mutableListOf<SessionRef>()
         val firstRow = sessionRow(4, "First", selected = true)
-        val secondRow = sessionRow(5, "Second", archived = true)
+        val secondRow = sessionRow(4, "Second", archived = true).let {
+            it.copy(entry = it.entry.copy(ref = SessionRef.Acp(AcpSessionId(4))))
+        }
         runMosaicTest {
             val screen = setContentAndSnapshot {
                 TuiPopupHost(Modifier.width(60).height(10)) {
@@ -185,24 +191,22 @@ val mosaicSessionGroupsRendererTest by testSuite {
                     Row {
                         renderer.Panel(
                             rows = listOf(groupHeader(), firstRow, secondRow, SessionGroupRow.Limit(null, 7)),
-                            showArchivedDirectories = false,
-                            onToggleArchivedDirectories = {},
+                            title = "Sessions", showArchived = true, showScheduled = false,
+                            onShowArchived = {}, onShowScheduled = {},
                             onNewSession = {},
                             onToggleGroup = {},
                             onNewInGroup = {},
-                            onToggleArchived = {},
                             onToggleLimit = {},
-                            onOpen = { opened += it.entry.rootAgentId },
+                            onOpen = { opened += it.entry.ref },
                             onContextMenu = { row, origin -> context = row to origin },
                             onToggleEnvironment = {},
                             onNewInEnvironment = {},
-                            onToggleEnvironmentArchived = {},
                         )
                         context?.let { (row, origin) ->
                             renderer.ContextMenu(
                                 row, origin,
                                 onDismiss = { context = null },
-                                onRename = { renamed += row.entry.rootAgentId; context = null },
+                                onRename = { renamed += row.entry.ref; context = null },
                                 onToggleArchived = { context = null },
                                 onDelete = { context = null },
                             )
@@ -214,11 +218,12 @@ val mosaicSessionGroupsRendererTest by testSuite {
             val lines = screen.lines()
             assertTrue(lines[2].startsWith("  [First]"), screen)
             assertTrue(lines[3].startsWith("  [Second]"), screen)
+            assertFalse("ACP" in screen, screen)
             assertTrue(lines[4].startsWith("  Show more (7)"), screen)
 
             click(9, 3, MouseEvent.Button.Right)
             val menu = awaitText("Unarchive")
-            assertTrue("Index: 5" in menu && "Rename" in menu && "Delete" in menu, menu)
+            assertTrue("Index: 4" in menu && "Rename" in menu && "Delete" in menu, menu)
             assertEquals(secondRow, context?.first)
             assertEquals(IntOffset(7, 0), (context?.second as MosaicCatalogOrigin).clickPosition)
             assertTrue(opened.isEmpty())
@@ -226,13 +231,13 @@ val mosaicSessionGroupsRendererTest by testSuite {
             // Rename is first actionable item; its callback closes this exact opening.
             sendKeyEvent(KeyboardEvent(codepoint = 13))
             awaitText("Show more (7)", absent = "Unarchive")
-            assertEquals(listOf(AgentId(5)), renamed)
+            assertEquals(listOf(secondRow.entry.ref), renamed)
 
             click(5, 2)
             sendKeyEvent(KeyboardEvent(codepoint = KeyboardEvent.F10, modifiers = KeyboardEvent.ModifierShift))
             val keyboardMenu = awaitText("Index: 4")
             assertFalse("Unarchive" in keyboardMenu, keyboardMenu)
-            assertEquals(listOf(AgentId(4)), opened)
+            assertEquals(listOf(firstRow.entry.ref), opened)
             assertEquals(firstRow, context?.first)
             assertNull((context?.second as MosaicCatalogOrigin).clickPosition)
         }
@@ -253,18 +258,16 @@ val mosaicSessionGroupsRendererTest by testSuite {
                     val renderer = rememberMosaicSessionGroupsRenderer(columns = PanelWidth)
                     renderer.Panel(
                         rows = rows,
-                        showArchivedDirectories = false,
-                        onToggleArchivedDirectories = {},
+                        title = "Sessions", showArchived = false, showScheduled = false,
+                        onShowArchived = {}, onShowScheduled = {},
                         onNewSession = {},
                         onToggleGroup = {},
                         onNewInGroup = {},
-                        onToggleArchived = {},
                         onToggleLimit = {},
                         onOpen = {},
                         onContextMenu = { _, _ -> },
                         onToggleEnvironment = {},
                         onNewInEnvironment = {},
-                        onToggleEnvironmentArchived = {},
                     )
                     renderer.Overlays()
                 }
@@ -279,7 +282,6 @@ val mosaicSessionGroupsRendererTest by testSuite {
         val createdInGroups = mutableListOf<SessionGroupKey>()
         val createdInEnvs = mutableListOf<String>()
         val toggledEnvs = mutableListOf<String>()
-        val archiveToggles = mutableListOf<String>()
         val toggledGroups = mutableListOf<SessionGroupKey>()
         val rows = listOf(
             SessionGroupRow.EnvironmentHeader(
@@ -295,7 +297,6 @@ val mosaicSessionGroupsRendererTest by testSuite {
                 title = "app",
                 subtitle = null,
                 expanded = true,
-                showArchived = false,
                 hasRunning = false,
                 environmentId = "local",
                 environmentLabel = "local",
@@ -303,7 +304,7 @@ val mosaicSessionGroupsRendererTest by testSuite {
             ),
             SessionGroupRow.Entry(
                 cwd = sharedCwd,
-                entry = SessionCatalogEntry(AgentId(10), name = "Local session", environmentId = "local"),
+                entry = catalogRow(AgentId(10), name = "Local session", environmentId = "local"),
                 selected = false,
                 environmentId = "local",
             ),
@@ -320,7 +321,6 @@ val mosaicSessionGroupsRendererTest by testSuite {
                 title = "app",
                 subtitle = null,
                 expanded = true,
-                showArchived = false,
                 hasRunning = false,
                 environmentId = "macbook",
                 environmentLabel = "macbook",
@@ -328,7 +328,7 @@ val mosaicSessionGroupsRendererTest by testSuite {
             ),
             SessionGroupRow.Entry(
                 cwd = sharedCwd,
-                entry = SessionCatalogEntry(AgentId(20), name = "Mac session", environmentId = "macbook"),
+                entry = catalogRow(AgentId(20), name = "Mac session", environmentId = "macbook"),
                 selected = true,
                 environmentId = "macbook",
             ),
@@ -339,18 +339,16 @@ val mosaicSessionGroupsRendererTest by testSuite {
                     val renderer = rememberMosaicSessionGroupsRenderer(columns = 34)
                     renderer.Panel(
                         rows = rows,
-                        showArchivedDirectories = false,
-                        onToggleArchivedDirectories = {},
+                        title = "Sessions", showArchived = false, showScheduled = false,
+                        onShowArchived = {}, onShowScheduled = {},
                         onNewSession = {},
                         onToggleGroup = { toggledGroups += it },
                         onNewInGroup = { createdInGroups += it },
-                        onToggleArchived = {},
                         onToggleLimit = {},
                         onOpen = {},
                         onContextMenu = { _, _ -> },
                         onToggleEnvironment = { toggledEnvs += it },
                         onNewInEnvironment = { createdInEnvs += it },
-                        onToggleEnvironmentArchived = { archiveToggles += it },
                     )
                     renderer.Overlays()
                 }
@@ -371,14 +369,9 @@ val mosaicSessionGroupsRendererTest by testSuite {
             click(2, 4)
             click(2, 5)
             awaitText("▾ ● macbook (offline)")
-            click(lines[4].indexOf("[…]") + 1, 4)
-            awaitText("[ ] Show archived")
-            sendKeyEvent(KeyboardEvent(codepoint = 13))
-            awaitText("▾ ● macbook (offline)", absent = "Show archived")
         }
         assertEquals(listOf("local"), createdInEnvs)
         assertEquals(listOf("macbook"), toggledEnvs)
-        assertEquals(listOf("macbook"), archiveToggles)
         assertEquals(
             listOf(
                 SessionGroupKey(environmentId = "local", cwd = sharedCwd),
@@ -392,17 +385,16 @@ val mosaicSessionGroupsRendererTest by testSuite {
 
 private const val PanelWidth = 24
 
-private fun groupHeader(showArchived: Boolean = false) = SessionGroupRow.Header(
+private fun groupHeader() = SessionGroupRow.Header(
     cwd = null,
     title = "No directory",
     subtitle = null,
     expanded = true,
-    showArchived = showArchived,
     hasRunning = false,
 )
 
 private fun sessionRow(index: Int, name: String, selected: Boolean = false, archived: Boolean = false) =
-    SessionGroupRow.Entry(null, SessionCatalogEntry(AgentId(index), name = name, archived = archived), selected)
+    SessionGroupRow.Entry(null, catalogRow(AgentId(index), name = name, archived = archived), selected)
 
 private fun TestMosaic<String>.click(x: Int, y: Int, button: MouseEvent.Button = MouseEvent.Button.Left) {
     sendMouseEvent(MouseEvent(x, y, MouseEvent.Type.Press, button))

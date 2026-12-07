@@ -3,11 +3,11 @@ package io.github.stream29.kodex.cli.app
 import io.github.stream29.kodex.app.session.contract.NewSessionViewModel
 
 import androidx.compose.runtime.Composable
-import com.jakewharton.mosaic.ui.BoxScope
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationViewModel
 import io.github.stream29.kodex.cli.runtimeconfiguration.RuntimeConfigurationDropdowns
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
+import io.github.stream29.kodex.cli.settings.NewLineKey
 
 /** Native status geometry; borrows the draft's configuration child without owning its state. */
 @Composable
@@ -20,7 +20,6 @@ public expect fun NewSessionStatusBar(
     onOpenSettings: () -> Unit,
     selectedEnvironmentId: String = "",
     environments: List<EnvironmentDescriptor> = emptyList(),
-    onSelectEnvironment: (String) -> Unit = {},
 ): Unit
 
 public expect fun newSessionStatusBarRows(
@@ -30,19 +29,14 @@ public expect fun newSessionStatusBarRows(
     environments: List<EnvironmentDescriptor> = emptyList(),
 ): Int
 
-/** Direct child of TuiPopupHost rendering the interactive NewSession environment dropdown. */
+/** Unified New Session composer, Workspace and target-specific parameter controls. */
 @Composable
-public expect fun BoxScope.NewSessionEnvironmentMenu(
-    selectedEnvironmentId: String,
-    environments: List<EnvironmentDescriptor>,
-    dropdowns: RuntimeConfigurationDropdowns,
-    onSelectEnvironment: (String) -> Unit,
-): Unit
-@Composable
-public expect fun NewSessionStatusBar(
+public expect fun MosaicNewSessionPage(
     columns: Int,
+    rows: Int,
     viewModel: NewSessionViewModel,
-    dropdowns: RuntimeConfigurationDropdowns,
+    newLineKey: NewLineKey,
+    onSubmit: (Long) -> Unit,
     onBrowseWorkingDirectory: () -> Unit,
     onOpenSettings: () -> Unit,
 )

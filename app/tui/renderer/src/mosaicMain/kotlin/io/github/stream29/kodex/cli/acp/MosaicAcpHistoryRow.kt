@@ -160,12 +160,21 @@ private fun AcpToolRow(action: AcpToolAction, focusRequester: FocusRequester?) {
     }
     var expanded by remember(action.seq) { mutableStateOf(false) }
     AcpDisclosure(
-        "${action.statusMark} ${action.displayLabel}", expanded, { expanded = !expanded },
+        action.terminalHeader(), expanded, { expanded = !expanded },
         action.elapsedLabel, color, focusRequester,
     ) {
         val details = listOfNotNull(action.inputSummary, action.detailJson).ifEmpty { listOf("No details recorded") }
         details.forEach { WrappedHistoryText(it) }
     }
+}
+
+private fun AcpToolAction.terminalHeader(): String = buildString {
+    val heading = title.lineSequence().first()
+    val operation = (kind ?: toolName)?.lineSequence()?.first()?.takeIf { it != heading }
+    val input = inputSummary?.lineSequence()?.first()?.takeIf { it != heading && it != operation }
+    append(statusMark).append(' ').append(heading)
+    if (!operation.isNullOrBlank()) append(" (").append(operation).append(')')
+    if (!input.isNullOrBlank()) append(": ").append(input)
 }
 
 @Composable

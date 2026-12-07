@@ -1,5 +1,7 @@
 package io.github.stream29.kodex.cli.app
 
+import io.github.stream29.kodex.app.application.contract.ApplicationTab
+
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.mutableStateOf
@@ -71,7 +73,7 @@ val settingsLoginLifetimeTest by testSuite(compartment = { TestCompartment.RealT
                     val toolBar = lines[1]
                     assertTrue(topBar.terminalCellWidth() <= width, snapshot)
                     assertEquals(width, toolBar.terminalCellWidth(), snapshot)
-                    assertFalse("[+]" in topBar, snapshot)
+                    assertEquals("[+]", topBar.trim(), snapshot)
                     assertFalse("[Sessions]" in topBar || "[Sess]" in topBar, snapshot)
                     if (width < 40) {
                         assertTrue(toolBar.startsWith("[Sess]") && toolBar.endsWith("[Idx] [Term]"), snapshot)
@@ -92,7 +94,7 @@ val settingsLoginLifetimeTest by testSuite(compartment = { TestCompartment.RealT
                 }
                 state.size.value = Terminal.Size(32, 3)
                 val short = awaitRootText("[Sess]")
-                assertFalse("[+]" in short.lines().first(), short)
+                assertEquals("[+]", short.lines().first().trim(), short)
                 assertTrue(short.lines()[1].endsWith("[Idx] [Term]"), short)
                 assertFalse("Start a new session" in short, short)
             }
@@ -170,7 +172,7 @@ val settingsLoginLifetimeTest by testSuite(compartment = { TestCompartment.RealT
     test("New Session Settings has no target and background close keeps its default page and owner") {
         withSettingsApplication { app ->
             val background = app.viewModel.submitRendererSession("background")
-            app.viewModel.selectNewSession()
+            app.viewModel.openNewSession()
             runSettingsRootTest {
                 state.size.value = Terminal.Size(120, 40)
                 setContentAndSnapshot {
@@ -200,7 +202,7 @@ val settingsLoginLifetimeTest by testSuite(compartment = { TestCompartment.RealT
     test("root routes singleton cwd picker and exact persisted Settings without rebinding") {
         withSettingsApplication { app ->
             val session = app.viewModel.submitRendererSession("persisted settings target")
-            app.viewModel.selectNewSession()
+            app.viewModel.openNewSession()
             val singleton = app.viewModel.newSession
             singleton.composer.update("retained input", 3)
             runSettingsRootTest {
@@ -257,7 +259,7 @@ val settingsLoginLifetimeTest by testSuite(compartment = { TestCompartment.RealT
             val release = CompletableDeferred<Unit>()
             val staleFinished = CompletableDeferred<Unit>()
             val root = object : ApplicationViewModel by app.viewModel {
-                override suspend fun submitNewSession(expectedRevision: Long): PersistedSessionViewModel? {
+                override suspend fun submitNewSession(expectedRevision: Long): ApplicationTab? {
                     if (!captured.isCompleted) {
                         captured.complete(expectedRevision)
                         release.await()
@@ -309,7 +311,7 @@ val settingsLoginLifetimeTest by testSuite(compartment = { TestCompartment.RealT
             val reports = mutableListOf<Throwable>()
             val reported = CompletableDeferred<Unit>()
             val root = object : ApplicationViewModel by app.viewModel {
-                override suspend fun submitNewSession(expectedRevision: Long): PersistedSessionViewModel? =
+                override suspend fun submitNewSession(expectedRevision: Long): ApplicationTab? =
                     throw failure
             }
             runSettingsRootTest {
@@ -339,7 +341,7 @@ val settingsLoginLifetimeTest by testSuite(compartment = { TestCompartment.RealT
             val completed = CompletableDeferred<Unit>()
             val reports = mutableListOf<Throwable>()
             val root = object : ApplicationViewModel by app.viewModel {
-                override suspend fun submitNewSession(expectedRevision: Long): PersistedSessionViewModel? {
+                override suspend fun submitNewSession(expectedRevision: Long): ApplicationTab? {
                     try {
                         throw CancellationException("renderer waiter cancelled")
                     } finally {
@@ -755,7 +757,7 @@ internal suspend fun withSettingsApplication(block: suspend (KodexApplication) -
 
 internal suspend fun ApplicationViewModel.submitRendererSession(text: String): PersistedSessionViewModel {
     val revision = newSession.composer.update(text)
-    val session = requireNotNull(submitNewSession(revision))
+    val session = assertIs<PersistedSessionViewModel>(assertIs<ApplicationTab.BuiltInAgent>(submitNewSession(revision)).tab)
     val agent = requireNotNull(session.rootAgent.value)
     agent.state.first { it == AgentStateValue.AssistantMessage }
     agent.running.first { !it }

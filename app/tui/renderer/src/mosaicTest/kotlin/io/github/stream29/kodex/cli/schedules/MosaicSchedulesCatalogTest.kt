@@ -13,17 +13,16 @@ import com.jakewharton.mosaic.testing.runMosaicTest
 import com.jakewharton.mosaic.ui.Box
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.acp.contract.AcpSessionId
-import io.github.stream29.kodex.agentschedule.contract.ManagedScheduleEntry
-import io.github.stream29.kodex.agentschedule.contract.ScheduleRecord
-import io.github.stream29.kodex.agentschedule.contract.ScheduleTarget
 import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.app.schedules.ScheduleCatalogFocus
+import io.github.stream29.kodex.app.schedules.ScheduleDirectoryGroup
+import io.github.stream29.kodex.app.schedules.ScheduleEnvironmentGroup
+import io.github.stream29.kodex.app.schedules.ScheduleItem
 import io.github.stream29.kodex.app.schedules.ScheduleSessionGroup
-import io.github.stream29.kodex.app.schedules.ScheduleSessionKey
 import io.github.stream29.kodex.app.schedules.SchedulesCatalogState
 import io.github.stream29.kodex.app.schedules.SchedulesCatalogViewModel
 import io.github.stream29.kodex.app.schedules.scheduleTriggerTimeLabel
+import io.github.stream29.kodex.app.sessioncatalog.contract.SessionRef
 import io.github.stream29.kodex.app.ui.WithMosaicComponentRenderers
 import io.github.stream29.kodex.cli.components.TuiPopupHost
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -36,94 +35,88 @@ import kotlin.time.Instant
 
 val mosaicSchedulesCatalogTest by testSuite {
     test("renders ordered groups and entries, collapses, filters, and opens the exact target") {
-        val first = schedule(10, 1, "Earlier trigger", rootName = "Release")
-        val second = schedule(11, 1, "Later trigger", rootName = "Release", cron = "0 9 * * *")
-        val other = schedule(12, 2, "Other trigger")
-        val catalog = RecordingSchedulesCatalog(group(first, second), group(other))
-        catalog.setFocus(ScheduleCatalogFocus(ScheduleSessionKey.BuiltIn(AgentId(1)), second.record.target))
+        val first = schedule(10, "Earlier trigger")
+        val second = schedule(11, "Later trigger", cron = "0 9 * * *")
+        val other = schedule(12, "Other trigger")
+        val release = group(1, "Release", first, second).copy(running = true, hasPendingAsk = true)
+        val archived = group(2, "Old project", other).copy(archived = true)
+        val catalog = RecordingSchedulesCatalog(release, archived)
         runMosaicTest {
             state.size.value = Terminal.Size(90, 28)
             val screen = setContentAndSnapshot { CatalogScene(catalog) }
-            for (label in listOf("Schedules", "(2) Release", "Session #2", "One-shot", "Cron: 0 9 * * *")) {
+            for (label in listOf("Schedules", "workstation", "/workspace", "Release", "Once", "Daily 09:00", "Awaiting reply")) {
                 assertTrue(label in screen, screen)
             }
             val lines = screen.lines()
             val titleRow = lines.indexOfFirst { "Earlier trigger" in it }
             assertTrue(titleRow >= 0 && titleRow < lines.indexOfFirst { "Later trigger" in it }, screen)
-            assertTrue(lines.count { scheduleTriggerTimeLabel(first.record.triggerAt) in it } >= 2, screen)
+            assertTrue("Next ${scheduleTriggerTimeLabel(first.nextTriggerAt)}" in screen, screen)
+            assertTrue(lines.first { "Release" in it }.contains(Regex("[⠋-⠿]Release")), screen)
+            assertFalse("Awaiting reply" in lines.drop(titleRow).joinToString("\n"), screen)
+            assertFalse("Other trigger" in screen, screen)
 
-            clickText(screen, "(2) Release")
-            val collapsed = awaitText("▸ (2) Release")
+            clickText(screen, "workstation")
+            clickText(awaitText("▸ workstation", absent = "Release"), "workstation")
+            clickText(awaitText("Release"), "/workspace")
+            clickText(awaitText("▸ /workspace", absent = "Release"), "/workspace")
+            clickText(awaitText("Release"), "[▾]")
+            val collapsed = awaitText("[▸ (2)]")
             assertFalse("Earlier trigger" in collapsed || "Later trigger" in collapsed, collapsed)
-            clickText(collapsed, "(2) Release")
+            clickText(collapsed, "[▸ (2)]")
             clickText(awaitText("Later trigger"), "Later trigger")
-            awaitSnapshot()
-            assertEquals(listOf(second), catalog.opened)
+            awaitText("Later trigger", ready = { catalog.opened.isNotEmpty() })
+            assertEquals(listOf(release.ref), catalog.opened)
 
-            clickText(awaitText("Other trigger"), "[…]")
-            clickText(awaitText("Current session only"), "[ ] Current session only")
-            val filtered = awaitText("Later trigger", absent = "Other trigger")
-            assertTrue(catalog.state.value.filterCurrentSessionOnly)
-            assertFalse("Session #2" in filtered, filtered)
-
-            clickText(filtered, "[…]")
-            clickText(awaitText("Refresh"), "Refresh")
-            awaitText("Later trigger", absent = "Refresh")
-            assertEquals(1, catalog.refreshes)
+            clickText(awaitText("Show archived"), "[ ] Show archived")
+            val filtered = awaitText("Other trigger")
+            assertTrue("Archived" in filtered, filtered)
+            assertTrue(catalog.state.value.showArchived)
         }
     }
 
-    test("ACP schedules keep their own group and expose an ACP open action") {
-        val builtIn = schedule(10, 8, "Built-in reminder")
-        val acpId = AcpSessionId(8)
-        val acp = ManagedScheduleEntry(
-            record = builtIn.record.copy(
-                scheduleId = 11, target = ScheduleTarget.AcpSession(acpId), description = "ACP reminder",
-            ),
-        )
-        val acpKey = ScheduleSessionKey.Acp(acpId)
-        val catalog = RecordingSchedulesCatalog(
-            group(builtIn), ScheduleSessionGroup(acpKey, null, null, "", listOf(acp)),
-        )
-        catalog.setFocus(ScheduleCatalogFocus(acpKey, acp.record.target))
+    test("both kinds share the same directory and session menu but retain typed targets") {
+        val builtIn = group(8, "Planning", schedule(10, "Morning check"))
+        val profile = group(8, "Review", schedule(11, "Evening check")).copy(ref = SessionRef.Acp(AcpSessionId(8)))
+        val catalog = RecordingSchedulesCatalog(builtIn, profile)
         runMosaicTest {
             state.size.value = Terminal.Size(90, 28)
             val screen = setContentAndSnapshot { CatalogScene(catalog) }
-            assertTrue("(1) Session #8" in screen && "(1) ACP session #8" in screen, screen)
-            assertTrue("Built-in reminder" in screen && "ACP reminder" in screen, screen)
-            assertFalse("Agent #" in screen, screen)
-            clickText(screen, "(1) Session #8")
-            val collapsed = awaitText("ACP reminder", absent = "Built-in reminder")
-            clickText(collapsed, "ACP reminder")
-            clickText(awaitText("ACP reminder"), "ACP reminder", MouseEvent.Button.Right)
-            clickText(awaitText("Open ACP session"), "Open ACP session")
-            awaitText("ACP reminder", absent = "Open ACP session")
-            assertEquals(listOf(acp, acp), catalog.opened)
+            assertEquals(1, screen.lineSequence().count { "/workspace" in it })
+            assertFalse("ACP" in screen, screen)
+            clickText(screen, "[▾]")
+            val collapsed = awaitText("[▸ (1)]", absent = "Morning check")
+            assertTrue("Evening check" in collapsed)
+            clickText(collapsed, "Evening check")
+            clickText(awaitText("Review"), "Review", MouseEvent.Button.Right)
+            clickText(awaitText("Rename"), "Rename")
+            awaitText("Review", absent = "Rename", ready = { catalog.renamed.isNotEmpty() })
+            assertEquals(listOf(profile.ref), catalog.opened)
+            assertEquals(listOf(profile.ref), catalog.renamed)
 
-            clickText(awaitText("ACP reminder"), "[…]")
-            clickText(awaitText("Current session only"), "[ ] Current session only")
-            awaitText("ACP reminder", absent = "(1) Session #8")
-            catalog.setFocus(null)
-            awaitText("No current session", absent = "ACP reminder")
+            clickText(awaitText("Planning"), "Planning", MouseEvent.Button.Right)
+            clickText(awaitText("Rename"), "Archive")
+            awaitText("Planning", absent = "Rename", ready = { catalog.archived.isNotEmpty() })
+            assertEquals(listOf(builtIn.ref to true), catalog.archived)
+            clickText(awaitText("Review"), "Review", MouseEvent.Button.Right)
+            clickText(awaitText("Rename"), "Delete")
+            awaitText("Review", absent = "Rename", ready = { catalog.requestedDelete.isNotEmpty() })
+            assertEquals(listOf(profile.ref), catalog.requestedDelete)
         }
     }
 
     test("row menu opens a root-level editor, validates modes, and sends only changed fields") {
-        val entry = schedule(16, 3, "Send reminder", rootName = "Planning")
-        val catalog = RecordingSchedulesCatalog(group(entry))
+        val entry = schedule(16, "Send reminder")
+        val catalog = RecordingSchedulesCatalog(group(3, "Planning", entry))
         runMosaicTest {
             state.size.value = Terminal.Size(90, 28)
             val screen = setContentAndSnapshot { CatalogScene(catalog) }
-            clickText(screen, "Send reminder", MouseEvent.Button.Right)
-            clickText(awaitText("Open agent"), "Open agent")
-            val closedMenu = awaitText("Send reminder", absent = "Open agent")
-            assertEquals(listOf(entry), catalog.opened)
-
-            val row = closedMenu.lines().indexOfFirst { "Send reminder" in it }
-            clickText(closedMenu, "[…]", row = row)
-            clickText(awaitText("Open agent"), "Edit")
+            val row = screen.lines().indexOfFirst { "Send reminder" in it }
+            clickText(screen, "[…]", row = row)
+            val menu = awaitText("Edit…")
+            assertFalse("Rename" in menu, menu)
+            clickText(menu, "Edit…")
             val editor = awaitText("Edit schedule")
-            assertTrue("ISO-8601 instant" in editor && entry.record.triggerAt.toString() in editor, editor)
+            assertTrue("ISO-8601 instant" in editor && entry.nextTriggerAt.toString() in editor, editor)
             clickText(editor, "[One-shot at]")
             clickText(awaitText("Delay seconds"), "Delay seconds")
             val invalidDelay = awaitText("positive whole number")
@@ -143,26 +136,27 @@ val mosaicSchedulesCatalogTest by testSuite {
             awaitText("Send reminder", absent = "Edit schedule")
             assertEquals(listOf(ScheduleUpdate(16, ScheduleTriggerSpec.Cron("0 9 * * *"), null)), catalog.updated)
 
-            catalog.replace(group(entry.copy(record = entry.record.copy(cron = "0 9 * * *"))))
-            clickText(awaitText("Cron: 0 9 * * *"), "Send reminder", MouseEvent.Button.Right)
-            clickText(awaitText("Open agent"), "Edit")
+            catalog.replace(group(3, "Planning", entry.copy(cron = "0 9 * * *")))
+            clickText(awaitText("Daily 09:00"), "Send reminder", MouseEvent.Button.Right)
+            clickText(awaitText("Edit…"), "Edit…")
             clickText(awaitText("backend time zone"), "[Cron]")
             clickText(awaitText("One-shot at"), "One-shot at")
             clickText(awaitText("ISO-8601 instant"), "[Save]")
             awaitText("Send reminder", absent = "Edit schedule")
-            assertEquals(ScheduleUpdate(16, ScheduleTriggerSpec.At(entry.record.triggerAt), null), catalog.updated.last())
+            assertEquals(ScheduleUpdate(16, ScheduleTriggerSpec.At(entry.nextTriggerAt), null), catalog.updated.last())
         }
     }
 
     test("delete names the captured schedule and session, and cancels when the entry disappears") {
-        val entry = schedule(17, 3, "Run report", rootName = "Planning")
-        val catalog = RecordingSchedulesCatalog(group(entry))
+        val entry = schedule(17, "Run report")
+        val group = group(3, "Planning", entry)
+        val catalog = RecordingSchedulesCatalog(group)
         runMosaicTest {
             state.size.value = Terminal.Size(90, 28)
             setContentAndSnapshot { CatalogScene(catalog) }
             suspend fun confirmDialog(): String {
                 clickText(awaitText("Run report"), "Run report", MouseEvent.Button.Right)
-                clickText(awaitText("Open agent"), "Delete")
+                clickText(awaitText("Delete…"), "Delete…")
                 return awaitText("Delete “Run report” from Planning?")
             }
             clickText(confirmDialog(), "[Cancel]")
@@ -174,7 +168,7 @@ val mosaicSchedulesCatalogTest by testSuite {
             awaitText("No schedules", absent = "Delete schedule")
             assertTrue(catalog.deleted.isEmpty())
 
-            catalog.replace(group(entry))
+            catalog.replace(group)
             clickText(confirmDialog(), "[Delete]")
             awaitText("Run report", absent = "Delete schedule")
             assertEquals(listOf(17L), catalog.deleted)
@@ -186,8 +180,8 @@ val mosaicSchedulesCatalogTest by testSuite {
 private fun CatalogScene(catalog: SchedulesCatalogViewModel) {
     WithMosaicComponentRenderers {
         TuiPopupHost(Modifier.width(90).height(28)) {
-            val renderer = rememberMosaicSchedulesCatalog(catalog)
-            Box(Modifier.width(26).height(24)) { renderer.Content(26) }
+            val renderer = rememberMosaicSchedulesCatalog(catalog) { throw it }
+            Box(Modifier.width(36).height(24)) { renderer.Content(36) }
             renderer.Overlays()
         }
     }
@@ -209,64 +203,63 @@ private fun TestMosaic<String>.click(x: Int, y: Int, button: MouseEvent.Button =
     sendMouseEvent(MouseEvent(x, y, MouseEvent.Type.Release))
 }
 
-private suspend fun TestMosaic<String>.awaitText(present: String, absent: String? = null): String {
+private suspend fun TestMosaic<String>.awaitText(
+    present: String, absent: String? = null, ready: () -> Boolean = { true },
+): String {
     var seen = ""
     repeat(8) {
         seen = withTimeoutOrNull(250) { awaitSnapshot() }
             ?: draw().render(AnsiLevel.NONE, supportsKittyUnderlines = false)
-        if (present in seen && (absent == null || absent !in seen)) return seen
+        if (present in seen && (absent == null || absent !in seen) && ready()) return seen
     }
     error("Expected '$present' without '$absent' in:\n$seen")
 }
 
 private fun schedule(
     id: Long,
-    root: Int,
     description: String,
-    rootName: String? = null,
     cron: String? = null,
-) = ManagedScheduleEntry(
-    ScheduleRecord(
-        id, AgentId(root), Instant.parse("2030-05-01T12:00:00Z") + id.minutes, cron,
-        description, Instant.parse("2030-01-01T10:00:00Z"),
-    ), sessionName = rootName,
-)
+) = ScheduleItem(id, description, cron, Instant.parse("2030-05-01T12:00:00Z") + id.minutes)
 
-private fun group(vararg items: ManagedScheduleEntry): ScheduleSessionGroup =
-    ScheduleSessionGroup(
-        ScheduleSessionKey.BuiltIn(checkNotNull(items[0].record.agentId)),
-        items[0].sessionName, null, "", items.toList(),
-    )
+private fun group(id: Int, title: String, vararg items: ScheduleItem): ScheduleSessionGroup = ScheduleSessionGroup(
+    SessionRef.BuiltIn(AgentId(id)), title, expanded = true, running = false, hasPendingAsk = false,
+    archived = false, environmentOnline = true, items = items.toList(),
+)
 
 private data class ScheduleUpdate(val id: Long, val trigger: ScheduleTriggerSpec?, val description: String?)
 
 private class RecordingSchedulesCatalog(vararg initial: ScheduleSessionGroup) : SchedulesCatalogViewModel {
-    override val state = MutableStateFlow(SchedulesCatalogState(initial.toList(), loading = false))
+    override val state = MutableStateFlow(SchedulesCatalogState(loading = false))
     private var groups = initial.toList()
-    val opened = mutableListOf<ManagedScheduleEntry>()
+    val opened = mutableListOf<SessionRef>()
+    val renamed = mutableListOf<SessionRef>()
+    val archived = mutableListOf<Pair<SessionRef, Boolean>>()
+    val requestedDelete = mutableListOf<SessionRef>()
     val deleted = mutableListOf<Long>()
     val updated = mutableListOf<ScheduleUpdate>()
-    var refreshes = 0
+    init { setShowArchived(false) }
 
     fun replace(vararg groups: ScheduleSessionGroup) {
         this.groups = groups.toList()
-        setFilterCurrentSessionOnly(state.value.filterCurrentSessionOnly)
+        setShowArchived(state.value.showArchived)
     }
 
-    override fun refresh() { refreshes++ }
-    override fun setFilterCurrentSessionOnly(enabled: Boolean) {
+    override fun refresh() = Unit
+    override fun setShowArchived(enabled: Boolean) {
+        val visible = groups.filter { enabled || !it.archived }
         state.value = state.value.copy(
-            groups = if (enabled) groups.filter { it.key == state.value.focus?.session } else groups,
-            filterCurrentSessionOnly = enabled,
+            groups = if (visible.isEmpty()) emptyList()
+                else listOf(ScheduleEnvironmentGroup("workstation", listOf(ScheduleDirectoryGroup("/workspace", visible)))),
+            showArchived = enabled,
         )
     }
-    override fun setFocus(focus: ScheduleCatalogFocus?) {
-        state.value = state.value.copy(
-            focus = focus,
-            groups = if (state.value.filterCurrentSessionOnly) groups.filter { it.key == focus?.session } else groups,
-        )
+    override fun toggleSession(ref: SessionRef) {
+        replace(*groups.map { if (it.ref == ref) it.copy(expanded = !it.expanded) else it }.toTypedArray())
     }
-    override fun openTarget(entry: ManagedScheduleEntry) { opened += entry }
+    override suspend fun open(ref: SessionRef) { opened += ref }
+    override suspend fun rename(ref: SessionRef) { renamed += ref }
+    override suspend fun setArchived(ref: SessionRef, archived: Boolean) { this.archived += ref to archived }
+    override suspend fun requestDelete(ref: SessionRef) { requestedDelete += ref }
     override fun updateSchedule(scheduleId: Long, trigger: ScheduleTriggerSpec?, description: String?) {
         updated += ScheduleUpdate(scheduleId, trigger, description)
     }

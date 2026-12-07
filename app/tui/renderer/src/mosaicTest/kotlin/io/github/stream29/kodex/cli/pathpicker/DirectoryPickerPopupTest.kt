@@ -8,7 +8,9 @@ import com.jakewharton.mosaic.layout.height
 import com.jakewharton.mosaic.layout.width
 import com.jakewharton.mosaic.modifier.Modifier
 import com.jakewharton.mosaic.terminal.KeyboardEvent
+import com.jakewharton.mosaic.terminal.AnsiLevel
 import com.jakewharton.mosaic.terminal.MouseEvent
+import com.jakewharton.mosaic.terminal.Terminal
 import com.jakewharton.mosaic.testing.TestMosaic
 import com.jakewharton.mosaic.testing.runMosaicTest
 import com.jakewharton.mosaic.ui.Box
@@ -34,6 +36,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.receiveAsFlow
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.io.files.Path
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -371,7 +374,8 @@ val directoryPickerPopupTest by testSuite {
                     }
                 }
             }
-            val initial = awaitSnapshotContaining("Select directory [Local ▾]")
+            val initial = awaitSnapshotContaining("[Local ▾]")
+            assertTrue(initial.lines().any { "Select directory" in it && "[Local ▾]" in it }, initial)
             assertEquals(
                 initial.lineSequence().first { "[Select]" in it }.indexOf("[Select]"),
                 initial.lineSequence().first { "[Cancel]" in it }.indexOf("[Cancel]"),
@@ -382,7 +386,7 @@ val directoryPickerPopupTest by testSuite {
             val open = awaitSnapshotContaining("[Remote]")
             assertEquals(0, confirmations)
             clickPickerText(open, "[Remote]")
-            val switched = awaitSnapshotContaining("Select directory [Remote ▾]")
+            val switched = awaitSnapshotContaining("[Remote ▾]")
             assertTrue("D:\\Work" in switched, switched)
             assertEquals(listOf("remote"), choices)
             assertEquals(0, dismissals)
@@ -390,6 +394,54 @@ val directoryPickerPopupTest by testSuite {
             clickPickerText(switched, "[Select]")
             awaitSnapshotUntil { confirmations != 0 }
             assertEquals(1, confirmations)
+        }
+    }
+
+    test("workspace targets stay reachable in a narrow picker; disabled choices and Escape do not commit") {
+        val picker = ControlledDirectoryPickerViewModel(Path("/workspace"))
+        val selected = mutableListOf<String>()
+        var managed = false
+        var commits = 0
+        runMosaicTest {
+            state.size.value = Terminal.Size(28, 18)
+            setContentAndSnapshot {
+                TuiPopupHost(Modifier.width(28).height(18)) {
+                    DirectoryPickerContent(
+                        picker, MosaicDirectoryPickerRenderer(this), {}, environmentLabel = "Local",
+                        workspace = DirectoryPickerWorkspacePresentation(
+                            choices = listOf(
+                                DirectoryPickerEnvironmentOption("local", "Local", selected = true, enabled = true),
+                                DirectoryPickerEnvironmentOption("profile", "Local (Review)", selected = false, enabled = true),
+                                DirectoryPickerEnvironmentOption("offline", "Spare (offline)", selected = false, enabled = false),
+                            ),
+                            onChooseEnvironment = { selected += it },
+                            selectionEnabled = true,
+                            error = null,
+                            onManageAcpClients = { managed = true },
+                        ),
+                        onDirectorySelected = { commits++ },
+                    )
+                }
+            }
+            clickPickerText(awaitSnapshotContaining("[Local ▾]"), "[Local ▾]")
+            val menu = awaitSnapshotContaining("Spare (offline)")
+            clickPickerText(menu, "Spare (offline)")
+            withTimeoutOrNull(150) { awaitSnapshot() }
+            assertTrue(selected.isEmpty())
+            val current = draw().render(AnsiLevel.NONE, supportsKittyUnderlines = false)
+            if ("Spare (offline)" !in current) {
+                clickPickerText(current, "[Local ▾]")
+                awaitSnapshotContaining("Spare (offline)")
+            }
+            sendKeyEvent(KeyboardEvent(codepoint = 27))
+            val reopened = awaitPickerSnapshot { "[Local ▾]" in it && "Spare (offline)" !in it }
+            assertEquals(0, commits)
+            clickPickerText(reopened, "[Local ▾]")
+            val manage = awaitSnapshotContaining("Manage ACP clients")
+            clickPickerText(manage, "Manage ACP clients")
+            awaitSnapshotUntil { managed }
+            assertTrue(selected.isEmpty())
+            assertEquals(0, commits)
         }
     }
 }
@@ -495,6 +547,16 @@ private suspend fun TestMosaic<String>.awaitSnapshotUntil(predicate: () -> Boole
     }
     assertTrue(predicate(), latest)
     return latest
+}
+
+private suspend fun TestMosaic<String>.awaitPickerSnapshot(predicate: (String) -> Boolean): String {
+    var latest = ""
+    repeat(10) {
+        latest = withTimeoutOrNull(200) { awaitSnapshot() }
+            ?: draw().render(AnsiLevel.NONE, supportsKittyUnderlines = false)
+        if (predicate(latest)) return latest
+    }
+    error("Expected picker state not rendered:\n$latest")
 }
 
 private fun TestMosaic<String>.clickPickerText(snapshot: String, text: String) {

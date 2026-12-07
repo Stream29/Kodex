@@ -13,7 +13,6 @@ import io.github.stream29.kodex.cli.components.TuiDropdownState
 public expect class RuntimeConfigurationDropdowns {
     public val model: TuiDropdownState
     public val requestUserInputMode: TuiDropdownState
-    public val environment: TuiDropdownState
 
     public companion object {
         /** Use the exact stable child as [owner]; switching targets discards all menu/focus state. */

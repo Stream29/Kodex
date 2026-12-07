@@ -1,0 +1,178 @@
+package io.github.stream29.kodex.cli.sessioncatalog
+
+import com.jakewharton.mosaic.layout.height
+import com.jakewharton.mosaic.layout.width
+import com.jakewharton.mosaic.modifier.Modifier
+import com.jakewharton.mosaic.terminal.AnsiLevel
+import com.jakewharton.mosaic.terminal.MouseEvent
+import com.jakewharton.mosaic.testing.TestMosaic
+import com.jakewharton.mosaic.testing.runMosaicTest
+import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.acp.contract.AcpSessionId
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.app.sessioncatalog.contract.*
+import io.github.stream29.kodex.cli.components.TuiPopupHost
+import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertTrue
+
+val unifiedSessionCatalogTuiTest by testSuite {
+    for (tasks in listOf(false, true)) {
+        test("${if (tasks) "Tasks" else "Sessions"} uses typed rows and applies both filters independently") {
+            runMosaicTest {
+                val reads = SidebarReads()
+                val actions = SidebarActions()
+                val scope = CoroutineScope(currentCoroutineContext())
+                val sessions = createSessionGroupsViewModel(scope, reads, actions)
+                val taskCatalog = createTasksCatalogViewModel(scope, reads, actions)
+                try {
+                    setContentAndSnapshot {
+                        TuiPopupHost(Modifier.width(80).height(22)) {
+                            val renderer = rememberMosaicSessionGroupsRenderer(32)
+                            if (tasks) TasksCatalogContent(taskCatalog, null, renderer) { throw it }
+                            else SessionGroupsContent(sessions, null, renderer) { throw it }
+                            renderer.Overlays()
+                        }
+                    }
+                    val first = screen { "Local draft" in it && "Review" in it }
+                    assertFalse("ACP" in first, first)
+                    val reply = first.lines().first { "Review" in it }
+                    assertTrue(Regex("[⠋-⠿]Review \\(Offline\\)").containsMatchIn(reply), first)
+                    if (tasks) {
+                        val headings = listOf("Awaiting reply", "Running", "Awaiting event", "Idle")
+                        assertEquals(headings, first.lines().map(String::trim).filter { it in headings })
+                        assertTrue(first.indexOf("Awaiting reply") < first.indexOf("Review"))
+                        assertTrue(first.indexOf("Review") < first.indexOf("Running"))
+                        assertTrue(reply.startsWith("["), first)
+                        assertFalse("workspace" in first, first)
+                    } else {
+                        assertEquals(1, first.lines().count { "▾ workspace" in it })
+                        assertTrue(reply.startsWith("  ["), first)
+                    }
+
+                    suspend fun filters(archived: Boolean, scheduled: Boolean): String {
+                        val visible = screen {
+                            ("Old draft" in it) == archived && ("Reminder" in it) == scheduled &&
+                                ("Retired plan" in it) == (archived && scheduled) && "Show scheduled" !in it
+                        }
+                        return visible
+                    }
+                    suspend fun toggle(name: String) {
+                        click(screen { "Local draft" in it }, "[…]")
+                        click(screen { "Show scheduled" in it }, name)
+                    }
+                    filters(false, false)
+                    toggle("Show archived")
+                    filters(true, false)
+                    toggle("Show scheduled")
+                    val all = filters(true, true)
+                    if (tasks) {
+                        assertTrue(all.indexOf("Running") < all.indexOf("Reminder"), all)
+                        assertTrue(all.indexOf("Reminder") < all.indexOf("Awaiting event"), all)
+                        assertTrue(all.indexOf("Awaiting event") < all.indexOf("Old draft"), all)
+                        assertTrue(all.indexOf("Old draft") < all.indexOf("Idle"), all)
+                    }
+                    toggle("Show archived")
+                    filters(false, true)
+                    toggle("Show scheduled")
+                    click(filters(false, false), "Review")
+                    click(screen { actions.opened.size == 1 }, "Local draft")
+                    screen { actions.opened.size == 2 }
+                    assertEquals(listOf(reads.review.ref, reads.local.ref), actions.opened)
+
+                    suspend fun rowAction(title: String, label: String) {
+                        click(screen { title in it }, title, MouseEvent.Button.Right)
+                        click(screen { "Index: 4" in it && "Rename" in it }, label)
+                    }
+                    rowAction("Review", "Rename")
+                    screen { actions.renamed.isNotEmpty() && "Rename" !in it }
+                    rowAction("Review", "Archive")
+                    screen { actions.archived.isNotEmpty() && "Rename" !in it }
+                    rowAction("Local draft", "Delete")
+                    screen { actions.deleteRequested.isNotEmpty() && "Rename" !in it }
+                    assertEquals(listOf(reads.review.ref), actions.renamed)
+                    assertEquals(listOf(reads.review.ref to true), actions.archived)
+                    assertEquals(listOf(reads.local.ref), actions.deleteRequested)
+                } finally {
+                    taskCatalog.close()
+                    sessions.close()
+                }
+            }
+        }
+    }
+}
+
+private class SidebarReads : SessionGroupReads {
+    override val environments = MutableStateFlow(emptyList<EnvironmentDescriptor>())
+    private val nonce = MutableStateFlow(0L)
+    val local = entry(SessionRef.BuiltIn(AgentId(4)), "Local draft")
+    val review = entry(SessionRef.Acp(AcpSessionId(4)), "Review").copy(
+        running = true, hasPendingAsk = true, environmentOnline = false, taskStatus = TaskSessionStatus.AwaitingReply,
+    )
+    private val rows = listOf(
+        review, local,
+        entry(SessionRef.BuiltIn(AgentId(5)), "Old draft").copy(
+            archived = true, awaitingEvent = true, taskStatus = TaskSessionStatus.AwaitingEvent,
+        ),
+        entry(SessionRef.BuiltIn(AgentId(6)), "Reminder").copy(
+            hasSchedule = true, running = true, taskStatus = TaskSessionStatus.Running,
+        ),
+        entry(SessionRef.BuiltIn(AgentId(7)), "Retired plan").copy(archived = true, hasSchedule = true),
+    )
+    override fun unifiedSessionCatalogNonce() = nonce
+    override suspend fun listSessionGroups() = listOf(
+        UnifiedSessionGroupSummary("host", "/workspace", null, hasRunning = true, hasDefaultVisible = true,
+            hasArchivedOnly = true, hasScheduledOnly = true, hasArchivedAndScheduled = true),
+    )
+    override suspend fun listSessionsInGroup(query: UnifiedSessionGroupQuery): UnifiedSessionGroupPage {
+        val matches = visible(query.includeArchived, query.includeScheduled)
+        val page = matches.take(query.limit ?: matches.size)
+        return UnifiedSessionGroupPage(query.environmentId, page, matches.size - page.size)
+    }
+    override suspend fun listTaskSessions(query: UnifiedTasksQuery) =
+        UnifiedTasksSnapshot(visible(query.includeArchived, query.includeScheduled))
+    private fun visible(archived: Boolean, scheduled: Boolean) =
+        rows.filter { (archived || !it.archived) && (scheduled || !it.hasSchedule) }
+
+    private fun entry(ref: SessionRef, title: String) = UnifiedSessionEntry(
+        ref, title, "/workspace", "host", archived = false, hasSchedule = false, running = false,
+        hasPendingAsk = false, awaitingEvent = false, TaskSessionStatus.Idle, environmentOnline = true,
+        createdAt = null, updatedAt = null,
+    )
+}
+
+private class SidebarActions : SessionGroupActions {
+    val opened = mutableListOf<SessionRef>()
+    val renamed = mutableListOf<SessionRef>()
+    val archived = mutableListOf<Pair<SessionRef, Boolean>>()
+    val deleteRequested = mutableListOf<SessionRef>()
+    override suspend fun open(row: SessionCatalogRow) { opened += row.ref }
+    override suspend fun rename(row: SessionCatalogRow) { renamed += row.ref }
+    override suspend fun setArchived(ref: SessionRef, archived: Boolean) { this.archived += ref to archived }
+    override suspend fun requestDelete(row: SessionCatalogRow) { deleteRequested += row.ref }
+    override suspend fun requestNewSession(environmentId: String?, cwd: String?) = Unit
+}
+
+private suspend fun TestMosaic<String>.screen(matches: (String) -> Boolean): String {
+    var snapshot = ""
+    repeat(10) {
+        snapshot = withTimeoutOrNull(200) { awaitSnapshot() } ?: draw().render(AnsiLevel.NONE, false)
+        if (matches(snapshot)) return snapshot
+    }
+    error("Expected catalog state not rendered:\n$snapshot")
+}
+
+private suspend fun TestMosaic<String>.click(snapshot: String, label: String, button: MouseEvent.Button = MouseEvent.Button.Left) {
+    val lines = snapshot.lines()
+    val row = lines.indexOfFirst { label in it }
+    assertTrue(row >= 0, snapshot)
+    val column = lines[row].indexOf(label) + 1
+    sendMouseEvent(MouseEvent(column, row, MouseEvent.Type.Press, button))
+    sendMouseEvent(MouseEvent(column, row, MouseEvent.Type.Release))
+    withTimeoutOrNull(100) { awaitSnapshot() }
+}

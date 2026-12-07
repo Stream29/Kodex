@@ -8,6 +8,7 @@ import com.jakewharton.mosaic.modifier.Modifier
 import com.jakewharton.mosaic.terminal.MouseEvent
 import com.jakewharton.mosaic.ui.*
 import io.github.stream29.kodex.cli.components.*
+import io.github.stream29.kodex.cli.sessioncatalog.visiblePathText
 
 internal class MosaicDirectoryPickerRenderer(private val box: BoxScope) : DirectoryPickerRenderer {
     @Composable
@@ -77,16 +78,13 @@ private fun BoxScope.DirectoryDialog(
             if (environmentDropdown != null) {
                 val label = envBadge ?: choices.firstOrNull { it.selected }?.label ?: "Environment"
                 Row(Modifier.fillMaxWidth().background(headerBackground)) {
-                    val title = "Select directory ".ellipsizeToTerminalWidth((width - 6).coerceAtLeast(1))
-                    val badgeWidth = (width - title.length - 4).coerceAtLeast(1)
-                    Text(
-                        title,
-                        color = headerForeground, textStyle = TuiTheme.typography.headline,
-                    )
-                    TuiDropdownTrigger(
-                        environmentDropdown, "${label.ellipsizeToTerminalWidth(badgeWidth)} ▾",
-                        color = headerForeground,
-                    )
+                    if (width >= 8) {
+                        EllipsizedText("Select directory", Modifier.weight(1f),
+                            color = headerForeground, textStyle = TuiTheme.typography.headline)
+                    }
+                    val budget = width - if (width >= 32) 17 else if (width >= 8) 3 else 0
+                    val trigger = if (budget >= 5) "${label.visiblePathText().ellipsizeToTerminalWidth(budget - 4)} ▾" else "▾"
+                    TuiDropdownTrigger(environmentDropdown, trigger, color = headerForeground)
                 }
             } else {
                 val headerTitle = if (envBadge != null) "Select directory [$envBadge]" else presentation.title
@@ -140,7 +138,7 @@ private fun BoxScope.DirectoryDialog(
                         environmentDropdown.dismiss()
                         chooseEnvironment(option.id)
                     },
-                ) { Text(option.label) }
+                ) { Text(option.label.visiblePathText()) }
             }
             if (manageClients != null) TuiPopupMenuItem(key = "manage-acp-clients", onClick = {
                 environmentDropdown.dismiss()

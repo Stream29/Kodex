@@ -19,22 +19,22 @@ internal fun SessionCatalogRow.sessionBrowserLabel(
     showEnvironmentTag: Boolean = false,
 ): AnnotatedString {
     val label = title
-    val title = if (running) runningFrame + label else label
+    val title = if (running) runningFrame + label.visiblePathText() else label.visiblePathText()
     val envPart = environmentId.takeIf { showEnvironmentTag && it.isNotBlank() }?.let { " [$it]" }.orEmpty()
     val timePart = updatedAt?.relativeTimeFrom(now)?.let { " $it" }.orEmpty()
-    val suffix = envPart + timePart
-    if (suffix.isEmpty()) {
-        return buildAnnotatedString { append(title.ellipsizeToTerminalWidth(maximumColumns)) }
-    }
+    val offlinePart = if (offline) " (Offline)" else ""
+    val metadata = envPart + timePart
+    // Reserve room for the offline marker before optional metadata, never at the expense of the title.
+    val visibleOffline = offlinePart.takeIf { maximumColumns - it.terminalCellWidth() >= 3 }.orEmpty()
+    val visibleMetadata = metadata.takeIf {
+        maximumColumns >= title.terminalCellWidth() + visibleOffline.terminalCellWidth() + it.terminalCellWidth() ||
+            (visibleOffline.isEmpty() && maximumColumns - it.terminalCellWidth() >= 3)
+    }.orEmpty()
+    val suffix = visibleOffline + visibleMetadata
     val titleColumns = maximumColumns - suffix.terminalCellWidth()
-    val displayedTitle = if (titleColumns > 0) {
-        title.ellipsizeToTerminalWidth(titleColumns)
-    } else {
-        (title + suffix).ellipsizeToTerminalWidth(maximumColumns)
-    }
     return buildAnnotatedString {
-        append(displayedTitle)
-        if (titleColumns > 0) withStyle(SpanStyle(textStyle = TextStyle.Dim)) { append(suffix) }
+        append(title.ellipsizeToTerminalWidth(titleColumns))
+        if (suffix.isNotEmpty()) withStyle(SpanStyle(textStyle = TextStyle.Dim)) { append(suffix) }
     }
 }
 

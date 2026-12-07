@@ -49,6 +49,7 @@ kotlin {
         }
         mosaicTest.dependencies {
             implementation(libs.mosaic.testing)
+            implementation(project(":app-rpc"))
             implementation(project(":mcp-contract"))
             implementation(project(":rpc-in-memory"))
             implementation(project(":app-component-application-viewmodel"))

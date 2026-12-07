@@ -51,10 +51,10 @@ public actual fun MosaicAcpSession(
         val error = (composer.submission as? AcpComposerSubmission.Failed)?.message ?: state.actionError ?: state.streamError
         val notice = error ?: when {
             session == null -> "Loading session…"
-            !online && ask != null -> "Environment offline · you can still answer"
-            !online -> "Environment offline · read only"
+            !online && ask != null -> "You can still answer while the environment is offline"
+            !online -> "Environment offline (read only)"
             composer.handoffPending -> composer.handoffNotice
-            ask != null || composer.awaitingAnswer -> "Awaiting answer · new prompts are queued"
+            ask != null || composer.awaitingAnswer -> "New prompts are queued while awaiting an answer"
             else -> composer.handoffNotice
         }
         val choices = session?.configOptions.orEmpty().filter { it.type == "select" && it.options.isNotEmpty() }.map { option ->

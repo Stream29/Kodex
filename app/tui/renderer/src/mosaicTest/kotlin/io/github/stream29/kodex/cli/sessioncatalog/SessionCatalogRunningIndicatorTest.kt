@@ -9,7 +9,6 @@ import com.jakewharton.mosaic.modifier.Modifier
 import com.jakewharton.mosaic.testing.runMosaicTest
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.app.sessioncatalog.contract.SessionCatalogEntry
 import io.github.stream29.kodex.cli.components.TuiPopupHost
 import io.github.stream29.kodex.utils.terminaltext.terminalCellWidth
 import kotlin.test.assertEquals
@@ -21,12 +20,11 @@ val sessionCatalogRunningIndicatorTest by testSuite {
     test("catalog label uses only backend running and reserves width for spinner") {
         val now = Instant.parse("2026-09-28T10:30:00Z")
         val updatedAt = Instant.parse("2026-09-28T10:25:00Z")
-        val activeIdle = SessionCatalogEntry(
+        val activeIdle = catalogRow(
             rootAgentId = AgentId(1),
             name = "Idle",
-            isActive = true,
         )
-        val running = SessionCatalogEntry(
+        val running = catalogRow(
             rootAgentId = AgentId(2),
             name = "abcdefghijklmnop",
             updatedAt = updatedAt,
@@ -47,7 +45,7 @@ val sessionCatalogRunningIndicatorTest by testSuite {
                 io.github.stream29.kodex.app.ui.WithMosaicComponentRenderers {
                 TuiPopupHost(modifier = Modifier.width(40).height(4)) {
                     SessionCatalogRow(
-                        entry = SessionCatalogEntry(AgentId(2), name = "Running", running = true),
+                        entry = catalogRow(AgentId(2), name = "Running", running = true),
                         maximumLabelColumns = 38,
                         runningIndicatorFrame = frame,
                         onClick = {},

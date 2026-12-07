@@ -67,7 +67,8 @@ internal fun BoxScope.MosaicAcpClientDialog(state: AcpConfigState, model: AcpCon
             val client = dialog.client
             SettingsModalDialogFrame("ACP client details", 72, dismiss, scrollContent = true, content = {
                 WrappedHistoryText(client.name, textStyle = TuiTheme.typography.title)
-                WrappedHistoryText("${client.launchLabel()} · ${client.statusLabel()}")
+                WrappedHistoryText(client.launchLabel())
+                WrappedHistoryText(client.statusLabel())
                 if (client.args.isNotEmpty()) WrappedHistoryText("Args: ${client.args.joinToString(" ")}")
                 if (client.cachedConfigOptions.isNotEmpty()) {
                     WrappedHistoryText("Options: ${client.cachedConfigOptions.joinToString(", ") { it.name }}")
@@ -113,7 +114,7 @@ private fun BoxScope.AcpClientEditor(
         MosaicSettingsRenderer(dropdowns.mapKeys { (id, _) -> "default:$id" } + ("environment" to environment))
     }
     val options = environments.map {
-        UiChoiceOption(it.environmentId.value, "${it.displayName} · ${it.status}")
+        UiChoiceOption(it.environmentId.value, "${it.displayName} (${it.status})")
     }
     val enabled = !dialog.saving && !dialog.probing
     val launchEditable = enabled && dialog.isNew
@@ -173,7 +174,7 @@ private fun BoxScope.AcpClientEditor(
 }
 
 private fun AcpClientConfig.launchLabel(): String =
-    "${environmentName.ifBlank { environmentId }} · $command"
+    "$command on ${environmentName.ifBlank { environmentId }}"
 
 private fun AcpClientConfig.statusLabel(): String = if (online) "Online" else "Offline"
 

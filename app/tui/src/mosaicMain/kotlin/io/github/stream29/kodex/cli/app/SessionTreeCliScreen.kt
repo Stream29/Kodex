@@ -29,23 +29,17 @@ import com.jakewharton.mosaic.ui.Column
 import com.jakewharton.mosaic.ui.Row
 import com.jakewharton.mosaic.ui.Text
 import io.github.stream29.kodex.app.acp.AcpSessionTabViewModel
-import io.github.stream29.kodex.app.agent.contract.AgentSettingsViewModel
-import io.github.stream29.kodex.app.agent.contract.AgentViewModel
 import io.github.stream29.kodex.app.agent.contract.AgentWorkspaceSyncState
 import io.github.stream29.kodex.app.application.contract.ApplicationViewModel
 import io.github.stream29.kodex.app.application.contract.ApplicationPopupState
 import io.github.stream29.kodex.app.application.contract.ApplicationTab
-import io.github.stream29.kodex.app.application.contract.ApplicationTabSelection
 import io.github.stream29.kodex.app.application.contract.SidebarSettingsViewModel
-import io.github.stream29.kodex.app.session.contract.NewSessionViewModel
 import io.github.stream29.kodex.app.settings.contract.SettingsPage
 import io.github.stream29.kodex.cli.acp.MosaicAcpHistoryIndexPreview
 import io.github.stream29.kodex.cli.acp.MosaicAcpHistoryIndexState
 import io.github.stream29.kodex.cli.acp.MosaicAcpSession
 import io.github.stream29.kodex.cli.components.LazyListState
-import io.github.stream29.kodex.cli.components.TuiContextMenu
 import io.github.stream29.kodex.cli.components.TuiPopupHost
-import io.github.stream29.kodex.cli.components.TuiPopupMenuItem
 import io.github.stream29.kodex.cli.components.TuiTheme
 import io.github.stream29.kodex.cli.components.tuiColorSchemeFor
 import io.github.stream29.kodex.cli.schedules.rememberMosaicSchedulesCatalog
@@ -60,7 +54,6 @@ import io.github.stream29.kodex.cli.settings.ToolWindowSide
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
-import kotlinx.io.files.Path
 
 @Composable
 public actual fun SessionTreeCliScreen(
@@ -144,13 +137,7 @@ public actual fun SessionTreeCliScreen(
     val currentApplicationPopup by rememberUpdatedState(popup)
     val composerFocusRequester = remember(selectedAgent) { FocusRequester() }
     val currentComposerFocusRequester by rememberUpdatedState(composerFocusRequester)
-    val settingsOwner: AgentSettingsViewModel? =
-        if (navigation.selection == ApplicationTabSelection.NewSession) viewModel.newSession else selectedAgent
-    val runtimeConfiguration = when (settingsOwner) {
-        is AgentViewModel -> settingsOwner.runtimeConfiguration
-        is NewSessionViewModel -> settingsOwner.runtimeConfiguration
-        else -> null
-    }
+    val runtimeConfiguration = selectedAgent?.runtimeConfiguration
     val runtimeDropdowns = RuntimeConfigurationDropdowns.remember(runtimeConfiguration)
 
     fun runWindowCommand(command: suspend () -> Unit) {
@@ -233,9 +220,13 @@ public actual fun SessionTreeCliScreen(
     TuiTheme(colorScheme = tuiColorSchemeFor(terminal.theme)) {
         TuiPopupHost {
             val menuRenderer = remember(this) { MosaicApplicationMenuRenderer(this) }
-            val groupsRenderer = rememberMosaicSessionGroupsRenderer(
-                columns = (leftSidebarColumns - SessionSidebarSplitterColumns).coerceAtLeast(0),
-            )
+            val groupsRenderer = if (leftPanelVisible &&
+                (activeLeft == ToolWindowId.Sessions || activeLeft == ToolWindowId.Tasks)
+            ) key(activeLeft) {
+                rememberMosaicSessionGroupsRenderer(
+                    columns = (leftSidebarColumns - SessionSidebarSplitterColumns).coerceAtLeast(0),
+                )
+            } else null
             val schedulesRenderer = if (leftPanelVisible && activeLeft == ToolWindowId.Schedules) {
                 viewModel.schedulesCatalog?.let { rememberMosaicSchedulesCatalog(it, onOperationFailure) }
             } else null
@@ -321,14 +312,14 @@ public actual fun SessionTreeCliScreen(
                             ) { panelColumns ->
                                 if (leftPanelVisible && activeLeft == ToolWindowId.Tasks) {
                                     val catalog = viewModel.tasksCatalog
-                                    if (catalog == null) Text("Tasks unavailable", Modifier.width(panelColumns))
+                                    if (catalog == null || groupsRenderer == null) Text("Tasks unavailable", Modifier.width(panelColumns))
                                     else TasksCatalogContent(catalog, navigation.selectedSessionRef, groupsRenderer, onOperationFailure)
                                 } else if (leftPanelVisible && activeLeft == ToolWindowId.Schedules) {
                                     if (schedulesRenderer == null) Text("Schedules unavailable", Modifier.width(panelColumns))
                                     else schedulesRenderer.Content(panelColumns)
                                 } else if (leftPanelVisible && activeLeft == ToolWindowId.Sessions) {
                                     val catalog = viewModel.sessionCatalog
-                                    if (catalog == null) Text("Sessions unavailable", Modifier.width(panelColumns))
+                                    if (catalog == null || groupsRenderer == null) Text("Sessions unavailable", Modifier.width(panelColumns))
                                     else {
                                         val focus = collectSessionGroupFocus(viewModel, frame)
                                         SessionGroupsContent(
@@ -353,39 +344,14 @@ public actual fun SessionTreeCliScreen(
                                     }
                                 },
                                 newSession = { draft, submit ->
-                                    val settings by draft.settings.collectAsState()
-                                    val workspace = draft.workspace?.collectAsState()?.value
-                                    val draftSettings = if (workspace == null) settings else settings.copy(cwd = workspace.directory)
-                                    val selectedEnvId = workspace?.environmentId ?: draft.environmentId.collectAsState().value
-                                    val availableEnvironments by draft.environments.collectAsState()
-                                    NewSessionScreen(
+                                    MosaicNewSessionPage(
                                         viewModel = draft,
                                         columns = contentColumns,
                                         rows = contentRows,
                                         newLineKey = currentNewLineKey,
-                                        statusBarRows = { width ->
-                                            newSessionStatusBarRows(
-                                                columns = width,
-                                                settings = draftSettings,
-                                                selectedEnvironmentId = selectedEnvId,
-                                                environments = availableEnvironments,
-                                            )
-                                        },
                                         onSubmit = submit,
+                                        onBrowseWorkingDirectory = { rootActions.browseWorkingDirectory(draft) },
                                         onOpenSettings = { rootActions.openSettings(null) },
-                                        statusBar = { width ->
-                                            NewSessionStatusBar(
-                                                columns = width,
-                                                viewModel = draft,
-                                                dropdowns = runtimeDropdowns,
-                                                onBrowseWorkingDirectory = {
-                                                    rootActions.browseWorkingDirectory(draft)
-                                                },
-                                                onOpenSettings = {
-                                                    rootActions.openSettings(null)
-                                                },
-                                            )
-                                        },
                                     )
                                 },
                                 agentTab = { selected ->
@@ -537,7 +503,7 @@ public actual fun SessionTreeCliScreen(
                 },
                 onOperationFailure = onOperationFailure,
             )
-            groupsRenderer.Overlays()
+            groupsRenderer?.Overlays()
             schedulesRenderer?.Overlays()
             ApplicationMenusContent(
                 viewModel = viewModel,

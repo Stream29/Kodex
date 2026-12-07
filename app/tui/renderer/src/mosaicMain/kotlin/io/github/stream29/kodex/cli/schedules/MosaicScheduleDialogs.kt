@@ -22,6 +22,7 @@ import io.github.stream29.kodex.cli.components.TuiDropdownMenu
 import io.github.stream29.kodex.cli.components.TuiTheme
 import io.github.stream29.kodex.cli.components.rememberTuiDropdownState
 import io.github.stream29.kodex.cli.history.WrappedHistoryText
+import io.github.stream29.kodex.cli.sessioncatalog.visiblePathText
 import io.github.stream29.kodex.cli.settings.SettingsActionButton
 import io.github.stream29.kodex.cli.settings.SettingsDangerButton
 import io.github.stream29.kodex.cli.settings.SettingsDropdownField
@@ -81,7 +82,7 @@ internal fun BoxScope.DeleteScheduleDialog(
     onDelete: () -> Unit,
 ) {
     SettingsModalDialogFrame("Delete schedule", 56, onDismiss, scrollContent = true, content = {
-        WrappedHistoryText("Delete “${entry.title().asSingleLine()}” from ${group.title.asSingleLine()}?")
+        WrappedHistoryText("Delete “${entry.title().visiblePathText()}” from ${group.title.visiblePathText()}?")
         TuiDialogActionRow(Modifier.fillMaxWidth()) {
             SettingsActionButton("Cancel", autoFocus = true, onClick = onDismiss)
             SettingsDangerButton("Delete", onClick = onDelete)

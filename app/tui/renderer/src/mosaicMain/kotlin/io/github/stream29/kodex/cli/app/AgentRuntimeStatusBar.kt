@@ -21,7 +21,6 @@ import io.github.stream29.kodex.cli.components.SettingsLabel
 import io.github.stream29.kodex.cli.components.SettingsStatusButton
 import io.github.stream29.kodex.cli.components.StatusBarLayout
 import io.github.stream29.kodex.cli.components.TuiButton
-import io.github.stream29.kodex.cli.components.TuiDropdownTrigger
 import io.github.stream29.kodex.cli.components.TuiTheme
 import io.github.stream29.kodex.cli.components.WorkingDirectoryStatusButton
 import io.github.stream29.kodex.cli.components.buttonWidth
@@ -42,6 +41,7 @@ internal class MosaicAgentStatusRenderer(
     private val dropdowns: RuntimeConfigurationDropdowns,
     private val workspaceSyncState: AgentWorkspaceSyncState = AgentWorkspaceSyncState.Synced,
     private val onRetryWorkspaceSync: () -> Unit = {},
+    private val workspaceNameOverride: String? = null,
 ) : AgentStatusRenderer {
     @Composable
     override fun Frame(regular: @Composable () -> Unit, settings: @Composable () -> Unit) {
@@ -95,15 +95,7 @@ internal class MosaicAgentStatusRenderer(
         selectedEnvironmentId: String,
         environments: List<EnvironmentDescriptor>,
         onSelectEnvironment: (String) -> Unit,
-    ) {
-        TuiDropdownTrigger(
-            dropdownState = dropdowns.environment,
-            label = newSessionEnvironmentStatusLabel(selectedEnvironmentId, environments, columns),
-            modifier = Modifier.background(SessionButtonBackground),
-            color = SessionButtonForeground,
-            enabled = environments.any { it.status == EnvironmentStatus.Online },
-        )
-    }
+    ) = Unit // The draft chooses its target only inside Workspace.
 
     @Composable
     override fun Directory(directory: String, onBrowse: () -> Unit) {
@@ -127,7 +119,7 @@ internal class MosaicAgentStatusRenderer(
             syncState is AgentWorkspaceSyncState.Unsynced
         val colors = TuiTheme.colorScheme
         TuiButton(
-            label = workspaceButtonLabel(environmentName, directory, columns),
+            label = workspaceButtonLabel(workspaceNameOverride ?: environmentName, directory, columns),
             modifier = Modifier.background(if (warning) colors.error else SessionButtonBackground),
             color = if (warning) colors.onError else SessionButtonForeground,
             enabled = browseEnabled,

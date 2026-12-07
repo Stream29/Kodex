@@ -4,6 +4,7 @@ import com.jakewharton.mosaic.layout.height
 import com.jakewharton.mosaic.layout.width
 import com.jakewharton.mosaic.modifier.Modifier
 import de.infix.testBalloon.framework.core.testSuite
+import de.infix.testBalloon.framework.core.TestCompartment
 import com.jakewharton.mosaic.terminal.MouseEvent
 import com.jakewharton.mosaic.testing.runMosaicTest
 import io.github.stream29.kodex.app.agent.contract.AgentCoreSyncState
@@ -29,8 +30,9 @@ import kotlinx.coroutines.withTimeout
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
+import kotlin.time.Duration.Companion.seconds
 
-val agentRuntimeStatusBarTest by testSuite {
+val agentRuntimeStatusBarTest by testSuite(compartment = { TestCompartment.RealTime }) {
     test("busy recovery displays reconnecting instead of the previous running controls") {
         val fixture = startRpcFrontendFixture(this)
         try {
@@ -169,8 +171,8 @@ val agentRuntimeStatusBarTest by testSuite {
                             }
                         }
                     }
-                    withTimeout(5_000) {
-                        while ("Metrics history" !in snapshot) snapshot = awaitSnapshot()
+                    withTimeout(6_000) {
+                        while ("Metrics history" !in snapshot) snapshot = awaitSnapshot(5.seconds)
                     }
                     val measured = agentRuntimeStatusBarRows(
                         columns, agent.state.value, false, settings, metrics, agent.environmentId.value, agent.environment.value,

@@ -59,7 +59,7 @@ public actual fun NewSessionScreen(
         val scroll = remember { ScrollState() }
         Box(modifier = Modifier.width(columns).height(rows).clipToBounds(), contentAlignment = Alignment.Center) {
             Column(Modifier.width(groupWidth).verticalScroll(scroll)) {
-                Text("Select an online daemon to continue.", textStyle = TuiTheme.typography.supporting)
+                Text("Select an online workspace to continue.", textStyle = TuiTheme.typography.supporting)
                 statusBar(groupWidth)
             }
         }

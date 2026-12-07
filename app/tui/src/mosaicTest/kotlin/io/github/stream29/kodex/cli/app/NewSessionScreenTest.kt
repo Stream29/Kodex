@@ -26,7 +26,10 @@ import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.app.agent.contract.ComposerLifecycle
 import io.github.stream29.kodex.app.agent.contract.ComposerViewModel
 import io.github.stream29.kodex.app.session.contract.NewSessionViewModel
+import io.github.stream29.kodex.app.session.contract.NewSessionWorkspace
 import io.github.stream29.kodex.app.ui.WithMosaicComponentRenderers
+import io.github.stream29.kodex.app.workingdirectory.contract.WorkspaceTarget
+import io.github.stream29.kodex.app.workingdirectory.contract.WorkspaceTargetOption
 import io.github.stream29.kodex.cli.components.TuiButton
 import io.github.stream29.kodex.cli.settings.NewLineKey
 import io.github.stream29.kodex.env.protocol.EnvironmentCapabilities
@@ -55,7 +58,8 @@ val newSessionScreenTest by testSuite {
                 EnvironmentCapabilities(), EnvironmentStatus.Offline,
             )
             val draft = object : NewSessionViewModel by fixture.newSession() {
-                override val environmentId = MutableStateFlow("")
+                override val workspace = MutableStateFlow(NewSessionWorkspace("", "/work"))
+                override val workspaceTargets = MutableStateFlow(emptyList<WorkspaceTargetOption>())
                 override val environments = MutableStateFlow(listOf(daemon))
                 override val daemonRegistrationCommand = "kodex daemon register --backend-url https://example.test --env-id workshop"
             }
@@ -79,9 +83,11 @@ val newSessionScreenTest by testSuite {
                 sendKeyEvent(KeyboardEvent(codepoint = 13))
                 assertEquals(0, submissions)
                 draft.environments.value = listOf(daemon.copy(status = EnvironmentStatus.Online))
-                val noSelection = awaitNewSessionSnapshot("online, selection pending") { "Select an online daemon" in it }
+                val workshop = WorkspaceTarget.BuiltIn(daemon.environmentId.value)
+                draft.workspaceTargets.value = listOf(WorkspaceTargetOption(workshop, "Workshop", online = true))
+                val noSelection = awaitNewSessionSnapshot("online, selection pending") { "Select an online workspace" in it }
                 assertFalse("retained prompt" in noSelection)
-                draft.environmentId.value = daemon.environmentId.value
+                draft.workspace.value = NewSessionWorkspace(workshop, "/work")
                 awaitNewSessionSnapshot("editor resumes with retained draft") { "retained prompt" in it }
                 assertEquals("retained prompt", draft.composer.state.value.text)
                 assertEquals(0, submissions)

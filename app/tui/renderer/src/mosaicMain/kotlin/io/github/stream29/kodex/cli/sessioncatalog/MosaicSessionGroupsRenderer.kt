@@ -55,7 +55,6 @@ import io.github.stream29.kodex.cli.components.runningIndicatorLabel
 import io.github.stream29.kodex.cli.components.tuiInteractionTextStyle
 import io.github.stream29.kodex.cli.components.tuiPopupAnchor
 import io.github.stream29.kodex.cli.components.wrapToTerminalWidth
-import io.github.stream29.kodex.cli.sessiondelete.SessionDeletePopup
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.utils.terminaltext.terminalCellWidth
 import kotlinx.coroutines.delay
@@ -118,7 +117,7 @@ private class MosaicSessionGroupsRendererImpl(
             }
         }
         val runningFrame = rememberRunningIndicatorFrame(hasVisibleRunning)
-        DisposableEffect(this) {
+        DisposableEffect(this, title) {
             onDispose {
                 archiveMenu = null
                 pathHover = null
@@ -136,8 +135,8 @@ private class MosaicSessionGroupsRendererImpl(
                 items(rows, key = SessionGroupRow::mosaicKey, contentType = SessionGroupRow::mosaicType) { row ->
                     when (row) {
                         SessionGroupRow.Loading -> SessionCatalogLoadingIndicator()
-                        SessionGroupRow.Empty -> Text("No persisted sessions", color = TuiTheme.colorScheme.onSurface)
-                        is SessionGroupRow.TaskHeader -> Text(row.title, textStyle = TuiTheme.typography.headline)
+                        SessionGroupRow.Empty -> EllipsizedText("No persisted sessions", color = TuiTheme.colorScheme.onSurface)
+                        is SessionGroupRow.TaskHeader -> EllipsizedText(row.title, textStyle = TuiTheme.typography.headline)
                         is SessionGroupRow.EnvironmentHeader -> EnvironmentHeader(
                             row, width, runningFrame, onToggleEnvironment, onNewInEnvironment,
                         )
@@ -149,14 +148,15 @@ private class MosaicSessionGroupsRendererImpl(
                         }
                         is SessionGroupRow.Entry -> {
                             val frame = if (row.entry.running) runningFrame.value else RunningIndicatorFrames.first()
-                            if (width < SessionGroupIndent + 2) {
+                            val indent = if (row.taskStatus == null) SessionGroupIndent else 0
+                            if (width <= indent + 2) {
                                 Text("", modifier = Modifier.height(1))
                             } else {
                                 SessionCatalogRow(
                                     entry = row.entry,
-                                    maximumLabelColumns = width - SessionGroupIndent - 2,
+                                    maximumLabelColumns = width - indent - 2,
                                     runningIndicatorFrame = frame,
-                                    indentColumns = if (row.taskStatus == null) SessionGroupIndent else 0,
+                                    indentColumns = indent,
                                     selected = row.selected,
                                     onClick = { onOpen(row) },
                                     onOpenContextMenu = { anchor, position ->
@@ -449,7 +449,7 @@ private object GroupPathPopupPosition : TuiPopupPositionProvider by
 }
 
 /** The shared content owns the request; this only moves its drawing to the Mosaic host. */
-private class HostOverlaySlot {
+internal class HostOverlaySlot {
     private var content by mutableStateOf<State<@Composable () -> Unit>?>(null)
     val isPublished: Boolean get() = content != null
 
@@ -544,4 +544,4 @@ private fun LazyListState.contains(row: SessionGroupRow): Boolean {
     return layoutInfo.visibleItemsInfo.any { it.key == key }
 }
 
-private fun String.visiblePathText(): String = replace('\r', '␍').replace('\n', '␊').replace('\t', '␉')
+internal fun String.visiblePathText(): String = replace('\r', '␍').replace('\n', '␊').replace('\t', '␉')

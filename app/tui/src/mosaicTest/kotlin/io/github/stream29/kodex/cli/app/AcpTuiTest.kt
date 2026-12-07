@@ -6,28 +6,34 @@ import com.jakewharton.mosaic.modifier.Modifier
 import com.jakewharton.mosaic.terminal.AnsiLevel
 import com.jakewharton.mosaic.terminal.KeyboardEvent
 import com.jakewharton.mosaic.terminal.MouseEvent
+import com.jakewharton.mosaic.terminal.PasteEvent
 import com.jakewharton.mosaic.terminal.Terminal
-import com.jakewharton.mosaic.ui.Box
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.acp.contract.*
 import io.github.stream29.kodex.app.acp.*
 import io.github.stream29.kodex.app.application.contract.*
+import io.github.stream29.kodex.app.faketest.FakeDaemonId
+import io.github.stream29.kodex.app.faketest.startFakeRpcFrontendFixture
 import io.github.stream29.kodex.app.pathpicker.contract.*
 import io.github.stream29.kodex.app.pathpicker.createDirectoryPickerViewModel
 import io.github.stream29.kodex.app.session.contract.AgentTabViewModel
+import io.github.stream29.kodex.app.session.contract.NewSessionViewModelArguments
 import io.github.stream29.kodex.app.session.contract.PersistedSessionViewModel
+import io.github.stream29.kodex.app.sessioncatalog.contract.SessionRef
+import io.github.stream29.kodex.app.sessiondelete.contract.SessionDeleteDependencies
+import io.github.stream29.kodex.app.sessiondelete.createSessionDeleteViewModel
 import io.github.stream29.kodex.app.sessionrename.contract.SessionRenameViewModel
 import io.github.stream29.kodex.app.sessionrename.createSessionRenameViewModel
 import io.github.stream29.kodex.app.settings.contract.SettingsPage
 import io.github.stream29.kodex.app.settings.contract.SettingsViewModel
 import io.github.stream29.kodex.app.ui.WithMosaicComponentRenderers
-import io.github.stream29.kodex.app.workingdirectory.createWorkspaceDirectoryViewModel
-import io.github.stream29.kodex.cli.acp.MosaicAcpCatalog
+import io.github.stream29.kodex.app.workingdirectory.contract.TargetDirectoryViewModel
+import io.github.stream29.kodex.app.workingdirectory.contract.WorkspaceTarget
 import io.github.stream29.kodex.cli.acp.MosaicAcpSession
 import io.github.stream29.kodex.cli.components.LazyListState
+import io.github.stream29.kodex.cli.newsession.DefaultNewSessionViewModelFactory
 import io.github.stream29.kodex.cli.settings.NewLineKey
-import io.github.stream29.kodex.cli.settings.ToolWindowId
 import io.github.stream29.kodex.env.protocol.EnvironmentCapabilities
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentId
@@ -38,6 +44,9 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.test.*
@@ -45,43 +54,170 @@ import kotlin.time.Duration.Companion.seconds
 import kotlin.time.Instant
 
 val acpTuiTest by testSuite(compartment = { TestCompartment.RealTime }) {
-    test("ACP catalog and launcher share navigation with the built-in tab; closing does not stop") {
-        withSettingsApplication { app ->
-            val builtIn = app.viewModel.submitRendererSession("Built-in")
-            val builtInLabel = "[${builtIn.name.value}]"
-            val acp = RecordingAcpTab(acpSummary())
+    test("one New Session surface creates both kinds through Workspace and retains its draft while switching") {
+        withSettingsApplication { settingsApp ->
+            val scope = CoroutineScope(currentCoroutineContext())
+            val rpc = startFakeRpcFrontendFixture(scope, seed = { backend, _ ->
+                backend.upsertEnvironment(acpEnvironment(FakeDaemonId, EnvironmentStatus.Online))
+                backend.upsertEnvironment(acpEnvironment("remote", EnvironmentStatus.Online))
+            })
             val profiles = listOf(
-                acpClient("daily", "Daily"),
+                acpClient("daily", "Daily").copy(environmentId = FakeDaemonId, environmentName = FakeDaemonId),
                 acpClient("review", "Review").copy(environmentId = "remote", environmentName = "remote"),
-                acpClient("offline", "Spare", online = false),
+                acpClient("offline", "Spare", online = false).copy(environmentId = "remote"),
             )
             val business = RecordingAcpBusiness(profiles)
             val releaseProbe = CompletableDeferred<Unit>()
             business.beforeProbe = { if (it == "review") releaseProbe.await() }
-            val scope = CoroutineScope(currentCoroutineContext())
-            val launcher = createNewAcpSessionViewModel(
-                scope, business, resolveDefaultDirectory = { "/workspace" }, onCreated = {},
-            )
+            val settings = settingsApp.viewModel.openSettingsPopup(null, SettingsPage.Acp)
             val clients = createAcpConfigViewModel(scope, business)
+            val acpSettings = object : SettingsViewModel by settings.viewModel {
+                override val acp = clients
+            }
+            val root = createApplicationViewModel(
+                rpc.sessions, DefaultNewSessionViewModelFactory(rpc.views, rpc.sessions, rpc.global, rpc, business),
+                { acpSettings }, { error("Unexpected login") },
+                { path, id ->
+                    acpTuiPicker(rpc, if (path == "~" && id == FakeDaemonId) rpc.root.toString() else path, id)
+                },
+                NewSessionViewModelArguments(rpc.root.toString(), FakeDaemonId), rpc, acpBusiness = business,
+            )
+            try {
+                val draft = root.newSession
+                withTimeout(5_000) { draft.workspaceTargets.first { it.size >= 5 } }
+                root.openNewSession(FakeDaemonId, "/workspace")
+                runSettingsRootTest {
+                    state.size.value = Terminal.Size(120, 40)
+                    setContentAndSnapshot {
+                        SessionTreeCliScreen(root, MutableStateFlow(NewLineKey.ShiftEnter), settingsApp.sidebarSettings,
+                            onOperationFailure = { throw it })
+                    }
+                    val initial = awaitRootText("[$FakeDaemonId:/workspace]")
+                    assertTrue("[ask user]" in initial, initial)
+                    sendPasteEvent(PasteEvent("Preserved draft\nfor review"))
+                    awaitRootText("for review")
+                    val revision = draft.composer.state.value.revision
+                    suspend fun choices(workspace: String, target: String): String {
+                        clickText(awaitRootText(workspace), workspace)
+                        clickText(awaitRootText("[$target ▾]"), "[$target ▾]")
+                        return awaitRootText("Manage ACP clients in Settings…")
+                    }
+                    val workspace = "[$FakeDaemonId:/workspace]"
+                    val pickerMenu = choices(workspace, FakeDaemonId)
+                    val picker = assertIs<TargetDirectoryViewModel>(
+                        assertIs<ApplicationPopupState.WorkingDirectory>(root.popup.value).viewModel,
+                    )
+                    val offline = "remote (Spare) (offline)"
+                    val offlineRow = pickerMenu.lines().indexOfFirst { offline in it }
+                    assertTrue(offlineRow >= 0, pickerMenu)
+                    val offlineColumn = pickerMenu.lines()[offlineRow].indexOf(offline)
+                    sendMouseEvent(MouseEvent(offlineColumn, offlineRow, MouseEvent.Type.Press, MouseEvent.Button.Left))
+                    sendMouseEvent(MouseEvent(offlineColumn, offlineRow, MouseEvent.Type.Release))
+                    val afterDisabled = withTimeoutOrNull(200) { awaitSnapshot() }
+                        ?: draw().render(AnsiLevel.NONE, supportsKittyUnderlines = false)
+                    assertEquals(WorkspaceTarget.BuiltIn(FakeDaemonId), picker.draft.value.selectedTarget)
+                    if ("Manage ACP clients in Settings…" !in afterDisabled) {
+                        clickText(awaitRootText("[$FakeDaemonId ▾]"), "[$FakeDaemonId ▾]")
+                    }
+                    clickText(awaitRootText("Manage ACP clients in Settings…"), "remote (Review)")
+                    val filtered = awaitRootText("/remote/home")
+                    assertTrue("[picked/]" in filtered, filtered)
+                    sendKeyEvent(KeyboardEvent(codepoint = 'p'.code))
+                    clickText(awaitRootText("Filter: p"), "[picked/]")
+                    assertEquals("/workspace", draft.workspace?.value?.directory)
+                    clickText(awaitRootText("/remote/home/picked"), "[Select]")
+                    awaitRootText("Loading client options…")
+                    releaseProbe.complete(Unit)
+                    val parameter = awaitRootText("[Model: Fast]")
+                    assertFalse("[ask user]" in parameter, parameter)
+                    assertTrue("[remote (acp):/remote/home/picked]" in parameter, parameter)
+                    assertTrue("for review" in parameter, parameter)
+                    assertEquals(revision, draft.composer.state.value.revision)
+                    clickText(parameter, "[Model: Fast]")
+                    clickText(awaitRootText("Careful"), "Careful")
+                    clickText(awaitRootText("[Thinking Level: Low]"), "[Thinking Level: Low]")
+                    clickText(awaitRootText("High"), "High")
+                    clickText(awaitRootText("[Mode: Plan]"), "[Mode: Plan]")
+                    clickText(awaitRootText("Execute"), "Execute")
+                    assertTrue(business.spawns.isEmpty())
+                    // Return focus from the footer to the same composer before submitting.
+                    clickText(awaitRootText("for review"), "for review")
+                    sendKeyEvent(KeyboardEvent(codepoint = 13))
+                    awaitRootText("[ACP: ACP demo]")
+                    assertIs<ApplicationTab.AcpSession>(root.navigation.value.selectedApplicationTab)
+                    assertEquals(listOf(RecordedSpawn("review", "/remote/home/picked",
+                        mapOf("model" to "careful", "thought_level" to "high", "mode" to "execute"), "Preserved draft\nfor review")),
+                        business.spawns)
+
+                    clickText(awaitRootText("[+]"), "[+]")
+                    val acpWorkspace = "[remote (acp):/remote/home/picked]"
+                    val manage = choices(acpWorkspace, "remote (Review)")
+                    clickText(manage, "Manage ACP clients in Settings…")
+                    clickText(awaitRootText("ACP clients"), "[Close]")
+                    val reopened = choices(acpWorkspace, "remote (Review)")
+                    val builtInChoice = assertNotNull(Regex("\\[remote *]").find(reopened), reopened)
+                    clickText(reopened, builtInChoice.value)
+                    clickText(awaitRootText("[remote ▾]"), "[Select]")
+                    val builtIn = awaitRootText("[ask user]")
+                    assertFalse("Model: Fast" in builtIn, builtIn)
+                    assertTrue("[remote:/remote/home/picked]" in builtIn, builtIn)
+                    // Select a local directory in the same picker before submitting to the built-in backend.
+                    val local = choices("[remote:/remote/home/picked]", "remote")
+                    val localChoice = assertNotNull(Regex("\\[$FakeDaemonId *]").find(local), local)
+                    clickText(local, localChoice.value)
+                    clickText(awaitRootText("[$FakeDaemonId ▾]"), "[Select]")
+                    assertEquals(rpc.root.toString(), draft.workspace?.value?.directory)
+                    val composer = awaitRootText("> ").lines()
+                    val composerRow = composer.indexOfFirst { "> " in it }
+                    val composerColumn = composer[composerRow].indexOf("> ") + 2
+                    sendMouseEvent(MouseEvent(composerColumn, composerRow, MouseEvent.Type.Press, MouseEvent.Button.Left))
+                    sendMouseEvent(MouseEvent(composerColumn, composerRow, MouseEvent.Type.Release))
+                    sendPasteEvent(PasteEvent("Built-in through this same composer"))
+                    awaitRootText("Built-in through this same composer")
+                    sendKeyEvent(KeyboardEvent(codepoint = 13))
+                    withTimeoutOrNull(5_000) {
+                        while (root.navigation.value.selectedApplicationTab !is ApplicationTab.BuiltInAgent) {
+                            withTimeoutOrNull(100) { awaitSnapshot() }
+                        }
+                    }
+                    assertIs<ApplicationTab.BuiltInAgent>(
+                        root.navigation.value.selectedApplicationTab, draw().render(AnsiLevel.NONE, supportsKittyUnderlines = false),
+                    )
+                    assertEquals(1, business.spawns.size)
+                }
+            } finally {
+                root.shutdown()
+                clients.close()
+                rpc.closeAndJoin()
+            }
+        }
+    }
+
+    test("ACP and built-in tabs share navigation; closing does not stop") {
+        withSettingsApplication { app ->
+            val builtIn = app.viewModel.submitRendererSession("Built-in")
+            val builtInLabel = "[${builtIn.name.value}]"
+            val acp = RecordingAcpTab(acpSummary())
+            val scope = CoroutineScope(currentCoroutineContext())
+            val clients = createAcpConfigViewModel(scope, RecordingAcpBusiness(listOf(acpClient("daily", "Daily"))))
             val tabCommands = mutableListOf<String>()
             val failures = mutableListOf<Throwable>()
             val rejectedRename = IllegalStateException("Rename unavailable")
             var rejectRename = true
             val root = object : ApplicationViewModel by app.viewModel {
-                override val navigation = MutableStateFlow(app.viewModel.navigation.value)
+                override val navigation = MutableStateFlow(app.viewModel.navigation.value.let {
+                    it.copy(tabs = it.tabs + ApplicationTab.AcpSession(acp), selection = ApplicationTabSelection.SelectedTab(1))
+                })
                 override val popup = MutableStateFlow<ApplicationPopupState>(ApplicationPopupState.Closed)
-                override val newAcpSession = launcher
-                override val acpCatalog = RecordingAcpCatalog(
-                    acp.state.value.session!!,
-                    onOpen = {
-                        val tabs = navigation.value.tabs
-                        navigation.value = navigation.value.copy(
-                            tabs = tabs + ApplicationTab.AcpSession(acp),
-                            selection = ApplicationTabSelection.SelectedTab(tabs.size),
-                        )
-                    },
-                    onNew = { navigation.value = navigation.value.copy(selection = ApplicationTabSelection.NewAcpSession) },
-                )
+
+                override suspend fun openAcpSession(sessionId: AcpSessionId): AcpSessionTabViewModel? {
+                    assertEquals(acp.sessionId, sessionId)
+                    val tabs = navigation.value.tabs
+                    navigation.value = navigation.value.copy(
+                        tabs = tabs + ApplicationTab.AcpSession(acp), selection = ApplicationTabSelection.SelectedTab(tabs.size),
+                    )
+                    return acp
+                }
 
                 override suspend fun selectTab(target: AgentTabViewModel): Boolean {
                     assertSame(builtIn, target)
@@ -130,44 +266,18 @@ val acpTuiTest by testSuite(compartment = { TestCompartment.RealTime }) {
                     }).also { popup.value = it }
                 }
 
-                override suspend fun openDeleteAcpSessionPopup(target: AcpSessionTabViewModel): ApplicationPopupState.DeleteAcpSession {
+                override suspend fun openDeleteAcpSessionPopup(target: AcpSessionTabViewModel): ApplicationPopupState.DeleteSession {
                     assertSame(acp, target)
                     assertIs<AcpSessionStateValue.Idle>(target.state.value.session?.state)
                     tabCommands += "open delete"
-                    val child = object : AcpSessionDeleteViewModel {
-                        override val sessionId = target.sessionId
-                        override val name = target.state.value.session?.title
-                        override var isActive = true
-                            private set
-                        override suspend fun delete(): Boolean {
+                    val child = createSessionDeleteViewModel(SessionRef.Acp(target.sessionId), target.state.value.session?.title,
+                        SessionDeleteDependencies {
+                            assertEquals(SessionRef.Acp(target.sessionId), it)
                             tabCommands += "delete"
                             closeAcpTab(target)
-                            close()
-                            popup.value = ApplicationPopupState.Closed
-                            return true
-                        }
-                        override fun close() { isActive = false }
-                    }
-                    return ApplicationPopupState.DeleteAcpSession(child).also { popup.value = it }
-                }
-
-                override suspend fun openNewAcpWorkingDirectoryPopup(): ApplicationPopupState.WorkingDirectory {
-                    val state = launcher.state.value
-                    val picker = createWorkspaceDirectoryViewModel(
-                        state.selectedClient!!.id, state.cwd,
-                        MutableStateFlow(profiles.map { client ->
-                            acpEnvironment(client.id, if (client.online) EnvironmentStatus.Online else EnvironmentStatus.Offline)
-                                .copy(displayName = "ACP Client: ${client.name}" + if (client.online) " · Online" else "")
-                        }),
-                        canChangeEnvironment = true,
-                        createPicker = { path, id ->
-                            acpTuiPicker(scope, path, profiles.first { it.id == id }.environmentId)
-                        },
-                    ) { id, dir ->
-                        launcher.selectClient(profiles.first { it.id == id })
-                        launcher.setWorkingDirectory(dir)
-                    }
-                    return ApplicationPopupState.WorkingDirectory(picker).also { popup.value = it }
+                            true
+                        })
+                    return ApplicationPopupState.DeleteSession(child).also { popup.value = it }
                 }
 
                 override suspend fun openSettingsPopup(
@@ -193,61 +303,6 @@ val acpTuiTest by testSuite(compartment = { TestCompartment.RealTime }) {
                 state.size.value = Terminal.Size(120, 40)
                 val newLineKey = MutableStateFlow(NewLineKey.ShiftEnter)
                 setContentAndSnapshot { SessionTreeCliScreen(root, newLineKey, app.sidebarSettings, onOperationFailure = failures::add) }
-                clickText(awaitRootText("[ACP Sessions]"), "[ACP Sessions]")
-                clickText(awaitRootText("[+]"), "[+]")
-                val launcherScreen = awaitRootText("Start a new ACP session")
-                assertTrue("[New ACP Session]" in launcherScreen.lineSequence().first(), launcherScreen)
-                assertEquals(ToolWindowId.Tasks, app.sidebarSettings.state.value.activeLeft)
-                assertTrue("Describe a task to work on together." in launcherScreen)
-                sendKeyEvent(KeyboardEvent(codepoint = 'X'.code))
-                awaitRootText("X")
-                sendKeyEvent(KeyboardEvent(codepoint = 13, modifiers = KeyboardEvent.ModifierShift))
-                awaitSnapshot()
-                sendKeyEvent(KeyboardEvent(codepoint = 'Y'.code))
-                awaitRootText("Y")
-                assertEquals("X\nY", launcher.state.value.initialPrompt)
-                assertTrue(business.spawns.isEmpty())
-
-                val workspace = awaitRootText("[Daily:/workspace]")
-                assertFalse("[Client: Daily]" in workspace, workspace)
-                clickText(workspace, "[Daily:/workspace]")
-                val selector = "[ACP Client: Daily · Online ▾]"
-                clickText(awaitRootText(selector), selector)
-                val clientChoices = awaitRootText("ACP Client: Review · Online")
-                assertTrue("ACP Client: Spare (offline)" in clientChoices, clientChoices)
-                clickText(clientChoices, "ACP Client: Review · Online")
-                clickText(awaitRootText("[picked/]"), "[picked/]")
-                assertEquals("daily", launcher.state.value.selectedClient?.id)
-                assertEquals("/workspace", launcher.state.value.cwd)
-                clickText(awaitRootText("/remote/home/picked"), "[Select]")
-                awaitRootText("Probing ACP options…")
-                releaseProbe.complete(Unit)
-                val paired = awaitRootText("[Fast Low]")
-                assertFalse("Thinking Level:" in paired, paired)
-                clickText(paired, "[Fast Low]")
-                clickText(awaitRootText("Careful"), "Careful")
-                assertTrue(launcher.state.value.configOverrides.isEmpty())
-                clickText(awaitRootText("High"), "High")
-                awaitRootText("[Careful High]")
-                clickText(awaitRootText("[Plan]"), "[Plan]")
-                clickText(awaitRootText("Execute"), "Execute")
-                val configured = awaitRootText("[Careful High]")
-                for (label in listOf("[Review:/remote/home/picked]", "[Execute]", "[Settings]", "[Send]")) {
-                    assertTrue(label in configured, configured)
-                }
-                clickText(configured, "[Send]")
-                awaitRootText("[Plan]")
-                assertEquals(
-                    listOf(RecordedSpawn("review", "/remote/home/picked",
-                        mapOf("model" to "careful", "thought_level" to "high", "mode" to "execute"), "X\nY")),
-                    business.spawns,
-                )
-                clickText(awaitRootText("[Settings]"), "[Settings]")
-                val settings = awaitRootText("sandbox · agy")
-                assertTrue("ACP clients" in settings && "Online" in settings, settings)
-                clickText(awaitRootText("[Close]"), "[Close]")
-
-                clickText(awaitRootText("[ACP demo"), "[ACP demo")
                 val mixed = awaitRootText("[ACP: ACP demo]").lineSequence().first()
                 assertTrue(mixed.indexOf(builtInLabel) in 0 until mixed.indexOf("[ACP: ACP demo]"), mixed)
                 acp.composer.update("Unsent ACP draft")
@@ -276,7 +331,7 @@ val acpTuiTest by testSuite(compartment = { TestCompartment.RealTime }) {
                 assertSame(builtIn, assertIs<ApplicationTab.BuiltInAgent>(root.navigation.value.tabs.single()).tab)
                 assertEquals(0, acp.stops)
 
-                root.acpCatalog.openSession(acp.sessionId)
+                root.openAcpSession(acp.sessionId)
                 clickText(openTabMenu("ACP demo"), "Rename Session")
                 awaitRootText("Rename session")
                 val rename = assertIs<ApplicationPopupState.RenameSession>(root.popup.value)
@@ -301,22 +356,20 @@ val acpTuiTest by testSuite(compartment = { TestCompartment.RealTime }) {
                 val runningMenu = openTabMenu("ACP demo!")
                 assertTrue("Delete Session" in runningMenu)
                 assertSame(ApplicationPopupState.Closed, root.popup.value)
-                sendKeyEvent(KeyboardEvent(codepoint = KeyboardEvent.Up)) // Wrap from Rename; skip disabled Delete.
-                awaitSnapshot()
-                sendKeyEvent(KeyboardEvent(codepoint = 13))
-                awaitRootText(builtInLabel)
+                clickText(runningMenu, "Archive Session and close tab")
+                withTimeout(5_000) { root.navigation.first { it.selectedTab === builtIn } }
                 assertEquals(listOf("open rename", "rename", "archive"), tabCommands)
                 assertSame(builtIn, root.navigation.value.selectedTab)
 
                 acp.state.value = acp.state.value.copy(session = idle.copy(archived = true))
-                root.acpCatalog.openSession(acp.sessionId)
+                root.openAcpSession(acp.sessionId)
                 clickText(openTabMenu("ACP demo!"), "Unarchive Session")
                 assertFalse(checkNotNull(acp.state.value.session).archived)
                 assertSame(acp, assertIs<ApplicationTab.AcpSession>(root.navigation.value.selectedApplicationTab).tab)
 
                 clickText(openTabMenu("ACP demo!"), "Delete Session")
                 val confirmation = awaitRootText("Delete ACP demo!?")
-                assertTrue("Permanently deletes Kodex's session record" in confirmation, confirmation)
+                assertTrue("session record and history" in confirmation && "workspace files" in confirmation, confirmation)
                 sendKeyEvent(KeyboardEvent(codepoint = 13)) // Cancel has initial focus.
                 awaitRootText("[ACP: ACP demo!]")
                 assertSame(ApplicationPopupState.Closed, root.popup.value)
@@ -328,7 +381,6 @@ val acpTuiTest by testSuite(compartment = { TestCompartment.RealTime }) {
                 assertEquals(0, acp.stops)
             } } finally {
                 (root.popup.value as? ApplicationPopupState.WorkingDirectory)?.viewModel?.close()
-                launcher.close()
                 clients.close()
             }
         }
@@ -360,9 +412,9 @@ val acpTuiTest by testSuite(compartment = { TestCompartment.RealTime }) {
                     clickText(page, "[Add]")
                     awaitRootText("Add ACP client")
                     for (char in "New profile") sendKeyEvent(KeyboardEvent(codepoint = char.code))
-                    clickText(awaitRootText("New profile"), "[sandbox · Online]")
-                    clickText(awaitRootText("spare · Online"), "spare · Online")
-                    clickText(awaitRootText("[spare · Online]"), "[Save]")
+                    clickText(awaitRootText("New profile"), "[sandbox (Online)]")
+                    clickText(awaitRootText("spare (Online)"), "spare (Online)")
+                    clickText(awaitRootText("[spare (Online)]"), "[Save]")
                     clickText(awaitRootText("[New profile]"), "[New profile]")
                     clickText(awaitRootText("ACP client details"), "[Probe options]")
                     clickText(awaitRootText("Options: Model, Thinking Level, Mode"), "[Edit]")
@@ -445,7 +497,7 @@ val acpTuiTest by testSuite(compartment = { TestCompartment.RealTime }) {
             }
             for (text in listOf("User", "Assistant", "Choose colors", "12t/100t(12%)", "Unsent composer draft",
                 "Queued (1)", "Previously queued prompt", "[Submit answer]", "[Submit]",
-                "Environment offline · you can still answer", "The session resumes when the environment reconnects.")) {
+                "You can still answer while the environment is offline", "The session resumes when the environment reconnects.")) {
                 assertTrue(text in snapshot, snapshot)
             }
             assertFalse("[Answer]" in snapshot, snapshot)
@@ -490,7 +542,7 @@ val acpTuiTest by testSuite(compartment = { TestCompartment.RealTime }) {
 
             model.askUser.state.value = AcpAskUserState.Idle
             model.state.value = model.state.value.copy(session = acpSummary(AcpSessionStateValue.Detached(), online = false))
-            val offline = awaitRootText("Environment offline · read only").lines()
+            val offline = awaitRootText("Environment offline (read only)").lines()
             val row = offline.indexOfFirst { "[Submit]" in it }
             val col = offline[row].indexOf("[Submit]") + 1
             sendMouseEvent(MouseEvent(col, row, MouseEvent.Type.Press, MouseEvent.Button.Left))
@@ -533,7 +585,7 @@ val acpTuiTest by testSuite(compartment = { TestCompartment.RealTime }) {
             val snapshot = setContentAndSnapshot {
                 WithMosaicComponentRenderers { MosaicAcpSession(model, history, 100, 30, NewLineKey.ShiftEnter) {} }
             }
-            val toolLabel = "✓ Read files · read · src/Main.kt"
+            val toolLabel = "✓ Read files (read): src/Main.kt"
             for (text in listOf("Worked for 1m 32s", "Cancelled", "[✓] Read the source", "[→] Review tests",
                 "[ ] Run checks", "Credentials", "▸ Take 2 actions")) {
                 assertTrue(text in snapshot, snapshot)
@@ -676,43 +728,6 @@ val acpTuiTest by testSuite(compartment = { TestCompartment.RealTime }) {
         }
     }
 
-    test("catalog delete calls the captured ID only after confirming") {
-        val summary = acpSummary()
-        val catalog = RecordingAcpCatalog(summary)
-        runSettingsRootTest {
-            state.size.value = Terminal.Size(80, 22)
-            val snapshot = setContentAndSnapshot {
-                WithMosaicComponentRenderers {
-                    Box(Modifier.width(40).height(20)) { MosaicAcpCatalog(catalog, null, 40) }
-                }
-            }
-            val rowLabel = "[ACP demo"
-            for (text in listOf("▾ ● sandbox", " ▾ workspace", rowLabel)) assertTrue(text in snapshot, snapshot)
-            val groupLine = snapshot.lines().indexOfFirst { "▾ ● sandbox" in it }
-            val options = snapshot.lines()[groupLine].indexOf("[…]")
-            assertTrue(options >= 0, snapshot)
-            sendMouseEvent(MouseEvent(options + 1, groupLine, MouseEvent.Type.Press, MouseEvent.Button.Left))
-            sendMouseEvent(MouseEvent(options + 1, groupLine, MouseEvent.Type.Release))
-            clickText(awaitRootText("[ ] Show archived"), "[ ] Show archived")
-            assertEquals(listOf("client:${summary.clientConfigId}"), catalog.archiveToggles)
-            suspend fun openEntryMenu(snapshot: String) {
-                val lines = snapshot.lines()
-                val row = lines.indexOfFirst { rowLabel in it }
-                assertTrue(row >= 0, snapshot)
-                val column = lines[row].indexOf(rowLabel) + 1
-                sendMouseEvent(MouseEvent(column, row, MouseEvent.Type.Press, MouseEvent.Button.Right))
-                sendMouseEvent(MouseEvent(column, row, MouseEvent.Type.Release))
-            }
-            openEntryMenu(snapshot)
-            clickText(awaitRootText("Delete"), "Delete")
-            clickText(awaitRootText("Delete ACP session"), "[Cancel]")
-            assertTrue(catalog.deleted.isEmpty())
-            openEntryMenu(awaitRootText(rowLabel))
-            clickText(awaitRootText("Delete"), "Delete")
-            clickText(awaitRootText("Delete ACP session"), "[Delete]")
-            assertEquals(listOf(summary.sessionId), catalog.deleted)
-        }
-    }
 }
 
 private fun acpSummary(
@@ -888,32 +903,6 @@ private class RecordingAcpWorkGroup(override val commitIndex: Int, private val c
     }
 }
 
-private class RecordingAcpCatalog(
-    summary: AcpSessionSummary,
-    private val onOpen: () -> Unit = {},
-    private val onNew: () -> Unit = {},
-) : AcpCatalogViewModel {
-    override val state = MutableStateFlow(AcpCatalogState(
-        listOf(AcpEnvironmentGroup(
-            summary.clientConfigId, summary.environmentName, summary.online,
-            listOf(AcpDirectoryGroup(summary.cwd, listOf(summary))), displayName = summary.clientName,
-        )),
-        loading = false,
-    ))
-    val deleted = mutableListOf<AcpSessionId>()
-    val archiveToggles = mutableListOf<String>()
-    override fun refresh() = Unit
-    override fun toggleGroupArchived(groupId: String) { archiveToggles += groupId }
-    override fun openSession(sessionId: AcpSessionId) = onOpen()
-    override fun requestNewSession() = onNew()
-    override fun requestNewSessionForClient(clientConfigId: String, cwd: String?) = onNew()
-    override fun stopSession(sessionId: AcpSessionId) = error("Unexpected stop")
-    override fun renameSession(sessionId: AcpSessionId, title: String) = error("Unexpected rename")
-    override fun setArchived(sessionId: AcpSessionId, archived: Boolean) = error("Unexpected archive")
-    override fun deleteSession(sessionId: AcpSessionId) { deleted += sessionId }
-    override fun close() = Unit
-}
-
 private val fixtureTime = Instant.fromEpochMilliseconds(0)
 
 private fun acpEnvironment(id: String, status: EnvironmentStatus) =
@@ -940,11 +929,10 @@ private data class RecordedSpawn(val clientId: String, val cwd: String, val over
 private class RecordingAcpBusiness(profiles: List<AcpClientConfig>) : AcpBusiness {
     override fun streamCatalogNonce() = MutableStateFlow(0L)
     override fun followText(textKey: String): Nothing = error("Unexpected live text")
-    override suspend fun countCommitsIn(sessionId: AcpSessionId, fromInclusive: Int, toInclusive: Int, types: Set<AcpCommitType>): Nothing =
-        error("Unexpected commit count")
+    override suspend fun countCommitsIn(sessionId: AcpSessionId, fromInclusive: Int, toInclusive: Int, types: Set<AcpCommitType>) = 0
     override suspend fun queryCommits(
         sessionId: AcpSessionId, fromInclusive: Int, toInclusive: Int, types: Set<AcpCommitType>, direction: AcpCommitDirection, limit: Int,
-    ): Nothing = error("Unexpected commit query")
+    ) = AcpCommitPage(emptyList())
     override suspend fun createAcpAskUser(sessionId: AcpSessionId, args: AcpAskUserArgs, waitForAnswer: Boolean): Nothing =
         error("Unexpected ask creation")
     override suspend fun submitAcpAskUserAnswer(sessionId: AcpSessionId, askId: Int, answers: AcpAskUserAnswer): Nothing =
@@ -952,9 +940,10 @@ private class RecordingAcpBusiness(profiles: List<AcpClientConfig>) : AcpBusines
     override suspend fun awaitAcpAskUserAnswer(sessionId: AcpSessionId, askId: Int): Nothing = error("Unexpected ask wait")
     override suspend fun getSubmitReceipt(sessionId: AcpSessionId, commandId: String): Nothing = error("Unexpected submit receipt lookup")
     override suspend fun getLatestHandoff(sessionId: AcpSessionId): Nothing = error("Unexpected handoff lookup")
-    override suspend fun keepSessionAlive(sessionId: AcpSessionId): Nothing = error("Unexpected keep-alive")
+    override suspend fun keepSessionAlive(sessionId: AcpSessionId) = Unit
 
     private val clients = profiles.associateBy { it.id }.toMutableMap()
+    private var spawned: AcpSessionSummary? = null
     val probes = mutableListOf<String>()
     val deleted = mutableListOf<String>()
     val spawns = mutableListOf<RecordedSpawn>()
@@ -992,13 +981,17 @@ private class RecordingAcpBusiness(profiles: List<AcpClientConfig>) : AcpBusines
         val client = clients.getValue(clientConfigId)
         spawns += RecordedSpawn(clientConfigId, cwd, configOverrides, assertIs<AcpPromptPart.Text>(initialParts?.single()).text)
         return acpSummary().copy(clientConfigId = client.id, clientName = client.name, environmentName = client.environmentName, cwd = cwd)
+            .also { spawned = it }
     }
     override suspend fun listEnvironments(): List<AcpEnvironmentSummary> = error("Unexpected environment listing")
     override suspend fun listSessions(environmentName: String?, includeArchived: Boolean) = error("Unexpected session listing")
-    override suspend fun getSession(sessionId: AcpSessionId) = error("Unexpected session lookup")
+    override suspend fun getSession(sessionId: AcpSessionId) = checkNotNull(spawned).also { check(it.sessionId == sessionId) }
     override suspend fun readEvents(sessionId: AcpSessionId, afterSeq: Int?, beforeSeq: Int?, limit: Int, view: AcpReadView) =
-        error("Unexpected history lookup")
-    override fun streamSession(sessionId: AcpSessionId) = error("Unexpected stream")
+        AcpReadPage(sessionId, emptyList(), -1, hasMore = false)
+    override fun streamSession(sessionId: AcpSessionId) = flow {
+        emit(AcpSessionStreamEvent.Snapshot(getSession(sessionId)))
+        awaitCancellation()
+    }
     override suspend fun submitPrompt(sessionId: AcpSessionId, parts: List<AcpPromptPart>, commandId: String): AcpSubmitReceipt =
         error("Unexpected prompt")
     override suspend fun stopSession(sessionId: AcpSessionId) = error("Unexpected stop")
