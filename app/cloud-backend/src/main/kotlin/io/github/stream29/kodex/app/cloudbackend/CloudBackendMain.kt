@@ -269,7 +269,7 @@ internal open class ServeCommand(
     private val cliAssetsDir: String? by option(
         "--cli-assets-dir",
         envvar = "KODEX_CLI_ASSETS_DIR",
-        help = "Optional local directory storing downloadable kodex CLI archives and SHA256SUMS.txt (omit to serve embedded JAR assets only)",
+        help = "Optional local directory for Kodex launcher archives, SHA256SUMS.txt, and core binaries (omit to serve embedded JAR assets only)",
     )
     private val cliReleaseBaseUrl: String by option(
         "--cli-release-base-url",

@@ -2,7 +2,14 @@
 
 package io.github.stream29.kodex.app.cloudbackend
 
+import io.github.stream29.kodex.backend.BackendBusinessProtocol
+import io.github.stream29.kodex.env.protocol.EnvironmentCliCore
 import io.github.stream29.kodex.env.protocol.EnvironmentCliDownloadPrefix
+import io.github.stream29.kodex.env.protocol.EnvironmentCliLauncher
+import io.github.stream29.kodex.env.protocol.EnvironmentCliManifest
+import io.github.stream29.kodex.env.protocol.EnvironmentCliManifestPath
+import io.github.stream29.kodex.env.protocol.EnvironmentCliManifestSchemaVersion
+import io.github.stream29.kodex.env.protocol.EnvironmentCliTarget
 import io.github.stream29.kodex.env.protocol.EnvironmentConnectUnixScriptPath
 import io.github.stream29.kodex.env.protocol.EnvironmentConnectWindowsScriptPath
 import io.github.stream29.kodex.env.protocol.EnvironmentEnrollmentRedeemPath
@@ -25,6 +32,7 @@ import io.ktor.server.response.header
 import io.ktor.server.response.respond
 import io.ktor.server.response.respondBytes
 import io.ktor.server.response.respondFile
+import io.ktor.server.response.respondOutputStream
 import io.ktor.server.response.respondText
 import io.ktor.server.routing.Routing
 import io.ktor.server.routing.get
@@ -37,16 +45,19 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import java.io.File
+import java.io.InputStream
 import java.net.URI
 import java.net.http.HttpClient
 import java.net.http.HttpRequest
 import java.net.http.HttpResponse
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
+import java.nio.file.attribute.BasicFileAttributes
 import java.security.MessageDigest
 import java.time.Duration as JavaDuration
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.zip.GZIPInputStream
 import kotlin.time.Clock
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.minutes
@@ -246,7 +257,87 @@ internal class CloudCliAssetService(
         .connectTimeout(JavaDuration.ofSeconds(15))
         .build(),
 ) {
+    internal data class CoreAsset(val open: () -> InputStream, val gzip: Boolean, val inflate: Boolean)
+    internal data class Manifest(val bytes: ByteArray) {
+        val etag: String = "\"${MessageDigest.getInstance("SHA-256").digest(bytes).toHexString()}\""
+    }
+
     private val fetchLocks = ConcurrentHashMap<String, Mutex>()
+    private val manifestLock = Mutex()
+    private var localManifest: Pair<Map<String, FileStamp>, Manifest?>? = null
+    private val embeddedManifest by lazy {
+        resource("manifest.json")?.use { Manifest(it.readBytes()) }
+    }
+
+    suspend fun resolveManifest(): Manifest? = withContext(Dispatchers.IO) {
+        val dir = cliAssetsDir ?: return@withContext embeddedManifest
+        manifestLock.withLock {
+            val files = ArchiveSuffixes.flatMap { (target, suffix) ->
+                val core = coreName(target)
+                listOf(core, "$core.gz", "kodex-$version-$suffix", "kodex-$suffix")
+            }.mapNotNull { name ->
+                val file = File(dir, name)
+                val attrs = try {
+                    Files.readAttributes(file.toPath(), BasicFileAttributes::class.java)
+                } catch (_: java.nio.file.NoSuchFileException) {
+                    return@mapNotNull null
+                }
+                if (!attrs.isRegularFile) return@mapNotNull null
+                name to FileStamp(attrs.fileKey(), attrs.size(), attrs.lastModifiedTime())
+            }.toMap()
+            if (localManifest?.first == files) return@withLock localManifest?.second ?: embeddedManifest
+            val targets = buildMap {
+                for ((target, suffix) in ArchiveSuffixes) {
+                    val name = coreName(target)
+                    val gzip = "$name.gz" in files
+                    if (name !in files && !gzip) continue
+                    val archive = "kodex-$version-$suffix"
+                    val stagedArchive = listOf(archive, "kodex-$suffix").firstOrNull { it in files } ?: continue
+                    val digest = if (gzip) File(dir, "$name.gz").inputStream().use { input ->
+                        GZIPInputStream(input).use(::sha256Stream)
+                    } else File(dir, name).inputStream().use(::sha256Stream)
+                    put(
+                        target,
+                        EnvironmentCliTarget(
+                            EnvironmentCliCore("$EnvironmentCliDownloadPrefix/$name", digest.first, digest.second, gzip),
+                            EnvironmentCliLauncher("$EnvironmentCliDownloadPrefix/$archive", sha256File(File(dir, stagedArchive))),
+                        ),
+                    )
+                }
+            }
+            val result = targets.takeIf { it.isNotEmpty() }?.let {
+                val value = EnvironmentCliManifest(EnvironmentCliManifestSchemaVersion, version, BackendBusinessProtocol, it)
+                Manifest(Json.encodeToString(value).encodeToByteArray())
+            }
+            localManifest = files to result
+            result ?: embeddedManifest
+        }
+    }
+
+    fun isCoreName(name: String): Boolean = CorePattern.matches(name) && !name.contains("..")
+
+    fun resolveCore(name: String, acceptGzip: Boolean): CoreAsset? {
+        if (!isCoreName(name)) return null
+        // Gzip is the authoritative representation when both are staged.
+        fun select(has: (String) -> Boolean, open: (String) -> InputStream): CoreAsset? =
+            when {
+                has("$name.gz") -> CoreAsset({ open("$name.gz") }, acceptGzip, !acceptGzip)
+                has(name) -> CoreAsset({ open(name) }, gzip = false, inflate = false)
+                else -> null
+            }
+        val local = cliAssetsDir?.let { dir ->
+            select({ File(dir, it).isFile }, { File(dir, it).inputStream() })
+        }
+        return local ?: select({ resourceUrl(it) != null }, { checkNotNull(resource(it)) })
+    }
+
+    private data class FileStamp(val key: Any?, val size: Long, val modified: java.nio.file.attribute.FileTime)
+
+    private fun coreName(target: String): String =
+        "kodex-core-$version-$target" + if (target == "windows-x64") ".exe" else ""
+
+    private fun resourceUrl(name: String) = javaClass.classLoader?.getResource("static/cli/$name")
+    private fun resource(name: String) = resourceUrl(name)?.openStream()
 
     suspend fun resolveAsset(requestedName: String): CliAssetResolution {
         val spec = parseAssetSpec(requestedName) ?: return CliAssetResolution.InvalidName
@@ -358,6 +449,13 @@ internal class CloudCliAssetService(
     }
 
     private companion object {
+        val ArchiveSuffixes = linkedMapOf(
+            "linux-x64" to "linux-x64.tar.gz",
+            "linux-arm64" to "linux-arm64.tar.gz",
+            "macos-arm64" to "macos-arm64.tar.gz",
+            "windows-x64" to "windows-x64.zip",
+        )
+        val CorePattern = Regex("kodex-core-[0-9A-Za-z._-]+-(?:linux-x64|linux-arm64|macos-arm64|windows-x64\\.exe)")
         val ArchivePattern = Regex("^kodex-(?:([0-9A-Za-z._-]+)-)?(linux-x64\\.tar\\.gz|linux-arm64\\.tar\\.gz|macos-arm64\\.tar\\.gz|windows-x64\\.zip)$")
         val ChecksumPattern = Regex("^(?:kodex-([0-9A-Za-z._-]+)-)?SHA256SUMS\\.txt$")
     }
@@ -387,10 +485,38 @@ internal fun Routing.installCloudEnvironmentConnectRoutes(
         }
     }
 
+    get(EnvironmentCliManifestPath) {
+        val manifest = cliAssets.resolveManifest()
+            ?: return@get call.respond(HttpStatusCode.NotFound, CloudErrorResponse("CLI manifest is not staged on this backend."))
+        call.response.header(HttpHeaders.CacheControl, "no-cache")
+        call.response.header(HttpHeaders.ETag, manifest.etag)
+        val validators = call.request.headers.getAll(HttpHeaders.IfNoneMatch).orEmpty()
+            .flatMap { it.split(',') }
+        if (validators.any { it.trim().let { tag -> tag == "*" || tag.removePrefix("W/") == manifest.etag } }) {
+            call.respond(HttpStatusCode.NotModified)
+        } else {
+            call.respondBytes(manifest.bytes, ContentType.Application.Json.withParameter("charset", "utf-8"))
+        }
+    }
+
     route("$EnvironmentCliDownloadPrefix/{asset}") {
         install(NoStoreHeadersPlugin)
         get {
             val asset = call.parameters["asset"].orEmpty()
+            if (cliAssets.isCoreName(asset)) {
+                val core = cliAssets.resolveCore(asset, acceptsCliGzip(call.request.headers.getAll(HttpHeaders.AcceptEncoding).orEmpty()))
+                    ?: return@get call.respond(HttpStatusCode.NotFound, CloudErrorResponse("CLI core '$asset' is not staged on this backend."))
+                call.response.header(HttpHeaders.Vary, HttpHeaders.AcceptEncoding)
+                if (core.gzip) call.response.header(HttpHeaders.ContentEncoding, "gzip")
+                return@get call.respondOutputStream(ContentType.Application.OctetStream) {
+                    withContext(Dispatchers.IO) {
+                        core.open().use { input ->
+                            if (core.inflate) GZIPInputStream(input).use { it.copyTo(this@respondOutputStream) }
+                            else input.copyTo(this@respondOutputStream)
+                        }
+                    }
+                }
+            }
             when (val resolved = cliAssets.resolveAsset(asset)) {
                 CliAssetResolution.InvalidName ->
                     call.respond(HttpStatusCode.BadRequest, CloudErrorResponse("Unsupported CLI asset name."))
@@ -433,17 +559,29 @@ internal fun Routing.installCloudEnvironmentConnectRoutes(
     }
 }
 
-private fun sha256File(file: File): String {
-    val digest = MessageDigest.getInstance("SHA-256")
-    file.inputStream().use { input ->
-        val buf = ByteArray(8192)
-        while (true) {
-            val n = input.read(buf)
-            if (n <= 0) break
-            digest.update(buf, 0, n)
-        }
+private fun acceptsCliGzip(values: List<String>): Boolean {
+    val qualities = values.flatMap { it.split(',') }.associate { item ->
+        val fields = item.split(';')
+        val q = fields.drop(1).firstOrNull { it.substringBefore('=').trim().equals("q", ignoreCase = true) }
+        fields.first().trim().lowercase() to if (q == null) 1.0 else q.substringAfter('=', "").trim()
+            .toDoubleOrNull()?.takeIf { it in 0.0..1.0 }.let { it ?: 0.0 }
     }
-    return digest.digest().joinToString("") { "%02x".format(it) }
+    return (qualities["gzip"] ?: qualities["*"] ?: 0.0) > 0.0
+}
+
+private fun sha256File(file: File): String = file.inputStream().use(::sha256Stream).first
+
+private fun sha256Stream(input: InputStream): Pair<String, Long> {
+    val digest = MessageDigest.getInstance("SHA-256")
+    val buf = ByteArray(8192)
+    var size = 0L
+    while (true) {
+        val n = input.read(buf)
+        if (n < 0) break
+        digest.update(buf, 0, n)
+        size += n
+    }
+    return digest.digest().toHexString() to size
 }
 
 private fun posixSingleQuote(value: String): String =
@@ -503,10 +641,14 @@ internal fun renderUnixConnectScript(backendUrl: String, cliVersion: String): St
         ARCHIVE="kodex-${'$'}{CLI_VERSION}-${'$'}{TARGET}.tar.gz"
         CHECKSUMS="kodex-${'$'}{CLI_VERSION}-SHA256SUMS.txt"
         TMP_DIR=${'$'}(mktemp -d)
-        cleanup() { rm -rf "${'$'}TMP_DIR"; }
+        BIN_TMP=""
+        cleanup() {
+          rm -rf "${'$'}TMP_DIR"
+          if [ -n "${'$'}BIN_TMP" ]; then rm -f "${'$'}BIN_TMP"; fi
+        }
         trap cleanup EXIT INT TERM
 
-        echo "Downloading Kodex CLI (${'$'}TARGET) from ${'$'}BACKEND_URL..."
+        echo "Downloading Kodex launcher (${'$'}TARGET) from ${'$'}BACKEND_URL..."
         curl -fsSL "${'$'}BACKEND_URL$EnvironmentCliDownloadPrefix/${'$'}ARCHIVE" -o "${'$'}TMP_DIR/${'$'}ARCHIVE"
         curl -fsSL "${'$'}BACKEND_URL$EnvironmentCliDownloadPrefix/${'$'}CHECKSUMS" -o "${'$'}TMP_DIR/SHA256SUMS.txt"
 
@@ -542,10 +684,12 @@ internal fun renderUnixConnectScript(backendUrl: String, cliVersion: String): St
           echo "Archive ${'$'}ARCHIVE did not contain kodex executable." >&2
           exit 1
         fi
-        cp "${'$'}BIN_SRC" "${'$'}HOME/.local/bin/kodex.tmp"
-        chmod 0755 "${'$'}HOME/.local/bin/kodex.tmp"
-        mv -f "${'$'}HOME/.local/bin/kodex.tmp" "${'$'}HOME/.local/bin/kodex"
-        echo "Installed kodex to ${'$'}HOME/.local/bin/kodex"
+        BIN_TMP=${'$'}(mktemp "${'$'}HOME/.local/bin/.kodex-launcher.XXXXXXXX")
+        cp "${'$'}BIN_SRC" "${'$'}BIN_TMP"
+        chmod 0755 "${'$'}BIN_TMP"
+        mv -f "${'$'}BIN_TMP" "${'$'}HOME/.local/bin/kodex"
+        BIN_TMP=""
+        echo "Installed Kodex launcher to ${'$'}HOME/.local/bin/kodex"
 
         set -- "${'$'}HOME/.local/bin/kodex" daemon enroll --backend-url "${'$'}BACKEND_URL" --token "${'$'}TOKEN" --kodex-bin "${'$'}HOME/.local/bin/kodex"
         if [ -n "${'$'}ENV_NAME" ]; then
@@ -554,6 +698,8 @@ internal fun renderUnixConnectScript(backendUrl: String, cliVersion: String): St
         if [ "${'$'}FOREGROUND" -eq 1 ]; then
           set -- "${'$'}@" --foreground
         fi
+        cleanup
+        trap - EXIT INT TERM
         exec "${'$'}@" </dev/null
     """.trimIndent() + "\n"
 }
@@ -583,7 +729,7 @@ internal fun renderWindowsConnectScript(backendUrl: String, cliVersion: String):
         try {
             ${'$'}archivePath = Join-Path ${'$'}tmp ${'$'}archive
             ${'$'}sumsPath = Join-Path ${'$'}tmp "SHA256SUMS.txt"
-            Write-Host "Downloading Kodex CLI (windows-x64) from ${'$'}BackendUrl..."
+            Write-Host "Downloading Kodex launcher (windows-x64) from ${'$'}BackendUrl..."
             Invoke-WebRequest -UseBasicParsing -Uri "${'$'}BackendUrl$EnvironmentCliDownloadPrefix/${'$'}archive" -OutFile ${'$'}archivePath
             Invoke-WebRequest -UseBasicParsing -Uri "${'$'}BackendUrl$EnvironmentCliDownloadPrefix/${'$'}checksums" -OutFile ${'$'}sumsPath
 
@@ -621,6 +767,7 @@ internal fun renderWindowsConnectScript(backendUrl: String, cliVersion: String):
             if (${'$'}Name) { ${'$'}args += @("--name", ${'$'}Name) }
             if (${'$'}Foreground) { ${'$'}args += "--foreground" }
             & ${'$'}exeDst @args
+            exit ${'$'}LASTEXITCODE
         } finally {
             Remove-Item -Recurse -Force ${'$'}tmp -ErrorAction SilentlyContinue
         }

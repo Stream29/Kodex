@@ -12,6 +12,7 @@ import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.agentstorage.postgres.PostgresSslMode
 import io.github.stream29.kodex.agentstorage.postgres.grantReadOnlySqlRole
 import io.github.stream29.kodex.agentturn.inmemory.InMemoryTurnStore
+import io.github.stream29.kodex.backend.BackendBusinessProtocol
 import io.github.stream29.kodex.backend.http.BusinessCallException
 import io.github.stream29.kodex.backend.http.BusinessCallFailure
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
@@ -19,6 +20,8 @@ import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
 import io.github.stream29.kodex.cli.settings.SessionTitleSettings
 import io.github.stream29.kodex.env.protocol.ConnectionGeneration
 import io.github.stream29.kodex.env.protocol.EnvironmentCliDownloadPrefix
+import io.github.stream29.kodex.env.protocol.EnvironmentCliManifest
+import io.github.stream29.kodex.env.protocol.EnvironmentCliManifestPath
 import io.github.stream29.kodex.env.protocol.EnvironmentConnectUnixScriptPath
 import io.github.stream29.kodex.env.protocol.EnvironmentConnectWindowsScriptPath
 import io.github.stream29.kodex.env.protocol.EnvironmentEnrollmentRedeemPath
@@ -69,12 +72,15 @@ import kotlinx.serialization.json.Json
 import java.io.File
 import java.nio.file.Files
 import java.security.MessageDigest
+import java.util.zip.GZIPOutputStream
+import kotlin.test.assertContentEquals
 import kotlin.test.assertContains
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.seconds
 
@@ -112,6 +118,8 @@ val cloudEnvironmentConnectAssetsTest by testSuite(compartment = { TestCompartme
                 val shBody = sh.bodyAsText()
                 assertContains(shBody, "https://kodex.example/base")
                 assertContains(shBody, "daemon enroll")
+                assertContains(shBody, "chmod 0755 \"\$BIN_TMP\"")
+                assertContains(shBody, "\"\$HOME/.local/bin/kodex\" daemon enroll --backend-url \"\$BACKEND_URL\" --token \"\$TOKEN\" --kodex-bin \"\$HOME/.local/bin/kodex\"")
 
                 val ps1 = http.get(EnvironmentConnectWindowsScriptPath)
                 assertEquals(HttpStatusCode.OK, ps1.status)
@@ -119,6 +127,10 @@ val cloudEnvironmentConnectAssetsTest by testSuite(compartment = { TestCompartme
                 val ps1Body = ps1.bodyAsText()
                 assertContains(ps1Body, "https://kodex.example/base")
                 assertContains(ps1Body, "\"daemon\", \"enroll\"")
+                assertContains(ps1Body, """Join-Path ${'$'}env:LOCALAPPDATA "kodex\bin"""")
+                assertContains(ps1Body, """"--backend-url", ${'$'}BackendUrl, "--token", ${'$'}Token, "--kodex-bin", ${'$'}exeDst""")
+                assertContains(ps1Body, "& \$exeDst @args")
+                assertContains(ps1Body, "exit \$LASTEXITCODE")
 
                 val dl = http.get("$EnvironmentCliDownloadPrefix/kodex-linux-x64.tar.gz")
                 assertEquals(HttpStatusCode.OK, dl.status)
@@ -138,7 +150,106 @@ val cloudEnvironmentConnectAssetsTest by testSuite(compartment = { TestCompartme
             tempRoot.deleteRecursively()
         }
     }
+
+    test("publishes a content-tagged local manifest and negotiates gzip and identity core bytes") {
+        val dir = Files.createTempDirectory("kodex-cli-manifest-").toFile()
+        try {
+            val raw = "raw core binary".encodeToByteArray()
+            val archive = File(dir, "kodex-0.9.1-linux-x64.tar.gz").apply { writeText("launcher archive") }
+            val core = "kodex-core-0.9.1-linux-x64"
+            val gz = File(dir, "$core.gz")
+            fun stageGzip(bytes: ByteArray) = GZIPOutputStream(gz.outputStream()).use { it.write(bytes) }
+            stageGzip(raw)
+            val win = "kodex-core-0.9.1-windows-x64.exe"
+            File(dir, win).writeBytes(raw)
+            File(dir, "kodex-0.9.1-windows-x64.zip").writeText("launcher zip")
+            val config = CloudBackendServerConfig(insecureHttp = true, cliAssetsDir = dir.path)
+            testApplication {
+                application {
+                    installCloudJsonAndStatusPages()
+                    installCloudCallObservabilityAndCompression()
+                    routing {
+                        installCloudEnvironmentConnectRoutes(
+                            config, TrustedProxyAllowlist(emptyList()), null,
+                            CloudCliAssetService(config.cliAssetsDir?.let(::File), null, version = "0.9.1"),
+                        )
+                    }
+                }
+                val manifest = client.get(EnvironmentCliManifestPath)
+                assertEquals(HttpStatusCode.OK, manifest.status)
+                assertEquals("no-cache", manifest.headers[HttpHeaders.CacheControl])
+                assertEquals("application/json; charset=utf-8", manifest.headers[HttpHeaders.ContentType])
+                val body = manifest.bodyAsBytes()
+                val tag = "\"${testAssetSha256(body)}\""
+                assertEquals(tag, manifest.headers[HttpHeaders.ETag])
+                val decoded = Json.decodeFromString<EnvironmentCliManifest>(body.decodeToString())
+                assertEquals(1, decoded.schemaVersion)
+                assertEquals("0.9.1", decoded.version)
+                assertEquals(BackendBusinessProtocol, decoded.businessProtocol)
+                assertEquals(setOf("linux-x64", "windows-x64"), decoded.targets.keys)
+                val linux = decoded.targets.getValue("linux-x64")
+                assertEquals("$EnvironmentCliDownloadPrefix/$core", linux.core.path)
+                assertEquals(testAssetSha256(raw), linux.core.sha256)
+                assertEquals(raw.size.toLong(), linux.core.size)
+                assertTrue(linux.core.gzipAvailable)
+                assertEquals("$EnvironmentCliDownloadPrefix/${archive.name}", linux.launcher.path)
+                assertEquals(testAssetSha256(archive.readBytes()), linux.launcher.sha256)
+                assertFalse(decoded.targets.getValue("windows-x64").core.gzipAvailable)
+                val notModified = client.get(EnvironmentCliManifestPath) {
+                    header(HttpHeaders.IfNoneMatch, "\"other\", W/$tag")
+                }
+                assertEquals(HttpStatusCode.NotModified, notModified.status)
+                assertEquals(tag, notModified.headers[HttpHeaders.ETag])
+                assertEquals("no-cache", notModified.headers[HttpHeaders.CacheControl])
+                assertTrue(notModified.bodyAsBytes().isEmpty())
+                assertEquals(HttpStatusCode.MethodNotAllowed, client.post(EnvironmentCliManifestPath).status)
+
+                val compressed = client.get(linux.core.path) { header(HttpHeaders.AcceptEncoding, "gzip") }
+                assertEquals(HttpStatusCode.OK, compressed.status)
+                assertEquals("gzip", compressed.headers[HttpHeaders.ContentEncoding])
+                assertEquals(HttpHeaders.AcceptEncoding, compressed.headers[HttpHeaders.Vary])
+                assertContentEquals(gz.readBytes(), compressed.bodyAsBytes())
+                for (encoding in listOf(null, "br, gzip;q=0, *;q=1")) {
+                    val identity = client.get(linux.core.path) {
+                        encoding?.let { header(HttpHeaders.AcceptEncoding, it) }
+                    }
+                    assertEquals(HttpStatusCode.OK, identity.status)
+                    assertNull(identity.headers[HttpHeaders.ContentEncoding])
+                    assertContentEquals(raw, identity.bodyAsBytes())
+                }
+                val rawOnly = client.get("$EnvironmentCliDownloadPrefix/$win") { header(HttpHeaders.AcceptEncoding, "gzip") }
+                assertEquals(HttpStatusCode.OK, rawOnly.status)
+                assertNull(rawOnly.headers[HttpHeaders.ContentEncoding])
+                assertContentEquals(raw, rawOnly.bodyAsBytes())
+                assertEquals(HttpStatusCode.NotFound, client.get("$EnvironmentCliDownloadPrefix/kodex-core-0.9.1-linux-arm64").status)
+
+                stageGzip("a freshly staged core".encodeToByteArray())
+                val updated = client.get(EnvironmentCliManifestPath) { header(HttpHeaders.IfNoneMatch, tag) }
+                assertEquals(HttpStatusCode.OK, updated.status)
+                assertTrue(tag != updated.headers[HttpHeaders.ETag])
+            }
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    test("a development backend with no CLI assets returns 404 for the manifest") {
+        testApplication {
+            application {
+                installCloudJsonAndStatusPages()
+                routing {
+                    installCloudEnvironmentConnectRoutes(
+                        CloudBackendServerConfig(insecureHttp = true), TrustedProxyAllowlist(emptyList()), null,
+                        CloudCliAssetService(null, null),
+                    )
+                }
+            }
+            assertEquals(HttpStatusCode.NotFound, client.get(EnvironmentCliManifestPath).status)
+        }
+    }
 }
+
+private fun testAssetSha256(bytes: ByteArray): String = MessageDigest.getInstance("SHA-256").digest(bytes).toHexString()
 
 val cloudEnvironmentConnectIntegrationTest by testSuite(
     compartment = { TestCompartment.RealTime },

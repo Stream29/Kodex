@@ -7,6 +7,37 @@ public const val EnvironmentEnrollmentRedeemPath: String = "/api/v1/environments
 public const val EnvironmentConnectUnixScriptPath: String = "/connect.sh"
 public const val EnvironmentConnectWindowsScriptPath: String = "/connect.ps1"
 public const val EnvironmentCliDownloadPrefix: String = "/downloads/cli"
+public const val EnvironmentCliManifestPath: String = "$EnvironmentCliDownloadPrefix/manifest.json"
+public const val EnvironmentCliManifestSchemaVersion: Int = 1
+
+@Serializable
+public data class EnvironmentCliManifest(
+    @SerialName("schema_version") public val schemaVersion: Int,
+    public val version: String,
+    @SerialName("business_protocol") public val businessProtocol: String,
+    public val targets: Map<String, EnvironmentCliTarget>,
+)
+
+@Serializable
+public data class EnvironmentCliTarget(
+    public val core: EnvironmentCliCore,
+    public val launcher: EnvironmentCliLauncher,
+)
+
+@Serializable
+public data class EnvironmentCliCore(
+    public val path: String,
+    /** SHA-256 and size describe the executable after HTTP decoding. */
+    public val sha256: String,
+    public val size: Long,
+    @SerialName("gzip_available") public val gzipAvailable: Boolean,
+)
+
+@Serializable
+public data class EnvironmentCliLauncher(
+    public val path: String,
+    public val sha256: String,
+)
 
 /** Validates optional user-provided environment display names before persisting or embedding in commands. */
 public fun normalizeOptionalEnvironmentDisplayName(raw: String?): String? {
