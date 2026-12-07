@@ -15,6 +15,8 @@ import io.github.stream29.kodex.openai.ServiceTier
 import io.github.stream29.kodex.rpc.models.AgentStateValue
 import io.github.stream29.kodex.rpc.models.AgentWorkspaceSnapshot
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.CancellationException
 import io.github.stream29.kodex.utils.rpcexception.CacheNonceMismatch
 import kotlinx.io.files.Path
@@ -109,7 +111,7 @@ public interface AgentSettingsViewModel {
  *
  * Render the independent [state]/[running] facts without deriving another execution
  * aggregate. Show one pending-steer preview and the exact [requestUserInput] child.
- * [tokenCount] null omits the counter. History context menus capture the real item,
+ * [tokenCount] null omits context usage. History context menus capture the real item,
  * index and generation. Ordinary asynchronous command failures use the Application
  * error reporter. Backend-notified run failures are not reported twice, and
  * cancellation is not an ordinary failure. Session inactivity restores observations,
@@ -140,6 +142,8 @@ public interface AgentViewModel :
     public val running: StateFlow<Boolean>
     public val latestIndex: StateFlow<Int>
     public val tokenCount: StateFlow<Long?>
+    /** Latest completed response in this Agent's visible history, if measured. */
+    public val latestResponseTpsSample: StateFlow<ResponseTpsSample?> get() = noResponseTpsSample
     public val pendingSteer: StateFlow<List<AgentCommit.Steerable>>
     public val historyAction: StateFlow<AgentHistoryActionState>
     public val lifecycle: StateFlow<AgentLifecycleState>
@@ -290,3 +294,5 @@ public interface AgentViewModel :
      */
     override fun close(): Unit
 }
+
+private val noResponseTpsSample = MutableStateFlow<ResponseTpsSample?>(null).asStateFlow()

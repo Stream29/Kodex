@@ -166,6 +166,7 @@ internal class RpcAgentViewModel(
     override val coreSync = binding.coreSync
     override val runtimeConfiguration = createBoundRuntimeConfigurationViewModel(this, local)
     override val tokenCount: StateFlow<Long?> = binding.tokenCount.projectState { it?.totalTokens }
+    override val latestResponseTpsSample = binding.latestResponseTpsSample
     private val mutableLifecycle = MutableStateFlow<AgentLifecycleState>(AgentLifecycleState.Open)
     override val lifecycle = mutableLifecycle.asStateFlow()
     override val composer: ComposerViewModel = createRpcComposerViewModel(

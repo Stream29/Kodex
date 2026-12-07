@@ -9,6 +9,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.contract.ObservableKodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.getAskUsersAt
 import io.github.stream29.kodex.agentstorage.contract.getCommitAtOrBefore
@@ -16,6 +17,7 @@ import io.github.stream29.kodex.agentstorage.contract.getLlmRequestMetaAtOrNull
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
 import io.github.stream29.kodex.app.agent.contract.AgentCoreSyncState
 import io.github.stream29.kodex.app.agent.contract.AgentShellSessionsLoadState
+import io.github.stream29.kodex.app.agent.contract.ResponseTpsSample
 import io.github.stream29.kodex.app.agent.contract.defaultAgentCoreSyncState
 import io.github.stream29.kodex.backend.http.BusinessCallException
 import io.github.stream29.kodex.backend.http.BusinessCallFailure
@@ -93,6 +95,7 @@ public actual class RpcSessionBinding private constructor(
     public actual val pendingSteer: StateFlow<List<AgentCommit.Steerable>>,
     internal val pendingAskUser: StateFlow<AskUserEntry?>,
     public actual val tokenCount: StateFlow<LlmRequestMeta?>,
+    public actual val latestResponseTpsSample: StateFlow<ResponseTpsSample?>,
     internal val initialWorkspace: AgentWorkspaceSnapshot?,
     private val owner: Job,
     private val actions: SessionBindingActions,
@@ -205,6 +208,7 @@ public actual class RpcSessionBinding private constructor(
                 pendingSteer = httpBinding.pendingSteer,
                 pendingAskUser = bootstrap.pendingAskUser,
                 tokenCount = bootstrap.tokenCount,
+                latestResponseTpsSample = bootstrap.latestResponseTpsSample,
                 initialWorkspace = bootstrap.workspace,
                 owner = owner,
                 actions = actions,
@@ -309,6 +313,7 @@ public actual class RpcSessionBinding private constructor(
                 pendingSteer = pending,
                 pendingAskUser = pendingAskUser,
                 tokenCount = tokenCount,
+                latestResponseTpsSample = scope.observeLatestResponseTpsSample(storage),
                 initialWorkspace = null,
                 owner = owner,
                 actions = actions,
@@ -427,6 +432,18 @@ internal suspend fun <T> CoroutineScope.visibleValue(
         }
     }
     return value.asStateFlow()
+}
+
+/**
+ * Only completed responses supply a speed sample; usage-only and compaction metadata do not.
+ */
+internal fun CoroutineScope.observeLatestResponseTpsSample(
+    storage: ObservableKodexAgentStorage,
+    sync: StateFlow<AgentCoreSyncState> = defaultAgentCoreSyncState(),
+): StateFlow<ResponseTpsSample?> = auxiliaryVisibleValue(storage, sync) { index ->
+    if (index < 0) null
+    else (storage.getCommitAtOrBefore(index, setOf(AgentCommitType.LlmRequestMetaResponse))?.commit as? LlmRequestMeta.Response)
+        ?.let { ResponseTpsSample(it.outputTokens, it.elapsedNanoseconds) }
 }
 
 /**

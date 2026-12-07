@@ -12,6 +12,7 @@ import io.github.stream29.kodex.agentstorage.contract.ObservableKodexAgentStorag
 import io.github.stream29.kodex.app.accountusage.AccountUsageViewModel
 import io.github.stream29.kodex.app.agent.contract.AgentViewModel
 import io.github.stream29.kodex.app.agent.contract.ComposerViewModel
+import io.github.stream29.kodex.app.agent.contract.ResponseTpsSample
 import io.github.stream29.kodex.app.applicationpreferences.ApplicationPreferencesViewModel
 import io.github.stream29.kodex.app.authenticationsettings.AuthenticationSettingsViewModel
 import io.github.stream29.kodex.app.contextsourcesettings.ContextSourceSettingsViewModel
@@ -141,6 +142,7 @@ public expect class RpcSessionBinding {
     public val settings: SuspendMutableStateFlow<KodexAgentSettings>
     public val pendingSteer: StateFlow<List<AgentCommit.Steerable>>
     public val tokenCount: StateFlow<LlmRequestMeta?>
+    public val latestResponseTpsSample: StateFlow<ResponseTpsSample?>
     public fun ensureActive(): Unit
     public suspend fun submit(content: List<ContentItem>): Unit
     public suspend fun resume(): Unit

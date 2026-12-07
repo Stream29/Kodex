@@ -3,6 +3,7 @@ package io.github.stream29.kodex.cli.rpc
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
+import io.github.stream29.kodex.app.agent.contract.ResponseTpsSample
 import io.github.stream29.kodex.openai.*
 import io.github.stream29.kodex.rpc.models.AgentStateValue
 import kotlinx.coroutines.*
@@ -77,6 +78,8 @@ val ultrafastRpcIntegrationTest by testSuite(compartment = { TestCompartment.Rea
                 val snapshot = binding.tokenCount.first { it is LlmRequestMeta.Response } as LlmRequestMeta.Response
                 assertEquals(5_000_000L, snapshot.elapsedNanoseconds)
                 assertEquals(3L, snapshot.outputTokens)
+                val sample = withTimeout(5_000) { agent.latestResponseTpsSample.first { it != null } }
+                assertEquals(ResponseTpsSample(3L, 5_000_000L), sample)
                 assertEquals("ultrafast", snapshot.diagnostics?.requestedServiceTier)
                 assertEquals("default", snapshot.diagnostics?.serviceTier)
                 assertEquals("captured", snapshot.diagnostics?.requestedModel)
@@ -86,7 +89,8 @@ val ultrafastRpcIntegrationTest by testSuite(compartment = { TestCompartment.Rea
                 views.release(view)
                 val reopened = views.open(view.rootAgentId)
                 yield(); yield()
-                requireNotNull(reopened.rootAgent.value)
+                val reopenedAgent = requireNotNull(reopened.rootAgent.value)
+                assertEquals(sample, withTimeout(5_000) { reopenedAgent.latestResponseTpsSample.first { it != null } })
                 assertTrue(failures.value.isEmpty())
             } finally {
                 finish.complete(Unit)

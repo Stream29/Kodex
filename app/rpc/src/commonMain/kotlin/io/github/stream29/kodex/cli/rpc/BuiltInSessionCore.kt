@@ -11,6 +11,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
 import io.github.stream29.kodex.agentstorage.contract.ObservableKodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.getLlmRequestMetaAtOrNull
 import io.github.stream29.kodex.app.agent.contract.AgentCoreSyncState
+import io.github.stream29.kodex.app.agent.contract.ResponseTpsSample
 import io.github.stream29.kodex.backend.http.BusinessCallException
 import io.github.stream29.kodex.backend.http.BusinessCallFailure
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
@@ -62,6 +63,7 @@ internal class BuiltInSessionCore(
         val storage: ObservableKodexAgentStorage,
         val output: HttpOutput,
         val tokenCount: StateFlow<LlmRequestMeta?>,
+        val latestResponseTpsSample: StateFlow<ResponseTpsSample?>,
     )
 
     private data class Timeline(val nonce: Long, val tail: Int)
@@ -161,6 +163,7 @@ internal class BuiltInSessionCore(
             val initialTimeline = Timeline(nonce.filterNotNull().first(), tail.filterNotNull().first())
             var initialStorage: ObservableKodexAgentStorage? = null
             var tokenCount: StateFlow<LlmRequestMeta?>? = null
+            var latestResponseTpsSample: StateFlow<ResponseTpsSample?>? = null
             if (first) round.apply {
                 timeline.value = initialTimeline
                 historyEpoch.value = round
@@ -172,6 +175,7 @@ internal class BuiltInSessionCore(
                 tokenCount = page.auxiliaryVisibleValue(storage, sync) { position ->
                     if (position >= 0) storage.getLlmRequestMetaAtOrNull(position) else null
                 }
+                latestResponseTpsSample = page.observeLatestResponseTpsSample(storage, sync)
             }
 
             combine(nonce.filterNotNull(), tail.filterNotNull()) { n, t -> Timeline(n, t) }.collectLatest { key ->
@@ -210,7 +214,9 @@ internal class BuiltInSessionCore(
                     writable.value = round
                     mutableSync.value = AgentCoreSyncState.Ready
                     if (preview != null && !firstProjection.isCompleted) {
-                        firstProjection.complete(Initial(checkNotNull(initialStorage), preview, checkNotNull(tokenCount)))
+                        firstProjection.complete(Initial(
+                            checkNotNull(initialStorage), preview, checkNotNull(tokenCount), checkNotNull(latestResponseTpsSample),
+                        ))
                     }
                 }
             }

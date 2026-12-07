@@ -8,6 +8,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettin
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
 import io.github.stream29.kodex.agentstorage.contract.ObservableKodexAgentStorage
 import io.github.stream29.kodex.app.agent.contract.AgentShellSessionsLoadState
+import io.github.stream29.kodex.app.agent.contract.ResponseTpsSample
 import io.github.stream29.kodex.backend.http.BusinessCallException
 import io.github.stream29.kodex.backend.http.BusinessCallFailure
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
@@ -55,6 +56,7 @@ internal class HttpSessionBootstrap(
     val pendingAskUser: StateFlow<AskUserEntry?>,
     val settings: StateFlow<KodexAgentSettings>,
     val tokenCount: StateFlow<LlmRequestMeta?>,
+    val latestResponseTpsSample: StateFlow<ResponseTpsSample?>,
     val terminals: StateFlow<Map<Int, EnvironmentTerminalSummary>>,
     val terminalsLoadState: StateFlow<AgentShellSessionsLoadState>,
 )
@@ -120,6 +122,7 @@ internal suspend fun CoroutineScope.bindHttpSessionBootstrap(
                 pendingAskUser = core.pendingAskUser,
                 settings = core.settings,
                 tokenCount = initial.tokenCount,
+                latestResponseTpsSample = initial.latestResponseTpsSample,
                 terminals = terminals.asStateFlow(),
                 terminalsLoadState = terminalsLoadState.asStateFlow(),
             )
