@@ -70,6 +70,7 @@ import kotlinx.coroutines.withTimeout
 import kotlinx.io.files.Path
 import kotlinx.serialization.json.Json
 import java.io.File
+import java.net.URLClassLoader
 import java.nio.file.Files
 import java.security.MessageDigest
 import java.util.zip.GZIPOutputStream
@@ -245,6 +246,51 @@ val cloudEnvironmentConnectAssetsTest by testSuite(compartment = { TestCompartme
                 }
             }
             assertEquals(HttpStatusCode.NotFound, client.get(EnvironmentCliManifestPath).status)
+        }
+    }
+
+    test("a core-only override keeps the embedded launcher and other targets in the manifest") {
+        val root = Files.createTempDirectory("kodex-cli-overlay-").toFile()
+        try {
+            val version = "0.9.1"
+            val static = root.resolve("static/cli").apply { mkdirs() }
+            val mac = "kodex-core-$version-macos-arm64"
+            val launcher = "kodex-$version-macos-arm64.tar.gz"
+            for (name in listOf(mac, launcher, "kodex-core-$version-windows-x64.exe", "kodex-$version-windows-x64.zip")) {
+                static.resolve(name).writeText("embedded $name")
+            }
+            val original = assertNotNull(CloudCliAssetService(static, null, version).resolveManifest())
+            static.resolve("manifest.json").writeBytes(original.bytes)
+            val local = root.resolve("local").apply { mkdir() }
+            val newCore = "new macOS executable".encodeToByteArray()
+            val override = local.resolve("$mac.gz")
+            GZIPOutputStream(override.outputStream()).use { it.write(newCore) }
+            URLClassLoader(arrayOf(root.toURI().toURL()), null).use { assets ->
+                val service = CloudCliAssetService(local, null, version, assetClassLoader = assets)
+                val updated = assertNotNull(service.resolveManifest())
+                val before = Json.decodeFromString<EnvironmentCliManifest>(original.bytes.decodeToString())
+                val after = Json.decodeFromString<EnvironmentCliManifest>(updated.bytes.decodeToString())
+                assertTrue(original.etag != updated.etag)
+                assertEquals(before.targets.keys, after.targets.keys)
+                assertEquals(before.targets.getValue("windows-x64"), after.targets.getValue("windows-x64"))
+                val target = after.targets.getValue("macos-arm64")
+                assertEquals(before.targets.getValue("macos-arm64").launcher, target.launcher)
+                assertEquals("$EnvironmentCliDownloadPrefix/$mac", target.core.path)
+                assertEquals(testAssetSha256(newCore), target.core.sha256)
+                assertEquals(newCore.size.toLong(), target.core.size)
+                assertTrue(target.core.gzipAvailable)
+                val streamed = assertNotNull(service.resolveCore(mac, acceptGzip = true))
+                assertTrue(streamed.gzip)
+                assertContentEquals(override.readBytes(), streamed.open().use { it.readBytes() })
+                assertContentEquals(
+                    static.resolve(launcher).readBytes(),
+                    assertIs<CliAssetResolution.Bytes>(service.resolveAsset(launcher)).bytes,
+                )
+                assertTrue(override.delete())
+                assertContentEquals(original.bytes, assertNotNull(service.resolveManifest()).bytes)
+            }
+        } finally {
+            root.deleteRecursively()
         }
     }
 }

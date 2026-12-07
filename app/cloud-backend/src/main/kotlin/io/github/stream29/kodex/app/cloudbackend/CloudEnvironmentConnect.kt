@@ -256,6 +256,7 @@ internal class CloudCliAssetService(
         .followRedirects(HttpClient.Redirect.NORMAL)
         .connectTimeout(JavaDuration.ofSeconds(15))
         .build(),
+    private val assetClassLoader: ClassLoader = CloudCliAssetService::class.java.classLoader,
 ) {
     internal data class CoreAsset(val open: () -> InputStream, val gzip: Boolean, val inflate: Boolean)
     internal data class Manifest(val bytes: ByteArray) {
@@ -267,6 +268,9 @@ internal class CloudCliAssetService(
     private var localManifest: Pair<Map<String, FileStamp>, Manifest?>? = null
     private val embeddedManifest by lazy {
         resource("manifest.json")?.use { Manifest(it.readBytes()) }
+    }
+    private val embeddedTargets by lazy {
+        embeddedManifest?.let { Json.decodeFromString<EnvironmentCliManifest>(it.bytes.decodeToString()).targets }.orEmpty()
     }
 
     suspend fun resolveManifest(): Manifest? = withContext(Dispatchers.IO) {
@@ -286,27 +290,32 @@ internal class CloudCliAssetService(
                 name to FileStamp(attrs.fileKey(), attrs.size(), attrs.lastModifiedTime())
             }.toMap()
             if (localManifest?.first == files) return@withLock localManifest?.second ?: embeddedManifest
-            val targets = buildMap {
+            val overrides = buildMap {
                 for ((target, suffix) in ArchiveSuffixes) {
                     val name = coreName(target)
                     val gzip = "$name.gz" in files
-                    if (name !in files && !gzip) continue
+                    val stagedCore = name in files || gzip
                     val archive = "kodex-$version-$suffix"
-                    val stagedArchive = listOf(archive, "kodex-$suffix").firstOrNull { it in files } ?: continue
-                    val digest = if (gzip) File(dir, "$name.gz").inputStream().use { input ->
-                        GZIPInputStream(input).use(::sha256Stream)
-                    } else File(dir, name).inputStream().use(::sha256Stream)
-                    put(
-                        target,
-                        EnvironmentCliTarget(
-                            EnvironmentCliCore("$EnvironmentCliDownloadPrefix/$name", digest.first, digest.second, gzip),
-                            EnvironmentCliLauncher("$EnvironmentCliDownloadPrefix/$archive", sha256File(File(dir, stagedArchive))),
-                        ),
-                    )
+                    val stagedArchive = listOf(archive, "kodex-$suffix").firstOrNull { it in files }
+                    if (!stagedCore && stagedArchive == null) continue
+                    val embedded = embeddedTargets[target]
+                    if (embedded == null && (!stagedCore || stagedArchive == null)) continue
+                    val core = if (stagedCore) {
+                        val (sha, size) = if (gzip) File(dir, "$name.gz").inputStream().use { input ->
+                            GZIPInputStream(input).use(::sha256Stream)
+                        } else File(dir, name).inputStream().use(::sha256Stream)
+                        EnvironmentCliCore("$EnvironmentCliDownloadPrefix/$name", sha, size, gzip)
+                    } else checkNotNull(embedded).core
+                    val launcher = if (stagedArchive != null) {
+                        EnvironmentCliLauncher("$EnvironmentCliDownloadPrefix/$archive", sha256File(File(dir, stagedArchive)))
+                    } else checkNotNull(embedded).launcher
+                    put(target, EnvironmentCliTarget(core, launcher))
                 }
             }
-            val result = targets.takeIf { it.isNotEmpty() }?.let {
-                val value = EnvironmentCliManifest(EnvironmentCliManifestSchemaVersion, version, BackendBusinessProtocol, it)
+            val result = overrides.takeIf { it.isNotEmpty() }?.let {
+                val value = EnvironmentCliManifest(
+                    EnvironmentCliManifestSchemaVersion, version, BackendBusinessProtocol, embeddedTargets + it,
+                )
                 Manifest(Json.encodeToString(value).encodeToByteArray())
             }
             localManifest = files to result
@@ -336,7 +345,7 @@ internal class CloudCliAssetService(
     private fun coreName(target: String): String =
         "kodex-core-$version-$target" + if (target == "windows-x64") ".exe" else ""
 
-    private fun resourceUrl(name: String) = javaClass.classLoader?.getResource("static/cli/$name")
+    private fun resourceUrl(name: String) = assetClassLoader.getResource("static/cli/$name")
     private fun resource(name: String) = resourceUrl(name)?.openStream()
 
     suspend fun resolveAsset(requestedName: String): CliAssetResolution {
@@ -352,9 +361,7 @@ internal class CloudCliAssetService(
         }
 
         for (name in candidateNames) {
-            val resourceBytes = CloudCliAssetService::class.java.classLoader
-                ?.getResourceAsStream("static/cli/$name")
-                ?.use { it.readBytes() }
+            val resourceBytes = resource(name)?.use { it.readBytes() }
             if (resourceBytes != null) return CliAssetResolution.Bytes(resourceBytes, contentType)
         }
 

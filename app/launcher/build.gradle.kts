@@ -60,3 +60,5 @@ kotlin {
         }
     }
 }
+
+publishNativeReleaseExecutables(kotlin)
