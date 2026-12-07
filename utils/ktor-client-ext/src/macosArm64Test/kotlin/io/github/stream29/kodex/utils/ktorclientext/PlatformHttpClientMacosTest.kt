@@ -9,6 +9,7 @@ import io.ktor.client.plugins.sse.SSECapability
 import io.ktor.client.request.prepareGet
 import io.ktor.client.statement.bodyAsChannel
 import io.ktor.utils.io.readLine
+import kotlinx.cinterop.IntVar
 import kotlinx.cinterop.UByteVar
 import kotlinx.cinterop.addressOf
 import kotlinx.cinterop.alloc
@@ -22,23 +23,37 @@ import kotlinx.cinterop.sizeOf
 import kotlinx.cinterop.usePinned
 import kotlinx.cinterop.value
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.yield
 import platform.posix.AF_INET
+import platform.posix.EAGAIN
+import platform.posix.EWOULDBLOCK
+import platform.posix.F_SETFL
+import platform.posix.MSG_DONTWAIT
+import platform.posix.O_NONBLOCK
+import platform.posix.SOL_SOCKET
+import platform.posix.SO_NOSIGPIPE
 import platform.posix.SOCK_STREAM
 import platform.posix.accept
 import platform.posix.bind
 import platform.posix.close
 import platform.posix.errno
+import platform.posix.fcntl
 import platform.posix.getsockname
 import platform.posix.listen
 import platform.posix.recv
 import platform.posix.send
+import platform.posix.setsockopt
 import platform.posix.sockaddr_in
 import platform.posix.socket
 import platform.posix.socklen_tVar
@@ -58,8 +73,8 @@ val platformHttpClientMacosTest by testSuite(compartment = { TestCompartment.Rea
                     val listener = socket(AF_INET, SOCK_STREAM, 0)
                     check(listener >= 0) { "socket failed: $errno" }
                     val releaseStreams = CompletableDeferred<Unit>()
-                    val peers = mutableListOf<Int>()
                     try {
+                        check(fcntl(listener, F_SETFL, O_NONBLOCK) != -1)
                         val port = memScoped {
                             val address = alloc<sockaddr_in>().apply {
                                 sin_len = sizeOf<sockaddr_in>().convert()
@@ -82,17 +97,40 @@ val platformHttpClientMacosTest by testSuite(compartment = { TestCompartment.Rea
 
                         val acceptLoop = launch(Dispatchers.IO) {
                             repeat(10) { idx ->
-                                val peer = accept(listener, null, null)
-                                if (peer < 0) return@launch
-                                peers += peer
-                                launch(Dispatchers.IO) {
-                                    val buf = ByteArray(1024)
-                                    buf.usePinned { pinned -> recv(peer, pinned.addressOf(0), buf.size.convert(), 0) }
-                                    val resp = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\ndata: ok-$idx\n\n"
-                                        .encodeToByteArray()
-                                    resp.usePinned { pinned -> send(peer, pinned.addressOf(0), resp.size.convert(), 0) }
-                                    releaseStreams.await()
-                                    close(peer)
+                                var peer: Int
+                                while (true) {
+                                    peer = accept(listener, null, null)
+                                    if (peer >= 0) break
+                                    val error = errno
+                                    check(error == EAGAIN || error == EWOULDBLOCK) { "accept failed: $error" }
+                                    delay(5)
+                                }
+                                // The child takes ownership even if cancellation races with accept.
+                                launch(start = CoroutineStart.UNDISPATCHED) peerHandler@{
+                                    try {
+                                        yield()
+                                        memScoped {
+                                            val enabled = alloc<IntVar>().apply { value = 1 }
+                                            check(setsockopt(peer, SOL_SOCKET, SO_NOSIGPIPE, enabled.ptr, sizeOf<IntVar>().convert()) == 0)
+                                        }
+                                        val buf = ByteArray(1024)
+                                        while (true) {
+                                            val n = buf.usePinned { pinned ->
+                                                recv(peer, pinned.addressOf(0), buf.size.convert(), MSG_DONTWAIT)
+                                            }
+                                            if (n > 0) break
+                                            if (n == 0L) return@peerHandler
+                                            val error = errno
+                                            check(error == EAGAIN || error == EWOULDBLOCK) { "recv failed: $error" }
+                                            delay(5)
+                                        }
+                                        val resp = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\ndata: ok-$idx\n\n"
+                                            .encodeToByteArray()
+                                        resp.usePinned { pinned -> send(peer, pinned.addressOf(0), resp.size.convert(), 0) }
+                                        releaseStreams.await()
+                                    } finally {
+                                        close(peer)
+                                    }
                                 }
                             }
                         }
@@ -116,11 +154,10 @@ val platformHttpClientMacosTest by testSuite(compartment = { TestCompartment.Rea
                         } finally {
                             releaseStreams.complete(Unit)
                             readers.forEach { it.cancel() }
-                            acceptLoop.cancel()
+                            withContext(NonCancellable) { acceptLoop.cancelAndJoin() }
                         }
                     } finally {
                         close(listener)
-                        peers.forEach { close(it) }
                     }
                 }
             }
