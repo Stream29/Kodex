@@ -625,6 +625,15 @@ val offscreenAcpTest by testSuite {
             }
         }
         try {
+            scene.settle { scene.hasText("Add an ACP client in Settings before starting a session.") }
+            model.setWorkingDirectory("/ignored")
+            model.setInitialPrompt("Cannot send without a client")
+            assertFalse(model.state.value.canSend)
+            scene.click("Send")
+            assertNull(business.spawn)
+            model.setInitialPrompt("")
+            business.clients["desktop-acp"] = acpClient("desktop-acp", "desktop")
+            model.refresh()
             scene.settle { scene.hasDescription("Working directory: desktop:/project") }
             assertFalse(scene.hasDescription("Environment: desktop"))
             assertTrue(scene.hasText("Describe a task to work on together."))
@@ -639,8 +648,7 @@ val offscreenAcpTest by testSuite {
             scene.click("Send")
             scene.settle { business.spawn != null }
             assertEquals(listOf(AcpPromptPart.Text("Two lines\nof prompt")), business.spawn?.parts)
-            assertEquals("desktop", business.spawn?.environment)
-            assertNull(business.spawn?.clientId)
+            assertEquals("desktop-acp", business.spawn?.clientId)
         } finally { scene.close(); model.close() }
     } }
 
@@ -731,7 +739,6 @@ val offscreenAcpTest by testSuite {
             scene.settle { business.spawn != null }
             assertEquals("other", business.spawn?.clientId)
             assertEquals("/laptop-id/home/review", business.spawn?.cwd)
-            assertNull(business.spawn?.environment)
             assertEquals(mapOf("style" to "full"), business.spawn?.overrides)
         } finally { scene.close(); popup.value?.close(); model.close() }
     } }
@@ -786,14 +793,16 @@ val offscreenAcpTest by testSuite {
             assertTrue(scene.hasText("Cached options: 0"))
 
             scene.click("Edit")
-            scene.awaitAcp { scene.hasText("Edit ACP client") }
+            scene.awaitAcp { scene.hasText("Add a new ACP client to use a different environment, command, or arguments.") }
             scene.clickDescription("Environment: offline · Offline")
-            scene.awaitAcp { scene.hasDescription("Environment: online") }
-            scene.clickDescription("Environment: online")
-            scene.awaitAcp { (model.state.value.dialog as? AcpClientDialog.Editing)?.environmentId == "online" }
-            scene.click("Save")
-            scene.settle { scene.hasText("online · example-agent") && scene.hasText("Online") }
+            assertFalse(scene.hasDescription("Environment: online"))
+            assertEquals("offline", assertIs<AcpClientDialog.Editing>(model.state.value.dialog).environmentId)
+            scene.click("Cancel")
+            scene.settle { scene.hasText("offline · example-agent") && scene.hasText("Offline") }
 
+            business.clients[saved.id] = saved.copy(online = true)
+            model.refresh()
+            scene.settle { scene.hasText("offline · example-agent") && scene.hasText("Online") }
             scene.click("Example ACP")
             scene.settle { scene.hasText("Probe options") }
             scene.click("Probe options")
@@ -806,7 +815,10 @@ val offscreenAcpTest by testSuite {
             scene.awaitAcp { (model.state.value.dialog as? AcpClientDialog.Editing)?.defaults?.get("model") == "pro" }
             scene.click("Save")
             scene.settle { model.state.value.dialog == AcpClientDialog.Hidden }
-            assertEquals(mapOf("model" to "pro"), business.clients.getValue(saved.id).defaults)
+            assertEquals(
+                saved.copy(defaults = mapOf("model" to "pro"), cachedConfigOptions = acpOptions, online = true),
+                business.clients.getValue(saved.id),
+            )
 
             scene.click("Example ACP")
             scene.settle { scene.hasText("Delete") }
@@ -829,7 +841,7 @@ val offscreenAcpTest by testSuite {
         offscreenTest {
             val agySessionPush = AcpSessionSummary(
                 sessionId = AcpSessionId(11),
-                provider = AcpProvider.Agy,
+                clientName = "agy-macbook",
                 environmentName = "macbook-pro",
                 cwd = "/Users/stream/push/BuildKodex",
                 title = "Agy push task",
@@ -841,7 +853,7 @@ val offscreenAcpTest by testSuite {
             )
             val agySessionWork = AcpSessionSummary(
                 sessionId = AcpSessionId(12),
-                provider = AcpProvider.Agy,
+                clientName = "agy-macbook",
                 environmentName = "macbook-pro",
                 cwd = "/Users/stream/work/BuildKodex",
                 title = "Agy work task",
@@ -853,7 +865,7 @@ val offscreenAcpTest by testSuite {
             )
             val offlineSession = AcpSessionSummary(
                 sessionId = AcpSessionId(13),
-                provider = AcpProvider.Agy,
+                clientName = "agy-ubuntu",
                 environmentName = "ubuntu",
                 cwd = "/home/stream/BuildKodex",
                 title = "Offline task",
@@ -876,7 +888,6 @@ val offscreenAcpTest by testSuite {
                                     AcpDirectoryGroup(agySessionPush.cwd, listOf(agySessionPush), title = "BuildKodex", disambiguation = "push"),
                                     AcpDirectoryGroup(agySessionWork.cwd, listOf(agySessionWork), title = "BuildKodex", disambiguation = "work"),
                                 ),
-                                groupId = "client:cfg-agy",
                                 displayName = "agy-macbook",
                                 clientConfigId = "cfg-agy",
                             ),
@@ -886,7 +897,6 @@ val offscreenAcpTest by testSuite {
                                 directories = listOf(
                                     AcpDirectoryGroup(offlineSession.cwd, listOf(offlineSession), title = "BuildKodex"),
                                 ),
-                                groupId = "client:cfg-ubuntu",
                                 displayName = "agy-ubuntu",
                                 clientConfigId = "cfg-ubuntu",
                             ),
@@ -903,7 +913,6 @@ val offscreenAcpTest by testSuite {
                 }
                 override fun openSession(sessionId: AcpSessionId) = Unit
                 override fun requestNewSession() = Unit
-                override fun requestNewSessionInDirectory(environmentName: String, cwd: String) = Unit
                 override fun requestNewSessionForClient(clientConfigId: String, cwd: String?) {
                     newClientRequests += clientConfigId to cwd
                 }
@@ -1011,21 +1020,36 @@ private fun acpClient(
 )
 
 private class AcpWebBusiness : AcpBusiness {
-    data class Spawn(val environment: String?, val clientId: String?, val cwd: String, val overrides: Map<String, String>, val parts: List<AcpPromptPart>?)
+    override fun streamCatalogNonce() = MutableStateFlow(0L)
+    override fun followText(textKey: String): Nothing = unexpected()
+    override suspend fun countCommitsIn(sessionId: AcpSessionId, fromInclusive: Int, toInclusive: Int, types: Set<AcpCommitType>): Nothing =
+        unexpected()
+    override suspend fun queryCommits(
+        sessionId: AcpSessionId, fromInclusive: Int, toInclusive: Int, types: Set<AcpCommitType>, direction: AcpCommitDirection, limit: Int,
+    ): Nothing = unexpected()
+    override suspend fun createAcpAskUser(sessionId: AcpSessionId, args: AcpAskUserArgs, waitForAnswer: Boolean): Nothing = unexpected()
+    override suspend fun submitAcpAskUserAnswer(sessionId: AcpSessionId, askId: Int, answers: AcpAskUserAnswer): Nothing = unexpected()
+    override suspend fun awaitAcpAskUserAnswer(sessionId: AcpSessionId, askId: Int): Nothing = unexpected()
+    override suspend fun getSubmitReceipt(sessionId: AcpSessionId, commandId: String): Nothing = unexpected()
+    override suspend fun getLatestHandoff(sessionId: AcpSessionId): Nothing = unexpected()
+    override suspend fun keepSessionAlive(sessionId: AcpSessionId): Nothing = unexpected()
+
+    data class Spawn(val clientId: String, val cwd: String, val overrides: Map<String, String>, val parts: List<AcpPromptPart>?)
 
     val clients = linkedMapOf<String, AcpClientConfig>()
     var probedOptions: suspend () -> List<AcpConfigOption> = { acpOptions }
     var spawn: Spawn? = null
 
-    override suspend fun listEnvironments() = listOf("desktop", "laptop").map { AcpEnvironmentSummary(it, AcpProvider.Agy, online = true) }
-    override suspend fun listConfigs(): List<AcpSourceConfig> = emptyList()
+    override suspend fun listEnvironments(): List<AcpEnvironmentSummary> = unexpected()
     override suspend fun listClientConfigs() = clients.values.toList()
     override suspend fun upsertClientConfig(
         id: String?, name: String, environmentId: String, command: String, args: List<String>, defaults: Map<String, String>,
     ): AcpClientConfig {
-        val client = (id?.let(clients::getValue) ?: acpClient("new", name)).copy(
+        val saved = id?.let(clients::getValue)
+        check(saved == null || saved.environmentId == environmentId && saved.command == command && saved.args == args)
+        val client = (saved ?: acpClient("new", name)).copy(
             name = name, environmentId = environmentId, environmentName = environmentId, command = command,
-            args = args, defaults = defaults, online = environmentId == "online",
+            args = args, defaults = defaults, online = saved?.online ?: (environmentId == "online"),
         )
         clients[client.id] = client
         return client
@@ -1037,21 +1061,22 @@ private class AcpWebBusiness : AcpBusiness {
     }
     override suspend fun deleteClientConfig(id: String) = clients.remove(id) != null
     override suspend fun spawnSession(
-        environmentName: String?, provider: AcpProvider, cwd: String, configOverrides: Map<String, String>,
-        initialParts: List<AcpPromptPart>?, clientConfigId: String?,
+        clientConfigId: String, cwd: String, configOverrides: Map<String, String>,
+        initialParts: List<AcpPromptPart>?,
     ): AcpSessionSummary {
-        spawn = Spawn(environmentName, clientConfigId, cwd, configOverrides, initialParts)
+        val client = clients.getValue(clientConfigId)
+        spawn = Spawn(clientConfigId, cwd, configOverrides, initialParts)
         return AcpTabProbe().state.value.session!!
+            .copy(clientConfigId = client.id, clientName = client.name, environmentName = client.environmentName, cwd = cwd)
     }
 
     private fun unexpected(): Nothing = error("Unexpected ACP request")
-    override suspend fun spawnSession(environmentName: String?, provider: AcpProvider, cwd: String, configOverrides: Map<String, String>, initialParts: List<AcpPromptPart>?) = unexpected()
-    override suspend fun upsertConfig(provider: AcpProvider, defaults: Map<String, String>) = unexpected()
     override suspend fun listSessions(environmentName: String?, includeArchived: Boolean) = unexpected()
     override suspend fun getSession(sessionId: AcpSessionId) = unexpected()
     override suspend fun readEvents(sessionId: AcpSessionId, afterSeq: Int?, beforeSeq: Int?, limit: Int, view: AcpReadView) = unexpected()
-    override fun streamSession(sessionId: AcpSessionId, afterSeq: Int?) = unexpected()
-    override suspend fun submitPrompt(sessionId: AcpSessionId, parts: List<AcpPromptPart>) = unexpected()
+    override fun streamSession(sessionId: AcpSessionId) = unexpected()
+    override suspend fun submitPrompt(sessionId: AcpSessionId, parts: List<AcpPromptPart>, commandId: String): AcpSubmitReceipt =
+        unexpected()
     override suspend fun stopSession(sessionId: AcpSessionId) { unexpected() }
     override suspend fun setSessionConfig(sessionId: AcpSessionId, configId: String, value: String) = unexpected()
     override suspend fun renameSession(sessionId: AcpSessionId, title: String) = unexpected()
@@ -1064,7 +1089,7 @@ private class AcpWebBusiness : AcpBusiness {
 internal class AcpTabProbe : AcpSessionTabViewModel {
     override val sessionId = AcpSessionId(1)
     override val state = MutableStateFlow(AcpSessionTabState(session = AcpSessionSummary(
-        sessionId, AcpProvider.Agy, "daemon", "/project", "Example", online = true,
+        sessionId, "cfg-daemon", "Daemon ACP", "daemon", "/project", "Example", online = true,
         state = AcpSessionStateValue.Idle, createdAt = Instant.fromEpochSeconds(0), updatedAt = Instant.fromEpochSeconds(0),
     )))
     override val history = AcpHistoryProbe()

@@ -1,6 +1,5 @@
 package io.github.stream29.kodex.cli.app
 
-import io.github.stream29.kodex.acp.contract.AcpEnvironmentSummary
 import io.github.stream29.kodex.acp.contract.AcpSessionId
 import io.github.stream29.kodex.acp.contract.AcpSessionStateValue
 import io.github.stream29.kodex.agentschedule.contract.ScheduleTarget
@@ -189,7 +188,7 @@ internal class ApplicationViewModelImpl(
             createAcpCatalogViewModel(
                 commands, business,
                 onOpenSession = { sessionId -> commands.launch { openAcpSession(sessionId) } },
-                onNewSession = { environmentName, cwd -> commands.launch { selectNewAcpSession(environmentName, cwd) } },
+                onNewSession = { commands.launch { openNewAcpSession() } },
                 onNewSessionForClient = { clientConfigId, cwd ->
                     commands.launch { selectNewAcpSessionForClient(clientConfigId, cwd) }
                 },
@@ -199,14 +198,13 @@ internal class ApplicationViewModelImpl(
     private val lazyNewAcpSession = lazy {
         acpBusiness?.takeUnless { closed.value }?.let { business ->
             createNewAcpSessionViewModel(
-                commands, business, ::resolveAcpDefaultDirectory,
+                commands, business, resolveDefaultDirectory = { client -> resolveAcpDefaultDirectory(client.environmentId) },
                 onCreated = { sessionId ->
                     commands.launch {
                         openAcpSession(sessionId)
                         if (lazyAcpCatalog.isInitialized()) acpCatalog?.refresh()
                     }
                 },
-                resolveClientDefaultDirectory = { client -> resolveAcpDefaultDirectory(client.environmentId) },
             )
         }
     }
@@ -316,13 +314,10 @@ internal class ApplicationViewModelImpl(
         opened
     }
 
-    override suspend fun openNewAcpSession(): Unit = selectNewAcpSession(null, null)
-
-    private suspend fun selectNewAcpSession(environmentName: String?, cwd: String?): Unit = commandMutex.withLock {
+    override suspend fun openNewAcpSession(): Unit = commandMutex.withLock {
         ensureOpen()
         val draft = newAcpSession ?: return@withLock
-        if (environmentName != null && cwd != null) draft.openInDirectory(environmentName, cwd)
-        else if (!draft.state.value.loading) draft.refresh()
+        if (!draft.state.value.loading) draft.refresh()
         mutableNavigation.value = mutableNavigation.value.copy(selection = ApplicationTabSelection.NewAcpSession)
     }
 
@@ -332,14 +327,6 @@ internal class ApplicationViewModelImpl(
         draft.openForClient(clientConfigId, cwd)
         mutableNavigation.value = mutableNavigation.value.copy(selection = ApplicationTabSelection.NewAcpSession)
     }
-
-    private fun acpEnvironmentId(environment: AcpEnvironmentSummary): String? =
-        newSession.environments.value.singleOrNull {
-            it.displayName == environment.environmentName && it.status == EnvironmentStatus.Online
-        }?.environmentId?.value
-
-    private suspend fun resolveAcpDefaultDirectory(environment: AcpEnvironmentSummary): String? =
-        acpEnvironmentId(environment)?.let { resolveAcpDefaultDirectory(it) }
 
     private fun acpInitialDirectory(environmentId: String): String {
         val workspace = newSession.workspace?.value
@@ -366,23 +353,15 @@ internal class ApplicationViewModelImpl(
         val opening = draft.state.value
         if (opening.loading || opening.submitting) return@withLock null
         val openingClient = opening.selectedClient
-        val targets = if (opening.clients.isNotEmpty()) {
-            opening.clients.map { client ->
-                val label = "ACP Client: ${client.name}" + if (client.online) " · Online" else ""
-                val choice = EnvironmentDescriptor(
-                    EnvironmentId(client.id), label, OsPlatform.Linux, "",
-                    EnvironmentCapabilities(), if (client.online) EnvironmentStatus.Online else EnvironmentStatus.Offline,
-                )
-                choice to client.environmentId
-            }
-        } else {
-            opening.environments.mapNotNull { environment ->
-                val id = acpEnvironmentId(environment) ?: return@mapNotNull null
-                newSession.environments.value.firstOrNull { it.environmentId.value == id && it.status == EnvironmentStatus.Online }
-                    ?.let { it to id }
-            }.distinctBy { it.second }
+        val targets = opening.clients.map { client ->
+            val label = "ACP Client: ${client.name}" + if (client.online) " · Online" else ""
+            val choice = EnvironmentDescriptor(
+                EnvironmentId(client.id), label, OsPlatform.Linux, "",
+                EnvironmentCapabilities(), if (client.online) EnvironmentStatus.Online else EnvironmentStatus.Offline,
+            )
+            choice to client.environmentId
         }
-        val currentKey = openingClient?.id ?: opening.environment?.let(::acpEnvironmentId)
+        val currentKey = openingClient?.id
         val initial = targets.firstOrNull { (choice, _) ->
             choice.environmentId.value == currentKey && choice.status == EnvironmentStatus.Online
         } ?: targets.firstOrNull { it.first.status == EnvironmentStatus.Online }
@@ -407,25 +386,16 @@ internal class ApplicationViewModelImpl(
             commandMutex.withLock confirm@{
                 val current = draft.state.value
                 val currentClient = current.selectedClient
-                val sameTarget = currentClient?.id == openingClient?.id &&
-                    currentClient?.environmentId == openingClient?.environmentId &&
-                    current.environment == opening.environment
+                val sameTarget = currentClient?.id == openingClient?.id
                 if (mutablePopup.value !== popup || mutableNavigation.value !== navigation) return@confirm
                 check(sameTarget && (opening.cwd.isBlank() || current.cwd == opening.cwd) &&
                     !current.loading && !current.submitting) { "The workspace changed. Open the picker again." }
                 val daemonId = daemonIds.getValue(key)
-                if (opening.clients.isNotEmpty()) {
-                    val client = checkNotNull(current.clients.find { it.id == key && it.environmentId == daemonId && it.online }) {
-                        "The selected ACP client is no longer online."
-                    }
-                    draft.selectClient(client)
-                    draft.setWorkingDirectory(cwd)
-                } else {
-                    val environment = checkNotNull(current.environments.firstOrNull {
-                        current.clients.isEmpty() && acpEnvironmentId(it) == daemonId
-                    }) { "The selected environment is no longer available for ACP." }
-                    draft.selectEnvironment(environment, cwd)
+                val client = checkNotNull(current.clients.find { it.id == key && it.environmentId == daemonId && it.online }) {
+                    "The selected ACP client is no longer online."
                 }
+                draft.selectClient(client)
+                draft.setWorkingDirectory(cwd)
             }
         })
         installPopup(popup)

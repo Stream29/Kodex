@@ -53,9 +53,6 @@ private class AcpSessionTabViewModelImpl(
         },
         getReceipt = { commandId -> business.getSubmitReceipt(sessionId, commandId) },
     )
-    // SSE transports old event types. Only its sequence is used; typed commits supply all rows.
-    private var cursor = -1
-    private var stateSeq = -1
     private val actions = mutableSetOf<Action>()
     override val state = model.asStateFlow()
     override val history: AcpHistoryViewModel = historyModel
@@ -99,14 +96,13 @@ private class AcpSessionTabViewModelImpl(
         while (currentCoroutineContext().isActive) {
             reportAcpFailure(::reconnecting) {
                 if (model.value.session == null) loadInitialSummary()
-                business.streamSession(sessionId, afterSeq = cursor).collect { event ->
+                business.streamSession(sessionId).collect { event ->
                     when (event) {
                         is AcpSessionStreamEvent.Snapshot -> {
                             val summary = event.summary
                             check(summary.sessionId == sessionId)
                             if (model.value.streamStatus != AcpStreamStatus.Live) refreshHandoff.trySend(Unit)
                             applyStreamSummary(summary.latestSeq) { summary }
-                            reconcileCursor(summary.latestSeq)
                         }
                         is AcpSessionStreamEvent.StateChanged -> {
                             applyStreamSummary(event.latestSeq) { current ->
@@ -120,12 +116,6 @@ private class AcpSessionTabViewModelImpl(
                                     title = event.title ?: current.title,
                                 )
                             }
-                            reconcileCursor(event.latestSeq)
-                        }
-                        is AcpSessionStreamEvent.RecordAppended -> {
-                            // A jump is valid: migrations may omit non-history records. Range
-                            // queries start at the last projected fence, not at this event.
-                            advanceCursor(event.record.seq)
                         }
                     }
                     model.update { it.copy(streamStatus = AcpStreamStatus.Live, streamError = null) }
@@ -139,13 +129,10 @@ private class AcpSessionTabViewModelImpl(
     private suspend fun loadInitialSummary() {
         val summary = business.getSession(sessionId)
         check(summary.sessionId == sessionId)
-        val last = commits.last(summary.latestSeq)
         currentCoroutineContext().ensureActive()
-        cursor = last?.commitIndex ?: -1
-        stateSeq = summary.latestSeq
         publishSummary(summary)
         updateLiveHistory(summary)
-        publishCursor()
+        publishHistoryFence(summary.latestSeq)
         refreshHandoff.trySend(Unit)
         model.update { it.copy(streamStatus = AcpStreamStatus.Connecting, streamError = null) }
     }
@@ -155,33 +142,19 @@ private class AcpSessionTabViewModelImpl(
     }
 
     private fun applyStreamSummary(latestSeq: Int, change: (AcpSessionSummary) -> AcpSessionSummary) {
-        if (latestSeq < stateSeq) return
-        stateSeq = latestSeq
-        updateSummary { current ->
-            val next = change(current)
-            if (next.state != current.state || next.online != current.online) refreshHandoff.trySend(Unit)
-            next.copy(latestSeq = maxOf(current.latestSeq, latestSeq))
-        }
-        model.value.session?.let(::updateLiveHistory)
+        val current = model.value.session ?: return
+        if (latestSeq < current.latestSeq) return
+        val next = change(current)
+        if (next.state != current.state || next.online != current.online) refreshHandoff.trySend(Unit)
+        publishSummary(next)
+        updateLiveHistory(next)
+        publishHistoryFence(latestSeq)
     }
 
-    private suspend fun reconcileCursor(throughSeq: Int) {
-        if (throughSeq <= cursor) return
-        val latest = commits.last(throughSeq, from = cursor + 1) ?: return
-        currentCoroutineContext().ensureActive()
-        advanceCursor(latest.commitIndex)
-    }
-
-    private fun advanceCursor(latest: Int) {
-        if (latest <= cursor) return
-        cursor = latest
-        updateSummary { it.copy(latestSeq = maxOf(it.latestSeq, cursor)) }
-        publishCursor()
-    }
-
-    private fun publishCursor() {
-        historyModel.updateLatest(cursor)
-        indexModel.updateLatest(cursor)
+    private fun publishHistoryFence(latest: Int) {
+        // State frames carry the committed history fence; queryCommits supplies the rows.
+        historyModel.updateLatest(latest)
+        indexModel.updateLatest(latest)
     }
 
     override fun stopSession() {

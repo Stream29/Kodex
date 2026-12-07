@@ -6,15 +6,12 @@ import io.github.stream29.kodex.acp.contract.AcpCommitDirection
 import io.github.stream29.kodex.acp.contract.AcpCommitType
 import io.github.stream29.kodex.acp.contract.AcpEnvironmentSummary
 import io.github.stream29.kodex.acp.contract.AcpClientConfig
-import io.github.stream29.kodex.acp.contract.AcpEventPage
 import io.github.stream29.kodex.acp.contract.AcpPromptPart
-import io.github.stream29.kodex.acp.contract.AcpProvider
+import io.github.stream29.kodex.acp.contract.AcpReadPage
 import io.github.stream29.kodex.acp.contract.AcpReadView
 import io.github.stream29.kodex.acp.contract.AcpSessionId
 import io.github.stream29.kodex.acp.contract.AcpSessionStreamEvent
 import io.github.stream29.kodex.acp.contract.AcpSessionSummary
-import io.github.stream29.kodex.acp.contract.AcpSourceConfig
-import io.github.stream29.kodex.acp.contract.AcpSubmitResult
 import io.github.stream29.kodex.backend.http.BusinessCallException
 import io.github.stream29.kodex.backend.http.BusinessCallFailure
 import io.github.stream29.kodex.rpc.contract.http.AcpBusiness
@@ -37,12 +34,6 @@ private class HttpAcpBusiness(
 
     override suspend fun listEnvironments(): List<AcpEnvironmentSummary> =
         http.unary(P.listEnvironments, Unit, Unit)
-
-    override suspend fun listConfigs(): List<AcpSourceConfig> =
-        http.unary(P.listConfigs, Unit, Unit)
-
-    override suspend fun upsertConfig(provider: AcpProvider, defaults: Map<String, String>): AcpSourceConfig =
-        http.unary(P.upsertConfig, Unit, Body.UpsertAcpConfig(provider, defaults))
 
     override suspend fun listClientConfigs(): List<AcpClientConfig> =
         http.unary(P.listClientConfigs, Unit, Unit)
@@ -70,25 +61,15 @@ private class HttpAcpBusiness(
         http.unary(P.listSessions, Unit, Body.ListAcpSessions(environmentName, includeArchived))
 
     override suspend fun spawnSession(
-        environmentName: String?,
-        provider: AcpProvider,
+        clientConfigId: String,
         cwd: String,
         configOverrides: Map<String, String>,
         initialParts: List<AcpPromptPart>?,
-    ): AcpSessionSummary = spawnSession(environmentName, provider, cwd, configOverrides, initialParts, clientConfigId = null)
-
-    override suspend fun spawnSession(
-        environmentName: String?,
-        provider: AcpProvider,
-        cwd: String,
-        configOverrides: Map<String, String>,
-        initialParts: List<AcpPromptPart>?,
-        clientConfigId: String?,
     ): AcpSessionSummary =
         http.unary(
             P.spawnSession,
             Unit,
-            Body.SpawnAcpSession(environmentName, provider, cwd, configOverrides, initialParts, clientConfigId),
+            Body.SpawnAcpSession(clientConfigId, cwd, configOverrides, initialParts),
         )
 
     override suspend fun getSession(sessionId: AcpSessionId): AcpSessionSummary =
@@ -100,7 +81,7 @@ private class HttpAcpBusiness(
         beforeSeq: Int?,
         limit: Int,
         view: AcpReadView,
-    ): AcpEventPage =
+    ): AcpReadPage =
         http.unary(P.readEvents, Param.AcpSession(sessionId), Body.ReadAcpEvents(afterSeq, beforeSeq, limit, view))
 
     override suspend fun countCommitsIn(
@@ -124,11 +105,8 @@ private class HttpAcpBusiness(
         http.snapshots(P.awaitAcpAskUserAnswer, Param.AcpAsk(sessionId, askId), Unit).firstOrNull()
             ?: throw BusinessCallException(BusinessCallFailure.Unconfirmed)
 
-    override fun streamSession(sessionId: AcpSessionId, afterSeq: Int?): Flow<AcpSessionStreamEvent> =
-        http.snapshots(P.streamSession, Param.AcpSessionStream(sessionId, afterSeq ?: -1), Unit)
-
-    override suspend fun submitPrompt(sessionId: AcpSessionId, parts: List<AcpPromptPart>): AcpSubmitResult =
-        http.unary(P.submitPrompt, Param.AcpSession(sessionId), Body.SubmitAcpPrompt(parts))
+    override fun streamSession(sessionId: AcpSessionId): Flow<AcpSessionStreamEvent> =
+        http.snapshots(P.streamSession, Param.AcpSession(sessionId), Unit)
 
     override suspend fun submitPrompt(sessionId: AcpSessionId, parts: List<AcpPromptPart>, commandId: String) =
         http.unary(P.submitPromptCommand, Param.AcpSession(sessionId), Body.SubmitAcpCommand(parts, commandId))

@@ -5,7 +5,11 @@ package io.github.stream29.kodex.acp.contract
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.time.Instant
+import kotlinx.serialization.SerializationException
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.jsonObject
 
 class AcpModelsTest {
     @Test
@@ -21,9 +25,7 @@ class AcpModelsTest {
             AcpSessionStateValue.Detached(AcpDetachReason.ExternalMissing),
             AcpSessionStateValue.Attaching,
             AcpSessionStateValue.Idle,
-            AcpSessionStateValue.AwaitingAnswer(
-                listOf(AcpQuestion(question = "Proceed?", options = listOf("Yes", "No"), isMultiSelect = false)),
-            ),
+            AcpSessionStateValue.AwaitingAnswer,
             AcpSessionStateValue.Running(
                 turnId = "turn-01",
                 phase = AcpRunningPhase.Streaming,
@@ -49,17 +51,19 @@ class AcpModelsTest {
     }
 
     @Test
-    fun `AwaitingAnswer rejects empty questions`() {
-        assertFailsWith<IllegalArgumentException> {
-            AcpSessionStateValue.AwaitingAnswer(emptyList())
-        }
+    fun `AwaitingAnswer state carries only its discriminator`() {
+        assertEquals(
+            """{"type":"awaiting_answer"}""",
+            AcpContractJson.encodeToString(AcpSessionStateValue.serializer(), AcpSessionStateValue.AwaitingAnswer),
+        )
     }
 
     @Test
-    fun `AcpEventType wire names round-trip`() {
-        for (type in AcpEventType.entries) {
-            assertEquals(type, AcpEventType.fromWireNameOrNull(type.wireName))
-        }
+    fun `environment discovery does not expose launch details`() {
+        val summary = AcpEnvironmentSummary(environmentName = "fixture", online = true)
+        val encoded = AcpContractJson.encodeToString(AcpEnvironmentSummary.serializer(), summary)
+        assertEquals(setOf("environmentName", "online"), AcpContractJson.parseToJsonElement(encoded).jsonObject.keys)
+        assertEquals(summary, AcpContractJson.decodeFromString(AcpEnvironmentSummary.serializer(), encoded))
     }
 
     @Test
@@ -75,6 +79,9 @@ class AcpModelsTest {
         val page = AcpCommitPage(listOf(first))
         val serializer = AcpCommitPage.serializer()
         assertEquals(page, AcpContractJson.decodeFromString(serializer, AcpContractJson.encodeToString(serializer, page)))
+        val readPage = AcpReadPage(AcpSessionId(1), records = listOf(first), latestSeq = 1, hasMore = true)
+        val encodedRead = AcpContractJson.encodeToString(AcpReadPage.serializer(), readPage)
+        assertEquals(readPage, AcpContractJson.decodeFromString(AcpReadPage.serializer(), encodedRead))
         assertFailsWith<IllegalArgumentException> { first.copy(commitIndex = -1) }
     }
 
@@ -86,7 +93,7 @@ class AcpModelsTest {
         val queue = listOf(QueuedAcpPrompt("next", listOf(AcpPromptPart.Text("next prompt")), now.toEpochMilliseconds()))
         val state = AcpSessionStateValue.Detached()
         val summary = AcpSessionSummary(
-            AcpSessionId(1), AcpProvider.Agy, "fixture", "/work", "Session",
+            AcpSessionId(1), "fixture-client", "Fixture Client", "fixture", "/work", "Session",
             online = false, state = state, createdAt = now, updatedAt = now, pendingInputs = queue, pendingAsk = pending,
         )
         val update = AcpSessionStreamEvent.StateChanged(state, false, 0, 1, pendingInputs = queue, pendingAsk = pending)
@@ -94,6 +101,9 @@ class AcpModelsTest {
         for (frame in listOf(AcpSessionStreamEvent.Snapshot(summary), update)) {
             assertEquals(frame, AcpContractJson.decodeFromString(serializer, AcpContractJson.encodeToString(serializer, frame)))
         }
+        val stop = AcpStopEvent.AwaitingAnswer(summary.sessionId, "turn", pending)
+        val stopSerializer = AcpStopEvent.serializer()
+        assertEquals(stop, AcpContractJson.decodeFromString(stopSerializer, AcpContractJson.encodeToString(stopSerializer, stop)))
         val answer = AcpAskUserAnswer(mapOf("q" to AcpAskUserQuestionAnswer(listOf("Yes"))))
         val snapshot = AcpAskUserSnapshot(listOf(pending.copy(answer = answer)))
         assertEquals(snapshot, AcpContractJson.decodeFromString(AcpAskUserSnapshot.serializer(), AcpContractJson.encodeToString(snapshot)))
@@ -105,7 +115,8 @@ class AcpModelsTest {
         val now = Instant.fromEpochMilliseconds(1_765_000_000_000L)
         val summary = AcpSessionSummary(
             sessionId = AcpSessionId(12),
-            provider = AcpProvider.Agy,
+            clientConfigId = "fixture-client",
+            clientName = "Fixture Client",
             environmentName = "thinkpad-ubuntu",
             cwd = "/home/stream/ACodeSpace/push/BuildKodex",
             title = "BuildKodex",
@@ -130,5 +141,12 @@ class AcpModelsTest {
         val encoded = AcpContractJson.encodeToString(AcpSessionSummary.serializer(), summary)
         val decoded = AcpContractJson.decodeFromString(AcpSessionSummary.serializer(), encoded)
         assertEquals(summary, decoded)
+        val fields = AcpContractJson.parseToJsonElement(encoded).jsonObject
+        assertFalse("provider" in fields)
+        for (requiredField in listOf("clientConfigId", "clientName")) {
+            assertFailsWith<SerializationException> {
+                AcpContractJson.decodeFromString(AcpSessionSummary.serializer(), JsonObject(fields - requiredField).toString())
+            }
+        }
     }
 }

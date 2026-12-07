@@ -49,20 +49,18 @@ internal class HubAcpEnvironmentBridgeProvider(
 
     override suspend fun openTransport(
         environmentId: String,
-        command: String?,
+        command: String,
         args: List<String>,
         sessionId: AcpSessionId?,
     ): Pair<Long, AcpTransport> {
+        require(command.isNotBlank()) { "ACP bridge command must not be blank." }
         val (live, transport, environment) = synchronized(hub.stateLock) {
             val live = hub.liveSessions[EnvironmentId(environmentId)]?.takeIf { !it.closed }
                 ?: error("The ACP environment is no longer available.")
-            if (command.isNullOrBlank()) {
-                check(live.capabilities.agyAcp) { "The environment does not support agy ACP." }
-            } else {
-                check(live.supportsAcpClientProfiles) { "The environment daemon must be upgraded to use ACP client profiles." }
+            check(live.supportsAcpClientProfiles && live.supportsAcpBridgeEnvironment) {
+                "The environment daemon must be upgraded to open ACP bridges."
             }
-            val sessionWithCredentials = sessionId?.takeIf { live.supportsAcpBridgeEnvironment }
-            val transport = EnvironmentAcpTransport(live, sessionWithCredentials) { closed ->
+            val transport = EnvironmentAcpTransport(live, sessionId) { closed ->
                 synchronized(hub.stateLock) { live.acpBridges.remove(closed.bridgeId, closed) }
                 closed.hostKey?.let(hub.acpCliRegistry::revoke)
             }

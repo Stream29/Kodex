@@ -110,7 +110,10 @@ private class AcpConfigViewModelImpl(
         val current = dialog<AcpClientDialog.Editing>(token) ?: return
         if (current.saving || current.probing) return
         val draft = current.copy(
-            name = name, environmentId = environmentId, command = command, argsText = argsText,
+            name = name,
+            environmentId = if (current.isNew) environmentId else current.environmentId,
+            command = if (current.isNew) command else current.command,
+            argsText = if (current.isNew) argsText else current.argsText,
             defaults = defaults.toMap(), error = null, probeError = null,
         )
         val saved = model.value.clients.find { it.id == draft.clientId }
@@ -158,7 +161,7 @@ private class AcpConfigViewModelImpl(
                 if (!active || current.token != token || current.saving || current.probing) return
                 val saved = model.value.clients.find { it.id == current.clientId }
                 if (saved == null || !current.matchesLaunch(saved)) {
-                    openDialog(current.copy(probeError = "Save the client launch settings before probing."))
+                    openDialog(current.copy(probeError = "Save the ACP client before probing."))
                     return
                 }
                 openDialog(current.copy(probing = true, probeError = null))

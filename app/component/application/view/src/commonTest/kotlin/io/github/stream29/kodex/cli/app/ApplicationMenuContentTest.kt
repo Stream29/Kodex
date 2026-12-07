@@ -19,7 +19,7 @@ val applicationMenuContentTest by testSuite {
         val created = Instant.fromEpochSeconds(6)
         val updated = Instant.fromEpochSeconds(12)
         val summary = AcpSessionSummary(
-            id, AcpProvider.Agy, "desktop", "/workspace", "Review", online = true,
+            id, "cfg-desktop", "Desktop ACP", "desktop", "/workspace", "Review", online = true,
             state = AcpSessionStateValue.Idle, createdAt = created, updatedAt = updated,
         )
         val calls = mutableListOf<String>()

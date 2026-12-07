@@ -4,10 +4,12 @@ import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.TestConfig
 import de.infix.testBalloon.framework.core.disable
 import de.infix.testBalloon.framework.core.testSuite
-import io.github.stream29.kodex.acp.contract.AcpEventType
+import io.github.stream29.kodex.acp.contract.AcpCommitType
 import io.github.stream29.kodex.acp.contract.AcpPromptPart
 import io.github.stream29.kodex.acp.contract.AcpSessionId
 import io.github.stream29.kodex.acp.contract.AcpSessionStateValue
+import io.github.stream29.kodex.acp.contract.AcpSubmitDisposition
+import io.github.stream29.kodex.acp.contract.AcpSubmitStatus
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRepository
 import io.github.stream29.kodex.agentschedule.contract.ScheduleTarget
 import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
@@ -43,6 +45,7 @@ import kotlinx.coroutines.withTimeout
 import kotlinx.io.files.Path
 import kotlin.test.assertEquals
 import kotlin.test.assertIs
+import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 import kotlin.time.Clock
 import kotlin.time.Duration.Companion.seconds
@@ -93,15 +96,22 @@ val cloudAcpScheduleEndToEndTest by testSuite(
                                     args = listOf(script.toString(), fixture.root.toString(), cli),
                                 )
                                 val sid = acp.spawnSession(cwd = fixture.root.toString(), clientConfigId = profile.id).sessionId
-                                acp.submitPrompt(sid, listOf(AcpPromptPart.Text("install schedule")))
+                                val receipt = acp.submitPrompt(sid, listOf(AcpPromptPart.Text("install schedule")), "install-schedule")
+                                assertEquals(AcpSubmitDisposition.Direct, receipt.disposition)
+                                var settled = receipt
+                                while (settled.status == AcpSubmitStatus.Starting) {
+                                    delay(15)
+                                    settled = assertNotNull(acp.getSubmitReceipt(sid, receipt.commandId))
+                                }
+                                assertEquals(AcpSubmitStatus.Started, settled.status)
                                 while (acp.getSession(sid).state is AcpSessionStateValue.Running) delay(15)
-                                assertEquals(AcpEventType.TurnFinished, acp.readEvents(sid).records.last().type)
+                                assertEquals(AcpCommitType.TurnFinished, acp.readEvents(sid).records.last().type)
                                 val created = ports.global.listAcpSessionSchedules(sid).single()
                                 assertEquals(ScheduleTarget.AcpSession(sid), created.target)
                                 checkNotNull(cloud.environmentHub.acpSessions).detachSession(sid)
                                 assertIs<AcpSessionStateValue.Detached>(acp.getSession(sid).state)
-                                while (acp.readEvents(sid).records.count { it.type == AcpEventType.TurnFinished } < 2) delay(15)
-                                assertTrue(acp.readEvents(sid).records.any { it.type == AcpEventType.UserMessage && "self reminder" in it.payloadJson })
+                                while (acp.readEvents(sid).records.count { it.type == AcpCommitType.TurnFinished } < 2) delay(15)
+                                assertTrue(acp.readEvents(sid).records.any { it.type == AcpCommitType.UserMessage && "self reminder" in it.payloadJson })
                                 while (ports.global.listAcpSessionSchedules(sid).isNotEmpty()) delay(15)
 
                                 stopDaemon()
@@ -119,7 +129,7 @@ val cloudAcpScheduleEndToEndTest by testSuite(
                                 ) delay(15)
                                 val control = assertIs<TurnControl.Steer>(turns.peekControl(agent)?.control)
                                 assertEquals(StableScheduleEvent(builtIn.scheduleId, builtIn.description), control.events.single())
-                                val failed = acp.readEvents(sid).records.single { it.type == AcpEventType.Error }
+                                val failed = acp.readEvents(sid).records.single { it.type == AcpCommitType.Error }
                                 assertTrue("offline tick" in failed.payloadJson && "\"schedule_id\":${cron.scheduleId}" in failed.payloadJson)
                                 assertTrue(acp.deleteSession(sid))
                                 assertTrue(schedules.list(target).isEmpty())

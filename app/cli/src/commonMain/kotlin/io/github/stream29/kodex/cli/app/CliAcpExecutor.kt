@@ -1,9 +1,11 @@
 package io.github.stream29.kodex.cli.app
 
 import io.github.stream29.kodex.acp.contract.AcpPromptPart
-import io.github.stream29.kodex.acp.contract.AcpProvider
 import io.github.stream29.kodex.acp.contract.AcpSessionId
 import io.github.stream29.kodex.acp.contract.AcpSubmitStatus
+import io.github.stream29.kodex.backend.http.BusinessCallException
+import io.github.stream29.kodex.backend.http.BusinessCallFailure
+import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.rpc.contract.http.FrontendBusiness
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusiness
@@ -55,12 +57,10 @@ internal suspend fun executeAcpCommand(
         is AcpListCommand -> AcpCliJson.encodeToString(business.listSessions(command.environmentName, command.includeArchived))
         is AcpSpawnCommand -> AcpCliJson.encodeToString(
             business.spawnSession(
-                environmentName = command.environmentName,
-                provider = command.provider,
+                clientConfigId = command.clientConfigId,
                 cwd = command.cwd,
                 configOverrides = command.configOverrides.toMap(),
                 initialParts = command.message?.promptParts(),
-                clientConfigId = command.clientConfigId,
             ),
         )
         is AcpStatusCommand -> {
@@ -102,19 +102,8 @@ internal suspend fun executeAcpCommand(
             }.toString()
         }
         is AcpConfigCommand -> {
-            when {
-                !command.defaults -> {
-                    val sessionId = resolveAcpSessionId(command.sessionId, env)
-                    val (key, value) = command.settings.single()
-                    AcpCliJson.encodeToString(business.setSessionConfig(sessionId, key, value))
-                }
-                command.settings.isNotEmpty() -> AcpCliJson.encodeToString(
-                    business.upsertConfig(command.provider ?: AcpProvider.Agy, command.settings.toMap()),
-                )
-                else -> AcpCliJson.encodeToString(
-                    business.listConfigs().filter { command.provider == null || it.provider == command.provider },
-                )
-            }
+            val (key, value) = command.settings.single()
+            AcpCliJson.encodeToString(business.setSessionConfig(command.targetId(), key, value))
         }
         is AcpRenameCommand -> AcpCliJson.encodeToString(business.renameSession(command.targetId(), command.title))
         is AcpArchiveCommand -> AcpCliJson.encodeToString(business.setArchived(command.targetId(), !command.unarchive))
@@ -127,20 +116,25 @@ internal suspend fun executeAcpCommand(
         }
         is AcpClientListCommand -> AcpCliJson.encodeToString(business.listClientConfigs())
         is AcpClientAddCommand -> {
-            val created = business.upsertClientConfig(
-                id = command.id,
-                name = command.name,
-                environmentId = resolveAcpClientEnvironmentId(services.global, command.environment),
-                command = command.command,
-                args = command.args,
-                defaults = command.defaults.toMap(),
-            )
+            val environmentId = resolveAcpClientEnvironmentId(services.global, command.environment)
+            val created = reportAcpClientConfigConflict("Create a new ACP client profile to change its environment, command, or arguments.") {
+                business.upsertClientConfig(
+                    id = command.id,
+                    name = command.name,
+                    environmentId = environmentId,
+                    command = command.command,
+                    args = command.args,
+                    defaults = command.defaults.toMap(),
+                )
+            }
             val profile = if (command.probe) business.probeClientConfigOptions(created.id) else created
             AcpCliJson.encodeToString(profile)
         }
         is AcpClientProbeCommand -> AcpCliJson.encodeToString(business.probeClientConfigOptions(command.id, command.cwd))
         is AcpClientDeleteCommand -> {
-            val deleted = business.deleteClientConfig(command.id)
+            val deleted = reportAcpClientConfigConflict("The ACP client profile is still used by one or more sessions, including archived sessions.") {
+                business.deleteClientConfig(command.id)
+            }
             buildJsonObject {
                 put("id", command.id)
                 put("deleted", deleted)
@@ -158,6 +152,16 @@ internal suspend fun executeAcpCommand(
     }
     writeStdout(body)
     return 0
+}
+
+private inline fun <T> reportAcpClientConfigConflict(message: String, block: () -> T): T = try {
+    block()
+} catch (failure: BusinessCallException) {
+    val reported = failure.failure as? BusinessCallFailure.Reported
+    if (reported?.error?.code == BusinessErrorCode.ACP_CLIENT_CONFIG_CONFLICT) {
+        throw IllegalStateException(message, failure)
+    }
+    throw failure
 }
 
 private suspend fun resolveAcpClientEnvironmentId(global: GlobalBusiness, selector: String): String {

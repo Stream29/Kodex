@@ -28,7 +28,6 @@ import com.github.ajalt.clikt.parameters.types.int
 import com.github.ajalt.clikt.parameters.types.long
 import com.github.ajalt.clikt.parameters.types.uint
 import com.github.ajalt.clikt.parameters.types.ulong
-import io.github.stream29.kodex.acp.contract.AcpProvider
 import io.github.stream29.kodex.acp.contract.AcpReadView
 import io.github.stream29.kodex.acp.contract.AcpSessionId
 import io.github.stream29.kodex.acp.contract.isAcpSubmitCommandId
@@ -209,10 +208,6 @@ internal fun ParameterHolder.acpSessionOption(
     option(name, metavar = "ID", help = help)
         .int().convert { if (it > 0) AcpSessionId(it) else fail("Session ID must be positive.") }
 
-private fun ParameterHolder.acpProviderOption() =
-    option("--provider", metavar = "PROVIDER", help = "ACP provider (currently agy).")
-        .convert { AcpProvider.fromWireNameOrNull(it) ?: fail("Unknown ACP provider; expected agy.") }
-
 private fun ParameterHolder.acpClientIdOption(name: String, help: String) =
     option(name, metavar = "ID", help = help).convert {
         if (it.isBlank()) fail("ACP client profile ID must not be blank.")
@@ -274,7 +269,7 @@ public class AcpClientCommand : KodexGroupCommand(
 public class AcpClientListCommand : AcpToolCommand("list", "List ACP client profiles.")
 
 public class AcpClientAddCommand : AcpToolCommand("add", "Create or update an ACP client profile.") {
-    public val id: String? by acpClientIdOption("--id", "Client profile ID to update; omit to generate an ID.")
+    public val id: String? by acpClientIdOption("--id", "Update a profile's name or defaults without changing its environment, command, or arguments. Omit to create a profile.")
     public val name: String by option("--name", metavar = "NAME", help = "Client profile name.")
         .required().check("Client profile name must not be blank.") { it.isNotBlank() }
     public val environment: String by option("--env", metavar = "ENV", help = "Target environment name or ID.")
@@ -300,7 +295,7 @@ public sealed class AcpSessionTargetCommand(name: String, summary: String) : Acp
     public val sessionId: AcpSessionId? by acpSessionOption()
 }
 
-public class AcpEnvsCommand : AcpToolCommand("envs", "List online environments that support agy ACP.")
+public class AcpEnvsCommand : AcpToolCommand("envs", "Discover online environments for ACP client profiles.")
 
 public class AcpListCommand : AcpToolCommand("list", "List ACP sessions created through Kodex.") {
     public val environmentName: String? by option("--env", metavar = "NAME", help = "Filter by environment name.")
@@ -308,10 +303,8 @@ public class AcpListCommand : AcpToolCommand("list", "List ACP sessions created 
 }
 
 public class AcpSpawnCommand : AcpToolCommand("spawn", "Create an ACP session without waiting for its first turn.") {
-    public val environmentName: String? by option("--env", metavar = "NAME", help = "Target environment name; must match the profile when --client is used.")
-    public val clientConfigId: String? by acpClientIdOption("--client", "Use an ACP client profile and its bound environment.")
+    public val clientConfigId: String by acpClientIdOption("--client", "Client profile ID from `kodex acp client list`.").required()
     public val cwd: String by acpCwdOption().required()
-    public val provider: AcpProvider by acpProviderOption().default(AcpProvider.Agy)
     public val configOverrides: List<Pair<String, String>> by acpConfigOption("--config", "Override an initial config option (repeatable).").multiple()
     public val message: CliPayloadInput<String>? by acpMessageOptions("Initial prompt text.")
 }
@@ -320,10 +313,10 @@ public class AcpStatusCommand : AcpSessionTargetCommand("status", "Show session 
     public val commandId: String? by acpSubmitCommandIdOption("Look up a retained prompt receipt without resending.")
 }
 
-public class AcpReadCommand : AcpSessionTargetCommand("read", "Read one page of persisted ACP events.") {
-    public val afterSeq: Int? by option("--after", metavar = "SEQ", help = "Exclusive lower sequence bound; -1 starts at the first event.")
+public class AcpReadCommand : AcpSessionTargetCommand("read", "Read one page of persisted ACP commits.") {
+    public val afterSeq: Int? by option("--after", metavar = "SEQ", help = "Exclusive lower commit index; -1 starts at the first commit.")
         .int().check("After sequence must be at least -1.") { it >= -1 }
-    public val beforeSeq: Int? by option("--before", metavar = "SEQ", help = "Exclusive upper sequence bound.")
+    public val beforeSeq: Int? by option("--before", metavar = "SEQ", help = "Exclusive upper commit index.")
         .int().check("Before sequence must be non-negative.") { it >= 0 }
     public val limit: Int by option("--limit", metavar = "N", help = "Maximum records to request (default 100; server caps pages at 500).")
         .int().default(100).check("Limit must be positive.") { it > 0 }
@@ -345,18 +338,11 @@ private fun ParameterHolder.acpSubmitCommandIdOption(help: String) =
 
 public class AcpStopCommand : AcpSessionTargetCommand("stop", "Request cancellation of the active turn and clear pending input.")
 
-public class AcpConfigCommand : AcpToolCommand("config", "Set one session option, or list or replace provider defaults.") {
-    public val sessionId: AcpSessionId? by acpSessionOption()
-    public val defaults: Boolean by option("--defaults", help = "Manage defaults for new sessions instead of a single session.").flag()
-    public val provider: AcpProvider? by acpProviderOption()
-    public val settings: List<Pair<String, String>> by acpConfigOption(
-        "--set", "Set one session option, or supply the replacement defaults (repeatable with --defaults).",
-    ).multiple()
+public class AcpConfigCommand : AcpSessionTargetCommand("config", "Set one option on an existing ACP session.") {
+    public val settings: List<Pair<String, String>> by acpConfigOption("--set", "Set one session option.").multiple()
 
     public override fun validate() {
-        if (defaults && sessionId != null) throw UsageError("--session and --defaults cannot be used together.")
-        if (!defaults && provider != null) throw UsageError("--provider requires --defaults.", paramName = "--provider")
-        if (!defaults && settings.size != 1) throw UsageError("Session config requires exactly one --set KEY=VALUE.", paramName = "--set")
+        if (settings.size != 1) throw UsageError("Session config requires exactly one --set KEY=VALUE.", paramName = "--set")
     }
 }
 

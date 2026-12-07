@@ -70,7 +70,7 @@ class ClientAgentAcpHostTest {
     }
 
     @Test
-    fun `ACP bridges launch literal profile commands and keep the agy fallback`() = runBlocking {
+    fun `ACP bridges launch only the specified executable and literal arguments`() = runBlocking {
         val commands = Channel<ProcessCommand>(Channel.UNLIMITED)
         val sessions = mutableListOf<EchoProcessSession>()
         val fakeClient = object : ProcessClient {
@@ -88,18 +88,22 @@ class ClientAgentAcpHostTest {
         try {
             host.attachSession(gen) { outgoing.send(it) }
             for (frame in listOf(
-                EnvironmentControlFrame.AcpBridgeOpen(gen, "custom", "/opt/ACP Client", args, mapOf("KODEX_ACP_SESSION_ID" to "17")),
-                EnvironmentControlFrame.AcpBridgeOpen(gen, "legacy", environment = mapOf("KODEX_ACP_SESSION_ID" to "18")),
-                EnvironmentControlFrame.AcpBridgeOpen(gen, "blank", " ", listOf("ignored")),
+                EnvironmentControlFrame.AcpBridgeOpen(
+                    gen,
+                    "session",
+                    "/opt/ACP Client",
+                    args,
+                    mapOf("KODEX_ACP_SESSION_ID" to "17", "KODEX_AGENT_ID" to "99", "KODEX_AGENT_TOKEN" to "fixture"),
+                ),
+                EnvironmentControlFrame.AcpBridgeOpen(gen, "probe", "another-client"),
             )) {
                 host.handleOpen(frame)
                 val actual = withTimeout(5_000) { commands.receive() }
-                val expected = if (frame.bridgeId == "custom") ProcessCommand("/opt/ACP Client", args) else defaultAgyAcpProcessCommand()
-                assertEquals(expected.executable, actual.executable)
-                assertEquals(expected.arguments, actual.arguments)
+                assertEquals(frame.command, actual.executable)
+                assertEquals(frame.args, actual.arguments)
                 assertEquals(
                     frame.environment + ("KODEX_AGENT_TOKEN" to "") +
-                        if (frame.environment.isEmpty()) emptyMap() else mapOf("KODEX_AGENT_ID" to ""),
+                        if (frame.bridgeId == "session") mapOf("KODEX_AGENT_ID" to "") else emptyMap(),
                     actual.environment,
                 )
                 assertEquals(
@@ -110,7 +114,7 @@ class ClientAgentAcpHostTest {
         } finally {
             host.shutdownAndJoin()
         }
-        assertEquals(3, sessions.size)
+        assertEquals(2, sessions.size)
         assertTrue(sessions.all { it.exitCode.isCompleted })
     }
 
@@ -131,7 +135,7 @@ class ClientAgentAcpHostTest {
         val gen = ConnectionGeneration(1L)
         host.attachSession(gen) { frame -> outgoing.send(frame) }
 
-        host.handleOpen(EnvironmentControlFrame.AcpBridgeOpen(gen, "b1"))
+        host.handleOpen(EnvironmentControlFrame.AcpBridgeOpen(gen, "b1", "echo-fixture"))
         val ready = withTimeout(5_000L) { outgoing.receive() }
         assertEquals(EnvironmentControlFrame.AcpBridgeStatePush(gen, "b1", AcpBridgeState.Ready), ready)
 
@@ -167,7 +171,7 @@ class ClientAgentAcpHostTest {
         var ready = false
         try {
             host.attachSession(gen) { ready = true }
-            host.handleOpen(EnvironmentControlFrame.AcpBridgeOpen(gen, "pending"))
+            host.handleOpen(EnvironmentControlFrame.AcpBridgeOpen(gen, "pending", "pending-fixture"))
             withTimeout(5_000) { starting.await() }
             host.handleClose(EnvironmentControlFrame.AcpBridgeClose(gen, "pending"))
             finishStarting.complete(Unit)

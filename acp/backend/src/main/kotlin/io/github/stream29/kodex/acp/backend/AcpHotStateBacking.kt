@@ -15,23 +15,16 @@ import io.lettuce.core.api.async.RedisAsyncCommands
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.channelFlow
-import kotlinx.coroutines.flow.filter
+import kotlinx.coroutines.flow.onSubscription
+import kotlinx.coroutines.flow.transform
 import kotlinx.coroutines.future.await
+import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.Serializable
 import java.util.concurrent.ConcurrentHashMap
 
-/** Lightweight change notification published on `kodex:acp:v1:{sid}:pub`. */
-@Serializable
-public data class AcpPubSignal(
-    public val sessionId: AcpSessionId,
-    public val latestSeq: Int,
-    public val state: AcpSessionStateValue,
-    public val pendingInputCount: Int,
-)
-
-/** Hot-state snapshot stored in Redis `kodex:acp:v1:{sid}:state`. */
+/** Hot-state snapshot stored in Redis `kodex:acp:v1:{sid}:state-v2`. */
 @Serializable
 public data class AcpHotSnapshot(
     public val state: AcpSessionStateValue = AcpSessionStateValue.Detached(AcpDetachReason.NeverAttached),
@@ -52,11 +45,11 @@ public data class AcpCatalogHotState(
  * Hot-state backing for ACP sessions (`kodex:acp:v1`).
  *
  * Keys:
- * 1. `<prefix>:{sid}:state` (Hash)
+ * 1. `<prefix>:{sid}:state-v2` (Hash)
  * 2. `<prefix>:{sid}:queue` (List)
  * 3. `<prefix>:{sid}:waiters` (Set of built-in `agentId`)
  * 4. `<prefix>:envgen:<envId>:<gen>` (Set of active `sid`)
- * 5. `<prefix>:{sid}:pub` (Pub/Sub via [RedisPubSubBus])
+ * 5. `<prefix>:{sid}:pub-v2` (Pub/Sub via [RedisPubSubBus])
  * 6. `<prefix>:turn_leases` (expiry ZSET) and `<prefix>:turn_lease_owners` (turn IDs)
  * 7. `<prefix>:active-text:<textKey>` (accumulated live text)
  */
@@ -83,7 +76,6 @@ public interface AcpHotStateBacking {
         expireAfterDetachMs: Long? = null,
     ): Int
 
-    public suspend fun enqueuePrompt(sessionId: AcpSessionId, prompt: QueuedAcpPrompt): Int
 
     /** Append to the existing FIFO and leave proof of insertion even if the queue is later cleared. */
     public suspend fun enqueueSubmitPrompt(sessionId: AcpSessionId, prompt: QueuedAcpPrompt, deadlineMs: Long): Boolean
@@ -105,7 +97,8 @@ public interface AcpHotStateBacking {
     /** Marks matching sessions as disconnected without discarding queued input. */
     public suspend fun markEnvGenDisconnected(environmentId: String, generation: Long, bridgeId: String? = null): List<AcpSessionId>
 
-    public fun subscribe(sessionId: AcpSessionId): Flow<AcpPubSignal>
+    /** Emits committed transitions in order, or null to request a fresh read on subscription/reconnect. */
+    public fun observeChanges(sessionId: AcpSessionId): Flow<AcpHotSnapshot?>
 
     public suspend fun acquireTurnLease(sessionId: AcpSessionId, turnId: String, ttlMs: Long): Boolean
     public suspend fun renewTurnLease(sessionId: AcpSessionId, turnId: String, ttlMs: Long): Boolean
@@ -135,14 +128,14 @@ public class RedisAcpHotStateBacking(
     @Volatile
     private var stringConnection: StatefulRedisConnection<String, String>? = null
 
-    private fun stateKey(sid: AcpSessionId): String = "$prefix:{${sid.value}}:state"
+    private fun stateKey(sid: AcpSessionId): String = "$prefix:{${sid.value}}:state-v2"
     private fun queueKey(sid: AcpSessionId): String = "$prefix:{${sid.value}}:queue"
     private fun scheduleReceiptsKey(sid: AcpSessionId): String = "$prefix:{${sid.value}}:schedule-receipts"
     private fun submitEnqueueKey(sid: AcpSessionId, messageId: String): String =
         "$prefix:{${sid.value}}:submit-enqueued:$messageId"
     private fun waitersKey(sid: AcpSessionId): String = "$prefix:{${sid.value}}:waiters"
     private fun envGenKey(envId: String, gen: Long): String = "$prefix:envgen:$envId:$gen"
-    private fun pubChannel(sid: AcpSessionId): String = "$prefix:{${sid.value}}:pub"
+    private fun pubChannel(sid: AcpSessionId): String = "$prefix:{${sid.value}}:pub-v2"
     private val leaseKeys = arrayOf("$prefix:turn_leases", "$prefix:turn_lease_owners")
     private fun textKey(key: String) = "$prefix:active-text:$key"
     private val activeText = AcpActiveText(
@@ -237,8 +230,7 @@ public class RedisAcpHotStateBacking(
         ).await() == 1L
         if (won) {
             cmd().sadd(envGenKey(environmentId, generation), sessionId.value.toString()).await()
-            val qLen = queueSize(sessionId)
-            publishSignal(sessionId, latestSeq, AcpSessionStateValue.Attaching, qLen)
+            publishChange(sessionId)
         }
         return won
     }
@@ -275,18 +267,8 @@ public class RedisAcpHotStateBacking(
                 cmd().sadd(envGenKey(envId, gen), sessionId.value.toString()).await()
             }
         }
-        publishSignal(sessionId, snapshot.latestSeq, snapshot.state, qLen)
+        publishChange(sessionId, snapshot)
         return qLen
-    }
-
-    override suspend fun enqueuePrompt(sessionId: AcpSessionId, prompt: QueuedAcpPrompt): Int {
-        val raw = AcpContractJson.encodeToString(QueuedAcpPrompt.serializer(), prompt)
-        val newSize = cmd().rpush(queueKey(sessionId), raw).await().toInt()
-        val snap = getSnapshot(sessionId)
-        if (snap != null) {
-            publishSignal(sessionId, snap.latestSeq, snap.state, newSize)
-        }
-        return newSize
     }
 
     override suspend fun enqueueSchedulePrompt(sessionId: AcpSessionId, receipt: String, prompt: QueuedAcpPrompt): Boolean {
@@ -299,7 +281,7 @@ public class RedisAcpHotStateBacking(
             ScriptOutputType.INTEGER, arrayOf(scheduleReceiptsKey(sessionId), queueKey(sessionId)), receipt, raw,
         ).await().toInt()
         if (size == 0) return false
-        getSnapshot(sessionId)?.let { publishSignal(sessionId, it.latestSeq, it.state, size) }
+        publishChange(sessionId)
         return true
     }
 
@@ -403,23 +385,14 @@ public class RedisAcpHotStateBacking(
         return disconnected
     }
 
-    override fun subscribe(sessionId: AcpSessionId): Flow<AcpPubSignal> = channelFlow {
+    override fun observeChanges(sessionId: AcpSessionId): Flow<AcpHotSnapshot?> = channelFlow {
         pubSub.withSubscription(pubChannel(sessionId)) { events ->
+            send(null)
             for (event in events) {
-                when (event) {
-                    is RedisPubSubEvent.Message -> {
-                        val decoded = runCatching {
-                            AcpContractJson.decodeFromString(AcpPubSignal.serializer(), event.payload)
-                        }.getOrNull()
-                        if (decoded != null) send(decoded)
-                    }
-                    RedisPubSubEvent.Reconnected -> {
-                        val snap = getSnapshot(sessionId)
-                        if (snap != null) {
-                            send(AcpPubSignal(sessionId, snap.latestSeq, snap.state, queueSize(sessionId)))
-                        }
-                    }
-                }
+                val snapshot = (event as? RedisPubSubEvent.Message)?.payload
+                    ?.takeIf { it.isNotEmpty() }
+                    ?.let { AcpContractJson.decodeFromString(AcpHotSnapshot.serializer(), it) }
+                send(snapshot)
             }
         }
     }
@@ -453,17 +426,9 @@ public class RedisAcpHotStateBacking(
     override suspend fun clearActiveText(textKey: String): Unit = activeText.finish(textKey)
     override fun followActiveText(textKey: String): Flow<String> = activeText.follow(textKey)
 
-    private suspend fun publishSignal(
-        sessionId: AcpSessionId,
-        latestSeq: Int,
-        state: AcpSessionStateValue,
-        pendingInputCount: Int,
-    ) {
-        val encoded = AcpContractJson.encodeToString(
-            AcpPubSignal.serializer(),
-            AcpPubSignal(sessionId, latestSeq, state, pendingInputCount),
-        )
-        cmd().publish(pubChannel(sessionId), encoded).await()
+    private suspend fun publishChange(sessionId: AcpSessionId, snapshot: AcpHotSnapshot? = null) {
+        val message = snapshot?.let { AcpContractJson.encodeToString(AcpHotSnapshot.serializer(), it) }.orEmpty()
+        cmd().publish(pubChannel(sessionId), message).await()
     }
 
     private companion object {
@@ -537,7 +502,10 @@ public class InMemoryAcpHotStateBacking : AcpHotStateBacking {
     private val queues = linkedMapOf<AcpSessionId, ArrayDeque<QueuedAcpPrompt>>()
     private val waiters = linkedMapOf<AcpSessionId, MutableSet<Int>>()
     private val envGens = linkedMapOf<Pair<String, Long>, MutableSet<AcpSessionId>>()
-    private val pubFlow = MutableSharedFlow<AcpPubSignal>(extraBufferCapacity = 256)
+    private val pubFlow = MutableSharedFlow<Pair<AcpSessionId, AcpHotSnapshot?>>(
+        extraBufferCapacity = 256,
+        onBufferOverflow = BufferOverflow.DROP_OLDEST,
+    )
     private data class TurnLease(val turnId: String, val expiresAtMs: Long)
     private val leases = mutableMapOf<AcpSessionId, TurnLease>()
     private val text = ConcurrentHashMap<String, StringBuilder>()
@@ -566,7 +534,7 @@ public class InMemoryAcpHotStateBacking : AcpHotStateBacking {
         bridgeId: String,
         latestSeq: Int,
     ): Boolean {
-        val qLen = mutex.withLock {
+        mutex.withLock {
             val cur = states[sessionId]?.state
             if (cur != null && cur !is AcpSessionStateValue.Detached) return false
             states[sessionId] = AcpHotSnapshot(
@@ -578,9 +546,8 @@ public class InMemoryAcpHotStateBacking : AcpHotStateBacking {
                 updatedAtMs = System.currentTimeMillis(),
             )
             envGens.getOrPut(environmentId to generation) { linkedSetOf() }.add(sessionId)
-            queues[sessionId]?.size ?: 0
         }
-        pubFlow.tryEmit(AcpPubSignal(sessionId, latestSeq, AcpSessionStateValue.Attaching, qLen))
+        pubFlow.tryEmit(sessionId to null)
         return true
     }
 
@@ -607,20 +574,8 @@ public class InMemoryAcpHotStateBacking : AcpHotStateBacking {
             }
             queues[sessionId]?.size ?: 0
         }
-        pubFlow.tryEmit(AcpPubSignal(sessionId, snapshot.latestSeq, snapshot.state, qLen))
+        pubFlow.tryEmit(sessionId to snapshot)
         return qLen
-    }
-
-    override suspend fun enqueuePrompt(sessionId: AcpSessionId, prompt: QueuedAcpPrompt): Int {
-        val (size, snap) = mutex.withLock {
-            val q = queues.getOrPut(sessionId) { ArrayDeque() }
-            q.addLast(prompt)
-            q.size to states[sessionId]
-        }
-        if (snap != null) {
-            pubFlow.tryEmit(AcpPubSignal(sessionId, snap.latestSeq, snap.state, size))
-        }
-        return size
     }
 
     private val scheduleReceipts = mutableSetOf<Pair<AcpSessionId, String>>()
@@ -646,13 +601,12 @@ public class InMemoryAcpHotStateBacking : AcpHotStateBacking {
     }
 
     override suspend fun enqueueSchedulePrompt(sessionId: AcpSessionId, receipt: String, prompt: QueuedAcpPrompt): Boolean {
-        val (size, snap) = mutex.withLock {
+        mutex.withLock {
             if (!scheduleReceipts.add(sessionId to receipt)) return false
             val queue = queues.getOrPut(sessionId) { ArrayDeque() }
             queue.addLast(prompt)
-            queue.size to states[sessionId]
         }
-        snap?.let { pubFlow.tryEmit(AcpPubSignal(sessionId, it.latestSeq, it.state, size)) }
+        pubFlow.tryEmit(sessionId to null)
         return true
     }
 
@@ -721,8 +675,10 @@ public class InMemoryAcpHotStateBacking : AcpHotStateBacking {
         return affected
     }
 
-    override fun subscribe(sessionId: AcpSessionId): Flow<AcpPubSignal> =
-        pubFlow.filter { it.sessionId == sessionId }
+    override fun observeChanges(sessionId: AcpSessionId): Flow<AcpHotSnapshot?> =
+        pubFlow.onSubscription { emit(sessionId to null) }.transform { (id, snapshot) ->
+            if (id == sessionId) emit(snapshot)
+        }
 
     override suspend fun acquireTurnLease(sessionId: AcpSessionId, turnId: String, ttlMs: Long): Boolean = mutex.withLock {
         val now = System.currentTimeMillis()

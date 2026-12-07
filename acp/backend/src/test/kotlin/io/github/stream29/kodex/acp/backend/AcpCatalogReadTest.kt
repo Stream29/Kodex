@@ -7,7 +7,6 @@ import io.github.stream29.kodex.acp.contract.AcpAskUserSource
 import io.github.stream29.kodex.acp.contract.AcpContractJson
 import io.github.stream29.kodex.acp.contract.AcpDetachReason
 import io.github.stream29.kodex.acp.contract.AcpPromptPart
-import io.github.stream29.kodex.acp.contract.AcpQuestion
 import io.github.stream29.kodex.acp.contract.AcpSessionId
 import io.github.stream29.kodex.acp.contract.AcpSessionStateValue
 import io.github.stream29.kodex.acp.contract.QueuedAcpPrompt
@@ -37,6 +36,7 @@ class AcpCatalogReadTest {
         fixture.service.use { service ->
             assertEquals(emptyList(), service.listSessions("Online"))
             assertEquals(mapOf(1 to "online"), fixture.jdbc.executed.single().parameters)
+            assertTrue("cfg.environment_id = ?" in fixture.jdbc.executed.single().sql)
         }
         assertEquals(0, fixture.hotBatches.size)
         fixture.assertNoPointReads()
@@ -49,6 +49,8 @@ class AcpCatalogReadTest {
             val row = service.listSessions().single()
             assertEquals(-1, row.latestSeq)
             assertTrue(row.online)
+            assertEquals("online-client", row.clientConfigId)
+            assertEquals("online client", row.clientName)
         }
         assertEquals(1, fixture.jdbc.executed.size)
         assertEquals(listOf(listOf(AcpSessionId(1))), fixture.hotBatches)
@@ -66,7 +68,7 @@ class AcpCatalogReadTest {
         fixture.backing.commitState(attached.id, AcpHotSnapshot(state = AcpSessionStateValue.Idle, latestSeq = 99))
         fixture.backing.commitState(candidates.first().id, AcpHotSnapshot(latestSeq = 99))
         val queued = QueuedAcpPrompt("queued", listOf(AcpPromptPart.Text("next")), 0)
-        fixture.backing.enqueuePrompt(candidates.last().id, queued)
+        fixture.backing.enqueueSchedulePrompt(candidates.last().id, "catalog-queue", queued)
 
         fixture.service.use { service ->
             val summaries = service.listSessions()
@@ -80,7 +82,7 @@ class AcpCatalogReadTest {
             assertEquals(listOf(queued), byId.getValue(candidates.last().id).pendingInputs)
             for (id in listOf(attached.id, offline.id, candidates.last().id)) assertEquals(ask, byId.getValue(id).pendingAsk)
             assertEquals(
-                AcpSessionStateValue.AwaitingAnswer(listOf(AcpQuestion("Continue?"))),
+                AcpSessionStateValue.AwaitingAnswer,
                 byId.getValue(candidates.last().id).state,
             )
         }
@@ -89,6 +91,7 @@ class AcpCatalogReadTest {
         val executed = fixture.jdbc.executed
         assertEquals(3, executed.size)
         assertTrue(executed.first().sql.contains("LEFT JOIN LATERAL"))
+        assertTrue(executed.first().sql.contains("JOIN acp_client_configs"))
         assertTrue(executed.first().sql.contains("ORDER BY c.commit_index DESC"))
         assertFalse(executed.any { it.sql.contains("MAX(commit_index)", ignoreCase = true) })
         assertTrue(executed.drop(1).all { "ask_user_snapshot" in it.sql && "LIMIT 1" in it.sql })
@@ -143,7 +146,7 @@ class AcpCatalogReadTest {
                 }
                 override fun resolveEnvironmentByName(name: String): Nothing = unexpectedRead("resolveEnvironmentByName")
                 override fun resolveEnvironmentById(environmentId: String): Nothing = unexpectedRead("resolveEnvironmentById")
-                override suspend fun openTransport(environmentId: String, command: String?, args: List<String>, sessionId: AcpSessionId?): Nothing =
+                override suspend fun openTransport(environmentId: String, command: String, args: List<String>, sessionId: AcpSessionId?): Nothing =
                     unexpectedRead("openTransport")
             },
             enableWatchdog = false,
@@ -182,9 +185,20 @@ class AcpCatalogReadTest {
                         when {
                             "LEFT JOIN LATERAL" in sql -> result(rows.map { row ->
                                 mapOf(
-                                    1 to row.number, 2 to row.environmentId, 3 to "test-${row.number}", 4 to "agy",
-                                    5 to "/fixture", 6 to "fixture", 7 to false, 8 to "[]", 10 to Timestamp(0),
-                                    11 to Timestamp(0), "latest_seq" to row.latestSeq,
+                                    "acp_session_id" to row.number,
+                                    "environment_id" to row.environmentId,
+                                    "external_session_id" to "test-${row.number}",
+                                    "cwd" to "/fixture",
+                                    "title" to "fixture",
+                                    "archived" to false,
+                                    "last_config_json" to "[]",
+                                    "created_at" to Timestamp(0),
+                                    "updated_at" to Timestamp(0),
+                                    "client_config_id" to "${row.environmentId}-client",
+                                    "name" to "${row.environmentId} client",
+                                    "command" to "fixture-acp",
+                                    "args_json" to "[]",
+                                    "latest_seq" to row.latestSeq,
                                 )
                             })
                             "CROSS JOIN LATERAL" in sql -> result(askRecord(parameters))

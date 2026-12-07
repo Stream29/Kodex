@@ -13,22 +13,17 @@ public data class AcpDirectoryGroup(
     public val disambiguation: String? = null,
 )
 
-/**
- * Top-level ACP catalog group (`acp → path → session`).
- *
- * Groups sessions by bound [clientConfigId] when a matching client profile exists, and falls back
- * to `(environmentName, provider)` for unbound or deleted-client legacy sessions.
- */
+/** Top-level ACP catalog group (`client → path → session`), keyed by [clientConfigId]. */
 public data class AcpEnvironmentGroup(
+    public val clientConfigId: String,
     public val environmentName: String,
     public val online: Boolean,
     public val directories: List<AcpDirectoryGroup>,
-    public val groupId: String = "env:$environmentName",
     public val displayName: String = environmentName,
-    public val clientConfigId: String? = null,
-    public val legacy: Boolean = false,
     public val showArchived: Boolean = false,
-)
+) {
+    public val groupId: String get() = "client:$clientConfigId"
+}
 
 public fun acpDirectoryBasename(cwd: String): String {
     val trimmed = cwd.trimEnd('/', '\\')
@@ -56,8 +51,7 @@ public interface AcpCatalogViewModel : AutoCloseable {
     public fun toggleGroupArchived(groupId: String)
     public fun openSession(sessionId: AcpSessionId)
     public fun requestNewSession()
-    public fun requestNewSessionInDirectory(environmentName: String, cwd: String)
-    public fun requestNewSessionForClient(clientConfigId: String, cwd: String? = null): Unit = Unit
+    public fun requestNewSessionForClient(clientConfigId: String, cwd: String? = null)
     public fun stopSession(sessionId: AcpSessionId)
     public fun renameSession(sessionId: AcpSessionId, title: String)
     public fun setArchived(sessionId: AcpSessionId, archived: Boolean)
@@ -69,6 +63,6 @@ public expect fun createAcpCatalogViewModel(
     scope: CoroutineScope,
     business: AcpBusiness,
     onOpenSession: (AcpSessionId) -> Unit,
-    onNewSession: (environmentName: String?, cwd: String?) -> Unit,
-    onNewSessionForClient: ((clientConfigId: String, cwd: String?) -> Unit)? = null,
+    onNewSession: () -> Unit,
+    onNewSessionForClient: (clientConfigId: String, cwd: String?) -> Unit,
 ): AcpCatalogViewModel

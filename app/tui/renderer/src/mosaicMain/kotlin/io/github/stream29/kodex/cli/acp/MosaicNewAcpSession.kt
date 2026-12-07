@@ -33,7 +33,6 @@ public actual fun MosaicNewAcpSession(
 ) {
     if (columns <= 0 || rows <= 0) return
     NewAcpSessionContent(viewModel) { state, model, submit ->
-        val environments = state.environments
         val client = state.selectedClient
         val choosing = !state.loading && !state.submitting
         val modelOption = state.configOptions.firstOrNull { it.id == "model" && it.isSelectable() }
@@ -44,8 +43,7 @@ public actual fun MosaicNewAcpSession(
         val configDropdowns = key(client?.id) {
             options.associate { option -> option.id to key(option.id) { rememberTuiDropdownState() } }
         }
-        val workspaceName = client?.name ?: state.environment?.environmentName
-        val hasTargets = state.clients.isNotEmpty() || environments.isNotEmpty()
+        val workspaceName = client?.name
         val width = minOf(columns, 80)
         val bordered = width >= 5 && rows >= 4
         val editorRows = (rows - if (bordered) 5 else 3).coerceIn(1, 6)
@@ -95,15 +93,13 @@ public actual fun MosaicNewAcpSession(
                                         )
                                     }
                                 }
-                                if (hasTargets) {
+                                if (state.clients.isNotEmpty()) {
                                     status.Workspace(
                                         workspaceName,
                                         if (workspaceName == null) "Select directory".ellipsizeToTerminalWidth(labelWidth)
                                         else state.cwd.ifBlank { "~" },
                                         when {
                                             client != null -> if (client.online) EnvironmentStatus.Online else EnvironmentStatus.Offline
-                                            state.environment != null -> if (state.environment in environments)
-                                                EnvironmentStatus.Online else EnvironmentStatus.Offline
                                             else -> null
                                         },
                                     ) { if (choosing) onBrowseWorkingDirectory() }
@@ -127,11 +123,11 @@ public actual fun MosaicNewAcpSession(
                     }
                     if (state.loading) Text("Loading ACP clients…")
                     if (state.probingOptions) Text("Probing ACP options…")
-                    if (!state.loading && (workspaceName == null || client?.online == false ||
+                    if (!state.loading && (client == null || !client.online ||
                             state.loadError != null || state.probeError != null)
                     ) {
-                        if (state.loadError == null && state.clients.isEmpty() && environments.isEmpty()) {
-                            WrappedHistoryText("No online daemons currently expose agy on PATH.")
+                        if (state.loadError == null && state.clients.isEmpty()) {
+                            WrappedHistoryText("Add an ACP client in Settings before starting a session.")
                         }
                         TuiButton("Refresh", enabled = !state.submitting, onClick = model::refresh)
                     }

@@ -85,6 +85,7 @@ private fun AcpClientEditor(
 ) {
     val dismiss = { model.dismiss(dialog.token) }
     val editable = !dialog.saving && !dialog.probing
+    val launchEditable = editable && dialog.isNew
     fun change(transform: AcpClientDialog.Editing.() -> AcpClientDialog.Editing) {
         val current = model.state.value.dialog as? AcpClientDialog.Editing ?: return
         if (current.token != dialog.token) return
@@ -106,11 +107,15 @@ private fun AcpClientEditor(
             },
             selectedKey = dialog.environmentId.ifBlank { "Select an environment" },
             onSelect = { id -> change { copy(environmentId = id) } },
-            enabled = editable,
-            supportingText = if (environments.isEmpty()) "Register an execution environment in Settings first." else null,
+            enabled = launchEditable,
+            supportingText = when {
+                !dialog.isNew -> "Add a new ACP client to use a different environment, command, or arguments."
+                environments.isEmpty() -> "Register an execution environment in Settings first."
+                else -> null
+            },
         )
-        UiTextInput(dialog.command, { command -> change { copy(command = command) } }, "Command", enabled = editable)
-        UiTextInput(dialog.argsText, { args -> change { copy(argsText = args) } }, "Arguments", enabled = editable)
+        UiTextInput(dialog.command, { command -> change { copy(command = command) } }, "Command", enabled = launchEditable)
+        UiTextInput(dialog.argsText, { args -> change { copy(argsText = args) } }, "Arguments", enabled = launchEditable)
         UiText("Default options (optional)", UiTextRole.Title)
         val cachedIds = dialog.cachedConfigOptions.map { it.id }.toSet()
         for (option in dialog.cachedConfigOptions) {

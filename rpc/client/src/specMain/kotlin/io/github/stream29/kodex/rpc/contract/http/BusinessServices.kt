@@ -8,16 +8,13 @@ import io.github.stream29.kodex.acp.contract.AcpCommitPage
 import io.github.stream29.kodex.acp.contract.AcpCommitType
 import io.github.stream29.kodex.acp.contract.AcpEnvironmentSummary
 import io.github.stream29.kodex.acp.contract.AcpClientConfig
-import io.github.stream29.kodex.acp.contract.AcpEventPage
 import io.github.stream29.kodex.acp.contract.AcpPromptPart
-import io.github.stream29.kodex.acp.contract.AcpProvider
+import io.github.stream29.kodex.acp.contract.AcpReadPage
 import io.github.stream29.kodex.acp.contract.AcpReadView
 import io.github.stream29.kodex.acp.contract.AcpSessionId
 import io.github.stream29.kodex.acp.contract.AcpSessionStreamEvent
 import io.github.stream29.kodex.acp.contract.AcpSessionSummary
-import io.github.stream29.kodex.acp.contract.AcpSourceConfig
 import io.github.stream29.kodex.acp.contract.AcpSubmitReceipt
-import io.github.stream29.kodex.acp.contract.AcpSubmitResult
 import io.github.stream29.kodex.agentcontext.contract.ContextPathEvaluation
 import io.github.stream29.kodex.agentschedule.contract.ManagedScheduleEntry
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRecord
@@ -247,23 +244,18 @@ public interface AgentBusiness {
 }
 
 /**
- * Parallel ACP Session Remote Control business capabilities (`P01`..`P23`).
+ * Parallel ACP session remote control business capabilities.
  * Completely independent from built-in [AgentBusiness] and `agent_commits`.
  */
 public interface AcpBusiness {
     /** Current catalog revision followed by invalidations. Re-read the catalog on each revision. */
-    public fun streamCatalogNonce(): Flow<Long> =
-        throw UnsupportedOperationException("ACP catalog streaming is not supported by this implementation.")
+    public fun streamCatalogNonce(): Flow<Long>
 
     /** Current accumulated text, then appended chunks until this key is finalized. */
-    public fun followText(textKey: String): Flow<String> =
-        throw UnsupportedOperationException("ACP text streaming is not supported by this implementation.")
+    public fun followText(textKey: String): Flow<String>
 
     public suspend fun listEnvironments(): List<AcpEnvironmentSummary>
-    public suspend fun listConfigs(): List<AcpSourceConfig>
-    public suspend fun upsertConfig(provider: AcpProvider, defaults: Map<String, String>): AcpSourceConfig
-    public suspend fun listClientConfigs(): List<AcpClientConfig> =
-        throw UnsupportedOperationException("ACP client profiles are not supported by this implementation.")
+    public suspend fun listClientConfigs(): List<AcpClientConfig>
     public suspend fun upsertClientConfig(
         id: String? = null,
         name: String,
@@ -271,34 +263,20 @@ public interface AcpBusiness {
         command: String,
         args: List<String> = emptyList(),
         defaults: Map<String, String> = emptyMap(),
-    ): AcpClientConfig = throw UnsupportedOperationException("ACP client profiles are not supported by this implementation.")
-    public suspend fun deleteClientConfig(id: String): Boolean =
-        throw UnsupportedOperationException("ACP client profiles are not supported by this implementation.")
-    public suspend fun probeClientConfigOptions(id: String, cwd: String? = null): AcpClientConfig =
-        throw UnsupportedOperationException("ACP client profiles are not supported by this implementation.")
+    ): AcpClientConfig
+    public suspend fun deleteClientConfig(id: String): Boolean
+    public suspend fun probeClientConfigOptions(id: String, cwd: String? = null): AcpClientConfig
     public suspend fun listSessions(
         environmentName: String? = null,
         includeArchived: Boolean = false,
     ): List<AcpSessionSummary>
+    /** The required client profile supplies the environment, launch command, and defaults. */
     public suspend fun spawnSession(
-        environmentName: String? = null,
-        provider: AcpProvider = AcpProvider.Agy,
+        clientConfigId: String,
         cwd: String,
         configOverrides: Map<String, String> = emptyMap(),
         initialParts: List<AcpPromptPart>? = null,
     ): AcpSessionSummary
-    /** The profile supplies the environment. If [environmentName] is given, it must match. */
-    public suspend fun spawnSession(
-        environmentName: String? = null,
-        provider: AcpProvider = AcpProvider.Agy,
-        cwd: String,
-        configOverrides: Map<String, String> = emptyMap(),
-        initialParts: List<AcpPromptPart>? = null,
-        clientConfigId: String? = null,
-    ): AcpSessionSummary {
-        if (clientConfigId != null) throw UnsupportedOperationException("ACP client profiles are not supported by this implementation.")
-        return spawnSession(environmentName, provider, cwd, configOverrides, initialParts)
-    }
     public suspend fun getSession(sessionId: AcpSessionId): AcpSessionSummary
     public suspend fun readEvents(
         sessionId: AcpSessionId,
@@ -306,14 +284,14 @@ public interface AcpBusiness {
         beforeSeq: Int? = null,
         limit: Int = 100,
         view: AcpReadView = AcpReadView.Full,
-    ): AcpEventPage
+    ): AcpReadPage
     /** Counts matching commits in a closed interval without reading their payloads. */
     public suspend fun countCommitsIn(
         sessionId: AcpSessionId,
         fromInclusive: Int,
         toInclusive: Int,
         types: Set<AcpCommitType>,
-    ): Int = throw UnsupportedOperationException("ACP commit counts are not supported by this implementation.")
+    ): Int
     /** Reads from the selected end of a closed interval, returning ascending commit indices. */
     public suspend fun queryCommits(
         sessionId: AcpSessionId,
@@ -322,36 +300,35 @@ public interface AcpBusiness {
         types: Set<AcpCommitType>,
         direction: AcpCommitDirection,
         limit: Int,
-    ): AcpCommitPage = throw UnsupportedOperationException("ACP commit queries are not supported by this implementation.")
+    ): AcpCommitPage
     /** Declares synchronous delivery at creation so answering can race safely with starting the wait. */
     public suspend fun createAcpAskUser(
         sessionId: AcpSessionId,
         args: AcpAskUserArgs,
         waitForAnswer: Boolean = false,
-    ): AcpAskUserEntry = throw UnsupportedOperationException("ACP questions are not supported by this implementation.")
+    ): AcpAskUserEntry
     public suspend fun submitAcpAskUserAnswer(
         sessionId: AcpSessionId,
         askId: Int,
         answers: AcpAskUserAnswer,
-    ): AcpAskUserEntry = throw UnsupportedOperationException("ACP questions are not supported by this implementation.")
+    ): AcpAskUserEntry
     /** Watches a single question for its durable answer; may also be called after it was answered. */
     public suspend fun awaitAcpAskUserAnswer(
         sessionId: AcpSessionId,
         askId: Int,
-    ): AcpAskUserAnswer = throw UnsupportedOperationException("ACP questions are not supported by this implementation.")
-    public fun streamSession(sessionId: AcpSessionId, afterSeq: Int? = null): Flow<AcpSessionStreamEvent>
-    /** Legacy submit: a running session queues the prompt. */
-    public suspend fun submitPrompt(sessionId: AcpSessionId, parts: List<AcpPromptPart>): AcpSubmitResult
+    ): AcpAskUserAnswer
+    /** Each subscription starts with a snapshot whose `latestSeq` can be used to catch up via reads. */
+    public fun streamSession(sessionId: AcpSessionId): Flow<AcpSessionStreamEvent>
     public suspend fun submitPrompt(
         sessionId: AcpSessionId,
         parts: List<AcpPromptPart>,
         commandId: String,
-    ): AcpSubmitReceipt = throw UnsupportedOperationException("ACP prompt commands are not supported by this implementation.")
-    public suspend fun getSubmitReceipt(sessionId: AcpSessionId, commandId: String): AcpSubmitReceipt? = null
-    public suspend fun getLatestHandoff(sessionId: AcpSessionId): AcpSubmitReceipt? = null
+    ): AcpSubmitReceipt
+    public suspend fun getSubmitReceipt(sessionId: AcpSessionId, commandId: String): AcpSubmitReceipt?
+    public suspend fun getLatestHandoff(sessionId: AcpSessionId): AcpSubmitReceipt?
     public suspend fun stopSession(sessionId: AcpSessionId)
     /** Renews an ACP session's residency TTL and asynchronously prewarms attachment when online. */
-    public suspend fun keepSessionAlive(sessionId: AcpSessionId) {}
+    public suspend fun keepSessionAlive(sessionId: AcpSessionId)
     public suspend fun setSessionConfig(
         sessionId: AcpSessionId,
         configId: String,

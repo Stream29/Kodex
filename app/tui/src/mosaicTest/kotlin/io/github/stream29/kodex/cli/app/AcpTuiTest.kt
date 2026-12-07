@@ -60,8 +60,7 @@ val acpTuiTest by testSuite(compartment = { TestCompartment.RealTime }) {
             business.beforeProbe = { if (it == "review") releaseProbe.await() }
             val scope = CoroutineScope(currentCoroutineContext())
             val launcher = createNewAcpSessionViewModel(
-                scope, business, resolveDefaultDirectory = { null }, onCreated = {},
-                resolveClientDefaultDirectory = { "/workspace" },
+                scope, business, resolveDefaultDirectory = { "/workspace" }, onCreated = {},
             )
             val clients = createAcpConfigViewModel(scope, business)
             val tabCommands = mutableListOf<String>()
@@ -665,7 +664,7 @@ val acpTuiTest by testSuite(compartment = { TestCompartment.RealTime }) {
             sendMouseEvent(MouseEvent(options + 1, groupLine, MouseEvent.Type.Press, MouseEvent.Button.Left))
             sendMouseEvent(MouseEvent(options + 1, groupLine, MouseEvent.Type.Release))
             clickText(awaitRootText("[ ] Show archived"), "[ ] Show archived")
-            assertEquals(listOf("env:sandbox"), catalog.archiveToggles)
+            assertEquals(listOf("client:${summary.clientConfigId}"), catalog.archiveToggles)
             suspend fun openEntryMenu(snapshot: String) {
                 val lines = snapshot.lines()
                 val row = lines.indexOfFirst { rowLabel in it }
@@ -689,7 +688,7 @@ val acpTuiTest by testSuite(compartment = { TestCompartment.RealTime }) {
 private fun acpSummary(
     sessionState: AcpSessionStateValue = AcpSessionStateValue.Idle, online: Boolean = true,
 ) = AcpSessionSummary(
-    AcpSessionId(1), AcpProvider.Agy, "sandbox", "/workspace", "ACP demo", online = online, state = sessionState,
+    AcpSessionId(1), "cfg-sandbox", "sandbox", "sandbox", "/workspace", "ACP demo", online = online, state = sessionState,
     usage = AcpContextUsage(12, 100), createdAt = Instant.fromEpochMilliseconds(0), updatedAt = Instant.fromEpochMilliseconds(0),
     configOptions = listOf(AcpConfigOption(
         "model", "Model", currentValue = "fast", options = listOf(AcpConfigChoice("fast", "Fast"), AcpConfigChoice("careful", "Careful")),
@@ -865,7 +864,10 @@ private class RecordingAcpCatalog(
     private val onNew: () -> Unit = {},
 ) : AcpCatalogViewModel {
     override val state = MutableStateFlow(AcpCatalogState(
-        listOf(AcpEnvironmentGroup(summary.environmentName, true, listOf(AcpDirectoryGroup(summary.cwd, listOf(summary))))),
+        listOf(AcpEnvironmentGroup(
+            summary.clientConfigId, summary.environmentName, summary.online,
+            listOf(AcpDirectoryGroup(summary.cwd, listOf(summary))), displayName = summary.clientName,
+        )),
         loading = false,
     ))
     val deleted = mutableListOf<AcpSessionId>()
@@ -874,7 +876,7 @@ private class RecordingAcpCatalog(
     override fun toggleGroupArchived(groupId: String) { archiveToggles += groupId }
     override fun openSession(sessionId: AcpSessionId) = onOpen()
     override fun requestNewSession() = onNew()
-    override fun requestNewSessionInDirectory(environmentName: String, cwd: String) = onNew()
+    override fun requestNewSessionForClient(clientConfigId: String, cwd: String?) = onNew()
     override fun stopSession(sessionId: AcpSessionId) = error("Unexpected stop")
     override fun renameSession(sessionId: AcpSessionId, title: String) = error("Unexpected rename")
     override fun setArchived(sessionId: AcpSessionId, archived: Boolean) = error("Unexpected archive")
@@ -903,9 +905,25 @@ private fun acpClient(id: String, name: String, online: Boolean = true) = AcpCli
     id, name, "sandbox", "sandbox", "agy", online = online, updatedAt = fixtureTime,
 )
 
-private data class RecordedSpawn(val clientId: String?, val cwd: String, val overrides: Map<String, String>, val prompt: String)
+private data class RecordedSpawn(val clientId: String, val cwd: String, val overrides: Map<String, String>, val prompt: String)
 
 private class RecordingAcpBusiness(profiles: List<AcpClientConfig>) : AcpBusiness {
+    override fun streamCatalogNonce() = MutableStateFlow(0L)
+    override fun followText(textKey: String): Nothing = error("Unexpected live text")
+    override suspend fun countCommitsIn(sessionId: AcpSessionId, fromInclusive: Int, toInclusive: Int, types: Set<AcpCommitType>): Nothing =
+        error("Unexpected commit count")
+    override suspend fun queryCommits(
+        sessionId: AcpSessionId, fromInclusive: Int, toInclusive: Int, types: Set<AcpCommitType>, direction: AcpCommitDirection, limit: Int,
+    ): Nothing = error("Unexpected commit query")
+    override suspend fun createAcpAskUser(sessionId: AcpSessionId, args: AcpAskUserArgs, waitForAnswer: Boolean): Nothing =
+        error("Unexpected ask creation")
+    override suspend fun submitAcpAskUserAnswer(sessionId: AcpSessionId, askId: Int, answers: AcpAskUserAnswer): Nothing =
+        error("Unexpected answer")
+    override suspend fun awaitAcpAskUserAnswer(sessionId: AcpSessionId, askId: Int): Nothing = error("Unexpected ask wait")
+    override suspend fun getSubmitReceipt(sessionId: AcpSessionId, commandId: String): Nothing = error("Unexpected submit receipt lookup")
+    override suspend fun getLatestHandoff(sessionId: AcpSessionId): Nothing = error("Unexpected handoff lookup")
+    override suspend fun keepSessionAlive(sessionId: AcpSessionId): Nothing = error("Unexpected keep-alive")
+
     private val clients = profiles.associateBy { it.id }.toMutableMap()
     val probes = mutableListOf<String>()
     val deleted = mutableListOf<String>()
@@ -938,26 +956,21 @@ private class RecordingAcpBusiness(profiles: List<AcpClientConfig>) : AcpBusines
         return clients.remove(id) != null
     }
     override suspend fun spawnSession(
-        environmentName: String?, provider: AcpProvider, cwd: String, configOverrides: Map<String, String>,
-        initialParts: List<AcpPromptPart>?, clientConfigId: String?,
-    ): AcpSessionSummary {
-        assertNull(environmentName)
-        spawns += RecordedSpawn(clientConfigId, cwd, configOverrides, assertIs<AcpPromptPart.Text>(initialParts?.single()).text)
-        return acpSummary()
-    }
-    override suspend fun listEnvironments() = emptyList<AcpEnvironmentSummary>() // Profiles can target daemons without agy on PATH.
-    override suspend fun listConfigs() = error("Unexpected legacy config listing")
-    override suspend fun upsertConfig(provider: AcpProvider, defaults: Map<String, String>) = error("Unexpected legacy config")
-    override suspend fun listSessions(environmentName: String?, includeArchived: Boolean) = error("Unexpected session listing")
-    override suspend fun spawnSession(
-        environmentName: String?, provider: AcpProvider, cwd: String, configOverrides: Map<String, String>,
+        clientConfigId: String, cwd: String, configOverrides: Map<String, String>,
         initialParts: List<AcpPromptPart>?,
-    ) = error("Unexpected legacy spawn")
+    ): AcpSessionSummary {
+        val client = clients.getValue(clientConfigId)
+        spawns += RecordedSpawn(clientConfigId, cwd, configOverrides, assertIs<AcpPromptPart.Text>(initialParts?.single()).text)
+        return acpSummary().copy(clientConfigId = client.id, clientName = client.name, environmentName = client.environmentName, cwd = cwd)
+    }
+    override suspend fun listEnvironments(): List<AcpEnvironmentSummary> = error("Unexpected environment listing")
+    override suspend fun listSessions(environmentName: String?, includeArchived: Boolean) = error("Unexpected session listing")
     override suspend fun getSession(sessionId: AcpSessionId) = error("Unexpected session lookup")
     override suspend fun readEvents(sessionId: AcpSessionId, afterSeq: Int?, beforeSeq: Int?, limit: Int, view: AcpReadView) =
         error("Unexpected history lookup")
-    override fun streamSession(sessionId: AcpSessionId, afterSeq: Int?) = error("Unexpected stream")
-    override suspend fun submitPrompt(sessionId: AcpSessionId, parts: List<AcpPromptPart>) = error("Unexpected prompt")
+    override fun streamSession(sessionId: AcpSessionId) = error("Unexpected stream")
+    override suspend fun submitPrompt(sessionId: AcpSessionId, parts: List<AcpPromptPart>, commandId: String): AcpSubmitReceipt =
+        error("Unexpected prompt")
     override suspend fun stopSession(sessionId: AcpSessionId) = error("Unexpected stop")
     override suspend fun setSessionConfig(sessionId: AcpSessionId, configId: String, value: String) = error("Unexpected config")
     override suspend fun renameSession(sessionId: AcpSessionId, title: String) = error("Unexpected rename")

@@ -312,7 +312,7 @@ public actual class ClientAgentDaemon internal constructor(
                     }
                 }
             }
-            if (defaultExecutor != null || agyAvailable) {
+            if (defaultExecutor != null) {
                 currentAcpHost = (acpHost ?: ClientAgentAcpHost(daemonScope).also { acpHost = it }).also { host ->
                     host.attachSession(welcome.connectionGeneration) { frame ->
                         try {

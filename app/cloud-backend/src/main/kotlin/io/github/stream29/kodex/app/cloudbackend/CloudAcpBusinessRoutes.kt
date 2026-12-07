@@ -2,7 +2,7 @@ package io.github.stream29.kodex.app.cloudbackend
 
 import io.github.stream29.kodex.acp.backend.AcpAskAlreadyAnswered
 import io.github.stream29.kodex.acp.backend.AcpAskNotFound
-import io.github.stream29.kodex.acp.backend.AcpEnvironmentBridgeProvider
+import io.github.stream29.kodex.acp.backend.AcpClientConfigConflict
 import io.github.stream29.kodex.acp.backend.AcpSessionService
 import io.github.stream29.kodex.acp.backend.AcpSqlQueryService
 import io.github.stream29.kodex.acp.contract.AcpSessionId
@@ -15,39 +15,31 @@ import kotlinx.coroutines.flow.flow
 
 internal fun CloudBusinessRoutes.registerAcpDomains(
     sessions: AcpSessionService,
-    environments: AcpEnvironmentBridgeProvider,
     sql: AcpSqlQueryService?,
 ) {
     stream(P.streamCatalogNonce) { _, _ -> sessions.streamCatalogNonce() }
     stream(P.followText) { p, _ -> sessions.followActiveText(p.textKey) }
     unary(P.listEnvironments) { _, _ -> sessions.listEnvironments().filter { it.online } }
-    unary(P.listConfigs) { _, _ -> sessions.listConfigs() }
-    unary(P.upsertConfig) { _, input -> sessions.upsertConfig(input.provider, input.defaults) }
     unary(P.listClientConfigs) { _, _ -> sessions.listClientConfigs() }
     unary(P.upsertClientConfig) { _, input ->
-        try {
-            sessions.upsertClientConfig(input.id, input.name, input.environmentId, input.command, input.args, input.defaults)
-        } catch (_: IllegalArgumentException) {
-            rejectBusiness(INVALID_REQUEST)
+        acpClientConfigWrite {
+            try {
+                sessions.upsertClientConfig(input.id, input.name, input.environmentId, input.command, input.args, input.defaults)
+            } catch (_: IllegalArgumentException) {
+                rejectBusiness(INVALID_REQUEST)
+            }
         }
     }
-    unary(P.deleteClientConfig) { _, input -> sessions.deleteClientConfig(input.id) }
+    unary(P.deleteClientConfig) { _, input ->
+        acpClientConfigWrite { sessions.deleteClientConfig(input.id) }
+    }
     unary(P.probeClientConfigOptions) { _, input -> acpCommand { sessions.probeClientConfigOptions(input.id, input.cwd) } }
     unary(P.listSessions) { _, input -> sessions.listSessions(input.environmentName, input.includeArchived) }
     unary(P.spawnSession) { _, input ->
         if (input.cwd.isBlank()) rejectBusiness(INVALID_ENVIRONMENT_OR_DIRECTORY)
-        val environmentName = input.environmentName
-        val boundEnvironmentId = identity.boundEnvironmentId
-        val targetId = when {
-            environmentName != null -> environments.resolveEnvironmentByName(environmentName)?.environmentId
-                ?: rejectBusiness(INVALID_ENVIRONMENT_OR_DIRECTORY)
-            input.clientConfigId != null -> null
-            boundEnvironmentId != null -> boundEnvironmentId.value
-            else -> environments.listAcpEnvironments().singleOrNull { it.online && it.agyAcp }?.environmentId
-                ?: rejectBusiness(INVALID_ENVIRONMENT_OR_DIRECTORY)
-        }
+        if (input.clientConfigId.isBlank()) rejectBusiness(INVALID_REQUEST)
         try {
-            sessions.spawnSession(targetId, input.provider, input.cwd, input.configOverrides, input.initialParts, input.clientConfigId)
+            sessions.spawnSession(input.clientConfigId, input.cwd, input.configOverrides, input.initialParts)
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: IllegalArgumentException) {
@@ -86,11 +78,7 @@ internal fun CloudBusinessRoutes.registerAcpDomains(
     }
     stream(P.streamSession) { p, _ ->
         sessions.requireSummary(p.acpSessionId)
-        sessions.streamSession(p.acpSessionId, p.afterSeq)
-    }
-    unary(P.submitPrompt) { p, input ->
-        if (input.parts.isEmpty()) rejectBusiness(INVALID_REQUEST)
-        acpCommand { sessions.submitPrompt(p.acpSessionId, input.parts) }
+        sessions.streamSession(p.acpSessionId)
     }
     unary(P.submitPromptCommand) { p, input ->
         if (input.parts.isEmpty() || !isAcpSubmitCommandId(input.commandId)) rejectBusiness(INVALID_REQUEST)
@@ -134,6 +122,12 @@ private suspend fun AcpSessionService.requireSummary(id: AcpSessionId) =
 
 private fun requireCommitRange(fromInclusive: Int, toInclusive: Int) {
     if (fromInclusive < 0 || toInclusive < fromInclusive) rejectBusiness(INVALID_REQUEST)
+}
+
+private inline fun <T> acpClientConfigWrite(block: () -> T): T = try {
+    block()
+} catch (_: AcpClientConfigConflict) {
+    rejectBusiness(ACP_CLIENT_CONFIG_CONFLICT)
 }
 
 private inline fun <T> acpCommand(block: () -> T): T = try {

@@ -22,7 +22,7 @@ val acpCatalogAndSettingsTest by testSuite {
     test("catalog refreshes silently on a new nonce and unsubscribes on close") {
         runTest {
             val business = FakeAcpBusiness()
-            createAcpCatalogViewModel(this, business, {}, { _, _ -> }).use { vm ->
+            createAcpCatalogViewModel(this, business, {}, {}, { _, _ -> }).use { vm ->
                 runCurrent()
                 val initial = vm.state.value
                 assertFalse(initial.loading)
@@ -49,7 +49,7 @@ val acpCatalogAndSettingsTest by testSuite {
         }
     }
 
-    test("catalog catches up after a stream failure and stops retrying when unsupported") {
+    test("catalog catches up after a stream failure and retries while open") {
         runTest {
             val business = FakeAcpBusiness()
             var attempts = 0
@@ -60,10 +60,10 @@ val acpCatalogAndSettingsTest by testSuite {
                         error("Disconnected")
                     }
                     2 -> flow { emit(business.catalogNonce.value) }
-                    else -> throw UnsupportedOperationException()
+                    else -> error("Disconnected again")
                 }
             }
-            createAcpCatalogViewModel(this, business, {}, { _, _ -> }).use { vm ->
+            createAcpCatalogViewModel(this, business, {}, {}, { _, _ -> }).use { vm ->
                 runCurrent()
                 val updated = acpSession().copy(online = false)
                 business.sessions[testSessionId] = updated
@@ -81,22 +81,27 @@ val acpCatalogAndSettingsTest by testSuite {
 
                 advanceTimeBy(5_000)
                 runCurrent()
-                assertEquals(3, attempts)
+                assertEquals(7, attempts)
                 assertNull(vm.state.value.loadError)
             }
         }
     }
 
-    test("catalog groups by environment and cwd, navigates, and refreshes after mutations") {
+    test("catalog groups by client and cwd, navigates, and refreshes after mutations") {
         runTest {
             val business = FakeAcpBusiness()
             val second = acpSession(2).copy(cwd = "/other", state = testRunning)
-            val third = acpSession(3).copy(environmentName = "laptop", archived = true)
+            val third = acpSession(3).copy(
+                clientConfigId = "cfg-laptop", clientName = "Laptop ACP", environmentName = "laptop", archived = true,
+            )
             business.sessions[second.sessionId] = second
             business.sessions[third.sessionId] = third
             val opened = mutableListOf<AcpSessionId>()
             val requested = mutableListOf<Pair<String?, String?>>()
-            createAcpCatalogViewModel(backgroundScope, business, { opened += it }, { env, cwd -> requested += env to cwd }).use { vm ->
+            createAcpCatalogViewModel(
+                backgroundScope, business, { opened += it }, { requested += null to null },
+                { id, cwd -> requested += id to cwd },
+            ).use { vm ->
                 runCurrent()
                 fun sessions() = vm.state.value.groups.flatMap { it.directories }.flatMap { it.sessions }
                 assertEquals(listOf("/workspace", "/other"), vm.state.value.groups.first().directories.map { it.cwd })
@@ -104,10 +109,10 @@ val acpCatalogAndSettingsTest by testSuite {
                 vm.openSession(testSessionId)
                 vm.openSession(third.sessionId)
                 vm.requestNewSession()
-                vm.requestNewSessionInDirectory("desktop", "/other")
-                vm.requestNewSessionInDirectory("unknown", "/other")
+                vm.requestNewSessionForClient(testClient.id, "/other")
+                vm.requestNewSessionForClient("unknown", "/other")
                 assertEquals(listOf(testSessionId), opened)
-                assertEquals(listOf(null to null, "desktop" to "/other"), requested)
+                assertEquals(listOf(null to null, testClient.id to "/other"), requested)
 
                 vm.deleteSession(second.sessionId)
                 runCurrent()
@@ -123,11 +128,11 @@ val acpCatalogAndSettingsTest by testSuite {
                 runCurrent()
                 assertEquals(listOf(second), sessions())
                 val reads = business.catalogFilters.size
-                vm.toggleGroupArchived("legacy:desktop:agy")
+                vm.toggleGroupArchived("client:${testClient.id}")
                 runCurrent()
                 assertEquals(listOf("desktop", "laptop"), vm.state.value.groups.map { it.environmentName })
                 assertEquals(listOf(testSessionId, second.sessionId), sessions().map { it.sessionId })
-                vm.toggleGroupArchived("legacy:laptop:agy")
+                vm.toggleGroupArchived("client:${third.clientConfigId}")
                 assertEquals(reads, business.catalogFilters.size)
                 assertEquals(listOf(testSessionId, second.sessionId, third.sessionId), sessions().map { it.sessionId })
                 vm.setArchived(testSessionId, false)
@@ -142,7 +147,7 @@ val acpCatalogAndSettingsTest by testSuite {
         }
     }
 
-    test("catalog groups by ACP client config with same-client path disambiguation, legacy fallback, and client-scoped new session") {
+    test("catalog preserves client identity during config refresh and disambiguates paths within a client") {
         runTest {
             val business = FakeAcpBusiness()
             val agyClient = testClientConfig(id = "cfg-agy", name = "agy-macbook", environmentName = "macbook-pro", online = true)
@@ -154,38 +159,41 @@ val acpCatalogAndSettingsTest by testSuite {
                 environmentName = "macbook-pro",
                 cwd = "/Users/stream/push/BuildKodex",
                 clientConfigId = agyClient.id,
+                clientName = agyClient.name,
             )
             business.sessions[AcpSessionId(2)] = acpSession(2).copy(
                 environmentName = "macbook-pro",
                 cwd = "/Users/stream/work/BuildKodex",
                 clientConfigId = agyClient.id,
+                clientName = agyClient.name,
             )
             val archivedClaude = acpSession(3).copy(
                 environmentName = "macbook-pro",
                 cwd = "/Users/stream/push/BuildKodex",
                 clientConfigId = claudeClient.id,
+                clientName = claudeClient.name,
                 archived = true,
             )
             business.sessions[archivedClaude.sessionId] = archivedClaude
             business.sessions[AcpSessionId(4)] = acpSession(4).copy(
                 environmentName = "ubuntu",
                 cwd = "/home/stream/playground",
-                clientConfigId = null,
+                clientConfigId = "cfg-ubuntu",
+                clientName = "Ubuntu ACP",
             )
             val requestedForClient = mutableListOf<Pair<String, String?>>()
             createAcpCatalogViewModel(
                 backgroundScope,
                 business,
                 onOpenSession = {},
-                onNewSession = { _, _ -> },
+                onNewSession = {},
                 onNewSessionForClient = { clientId, cwd -> requestedForClient += clientId to cwd },
             ).use { vm ->
                 runCurrent()
                 val groups = vm.state.value.groups
-                assertEquals(listOf("client:cfg-agy", "client:cfg-claude", "legacy:ubuntu:agy"), groups.map { it.groupId })
-                assertEquals(listOf("agy-macbook", "claude-macbook", "ubuntu · agy"), groups.map { it.displayName })
+                assertEquals(listOf("client:cfg-agy", "client:cfg-claude", "client:cfg-ubuntu"), groups.map { it.groupId })
+                assertEquals(listOf("agy-macbook", "claude-macbook", "Ubuntu ACP"), groups.map { it.displayName })
                 assertEquals(listOf(true, false, true), groups.map { it.online })
-                assertEquals(listOf(false, false, true), groups.map { it.legacy })
                 // Duplicate basenames inside agy-macbook disambiguate; claude-macbook has only one BuildKodex so disambiguation is null.
                 assertEquals(listOf("push", "work"), groups[0].directories.map { it.disambiguation })
                 assertTrue(groups[1].directories.isEmpty())
@@ -203,6 +211,14 @@ val acpCatalogAndSettingsTest by testSuite {
                 )
                 vm.toggleGroupArchived(groups[1].groupId)
                 assertEquals(groups, vm.state.value.groups)
+
+                business.clients["cfg-ubuntu"] = testClientConfig("cfg-ubuntu", "Renamed Ubuntu ACP", "ubuntu")
+                vm.refresh()
+                runCurrent()
+                val refreshed = vm.state.value.groups.last()
+                assertEquals(groups.last().groupId, refreshed.groupId)
+                assertEquals(groups.last().directories, refreshed.directories)
+                assertEquals("Renamed Ubuntu ACP", refreshed.displayName)
             }
         }
     }
@@ -217,9 +233,8 @@ val acpCatalogAndSettingsTest by testSuite {
             createNewAcpSessionViewModel(
                 backgroundScope,
                 business,
-                resolveDefaultDirectory = { "/fallback" },
+                resolveDefaultDirectory = { "/home/${it.name}" },
                 onCreated = {},
-                resolveClientDefaultDirectory = { "/home/${it.name}" },
             ).use { vm ->
                 runCurrent()
                 assertEquals(agyClient.id, vm.state.value.selectedClient?.id)
@@ -236,19 +251,21 @@ val acpCatalogAndSettingsTest by testSuite {
         }
     }
 
-    test("new session uses online selection and per-source defaults, and emits the spawned ID") {
+    test("new session only submits the current client draft revision and emits the spawned ID") {
         runTest {
             val business = FakeAcpBusiness()
-            business.environments += testEnvironment.copy(environmentName = "offline", online = false)
+            val offline = testClientConfig("cfg-offline", "Offline ACP", online = false)
+            business.clients[offline.id] = offline
+            business.clients[testClient.id] = testClient
             val created = mutableListOf<AcpSessionId>()
             createNewAcpSessionViewModel(backgroundScope, business, { "/home/default" }, { created += it }).use { vm ->
                 runCurrent()
-                assertEquals(listOf(testEnvironment), vm.state.value.environments)
-                assertEquals(mapOf("model" to "default"), vm.state.value.sourceConfigs.getValue(testProvider).defaults)
-                vm.selectEnvironment(business.environments.last(), "/offline")
-                assertEquals(testEnvironment, vm.state.value.environment)
+                assertEquals(testClient.id, vm.state.value.selectedClient?.id)
                 assertEquals("/home/default", vm.state.value.cwd)
-                vm.selectEnvironment(testEnvironment, "/workspace")
+                vm.selectClient(offline)
+                vm.setWorkingDirectory("/offline")
+                assertFalse(vm.state.value.canStart)
+                vm.selectClient(testClient)
                 vm.setInitialPrompt("First prompt")
                 val stale = vm.state.value.revision
                 vm.setWorkingDirectory("/another directory")
@@ -265,7 +282,7 @@ val acpCatalogAndSettingsTest by testSuite {
                 vm.submit(revision)
                 runCurrent()
                 assertEquals(FakeAcpBusiness.Spawn(
-                    "desktop", testProvider, "/another directory", mapOf("mode" to "other"),
+                    testClient.id, "/another directory", mapOf("mode" to "other"),
                     listOf(AcpPromptPart.Text("First prompt")),
                 ), business.spawns.single())
                 assertTrue(created.isEmpty())
@@ -284,10 +301,13 @@ val acpCatalogAndSettingsTest by testSuite {
 
     test("failed spawn preserves its draft and does not navigate or replay") {
         runTest {
-            val business = FakeAcpBusiness().apply { spawnFailure = IllegalStateException("unavailable") }
+            val business = FakeAcpBusiness().apply {
+                clients[testClient.id] = testClient
+                spawnFailure = IllegalStateException("unavailable")
+            }
             createNewAcpSessionViewModel(backgroundScope, business, { null }, { error("No session was created") }).use { vm ->
                 runCurrent()
-                vm.selectEnvironment(testEnvironment, "/workspace")
+                vm.setWorkingDirectory("/workspace")
                 vm.setInitialPrompt("Keep me")
                 vm.submit(vm.state.value.revision)
                 runCurrent()
@@ -302,17 +322,18 @@ val acpCatalogAndSettingsTest by testSuite {
     test("an older default lookup cannot replace a directory selected from the catalog or picker") {
         runTest {
             val business = FakeAcpBusiness()
-            val other = testEnvironment.copy(environmentName = "other")
-            business.environments += other
+            val other = testClientConfig("cfg-other", "Other ACP")
+            business.clients[testClient.id] = testClient
+            business.clients[other.id] = other
             val home = CompletableDeferred<String>()
             createNewAcpSessionViewModel(backgroundScope, business, { home.await() }, {}).use { vm ->
                 runCurrent()
                 vm.setInitialPrompt("Two lines\nof prompt")
-                vm.openInDirectory(other.environmentName, "/group")
+                vm.openForClient(other.id, "/group")
                 runCurrent()
-                assertEquals(other, vm.state.value.environment)
+                assertEquals(other.id, vm.state.value.selectedClient?.id)
                 assertEquals("/group", vm.state.value.cwd)
-                vm.selectEnvironment(testEnvironment)
+                vm.selectClient(testClient)
                 runCurrent()
                 vm.setWorkingDirectory("/picked")
                 home.complete("/home/default")
@@ -321,10 +342,10 @@ val acpCatalogAndSettingsTest by testSuite {
                 assertEquals("Two lines\nof prompt", vm.state.value.initialPrompt)
                 assertTrue(vm.state.value.canSend)
 
-                business.environments.remove(other)
-                vm.openInDirectory(other.environmentName, "/group")
+                business.clients.remove(other.id)
+                vm.openForClient(other.id, "/group")
                 runCurrent()
-                assertNull(vm.state.value.environment)
+                assertNull(vm.state.value.selectedClient)
                 assertFalse(vm.state.value.canSend)
             }
         }
@@ -384,11 +405,14 @@ val acpCatalogAndSettingsTest by testSuite {
                 assertEquals(created.id, edit.clientId)
                 assertNotEquals(details.token, edit.token)
                 vm.dismiss(details.token)
-                vm.updateDraft(edit.token, "Renamed", edit.environmentId, edit.command, edit.argsText, emptyMap())
+                vm.updateDraft(edit.token, "Renamed", "another-daemon", "another-command", "'invalid", emptyMap())
                 vm.probeOptions(edit.token)
                 runCurrent()
                 val refreshedEditor = assertIs<AcpClientDialog.Editing>(vm.state.value.dialog)
                 assertEquals("Renamed", refreshedEditor.name)
+                assertEquals(edit.environmentId, refreshedEditor.environmentId)
+                assertEquals(edit.command, refreshedEditor.command)
+                assertEquals(edit.argsText, refreshedEditor.argsText)
                 assertTrue(refreshedEditor.defaults.isEmpty())
                 assertEquals(acpSession().configOptions, refreshedEditor.cachedConfigOptions)
                 assertEquals(2, business.probes.size)

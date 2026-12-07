@@ -130,6 +130,8 @@ val agentContextPrefixRendererTest by testSuite {
             assertContains(instructions, "kodex acp (envs | list | spawn | status | read | submit | stop | config | rename | archive | delete | sql)")
             assertContains(instructions, "kodex acp client list|add|probe|delete")
             assertContains(instructions, "kodex acp spawn --client <id> --cwd PATH")
+            assertContains(instructions, "client add --default KEY=VALUE")
+            assertFalse("kodex acp spawn --env" in instructions)
             assertContains(instructions, "`--session ID`")
             assertContains(instructions, "instead of polling, call `await_event`")
             assertContains(instructions, """{"name":"Wait for the ACP turn to stop","events":[{"type":"acp_session_stopped","acp_session_id":123}]}""")

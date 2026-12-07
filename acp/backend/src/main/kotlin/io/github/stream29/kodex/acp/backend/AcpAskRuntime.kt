@@ -8,7 +8,6 @@ import io.github.stream29.kodex.acp.contract.AcpAskUserQuestionOption
 import io.github.stream29.kodex.acp.contract.AcpCommitDirection
 import io.github.stream29.kodex.acp.contract.AcpCommitType
 import io.github.stream29.kodex.acp.contract.AcpContractJson
-import io.github.stream29.kodex.acp.contract.AcpQuestion
 import io.github.stream29.kodex.acp.contract.AcpSessionId
 import kotlinx.serialization.EncodeDefault
 import kotlinx.serialization.ExperimentalSerializationApi
@@ -64,9 +63,6 @@ internal suspend fun AcpStore.readAskLedger(sessionId: AcpSessionId, resolveCont
     }
     return ledger.copy(continuations = outstanding)
 }
-
-internal fun AcpAskUserEntry.legacyQuestions(): List<AcpQuestion> =
-    arguments.questions.map { AcpQuestion(it.question, it.options.orEmpty().map { option -> option.label }, it.isMultiSelect) }
 
 internal fun AcpAskUserArgs.validate() {
     require(questions.isNotEmpty()) { "An ACP ask must contain at least one question." }

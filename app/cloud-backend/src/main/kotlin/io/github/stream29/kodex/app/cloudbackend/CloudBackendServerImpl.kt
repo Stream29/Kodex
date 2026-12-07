@@ -177,7 +177,7 @@ public suspend fun <R> withCloudBackendServer(
     )
     activeHub.acpSessions = acpSessions
     val awaitEventSources = CloudAwaitEventSources(
-        environmentTerminalStore, acpSessions, acpEvents, acpPubSub, acpPrefix,
+        environmentTerminalStore, acpSessions,
         services.sessionRepository, services.runtime, database,
     )
     val awaitEvents = AwaitEventsCoordinator(awaitEventSources::observe, activeHub.clock)
@@ -289,7 +289,7 @@ public suspend fun <R> withCloudBackendServer(
                 registerGlobalDomains(services, acpSessions)
                 registerAgentDomains(CloudAgentWorkspaceService(services, environmentBridge, database))
                 registerOAuthDomains(services, oauthAttemptStore)
-                registerAcpDomains(acpSessions, acpEnvironments, acpSql)
+                registerAcpDomains(acpSessions, acpSql)
                 registerAwaitEventDomain(awaitEvents)
                 environmentTerminalStore?.let { registerEnvironmentTerminalDomains(activeHub, it) }
                 activeTextStore?.let { registerActiveTextDomains(services, it) }

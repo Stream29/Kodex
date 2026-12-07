@@ -32,8 +32,7 @@ val newAcpSessionViewModelTest by testSuite {
             }
             val created = mutableListOf<AcpSessionId>()
             createNewAcpSessionViewModel(
-                backgroundScope, business, { null }, { created += it },
-                resolveClientDefaultDirectory = { "/home/${it.environmentId}" },
+                backgroundScope, business, { "/home/${it.environmentId}" }, { created += it },
             ).use { vm ->
                 runCurrent()
                 assertEquals(listOf(offline, cached, uncached), vm.state.value.clients)
@@ -68,8 +67,8 @@ val newAcpSessionViewModelTest by testSuite {
                 vm.submit(vm.state.value.revision)
                 runCurrent()
                 assertEquals(FakeAcpBusiness.Spawn(
-                    null, testProvider, "/home/custom-id", mapOf(mode.id to "other"),
-                    listOf(AcpPromptPart.Text("First prompt")), uncached.id,
+                    uncached.id, "/home/custom-id", mapOf(mode.id to "other"),
+                    listOf(AcpPromptPart.Text("First prompt")),
                 ), business.spawns.single())
                 assertEquals(listOf(AcpSessionId(2)), created)
             }
@@ -115,7 +114,7 @@ val newAcpSessionViewModelTest by testSuite {
                 runCurrent()
                 assertNull(vm.state.value.selectedClient)
                 assertTrue(business.probes.isEmpty())
-                vm.selectEnvironment(testEnvironment, "/workspace")
+                vm.setWorkingDirectory("/workspace")
                 vm.setInitialPrompt("Launch")
                 assertFalse(vm.state.value.canSend)
 
@@ -126,6 +125,23 @@ val newAcpSessionViewModelTest by testSuite {
                 assertFalse(vm.state.value.probingOptions)
                 assertEquals("Probe failed", vm.state.value.probeError)
                 assertTrue(vm.state.value.canSend)
+            }
+        }
+    }
+
+    test("an online environment alone never admits a new session") {
+        runTest {
+            val business = FakeAcpBusiness()
+            createNewAcpSessionViewModel(backgroundScope, business, { error("No client selected") }, {}).use { vm ->
+                runCurrent()
+                vm.setWorkingDirectory("/workspace")
+                vm.setInitialPrompt("Start anyway")
+                assertFalse(vm.state.value.canStart)
+                assertFalse(vm.state.value.canSend)
+                vm.submit(vm.state.value.revision)
+                runCurrent()
+                assertTrue(business.spawns.isEmpty())
+                assertEquals(0, business.environmentLists)
             }
         }
     }

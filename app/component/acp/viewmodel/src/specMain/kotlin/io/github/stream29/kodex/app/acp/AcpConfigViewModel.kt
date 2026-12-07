@@ -60,6 +60,7 @@ public interface AcpConfigViewModel : AutoCloseable {
     public fun add(defaultEnvironmentId: String = "")
     public fun details(clientId: String)
     public fun edit(token: Long)
+    /** Updates name and defaults; launch settings are editable only for a new client. */
     public fun updateDraft(
         token: Long,
         name: String,
@@ -69,7 +70,7 @@ public interface AcpConfigViewModel : AutoCloseable {
         defaults: Map<String, String>,
     )
     public fun save(token: Long)
-    /** Probe the saved launch settings. Save a new profile or changed launch settings first. */
+    /** Probe the saved launch settings. Save a new profile before probing. */
     public fun probeOptions(token: Long)
     public fun requestDelete(token: Long)
     public fun confirmDelete(token: Long)

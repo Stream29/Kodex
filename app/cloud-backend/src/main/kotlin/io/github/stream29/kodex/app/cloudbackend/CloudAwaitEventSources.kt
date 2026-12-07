@@ -1,10 +1,9 @@
 package io.github.stream29.kodex.app.cloudbackend
 
-import io.github.stream29.kodex.acp.backend.AcpPubSignal
+import io.github.stream29.kodex.acp.backend.AcpHotSnapshot
 import io.github.stream29.kodex.acp.backend.AcpSessionService
 import io.github.stream29.kodex.acp.contract.AcpCommitDirection
 import io.github.stream29.kodex.acp.contract.AcpCommitType
-import io.github.stream29.kodex.acp.contract.AcpContractJson
 import io.github.stream29.kodex.acp.contract.AcpSessionId
 import io.github.stream29.kodex.acp.contract.AcpSessionStateValue
 import io.github.stream29.kodex.agentruntime.contract.AwaitLifecycleObserver
@@ -28,8 +27,6 @@ import io.github.stream29.kodex.rpc.models.AwaitTriggeredEvent
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalStatus
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalSummary
 import io.github.stream29.kodex.tool.awaitevent.CliAwaitEventInput
-import io.github.stream29.kodex.utils.redis.RedisPubSubBus
-import io.github.stream29.kodex.utils.redis.RedisPubSubEvent
 import io.github.stream29.kodex.utils.rpcexception.AgentNotActive
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.delay
@@ -43,7 +40,6 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.merge
 import kotlinx.coroutines.flow.transformLatest
 import kotlinx.coroutines.isActive
-import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -84,9 +80,6 @@ private fun KodexSessionRepository.awaitResident(agentId: AgentId) = openSession
 internal class CloudAwaitEventSources(
     private val terminals: EnvironmentTerminalStore?,
     private val acp: AcpSessionService,
-    private val acpStops: CloudAcpStopEvents,
-    private val acpPubSub: RedisPubSubBus?,
-    private val acpPrefix: String,
     private val repository: KodexSessionRepository,
     private val runtime: AgentRuntimeRpc,
     private val database: PostgresDatabase,
@@ -164,7 +157,8 @@ internal class CloudAwaitEventSources(
         } else null
         return AwaitEventObservation(ready, flow {
             var lastRunning = (initial.state as? AcpSessionStateValue.Running)?.turnId
-            acpChanges(id).collect { signal ->
+            val recheck = reconciliation().map<Unit, AcpHotSnapshot?> { null }
+            merge(acp.observeHotStateChanges(id), recheck).collect { signal ->
                 // A queued turn can start before an authoritative re-read. Keep the published
                 // stopped state rather than reading it away; initial/reconnect reads use the store.
                 val summary = if (signal == null) read() else null
@@ -177,26 +171,6 @@ internal class CloudAwaitEventSources(
                 }
             }
         })
-    }
-
-    private fun acpChanges(id: AcpSessionId): Flow<AcpPubSignal?> = if (acpPubSub == null) {
-        merge(acpStops.observeStopSignals(id), reconciliation()).map { null }
-    } else flow {
-        // Share the invalidation channel owned by RedisAcpHotStateBacking. Redis confirms
-        // SUBSCRIBE before the initial recheck; reconnect signals use the same durable read path.
-        acpPubSub.withSubscription("$acpPrefix:{${id.value}}:pub") { wakeups ->
-            emit(null)
-            while (true) {
-                val next = withTimeoutOrNull(ReconciliationInterval) { wakeups.receiveCatching() }
-                if (next?.isClosed == true) throw next.exceptionOrNull() ?: BusinessRejected(UNAVAILABLE)
-                val message = next?.getOrNull() as? RedisPubSubEvent.Message
-                val signal = message?.let {
-                    runCatching { AcpContractJson.decodeFromString(AcpPubSignal.serializer(), it.payload) }
-                        .getOrNull()?.takeIf { update -> update.sessionId == id }
-                }
-                emit(signal)
-            }
-        }
     }
 
     private suspend fun storage(agentId: AgentId): KodexAgentStorage =

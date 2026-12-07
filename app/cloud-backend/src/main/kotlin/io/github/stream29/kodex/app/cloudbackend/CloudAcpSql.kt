@@ -41,18 +41,15 @@ private fun relation(name: String, key: List<String>, vararg columns: Pair<Strin
 
 internal val CloudAcpSqlSchema = AgentSqlSchemaResult(
     relations = listOf(
-        relation("acp_configs", listOf("provider"),
-            "provider" to "text", "default_config_json" to "text", "updated_at" to "timestamptz"),
         relation("acp_client_configs", listOf("config_id"),
             "config_id" to "text", "name" to "text", "environment_id" to "text", "command" to "text",
             "args_json" to "text", "defaults_json" to "text", "cached_config_options_json" to "text",
             "updated_at" to "timestamptz"),
         relation("acp_sessions", listOf("acp_session_id"),
-            "acp_session_id" to "integer", "environment_id" to "text", "external_session_id" to "text",
-            "provider" to "text", "cwd" to "text", "title" to "text", "archived" to "boolean",
+            "acp_session_id" to "integer", "client_config_id" to "text", "external_session_id" to "text",
+            "cwd" to "text", "title" to "text", "archived" to "boolean",
             "last_config_json" to "text", "last_usage_json" to "text?", "created_at" to "timestamptz",
-            "updated_at" to "timestamptz", "client_config_id" to "text?", "client_launch_json" to "text?",
-            "client_external_session_id" to "text?"),
+            "updated_at" to "timestamptz"),
         relation("acp_session_commits", listOf("acp_session_id", "commit_index"),
             "acp_session_id" to "integer", "commit_index" to "integer", "type" to "text",
             "created_at" to "timestamptz", "payload_json" to "text"),
@@ -64,6 +61,7 @@ internal val CloudAcpSqlSchema = AgentSqlSchemaResult(
         AgentSqlExample("Read ACP history", "SELECT commit_index, type, created_at FROM acp_session_commits WHERE acp_session_id = 1 ORDER BY commit_index LIMIT 20"),
     ),
     engine = "postgresql",
+    queryModelVersion = 3,
 )
 
 private val acpSqlTables = CloudAcpSqlSchema.relations.map { it.name }.toSet()
@@ -122,6 +120,7 @@ internal suspend fun runCloudAcpSql(service: AcpSqlQueryService?, sql: String): 
     val started = TimeSource.Monotonic.markNow()
     fun failed(code: AgentSqlError, message: String) = AgentSqlQueryResult(
         started.elapsedNow().inWholeMilliseconds, error = AgentSqlDiagnostic(code, message), engine = "postgresql",
+        queryModelVersion = CloudAcpSqlSchema.queryModelVersion,
     )
     if (!isCloudAcpSelect(sql)) {
         return failed(AgentSqlError.DENIED, "Only SELECT queries over ACP tables and the listed aggregates are allowed.")
@@ -131,6 +130,7 @@ internal suspend fun runCloudAcpSql(service: AcpSqlQueryService?, sql: String): 
         val result = service.query(sql)
         AgentSqlQueryResult(
             started.elapsedNow().inWholeMilliseconds, result.columns, result.rows, result.truncated, engine = "postgresql",
+            queryModelVersion = CloudAcpSqlSchema.queryModelVersion,
         )
     } catch (_: IllegalArgumentException) {
         failed(AgentSqlError.DENIED, "The query is outside the ACP SQL model.")

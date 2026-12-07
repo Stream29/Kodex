@@ -13,13 +13,15 @@ import kotlin.test.assertTrue
 
 class EnvironmentControlFramesTest {
     @Test
-    fun acpBridgeLaunchFieldsAreOptionalOnV4() {
-        val legacy = EnvironmentControlFrame.AcpBridgeOpen(ConnectionGeneration(1L), "legacy")
-        val wire = EnvironmentControlJson.encodeToString<EnvironmentControlFrame>(legacy)
-        assertTrue("\"command\"" !in wire && "\"args\"" !in wire && "\"environment\"" !in wire)
-        assertEquals(legacy, EnvironmentControlJson.decodeFromString<EnvironmentControlFrame>(wire))
+    fun acpBridgeCommandIsRequiredButArgsAndEnvironmentAreOptional() {
+        val open = EnvironmentControlFrame.AcpBridgeOpen(ConnectionGeneration(1L), "bridge", "acp-client")
+        val wire = EnvironmentControlJson.encodeToString<EnvironmentControlFrame>(open)
+        assertTrue("\"command\":\"acp-client\"" in wire)
+        assertFalse("\"args\"" in wire)
+        assertFalse("\"environment\"" in wire)
+        assertEquals(open, EnvironmentControlJson.decodeFromString<EnvironmentControlFrame>(wire))
 
-        val custom = legacy.copy(
+        val custom = open.copy(
             command = "custom-client",
             args = listOf("acp", "two words"),
             environment = mapOf("KODEX_BACKEND_TOKEN" to "test-secret", "KODEX_ACP_SESSION_ID" to "42"),
@@ -28,12 +30,31 @@ class EnvironmentControlFramesTest {
         assertTrue("\"command\":\"custom-client\"" in customWire)
         assertTrue("\"args\":[\"acp\",\"two words\"]" in customWire)
         assertEquals(custom, EnvironmentControlJson.decodeFromString<EnvironmentControlFrame>(customWire))
-        assertEquals(legacy.environment, EnvironmentControlJson.decodeFromString<EnvironmentControlFrame.AcpBridgeOpen>(
-            """{"generation":1,"bridgeId":"legacy"}""",
-        ).environment)
         assertFalse("test-secret" in custom.toString())
     }
 
+    @Test
+    fun acpBridgeRejectsMissingNullAndBlankCommands() {
+        for (payload in listOf(
+            """{"frame_type":"acp_bridge_open","generation":1,"bridgeId":"bridge"}""",
+            """{"frame_type":"acp_bridge_open","generation":1,"bridgeId":"bridge","command":null}""",
+        )) {
+            assertFailsWith<SerializationException> {
+                EnvironmentControlJson.decodeFromString<EnvironmentControlFrame>(payload)
+            }
+        }
+        for (command in listOf("", " \t")) {
+            assertFailsWith<IllegalArgumentException> {
+                EnvironmentControlFrame.AcpBridgeOpen(ConnectionGeneration(1L), "bridge", command)
+            }
+            val encodedCommand = EnvironmentControlJson.encodeToString(command)
+            assertFailsWith<IllegalArgumentException> {
+                EnvironmentControlJson.decodeFromString<EnvironmentControlFrame>(
+                    """{"frame_type":"acp_bridge_open","generation":1,"bridgeId":"bridge","command":$encodedCommand}""",
+                )
+            }
+        }
+    }
 
     @Test
     fun identityValueClassesEnforceBoundsAndFormatting() {
@@ -175,6 +196,7 @@ class EnvironmentControlFramesTest {
             EnvironmentControlFrame.AcpBridgeOpen(
                 generation = gen,
                 bridgeId = "bridge-1",
+                command = "acp-client",
             ),
             EnvironmentControlFrame.AcpBridgeClose(
                 generation = gen,

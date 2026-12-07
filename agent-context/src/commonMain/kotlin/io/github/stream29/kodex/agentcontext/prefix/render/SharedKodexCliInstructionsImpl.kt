@@ -18,7 +18,7 @@ public actual fun renderSharedKodexCliInstructions(): String = """
     - `kodex agent fork --agent ID`: Copy the specified Agent's current effective history into a new independent Session.
     Session and Agent operations print one JSON receipt. If a write has an unknown outcome, inspect the target before trying again.
     - `kodex agent sql --schema`: Discover the Backend's public query model. Pipe one small read-only query into `kodex agent sql --stdin`; check `truncated` before using the result as complete.
-    - `kodex acp (envs | list | spawn | status | read | submit | stop | config | rename | archive | delete | sql)`: Manage Kodex-tracked ACP sessions. Use `envs` to find an agy-capable environment, `spawn --env NAME --cwd PATH` to start a session, and `--session ID` to target an existing session. `spawn` and `submit` return JSON without waiting for the turn. Use `status` for state, `read` for persisted events, and `sql --schema` for the ACP read-only query model.
-    - `kodex acp client list|add|probe|delete`: Manage ACP client profiles. Use `kodex acp spawn --client <id> --cwd PATH` to start a session in the profile's environment.
+    - `kodex acp (envs | list | spawn | status | read | submit | stop | config | rename | archive | delete | sql)`: Manage Kodex-tracked ACP sessions. Use `kodex acp spawn --client <id> --cwd PATH` to start a session in the profile's environment. `spawn` and `submit` return JSON without waiting for the turn. Use `--session ID` to target an existing session, `read` for persisted commits, and `sql --schema` for the ACP read-only query model.
+    - `kodex acp client list|add|probe|delete`: Manage ACP client profiles. Use `envs` to discover environments, `client list` to find a profile ID, and `client add --default KEY=VALUE` to set defaults for new sessions. Use `acp config --set KEY=VALUE` for an existing session.
     </tool_cli_instructions>
 """.trimIndent()

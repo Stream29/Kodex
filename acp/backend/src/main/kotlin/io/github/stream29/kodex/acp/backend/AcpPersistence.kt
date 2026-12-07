@@ -8,17 +8,12 @@ import io.github.stream29.kodex.acp.contract.AcpCommitPage
 import io.github.stream29.kodex.acp.contract.AcpCommitRecord
 import io.github.stream29.kodex.acp.contract.AcpCommitType
 import io.github.stream29.kodex.acp.contract.AcpConfigOption
-import io.github.stream29.kodex.acp.contract.AcpConfigStore
 import io.github.stream29.kodex.acp.contract.AcpClientConfig
 import io.github.stream29.kodex.acp.contract.AcpContextUsage
 import io.github.stream29.kodex.acp.contract.AcpContractJson
-import io.github.stream29.kodex.acp.contract.AcpEventPage
-import io.github.stream29.kodex.acp.contract.AcpEventType
-import io.github.stream29.kodex.acp.contract.AcpProvider
+import io.github.stream29.kodex.acp.contract.AcpReadPage
 import io.github.stream29.kodex.acp.contract.AcpReadView
-import io.github.stream29.kodex.acp.contract.AcpRecord
 import io.github.stream29.kodex.acp.contract.AcpSessionId
-import io.github.stream29.kodex.acp.contract.AcpSourceConfig
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -32,18 +27,17 @@ import kotlinx.serialization.json.booleanOrNull
 import java.sql.Connection
 import java.sql.Timestamp
 import java.sql.ResultSet
-import java.security.MessageDigest
+import java.sql.SQLException
 import java.util.UUID
 import javax.sql.DataSource
 import kotlin.time.Clock
 import kotlin.time.Instant
 
-/** Internal persisted row for `acp_sessions`. */
+/** Session joined with its registered client's launch identity and display name. */
 public data class StoredAcpSession(
     public val sessionId: AcpSessionId,
     public val environmentId: String,
     public val externalSessionId: String,
-    public val provider: AcpProvider,
     public val cwd: String,
     public val title: String,
     public val archived: Boolean,
@@ -51,15 +45,18 @@ public data class StoredAcpSession(
     public val lastUsage: AcpContextUsage?,
     public val createdAt: Instant,
     public val updatedAt: Instant,
-    public val clientConfigId: String? = null,
-    public val clientCommand: String? = null,
-    public val clientArgs: List<String> = emptyList(),
+    public val clientConfigId: String,
+    public val clientName: String,
+    public val clientCommand: String,
+    public val clientArgs: List<String>,
 )
 
 public data class AcpCatalogRow(public val session: StoredAcpSession, public val latestSeq: Int)
 
+public class AcpClientConfigConflict(message: String, cause: Throwable? = null) : IllegalStateException(message, cause)
+
 /** Layer 1 persistent store for ACP profiles, defaults, sessions, and commits. */
-public interface AcpStore : AcpConfigStore {
+public interface AcpStore {
     public val submitLedger: AcpSubmitLedger
     public suspend fun listClientConfigs(): List<AcpClientConfig>
     public suspend fun getClientConfig(id: String): AcpClientConfig?
@@ -83,14 +80,12 @@ public interface AcpStore : AcpConfigStore {
     public suspend fun allocateSessionId(): AcpSessionId
 
     public suspend fun createSession(
-        environmentId: String,
+        clientConfig: AcpClientConfig,
         externalSessionId: String,
-        provider: AcpProvider,
         cwd: String,
         title: String,
         initialConfig: List<AcpConfigOption> = emptyList(),
         initialUsage: AcpContextUsage? = null,
-        clientConfig: AcpClientConfig? = null,
         sessionId: AcpSessionId? = null,
     ): StoredAcpSession
 
@@ -147,7 +142,7 @@ public interface AcpStore : AcpConfigStore {
         beforeSeq: Int? = null,
         limit: Int = 100,
         view: AcpReadView = AcpReadView.Full,
-    ): AcpEventPage = readLinearEvents(sessionId, afterSeq, beforeSeq, limit, view)
+    ): AcpReadPage = readLinearEvents(sessionId, afterSeq, beforeSeq, limit, view)
 
     /** The oldest unanswered entry in the latest durable ask snapshot. */
     public suspend fun deriveTailAwaitingAnswer(sessionId: AcpSessionId): AcpAskUserEntry? =
@@ -168,19 +163,6 @@ internal fun AcpCommitRecord.parsePayload(): JsonObject? =
 
 internal fun JsonObject.stringField(name: String): String? =
     (get(name) as? JsonPrimitive)?.takeIf { it.isString }?.content
-
-internal fun AcpCommitRecord.toEventRecord(): AcpRecord = AcpRecord(
-    commitIndex, when (type) {
-        AcpCommitType.UserMessage -> AcpEventType.UserMessage
-        AcpCommitType.AssistantMessage -> AcpEventType.AgentMessage
-        AcpCommitType.Plan -> AcpEventType.Plan
-        AcpCommitType.AskUserSnapshot -> AcpEventType.AskUserSnapshot
-        AcpCommitType.Error -> AcpEventType.Error
-        AcpCommitType.TurnFinished -> AcpEventType.TurnFinished
-        AcpCommitType.Reasoning -> AcpEventType.AgentThought
-        AcpCommitType.ToolCall -> AcpEventType.ToolCall
-    }, createdAt, payloadJson,
-)
 
 private val TailBoundaryTypes = setOf(AcpCommitType.UserMessage, AcpCommitType.TurnFinished, AcpCommitType.Error)
 
@@ -210,10 +192,10 @@ private fun Set<AcpCommitType>.sqlTypeList(): String = joinToString(", ") { "'${
 
 private suspend fun AcpStore.readLinearEvents(
     sessionId: AcpSessionId, afterSeq: Int?, beforeSeq: Int?, limit: Int, view: AcpReadView,
-): AcpEventPage {
+): AcpReadPage {
     val latest = latestSeq(sessionId)
     if (afterSeq == Int.MAX_VALUE || (beforeSeq != null && beforeSeq <= 0)) {
-        return AcpEventPage(sessionId, emptyList(), latest, false)
+        return AcpReadPage(sessionId, emptyList(), latest, false)
     }
     val bounded = limit.coerceIn(1, 500)
     val direction = if (beforeSeq != null && afterSeq == null) AcpCommitDirection.Desc else AcpCommitDirection.Asc
@@ -223,7 +205,7 @@ private suspend fun AcpStore.readLinearEvents(
     ).records
     val hasMore = fetched.size > bounded
     val selected = if (hasMore && direction == AcpCommitDirection.Desc) fetched.drop(1) else fetched.take(bounded)
-    return AcpEventPage(sessionId, selected.map { it.toEventRecord() }, latest, hasMore)
+    return AcpReadPage(sessionId, selected, latest, hasMore)
 }
 
 private suspend fun AcpStore.deriveInterruptedFromCommits(sessionId: AcpSessionId): Boolean {
@@ -241,18 +223,11 @@ private suspend fun AcpStore.deriveInterruptedFromCommits(sessionId: AcpSessionI
     return false
 }
 
-/** Additive DDL for the isolated PostgreSQL ACP tables (`:acp-backend`). */
+/** DDL for the current PostgreSQL ACP model, not an upgrade path. */
 public object PostgresAcpSchema {
     private val CommitTypeCheckValues = AcpCommitType.entries.toSet().sqlTypeList()
 
     public val Statements: List<String> = listOf(
-        """
-        CREATE TABLE IF NOT EXISTS acp_configs (
-            provider TEXT PRIMARY KEY CHECK (provider IN ('agy')),
-            default_config_json TEXT NOT NULL,
-            updated_at TIMESTAMPTZ NOT NULL
-        )
-        """.trimIndent(),
         """
         CREATE TABLE IF NOT EXISTS acp_client_configs (
             config_id TEXT PRIMARY KEY,
@@ -268,9 +243,8 @@ public object PostgresAcpSchema {
         """
         CREATE TABLE IF NOT EXISTS acp_sessions (
             acp_session_id INTEGER GENERATED BY DEFAULT AS IDENTITY (START WITH 1 MINVALUE 1) PRIMARY KEY CHECK (acp_session_id >= 1),
-            environment_id TEXT NOT NULL,
-            external_session_id TEXT NOT NULL,
-            provider TEXT NOT NULL DEFAULT 'agy' CHECK (provider IN ('agy')),
+            client_config_id TEXT NOT NULL REFERENCES acp_client_configs(config_id) ON DELETE RESTRICT,
+            external_session_id TEXT NOT NULL CHECK (external_session_id !~ '^[[:space:]]*$'),
             cwd TEXT NOT NULL,
             title TEXT NOT NULL DEFAULT '',
             archived BOOLEAN NOT NULL DEFAULT FALSE,
@@ -278,13 +252,10 @@ public object PostgresAcpSchema {
             last_usage_json TEXT,
             created_at TIMESTAMPTZ NOT NULL,
             updated_at TIMESTAMPTZ NOT NULL,
-            UNIQUE (environment_id, provider, external_session_id)
+            UNIQUE (client_config_id, external_session_id)
         )
         """.trimIndent(),
-        "ALTER TABLE acp_sessions ADD COLUMN IF NOT EXISTS client_config_id TEXT",
-        "ALTER TABLE acp_sessions ADD COLUMN IF NOT EXISTS client_launch_json TEXT",
-        "ALTER TABLE acp_sessions ADD COLUMN IF NOT EXISTS client_external_session_id TEXT",
-        "CREATE INDEX IF NOT EXISTS idx_acp_sessions_env_updated ON acp_sessions(environment_id, updated_at DESC, acp_session_id DESC)",
+        "CREATE INDEX IF NOT EXISTS idx_acp_client_configs_env ON acp_client_configs(environment_id)",
         "CREATE INDEX IF NOT EXISTS idx_acp_sessions_updated ON acp_sessions(updated_at DESC, acp_session_id DESC)",
         """
         CREATE TABLE IF NOT EXISTS acp_session_commits (
@@ -303,6 +274,20 @@ public object PostgresAcpSchema {
 
     public fun ensureSchema(connection: Connection) {
         connection.createStatement().use { stmt ->
+            stmt.executeQuery(
+                """
+                SELECT to_regclass('acp_sessions') IS NULL OR (
+                    SELECT count(*) = 2
+                    FROM pg_constraint
+                    WHERE conrelid = to_regclass('acp_sessions')
+                      AND conname IN ('acp_sessions_client_config_id_fkey', 'acp_sessions_client_config_id_external_session_id_key')
+                )
+                """.trimIndent(),
+            ).use { rs ->
+                check(rs.next() && rs.getBoolean(1)) {
+                    "ACP session schema is not current. Apply the one-time ACP model migration before starting the backend."
+                }
+            }
             for (sql in Statements) {
                 stmt.execute(sql)
             }
@@ -358,12 +343,9 @@ public class PostgresAcpStore(
                 INSERT INTO acp_client_configs(config_id, name, environment_id, command, args_json, defaults_json, updated_at)
                 VALUES (?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT (config_id) DO UPDATE
-                SET name = EXCLUDED.name, environment_id = EXCLUDED.environment_id, command = EXCLUDED.command,
-                    args_json = EXCLUDED.args_json, defaults_json = EXCLUDED.defaults_json, updated_at = EXCLUDED.updated_at,
-                    cached_config_options_json = CASE
-                        WHEN (acp_client_configs.environment_id, acp_client_configs.command, acp_client_configs.args_json)
-                            = (EXCLUDED.environment_id, EXCLUDED.command, EXCLUDED.args_json)
-                        THEN acp_client_configs.cached_config_options_json ELSE '[]' END
+                SET name = EXCLUDED.name, defaults_json = EXCLUDED.defaults_json, updated_at = EXCLUDED.updated_at
+                WHERE (acp_client_configs.environment_id, acp_client_configs.command, acp_client_configs.args_json::jsonb)
+                    = (EXCLUDED.environment_id, EXCLUDED.command, EXCLUDED.args_json::jsonb)
                 RETURNING *
                 """.trimIndent(),
             ).use { ps ->
@@ -374,7 +356,10 @@ public class PostgresAcpStore(
                 ps.setString(5, AcpContractJson.encodeToString(stringListSerializer, args))
                 ps.setString(6, AcpContractJson.encodeToString(stringMapSerializer, defaults))
                 ps.setTimestamp(7, Timestamp(Clock.System.now().toEpochMilliseconds()))
-                ps.executeQuery().use { rs -> check(rs.next()); readClientConfig(rs) }
+                ps.executeQuery().use { rs ->
+                    if (!rs.next()) throw AcpClientConfigConflict("Changing the launch identity requires a new ACP client configuration.")
+                    readClientConfig(rs)
+                }
             }
         }
     }
@@ -383,7 +368,12 @@ public class PostgresAcpStore(
         dataSource.connection.use { conn ->
             conn.prepareStatement("DELETE FROM acp_client_configs WHERE config_id = ?").use { ps ->
                 ps.setString(1, id)
-                ps.executeUpdate() > 0
+                try {
+                    ps.executeUpdate() > 0
+                } catch (failure: SQLException) {
+                    if (failure.sqlState != "23503") throw failure
+                    throw AcpClientConfigConflict("The ACP client configuration is still referenced by sessions.", failure)
+                }
             }
         }
     }
@@ -396,7 +386,7 @@ public class PostgresAcpStore(
             conn.prepareStatement(
                 """
                 UPDATE acp_client_configs SET cached_config_options_json = ?, updated_at = ?
-                WHERE config_id = ? AND environment_id = ? AND command = ? AND args_json = ?
+                WHERE config_id = ? AND environment_id = ? AND command = ? AND args_json::jsonb = ?::jsonb
                 RETURNING *
                 """.trimIndent(),
             ).use { ps ->
@@ -422,60 +412,6 @@ public class PostgresAcpStore(
         updatedAt = Instant.fromEpochMilliseconds(rs.getTimestamp("updated_at").time),
     )
 
-    override suspend fun listConfigs(): List<AcpSourceConfig> = withContext(Dispatchers.IO) {
-        dataSource.connection.use { conn ->
-            conn.prepareStatement("SELECT provider, default_config_json, updated_at FROM acp_configs ORDER BY provider").use { ps ->
-                ps.executeQuery().use { rs ->
-                    buildList {
-                        while (rs.next()) {
-                            val provider = AcpProvider.fromWireNameOrNull(rs.getString(1)) ?: continue
-                            val defaults = AcpContractJson.decodeFromString(stringMapSerializer, rs.getString(2))
-                            val updatedAt = Instant.fromEpochMilliseconds(rs.getTimestamp(3).time)
-                            add(AcpSourceConfig(provider, defaults, updatedAt))
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    override suspend fun getConfig(provider: AcpProvider): AcpSourceConfig? = withContext(Dispatchers.IO) {
-        dataSource.connection.use { conn ->
-            conn.prepareStatement("SELECT default_config_json, updated_at FROM acp_configs WHERE provider = ?").use { ps ->
-                ps.setString(1, provider.wireName)
-                ps.executeQuery().use { rs ->
-                    if (!rs.next()) return@withContext null
-                    val defaults = AcpContractJson.decodeFromString(stringMapSerializer, rs.getString(1))
-                    val updatedAt = Instant.fromEpochMilliseconds(rs.getTimestamp(2).time)
-                    AcpSourceConfig(provider, defaults, updatedAt)
-                }
-            }
-        }
-    }
-
-    override suspend fun upsertConfig(provider: AcpProvider, defaults: Map<String, String>): AcpSourceConfig =
-        withContext(Dispatchers.IO) {
-            val now = Clock.System.now()
-            val encoded = AcpContractJson.encodeToString(stringMapSerializer, defaults)
-            dataSource.connection.use { conn ->
-                conn.prepareStatement(
-                    """
-                    INSERT INTO acp_configs(provider, default_config_json, updated_at)
-                    VALUES (?, ?, ?)
-                    ON CONFLICT (provider) DO UPDATE
-                    SET default_config_json = EXCLUDED.default_config_json,
-                        updated_at = EXCLUDED.updated_at
-                    """.trimIndent(),
-                ).use { ps ->
-                    ps.setString(1, provider.wireName)
-                    ps.setString(2, encoded)
-                    ps.setTimestamp(3, Timestamp(now.toEpochMilliseconds()))
-                    ps.executeUpdate()
-                }
-            }
-            AcpSourceConfig(provider, defaults, now)
-        }
-
     override suspend fun allocateSessionId(): AcpSessionId = withContext(Dispatchers.IO) {
         dataSource.connection.use { conn ->
             conn.createStatement().use { stmt ->
@@ -488,72 +424,53 @@ public class PostgresAcpStore(
     }
 
     override suspend fun createSession(
-        environmentId: String,
+        clientConfig: AcpClientConfig,
         externalSessionId: String,
-        provider: AcpProvider,
         cwd: String,
         title: String,
         initialConfig: List<AcpConfigOption>,
         initialUsage: AcpContextUsage?,
-        clientConfig: AcpClientConfig?,
         sessionId: AcpSessionId?,
     ): StoredAcpSession = withContext(Dispatchers.IO) {
+        require(externalSessionId.isNotBlank()) { "ACP external session ID must not be blank." }
         val id = sessionId ?: allocateSessionId()
         val now = Clock.System.now()
         val configJson = AcpContractJson.encodeToString(configListSerializer, initialConfig)
         val usageJson = initialUsage?.let { AcpContractJson.encodeToString(AcpContextUsage.serializer(), it) }
-        // Existing databases keep their legacy UNIQUE constraint. Scope profile session IDs
-        // without rewriting legacy keys or assuming two ACP executables allocate IDs globally.
-        val argv = clientConfig?.let { listOf(it.command) + it.args }
-        val externalKey = if (clientConfig != null && argv != null) {
-            val identity = AcpContractJson.encodeToString(stringListSerializer, listOf(clientConfig.id) + argv + externalSessionId)
-            "acp-client:" + MessageDigest.getInstance("SHA-256").digest(identity.encodeToByteArray()).toHexString()
-        } else {
-            externalSessionId
-        }
         dataSource.connection.use { conn ->
             conn.prepareStatement(
                 """
-                INSERT INTO acp_sessions(
-                    environment_id, external_session_id, provider, cwd, title, archived,
-                    last_config_json, last_usage_json, created_at, updated_at,
-                    client_config_id, client_launch_json, client_external_session_id, acp_session_id
+                WITH client AS (
+                    SELECT config_id, name, environment_id, command, args_json
+                    FROM acp_client_configs
+                    WHERE config_id = ? AND environment_id = ? AND command = ? AND args_json::jsonb = ?::jsonb
+                    FOR KEY SHARE
+                ), inserted AS (
+                    INSERT INTO acp_sessions(
+                        client_config_id, external_session_id, cwd, title,
+                        last_config_json, last_usage_json, created_at, updated_at, acp_session_id
+                    )
+                    SELECT config_id, ?, ?, ?, ?, ?, ?, ?, ? FROM client
+                    RETURNING *
                 )
-                VALUES (?, ?, ?, ?, ?, FALSE, ?, ?, ?, ?, ?, ?, ?, ?)
-                RETURNING acp_session_id
+                SELECT $AcpSessionColumns FROM inserted s JOIN client cfg ON cfg.config_id = s.client_config_id
                 """.trimIndent(),
             ).use { ps ->
-                ps.setString(1, environmentId)
-                ps.setString(2, externalKey)
-                ps.setString(3, provider.wireName)
-                ps.setString(4, cwd)
-                ps.setString(5, title)
-                ps.setString(6, configJson)
-                if (usageJson != null) ps.setString(7, usageJson) else ps.setNull(7, java.sql.Types.VARCHAR)
-                ps.setTimestamp(8, Timestamp(now.toEpochMilliseconds()))
-                ps.setTimestamp(9, Timestamp(now.toEpochMilliseconds()))
-                ps.setString(10, clientConfig?.id)
-                ps.setString(11, argv?.let { AcpContractJson.encodeToString(stringListSerializer, it) })
-                ps.setString(12, externalSessionId.takeIf { clientConfig != null })
-                ps.setInt(13, id.value)
+                ps.setString(1, clientConfig.id)
+                ps.setString(2, clientConfig.environmentId)
+                ps.setString(3, clientConfig.command)
+                ps.setString(4, AcpContractJson.encodeToString(stringListSerializer, clientConfig.args))
+                ps.setString(5, externalSessionId)
+                ps.setString(6, cwd)
+                ps.setString(7, title)
+                ps.setString(8, configJson)
+                ps.setString(9, usageJson)
+                ps.setTimestamp(10, Timestamp(now.toEpochMilliseconds()))
+                ps.setTimestamp(11, Timestamp(now.toEpochMilliseconds()))
+                ps.setInt(12, id.value)
                 ps.executeQuery().use { rs ->
-                    rs.next()
-                    StoredAcpSession(
-                        sessionId = AcpSessionId(rs.getInt(1)),
-                        environmentId = environmentId,
-                        externalSessionId = externalSessionId,
-                        provider = provider,
-                        cwd = cwd,
-                        title = title,
-                        archived = false,
-                        lastConfig = initialConfig,
-                        lastUsage = initialUsage,
-                        createdAt = now,
-                        updatedAt = now,
-                        clientConfigId = clientConfig?.id,
-                        clientCommand = clientConfig?.command,
-                        clientArgs = clientConfig?.args.orEmpty(),
-                    )
+                    if (!rs.next()) throw AcpClientConfigConflict("The ACP client configuration changed during launch.")
+                    readStoredSession(rs)
                 }
             }
         }
@@ -563,10 +480,7 @@ public class PostgresAcpStore(
         dataSource.connection.use { conn ->
             conn.prepareStatement(
                 """
-                SELECT acp_session_id, environment_id, external_session_id, provider, cwd, title,
-                       archived, last_config_json, last_usage_json, created_at, updated_at,
-                       client_config_id, client_launch_json, client_external_session_id
-                FROM acp_sessions WHERE acp_session_id = ?
+                SELECT $AcpSessionColumns FROM $AcpSessionJoin WHERE s.acp_session_id = ?
                 """.trimIndent(),
             ).use { ps ->
                 ps.setInt(1, sessionId.value)
@@ -594,19 +508,13 @@ public class PostgresAcpStore(
         readRow: (ResultSet) -> T,
     ): List<T> = withContext(Dispatchers.IO) {
         val where = buildList {
-            if (environmentId != null) add("s.environment_id = ?")
+            if (environmentId != null) add("cfg.environment_id = ?")
             if (!includeArchived) add("s.archived = FALSE")
         }
         val sql = buildString {
-            append(
-                """
-                SELECT s.acp_session_id, s.environment_id, s.external_session_id, s.provider, s.cwd, s.title,
-                       s.archived, s.last_config_json, s.last_usage_json, s.created_at, s.updated_at,
-                       s.client_config_id, s.client_launch_json, s.client_external_session_id
-                """.trimIndent(),
-            )
+            append("SELECT $AcpSessionColumns")
             if (withLatestSeq) append(", COALESCE(tail.commit_index, -1) AS latest_seq")
-            append(" FROM acp_sessions s")
+            append(" FROM $AcpSessionJoin")
             if (withLatestSeq) {
                 append(
                     """
@@ -867,33 +775,27 @@ public class PostgresAcpStore(
         rs.getString(4),
     )
 
-    private fun readStoredSession(rs: ResultSet): StoredAcpSession {
-        val provider = AcpProvider.fromWireNameOrNull(rs.getString(4)) ?: AcpProvider.Agy
-        val lastConfig = runCatching {
-            AcpContractJson.decodeFromString(configListSerializer, rs.getString(8))
-        }.getOrDefault(emptyList())
-        val lastUsage = rs.getString(9)?.let { raw ->
-            runCatching { AcpContractJson.decodeFromString(AcpContextUsage.serializer(), raw) }.getOrNull()
-        }
-        val argv = rs.getString("client_launch_json")?.let { AcpContractJson.decodeFromString(stringListSerializer, it) }
-        return StoredAcpSession(
-            sessionId = AcpSessionId(rs.getInt(1)),
-            environmentId = rs.getString(2),
-            externalSessionId = rs.getString("client_external_session_id") ?: rs.getString(3),
-            provider = provider,
-            cwd = rs.getString(5),
-            title = rs.getString(6),
-            archived = rs.getBoolean(7),
-            lastConfig = lastConfig,
-            lastUsage = lastUsage,
-            createdAt = Instant.fromEpochMilliseconds(rs.getTimestamp(10).time),
-            updatedAt = Instant.fromEpochMilliseconds(rs.getTimestamp(11).time),
+    private fun readStoredSession(rs: ResultSet): StoredAcpSession =
+        StoredAcpSession(
+            sessionId = AcpSessionId(rs.getInt("acp_session_id")),
+            environmentId = rs.getString("environment_id"),
+            externalSessionId = rs.getString("external_session_id"),
+            cwd = rs.getString("cwd"),
+            title = rs.getString("title"),
+            archived = rs.getBoolean("archived"),
+            lastConfig = AcpContractJson.decodeFromString(configListSerializer, rs.getString("last_config_json")),
+            lastUsage = rs.getString("last_usage_json")?.let { AcpContractJson.decodeFromString(AcpContextUsage.serializer(), it) },
+            createdAt = Instant.fromEpochMilliseconds(rs.getTimestamp("created_at").time),
+            updatedAt = Instant.fromEpochMilliseconds(rs.getTimestamp("updated_at").time),
             clientConfigId = rs.getString("client_config_id"),
-            clientCommand = argv?.first(),
-            clientArgs = argv?.drop(1).orEmpty(),
+            clientName = rs.getString("name"),
+            clientCommand = rs.getString("command"),
+            clientArgs = AcpContractJson.decodeFromString(stringListSerializer, rs.getString("args_json")),
         )
-    }
 }
+
+private const val AcpSessionColumns = "s.*, cfg.name, cfg.environment_id, cfg.command, cfg.args_json"
+private const val AcpSessionJoin = "acp_sessions s JOIN acp_client_configs cfg ON cfg.config_id = s.client_config_id"
 
 /** In-memory test double for [AcpStore] preserving identical PG-first and tail-derivation semantics. */
 public class InMemoryAcpStore : AcpStore {
@@ -901,7 +803,6 @@ public class InMemoryAcpStore : AcpStore {
     private val memorySubmitLedger = InMemoryAcpSubmitLedger(mutex)
     override val submitLedger: AcpSubmitLedger get() = memorySubmitLedger
     private var nextId = 1
-    private val configs = linkedMapOf<AcpProvider, AcpSourceConfig>()
     private val clientConfigs = linkedMapOf<String, AcpClientConfig>()
     private val sessions = linkedMapOf<AcpSessionId, StoredAcpSession>()
     private val commits = linkedMapOf<AcpSessionId, MutableList<AcpCommitRecord>>()
@@ -922,14 +823,20 @@ public class InMemoryAcpStore : AcpStore {
         defaults: Map<String, String>,
     ): AcpClientConfig = mutex.withLock {
         val key = clientConfigIdOrNew(id)
-        val cached = clientConfigs[key]?.takeIf { it.matchesLaunch(environmentId, command, args) }?.cachedConfigOptions
+        val current = clientConfigs[key]
+        if (current != null && !current.matchesLaunch(environmentId, command, args)) {
+            throw AcpClientConfigConflict("Changing the launch identity requires a new ACP client configuration.")
+        }
         AcpClientConfig(
             id = key, name = name, environmentId = environmentId, command = command, args = args.toList(),
-            defaults = defaults.toMap(), cachedConfigOptions = cached.orEmpty(), updatedAt = Clock.System.now(),
+            defaults = defaults.toMap(), cachedConfigOptions = current?.cachedConfigOptions.orEmpty(), updatedAt = Clock.System.now(),
         ).also { clientConfigs[key] = it }
     }
 
     override suspend fun deleteClientConfig(id: String): Boolean = mutex.withLock {
+        if (sessions.values.any { it.clientConfigId == id }) {
+            throw AcpClientConfigConflict("The ACP client configuration is still referenced by sessions.")
+        }
         clientConfigs.remove(id) != null
     }
 
@@ -942,42 +849,32 @@ public class InMemoryAcpStore : AcpStore {
             ?.also { clientConfigs[observed.id] = it }
     }
 
-    override suspend fun listConfigs(): List<AcpSourceConfig> = mutex.withLock {
-        configs.values.sortedBy { it.provider.wireName }
-    }
-
-    override suspend fun getConfig(provider: AcpProvider): AcpSourceConfig? = mutex.withLock {
-        configs[provider]
-    }
-
-    override suspend fun upsertConfig(provider: AcpProvider, defaults: Map<String, String>): AcpSourceConfig =
-        mutex.withLock {
-            val cfg = AcpSourceConfig(provider, defaults, Clock.System.now())
-            configs[provider] = cfg
-            cfg
-        }
-
     override suspend fun allocateSessionId(): AcpSessionId = mutex.withLock { AcpSessionId(nextId++) }
 
     override suspend fun createSession(
-        environmentId: String,
+        clientConfig: AcpClientConfig,
         externalSessionId: String,
-        provider: AcpProvider,
         cwd: String,
         title: String,
         initialConfig: List<AcpConfigOption>,
         initialUsage: AcpContextUsage?,
-        clientConfig: AcpClientConfig?,
         sessionId: AcpSessionId?,
     ): StoredAcpSession = mutex.withLock {
         val now = Clock.System.now()
         val id = sessionId ?: AcpSessionId(nextId++)
         check(id !in sessions) { "ACP session ID is already registered." }
+        val client = clientConfigs[clientConfig.id]
+        if (client == null || !client.matchesLaunch(clientConfig.environmentId, clientConfig.command, clientConfig.args)) {
+            throw AcpClientConfigConflict("The ACP client configuration changed during launch.")
+        }
+        require(externalSessionId.isNotBlank()) { "ACP external session ID must not be blank." }
+        check(sessions.values.none { it.clientConfigId == client.id && it.externalSessionId == externalSessionId }) {
+            "ACP external session ID is already registered for this client."
+        }
         val stored = StoredAcpSession(
             sessionId = id,
-            environmentId = environmentId,
+            environmentId = client.environmentId,
             externalSessionId = externalSessionId,
-            provider = provider,
             cwd = cwd,
             title = title,
             archived = false,
@@ -985,9 +882,10 @@ public class InMemoryAcpStore : AcpStore {
             lastUsage = initialUsage,
             createdAt = now,
             updatedAt = now,
-            clientConfigId = clientConfig?.id,
-            clientCommand = clientConfig?.command,
-            clientArgs = clientConfig?.args.orEmpty(),
+            clientConfigId = client.id,
+            clientName = client.name,
+            clientCommand = client.command,
+            clientArgs = client.args,
         )
         sessions[id] = stored
         commits[id] = mutableListOf()
@@ -995,7 +893,7 @@ public class InMemoryAcpStore : AcpStore {
     }
 
     override suspend fun getSession(sessionId: AcpSessionId): StoredAcpSession? = mutex.withLock {
-        sessions[sessionId]
+        sessions[sessionId]?.withClientName()
     }
 
     override suspend fun listSessions(
@@ -1014,6 +912,10 @@ public class InMemoryAcpStore : AcpStore {
         sessions.values
             .filter { (environmentId == null || it.environmentId == environmentId) && (includeArchived || !it.archived) }
             .sortedWith(compareByDescending<StoredAcpSession> { it.updatedAt }.thenByDescending { it.sessionId.value })
+            .map { it.withClientName() }
+
+    private fun StoredAcpSession.withClientName(): StoredAcpSession =
+        copy(clientName = clientConfigs.getValue(clientConfigId).name)
 
     override suspend fun deriveTailAwaitingAnswerBatch(
         latestSeqBySession: Map<AcpSessionId, Int>,

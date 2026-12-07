@@ -5,12 +5,10 @@ import io.github.stream29.kodex.acp.contract.AcpAskUserEntry
 import io.github.stream29.kodex.acp.contract.AcpCommitPage
 import io.github.stream29.kodex.acp.contract.AcpEnvironmentSummary
 import io.github.stream29.kodex.acp.contract.AcpClientConfig
-import io.github.stream29.kodex.acp.contract.AcpEventPage
+import io.github.stream29.kodex.acp.contract.AcpReadPage
 import io.github.stream29.kodex.acp.contract.AcpSessionStreamEvent
 import io.github.stream29.kodex.acp.contract.AcpSessionSummary
-import io.github.stream29.kodex.acp.contract.AcpSourceConfig
 import io.github.stream29.kodex.acp.contract.AcpSubmitReceipt
-import io.github.stream29.kodex.acp.contract.AcpSubmitResult
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.rpc.models.AgentSqlQueryResult
 import io.github.stream29.kodex.rpc.models.AgentSqlSchemaResult
@@ -21,7 +19,6 @@ import kotlinx.serialization.builtins.serializer
 /** Parallel ACP business routes, decoupled from built-in Agent routes. */
 public object AcpBusinessRoutes {
     private val envList = ListSerializer(AcpEnvironmentSummary.serializer())
-    private val configList = ListSerializer(AcpSourceConfig.serializer())
     private val sessionList = ListSerializer(AcpSessionSummary.serializer())
 
     private fun acp(
@@ -46,14 +43,6 @@ public object AcpBusinessRoutes {
         acp("P01", "listEnvironments", "/acp/environments", scope = BusinessScope.Environment)
             .get(envList, BusinessBudget.Q)
 
-    public val listConfigs: BusinessHttpRoute<Unit, Unit, List<AcpSourceConfig>> =
-        acp("P02", "listConfigs", "/acp/configs", scope = BusinessScope.AcpConfig)
-            .get(configList, BusinessBudget.Q)
-
-    public val upsertConfig: BusinessHttpRoute<Unit, BusinessRequests.UpsertAcpConfig, AcpSourceConfig> =
-        acp("P03", "upsertConfig", "/acp/configs", scope = BusinessScope.AcpConfig, errors = arrayOf(BusinessErrorCode.INVALID_REQUEST))
-            .post(BusinessRequests.UpsertAcpConfig.serializer(), AcpSourceConfig.serializer(), BusinessBudget.W)
-
     public val listSessions: BusinessHttpRoute<Unit, BusinessRequests.ListAcpSessions, List<AcpSessionSummary>> =
         acp("P04", "listSessions", "/acp/sessions/list")
             .post(BusinessRequests.ListAcpSessions.serializer(), sessionList, BusinessBudget.Q)
@@ -63,28 +52,20 @@ public object AcpBusinessRoutes {
             "P05",
             "spawnSession",
             "/acp/sessions",
-            errors = arrayOf(BusinessErrorCode.INVALID_ENVIRONMENT_OR_DIRECTORY, BusinessErrorCode.UNAVAILABLE),
+            errors = arrayOf(BusinessErrorCode.INVALID_REQUEST, BusinessErrorCode.INVALID_ENVIRONMENT_OR_DIRECTORY, BusinessErrorCode.UNAVAILABLE),
         ).post(BusinessRequests.SpawnAcpSession.serializer(), AcpSessionSummary.serializer(), BusinessBudget.W)
 
     public val getSession: BusinessHttpRoute<BusinessParameters.AcpSession, Unit, AcpSessionSummary> =
         acp("P06", "getSession", "/acp/sessions/{acpSessionId}", errors = arrayOf(BusinessErrorCode.SESSION_NOT_FOUND))
             .get(acpSessionUrl, AcpSessionSummary.serializer(), BusinessBudget.Q)
 
-    public val readEvents: BusinessHttpRoute<BusinessParameters.AcpSession, BusinessRequests.ReadAcpEvents, AcpEventPage> =
-        acp("P07", "readEvents", "/acp/sessions/{acpSessionId}/events", errors = arrayOf(BusinessErrorCode.SESSION_NOT_FOUND))
-            .post(acpSessionUrl, BusinessRequests.ReadAcpEvents.serializer(), AcpEventPage.serializer(), BusinessBudget.QX)
+    public val readEvents: BusinessHttpRoute<BusinessParameters.AcpSession, BusinessRequests.ReadAcpEvents, AcpReadPage> =
+        acp("P07", "readEvents", "/acp/sessions/{acpSessionId}/events", errors = arrayOf(BusinessErrorCode.SESSION_NOT_FOUND, BusinessErrorCode.INVALID_REQUEST))
+            .post(acpSessionUrl, BusinessRequests.ReadAcpEvents.serializer(), AcpReadPage.serializer(), BusinessBudget.QX)
 
-    public val streamSession: BusinessHttpRoute<BusinessParameters.AcpSessionStream, Unit, AcpSessionStreamEvent> =
+    public val streamSession: BusinessHttpRoute<BusinessParameters.AcpSession, Unit, AcpSessionStreamEvent> =
         acp("P08", "streamSession", "/acp/sessions/{acpSessionId}/events/stream", errors = arrayOf(BusinessErrorCode.SESSION_NOT_FOUND))
-            .watch(acpSessionStreamUrl, AcpSessionStreamEvent.serializer())
-
-    public val submitPrompt: BusinessHttpRoute<BusinessParameters.AcpSession, BusinessRequests.SubmitAcpPrompt, AcpSubmitResult> =
-        acp(
-            "P09",
-            "submitPrompt",
-            "/acp/sessions/{acpSessionId}/prompts",
-            errors = arrayOf(BusinessErrorCode.SESSION_NOT_FOUND, BusinessErrorCode.UNAVAILABLE, BusinessErrorCode.INVALID_REQUEST),
-        ).post(acpSessionUrl, BusinessRequests.SubmitAcpPrompt.serializer(), AcpSubmitResult.serializer(), BusinessBudget.WX)
+            .watch(acpSessionUrl, AcpSessionStreamEvent.serializer())
 
     public val stopSession: BusinessHttpRoute<BusinessParameters.AcpSession, Unit, Unit> =
         acp("P10", "stopSession", "/acp/sessions/{acpSessionId}/stop", errors = arrayOf(BusinessErrorCode.SESSION_NOT_FOUND))
@@ -147,12 +128,13 @@ public object AcpBusinessRoutes {
     public val upsertClientConfig: BusinessHttpRoute<Unit, BusinessRequests.UpsertAcpClientConfig, AcpClientConfig> =
         acp(
             "P18", "upsertClientConfig", "/acp/clients", scope = BusinessScope.AcpConfig,
-            errors = arrayOf(BusinessErrorCode.INVALID_REQUEST),
+            errors = arrayOf(BusinessErrorCode.INVALID_REQUEST, BusinessErrorCode.ACP_CLIENT_CONFIG_CONFLICT),
         ).post(BusinessRequests.UpsertAcpClientConfig.serializer(), AcpClientConfig.serializer(), BusinessBudget.W)
 
     public val deleteClientConfig: BusinessHttpRoute<Unit, BusinessRequests.DeleteAcpClientConfig, Boolean> =
         acp(
             "P19", "deleteClientConfig", "/acp/clients/delete", scope = BusinessScope.AcpConfig,
+            errors = arrayOf(BusinessErrorCode.ACP_CLIENT_CONFIG_CONFLICT),
         ).post(BusinessRequests.DeleteAcpClientConfig.serializer(), Boolean.serializer(), BusinessBudget.W)
 
     public val probeClientConfigOptions: BusinessHttpRoute<Unit, BusinessRequests.ProbeAcpClientConfig, AcpClientConfig> =
@@ -220,14 +202,11 @@ public object AcpBusinessRoutes {
 
     public val all: List<BusinessHttpRoute<*, *, *>> = listOf(
         listEnvironments,
-        listConfigs,
-        upsertConfig,
         listSessions,
         spawnSession,
         getSession,
         readEvents,
         streamSession,
-        submitPrompt,
         stopSession,
         setSessionConfig,
         renameSession,

@@ -253,8 +253,8 @@ val applicationAcpNavigationTest by testSuite(compartment = { TestCompartment.Re
                 catalog.requestNewSession()
                 vm.navigation.first { it.selection == ApplicationTabSelection.NewAcpSession }
                 val draft = assertNotNull(vm.newAcpSession)
-                val environment = draft.state.first { !it.loading }.environments.single()
-                draft.selectEnvironment(environment, "/workspace")
+                draft.state.first { !it.loading && it.selectedClient?.id == acp.defaultClientId }
+                draft.setWorkingDirectory("/workspace")
                 draft.setInitialPrompt("pending prompt")
 
                 catalog.openSession(acp.existingId)
@@ -286,7 +286,9 @@ val applicationAcpNavigationTest by testSuite(compartment = { TestCompartment.Re
 
     test("the ACP launcher resolves home on its daemon and the shared picker changes only the ACP draft") {
         withRpcFrontend(additionalDaemons = listOf("remote-linux")) {
-            val acp = NavigationAcpBusiness(AcpSessionId(1), "Fixture daemon remote-linux")
+            val acp = NavigationAcpBusiness(
+                AcpSessionId(1), environmentName = "Fixture daemon remote-linux", environmentId = "remote-linux",
+            )
             val picked = mutableListOf<Pair<String, String>>()
             val daemonBrowser = object : DirectoryPickerBrowser {
                 override suspend fun validate(directory: String) = DirectoryPickerValidationResult.Success(directory)
@@ -313,7 +315,7 @@ val applicationAcpNavigationTest by testSuite(compartment = { TestCompartment.Re
                 draft.state.first { !it.loading && it.cwd == "/remote/home" }
                 val catalog = assertNotNull(vm.acpCatalog)
                 catalog.state.first { !it.loading }
-                catalog.requestNewSessionInDirectory("Fixture daemon remote-linux", "/workspace")
+                catalog.requestNewSessionForClient(acp.defaultClientId, "/workspace")
                 draft.state.first { it.cwd == "/workspace" }
                 val popup = assertNotNull(vm.openNewAcpWorkingDirectoryPopup())
                 assertEquals("/workspace" to "remote-linux", picked.last())
@@ -408,8 +410,29 @@ private suspend fun withAcpTabCommands(block: suspend (ApplicationViewModel, Nav
 private class NavigationAcpBusiness(
     val existingId: AcpSessionId,
     environmentName: String = "desktop",
-    private val clients: List<AcpClientConfig> = emptyList(),
+    environmentId: String = "local",
+    private val clients: List<AcpClientConfig> = listOf(AcpClientConfig(
+        "desktop-acp", "Desktop ACP", environmentId, environmentName, "agy",
+        online = true, updatedAt = Instant.fromEpochMilliseconds(0),
+    )),
 ) : AcpBusiness {
+    override fun streamCatalogNonce(): Flow<Long> = MutableStateFlow(0L)
+    override fun followText(textKey: String): Nothing = error("Unexpected live text")
+    override suspend fun upsertClientConfig(
+        id: String?, name: String, environmentId: String, command: String, args: List<String>, defaults: Map<String, String>,
+    ): Nothing = error("Unexpected client update")
+    override suspend fun deleteClientConfig(id: String): Nothing = error("Unexpected client deletion")
+    override suspend fun probeClientConfigOptions(id: String, cwd: String?): Nothing = error("Unexpected client probe")
+    override suspend fun createAcpAskUser(sessionId: AcpSessionId, args: AcpAskUserArgs, waitForAnswer: Boolean): Nothing =
+        error("Unexpected ask creation")
+    override suspend fun submitAcpAskUserAnswer(sessionId: AcpSessionId, askId: Int, answers: AcpAskUserAnswer): Nothing =
+        error("Unexpected answer")
+    override suspend fun awaitAcpAskUserAnswer(sessionId: AcpSessionId, askId: Int): Nothing = error("Unexpected ask wait")
+    override suspend fun getSubmitReceipt(sessionId: AcpSessionId, commandId: String): AcpSubmitReceipt? = null
+    override suspend fun getLatestHandoff(sessionId: AcpSessionId): AcpSubmitReceipt? = null
+    override suspend fun keepSessionAlive(sessionId: AcpSessionId) = Unit
+
+    val defaultClientId = clients.first().id
     val spawnedId = AcpSessionId(existingId.value + 1)
     val streamStarted = CompletableDeferred<Unit>()
     val streamCancelled = CompletableDeferred<Unit>()
@@ -417,7 +440,8 @@ private class NavigationAcpBusiness(
         private set
     var stopCalls = 0
         private set
-    private val environment = AcpEnvironmentSummary(environmentName, AcpProvider.Agy, online = true)
+    private val environment = AcpEnvironmentSummary(environmentName, online = true)
+    private var spawnedClient: AcpClientConfig? = null
     private var title = "ACP"
     private var archived = false
     private var deleted = false
@@ -427,7 +451,6 @@ private class NavigationAcpBusiness(
     var beforeWrite: suspend () -> Unit = {}
 
     override suspend fun listEnvironments() = listOf(environment)
-    override suspend fun listConfigs() = emptyList<AcpSourceConfig>()
     override suspend fun listClientConfigs() = clients
     override suspend fun listSessions(environmentName: String?, includeArchived: Boolean) = buildList {
         catalogReads.value++
@@ -435,22 +458,26 @@ private class NavigationAcpBusiness(
         if (spawnCalls != 0) add(getSession(spawnedId))
     }
 
-    override suspend fun getSession(sessionId: AcpSessionId) = AcpSessionSummary(
-        sessionId, environment.provider, environment.environmentName, "/workspace", title, archived,
-        online = true, state = runtime.value,
-        createdAt = Instant.fromEpochMilliseconds(0), updatedAt = Instant.fromEpochMilliseconds(0),
-    )
+    override suspend fun getSession(sessionId: AcpSessionId): AcpSessionSummary {
+        val client = if (sessionId == spawnedId) checkNotNull(spawnedClient) else clients.first()
+        return AcpSessionSummary(
+            sessionId, client.id, client.name, client.environmentName, "/workspace", title, archived,
+            online = client.online, state = runtime.value,
+            createdAt = Instant.fromEpochMilliseconds(0), updatedAt = Instant.fromEpochMilliseconds(0),
+        )
+    }
 
     override suspend fun spawnSession(
-        environmentName: String?, provider: AcpProvider, cwd: String,
+        clientConfigId: String, cwd: String,
         configOverrides: Map<String, String>, initialParts: List<AcpPromptPart>?,
     ): AcpSessionSummary {
+        spawnedClient = clients.single { it.id == clientConfigId }
         spawnCalls++
         return getSession(spawnedId)
     }
 
     override suspend fun readEvents(sessionId: AcpSessionId, afterSeq: Int?, beforeSeq: Int?, limit: Int, view: AcpReadView) =
-        AcpEventPage(sessionId, emptyList(), -1, hasMore = false)
+        AcpReadPage(sessionId, emptyList(), -1, hasMore = false)
 
     override suspend fun countCommitsIn(sessionId: AcpSessionId, fromInclusive: Int, toInclusive: Int, types: Set<AcpCommitType>) = 0
 
@@ -459,16 +486,17 @@ private class NavigationAcpBusiness(
         direction: AcpCommitDirection, limit: Int,
     ) = AcpCommitPage(emptyList())
 
-    override fun streamSession(sessionId: AcpSessionId, afterSeq: Int?): Flow<AcpSessionStreamEvent> = flow {
+    override fun streamSession(sessionId: AcpSessionId): Flow<AcpSessionStreamEvent> = flow {
         streamStarted.complete(Unit)
         try {
+            emit(AcpSessionStreamEvent.Snapshot(getSession(sessionId)))
             runtime.collect { emit(AcpSessionStreamEvent.StateChanged(it, online = true, latestSeq = -1, pendingInputCount = 0)) }
         } finally { streamCancelled.complete(Unit) }
     }
 
     override suspend fun stopSession(sessionId: AcpSessionId) { stopCalls++ }
-    override suspend fun upsertConfig(provider: AcpProvider, defaults: Map<String, String>) = error("Unexpected ACP write")
-    override suspend fun submitPrompt(sessionId: AcpSessionId, parts: List<AcpPromptPart>) = error("Unexpected ACP write")
+    override suspend fun submitPrompt(sessionId: AcpSessionId, parts: List<AcpPromptPart>, commandId: String): AcpSubmitReceipt =
+        error("Unexpected ACP prompt")
     override suspend fun setSessionConfig(sessionId: AcpSessionId, configId: String, value: String) = error("Unexpected ACP write")
     override suspend fun renameSession(sessionId: AcpSessionId, title: String): AcpSessionSummary {
         beforeWrite()

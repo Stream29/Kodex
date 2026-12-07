@@ -8,7 +8,6 @@ import io.github.stream29.kodex.acp.contract.AcpCommitRecord
 import io.github.stream29.kodex.acp.contract.AcpCommitType
 import io.github.stream29.kodex.acp.contract.AcpCommitType.Companion.IndexTypes
 import io.github.stream29.kodex.acp.contract.AcpCommitType.Companion.WorkTypes
-import io.github.stream29.kodex.acp.contract.AcpEventType
 import io.github.stream29.kodex.acp.contract.AcpSessionStreamEvent
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.test.runCurrent
@@ -35,9 +34,10 @@ private fun FakeAcpBusiness.seedMessages(end: Int) = seedHistory((0..end).map {
     acpCommit(it, if (it % 2 == 0) AcpCommitType.UserMessage else AcpCommitType.AssistantMessage)
 })
 
-internal suspend fun FakeAcpBusiness.signal(index: Int, legacyType: AcpEventType = AcpEventType.AgentMessage) {
-    // Deliberately wrong payload: persisted history must read the typed record.
-    events.emit(AcpSessionStreamEvent.RecordAppended(acpRecord(index, legacyType, """{"text":"legacy wire"}""")))
+internal suspend fun FakeAcpBusiness.signal(index: Int) {
+    val current = sessions.getValue(testSessionId)
+    sessions[testSessionId] = current.copy(latestSeq = index)
+    events.emit(AcpSessionStreamEvent.StateChanged(current.state, current.online, index, current.pendingInputCount))
 }
 
 val acpHistoryViewModelTest by testSuite {

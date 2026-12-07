@@ -74,12 +74,10 @@ internal fun ComposeNewAcpSession(
                 (state.actionError ?: state.loadError)?.let { UiText(it, UiTextRole.Error) }
                 state.probeError?.let { UiText(it, UiTextRole.Error) }
                 if (state.loading) UiText("Loading ACP clients…", UiTextRole.Supporting)
-                val noLegacyEnvironments = state.clients.isEmpty() && state.environments.isEmpty()
-                val targetOnline = if (state.clients.isEmpty()) state.environment in state.environments
-                    else state.selectedClient?.online == true
+                val targetOnline = state.selectedClient?.online == true
                 if (!state.loading && (!targetOnline || state.loadError != null || state.probeError != null)) {
-                    if (state.loadError == null && noLegacyEnvironments) {
-                        UiText("No online daemons currently expose agy on PATH.", UiTextRole.Supporting)
+                    if (state.loadError == null && state.clients.isEmpty()) {
+                        UiText("Add an ACP client in Settings before starting a session.", UiTextRole.Supporting)
                     }
                     UiAction("Refresh", model::refresh)
                 }
@@ -153,15 +151,13 @@ private fun NewAcpSessionFooter(
                                 )
                             }
                         }
-                        if (state.clients.isNotEmpty() || state.environments.isNotEmpty()) {
-                            val name = selected?.name ?: state.environment?.environmentName
+                        if (state.clients.isNotEmpty()) {
+                            val name = selected?.name
                             status.Workspace(
                                 name,
                                 if (name == null) "" else state.cwd.ifBlank { "~" },
                                 when {
                                     selected != null -> if (selected.online) EnvironmentStatus.Online else EnvironmentStatus.Offline
-                                    state.environment != null -> if (state.environment in state.environments)
-                                        EnvironmentStatus.Online else EnvironmentStatus.Offline
                                     else -> null
                                 },
                             ) {

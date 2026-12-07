@@ -2,18 +2,12 @@ package io.github.stream29.kodex.app.acp
 
 import io.github.stream29.kodex.acp.contract.AcpClientConfig
 import io.github.stream29.kodex.acp.contract.AcpConfigOption
-import io.github.stream29.kodex.acp.contract.AcpEnvironmentSummary
-import io.github.stream29.kodex.acp.contract.AcpProvider
 import io.github.stream29.kodex.acp.contract.AcpSessionId
-import io.github.stream29.kodex.acp.contract.AcpSourceConfig
 import io.github.stream29.kodex.rpc.contract.http.AcpBusiness
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.StateFlow
 
 public data class NewAcpSessionState(
-    public val environments: List<AcpEnvironmentSummary> = emptyList(),
-    public val sourceConfigs: Map<AcpProvider, AcpSourceConfig> = emptyMap(),
-    public val environment: AcpEnvironmentSummary? = null,
     public val cwd: String = "",
     public val initialPrompt: String = "",
     public val configOverrides: Map<String, String> = emptyMap(),
@@ -30,25 +24,21 @@ public data class NewAcpSessionState(
 ) {
     public val canStart: Boolean
         get() = !loading && !submitting && loadError == null && cwd.isNotBlank() &&
-            (selectedClient?.let { it.online && it in clients } ?: (clients.isEmpty() && environment in environments))
+            selectedClient?.let { it.online && it in clients } == true
 
     public val canSend: Boolean
         get() = canStart && initialPrompt.isNotBlank()
 }
 
 /**
- * Reusable creation draft. If no client profiles are configured, [selectEnvironment] selects
- * a listed online environment and sets its path. Pass null to [setConfigOverride] to inherit
- * the selected client's default again.
+ * Reusable creation draft. Starting requires a registered online client profile.
+ * Pass null to [setConfigOverride] to inherit the selected client's default again.
  */
 public interface NewAcpSessionViewModel : AutoCloseable {
     public val state: StateFlow<NewAcpSessionState>
     public fun refresh()
-    /** Refreshes availability and prefills the requested workspace if it is online. */
-    public fun openInDirectory(environmentName: String, cwd: String)
     /** Refreshes availability and selects the requested ACP client profile (and optional directory). */
-    public fun openForClient(clientConfigId: String, cwd: String? = null): Unit = Unit
-    public fun selectEnvironment(environment: AcpEnvironmentSummary, cwd: String = "")
+    public fun openForClient(clientConfigId: String, cwd: String? = null)
     public fun selectClient(client: AcpClientConfig)
     public fun setWorkingDirectory(cwd: String)
     public fun setInitialPrompt(text: String)
@@ -66,7 +56,6 @@ public interface NewAcpSessionViewModel : AutoCloseable {
 public expect fun createNewAcpSessionViewModel(
     scope: CoroutineScope,
     business: AcpBusiness,
-    resolveDefaultDirectory: suspend (AcpEnvironmentSummary) -> String?,
+    resolveDefaultDirectory: suspend (AcpClientConfig) -> String?,
     onCreated: (AcpSessionId) -> Unit,
-    resolveClientDefaultDirectory: (suspend (AcpClientConfig) -> String?)? = null,
 ): NewAcpSessionViewModel

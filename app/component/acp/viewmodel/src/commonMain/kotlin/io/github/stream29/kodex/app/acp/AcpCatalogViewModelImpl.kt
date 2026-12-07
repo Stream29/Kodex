@@ -24,16 +24,16 @@ public actual fun createAcpCatalogViewModel(
     scope: CoroutineScope,
     business: AcpBusiness,
     onOpenSession: (AcpSessionId) -> Unit,
-    onNewSession: (environmentName: String?, cwd: String?) -> Unit,
-    onNewSessionForClient: ((clientConfigId: String, cwd: String?) -> Unit)?,
+    onNewSession: () -> Unit,
+    onNewSessionForClient: (clientConfigId: String, cwd: String?) -> Unit,
 ): AcpCatalogViewModel = AcpCatalogViewModelImpl(scope, business, onOpenSession, onNewSession, onNewSessionForClient)
 
 private class AcpCatalogViewModelImpl(
     scope: CoroutineScope,
     private val business: AcpBusiness,
     private val onOpenSession: (AcpSessionId) -> Unit,
-    private val onNewSession: (String?, String?) -> Unit,
-    private val onNewSessionForClient: ((String, String?) -> Unit)?,
+    private val onNewSession: () -> Unit,
+    private val onNewSessionForClient: (String, String?) -> Unit,
 ) : AcpViewModelOwner(scope), AcpCatalogViewModel {
     private val model = MutableStateFlow(AcpCatalogState())
     private val mutations = Mutex()
@@ -65,8 +65,6 @@ private class AcpCatalogViewModelImpl(
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled
-            } catch (_: UnsupportedOperationException) {
-                return
             } catch (_: Exception) {
                 // Keep the last catalog visible while reconnecting.
             }
@@ -84,13 +82,7 @@ private class AcpCatalogViewModelImpl(
             reportAcpFailure({ error -> model.update { it.copy(loading = false, loadError = error) } }) {
                 val (sessions, clients) = coroutineScope {
                     val sessionsDeferred = async { business.listSessions(includeArchived = true) }
-                    val clientsDeferred = async {
-                        try {
-                            business.listClientConfigs()
-                        } catch (_: UnsupportedOperationException) {
-                            emptyList()
-                        }
-                    }
+                    val clientsDeferred = async { business.listClientConfigs() }
                     sessionsDeferred.await() to clientsDeferred.await()
                 }
                 ensureActive()
@@ -119,31 +111,14 @@ private class AcpCatalogViewModelImpl(
     }
 
     override fun requestNewSession() {
-        if (active) onNewSession(null, null)
-    }
-
-    override fun requestNewSessionInDirectory(environmentName: String, cwd: String) {
-        if (!active) return
-        val matched = model.value.groups.firstOrNull { group ->
-            group.environmentName == environmentName && group.directories.any { it.cwd == cwd }
-        } ?: return
-        val clientId = matched.clientConfigId
-        if (clientId != null && onNewSessionForClient != null) {
-            onNewSessionForClient(clientId, cwd)
-        } else {
-            onNewSession(environmentName, cwd)
-        }
+        if (active) onNewSession()
     }
 
     override fun requestNewSessionForClient(clientConfigId: String, cwd: String?) {
         if (!active) return
         val group = model.value.groups.firstOrNull { it.clientConfigId == clientConfigId } ?: return
         if (cwd != null && group.directories.none { it.cwd == cwd }) return
-        if (onNewSessionForClient != null) {
-            onNewSessionForClient(clientConfigId, cwd)
-        } else {
-            onNewSession(group.environmentName, cwd)
-        }
+        onNewSessionForClient(clientConfigId, cwd)
     }
 
     override fun stopSession(sessionId: AcpSessionId) = mutate(sessionId) { session ->
@@ -192,58 +167,26 @@ private class AcpCatalogViewModelImpl(
     }
 }
 
-private data class AcpGroupKey(
-    val groupId: String,
-    val displayName: String,
-    val environmentName: String,
-    val clientConfigId: String?,
-    val legacy: Boolean,
-    val clientOnline: Boolean?,
-)
-
-private fun AcpClientConfig.catalogKey(fallbackEnvironment: String = environmentName): AcpGroupKey {
-    val envName = environmentName.ifBlank { fallbackEnvironment }
-    return AcpGroupKey("client:$id", name.ifBlank { envName }, envName, id, legacy = false, clientOnline = online)
-}
-
 private fun buildAcpGroups(
     sessions: List<AcpSessionSummary>,
     clients: List<AcpClientConfig>,
 ): List<AcpEnvironmentGroup> {
     val clientsById = clients.associateBy { it.id }
-    val hasConfiguredClients = clients.isNotEmpty()
-    val grouped = LinkedHashMap<String, Pair<AcpGroupKey, MutableList<AcpSessionSummary>>>()
-    for (session in sessions) {
-        val client = session.clientConfigId?.let { clientsById[it] }
-        val key = if (client != null) {
-            client.catalogKey(session.environmentName)
-        } else {
-            val display = if (hasConfiguredClients) {
-                "${session.environmentName} · ${session.provider.wireName}"
-            } else {
-                session.environmentName
-            }
-            AcpGroupKey(
-                groupId = "legacy:${session.environmentName}:${session.provider.wireName}",
-                displayName = display,
-                environmentName = session.environmentName,
-                clientConfigId = null,
-                legacy = hasConfiguredClients,
-                clientOnline = null,
-            )
-        }
-        grouped.getOrPut(key.groupId) { key to mutableListOf() }.second += session
-    }
-    for (client in clients) {
-        val key = client.catalogKey()
-        grouped.getOrPut(key.groupId) { key to mutableListOf() }
-    }
-    return grouped.values.map { (key, entries) ->
+    val sessionsByClient = sessions.groupBy { it.clientConfigId }
+    return (sessionsByClient.keys + clientsById.keys).map { clientId ->
+        val client = clientsById[clientId]
+        val entries = sessionsByClient[clientId].orEmpty()
+        // The lists are fetched independently. A session still identifies its client if the
+        // config list was read before that client appeared.
+        val session = entries.firstOrNull()
+        val environmentName = client?.environmentName?.takeIf { it.isNotBlank() }
+            ?: session?.environmentName.orEmpty()
         val byCwd = entries.groupBy { it.cwd }
         val disambiguations = acpDirectoryDisambiguations(byCwd.keys.toList())
         AcpEnvironmentGroup(
-            environmentName = key.environmentName,
-            online = key.clientOnline ?: entries.any { it.online },
+            clientConfigId = clientId,
+            environmentName = environmentName,
+            online = client?.online ?: entries.any { it.online },
             directories = byCwd.map { (cwd, inDirectory) ->
                 AcpDirectoryGroup(
                     cwd = cwd,
@@ -252,10 +195,7 @@ private fun buildAcpGroups(
                     disambiguation = disambiguations[cwd],
                 )
             },
-            groupId = key.groupId,
-            displayName = key.displayName,
-            clientConfigId = key.clientConfigId,
-            legacy = key.legacy,
+            displayName = (client?.name ?: session?.clientName).orEmpty().ifBlank { environmentName },
         )
     }
 }

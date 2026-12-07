@@ -12,9 +12,9 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 
-/** Opt-in WebSocket handshake header; strict v4 peers cannot accept extra hello fields. */
+/** Advertises that a daemon can decode an explicit ACP bridge command and arguments. */
 public const val EnvironmentAcpClientProfilesHeader: String = "Kodex-Acp-Client-Profiles"
-/** Advertises that a v4 daemon can decode the optional ACP bridge environment field. */
+/** Advertises that a daemon can decode the optional ACP bridge environment field. */
 public const val EnvironmentAcpBridgeEnvironmentHeader: String = "Kodex-Acp-Bridge-Environment"
 
 /**
@@ -211,20 +211,23 @@ public sealed interface EnvironmentControlFrame {
         public val servers: Map<String, RemoteStdioMcpState>,
     ) : EnvironmentControlFrame
 
-    /** Backend request asking the Environment Agent to open/ensure a transparent ACP stdio bridge. */
+    /** Opens a transparent ACP stdio bridge using the specified executable and literal arguments. */
     @Serializable
     @SerialName("acp_bridge_open")
     @OptIn(ExperimentalSerializationApi::class)
     public data class AcpBridgeOpen(
         public val generation: ConnectionGeneration,
         public val bridgeId: String,
-        @EncodeDefault(EncodeDefault.Mode.NEVER)
-        public val command: String? = null,
+        public val command: String,
         @EncodeDefault(EncodeDefault.Mode.NEVER)
         public val args: List<String> = emptyList(),
         @EncodeDefault(EncodeDefault.Mode.NEVER)
         public val environment: Map<String, String> = emptyMap(),
     ) : EnvironmentControlFrame {
+        init {
+            require(command.isNotBlank()) { "ACP bridge command must not be blank." }
+        }
+
         override fun toString(): String =
             "AcpBridgeOpen(generation=$generation, bridgeId=$bridgeId, environmentKeys=${environment.keys})"
     }

@@ -16,27 +16,11 @@ public interface AcpTransport : AutoCloseable {
     public suspend fun sendLine(jsonRpcLine: String)
 }
 
-/** Layer 1a: PostgreSQL store for per-source ACP default configurations (`acp_configs`). */
-public interface AcpConfigStore {
-    public suspend fun listConfigs(): List<AcpSourceConfig>
-    public suspend fun getConfig(provider: AcpProvider): AcpSourceConfig?
-    public suspend fun upsertConfig(provider: AcpProvider, defaults: Map<String, String>): AcpSourceConfig
-}
-
-/** Result of submitting a prompt to an ACP session (always non-blocking accept-and-return). */
-@Serializable
-public data class AcpSubmitResult(
-    public val sessionId: AcpSessionId,
-    public val messageId: String,
-    public val queued: Boolean,
-    public val state: AcpSessionStateValue,
-)
-
 /** Result of reading a bounded linear page from ACP session commits. */
 @Serializable
-public data class AcpEventPage(
+public data class AcpReadPage(
     public val sessionId: AcpSessionId,
-    public val records: List<AcpRecord>,
+    public val records: List<AcpCommitRecord>,
     public val latestSeq: Int,
     public val hasMore: Boolean,
 )
@@ -51,18 +35,17 @@ public interface AcpSessionState {
 /** Layer 3: multi-instance-ready command router for environment-bound ACP write/control operations. */
 public interface AcpEnvironmentCommandRouter {
     public suspend fun spawnSession(
-        environmentId: String? = null,
-        provider: AcpProvider,
+        clientConfigId: String,
         cwd: String,
         configOverrides: Map<String, String> = emptyMap(),
         initialParts: List<AcpPromptPart>? = null,
-        clientConfigId: String? = null,
     ): AcpSessionSummary
 
     public suspend fun submitPrompt(
         sessionId: AcpSessionId,
         parts: List<AcpPromptPart>,
-    ): AcpSubmitResult
+        commandId: String,
+    ): AcpSubmitReceipt
 
     public suspend fun stopSession(sessionId: AcpSessionId): AcpSessionStateValue
 

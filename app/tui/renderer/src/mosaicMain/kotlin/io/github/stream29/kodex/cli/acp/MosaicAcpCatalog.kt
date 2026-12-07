@@ -108,9 +108,7 @@ public actual fun MosaicAcpCatalog(viewModel: AcpCatalogViewModel, selected: Acp
                                         archiveMenu = ClientArchiveMenu(groupKey, anchor)
                                     }
                                 },
-                                onNew = group.clientConfigId?.let { clientId ->
-                                    { model.requestNewSessionForClient(clientId, null) }
-                                },
+                                onNew = { model.requestNewSessionForClient(group.clientConfigId) },
                             )
                         }
                         if (!groupExpanded) return@forEachIndexed
@@ -128,9 +126,7 @@ public actual fun MosaicAcpCatalog(viewModel: AcpCatalogViewModel, selected: Acp
                                     runningFrame = if (!dirExpanded && dirKey in runningKeys) runningFrame.value else "",
                                     onToggle = { directoryExpansion[dirPair] = !dirExpanded },
                                     onNew = {
-                                        val clientId = group.clientConfigId
-                                        if (clientId != null) model.requestNewSessionForClient(clientId, directory.cwd)
-                                        else model.requestNewSessionInDirectory(group.environmentName, directory.cwd)
+                                        model.requestNewSessionForClient(group.clientConfigId, directory.cwd)
                                     },
                                 )
                             }
@@ -255,16 +251,14 @@ private fun AcpClientHeaderRow(
     runningFrame: String,
     onToggle: () -> Unit,
     onOptions: (TuiPopupAnchor) -> Unit,
-    onNew: (() -> Unit)?,
+    onNew: () -> Unit,
 ) {
     val colors = TuiTheme.colorScheme
     val menuAnchor = rememberTuiPopupAnchor()
-    val dot = if (group.legacy && group.online) "○ " else "● "
-    val title = (if (expanded) "▾ " else "▸ ") + dot + runningFrame + group.displayName.singleLine()
+    val title = (if (expanded) "▾ " else "▸ ") + "● " + runningFrame + group.displayName.singleLine()
     val suffix = when {
         !group.online -> " (offline)"
-        group.legacy -> " (legacy)"
-        group.clientConfigId != null && group.environmentName.isNotBlank() && group.environmentName != group.displayName ->
+        group.environmentName.isNotBlank() && group.environmentName != group.displayName ->
             " @${group.environmentName.singleLine()}"
         else -> ""
     }
@@ -276,7 +270,6 @@ private fun AcpClientHeaderRow(
                         title,
                         color = when {
                             !group.online -> colors.error
-                            group.legacy -> colors.onSurfaceVariant
                             else -> colors.primary
                         },
                         textStyle = tuiInteractionTextStyle(hovered = hovered, pressed = pressed),
@@ -308,7 +301,7 @@ private fun AcpClientHeaderRow(
                 }
             }
         }
-        if (onNew != null && columns >= 7) TuiButton("+", color = colors.onSurface, onClick = onNew)
+        if (columns >= 7) TuiButton("+", color = colors.onSurface, onClick = onNew)
         if (columns >= 4) {
             TuiButton("…", Modifier.tuiPopupAnchor(menuAnchor), color = colors.onSurface) { onOptions(menuAnchor) }
         }

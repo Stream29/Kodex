@@ -2,6 +2,7 @@ package io.github.stream29.kodex.app.acp
 
 import io.github.stream29.kodex.acp.contract.AcpClientConfig
 import io.github.stream29.kodex.acp.contract.AcpAskUserAnswer
+import io.github.stream29.kodex.acp.contract.AcpAskUserArgs
 import io.github.stream29.kodex.acp.contract.AcpAskUserEntry
 import io.github.stream29.kodex.acp.contract.AcpCommitDirection
 import io.github.stream29.kodex.acp.contract.AcpCommitPage
@@ -10,23 +11,19 @@ import io.github.stream29.kodex.acp.contract.AcpCommitType
 import io.github.stream29.kodex.acp.contract.AcpConfigChoice
 import io.github.stream29.kodex.acp.contract.AcpConfigOption
 import io.github.stream29.kodex.acp.contract.AcpEnvironmentSummary
-import io.github.stream29.kodex.acp.contract.AcpEventPage
-import io.github.stream29.kodex.acp.contract.AcpEventType
 import io.github.stream29.kodex.acp.contract.AcpPromptPart
-import io.github.stream29.kodex.acp.contract.AcpProvider
+import io.github.stream29.kodex.acp.contract.AcpReadPage
 import io.github.stream29.kodex.acp.contract.AcpReadView
-import io.github.stream29.kodex.acp.contract.AcpRecord
 import io.github.stream29.kodex.acp.contract.AcpRunningPhase
 import io.github.stream29.kodex.acp.contract.AcpSessionId
 import io.github.stream29.kodex.acp.contract.AcpSessionStateValue
 import io.github.stream29.kodex.acp.contract.AcpSessionStreamEvent
 import io.github.stream29.kodex.acp.contract.AcpSessionSummary
-import io.github.stream29.kodex.acp.contract.AcpSourceConfig
 import io.github.stream29.kodex.acp.contract.AcpSubmitDisposition
 import io.github.stream29.kodex.acp.contract.AcpSubmitReceipt
-import io.github.stream29.kodex.acp.contract.AcpSubmitResult
 import io.github.stream29.kodex.acp.contract.AcpSubmitStatus
 import io.github.stream29.kodex.acp.contract.QueuedAcpPrompt
+import io.github.stream29.kodex.acp.contract.isAcpSubmitCommandId
 import io.github.stream29.kodex.rpc.contract.http.AcpBusiness
 import io.github.stream29.kodex.rpc.models.AgentSqlQueryResult
 import io.github.stream29.kodex.rpc.models.AgentSqlSchemaResult
@@ -35,16 +32,19 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.flow.emitAll
+import kotlinx.coroutines.flow.flow
 import kotlin.time.Instant
 
 internal val testTime = Instant.fromEpochMilliseconds(0)
 internal val testSessionId = AcpSessionId(1)
-internal val testProvider = AcpProvider.Agy
-internal val testEnvironment = AcpEnvironmentSummary("desktop", testProvider, online = true)
+internal val testEnvironment = AcpEnvironmentSummary("desktop", online = true)
+internal val testClient = testClientConfig("cfg-desktop", "Desktop ACP")
 internal val testRunning = AcpSessionStateValue.Running("turn", AcpRunningPhase.Started)
 
 internal fun acpSession(id: Int = 1): AcpSessionSummary = AcpSessionSummary(
-    sessionId = AcpSessionId(id), provider = testProvider, environmentName = testEnvironment.environmentName,
+    sessionId = AcpSessionId(id), clientConfigId = testClient.id, clientName = testClient.name,
+    environmentName = testEnvironment.environmentName,
     cwd = "/workspace", title = "Session $id", online = true, state = AcpSessionStateValue.Idle,
     configOptions = listOf("model", "mode", "thought_level").map { key ->
         AcpConfigOption(key, key, currentValue = "default",
@@ -52,9 +52,6 @@ internal fun acpSession(id: Int = 1): AcpSessionSummary = AcpSessionSummary(
     },
     createdAt = testTime, updatedAt = testTime,
 )
-
-internal fun acpRecord(seq: Int, type: AcpEventType, payload: String): AcpRecord =
-    AcpRecord(seq, type, testTime, payload)
 
 internal fun acpCommit(
     index: Int,
@@ -80,6 +77,11 @@ internal fun testClientConfig(
 )
 
 internal class FakeAcpBusiness : AcpBusiness {
+    override suspend fun createAcpAskUser(sessionId: AcpSessionId, args: AcpAskUserArgs, waitForAnswer: Boolean): Nothing =
+        error("Unexpected ACP ask creation")
+
+    override suspend fun awaitAcpAskUserAnswer(sessionId: AcpSessionId, askId: Int): Nothing =
+        error("Unexpected ACP ask wait")
     val catalogNonce = MutableStateFlow(1L)
     var catalogStream: () -> Flow<Long> = { catalogNonce }
     var catalogGate: CompletableDeferred<Unit>? = null
@@ -89,8 +91,8 @@ internal class FakeAcpBusiness : AcpBusiness {
 
     val sessions = linkedMapOf(testSessionId to acpSession())
     val environments = mutableListOf(testEnvironment)
-    val configs = mutableMapOf(testProvider to AcpSourceConfig(testProvider, mapOf("model" to "default"), testTime))
     val clients = linkedMapOf<String, AcpClientConfig>()
+    var environmentLists = 0
     var clientLists = 0
     val clientSaves = mutableListOf<String?>()
     val deletedClients = mutableListOf<String>()
@@ -101,7 +103,12 @@ internal class FakeAcpBusiness : AcpBusiness {
     val counts = mutableListOf<Triple<Int, Int, Set<AcpCommitType>>>()
     var onQuery: suspend (Query) -> Unit = {}
     val events = MutableSharedFlow<AcpSessionStreamEvent>(extraBufferCapacity = 16)
-    var stream: (Int?) -> Flow<AcpSessionStreamEvent> = { events }
+    var stream: (AcpSessionId) -> Flow<AcpSessionStreamEvent> = { id ->
+        flow {
+            emit(AcpSessionStreamEvent.Snapshot(sessions.getValue(id)))
+            emitAll(events)
+        }
+    }
     var spawnGate: CompletableDeferred<Unit>? = null
     var saveGate: CompletableDeferred<Unit>? = null
     var saveFailure: Exception? = null
@@ -116,7 +123,7 @@ internal class FakeAcpBusiness : AcpBusiness {
     val spawns = mutableListOf<Spawn>()
     val reads = mutableListOf<Read>()
     val sessionReads = mutableListOf<AcpSessionId>()
-    val subscriptions = mutableListOf<Pair<AcpSessionId, Int?>>()
+    val subscriptions = mutableListOf<AcpSessionId>()
     val keepAlives = mutableListOf<AcpSessionId>()
     val submitted = mutableListOf<Submission>()
     var handoff: AcpSubmitReceipt? = null
@@ -126,11 +133,9 @@ internal class FakeAcpBusiness : AcpBusiness {
     val archives = mutableListOf<Pair<AcpSessionId, Boolean>>()
     val deleted = mutableListOf<AcpSessionId>()
 
-    override suspend fun listEnvironments(): List<AcpEnvironmentSummary> = environments.toList()
-    override suspend fun listConfigs(): List<AcpSourceConfig> = configs.values.toList()
-
-    override suspend fun upsertConfig(provider: AcpProvider, defaults: Map<String, String>): AcpSourceConfig {
-        return AcpSourceConfig(provider, defaults, testTime).also { configs[provider] = it }
+    override suspend fun listEnvironments(): List<AcpEnvironmentSummary> {
+        environmentLists++
+        return environments.toList()
     }
 
     override suspend fun listClientConfigs(): List<AcpClientConfig> {
@@ -145,13 +150,12 @@ internal class FakeAcpBusiness : AcpBusiness {
         saveGate?.await()
         saveFailure?.let { throw it }
         val saved = id?.let(clients::getValue)
+        check(saved == null || saved.environmentId == environmentId && saved.command == command && saved.args == args)
         return AcpClientConfig(
             id = id ?: "client-${clients.size + 1}", name = name, environmentId = environmentId,
             environmentName = saved?.environmentName ?: testEnvironment.environmentName,
             command = command, args = args, defaults = defaults, online = saved?.online ?: true, updatedAt = testTime,
-            cachedConfigOptions = saved?.takeIf {
-                it.environmentId == environmentId && it.command == command && it.args == args
-            }?.cachedConfigOptions.orEmpty(),
+            cachedConfigOptions = saved?.cachedConfigOptions.orEmpty(),
         ).also { clients[it.id] = it }
     }
 
@@ -174,26 +178,18 @@ internal class FakeAcpBusiness : AcpBusiness {
     }
 
     override suspend fun spawnSession(
-        environmentName: String?,
-        provider: AcpProvider,
+        clientConfigId: String,
         cwd: String,
         configOverrides: Map<String, String>,
         initialParts: List<AcpPromptPart>?,
-    ): AcpSessionSummary = spawnSession(environmentName, provider, cwd, configOverrides, initialParts, clientConfigId = null)
-
-    override suspend fun spawnSession(
-        environmentName: String?,
-        provider: AcpProvider,
-        cwd: String,
-        configOverrides: Map<String, String>,
-        initialParts: List<AcpPromptPart>?,
-        clientConfigId: String?,
     ): AcpSessionSummary {
-        spawns += Spawn(environmentName, provider, cwd, configOverrides, initialParts, clientConfigId)
+        spawns += Spawn(clientConfigId, cwd, configOverrides, initialParts)
+        val client = clients.getValue(clientConfigId)
+        check(client.online)
         spawnFailure?.let { throw it }
         spawnGate?.await()
-        val name = clientConfigId?.let { clients.getValue(it).environmentName } ?: checkNotNull(environmentName)
-        return acpSession(sessions.size + 1).copy(environmentName = name, cwd = cwd, clientConfigId = clientConfigId)
+        return acpSession(sessions.size + 1)
+            .copy(clientConfigId = client.id, clientName = client.name, environmentName = client.environmentName, cwd = cwd)
             .also { sessions[it.sessionId] = it }
     }
 
@@ -204,7 +200,7 @@ internal class FakeAcpBusiness : AcpBusiness {
 
     override suspend fun readEvents(
         sessionId: AcpSessionId, afterSeq: Int?, beforeSeq: Int?, limit: Int, view: AcpReadView,
-    ): AcpEventPage {
+    ): AcpReadPage {
         reads += Read(sessionId, afterSeq, beforeSeq, limit, view)
         error("ACP frontend history must query typed commits, not CLI events")
     }
@@ -244,41 +240,41 @@ internal class FakeAcpBusiness : AcpBusiness {
         return ask.copy(answer = answers)
     }
 
-    override fun streamSession(sessionId: AcpSessionId, afterSeq: Int?): Flow<AcpSessionStreamEvent> {
-        subscriptions += sessionId to afterSeq
-        return stream(afterSeq)
-    }
-
-    override suspend fun submitPrompt(sessionId: AcpSessionId, parts: List<AcpPromptPart>): AcpSubmitResult {
-        val current = sessions.getValue(sessionId)
-        val queued = current.state is AcpSessionStateValue.Running || current.state == AcpSessionStateValue.Attaching ||
-            current.pendingAsk != null
-        submitted += Submission(sessionId, parts, queued)
-        submitFailure?.let { throw it }
-        submitGate?.await()
-        if (queued) {
-            val latest = sessions.getValue(sessionId)
-            val inputs = latest.pendingInputs + QueuedAcpPrompt("message", parts, 0)
-            val updated = latest.copy(pendingInputs = inputs, pendingInputCount = inputs.size)
-            sessions[sessionId] = updated
-            events.emit(AcpSessionStreamEvent.Snapshot(updated))
-        }
-        val result = if (queued) current.state else testRunning
-        return AcpSubmitResult(sessionId, "message", queued, result)
+    override fun streamSession(sessionId: AcpSessionId): Flow<AcpSessionStreamEvent> {
+        subscriptions += sessionId
+        return stream(sessionId)
     }
 
     override suspend fun submitPrompt(sessionId: AcpSessionId, parts: List<AcpPromptPart>, commandId: String): AcpSubmitReceipt {
+        require(isAcpSubmitCommandId(commandId))
         val current = sessions.getValue(sessionId)
-        if (current.state is AcpSessionStateValue.Running && current.pendingAsk == null) {
-            submitFailure?.let { throw it }
-            submitGate?.await()
-            submitted += Submission(sessionId, parts, false)
-            return AcpSubmitReceipt(sessionId, commandId, AcpSubmitDisposition.StopAndSubmit, AcpSubmitStatus.WaitingOld)
-                .also { handoff = it }
+        val receipt = when {
+            current.pendingAsk != null || current.state == AcpSessionStateValue.AwaitingAnswer ||
+                current.state == AcpSessionStateValue.Attaching ->
+                AcpSubmitReceipt(sessionId, commandId, AcpSubmitDisposition.Queued, AcpSubmitStatus.Queued)
+            current.state is AcpSessionStateValue.Running ->
+                AcpSubmitReceipt(sessionId, commandId, AcpSubmitDisposition.StopAndSubmit, AcpSubmitStatus.WaitingOld)
+            else ->
+                AcpSubmitReceipt(sessionId, commandId, AcpSubmitDisposition.Direct, AcpSubmitStatus.Started, "turn")
         }
-        val legacy = submitPrompt(sessionId, parts)
-        return if (legacy.queued) AcpSubmitReceipt(sessionId, commandId, AcpSubmitDisposition.Queued, AcpSubmitStatus.Queued)
-        else AcpSubmitReceipt(sessionId, commandId, AcpSubmitDisposition.Direct, AcpSubmitStatus.Started, "turn")
+        submitFailure?.let { throw it }
+        submitGate?.await()
+        submitted += Submission(parts, receipt)
+        when (receipt.disposition) {
+            AcpSubmitDisposition.Queued -> {
+                val latest = sessions.getValue(sessionId)
+                val inputs = latest.pendingInputs + QueuedAcpPrompt(commandId, parts, 0)
+                val updated = latest.copy(pendingInputs = inputs, pendingInputCount = inputs.size)
+                sessions[sessionId] = updated
+                events.emit(AcpSessionStreamEvent.StateChanged(
+                    updated.state, updated.online, updated.latestSeq, updated.pendingInputCount,
+                    pendingInputs = updated.pendingInputs, pendingAsk = updated.pendingAsk,
+                ))
+            }
+            AcpSubmitDisposition.StopAndSubmit -> handoff = receipt
+            AcpSubmitDisposition.Direct, AcpSubmitDisposition.Rejected -> Unit
+        }
+        return receipt
     }
 
     override suspend fun getLatestHandoff(sessionId: AcpSessionId) = handoff?.takeIf { it.sessionId == sessionId }
@@ -322,15 +318,14 @@ internal class FakeAcpBusiness : AcpBusiness {
     override suspend fun getAcpSqlSchema(): AgentSqlSchemaResult = error("Not a frontend operation")
 
     data class Spawn(
-        val environmentName: String?, val provider: AcpProvider, val cwd: String,
+        val clientConfigId: String, val cwd: String,
         val overrides: Map<String, String>, val prompt: List<AcpPromptPart>?,
-        val clientConfigId: String? = null,
     )
     data class Read(
         val sessionId: AcpSessionId, val afterSeq: Int?, val beforeSeq: Int?, val limit: Int, val view: AcpReadView,
     )
     data class Submission(
-        val sessionId: AcpSessionId, val parts: List<AcpPromptPart>, val queued: Boolean,
+        val parts: List<AcpPromptPart>, val receipt: AcpSubmitReceipt,
     )
     data class Query(
         val from: Int,

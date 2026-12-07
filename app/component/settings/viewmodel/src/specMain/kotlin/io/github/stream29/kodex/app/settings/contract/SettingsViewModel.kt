@@ -13,7 +13,7 @@ import kotlinx.coroutines.flow.StateFlow
  * Mcp and Hooks render their lists;
  * CurrentSession renders the captured Session's settings or its unavailable state;
  * NewSession renders defaults plus the independent automatic-title configuration;
- * Acp renders ACP source defaults, independent of built-in session settings.
+ * Acp manages registered ACP clients and their defaults, independent of built-in session settings.
  * Each page renders its child's loading/empty/unavailable/error branches, not a root copy.
  */
 public enum class SettingsPage {
@@ -61,7 +61,7 @@ public interface SettingsViewModel : AutoCloseable {
     public val newSession: NewSessionSettingsViewModel
     /** Backend access editor when available in the host; never falls back to a different backend. */
     public val access: AccessSettingsViewModel? get() = null
-    /** Stable ACP source defaults editor, or null when ACP access is unavailable. */
+    /** Stable ACP client settings model, or null when ACP access is unavailable. */
     public val acp: AcpConfigViewModel? get() = null
 
     /**

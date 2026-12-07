@@ -2,8 +2,6 @@ package io.github.stream29.kodex.cli.app
 
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.acp.contract.AcpClientConfig
-import io.github.stream29.kodex.acp.contract.AcpEnvironmentSummary
-import io.github.stream29.kodex.acp.contract.AcpProvider
 import io.github.stream29.kodex.app.acp.AcpClientDialog
 import io.github.stream29.kodex.app.settings.contract.SettingsAccountUsageState
 import io.github.stream29.kodex.app.settings.contract.SettingsAuthenticationState
@@ -33,8 +31,6 @@ import kotlin.time.Instant
 
 val httpFrontendAcpTest by testSuite {
     test("the HTTP application binds ACP catalog, creation, and independent Settings to the client") {
-        val provider = AcpProvider.Agy
-        val environment = AcpEnvironmentSummary("desktop", provider, online = true)
         val requests = mutableListOf<String>()
         var profile = AcpClientConfig(
             id = "test-client", name = "Test client", environmentId = "desktop", environmentName = "desktop",
@@ -56,7 +52,6 @@ val httpFrontendAcpTest by testSuite {
                     requests += "catalog"
                     emptyList<Nothing>()
                 }
-                Acp.listEnvironments -> listOf(environment)
                 Acp.listClientConfigs -> listOf(profile)
                 Acp.upsertClientConfig -> {
                     val update = body as BusinessRequests.UpsertAcpClientConfig
@@ -86,7 +81,7 @@ val httpFrontendAcpTest by testSuite {
 
             root.openNewAcpSession()
             val creation = assertNotNull(root.newAcpSession).state.first { !it.loading }
-            assertEquals(listOf(environment), creation.environments)
+            assertEquals(listOf(profile), creation.clients)
             assertEquals(profile, creation.selectedClient)
 
             val popup = root.openSettingsPopup(null, SettingsPage.Acp)

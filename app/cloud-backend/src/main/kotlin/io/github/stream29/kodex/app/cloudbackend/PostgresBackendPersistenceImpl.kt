@@ -66,6 +66,11 @@ private object AcpScheduleSessions : Table("acp_sessions") {
     val id = integer("acp_session_id")
     val title = text("title")
     val cwd = text("cwd")
+    val clientConfigId = text("client_config_id")
+}
+
+private object AcpScheduleClients : Table("acp_client_configs") {
+    val id = text("config_id")
     val environmentId = text("environment_id")
 }
 
@@ -261,6 +266,7 @@ internal class PostgresBackendPersistence(
             } == true
             val catalog = if (acpTablePresent) {
                 builtInJoin.join(AcpScheduleSessions, JoinType.LEFT, SchedulesTable.acpSessionId, AcpScheduleSessions.id)
+                    .join(AcpScheduleClients, JoinType.LEFT, AcpScheduleSessions.clientConfigId, AcpScheduleClients.id)
             } else {
                 builtInJoin
             }
@@ -285,7 +291,7 @@ internal class PostgresBackendPersistence(
                             record = record,
                             sessionName = row.getOrNull(AcpScheduleSessions.title),
                             cwd = row.getOrNull(AcpScheduleSessions.cwd),
-                            environmentId = row.getOrNull(AcpScheduleSessions.environmentId).orEmpty(),
+                            environmentId = row.getOrNull(AcpScheduleClients.environmentId).orEmpty(),
                         )
                     }
                 }

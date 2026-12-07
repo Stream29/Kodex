@@ -2,24 +2,28 @@ package io.github.stream29.kodex.cli.app
 
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.acp.contract.AcpClientConfig
+import io.github.stream29.kodex.acp.contract.AcpAskUserAnswer
+import io.github.stream29.kodex.acp.contract.AcpAskUserArgs
+import io.github.stream29.kodex.acp.contract.AcpCommitDirection
+import io.github.stream29.kodex.acp.contract.AcpCommitRecord
+import io.github.stream29.kodex.acp.contract.AcpCommitType
 import io.github.stream29.kodex.acp.contract.AcpConfigOption
 import io.github.stream29.kodex.acp.contract.AcpContextUsage
 import io.github.stream29.kodex.acp.contract.AcpEnvironmentSummary
-import io.github.stream29.kodex.acp.contract.AcpEventPage
-import io.github.stream29.kodex.acp.contract.AcpEventType
 import io.github.stream29.kodex.acp.contract.AcpPromptPart
-import io.github.stream29.kodex.acp.contract.AcpProvider
+import io.github.stream29.kodex.acp.contract.AcpReadPage
 import io.github.stream29.kodex.acp.contract.AcpReadView
-import io.github.stream29.kodex.acp.contract.AcpRecord
 import io.github.stream29.kodex.acp.contract.AcpSessionId
 import io.github.stream29.kodex.acp.contract.AcpSessionStateValue
 import io.github.stream29.kodex.acp.contract.AcpSessionStreamEvent
 import io.github.stream29.kodex.acp.contract.AcpSessionSummary
-import io.github.stream29.kodex.acp.contract.AcpSourceConfig
 import io.github.stream29.kodex.acp.contract.AcpSubmitDisposition
 import io.github.stream29.kodex.acp.contract.AcpSubmitReceipt
-import io.github.stream29.kodex.acp.contract.AcpSubmitResult
 import io.github.stream29.kodex.acp.contract.AcpSubmitStatus
+import io.github.stream29.kodex.backend.http.BusinessCallException
+import io.github.stream29.kodex.backend.http.BusinessCallFailure
+import io.github.stream29.kodex.backend.http.BusinessError
+import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.env.protocol.EnvironmentCapabilities
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentId
@@ -69,15 +73,25 @@ val cliAcpTest by testSuite {
 
     test("envs, list, status, and read emit one JSON value from the ACP business") {
         val acp = RecordingAcp()
-        assertEquals(JsonPrimitive("dev"), acp.run("envs").jsonArray.single().jsonObject["environment_name"])
+        assertEquals(
+            mapOf("environment_name" to JsonPrimitive("dev"), "online" to JsonPrimitive(true)),
+            acp.run("envs").jsonArray.single().jsonObject.toMap(),
+        )
         assertEquals(JsonPrimitive(7), acp.run("list", "--env", "dev", "--include-archived").jsonArray.single().jsonObject["session_id"])
         val status = acp.run("status", "--session", "7").jsonObject
+        assertEquals(JsonPrimitive(fixtureClient.id), status["client_config_id"])
+        assertEquals(JsonPrimitive(fixtureClient.name), status["client_name"])
+        assertTrue("provider" !in status)
         assertEquals(JsonPrimitive(0), status["pending_input_count"])
         assertEquals(JsonPrimitive("idle"), status.getValue("state").jsonObject["type"])
         assertEquals(JsonPrimitive(10), status.getValue("usage").jsonObject["used"])
         assertEquals(JsonPrimitive("model"), status.getValue("config_options").jsonArray.single().jsonObject["id"])
         val page = acp.run("read", "--session", "7", "--after", "-1", "--before", "42", "--limit", "9", "--view", "messages").jsonObject
-        assertEquals(JsonPrimitive(0), page.getValue("records").jsonArray.single().jsonObject["seq"])
+        val record = page.getValue("records").jsonArray.single().jsonObject
+        assertEquals(JsonPrimitive(0), record["commit_index"])
+        assertEquals(JsonPrimitive("user_message"), record["type"])
+        assertTrue("seq" !in record)
+        assertEquals(JsonPrimitive(50), page["latest_seq"])
         assertEquals(JsonPrimitive(true), page["has_more"])
         acp.run("read", "--session", "7")
         assertEquals<List<List<Any?>>>(
@@ -95,12 +109,12 @@ val cliAcpTest by testSuite {
     test("spawn and submit forward raw prompts and return without streaming") {
         val acp = RecordingAcp()
         val spawned = acp.run(
-            "spawn", "--env", "dev", "--cwd", "/work", "--provider", "agy",
+            "spawn", "--client", fixtureClient.id, "--cwd", "/work",
             "--config", "model=test=v2", "--config", "mode=review", "--message", "First prompt",
         )
         assertEquals(JsonPrimitive(7), spawned.jsonObject["session_id"])
-        acp.run("spawn", "--cwd", "/work")
-        acp.run("spawn", "--cwd", "/work", "--stdin", stdin = "first line\nsecond line\n")
+        acp.run("spawn", "--client", fixtureClient.id, "--cwd", "/work")
+        acp.run("spawn", "--client", fixtureClient.id, "--cwd", "/work", "--stdin", stdin = "first line\nsecond line\n")
         val submitted = acp.run("submit", "--session", "7", "--command-id", "retry-1", "--stdin", stdin = "answer\n").jsonObject
         assertEquals(JsonPrimitive("retry-1"), submitted["command_id"])
         assertEquals(JsonPrimitive("queued"), submitted["status"])
@@ -110,10 +124,10 @@ val cliAcpTest by testSuite {
         assertTrue(generated is JsonPrimitive && generated.content.isNotBlank())
         assertEquals<List<List<Any?>>>(
             listOf(
-                listOf("spawn", "dev", AcpProvider.Agy, "/work", mapOf("model" to "test=v2", "mode" to "review"),
+                listOf("spawn", fixtureClient.id, "/work", mapOf("model" to "test=v2", "mode" to "review"),
                     listOf(AcpPromptPart.Text("First prompt"))),
-                listOf("spawn", null, AcpProvider.Agy, "/work", emptyMap<String, String>(), null),
-                listOf("spawn", null, AcpProvider.Agy, "/work", emptyMap<String, String>(),
+                listOf("spawn", fixtureClient.id, "/work", emptyMap<String, String>(), null),
+                listOf("spawn", fixtureClient.id, "/work", emptyMap<String, String>(),
                     listOf(AcpPromptPart.Text("first line\nsecond line\n"))),
                 listOf("submit", fixtureSessionId, listOf(AcpPromptPart.Text("answer\n"))),
                 listOf("receipt", fixtureSessionId, "retry-1"),
@@ -127,7 +141,7 @@ val cliAcpTest by testSuite {
         val acp = RecordingAcp()
         val result = acp.run("spawn", "--cwd", "/work", "--client", "custom-desktop")
         assertEquals(JsonPrimitive("custom-desktop"), result.jsonObject["client_config_id"])
-        assertEquals(listOf("spawn-profile", "custom-desktop", null, "/work"), acp.calls.single())
+        assertEquals<List<Any?>>(listOf("spawn", "custom-desktop", "/work", emptyMap<String, String>(), null), acp.calls.single())
     }
 
     test("client list emits saved profiles as a JSON array") {
@@ -224,13 +238,27 @@ val cliAcpTest by testSuite {
         )
     }
 
-    test("management commands use the ACP ID and distinguish session config from provider defaults") {
+    test("client delete explains a profile conflict without rewriting other business errors") {
+        val acp = RecordingAcp()
+        fun reported(code: BusinessErrorCode) = BusinessCallException(
+            BusinessCallFailure.Reported(BusinessError(code, "fixture-request")),
+        )
+        acp.clientDeleteFailure = reported(BusinessErrorCode.ACP_CLIENT_CONFIG_CONFLICT)
+        val conflict = assertFailsWith<IllegalStateException> { acp.run("client", "delete", "--id", fixtureClient.id) }
+        assertContains(conflict.message.orEmpty(), "including archived sessions")
+        assertEquals(acp.clientDeleteFailure, conflict.cause)
+
+        acp.clientDeleteFailure = reported(BusinessErrorCode.FORBIDDEN)
+        assertEquals(
+            acp.clientDeleteFailure,
+            assertFailsWith<BusinessCallException> { acp.run("client", "delete", "--id", fixtureClient.id) },
+        )
+    }
+
+    test("management commands use the ACP ID and config updates the session") {
         val acp = RecordingAcp()
         assertEquals(JsonPrimitive(true), acp.run("stop", "--session", "7").jsonObject["stop_requested"])
         acp.run("config", "--session", "7", "--set", "model=test=v3")
-        assertEquals(JsonPrimitive("agy"), acp.run("config", "--defaults").jsonArray.single().jsonObject["provider"])
-        val defaults = acp.run("config", "--defaults", "--provider", "agy", "--set", "model=new", "--set", "mode=review")
-        assertEquals(Json.parseToJsonElement("""{"model":"new","mode":"review"}"""), defaults.jsonObject["defaults"])
         assertEquals(JsonPrimitive("New title"), acp.run("rename", "--session", "7", "--title", "New title").jsonObject["title"])
         assertEquals(JsonPrimitive(true), acp.run("archive", "--session", "7").jsonObject["archived"])
         assertEquals(JsonPrimitive(false), acp.run("archive", "--session", "7", "--unarchive").jsonObject["archived"])
@@ -239,8 +267,6 @@ val cliAcpTest by testSuite {
             listOf(
                 listOf("stop", fixtureSessionId),
                 listOf("setSessionConfig", fixtureSessionId, "model", "test=v3"),
-                listOf("listConfigs"),
-                listOf("upsertConfig", AcpProvider.Agy, mapOf("model" to "new", "mode" to "review")),
                 listOf("rename", fixtureSessionId, "New title"),
                 listOf("archive", fixtureSessionId, true),
                 listOf("archive", fixtureSessionId, false),
@@ -268,8 +294,6 @@ val cliAcpTest by testSuite {
 
         acp.run("status", "--session", "8", env = env)
         assertEquals<List<Any?>>(listOf("status", AcpSessionId(8)), acp.calls.last())
-        acp.run("config", "--defaults", env = env)
-        assertEquals<List<Any?>>(listOf("listConfigs"), acp.calls.last())
     }
 
     test("missing or invalid ACP environment IDs do not invoke the service") {
@@ -299,16 +323,20 @@ val cliAcpTest by testSuite {
     test("invalid flags fail parsing without invoking ACP or dynamic MCP") {
         val invalidArgs = listOf(
             listOf("spawn"),
-            listOf("spawn", "--cwd", "/work", "--provider", "other"),
+            listOf("spawn", "--cwd", "/work"),
+            listOf("spawn", "--cwd", "/work", "--client", "example", "--provider", "agy"),
+            listOf("spawn", "--cwd", "/work", "--client", "example", "--env", "dev"),
             listOf("spawn", "--cwd", "/work", "--client", ""),
-            listOf("spawn", "--cwd", "/work", "--config", "=value"),
-            listOf("spawn", "--cwd", "/work", "--message", "text", "--stdin"),
+            listOf("spawn", "--client", "example"),
+            listOf("spawn", "--cwd", "/work", "--client", "example", "--config", "=value"),
+            listOf("spawn", "--cwd", "/work", "--client", "example", "--message", "text", "--stdin"),
             listOf("status", "--session", "0"),
             listOf("read", "--session", "7", "--view", "raw"),
             listOf("read", "--session", "7", "--limit", "0"),
             listOf("submit", "--session", "7"),
             listOf("config", "--provider", "agy", "--set", "model=x"),
             listOf("config", "--session", "7", "--defaults", "--set", "model=x"),
+            listOf("config", "--session", "7"),
             listOf("config", "--session", "7", "--set", "model=x", "--set", "mode=y"),
             listOf("config", "--session", "7", "--set", "model"),
             listOf("rename", "--session", "7"),
@@ -413,23 +441,34 @@ private class EnvironmentLookupClient(
 }
 
 private class RecordingAcp : AcpBusiness {
+    override fun streamCatalogNonce(): Nothing = error("Unexpected catalog watch")
+    override fun followText(textKey: String): Nothing = error("Unexpected live text")
+    override suspend fun countCommitsIn(sessionId: AcpSessionId, fromInclusive: Int, toInclusive: Int, types: Set<AcpCommitType>): Nothing =
+        error("Unexpected commit count")
+    override suspend fun queryCommits(
+        sessionId: AcpSessionId, fromInclusive: Int, toInclusive: Int, types: Set<AcpCommitType>, direction: AcpCommitDirection, limit: Int,
+    ): Nothing = error("Unexpected commit query")
+    override suspend fun createAcpAskUser(sessionId: AcpSessionId, args: AcpAskUserArgs, waitForAnswer: Boolean): Nothing =
+        error("Unexpected ask creation")
+    override suspend fun submitAcpAskUserAnswer(sessionId: AcpSessionId, askId: Int, answers: AcpAskUserAnswer): Nothing =
+        error("Unexpected answer")
+    override suspend fun awaitAcpAskUserAnswer(sessionId: AcpSessionId, askId: Int): Nothing = error("Unexpected ask wait")
+    override suspend fun getLatestHandoff(sessionId: AcpSessionId): Nothing = error("Unexpected handoff lookup")
+    override suspend fun keepSessionAlive(sessionId: AcpSessionId): Nothing = error("Unexpected keep-alive")
+
     val calls = mutableListOf<List<Any?>>()
+    var clientDeleteFailure: BusinessCallException? = null
     private val summary = AcpSessionSummary(
-        fixtureSessionId, AcpProvider.Agy, "dev", "/work", "Fixture", online = true,
+        sessionId = fixtureSessionId, environmentName = "dev", cwd = "/work", title = "Fixture", online = true,
         state = AcpSessionStateValue.Idle, configOptions = listOf(AcpConfigOption("model", "Model", currentValue = "test")),
         usage = AcpContextUsage(10, 100), createdAt = fixtureInstant, updatedAt = fixtureInstant,
+        clientConfigId = fixtureClient.id, clientName = fixtureClient.name,
     )
 
     private fun <T> record(result: T, vararg call: Any?): T = result.also { calls += call.toList() }
 
     override suspend fun listEnvironments() =
-        record(listOf(AcpEnvironmentSummary("dev", AcpProvider.Agy, true)), "envs")
-
-    override suspend fun listConfigs() =
-        record(listOf(AcpSourceConfig(AcpProvider.Agy, mapOf("model" to "test"), fixtureInstant)), "listConfigs")
-
-    override suspend fun upsertConfig(provider: AcpProvider, defaults: Map<String, String>) =
-        record(AcpSourceConfig(provider, defaults, fixtureInstant), "upsertConfig", provider, defaults)
+        record(listOf(AcpEnvironmentSummary("dev", true)), "envs")
 
     override suspend fun listClientConfigs() = record(listOf(fixtureClient), "listClientConfigs")
 
@@ -445,39 +484,29 @@ private class RecordingAcp : AcpBusiness {
         "probeClientConfigOptions", id, cwd,
     )
 
-    override suspend fun deleteClientConfig(id: String) = record(id == fixtureClient.id, "deleteClientConfig", id)
+    override suspend fun deleteClientConfig(id: String): Boolean {
+        clientDeleteFailure?.let { throw it }
+        return record(id == fixtureClient.id, "deleteClientConfig", id)
+    }
 
     override suspend fun listSessions(environmentName: String?, includeArchived: Boolean) =
         record(listOf(summary), "list", environmentName, includeArchived)
 
     override suspend fun spawnSession(
-        environmentName: String?, provider: AcpProvider, cwd: String, configOverrides: Map<String, String>,
-        initialParts: List<AcpPromptPart>?,
-    ) = record(summary, "spawn", environmentName, provider, cwd, configOverrides, initialParts)
-
-    override suspend fun spawnSession(
-        environmentName: String?, provider: AcpProvider, cwd: String, configOverrides: Map<String, String>,
-        initialParts: List<AcpPromptPart>?, clientConfigId: String?,
-    ) = if (clientConfigId == null) {
-        spawnSession(environmentName, provider, cwd, configOverrides, initialParts)
-    } else {
-        record(summary.copy(clientConfigId = clientConfigId), "spawn-profile", clientConfigId, environmentName, cwd)
-    }
+        clientConfigId: String, cwd: String, configOverrides: Map<String, String>, initialParts: List<AcpPromptPart>?,
+    ) = record(summary.copy(clientConfigId = clientConfigId), "spawn", clientConfigId, cwd, configOverrides, initialParts)
 
     override suspend fun getSession(sessionId: AcpSessionId) = record(summary, "status", sessionId)
 
     override suspend fun readEvents(
         sessionId: AcpSessionId, afterSeq: Int?, beforeSeq: Int?, limit: Int, view: AcpReadView,
     ) = record(
-        AcpEventPage(sessionId, listOf(AcpRecord(0, AcpEventType.UserMessage, fixtureInstant, "{}")), 50, true),
+        AcpReadPage(sessionId, listOf(AcpCommitRecord(0, AcpCommitType.UserMessage, fixtureInstant, "{}")), 50, true),
         "read", sessionId, afterSeq, beforeSeq, limit, view,
     )
 
-    override fun streamSession(sessionId: AcpSessionId, afterSeq: Int?): Flow<AcpSessionStreamEvent> =
+    override fun streamSession(sessionId: AcpSessionId): Flow<AcpSessionStreamEvent> =
         error("CLI operations must not stream ACP turns")
-
-    override suspend fun submitPrompt(sessionId: AcpSessionId, parts: List<AcpPromptPart>) =
-        record(AcpSubmitResult(sessionId, "msg-1", true, summary.state), "submit", sessionId, parts)
 
     override suspend fun submitPrompt(sessionId: AcpSessionId, parts: List<AcpPromptPart>, commandId: String) =
         record(AcpSubmitReceipt(sessionId, commandId, AcpSubmitDisposition.Queued, AcpSubmitStatus.Queued),

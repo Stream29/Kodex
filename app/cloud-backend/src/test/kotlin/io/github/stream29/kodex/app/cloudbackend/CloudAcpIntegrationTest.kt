@@ -5,8 +5,6 @@ import de.infix.testBalloon.framework.core.TestConfig
 import de.infix.testBalloon.framework.core.disable
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.acp.backend.AcpStreamLineDecoder
-import io.github.stream29.kodex.acp.backend.PostgresAcpSchema
-import io.github.stream29.kodex.acp.backend.PostgresAcpStore
 import io.github.stream29.kodex.acp.contract.AcpAskUserAnswer
 import io.github.stream29.kodex.acp.contract.AcpAskUserArgs
 import io.github.stream29.kodex.acp.contract.AcpAskUserQuestion
@@ -14,9 +12,9 @@ import io.github.stream29.kodex.acp.contract.AcpAskUserQuestionAnswer
 import io.github.stream29.kodex.acp.contract.AcpAskUserSource
 import io.github.stream29.kodex.acp.contract.AcpCommitDirection
 import io.github.stream29.kodex.acp.contract.AcpCommitType
-import io.github.stream29.kodex.acp.contract.AcpEventType
+import io.github.stream29.kodex.acp.contract.AcpEnvironmentSummary
 import io.github.stream29.kodex.acp.contract.AcpPromptPart
-import io.github.stream29.kodex.acp.contract.AcpProvider
+import io.github.stream29.kodex.acp.contract.AcpReadView
 import io.github.stream29.kodex.acp.contract.AcpSessionId
 import io.github.stream29.kodex.acp.contract.AcpSessionStateValue
 import io.github.stream29.kodex.acp.contract.AcpSessionStreamEvent
@@ -43,6 +41,7 @@ import io.github.stream29.kodex.backend.BackendBusinessProtocol
 import io.github.stream29.kodex.backend.http.BusinessCallException
 import io.github.stream29.kodex.backend.http.BusinessCallFailure
 import io.github.stream29.kodex.backend.http.BusinessCommandNonceHeader
+import io.github.stream29.kodex.backend.http.BusinessEffect
 import io.github.stream29.kodex.backend.http.BusinessError
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.BusinessJson
@@ -59,6 +58,7 @@ import io.github.stream29.kodex.env.protocol.EnvironmentControlProtocolVersion
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentOperation
 import io.github.stream29.kodex.env.protocol.EnvironmentOperationResult
+import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.env.protocol.OsPlatform
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.MessageRole
@@ -140,6 +140,7 @@ import kotlin.time.Duration.Companion.seconds
 
 private val acpTestEnv = EnvironmentId("fixture")
 private val acpTestModel = OpenAiModelId("acp-fixture-model")
+private const val acpTestMainCommand = "/opt/main-acp"
 
 val cloudAcpSqlPolicyTest by testSuite {
     test("ACP SQL admits the advertised table and aggregate subset only") {
@@ -147,6 +148,8 @@ val cloudAcpSqlPolicyTest by testSuite {
         assertTrue(isCloudAcpSelect("SELECT acp_session_id, title FROM acp_sessions WHERE archived = false ORDER BY updated_at DESC"))
         assertTrue(isCloudAcpSelect("SELECT config_id, cached_config_options_json FROM acp_client_configs"))
         assertTrue(isCloudAcpSelect("SELECT commit_index, type FROM acp_session_commits WHERE acp_session_id = 1 ORDER BY commit_index"))
+        assertFalse(isCloudAcpSelect("SELECT * FROM acp_configs"))
+        assertFalse(isCloudAcpSelect("SELECT client_launch_json FROM acp_sessions"))
         assertFalse(isCloudAcpSelect("SELECT seq FROM acp_session_commits"))
         assertFalse(isCloudAcpSelect("SELECT * FROM agent_commits"))
         assertFalse(isCloudAcpSelect("SELECT * FROM cloud_settings"))
@@ -167,40 +170,6 @@ val cloudAcpIntegrationTest by testSuite(
 
     test("P04 SQL counts and EXPLAIN buffers across catalog and history sizes") {
         verifyAcpCatalogQueryBudget()
-    }
-
-    test("ACP profile schema updates preserve sessions, commits, and defaults") {
-        withFrontendHttpFixture(listen = false) { fixture ->
-            val dataSource = CloudAcpDataSource(fixture.database)
-            dataSource.connection.use { connection ->
-                connection.createStatement().use { statement ->
-                    PostgresAcpSchema.Statements.filterNot {
-                        it.startsWith("ALTER TABLE acp_sessions") || it.startsWith("CREATE TABLE IF NOT EXISTS acp_client_configs") ||
-                            it.contains("schedule_receipt")
-                    }.forEach { statement.execute(it) }
-                    statement.executeUpdate(
-                        """INSERT INTO acp_configs VALUES ('agy', '{"model":"legacy"}', now())""",
-                    )
-                    statement.executeUpdate(
-                        """INSERT INTO acp_sessions(environment_id, external_session_id, cwd, created_at, updated_at)
-                            VALUES ('fixture', 'original', '/legacy', now(), now())""",
-                    )
-                    statement.executeUpdate(
-                        """INSERT INTO acp_session_commits(acp_session_id, commit_index, type, created_at, payload_json)
-                            VALUES (1, 0, 'user_message', now(), '{}')""",
-                    )
-                }
-            }
-            val store = PostgresAcpStore(dataSource)
-            repeat(2) { store.ensureSchema() }
-            val legacy = assertNotNull(store.getSession(AcpSessionId(1)))
-            assertNull(legacy.clientConfigId)
-            assertEquals("original", legacy.externalSessionId)
-            assertEquals("/legacy", legacy.cwd)
-            assertEquals(AcpEventType.UserMessage, store.readEvents(legacy.sessionId).records.single().type)
-            assertEquals(mapOf("model" to "legacy"), store.getConfig(AcpProvider.Agy)?.defaults)
-            assertTrue(store.listClientConfigs().isEmpty())
-        }
     }
 
     test("all ACP routes mount; v4 prompt stops wake parked agents and dispatch the existing hooks") {
@@ -273,7 +242,9 @@ val cloudAcpIntegrationTest by testSuite(
                             val socket = launch { peer.connect(http, url, environment, cloud) }
                             try {
                                 peer.connected.await()
-                                cloud.environmentHub.environments.first { it.any { env -> env.capabilities.agyAcp } }
+                                cloud.environmentHub.environments.first {
+                                    it.any { env -> env.environmentId == acpTestEnv && env.status == EnvironmentStatus.Online }
+                                }
                                 val repo = services.sessionRepository
                                 val agentId = repo.create(acpTestEnv.value)
                                 val agent = repo.open(agentId)
@@ -283,12 +254,22 @@ val cloudAcpIntegrationTest by testSuite(
                                 )).plaintextToken
                                 val cookie = fixture.tokens.createBrowserSession(fixture.operator.record.tokenId, 60)
                                 verifyAcpRouteAuth(http, url, operator, cli, environment, cookie)
+                                verifyClosedAcpSpawnBody(http, url, operator)
+                                verifyClosedAcpSpawnBody(http, url, cli)
 
                                 withBearerBusinessHttpClient(url, operator, { config -> HttpClient(CIO) { config(this) } }) {
                                     val acp = httpAcpBusiness(it)
+                                    assertTrue(AcpEnvironmentSummary("ACP fixture", online = true) in acp.listEnvironments())
+                                    assertTrue(acp.listSessions().isEmpty())
+                                    assertNull(peer.opens.tryReceive().getOrNull())
+                                    val main = acp.upsertClientConfig(
+                                        name = "Main", environmentId = acpTestEnv.value, command = acpTestMainCommand,
+                                    )
                                     val beforeSpawn = acp.streamCatalogNonce().first()
-                                    val session = acp.spawnSession(cwd = "/work")
-                                    val mainBridge = peer.defaultOpens.receive()
+                                    val session = acp.spawnSession(main.id, "/work")
+                                    val mainBridge = peer.opens.receive()
+                                    assertEquals(main.command, mainBridge.command)
+                                    assertEquals(mainBridge.bridgeId to "/work", peer.directories.receive())
                                     val acpCli = mainBridge.scopedToken(url, session.sessionId)
                                     assertEquals(
                                         AcpCliHostKey(session.sessionId, mainBridge.bridgeId, acpTestEnv, mainBridge.generation),
@@ -296,26 +277,37 @@ val cloudAcpIntegrationTest by testSuite(
                                     )
                                     assertTrue(acp.streamCatalogNonce().first() > beforeSpawn)
                                     assertEquals("ACP fixture", session.environmentName)
+                                    assertEquals(main.id, session.clientConfigId)
+                                    assertEquals(main.name, session.clientName)
                                     sessionToWatch.complete(session.sessionId.value)
-                                    assertIs<AcpSessionStreamEvent.Snapshot>(acp.streamSession(session.sessionId).first())
+                                    val initialSnapshot = assertIs<AcpSessionStreamEvent.Snapshot>(acp.streamSession(session.sessionId).first())
+                                    assertEquals(-1, initialSnapshot.summary.latestSeq)
+                                    val streamPath = P.streamSession.pathTemplate.replace("{acpSessionId}", session.sessionId.value.toString())
+                                    http.get("$url$streamPath?afterSeq=-1") {
+                                        bearerAuth(operator)
+                                    }.let { response ->
+                                        assertEquals(400, response.status.value)
+                                        assertEquals(BusinessErrorCode.INVALID_REQUEST, BusinessJson.decode(BusinessError.serializer(), response.bodyAsText()).code)
+                                    }
                                     val stored = acp.queryAcpSql("SELECT title FROM acp_sessions")
                                     assertNull(stored.error)
                                     assertEquals("work", stored.rows?.single()?.single()?.jsonPrimitive?.content)
                                     assertEquals(AgentSqlError.DENIED, acp.queryAcpSql("SELECT * FROM agent_commits").error?.code)
                                     val secondAcp = withBearerBusinessHttpClient(url, cli, { config -> HttpClient(CIO) { config(this) } }) { cliHttp ->
-                                        val bound = httpAcpBusiness(cliHttp).spawnSession(cwd = "/agent-bound")
+                                        val bound = httpAcpBusiness(cliHttp).spawnSession(main.id, "/agent-bound")
+                                        assertEquals(main.id, bound.clientConfigId)
                                         assertEquals(session.environmentName, bound.environmentName)
                                         bound
                                     }
-                                    val secondBridge = peer.defaultOpens.receive()
+                                    val secondBridge = peer.opens.receive()
+                                    assertEquals(main.command, secondBridge.command)
+                                    assertEquals(secondBridge.bridgeId to "/agent-bound", peer.directories.receive())
                                     val secondToken = secondBridge.scopedToken(url, secondAcp.sessionId)
                                     assertTrue(secondToken != acpCli)
                                     verifyAcpCliBusinessAuth(
                                         it, url, acpCli, secondToken, cli, session.sessionId, secondAcp.sessionId, agentId,
                                     )
                                     assertEquals(403, http.get("$url/api/v1/auth/session") { bearerAuth(acpCli) }.status.value)
-                                    assertNull(session.clientConfigId)
-
                                     val args = listOf("--acp", "two words")
                                     val profile = acp.upsertClientConfig(
                                         id = "fixture-custom", name = "Custom", environmentId = acpTestEnv.value,
@@ -323,63 +315,86 @@ val cloudAcpIntegrationTest by testSuite(
                                     )
                                     assertTrue(profile.online)
                                     assertEquals("ACP fixture", profile.environmentName)
-                                    assertEquals(profile, acp.listClientConfigs().single())
+                                    assertEquals(profile, acp.listClientConfigs().single { it.id == profile.id })
                                     val probed = acp.probeClientConfigOptions(profile.id, cwd = "/probe")
-                                    val probeBridge = peer.profileOpens.receive()
+                                    val probeBridge = peer.opens.receive()
                                     assertTrue(probeBridge.environment.isEmpty(), "ACP config probes must not receive a credential")
                                     assertEquals(profile.command, probeBridge.command)
                                     assertEquals(args, probeBridge.args)
-                                    assertEquals(probeBridge.bridgeId to "/probe", peer.profileDirectories.receive())
-                                    assertEquals(probeBridge.bridgeId, peer.profileSessionCloses.receive())
-                                    assertEquals(probeBridge.bridgeId, peer.profileBridgeCloses.receive())
+                                    assertEquals(probeBridge.bridgeId to "/probe", peer.directories.receive())
+                                    assertEquals(probeBridge.bridgeId, peer.sessionCloses.receive())
+                                    assertEquals(probeBridge.bridgeId, peer.bridgeCloses.receive())
                                     assertEquals(listOf("fast", "quality"), probed.cachedConfigOptions.single().options.map { it.value })
                                     assertEquals(2, acp.listSessions().size)
 
                                     val edited = acp.upsertClientConfig(
-                                        profile.id, "Renamed", acpTestEnv.value, profile.command, args, profile.defaults,
+                                        profile.id, "Renamed", acpTestEnv.value, profile.command, args, mapOf("model" to "fast"),
                                     )
                                     assertEquals(probed.cachedConfigOptions, edited.cachedConfigOptions)
                                     val profiled = acp.spawnSession(
                                         cwd = "/profiled", clientConfigId = profile.id, configOverrides = mapOf("model" to "quality"),
                                     )
-                                    val sessionBridge = peer.profileOpens.receive()
+                                    val sessionBridge = peer.opens.receive()
                                     val profileToken = sessionBridge.scopedToken(url, profiled.sessionId)
                                     assertTrue(sessionBridge.bridgeId != probeBridge.bridgeId)
                                     assertEquals(profile.command, sessionBridge.command)
-                                    assertEquals(sessionBridge.bridgeId to "/profiled", peer.profileDirectories.receive())
+                                    assertEquals(sessionBridge.bridgeId to "/profiled", peer.directories.receive())
                                     assertEquals(profile.id, profiled.clientConfigId)
+                                    assertEquals(edited.name, profiled.clientName)
                                     assertEquals(profile.id, acp.getSession(profiled.sessionId).clientConfigId)
                                     assertEquals("quality", profiled.configOptions.single().currentValue)
-                                    assertEquals("quality", acp.listClientConfigs().single().cachedConfigOptions.single().currentValue)
+                                    assertEquals("quality", acp.listClientConfigs().single { it.id == profile.id }.cachedConfigOptions.single().currentValue)
+                                    val renamed = acp.upsertClientConfig(
+                                        profile.id, "Renamed Again", acpTestEnv.value, profile.command, args, mapOf("model" to "quality"),
+                                    )
+                                    assertEquals(renamed.name, acp.getSession(profiled.sessionId).clientName)
+                                    assertAcpClientConfigConflict {
+                                        acp.upsertClientConfig(profile.id, renamed.name, acpTestEnv.value, "/opt/changed-acp", args, renamed.defaults)
+                                    }
+                                    assertEquals(renamed, acp.listClientConfigs().single { it.id == profile.id })
 
                                     val second = acp.upsertClientConfig(
                                         name = "Second", environmentId = acpTestEnv.value, command = "/opt/other-acp",
                                     )
                                     val other = acp.spawnSession(cwd = "/second", clientConfigId = second.id)
-                                    val otherBridge = peer.profileOpens.receive()
+                                    val otherBridge = peer.opens.receive()
                                     assertTrue(otherBridge.bridgeId != sessionBridge.bridgeId)
                                     assertEquals(second.command, otherBridge.command)
-                                    assertEquals(otherBridge.bridgeId to "/second", peer.profileDirectories.receive())
+                                    assertEquals(otherBridge.bridgeId to "/second", peer.directories.receive())
                                     assertEquals(
-                                        listOf(profile.id, second.id).sorted(),
+                                        listOf(main.id, profile.id, second.id).sorted(),
                                         acp.queryAcpSql("SELECT config_id FROM acp_client_configs ORDER BY config_id").rows
                                             ?.map { row -> row.single().jsonPrimitive.content }?.sorted(),
                                     )
                                     // Both fixture processes return the same external session ID.
                                     assertEquals(second.id, acp.getSession(other.sessionId).clientConfigId)
-                                    assertTrue(acp.deleteClientConfig(profile.id))
-                                    assertFalse(acp.deleteClientConfig(profile.id))
+                                    assertAcpClientConfigConflict { acp.deleteClientConfig(profile.id) }
+                                    assertTrue(acp.setArchived(profiled.sessionId, true).archived)
+                                    assertAcpClientConfigConflict { acp.deleteClientConfig(profile.id) }
                                     assertEquals(profile.id, acp.getSession(profiled.sessionId).clientConfigId)
                                     assertTrue(acp.deleteSession(profiled.sessionId))
+                                    assertTrue(acp.deleteClientConfig(profile.id))
+                                    assertFalse(acp.deleteClientConfig(profile.id))
                                     assertAcpCliRevoked(url, profileToken)
-                                    assertEquals(sessionBridge.bridgeId, peer.profileBridgeCloses.receive())
+                                    assertEquals(sessionBridge.bridgeId, peer.bridgeCloses.receive())
                                     assertIs<AcpSessionStateValue.Idle>(acp.getSession(other.sessionId).state)
                                     acp.keepSessionAlive(session.sessionId)
 
                                     val prompt = listOf(AcpPromptPart.Text("héllo".repeat(90)))
-                                    val submit = acp.submitPrompt(session.sessionId, prompt)
-                                    val running = assertIs<AcpSessionStateValue.Running>(submit.state)
-                                    peer.prompts.receive()
+                                    val turnId = coroutineScope {
+                                        val subscribed = CompletableDeferred<Unit>()
+                                        val firstCommit = async {
+                                            acp.streamSession(session.sessionId).onEach {
+                                                if (it is AcpSessionStreamEvent.Snapshot) subscribed.complete(Unit)
+                                            }.first { it is AcpSessionStreamEvent.StateChanged && it.latestSeq >= 0 }
+                                        }
+                                        subscribed.await()
+                                        val submit = acp.submitPrompt(session.sessionId, prompt, "first-turn")
+                                        assertEquals(AcpSubmitDisposition.Direct, submit.disposition)
+                                        peer.prompts.receive()
+                                        assertEquals(0, assertIs<AcpSessionStreamEvent.StateChanged>(firstCommit.await()).latestSeq)
+                                        assertNotNull(submit.turnId)
+                                    }
                                     val userTypes = setOf(AcpCommitType.UserMessage)
                                     assertEquals(1, acp.countCommitsIn(session.sessionId, 0, 0, userTypes))
                                     val first = acp.queryCommits(session.sessionId, 0, 0, userTypes, AcpCommitDirection.Desc, 1)
@@ -397,7 +412,7 @@ val cloudAcpIntegrationTest by testSuite(
                                         assertEquals(ask, created.second.entry)
                                         val stillRunning = cliHttp.snapshots(
                                             G.awaitEvents, Unit, AwaitEventsRequest(listOf(
-                                                CliAwaitEventInput.AcpSessionStopped(session.sessionId.value, running.turnId),
+                                                CliAwaitEventInput.AcpSessionStopped(session.sessionId.value, turnId),
                                                 CliAwaitEventInput.Timeout(25),
                                             )),
                                         ).first()
@@ -411,7 +426,7 @@ val cloudAcpIntegrationTest by testSuite(
                                     agent.runtime.submitUserMessage(listOf(ContentItem.InputText("Watch ACP.")))
                                     agent.runtime.runningTurn.value?.join()
                                     val pending = assertIs<KodexAgentStateValue.ToolPending>(agent.runtime.state.value)
-                                    assertEquals(mapOf(session.sessionId.value to running.turnId), assertIs<PendingAwait>(pending.events.single()).acpTargets)
+                                    assertEquals(mapOf(session.sessionId.value to turnId), assertIs<PendingAwait>(pending.events.single()).acpTargets)
                                     repo.closeSession(agentId)
                                     peer.replies.send("completed")
                                     var textKey: String? = null
@@ -431,13 +446,14 @@ val cloudAcpIntegrationTest by testSuite(
                                     )
                                     val observed = it.snapshots(
                                         G.awaitEvents, Unit, AwaitEventsRequest(listOf(
-                                            CliAwaitEventInput.AcpSessionStopped(session.sessionId.value, running.turnId),
+                                            CliAwaitEventInput.AcpSessionStopped(session.sessionId.value, turnId),
                                             CliAwaitEventInput.Timeout(2_000),
                                         )),
                                     ).first()
                                     val stopped = assertIs<AwaitTriggeredEvent.AcpSessionStopped>(observed.triggered.single())
-                                    assertEquals(running.turnId, stopped.turnId)
+                                    assertEquals(turnId, stopped.turnId)
                                     assertEquals("end_turn", stopped.stopReason)
+                                    verifyAcpLinearReadAndReconnect(acp, session.sessionId, stopped.latestSeq)
                                     assertEquals(1, acp.countCommitsIn(
                                         session.sessionId, stopped.latestSeq, stopped.latestSeq, setOf(AcpCommitType.TurnFinished),
                                     ))
@@ -451,7 +467,7 @@ val cloudAcpIntegrationTest by testSuite(
                                         setOf(AgentCommitType.ToolAwaitEvent, AgentCommitType.EventAcpSessionStopped),
                                     ).map { record -> record.commit }
                                     assertIs<StableAwaitEventResult.Output>(assertIs<StableAwait>(commits.first()).result)
-                                    assertEquals(running.turnId, assertIs<StableAcpSessionStoppedEvent>(commits.last()).turnId)
+                                    assertEquals(turnId, assertIs<StableAcpSessionStoppedEvent>(commits.last()).turnId)
 
                                     val lateAgent = repo.open(repo.create(acpTestEnv.value))
                                     lateAgent.runtime.modify { it.initialize(KodexAgentSettings(acpTestModel, cwd = fixture.root.toString())) }
@@ -462,7 +478,7 @@ val cloudAcpIntegrationTest by testSuite(
                                     ).single().commit
                                     assertIs<StableAwaitEventResult.Output>(assertIs<StableAwait>(lateAwait).result)
 
-                                    acp.submitPrompt(session.sessionId, prompt)
+                                    assertEquals(AcpSubmitDisposition.Direct, acp.submitPrompt(session.sessionId, prompt, "native-question").disposition)
                                     peer.prompts.receive()
                                     peer.replies.send("question")
                                     val nativeHook = peer.nextAcpHook<Notification.AcpAskUserCreated>()
@@ -470,6 +486,12 @@ val cloudAcpIntegrationTest by testSuite(
                                     assertEquals("Continue?", nativeHook.second.entry.arguments.questions.single().question)
                                     val nativeAsk = assertNotNull(acp.getSession(session.sessionId).pendingAsk)
                                     assertEquals(AcpAskUserSource.AcpNative, nativeAsk.source)
+                                    acp.streamSession(session.sessionId).first { event ->
+                                        when (event) {
+                                            is AcpSessionStreamEvent.Snapshot -> event.summary.state
+                                            is AcpSessionStreamEvent.StateChanged -> event.state
+                                        } == AcpSessionStateValue.AwaitingAnswer
+                                    }
                                     assertEquals(0, acp.countCommitsIn(session.sessionId, 0, Int.MAX_VALUE, setOf(AcpCommitType.ToolCall)))
                                     val questionId = nativeAsk.arguments.questions.single().id
                                     acp.submitAcpAskUserAnswer(session.sessionId, nativeAsk.askId,
@@ -492,7 +514,44 @@ val cloudAcpIntegrationTest by testSuite(
                                     while (acp.getSession(session.sessionId).online) delay(10)
                                     assertAcpCliRevoked(url, acpCli)
                                     assertIs<AcpSessionStateValue.Detached>(acp.getSession(session.sessionId).state)
-                                    assertFalse(acp.listClientConfigs().single().online)
+                                    assertTrue(acp.listClientConfigs().none { it.online })
+
+                                    val beforeIncompatible = acp.listSessions(includeArchived = true).map { it.sessionId }.toSet()
+                                    for ((profiles, bridgeEnv) in listOf(false to true, true to false)) {
+                                        val olderPeer = AcpTestPeer()
+                                        val olderSocket = launch {
+                                            olderPeer.connect(http, url, environment, cloud, profiles, bridgeEnv)
+                                        }
+                                        try {
+                                            val welcome = olderPeer.connected.await()
+                                            cloud.environmentHub.environments.first { entries ->
+                                                entries.any { env ->
+                                                    env.environmentId == acpTestEnv && env.status == EnvironmentStatus.Online &&
+                                                        env.connectionGeneration == welcome.connectionGeneration
+                                                }
+                                            }
+                                            http.prepareRequest(url + P.spawnSession.pathTemplate) {
+                                                method = HttpMethod.Post
+                                                bearerAuth(operator)
+                                                header(BusinessCommandNonceHeader, "${System.currentTimeMillis()}.${UUID.randomUUID()}")
+                                                contentType(ContentType.Application.Json)
+                                                setBody("""{"clientConfigId":"${main.id}","cwd":"/must-not-launch"}""")
+                                            }.execute { response ->
+                                                assertEquals(503, response.status.value)
+                                                assertEquals(
+                                                    BusinessErrorCode.UNAVAILABLE,
+                                                    BusinessJson.decode(BusinessError.serializer(), response.bodyAsText()).code,
+                                                )
+                                            }
+                                            assertNull(olderPeer.opens.tryReceive().getOrNull())
+                                            assertEquals(
+                                                beforeIncompatible,
+                                                acp.listSessions(includeArchived = true).map { it.sessionId }.toSet(),
+                                            )
+                                        } finally {
+                                            olderSocket.cancelAndJoin()
+                                        }
+                                    }
                                 }
                             } finally {
                                 socket.cancelAndJoin()
@@ -630,6 +689,34 @@ private inline fun assertAcpCliError(code: BusinessErrorCode, call: () -> Unit) 
     assertEquals(code, assertIs<BusinessCallFailure.Reported>(failure.failure).error.code)
 }
 
+private inline fun assertAcpClientConfigConflict(call: () -> Unit) {
+    val failure = assertFailsWith<BusinessCallException> { call() }
+    val error = assertIs<BusinessCallFailure.Reported>(failure.failure).error
+    assertEquals(BusinessErrorCode.ACP_CLIENT_CONFIG_CONFLICT, error.code)
+    assertEquals(BusinessEffect.NotApplied, error.effect)
+}
+
+private suspend fun verifyAcpLinearReadAndReconnect(acp: AcpBusiness, sessionId: AcpSessionId, latestSeq: Int) {
+    val reconnected = assertIs<AcpSessionStreamEvent.Snapshot>(acp.streamSession(sessionId).first())
+    assertEquals(latestSeq, reconnected.summary.latestSeq)
+
+    val first = acp.readEvents(sessionId, afterSeq = -1, limit = 1)
+    assertEquals(sessionId, first.sessionId)
+    assertEquals(latestSeq, first.latestSeq)
+    assertEquals(0, first.records.single().commitIndex)
+    assertTrue(first.hasMore)
+    val rest = acp.readEvents(sessionId, afterSeq = first.records.single().commitIndex)
+    assertEquals((1..latestSeq).toList(), rest.records.map { it.commitIndex })
+    assertFalse(rest.hasMore)
+    val backwards = acp.readEvents(sessionId, beforeSeq = latestSeq + 1, limit = 1)
+    assertEquals(rest.records.last(), backwards.records.single())
+    assertTrue(backwards.hasMore)
+    val messages = acp.readEvents(sessionId, afterSeq = -1, view = AcpReadView.Messages)
+    assertTrue(messages.records.any { it.type == AcpCommitType.AssistantMessage })
+    assertTrue(messages.records.none { it.type == AcpCommitType.TurnFinished })
+    assertEquals(latestSeq, messages.latestSeq)
+}
+
 internal suspend fun withAcpTestFixture(
     block: suspend (FrontendHttpFixture, TurnStore, RedisTurnWakeups, String) -> Unit,
 ) = withFrontendHttpFixture(listen = false) { fixture ->
@@ -646,9 +733,8 @@ private suspend fun verifyAcpRouteAuth(
 ) {
     val missing = BusinessErrorCode.SESSION_NOT_FOUND
     val bodies = mapOf(
-        "P03" to """{"provider":"agy","defaults":{}}""", "P04" to "{}",
-        "P05" to """{"cwd":"/work","environmentName":"not-connected"}""", "P07" to "{}",
-        "P09" to """{"parts":[{"type":"text","text":"test"}]}""",
+        "P04" to "{}",
+        "P05" to """{"clientConfigId":"does-not-exist","cwd":"/work"}""", "P07" to "{}",
         "P11" to """{"configId":"model","value":"default"}""", "P12" to """{"title":"renamed"}""",
         "P13" to """{"archived":true}""", "P15" to """{"sql":"SELECT * FROM acp_sessions"}""",
         "P18" to """{"name":"","environmentId":"fixture","command":"acp-example"}""",
@@ -663,7 +749,7 @@ private suspend fun verifyAcpRouteAuth(
         val sql = route == P.queryAcpSql || route == P.getAcpSqlSchema
         val expected = when (route.id) {
             "P05" -> BusinessErrorCode.INVALID_ENVIRONMENT_OR_DIRECTORY
-            "P06", "P07", "P08", "P09", "P10", "P11", "P12", "P13", "P14", "P23",
+            "P06", "P07", "P08", "P10", "P11", "P12", "P13", "P14", "P23",
             "P24", "P25", "P26", "P27", "P28", "P29", "P30", "P31" -> missing
             "P18", "P20" -> BusinessErrorCode.INVALID_REQUEST
             else -> null
@@ -672,7 +758,7 @@ private suspend fun verifyAcpRouteAuth(
         val path = route.pathTemplate.replace("{acpSessionId}", "99999")
             .replace("{askId}", "0")
             .replace("{commandId}", "command-1")
-            .replace("{textKey}", "AAAAAAAAAAAAAAAAAAAAAA") + if (route == P.streamSession) "?afterSeq=-1" else ""
+            .replace("{textKey}", "AAAAAAAAAAAAAAAAAAAAAA")
         for ((role, bearer) in listOf("operator" to operator, "cookie" to null, "cli" to agentCli, "environment" to environment)) {
             val error = when {
                 role == "environment" -> BusinessErrorCode.FORBIDDEN
@@ -710,18 +796,38 @@ private suspend fun verifyAcpRouteAuth(
     }
 }
 
+private suspend fun verifyClosedAcpSpawnBody(http: HttpClient, url: String, token: String) {
+    for (body in listOf(
+        """{"cwd":"/work"}""",
+        """{"clientConfigId":null,"cwd":"/work"}""",
+        """{"clientConfigId":"","cwd":"/work"}""",
+        """{"clientConfigId":"custom","cwd":"/work","provider":"agy"}""",
+        """{"clientConfigId":"custom","cwd":"/work","environmentName":"ACP fixture"}""",
+    )) {
+        http.prepareRequest(url + P.spawnSession.pathTemplate) {
+            method = HttpMethod.Post
+            bearerAuth(token)
+            header(BusinessCommandNonceHeader, "${System.currentTimeMillis()}.${UUID.randomUUID()}")
+            contentType(ContentType.Application.Json)
+            setBody(body)
+        }.execute { response ->
+            assertEquals(400, response.status.value)
+            assertEquals(BusinessErrorCode.INVALID_REQUEST, BusinessJson.decode(BusinessError.serializer(), response.bodyAsText()).code)
+        }
+    }
+}
+
 private class AcpTestPeer {
     val connected = CompletableDeferred<FrameMessage.BackendWelcome>()
     val prompts = Channel<Unit>(1)
     val cancels = Channel<Unit>(1)
     val replies = Channel<String>(1)
     val finishLiveText = Channel<Unit>(1)
-    val defaultOpens = Channel<FrameMessage.AcpBridgeOpen>(8)
+    val opens = Channel<FrameMessage.AcpBridgeOpen>(8)
     val exitBridges = Channel<FrameMessage.AcpBridgeOpen>(1)
-    val profileOpens = Channel<FrameMessage.AcpBridgeOpen>(8)
-    val profileDirectories = Channel<Pair<String, String>>(8)
-    val profileSessionCloses = Channel<String>(8)
-    val profileBridgeCloses = Channel<String>(8)
+    val directories = Channel<Pair<String, String>>(8)
+    val sessionCloses = Channel<String>(8)
+    val bridgeCloses = Channel<String>(8)
     private val hooks = Channel<EnvironmentOperation.InvokeEnvironmentHook>(16)
 
     suspend inline fun <reified N : Notification> nextAcpHook(): Pair<String, N> {
@@ -732,11 +838,14 @@ private class AcpTestPeer {
         }
     }
 
-    suspend fun connect(http: HttpClient, url: String, bearer: String, cloud: CloudBackendHandle) {
+    suspend fun connect(
+        http: HttpClient, url: String, bearer: String, cloud: CloudBackendHandle,
+        profiles: Boolean = true, bridgeEnvironment: Boolean = true,
+    ) {
         http.webSocket(urlString = "ws://${url.substringAfter("://")}$AgentConnectWebSocketPath", request = {
             bearerAuth(bearer)
-            header(EnvironmentAcpClientProfilesHeader, "1")
-            header(EnvironmentAcpBridgeEnvironmentHeader, "1")
+            if (profiles) header(EnvironmentAcpClientProfilesHeader, "1")
+            if (bridgeEnvironment) header(EnvironmentAcpBridgeEnvironmentHeader, "1")
         }) {
             suspend fun send(frame: FrameMessage) {
                 outgoing.send(Frame.Text(EnvironmentControlJson.encodeToString(FrameMessage.serializer(), frame)))
@@ -748,10 +857,10 @@ private class AcpTestPeer {
             }
             send(FrameMessage.AgentHello(
                 EnvironmentControlProtocolVersion, cloud.backendInstanceId, acpTestEnv, "ACP fixture", OsPlatform.Linux,
-                "acp-test", EnvironmentCapabilities(maxFrameBytes = 256, agyAcp = true),
+                "acp-test", EnvironmentCapabilities(maxFrameBytes = 256),
             ))
             val decoders = mutableMapOf<String, AcpStreamLineDecoder>()
-            val profileBridges = mutableSetOf<String>()
+            val commands = mutableMapOf<String, String>()
             fun profileOptions(value: String) =
                 """[{"id":"model","name":"Model","type":"select","currentValue":"$value","options":[{"value":"fast","name":"Fast"},{"value":"quality","name":"Quality"}]}]"""
             for (incomingFrame in incoming) {
@@ -761,17 +870,14 @@ private class AcpTestPeer {
                     is FrameMessage.BackendWelcome -> connected.complete(frame)
                     is FrameMessage.AcpBridgeOpen -> {
                         decoders[frame.bridgeId] = AcpStreamLineDecoder()
-                        if (frame.command != null) {
-                            profileBridges += frame.bridgeId
-                            profileOpens.send(frame)
-                        } else {
-                            defaultOpens.send(frame)
-                        }
+                        commands[frame.bridgeId] = frame.command
+                        opens.send(frame)
                         send(FrameMessage.AcpBridgeStatePush(frame.generation, frame.bridgeId, AcpBridgeState.Ready))
                     }
                     is FrameMessage.AcpBridgeClose -> {
                         decoders.remove(frame.bridgeId)
-                        if (profileBridges.remove(frame.bridgeId)) profileBridgeCloses.send(frame.bridgeId)
+                        commands.remove(frame.bridgeId)
+                        bridgeCloses.send(frame.bridgeId)
                     }
                     is FrameMessage.AcpStreamChunk -> {
                         val decoder = decoders.getValue(frame.bridgeId)
@@ -794,20 +900,17 @@ private class AcpTestPeer {
                                 "initialize" -> """{"protocolVersion":1}"""
                                 "session/new" -> {
                                     val cwd = request.getValue("params").jsonObject.getValue("cwd").jsonPrimitive.content
-                                    if (frame.bridgeId in profileBridges) {
-                                        profileDirectories.send(frame.bridgeId to cwd)
-                                        """{"sessionId":"test-session","configOptions":${profileOptions("fast")}}"""
-                                    } else {
-                                        val session = if (cwd == "/work") "test-session" else "test-session-cli"
-                                        """{"sessionId":"$session","configOptions":[]}"""
-                                    }
+                                    directories.send(frame.bridgeId to cwd)
+                                    val session = if (cwd == "/agent-bound") "test-session-cli" else "test-session"
+                                    val options = if (commands.getValue(frame.bridgeId) == acpTestMainCommand) "[]" else profileOptions("fast")
+                                    """{"sessionId":"$session","configOptions":$options}"""
                                 }
                                 "session/set_config_option" -> {
                                     val value = request.getValue("params").jsonObject.getValue("value").jsonPrimitive.content
                                     """{"configOptions":${profileOptions(value)}}"""
                                 }
                                 "session/close" -> {
-                                    if (frame.bridgeId in profileBridges) profileSessionCloses.send(frame.bridgeId)
+                                    sessionCloses.send(frame.bridgeId)
                                     "{}"
                                 }
                                 "session/prompt" -> {

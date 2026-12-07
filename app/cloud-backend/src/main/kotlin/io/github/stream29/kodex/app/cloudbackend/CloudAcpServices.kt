@@ -16,9 +16,6 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.asSharedFlow
-import kotlinx.coroutines.flow.filter
-import kotlinx.coroutines.flow.map
-import kotlinx.coroutines.flow.onSubscription
 import kotlin.time.Clock
 
 private val acpLogger = KotlinLogging.logger {}
@@ -44,28 +41,17 @@ internal class CloudAcpStopEvents(private val eventBus: () -> AgentEventBus, pri
     )
     val notifications = mutableNotifications.asSharedFlow()
 
-    private val stopSignals = MutableSharedFlow<AcpSessionId?>(
-        extraBufferCapacity = 64,
-        onBufferOverflow = BufferOverflow.DROP_OLDEST,
-    )
-
-    fun observeStopSignals(id: AcpSessionId) = stopSignals
-        .onSubscription { emit(null) }
-        .filter { it == null || it == id }
-        .map { Unit }
-
     fun publishAskCreated(sessionId: AcpSessionId, entry: AcpAskUserEntry, turnId: String?) {
         mutableNotifications.tryEmit(Notification.AcpAskUserCreated(sessionId, entry, turnId))
     }
 
     suspend fun publish(event: AcpStopEvent, waiters: Set<Int>) {
-        stopSignals.tryEmit(event.sessionId)
         val (reason, summary, outcome) = when (event) {
             is AcpStopEvent.TurnCompleted -> Triple(
                 event.stopReason, event.lastAssistantText, Outcome.TurnCompleted(event.stopReason, event.lastAssistantText),
             )
             is AcpStopEvent.AwaitingAnswer -> {
-                val questions = event.questions.map { it.question }
+                val questions = event.ask.arguments.questions.map { it.question }
                 // The ask hook already fired on creation, but this stop still wakes turn waiters.
                 Triple("awaiting_answer", questions.joinToString("\n"), null)
             }

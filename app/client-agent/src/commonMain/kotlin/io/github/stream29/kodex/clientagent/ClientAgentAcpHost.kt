@@ -31,11 +31,6 @@ private val AcpHostLogger = KotlinLogging.logger {}
 
 private const val AcpStreamChunkMaxBytes: Int = 64 * 1024
 
-internal fun defaultAgyAcpProcessCommand(): ProcessCommand = ProcessCommand(
-    executable = "agy",
-    arguments = listOf("acp", "--dangerously-skip-permissions"),
-)
-
 /** Lightweight PATH probe for `agy` without spawning a subprocess. */
 internal fun isAgyExecutableAvailableOnPath(
     osPlatform: OsPlatform,
@@ -72,7 +67,6 @@ internal fun isAgyExecutableAvailableOnPath(
 internal class ClientAgentAcpHost(
     daemonScope: CoroutineScope,
     private val processClient: ProcessClient = daemonScope.ProcessClient(),
-    private val commandFactory: () -> ProcessCommand = ::defaultAgyAcpProcessCommand,
 ) {
     private data class SessionBinding(
         val generation: ConnectionGeneration,
@@ -125,14 +119,14 @@ internal class ClientAgentAcpHost(
         }
         hostScope.launch {
             val processSession = try {
-                val command = frame.command?.takeIf { it.isNotBlank() }
-                    ?.let { ProcessCommand(executable = it, arguments = frame.args) }
-                    ?: commandFactory()
-                val environment = command.environment + frame.environment + ("KODEX_AGENT_TOKEN" to "")
                 // Do not pass the daemon's own connection token or a stale Agent CLI target.
-                val scopedEnvironment = if ("KODEX_ACP_SESSION_ID" in frame.environment) environment + ("KODEX_AGENT_ID" to "")
-                    else environment
-                processClient.start(command.copy(environment = scopedEnvironment))
+                val environment = frame.environment + ("KODEX_AGENT_TOKEN" to "")
+                val scopedEnvironment = if ("KODEX_ACP_SESSION_ID" in frame.environment) {
+                    environment + ("KODEX_AGENT_ID" to "")
+                } else environment
+                processClient.start(
+                    ProcessCommand(executable = frame.command, arguments = frame.args, environment = scopedEnvironment),
+                )
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {

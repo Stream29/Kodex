@@ -5,7 +5,6 @@ import io.github.stream29.kodex.acp.contract.AcpAskUserArgs
 import io.github.stream29.kodex.acp.contract.AcpCommitDirection
 import io.github.stream29.kodex.acp.contract.AcpCommitType
 import io.github.stream29.kodex.acp.contract.AcpPromptPart
-import io.github.stream29.kodex.acp.contract.AcpProvider
 import io.github.stream29.kodex.acp.contract.AcpReadView
 import io.github.stream29.kodex.acp.contract.AcpSessionId
 import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
@@ -23,8 +22,6 @@ import io.github.stream29.kodex.rpc.models.TextKey
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 import kotlinx.serialization.Serializable
-import kotlinx.serialization.EncodeDefault
-import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.json.JsonObject
 
 /** Path and query DTOs are never duplicated in a JSON body. */
@@ -43,10 +40,6 @@ public object BusinessParameters {
     @Serializable public data class AcpSubmitCommand(public val acpSessionId: AcpSessionId, public val commandId: String)
     @Serializable public data class AcpAsk(public val acpSessionId: AcpSessionId, public val askId: Int)
     @Serializable public data class AcpText(public val textKey: String)
-    @Serializable public data class AcpSessionStream(
-        public val acpSessionId: AcpSessionId,
-        public val afterSeq: Int = -1,
-    )
 }
 
 /** Only HTTP request envelopes; existing reusable request and result values retain their identities. */
@@ -112,10 +105,6 @@ public object BusinessRequests {
         public val offset: ULong = 0uL,
         public val limit: UInt = UInt.MAX_VALUE,
     )
-    @Serializable public data class UpsertAcpConfig(
-        public val provider: AcpProvider = AcpProvider.Agy,
-        public val defaults: Map<String, String> = emptyMap(),
-    )
     @Serializable public data class UpsertAcpClientConfig(
         public val id: String? = null,
         public val name: String,
@@ -134,14 +123,10 @@ public object BusinessRequests {
         public val includeArchived: Boolean = false,
     )
     @Serializable public data class SpawnAcpSession(
-        public val environmentName: String? = null,
-        public val provider: AcpProvider = AcpProvider.Agy,
+        public val clientConfigId: String,
         public val cwd: String,
         public val configOverrides: Map<String, String> = emptyMap(),
         public val initialParts: List<AcpPromptPart>? = null,
-        @OptIn(ExperimentalSerializationApi::class)
-        @EncodeDefault(EncodeDefault.Mode.NEVER)
-        public val clientConfigId: String? = null,
     )
     @Serializable public data class ReadAcpEvents(
         public val afterSeq: Int? = null,
@@ -166,9 +151,6 @@ public object BusinessRequests {
         public val waitForAnswer: Boolean = false,
     )
     @Serializable public data class SubmitAcpAnswer(public val answers: AcpAskUserAnswer)
-    @Serializable public data class SubmitAcpPrompt(
-        public val parts: List<AcpPromptPart>,
-    )
     @Serializable public data class SubmitAcpCommand(
         public val parts: List<AcpPromptPart>,
         public val commandId: String,

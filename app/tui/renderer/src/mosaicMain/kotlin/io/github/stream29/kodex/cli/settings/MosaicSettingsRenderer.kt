@@ -116,6 +116,7 @@ private fun BoxScope.AcpClientEditor(
         UiChoiceOption(it.environmentId.value, "${it.displayName} · ${it.status}")
     }
     val enabled = !dialog.saving && !dialog.probing
+    val launchEditable = enabled && dialog.isNew
     val dismiss = { model.dismiss(dialog.token) }
     fun update(change: AcpClientDialog.Editing.() -> AcpClientDialog.Editing) {
         val current = model.state.value.dialog as? AcpClientDialog.Editing ?: return
@@ -129,11 +130,15 @@ private fun BoxScope.AcpClientEditor(
             fields.Choice(
                 "environment", "Environment", options, dialog.environmentId.ifBlank { "Select environment" },
                 { id -> update { copy(environmentId = id) } },
-                enabled = enabled,
-                supportingText = if (options.isEmpty()) "No environments registered." else null,
+                enabled = launchEditable,
+                supportingText = when {
+                    !dialog.isNew -> "Add a new ACP client to use a different environment, command, or arguments."
+                    options.isEmpty() -> "No environments registered."
+                    else -> null
+                },
             )
-            UiTextInput(dialog.command, { update { copy(command = it) } }, "Command", enabled = enabled)
-            UiTextInput(dialog.argsText, { update { copy(argsText = it) } }, "Args", enabled = enabled)
+            UiTextInput(dialog.command, { update { copy(command = it) } }, "Command", enabled = launchEditable)
+            UiTextInput(dialog.argsText, { update { copy(argsText = it) } }, "Args", enabled = launchEditable)
             fields.Section("Defaults") {
                 val configOptions = dialog.cachedConfigOptions.associateBy { it.id }
                 val ids = configOptions.keys + dialog.defaults.keys

@@ -26,26 +26,6 @@ public value class AcpSessionId(public val value: Int) {
     }
 }
 
-/** Supported ACP source / provider identifier. */
-@Serializable
-public enum class AcpProvider(public val wireName: String) {
-    @SerialName("agy")
-    Agy("agy");
-
-    public companion object {
-        public fun fromWireNameOrNull(raw: String): AcpProvider? =
-            entries.firstOrNull { it.wireName == raw }
-    }
-}
-
-/** Persisted per-source default `configOptions` stored in PostgreSQL `acp_configs`. */
-@Serializable
-public data class AcpSourceConfig(
-    public val provider: AcpProvider,
-    public val defaults: Map<String, String> = emptyMap(),
-    public val updatedAt: Instant,
-)
-
 /** An operator-managed ACP executable and its last observed session options. */
 @Serializable
 public data class AcpClientConfig(
@@ -91,15 +71,6 @@ public data class AcpContextUsage(
         require(size >= 0L) { "size must be >= 0, got $size." }
     }
 }
-
-/** One question entry surfaced by ACP `ask_question` pending tool call. */
-@Serializable
-public data class AcpQuestion(
-    public val question: String,
-    public val options: List<String> = emptyList(),
-    @SerialName("is_multi_select")
-    public val isMultiSelect: Boolean = false,
-)
 
 /** Reason an ACP session is currently in [AcpSessionStateValue.Detached]. */
 @Serializable
@@ -167,13 +138,7 @@ public sealed interface AcpSessionStateValue {
 
     @Serializable
     @SerialName("awaiting_answer")
-    public data class AwaitingAnswer(
-        public val questions: List<AcpQuestion>,
-    ) : AcpSessionStateValue {
-        init {
-            require(questions.isNotEmpty()) { "AwaitingAnswer requires at least one question." }
-        }
-    }
+    public data object AwaitingAnswer : AcpSessionStateValue
 
     @Serializable
     @SerialName("running")
@@ -191,69 +156,6 @@ public sealed interface AcpSessionStateValue {
         init {
             require(turnId.isNotBlank()) { "Running turnId must not be blank." }
         }
-    }
-}
-
-/**
- * Linear event projection used by readEvents and the ACP session stream.
- *
- * Directly aligns with ACP v1 `sessionUpdate` types plus turn lifecycle terminals.
- */
-@Serializable
-public enum class AcpEventType(public val wireName: String) {
-    @SerialName("user_message")
-    UserMessage("user_message"),
-
-    @SerialName("agent_thought")
-    AgentThought("agent_thought"),
-
-    @SerialName("agent_message")
-    AgentMessage("agent_message"),
-
-    @SerialName("tool_call")
-    ToolCall("tool_call"),
-
-    @SerialName("plan")
-    Plan("plan"),
-
-    @SerialName("usage_update")
-    UsageUpdate("usage_update"),
-
-    @SerialName("session_info_update")
-    SessionInfoUpdate("session_info_update"),
-
-    @SerialName("config_option_update")
-    ConfigOptionUpdate("config_option_update"),
-
-    @SerialName("available_commands_update")
-    AvailableCommandsUpdate("available_commands_update"),
-
-    @SerialName("turn_finished")
-    TurnFinished("turn_finished"),
-
-    @SerialName("ask_user_snapshot")
-    AskUserSnapshot("ask_user_snapshot"),
-
-    @SerialName("error")
-    Error("error");
-
-    public companion object {
-        private val byWireName: Map<String, AcpEventType> = entries.associateBy { it.wireName }
-
-        public fun fromWireNameOrNull(raw: String): AcpEventType? = byWireName[raw]
-    }
-}
-
-/** One committed record in the linear read projection. [seq] is its commit index. */
-@Serializable
-public data class AcpRecord(
-    public val seq: Int,
-    public val type: AcpEventType,
-    public val createdAt: Instant,
-    public val payloadJson: String,
-) {
-    init {
-        require(seq >= 0) { "AcpRecord.seq must be >= 0, got $seq." }
     }
 }
 
@@ -302,7 +204,8 @@ public data class QueuedAcpPrompt(
 @Serializable
 public data class AcpSessionSummary(
     public val sessionId: AcpSessionId,
-    public val provider: AcpProvider,
+    public val clientConfigId: String,
+    public val clientName: String,
     public val environmentName: String,
     public val cwd: String,
     public val title: String,
@@ -315,18 +218,14 @@ public data class AcpSessionSummary(
     public val usage: AcpContextUsage? = null,
     public val createdAt: Instant,
     public val updatedAt: Instant,
-    @OptIn(ExperimentalSerializationApi::class)
-    @EncodeDefault(EncodeDefault.Mode.NEVER)
-    public val clientConfigId: String? = null,
     public val pendingInputs: List<QueuedAcpPrompt> = emptyList(),
     public val pendingAsk: AcpAskUserEntry? = null,
 )
 
-/** Online environment entry advertising ACP capability. */
+/** An environment that can be selected when registering an ACP client. */
 @Serializable
 public data class AcpEnvironmentSummary(
     public val environmentName: String,
-    public val provider: AcpProvider,
     public val online: Boolean,
 )
 
@@ -362,7 +261,7 @@ public sealed interface AcpStopEvent {
     public data class AwaitingAnswer(
         override val sessionId: AcpSessionId,
         override val turnId: String,
-        public val questions: List<AcpQuestion>,
+        public val ask: AcpAskUserEntry,
     ) : AcpStopEvent
 
     @Serializable
@@ -388,12 +287,6 @@ public sealed interface AcpSessionStreamEvent {
     @SerialName("snapshot")
     public data class Snapshot(
         public val summary: AcpSessionSummary,
-    ) : AcpSessionStreamEvent
-
-    @Serializable
-    @SerialName("record")
-    public data class RecordAppended(
-        public val record: AcpRecord,
     ) : AcpSessionStreamEvent
 
     @Serializable

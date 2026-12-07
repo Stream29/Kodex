@@ -2,15 +2,11 @@ package io.github.stream29.kodex.app.acp
 
 import io.github.stream29.kodex.acp.contract.AcpClientConfig
 import io.github.stream29.kodex.acp.contract.AcpConfigOption
-import io.github.stream29.kodex.acp.contract.AcpEnvironmentSummary
 import io.github.stream29.kodex.acp.contract.AcpPromptPart
-import io.github.stream29.kodex.acp.contract.AcpProvider
 import io.github.stream29.kodex.acp.contract.AcpSessionId
 import io.github.stream29.kodex.rpc.contract.http.AcpBusiness
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.async
-import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -21,18 +17,16 @@ import kotlinx.coroutines.launch
 public actual fun createNewAcpSessionViewModel(
     scope: CoroutineScope,
     business: AcpBusiness,
-    resolveDefaultDirectory: suspend (AcpEnvironmentSummary) -> String?,
+    resolveDefaultDirectory: suspend (AcpClientConfig) -> String?,
     onCreated: (AcpSessionId) -> Unit,
-    resolveClientDefaultDirectory: (suspend (AcpClientConfig) -> String?)?,
 ): NewAcpSessionViewModel =
-    NewAcpSessionViewModelImpl(scope, business, resolveDefaultDirectory, onCreated, resolveClientDefaultDirectory)
+    NewAcpSessionViewModelImpl(scope, business, resolveDefaultDirectory, onCreated)
 
 private class NewAcpSessionViewModelImpl(
     scope: CoroutineScope,
     private val business: AcpBusiness,
-    private val resolveDefaultDirectory: suspend (AcpEnvironmentSummary) -> String?,
+    private val resolveDefaultDirectory: suspend (AcpClientConfig) -> String?,
     private val onCreated: (AcpSessionId) -> Unit,
-    private val resolveClientDefaultDirectory: (suspend (AcpClientConfig) -> String?)?,
 ) : AcpViewModelOwner(scope), NewAcpSessionViewModel {
     private val model = MutableStateFlow(NewAcpSessionState())
     private var read: Job? = null
@@ -53,93 +47,43 @@ private class NewAcpSessionViewModelImpl(
         model.update { it.copy(loading = true, loadError = null, actionError = null, probingOptions = false, probeError = null) }
         read = scope.launch {
             reportAcpFailure({ error -> model.update { it.copy(loading = false, loadError = error) } }) {
-                coroutineScope {
-                    val environments = async { business.listEnvironments().filter { it.online } }
-                    val clients = try {
-                        business.listClientConfigs()
-                    } catch (_: UnsupportedOperationException) {
-                        emptyList() // Legacy AcpBusiness implementations only expose the provider launcher.
-                    }
-                    val defaults = if (clients.isEmpty()) business.listConfigs().associateBy { it.provider } else emptyMap()
-                    val available = environments.await()
-                    ensureActive()
-                    val requested = requestedTarget
-                    val current = model.value
-                    val previousClient = clients.find { it.id == current.selectedClient?.id }
-                    val client = when {
-                        requested == null -> previousClient ?: clients.firstOrNull { it.online }
-                        requested.clientConfigId != null -> clients.find { it.id == requested.clientConfigId }
-                        requested.environmentName != null ->
-                            previousClient?.takeIf { it.online && it.environmentName == requested.environmentName }
-                                ?: clients.firstOrNull { it.online && it.environmentName == requested.environmentName }
-                        else -> previousClient ?: clients.firstOrNull { it.online }
-                    }
-                    val selected = when {
-                        client != null -> client.environmentSummary()
-                        clients.isNotEmpty() -> null
-                        requested?.environmentName != null ->
-                            available.firstOrNull { it.environmentName == requested.environmentName }
-                        current.selectedClient == null && current.environment != null -> current.environment
-                        else -> available.firstOrNull()
-                    }
-                    if (selected != null) requestedTarget = null
-                    val previousSelection = current.selectedClient
-                    val sameTarget = if (client != null) {
-                        previousSelection != null && client.id == previousSelection.id && client.environmentId == previousSelection.environmentId
-                    } else previousSelection == null && selected == current.environment
-                    edit {
-                        it.copy(
-                            environments = available,
-                            sourceConfigs = defaults,
-                            clients = clients,
-                            selectedClient = client,
-                            environment = selected,
-                            cwd = when {
-                                requested?.cwd != null -> requested.cwd.takeIf { selected != null }.orEmpty()
-                                requested != null -> ""
-                                sameTarget -> it.cwd
-                                else -> ""
-                            },
-                            configOverrides = if (sameTarget) it.configOverrides else emptyMap(),
-                            configOptions = client?.cachedConfigOptions.orEmpty(),
-                            loading = false,
-                            actionError = when {
-                                requested != null && selected == null ->
-                                    "${requested.environmentName ?: requested.clientConfigId ?: "ACP client"} is not available for ACP."
-                                client?.online == false -> "${client.name} is offline."
-                                client == null && selected != null && selected !in available ->
-                                    "${selected.environmentName} is not available for ACP."
-                                else -> null
-                            },
-                        )
-                    }
-                    resolveWorkingDirectory()
-                    probeSelectedOptions()
+                val clients = business.listClientConfigs()
+                ensureActive()
+                val requested = requestedTarget
+                val previous = model.value.selectedClient
+                val client = if (requested != null) clients.find { it.id == requested.clientConfigId }
+                else clients.find { it.id == previous?.id } ?: clients.firstOrNull { it.online }
+                if (client != null) requestedTarget = null
+                val sameTarget = client != null && client.id == previous?.id
+                edit {
+                    it.copy(
+                        clients = clients,
+                        selectedClient = client,
+                        cwd = when {
+                            requested?.cwd != null && client != null -> requested.cwd
+                            requested != null -> ""
+                            sameTarget -> it.cwd
+                            else -> ""
+                        },
+                        configOverrides = if (sameTarget) it.configOverrides else emptyMap(),
+                        configOptions = client?.cachedConfigOptions.orEmpty(),
+                        loading = false,
+                        actionError = when {
+                            requested != null && client == null -> "ACP client ${requested.clientConfigId} is not available."
+                            client?.online == false -> "${client.name} is offline."
+                            else -> null
+                        },
+                    )
                 }
+                resolveWorkingDirectory()
+                probeSelectedOptions()
             }
         }
     }
 
-    override fun openInDirectory(environmentName: String, cwd: String) {
-        requestedTarget = RequestedNewAcpTarget(clientConfigId = null, environmentName = environmentName, cwd = cwd)
-        refresh()
-    }
-
     override fun openForClient(clientConfigId: String, cwd: String?) {
-        requestedTarget = RequestedNewAcpTarget(clientConfigId = clientConfigId, environmentName = null, cwd = cwd)
+        requestedTarget = RequestedNewAcpTarget(clientConfigId, cwd)
         refresh()
-    }
-
-    override fun selectEnvironment(environment: AcpEnvironmentSummary, cwd: String) {
-        if (!active || model.value.loading || model.value.clients.isNotEmpty() || environment !in model.value.environments) return
-        requestedTarget = null
-        edit {
-            it.copy(
-                environment = environment, cwd = cwd, actionError = null,
-                configOverrides = if (environment.provider == it.environment?.provider) it.configOverrides else emptyMap(),
-            )
-        }
-        resolveWorkingDirectory()
     }
 
     override fun selectClient(client: AcpClientConfig) {
@@ -151,7 +95,6 @@ private class NewAcpSessionViewModelImpl(
         edit {
             it.copy(
                 selectedClient = selected,
-                environment = selected.environmentSummary(),
                 cwd = "",
                 configOverrides = emptyMap(),
                 configOptions = selected.cachedConfigOptions,
@@ -183,17 +126,16 @@ private class NewAcpSessionViewModelImpl(
     override fun submit(expectedRevision: Long) {
         val draft = model.value
         if (!active || !draft.canStart || draft.revision != expectedRevision) return
+        val client = draft.selectedClient ?: return
         model.update { it.copy(submitting = true, actionError = null) }
         scope.launch {
             try {
                 reportAcpFailure({ error -> model.update { it.copy(actionError = error) } }) {
                     val session = business.spawnSession(
-                        environmentName = draft.environment?.environmentName.takeIf { draft.selectedClient == null },
-                        provider = draft.environment?.provider ?: AcpProvider.Agy,
+                        clientConfigId = client.id,
                         cwd = draft.cwd,
                         configOverrides = draft.configOverrides,
                         initialParts = draft.initialPrompt.takeIf { it.isNotBlank() }?.let { listOf(AcpPromptPart.Text(it)) },
-                        clientConfigId = draft.selectedClient?.id,
                     )
                     ensureActive()
                     edit {
@@ -219,18 +161,15 @@ private class NewAcpSessionViewModelImpl(
     private fun resolveWorkingDirectory() {
         resolveDirectory?.cancel()
         val draft = model.value
-        val environment = draft.environment ?: return
-        val client = draft.selectedClient
-        if (!active || draft.loading || draft.cwd.isNotBlank() || !(client?.online ?: (environment in draft.environments))) return
+        val client = draft.selectedClient ?: return
+        if (!active || draft.loading || draft.cwd.isNotBlank() || !client.online) return
         resolveDirectory = scope.launch {
             reportAcpFailure({ /* The picker is still available if a default path couldn't be resolved. */ }) {
-                val directory = if (client != null && resolveClientDefaultDirectory != null) {
-                    resolveClientDefaultDirectory.invoke(client)
-                } else resolveDefaultDirectory(environment)
+                val directory = resolveDefaultDirectory(client)
                 if (directory.isNullOrBlank()) return@reportAcpFailure
                 ensureActive()
                 edit {
-                    if (it.selectedClient?.id == client?.id && it.environment == environment && it.cwd.isBlank()) {
+                    if (it.selectedClient?.id == client.id && it.cwd.isBlank()) {
                         it.copy(cwd = directory)
                     } else it
                 }
@@ -263,10 +202,6 @@ private class NewAcpSessionViewModelImpl(
 }
 
 private data class RequestedNewAcpTarget(
-    val clientConfigId: String?,
-    val environmentName: String?,
+    val clientConfigId: String,
     val cwd: String?,
 )
-
-private fun AcpClientConfig.environmentSummary() =
-    AcpEnvironmentSummary(environmentName, AcpProvider.Agy, online)

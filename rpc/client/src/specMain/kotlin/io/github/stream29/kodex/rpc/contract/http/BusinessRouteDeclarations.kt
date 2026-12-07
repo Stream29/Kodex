@@ -57,12 +57,6 @@ internal val acpAskUrl = BusinessUrl(
     BusinessParameters.AcpAsk.serializer(),
     path = listOf(acpSessionField, BusinessUrlField("askId", BusinessToken.AskId)),
 )
-internal val acpSessionStreamUrl = BusinessUrl(
-    BusinessParameters.AcpSessionStream.serializer(),
-    path = listOf(acpSessionField),
-    query = listOf(BusinessUrlField("afterSeq", BusinessToken.Int)),
-)
-
 internal fun <P, B, R> BusinessOperation.route(
     method: BusinessHttpMethod,
     url: BusinessUrl<P>,

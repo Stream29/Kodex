@@ -15,14 +15,6 @@ public data class AcpSqlQueryResult(
     public val truncated: Boolean = false,
 )
 
-@Serializable
-public data class AcpSqlSchemaInfo(
-    public val dialect: String = "postgresql",
-    public val version: Int = 2,
-    public val allowedTables: List<String> = listOf("acp_configs", "acp_sessions", "acp_session_commits", "acp_client_configs"),
-    public val description: String = "Isolated read-only SQL query surface for Kodex ACP tables.",
-)
-
 /**
  * Isolated read-only SQL query service for `kodex acp sql`.
  *
@@ -32,8 +24,6 @@ public data class AcpSqlSchemaInfo(
 public class AcpSqlQueryService(
     private val dataSource: DataSource,
 ) {
-    public fun schema(): AcpSqlSchemaInfo = AcpSqlSchemaInfo()
-
     public suspend fun query(sql: String): AcpSqlQueryResult = withContext(Dispatchers.IO) {
         val trimmed = sql.trim().trimEnd(';').trim()
         require(trimmed.isNotBlank()) { "SQL query must not be blank." }

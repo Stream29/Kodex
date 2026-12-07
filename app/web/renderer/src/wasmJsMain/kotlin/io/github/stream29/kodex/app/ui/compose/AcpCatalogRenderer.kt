@@ -116,9 +116,7 @@ internal fun ComposeAcpCatalog(viewModel: AcpCatalogViewModel, selected: AcpSess
                             restoration = restoration,
                             onToggle = { clientExpansion[groupId] = !groupExpanded },
                             onToggleArchived = { model.toggleGroupArchived(groupId) },
-                            onNew = group.clientConfigId?.let { clientId ->
-                                { model.requestNewSessionForClient(clientId, null) }
-                            },
+                            onNew = { model.requestNewSessionForClient(group.clientConfigId) },
                         )
                     }
                     if (!groupExpanded) return@forEachIndexed
@@ -137,9 +135,7 @@ internal fun ComposeAcpCatalog(viewModel: AcpCatalogViewModel, selected: AcpSess
                                 endInset = endInset,
                                 onToggle = { directoryExpansion[dirKey] = !dirExpanded },
                                 onNew = {
-                                    val clientId = group.clientConfigId
-                                    if (clientId != null) model.requestNewSessionForClient(clientId, directory.cwd)
-                                    else model.requestNewSessionInDirectory(group.environmentName, directory.cwd)
+                                    model.requestNewSessionForClient(group.clientConfigId, directory.cwd)
                                 },
                             )
                         }
@@ -202,18 +198,16 @@ private fun AcpClientHeaderRow(
     restoration: RowMenuFocusRestoration,
     onToggle: () -> Unit,
     onToggleArchived: () -> Unit,
-    onNew: (() -> Unit)?,
+    onNew: () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
     val dotColor = when {
         !group.online -> colors.error
-        group.legacy -> colors.outline
         else -> colors.primary
     }
     val metaText = when {
         !group.online -> "(offline)"
-        group.legacy -> "(legacy)"
-        group.clientConfigId != null && group.environmentName.isNotBlank() && group.environmentName != group.displayName ->
+        group.environmentName.isNotBlank() && group.environmentName != group.displayName ->
             "@${group.environmentName}"
         else -> null
     }
@@ -292,9 +286,7 @@ private fun AcpClientHeaderRow(
                 }
             }
         }
-        if (onNew != null) {
-            ToolWindowIconButton("New ACP session with ${group.displayName}", ToolWindowIcon.New, onNew, size = 28.dp)
-        }
+        ToolWindowIconButton("New ACP session with ${group.displayName}", ToolWindowIcon.New, onNew, size = 28.dp)
         SessionArchiveOptions(
             "Options for ACP client ${group.displayName}", "Show archived", group.showArchived,
             fallback, restoration, onOpen = {}, size = 28.dp, onToggle = onToggleArchived,
@@ -314,7 +306,7 @@ private fun AcpDirectoryRow(
 ) {
     val colors = MaterialTheme.colorScheme
     val fullPath = "${directory.cwd} (${group.displayName})"
-    val targetLabel = if (group.clientConfigId != null) "${group.displayName}:${directory.cwd}" else "${group.environmentName}:${directory.cwd}"
+    val targetLabel = "${group.displayName}:${directory.cwd}"
     Row(
         Modifier.fillMaxWidth()
             .sidebarTreeGuides(depth = 1, color = colors.outline)
@@ -395,7 +387,7 @@ private fun AcpCatalogRow(
     val status = when {
         !session.online -> "Offline"
         running != null -> "Running"
-        session.state is AcpSessionStateValue.AwaitingAnswer -> "Awaiting answer"
+        session.state == AcpSessionStateValue.AwaitingAnswer -> "Awaiting answer"
         else -> "Idle"
     }
     val statusText = if (session.archived) "$status · Archived" else status
