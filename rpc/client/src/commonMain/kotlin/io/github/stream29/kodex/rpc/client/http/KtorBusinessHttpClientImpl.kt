@@ -36,6 +36,7 @@ public actual suspend fun <R> withBearerBusinessHttpClient(
     baseUrl: String,
     token: String,
     createClient: (HttpClientConfig<*>.() -> Unit) -> HttpClient,
+    multiplexSubscriptions: Boolean,
     block: suspend CoroutineScope.(BusinessHttpClient) -> R,
 ): R = coroutineScope {
     val endpoint = parseNormalizedBackendEndpoint(baseUrl).httpBaseUrl
@@ -50,7 +51,12 @@ public actual suspend fun <R> withBearerBusinessHttpClient(
     }
     val shared = newClient()
     try {
-        coroutineScope { block(businessHttpClient(KtorBusinessTransport(endpoint, token, shared, newClient))) }
+        val transport = KtorBusinessTransport(endpoint, token, shared, newClient)
+        if (multiplexSubscriptions) {
+            withMultiplexedBusinessHttpClient(transport, block)
+        } else {
+            coroutineScope { block(businessHttpClient(transport)) }
+        }
     } finally {
         closeAndJoinHttpClient(shared)
     }

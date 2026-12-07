@@ -31,13 +31,21 @@ private val valueJson = Json {
 
 public actual object BusinessJson {
     public actual fun <T> encode(serializer: SerializationStrategy<T>, value: T): String = wireValue {
+        renderBusinessTree(encodeToElement(serializer, value)).also { readBusinessJson(it) }
+    }
+
+    public actual fun <T> encodeToElement(serializer: SerializationStrategy<T>, value: T): JsonElement = wireValue {
         val tree = valueJson.encodeBusinessTree(serializer, value)
-        renderBusinessTree(toWire(tree, serializer.descriptor, writing = true)).also { readBusinessJson(it) }
+        toWire(tree, serializer.descriptor, writing = true)
     }
 
     public actual fun <T> decode(deserializer: DeserializationStrategy<T>, text: String): T = wireValue {
         val tree = readBusinessJson(text)
-        valueJson.decodeFromJsonElement(deserializer, toWire(tree, deserializer.descriptor, writing = false))
+        decodeFromElement(deserializer, tree)
+    }
+
+    public actual fun <T> decodeFromElement(deserializer: DeserializationStrategy<T>, element: JsonElement): T = wireValue {
+        valueJson.decodeFromJsonElement(deserializer, toWire(element, deserializer.descriptor, writing = false))
     }
 
     public actual fun <T> decode(deserializer: DeserializationStrategy<T>, bytes: ByteArray): T =

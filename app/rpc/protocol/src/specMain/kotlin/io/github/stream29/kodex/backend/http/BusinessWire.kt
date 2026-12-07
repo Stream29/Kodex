@@ -23,8 +23,14 @@ public expect object BusinessJson {
     /** @throws kotlinx.serialization.SerializationException for invalid wire JSON or a value that cannot be encoded. */
     public fun <T> encode(serializer: SerializationStrategy<T>, value: T): String
 
+    /** Encodes [value] into its wire-normalized JSON element tree without rendering to text. */
+    public fun <T> encodeToElement(serializer: SerializationStrategy<T>, value: T): JsonElement
+
     /** @throws kotlinx.serialization.SerializationException for invalid JSON or a typed wire violation. */
     public fun <T> decode(deserializer: DeserializationStrategy<T>, text: String): T
+
+    /** Decodes [element] from a wire-normalized JSON element tree. */
+    public fun <T> decodeFromElement(deserializer: DeserializationStrategy<T>, element: JsonElement): T
 
     /** @throws kotlinx.serialization.SerializationException for invalid UTF-8 or a typed wire violation. */
     public fun <T> decode(deserializer: DeserializationStrategy<T>, bytes: ByteArray): T
@@ -70,6 +76,7 @@ public enum class BusinessErrorCode(public val status: Int) {
     FORBIDDEN(403), SQL_REQUIRES_OPERATOR_BEARER(403),
     AGENT_NOT_FOUND(404), SESSION_NOT_FOUND(404), SHELL_NOT_REGISTERED(404), SCHEDULE_NOT_FOUND(404),
     MCP_SERVER_NOT_FOUND(404), MCP_TOOL_NOT_FOUND(404), ASK_NOT_FOUND(404), CREDENTIAL_NOT_FOUND(404),
+    SUBSCRIPTION_STREAM_NOT_FOUND(404),
     AGENT_NOT_ACTIVE(409), AGENT_COMPLETED(409), SESSION_HAS_RUNNING_SUBAGENTS(409),
     CACHE_NONCE_MISMATCH(409), TURN_BUSY(409), OAUTH_BUSY(409), MCP_SERVER_DISABLED(409), CREDENTIAL_LABEL_CONFLICT(409),
     ASK_ALREADY_ANSWERED(409), SHELL_STDIN_CLOSED(409), OUTPUT_NOT_CURRENT(409),

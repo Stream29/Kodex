@@ -128,6 +128,7 @@ internal class FrontendHttpFixture(
     val dropAdmissionReceipt = AtomicBoolean()
     val droppedAdmissionReceipts = AtomicInteger()
     val dropLogoutReceipt = AtomicBoolean()
+    val subscriptionMultiplexer = CloudSubscriptionMultiplexer(redis, admissionNamespace)
 
     fun recordHttp(path: String, requestId: String?, nonce: List<String>?) {
         if (path == "/api/agents/${FixtureAgent.value}/messages") {
@@ -356,6 +357,7 @@ internal class FrontendHttpFixture(
                 record.copy(triggerAt = at, cron = cron, description = description ?: record.description)
             } ?: throw BusinessRejected(BusinessErrorCode.SCHEDULE_NOT_FOUND)
         }
+        registerSubscriptionMultiplexer(subscriptionMultiplexer)
     }
 
     private suspend fun readManagedSchedules(): List<ManagedScheduleEntry> =
@@ -478,6 +480,7 @@ internal suspend fun <R> withFrontendHttpFixture(
     val redisUri = checkNotNull(System.getenv("KODEX_TEST_CLOUD_REDIS_URI")) { "Set isolated KODEX_TEST_CLOUD_REDIS_URI" }
     require(URI(redisUri).host == "127.0.0.1") { "The fixture requires a separate loopback Redis instance" }
     val redis = SharedRedisClient.open(RedisConnectionConfig(uri = redisUri))
+    var subscriptionMultiplexerClose: (() -> Unit)? = null
     try {
     PostgresDatabase.open(config, pg).use { admin ->
         admin.transaction { exec("CREATE SCHEMA \"$schema\"") }
@@ -491,6 +494,7 @@ internal suspend fun <R> withFrontendHttpFixture(
                 val registry = AgentCliCredentialRegistry(clock)
                 val fixture = FrontendHttpFixture(db, tokenStore, registry, serviceScope, temp, redis, schema,
                     serviceScope.PostgresScheduleRepository(db))
+                subscriptionMultiplexerClose = fixture.subscriptionMultiplexer::close
                 val admission = CloudCommandAdmission(redis, fixture.admissionNamespace) { result ->
                     if (result == 1L && fixture.dropAdmissionReceipt.getAndSet(false)) {
                         fixture.droppedAdmissionReceipts.incrementAndGet()
@@ -592,6 +596,7 @@ internal suspend fun <R> withFrontendHttpFixture(
         }
     }
     } finally {
+        runCatching { subscriptionMultiplexerClose?.invoke() }
         redis.close()
     }
 }

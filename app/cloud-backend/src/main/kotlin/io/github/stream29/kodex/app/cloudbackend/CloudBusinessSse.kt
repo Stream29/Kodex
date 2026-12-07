@@ -161,9 +161,9 @@ internal suspend fun <P, B, R> RoutingCall.writeBusinessStream(
     }
 }
 
-private class BusinessFrame(val bytes: ByteArray, private val quota: AutoCloseable) : AutoCloseable by quota
+internal class BusinessFrame(val bytes: ByteArray, private val quota: AutoCloseable) : AutoCloseable by quota
 
-private fun CloudBusinessSubscriptions.encodeFrame(text: String, maxBytes: Int): BusinessFrame {
+internal fun CloudBusinessSubscriptions.encodeFrame(text: String, maxBytes: Int): BusinessFrame {
     val size = BusinessUtf8.byteCount(text)
     if (size > maxBytes.toUInt()) throw BusinessRejected(BusinessErrorCode.RESPONSE_LIMIT)
     val quota = reserveFrame(size.toInt())
@@ -191,9 +191,9 @@ private suspend fun <R> next(lease: CloudBusinessSubscriptions.Lease, updates: C
         onTimeout(wait.inWholeMilliseconds) { null }
     }
 
-private suspend fun ByteWriteChannel.writeFrame(bytes: ByteArray, wait: Duration, beforeChunk: suspend () -> Unit = {}) {
+internal suspend fun ByteWriteChannel.writeFrame(bytes: ByteArray, wait: Duration, beforeChunk: suspend () -> Unit = {}) {
     if (withTimeoutOrNull(wait) { writeBusinessBytes(bytes, beforeChunk); true } != true) throw BusinessSlowWriter()
 }
 
-private class BusinessSlowWriter : IOException()
-private class BusinessInterruptedFrame(val stopped: BusinessSubscriptionStopped) : IOException()
+internal class BusinessSlowWriter : IOException()
+internal class BusinessInterruptedFrame(val stopped: BusinessSubscriptionStopped) : IOException()

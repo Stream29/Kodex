@@ -1,0 +1,674 @@
+package io.github.stream29.kodex.app.cloudbackend
+
+import de.infix.testBalloon.framework.core.TestCompartment
+import de.infix.testBalloon.framework.core.TestConfig
+import de.infix.testBalloon.framework.core.disable
+import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.backend.http.BusinessCacheControl
+import io.github.stream29.kodex.backend.http.BusinessCallException
+import io.github.stream29.kodex.backend.http.BusinessCallFailure
+import io.github.stream29.kodex.backend.http.BusinessError
+import io.github.stream29.kodex.backend.http.BusinessErrorCode
+import io.github.stream29.kodex.backend.http.BusinessJson
+import io.github.stream29.kodex.rpc.client.http.withBearerBusinessHttpClient
+import io.github.stream29.kodex.rpc.contract.http.AcpBusinessRoutes
+import io.github.stream29.kodex.rpc.contract.http.AgentBusinessRoutes
+import io.github.stream29.kodex.rpc.contract.http.BusinessParameters
+import io.github.stream29.kodex.rpc.contract.http.BusinessRequests
+import io.github.stream29.kodex.rpc.contract.http.GlobalBusinessRoutes
+import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
+import io.github.stream29.kodex.rpc.models.BusinessSubscriptionItem
+import io.github.stream29.kodex.rpc.models.BusinessSubscriptionTarget
+import io.github.stream29.kodex.rpc.models.OpenSubscriptionStreamRequest
+import io.github.stream29.kodex.rpc.models.SubscriptionStreamFrame
+import io.github.stream29.kodex.rpc.models.SubscriptionStreamRef
+import io.github.stream29.kodex.rpc.models.TextKey
+import io.github.stream29.kodex.rpc.models.UpdateSubscriptionStreamRequest
+import io.github.stream29.kodex.utils.redis.RedisConnectionConfig
+import io.github.stream29.kodex.utils.redis.SharedRedisClient
+import io.ktor.client.HttpClient
+import io.ktor.client.engine.cio.CIO
+import io.ktor.client.engine.cio.endpoint
+import io.ktor.client.request.bearerAuth
+import io.ktor.client.request.header
+import io.ktor.client.request.post
+import io.ktor.client.request.setBody
+import io.ktor.client.statement.bodyAsText
+import io.ktor.http.ContentType
+import io.ktor.http.HttpHeaders
+import io.ktor.http.HttpStatusCode
+import io.ktor.http.contentType
+import io.ktor.server.engine.connector
+import io.ktor.server.engine.embeddedServer
+import io.ktor.server.netty.Netty
+import io.ktor.server.request.header
+import io.ktor.server.request.receiveText
+import io.ktor.server.response.header
+import io.ktor.server.response.respond
+import io.ktor.server.response.respondBytes
+import io.ktor.server.routing.get
+import io.ktor.server.routing.post
+import io.ktor.server.routing.routing
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.take
+import kotlinx.coroutines.flow.toList
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeout
+import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
+import kotlin.test.assertEquals
+import kotlin.test.assertIs
+import kotlin.test.assertTrue
+import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.Duration.Companion.seconds
+
+private fun testStreams(
+    stateFlow: MutableStateFlow<AgentStateSnapshot>,
+    fastCounterOpened: AtomicInteger? = null,
+): Map<String, RegisteredBusinessStream<*, *, *>> = listOf<RegisteredBusinessStream<*, *, *>>(
+    RegisteredBusinessStream(GlobalBusinessRoutes.getModelsFlow) { _, _ ->
+        flow { emit(emptyList()); awaitCancellation() }
+    },
+    RegisteredBusinessStream(GlobalBusinessRoutes.getEnvironmentsFlow) { _, _ ->
+        flow { emit(emptyList()); awaitCancellation() }
+    },
+    RegisteredBusinessStream(GlobalBusinessRoutes.getSchedulesFlow) { _, _ ->
+        flow { emit(emptyList()); awaitCancellation() }
+    },
+    RegisteredBusinessStream(GlobalBusinessRoutes.getSessionGroupNonceFlow) { _, g ->
+        flow { emit(g.cwd.orEmpty().length.toLong() + 100L); awaitCancellation() }
+    },
+    RegisteredBusinessStream(AcpBusinessRoutes.streamCatalogNonce) { _, _ ->
+        fastCounterOpened?.incrementAndGet()
+        flow {
+            var tick = 1L
+            while (true) {
+                emit(tick++)
+                delay(40.milliseconds)
+            }
+        }
+    },
+    RegisteredBusinessStream(AcpBusinessRoutes.followText) { p, _ ->
+        flow {
+            if (p.textKey == "AAAAAAAAAAAAAAAAAAAAAQ") return@flow
+            emit("ACP-")
+            emit("流完成")
+        }
+    },
+    RegisteredBusinessStream(AgentBusinessRoutes.getStateFlow) { p, _ ->
+        if (p.agentId != AgentId(37)) rejectBusiness(BusinessErrorCode.AGENT_NOT_FOUND)
+        stateFlow
+    },
+    RegisteredBusinessStream(AgentBusinessRoutes.followText) { p, _ ->
+        if (p.agentId != AgentId(37)) rejectBusiness(BusinessErrorCode.AGENT_NOT_FOUND)
+        flow {
+            val full = "多路复用文本流验证".encodeToByteArray()
+            emit(full.decodeToString(p.offset.toInt()))
+        }
+    },
+).associateBy { it.spec.id }
+
+val cloudSubscriptionMultiplexerLiveTest by testSuite(compartment = { TestCompartment.RealTime }) {
+    test("real Netty server and 3-connection HTTP/1.1 client multiplex 12+ streams, enforce URL token validation, and bound frame quota") {
+        coroutineScope {
+            val bgScope = CoroutineScope(coroutineContext + SupervisorJob())
+            val subscriptions = CloudBusinessSubscriptions(
+                bgScope,
+                CloudBackendServerConfig(insecureHttp = true, sseMaxPerCredential = 1),
+            )
+            val multiplexer = CloudSubscriptionMultiplexer()
+            val tokenActive = AtomicBoolean(true)
+            val stateFlow = MutableStateFlow<AgentStateSnapshot>(AgentStateSnapshot.Empty)
+            val streamOpenCalls = AtomicInteger(0)
+            val streams = testStreams(stateFlow)
+
+            fun identity(): CloudBusinessIdentity = CloudBusinessIdentity(
+                caller = BusinessCaller.OperatorBearer,
+                credential = BusinessCredential(
+                    key = BusinessCredentialKey.Device("tok_live_mux"),
+                    parentDeviceId = "tok_live_mux",
+                    expiresAt = null,
+                    verify = { tokenActive.get() },
+                ),
+            )
+
+            val server = embeddedServer(
+                Netty,
+                configure = { connector { host = "127.0.0.1"; port = 0 } },
+            ) {
+                routing {
+                    get("/api/models") {
+                        val reqId = call.request.headers[HttpHeaders.XRequestId] ?: UUID.randomUUID().toString()
+                        call.response.header(HttpHeaders.XRequestId, reqId)
+                        call.response.header(HttpHeaders.CacheControl, BusinessCacheControl)
+                        call.respondBytes("[]".encodeToByteArray(), ContentType.Application.Json, HttpStatusCode.OK)
+                    }
+                    post("/api/subscriptions/streams") {
+                        streamOpenCalls.incrementAndGet()
+                        val reqId = call.request.headers[HttpHeaders.XRequestId] ?: UUID.randomUUID().toString()
+                        call.response.header(HttpHeaders.XRequestId, reqId)
+                        call.response.header(HttpHeaders.CacheControl, BusinessCacheControl)
+                        val openSpec = GlobalBusinessRoutes.openSubscriptionStream
+                        val obs = BusinessObservation(openSpec, reqId) {}
+                        val id = identity()
+                        val body = BusinessJson.decode(OpenSubscriptionStreamRequest.serializer(), call.receiveText())
+                        val ctx = CloudBusinessCall(obs, id) { error("Unused legacy services") }
+                        subscriptions.registered(checkNotNull(id.credential), 10.seconds) { lease ->
+                            multiplexer.serveStream(
+                                call = call,
+                                spec = openSpec,
+                                observation = obs,
+                                subscriptions = subscriptions,
+                                lease = lease,
+                                timing = BusinessIoTiming(),
+                                context = ctx,
+                                initialRequest = body,
+                                lookupStreamById = streams::get,
+                            )
+                        }
+                    }
+                    post("/api/subscriptions/streams/{ref}/update") {
+                        val reqId = call.request.headers[HttpHeaders.XRequestId] ?: UUID.randomUUID().toString()
+                        call.response.header(HttpHeaders.XRequestId, reqId)
+                        call.response.header(HttpHeaders.CacheControl, BusinessCacheControl)
+                        try {
+                            val ref = SubscriptionStreamRef(checkNotNull(call.parameters["ref"]))
+                            val body = BusinessJson.decode(UpdateSubscriptionStreamRequest.serializer(), call.receiveText())
+                            multiplexer.updateStream(identity(), ref, body)
+                            call.respond(HttpStatusCode.NoContent)
+                        } catch (rejected: BusinessRejected) {
+                            val err = BusinessError(rejected.code, reqId, rejected.effect)
+                            call.respondBytes(
+                                BusinessJson.encode(BusinessError.serializer(), err).encodeToByteArray(),
+                                ContentType.Application.Json,
+                                HttpStatusCode.fromValue(rejected.code.status),
+                            )
+                        }
+                    }
+                }
+            }
+            server.start(wait = false)
+            val port = server.engine.resolvedConnectors().single().port
+            val baseUrl = "http://127.0.0.1:$port"
+
+            try {
+                withBearerBusinessHttpClient(
+                    baseUrl = baseUrl,
+                    token = "secret-bearer-token",
+                    createClient = { cfg ->
+                        HttpClient(CIO) {
+                            engine {
+                                maxConnectionsCount = 3
+                                endpoint { maxConnectionsPerRoute = 3 }
+                            }
+                            cfg()
+                        }
+                    },
+                    multiplexSubscriptions = true,
+                ) { http ->
+                    val groupReady = List(9) { CompletableDeferred<Long>() }
+                    val modelsReady = CompletableDeferred<Int>()
+                    val envsReady = CompletableDeferred<Int>()
+                    val stateHistory = CompletableDeferred<List<AgentStateSnapshot>>()
+                    val openStreamTerminations = List(11) { CompletableDeferred<Throwable?>() }
+
+                    val jobs = buildList {
+                        for (i in 0 until 9) {
+                            add(launch {
+                                openStreamTerminations[i].complete(runCatching {
+                                    http.snapshots(
+                                        GlobalBusinessRoutes.getSessionGroupNonceFlow,
+                                        Unit,
+                                        BusinessRequests.SessionGroup("/workspace-$i", "env"),
+                                    ).collect { groupReady[i].complete(it) }
+                                }.exceptionOrNull())
+                            })
+                        }
+                        add(launch {
+                            openStreamTerminations[9].complete(runCatching {
+                                http.snapshots(GlobalBusinessRoutes.getModelsFlow, Unit, Unit)
+                                    .collect { modelsReady.complete(it.size) }
+                            }.exceptionOrNull())
+                        })
+                        add(launch {
+                            openStreamTerminations[10].complete(runCatching {
+                                http.snapshots(GlobalBusinessRoutes.getEnvironmentsFlow, Unit, Unit)
+                                    .collect { envsReady.complete(it.size) }
+                            }.exceptionOrNull())
+                        })
+                        add(launch {
+                            stateHistory.complete(
+                                http.snapshots(AgentBusinessRoutes.getStateFlow, BusinessParameters.Agent(AgentId(37)), Unit)
+                                    .take(2)
+                                    .toList(),
+                            )
+                        })
+                    }
+
+                    try {
+                        withTimeout(8.seconds) {
+                            assertEquals((0 until 9).map { "/workspace-$it".length.toLong() + 100L }, groupReady.map { it.await() })
+                            assertEquals(0, modelsReady.await())
+                            assertEquals(0, envsReady.await())
+                            assertEquals(1, subscriptions.snapshot().open)
+                            assertEquals(0, subscriptions.snapshot().pending)
+
+                            // Schedules, ACP catalog, and ACP FiniteStream (non-empty and empty) share the same SSE stream.
+                            assertEquals(
+                                listOf(emptyList()),
+                                http.snapshots(GlobalBusinessRoutes.getSchedulesFlow, Unit, Unit).take(1).toList(),
+                            )
+                            assertTrue(http.snapshots(AcpBusinessRoutes.streamCatalogNonce, Unit, Unit).first() >= 1L)
+                            assertEquals(
+                                listOf("ACP-", "流完成"),
+                                http.snapshots(
+                                    AcpBusinessRoutes.followText,
+                                    BusinessParameters.AcpText("AAAAAAAAAAAAAAAAAAAAAA"),
+                                    Unit,
+                                ).toList(),
+                            )
+                            assertEquals(
+                                emptyList(),
+                                http.snapshots(
+                                    AcpBusinessRoutes.followText,
+                                    BusinessParameters.AcpText("AAAAAAAAAAAAAAAAAAAAAQ"),
+                                    Unit,
+                                ).toList(),
+                            )
+
+                            // Invalid Opaque128 token in AcpText is rejected by server spec.url.decode with INVALID_REQUEST.
+                            val badToken = runCatching {
+                                http.snapshots(
+                                    AcpBusinessRoutes.followText,
+                                    BusinessParameters.AcpText("not-opaque-128"),
+                                    Unit,
+                                ).toList()
+                            }.exceptionOrNull()
+                            assertEquals(
+                                BusinessErrorCode.INVALID_REQUEST,
+                                assertIs<BusinessCallFailure.Reported>(assertIs<BusinessCallException>(badToken).failure).error.code,
+                            )
+
+                            // Unary HTTP call runs cleanly without deadlocking on the 3-connection pool.
+                            assertEquals(emptyList(), http.unary(GlobalBusinessRoutes.getModels, Unit, Unit))
+
+                            // Isolated SubError for missing agent does not disturb active streams.
+                            val subErr = runCatching {
+                                http.snapshots(AgentBusinessRoutes.getStateFlow, BusinessParameters.Agent(AgentId(404)), Unit)
+                                    .take(1).toList()
+                            }.exceptionOrNull()
+                            val callEx = assertIs<BusinessCallException>(subErr)
+                            assertEquals(
+                                BusinessErrorCode.AGENT_NOT_FOUND,
+                                assertIs<BusinessCallFailure.Reported>(callEx.failure).error.code,
+                            )
+
+                            // Active text streams cleanly over the same single multiplexed SSE connection.
+                            val textOut = StringBuilder()
+                            http.followText(
+                                BusinessParameters.Output(AgentId(37), 1L, TextKey("AAAAAAAAAAAAAAAAAAAAAA"), 0u),
+                                isCurrent = { true },
+                            ) { _, chunk -> textOut.append(chunk) }
+                            assertEquals("多路复用文本流验证", textOut.toString())
+
+                            // Live state update reaches stateHistory over the open stream.
+                            stateFlow.value = AgentStateSnapshot.AssistantMessage
+                            assertEquals(
+                                listOf(AgentStateSnapshot.Empty, AgentStateSnapshot.AssistantMessage),
+                                stateHistory.await(),
+                            )
+                            assertEquals(0, subscriptions.snapshot().inFlightBytes)
+
+                            // Revoking device token immediately terminates all 11 open multiplexed subscriptions with UNAUTHENTICATED.
+                            tokenActive.set(false)
+                            subscriptions.revokeDevice("tok_live_mux")
+                            for (termination in openStreamTerminations) {
+                                val term = assertIs<BusinessCallException>(termination.await())
+                                assertEquals(
+                                    BusinessErrorCode.UNAUTHENTICATED,
+                                    assertIs<BusinessCallFailure.Reported>(term.failure).error.code,
+                                )
+                            }
+                        }
+                        assertEquals(1, streamOpenCalls.get(), "All 12+ subscriptions must share 1 SSE stream")
+                    } finally {
+                        jobs.forEach { it.cancel() }
+                    }
+                }
+            } finally {
+                subscriptions.stop()
+                multiplexer.close()
+                bgScope.cancel()
+                server.stop(100, 1_000)
+            }
+        }
+    }
+
+    test("server validates malformed multiplexed URL tokens and rejects stale or completed Redis snapshots") {
+        coroutineScope {
+            val outbound = Channel<SubscriptionStreamFrame>(Channel.UNLIMITED)
+            val finiteRuns = AtomicInteger(0)
+            val modelsRuns = AtomicInteger(0)
+            val streams = mapOf<String, RegisteredBusinessStream<*, *, *>>(
+                AcpBusinessRoutes.followText.id to RegisteredBusinessStream(AcpBusinessRoutes.followText) { _, _ ->
+                    finiteRuns.incrementAndGet()
+                    flow { emit("once") }
+                },
+                GlobalBusinessRoutes.getModelsFlow.id to RegisteredBusinessStream(GlobalBusinessRoutes.getModelsFlow) { _, _ ->
+                    modelsRuns.incrementAndGet()
+                    flow { emit(emptyList()); awaitCancellation() }
+                },
+            )
+            val obs = BusinessObservation(GlobalBusinessRoutes.openSubscriptionStream, "req-test") {}
+            val id = CloudBusinessIdentity(
+                caller = BusinessCaller.OperatorBearer,
+                credential = BusinessCredential(
+                    key = BusinessCredentialKey.Device("tok_unit"),
+                    parentDeviceId = "tok_unit",
+                    expiresAt = null,
+                    verify = { true },
+                ),
+            )
+            val ctx = CloudBusinessCall(obs, id) { error("Unused") }
+            val session = LocalMultiplexedSession(
+                ref = SubscriptionStreamRef("AAAAAAAAAAAAAAAAAAAAAA"),
+                credentialDigest = "device:tok_unit",
+                streamScope = this,
+                context = ctx,
+                lookupStreamById = streams::get,
+                outbound = outbound,
+                onSubCompletedInRedis = null,
+            )
+            try {
+                withTimeout(5.seconds) {
+                    // 1. Handcrafted invalid Opaque128 textKey is rejected by server spec.url.decode with INVALID_REQUEST.
+                    val badItem = BusinessSubscriptionItem(
+                        subId = 1L,
+                        requestId = "req-bad-key",
+                        target = BusinessSubscriptionTarget(
+                            routeId = AcpBusinessRoutes.followText.id,
+                            path = mapOf("textKey" to "invalid_non_opaque_key!!"),
+                        ),
+                    )
+                    val finiteItem = BusinessSubscriptionItem(
+                        subId = 2L,
+                        requestId = "req-finite",
+                        target = BusinessSubscriptionTarget(
+                            routeId = AcpBusinessRoutes.followText.id,
+                            path = mapOf("textKey" to "AAAAAAAAAAAAAAAAAAAAAA"),
+                        ),
+                    )
+                    session.reconcileFromRedis {
+                        RedisDesiredSnapshot(
+                            revision = 1L,
+                            items = mapOf(1L to badItem, 2L to finiteItem),
+                        )
+                    }
+                    val frames = listOf(outbound.receive(), outbound.receive(), outbound.receive())
+                    val subErr = frames.filterIsInstance<SubscriptionStreamFrame.SubError>().single()
+                    assertEquals(1L, subErr.subId)
+                    assertEquals(BusinessErrorCode.INVALID_REQUEST, subErr.error.code)
+                    assertTrue(frames.any { it is SubscriptionStreamFrame.SubEof && it.subId == 2L })
+                    assertEquals(1, finiteRuns.get())
+
+                    // 2. Subsequent Redis snapshot (rev = 2) still carrying completed subId=2 (HDEL lag) never resurrects subId=2;
+                    //    and an out-of-order stale snapshot (rev = 1) arriving afterwards is discarded without cancelling subId=3.
+                    val modelsItem = BusinessSubscriptionItem(
+                        subId = 3L,
+                        requestId = "req-models",
+                        target = BusinessSubscriptionTarget(routeId = GlobalBusinessRoutes.getModelsFlow.id),
+                    )
+                    session.reconcileFromRedis {
+                        RedisDesiredSnapshot(
+                            revision = 2L,
+                            items = mapOf(2L to finiteItem, 3L to modelsItem),
+                        )
+                    }
+                    val modelsSnap = assertIs<SubscriptionStreamFrame.Snapshot>(outbound.receive())
+                    assertEquals(3L, modelsSnap.subId)
+                    assertEquals(1, finiteRuns.get(), "Naturally completed subId=2 must never be restarted")
+                    assertEquals(1, modelsRuns.get())
+
+                    // Late stale HGETALL from revision=1 arrives out of order: must be ignored so subId=3 stays alive.
+                    session.reconcileFromRedis {
+                        RedisDesiredSnapshot(revision = 1L, items = emptyMap())
+                    }
+                    session.reconcileFromRedis {
+                        RedisDesiredSnapshot(revision = 2L, items = mapOf(3L to modelsItem))
+                    }
+                    assertEquals(1, modelsRuns.get(), "Out-of-order stale snapshot must not cancel and restart active subId=3")
+                }
+            } finally {
+                session.closeAll()
+                outbound.close()
+            }
+        }
+    }
+}
+
+val cloudSubscriptionMultiplexerRedisLiveTest by testSuite(
+    compartment = { TestCompartment.RealTime },
+    testConfig = if (System.getenv("KODEX_TEST_CLOUD_REDIS_URI") == null) TestConfig.disable() else TestConfig,
+) {
+    test("two Netty nodes synchronize G82/G83 over real Redis Lua and PubSub, survive busy TTL > 2x, and enforce credential isolation") {
+        val redisUri = checkNotNull(System.getenv("KODEX_TEST_CLOUD_REDIS_URI"))
+        val namespace = "muxtest-" + UUID.randomUUID().toString().replace("-", "").take(12)
+        val redisNodeA = SharedRedisClient.open(RedisConnectionConfig(uri = redisUri))
+        val redisNodeB = SharedRedisClient.open(RedisConnectionConfig(uri = redisUri))
+        try {
+            coroutineScope {
+                val bgScope = CoroutineScope(coroutineContext + SupervisorJob())
+                val subscriptionsA = CloudBusinessSubscriptions(
+                    bgScope,
+                    CloudBackendServerConfig(insecureHttp = true, sseMaxPerCredential = 1),
+                )
+                // Short 1,200ms TTL with 300ms refresh proves busy streams stay alive past 2x TTL!
+                val muxNodeA = CloudSubscriptionMultiplexer(
+                    sharedRedis = redisNodeA,
+                    namespace = namespace,
+                    streamTtlMs = 1_200L,
+                    ttlRefreshInterval = 300.milliseconds,
+                )
+                val muxNodeB = CloudSubscriptionMultiplexer(
+                    sharedRedis = redisNodeB,
+                    namespace = namespace,
+                    streamTtlMs = 1_200L,
+                    ttlRefreshInterval = 300.milliseconds,
+                )
+                val stateFlow = MutableStateFlow<AgentStateSnapshot>(AgentStateSnapshot.Empty)
+                val streams = testStreams(stateFlow)
+                val capturedStreamRef = AtomicReference<SubscriptionStreamRef?>(null)
+                val nodeBUpdates = AtomicInteger(0)
+
+                fun identityFor(tokenHeader: String?): CloudBusinessIdentity {
+                    val tok = when (tokenHeader) {
+                        "Bearer token-owner" -> "tok_owner"
+                        "Bearer token-intruder" -> "tok_intruder"
+                        else -> rejectBusiness(BusinessErrorCode.UNAUTHENTICATED)
+                    }
+                    return CloudBusinessIdentity(
+                        caller = BusinessCaller.OperatorBearer,
+                        credential = BusinessCredential(
+                            key = BusinessCredentialKey.Device(tok),
+                            parentDeviceId = tok,
+                            expiresAt = null,
+                            verify = { true },
+                        ),
+                    )
+                }
+
+                // Node B handles ONLY G81 update calls; Node A handles G80 SSE stream, forwarding G81 to Node B!
+                val nodeB = embeddedServer(
+                    Netty,
+                    configure = { connector { host = "127.0.0.1"; port = 0 } },
+                ) {
+                    routing {
+                        post("/api/subscriptions/streams/{ref}/update") {
+                            nodeBUpdates.incrementAndGet()
+                            val reqId = call.request.headers[HttpHeaders.XRequestId] ?: UUID.randomUUID().toString()
+                            call.response.header(HttpHeaders.XRequestId, reqId)
+                            call.response.header(HttpHeaders.CacheControl, BusinessCacheControl)
+                            try {
+                                val id = identityFor(call.request.header(HttpHeaders.Authorization))
+                                val ref = SubscriptionStreamRef(checkNotNull(call.parameters["ref"]))
+                                capturedStreamRef.set(ref)
+                                val body = BusinessJson.decode(UpdateSubscriptionStreamRequest.serializer(), call.receiveText())
+                                muxNodeB.updateStream(id, ref, body)
+                                call.respond(HttpStatusCode.NoContent)
+                            } catch (rejected: BusinessRejected) {
+                                val err = BusinessError(rejected.code, reqId, rejected.effect)
+                                call.respondBytes(
+                                    BusinessJson.encode(BusinessError.serializer(), err).encodeToByteArray(),
+                                    ContentType.Application.Json,
+                                    HttpStatusCode.fromValue(rejected.code.status),
+                                )
+                            }
+                        }
+                    }
+                }
+                nodeB.start(wait = false)
+                val nodeBPort = nodeB.engine.resolvedConnectors().single().port
+
+                val proxyClient = HttpClient(CIO)
+                val nodeA = embeddedServer(
+                    Netty,
+                    configure = { connector { host = "127.0.0.1"; port = 0 } },
+                ) {
+                    routing {
+                        post("/api/subscriptions/streams") {
+                            val reqId = call.request.headers[HttpHeaders.XRequestId] ?: UUID.randomUUID().toString()
+                            call.response.header(HttpHeaders.XRequestId, reqId)
+                            call.response.header(HttpHeaders.CacheControl, BusinessCacheControl)
+                            val openSpec = GlobalBusinessRoutes.openSubscriptionStream
+                            val obs = BusinessObservation(openSpec, reqId) {}
+                            val id = identityFor(call.request.header(HttpHeaders.Authorization))
+                            val body = BusinessJson.decode(OpenSubscriptionStreamRequest.serializer(), call.receiveText())
+                            val ctx = CloudBusinessCall(obs, id) { error("Unused") }
+                            subscriptionsA.registered(checkNotNull(id.credential), 10.seconds) { lease ->
+                                muxNodeA.serveStream(
+                                    call = call,
+                                    spec = openSpec,
+                                    observation = obs,
+                                    subscriptions = subscriptionsA,
+                                    lease = lease,
+                                    timing = BusinessIoTiming(),
+                                    context = ctx,
+                                    initialRequest = body,
+                                    lookupStreamById = streams::get,
+                                )
+                            }
+                        }
+                        post("/api/subscriptions/streams/{ref}/update") {
+                            val ref = checkNotNull(call.parameters["ref"])
+                            val reqId = call.request.headers[HttpHeaders.XRequestId] ?: UUID.randomUUID().toString()
+                            val auth = call.request.header(HttpHeaders.Authorization)
+                            val payload = call.receiveText()
+                            val upstream = proxyClient.post("http://127.0.0.1:$nodeBPort/api/subscriptions/streams/$ref/update") {
+                                header(HttpHeaders.XRequestId, reqId)
+                                if (auth != null) header(HttpHeaders.Authorization, auth)
+                                contentType(ContentType.Application.Json)
+                                setBody(payload)
+                            }
+                            call.response.header(HttpHeaders.XRequestId, upstream.headers[HttpHeaders.XRequestId] ?: reqId)
+                            call.response.header(HttpHeaders.CacheControl, BusinessCacheControl)
+                            if (upstream.status == HttpStatusCode.NoContent) {
+                                call.respond(HttpStatusCode.NoContent)
+                            } else {
+                                call.respondBytes(
+                                    upstream.bodyAsText().encodeToByteArray(),
+                                    ContentType.Application.Json,
+                                    upstream.status,
+                                )
+                            }
+                        }
+                    }
+                }
+                nodeA.start(wait = false)
+                val nodeAPort = nodeA.engine.resolvedConnectors().single().port
+
+                try {
+                    withBearerBusinessHttpClient(
+                        baseUrl = "http://127.0.0.1:$nodeAPort",
+                        token = "token-owner",
+                        createClient = { cfg -> HttpClient(CIO) { cfg() } },
+                        multiplexSubscriptions = true,
+                    ) { http ->
+                        // Keep a high-frequency stream (every 40ms) continuously busy so Node A never enters idle timeout!
+                        val busyFrames = AtomicInteger(0)
+                        val busyJob = launch {
+                            http.snapshots(AcpBusinessRoutes.streamCatalogNonce, Unit, Unit).collect {
+                                busyFrames.incrementAndGet()
+                            }
+                        }
+                        try {
+                            withTimeout(10.seconds) {
+                                while (busyFrames.get() < 3) delay(20.milliseconds)
+
+                                // Dynamic G81 routed to Node B wakes Node A via Redis PubSub and delivers snapshot!
+                                assertEquals(
+                                    listOf(emptyList()),
+                                    http.snapshots(GlobalBusinessRoutes.getModelsFlow, Unit, Unit).take(1).toList(),
+                                )
+                                assertTrue(nodeBUpdates.get() >= 1)
+
+                                // Cross-credential G81 sent directly to Node B by intruder must return 403 FORBIDDEN!
+                                val ref = checkNotNull(capturedStreamRef.get())
+                                val intruderResp = proxyClient.post("http://127.0.0.1:$nodeBPort/api/subscriptions/streams/${ref.value}/update") {
+                                    bearerAuth("token-intruder")
+                                    contentType(ContentType.Application.Json)
+                                    setBody(
+                                        BusinessJson.encode(
+                                            UpdateSubscriptionStreamRequest.serializer(),
+                                            UpdateSubscriptionStreamRequest(revision = 999L),
+                                        ),
+                                    )
+                                }
+                                assertEquals(HttpStatusCode.Forbidden, intruderResp.status)
+
+                                // Hold busy stream continuously active for 2,600ms (> 2x the 1,200ms Redis TTL)!
+                                delay(2_600.milliseconds)
+                                assertTrue(busyFrames.get() >= 40, "Stream was continuously busy without idle gaps")
+
+                                // Subsequent G81 on Node B must STILL succeed because periodic TTL refresh kept Redis key alive!
+                                assertEquals(
+                                    listOf(110L),
+                                    http.snapshots(
+                                        GlobalBusinessRoutes.getSessionGroupNonceFlow,
+                                        Unit,
+                                        BusinessRequests.SessionGroup("/keptalive", "env"),
+                                    ).take(1).toList(),
+                                )
+                            }
+                        } finally {
+                            busyJob.cancel()
+                        }
+                    }
+                } finally {
+                    subscriptionsA.stop()
+                    muxNodeA.close()
+                    muxNodeB.close()
+                    proxyClient.close()
+                    bgScope.cancel()
+                    nodeA.stop(100, 1_000)
+                    nodeB.stop(100, 1_000)
+                }
+            }
+        } finally {
+            runCatching { redisNodeA.close() }
+            runCatching { redisNodeB.close() }
+        }
+    }
+}

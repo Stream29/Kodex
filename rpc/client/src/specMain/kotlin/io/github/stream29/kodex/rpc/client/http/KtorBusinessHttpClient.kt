@@ -14,5 +14,6 @@ public expect suspend fun <R> withBearerBusinessHttpClient(
     baseUrl: String,
     token: String,
     createClient: (HttpClientConfig<*>.() -> Unit) -> HttpClient,
+    multiplexSubscriptions: Boolean = false,
     block: suspend CoroutineScope.(BusinessHttpClient) -> R,
 ): R
