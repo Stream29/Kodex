@@ -669,16 +669,13 @@ val cloudOrchestrationEndToEndTest by testSuite(compartment = { TestCompartment.
                         injectedCliToken = assertNotNull(envMap["TOKEN"])
                         assertTrue(injectedCliToken.startsWith("kdx_cli_"), "Expected injected in-memory AgentCli token, got: $injectedCliToken")
 
-                        // Open a real HTTP/SSE BusinessHttpClient using that EXACT injected AgentCli token while ExecCommand is in-flight:
-                        // own-agent calls succeed while operator-only calls (queryAgentSql, getSettings) are default-denied!
+                        // The injected credential acts as the user only while its execution host remains live.
                         withTestBearerBusiness(ctx.baseHttps, injectedCliToken, ctx.certFile) { cliPorts ->
                             assertTrue(cliPorts.global.listSchedules(sessionId).isEmpty())
-                            assertFailsWith<BusinessCallException> {
-                                cliPorts.global.queryAgentSql("SELECT agent_id, root_agent_id FROM agents")
-                            }
-                            assertFailsWith<BusinessCallException> {
-                                cliPorts.global.getSettings()
-                            }
+                            val rows = cliPorts.global.queryAgentSql("SELECT agent_id, root_agent_id FROM agents")
+                            assertNull(rows.error)
+                            assertEquals(listOf("agent_id", "root_agent_id"), rows.columns)
+                            cliPorts.global.getSettings()
                         }
                     } finally {
                         cliDoneFile.writeText("done")

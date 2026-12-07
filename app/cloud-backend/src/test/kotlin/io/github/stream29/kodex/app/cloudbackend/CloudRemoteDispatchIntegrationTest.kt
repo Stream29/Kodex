@@ -1452,13 +1452,12 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                     assertEquals(NotDispatchedReason.ConcurrencyLimitReached, limitState.reason)
                     assertFalse(overLimitFail.sideEffectsPossible)
 
-                    // Verify injected KODEX_BACKEND_TOKEN works end-to-end as an AgentCli Bearer token on /api/
-                    // for permitted read-only / own-agent calls, and is default-denied on queryAgentSql!
+                    // The injected AgentCli Bearer represents the user, including read-only SQL.
                     withTestBearerBusiness(baseHttp, injectedToken) { ports ->
                         assertTrue(ports.global.listSchedules(liveAgentId).isEmpty())
-                        assertFailsWith<BusinessCallException> {
-                            ports.global.queryAgentSql("SELECT COUNT(*) FROM agents")
-                        }
+                        val count = ports.global.queryAgentSql("SELECT COUNT(*) FROM agents")
+                        assertNull(count.error)
+                        assertEquals(listOf("count"), count.columns)
                     }
 
                     // Send Succeeded outcome
