@@ -49,6 +49,7 @@ public actual fun MosaicAcpSession(
         val error = (composer.submission as? AcpComposerSubmission.Failed)?.message ?: state.actionError ?: state.streamError
         val notice = error ?: when {
             session == null -> "Loading session…"
+            !online && ask != null -> "Environment offline · you can still answer"
             !online -> "Environment offline · read only"
             composer.handoffPending -> composer.handoffNotice
             ask != null || composer.awaitingAnswer -> "Awaiting answer · new prompts are queued"

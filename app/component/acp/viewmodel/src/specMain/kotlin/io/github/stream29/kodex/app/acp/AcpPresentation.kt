@@ -23,5 +23,5 @@ public expect fun acpAnsweredQuestions(entry: AcpAskUserEntry): List<AcpAnswered
 /** Ordered text and image placeholders; no encoded attachment data. */
 public expect fun acpQueuedPromptPreview(prompt: QueuedAcpPrompt): String
 
-/** A question with no advertised options always accepts free text. */
-public inline val AcpAskUserQuestion.allowsOtherAnswer: Boolean get() = options.isNullOrEmpty() || isOther
+/** ACP questions always accept free text, via Other when options are present. */
+public inline val AcpAskUserQuestion.allowsOtherAnswer: Boolean get() = true

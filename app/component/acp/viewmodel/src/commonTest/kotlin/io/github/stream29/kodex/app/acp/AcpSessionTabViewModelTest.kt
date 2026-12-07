@@ -44,7 +44,7 @@ private val colors = listOf(
 )
 
 private val survey = AcpAskUserArgs(listOf(
-    AcpAskUserQuestion("colors", "Colors", "Which colors?", isOther = true, options = colors, isMultiSelect = true),
+    AcpAskUserQuestion("colors", "Colors", "Which colors?", isOther = false, options = colors, isMultiSelect = true),
     AcpAskUserQuestion("single", "Single", "Which primary?", options = colors),
     AcpAskUserQuestion("secret", "Secret", "Access code?", isSecret = true),
 ))
@@ -206,7 +206,10 @@ val acpSessionTabViewModelTest by testSuite {
     test("structured asks guard id and revision, preserve failures, and leave the composer draft alone") {
         runTest {
             val business = FakeAcpBusiness()
-            val ask = pendingAsk(source = AcpAskUserSource.AcpNative)
+            val ask = AcpContractJson.decodeFromString(
+                AcpAskUserSnapshot.serializer(), askPayload(pendingAsk(source = AcpAskUserSource.AcpNative)),
+            ).entries.single()
+            assertTrue(ask.arguments.questions.none { it.isOther })
             val detached = AcpSessionStateValue.Detached()
             business.sessions[testSessionId] = acpSession().copy(online = false, state = detached, pendingAsk = ask)
             createAcpSessionTabViewModel(backgroundScope, business, testSessionId).use { vm ->
@@ -219,15 +222,27 @@ val acpSessionTabViewModelTest by testSuite {
                 assertFalse(initial.canSubmit)
                 child.selectOption(999, "colors", "Blue")
                 child.selectOption(ask.askId, "colors", "Undefined")
-                child.selectOther(ask.askId, "single")
                 child.setOtherText(ask.askId, "colors", "before selecting Other")
                 assertSame(initial, child.state.value)
 
+                fun draft(id: String) = assertIs<AcpAskUserState.Pending>(child.state.value).answers.getValue(id)
                 child.selectOption(ask.askId, "colors", "Red")
                 child.selectOption(ask.askId, "colors", "Blue")
                 child.selectOther(ask.askId, "colors")
+                assertEquals(AcpAskUserDraftAnswer(setOf("Red", "Blue"), ""), draft("colors"))
+                child.setOtherText(ask.askId, "colors", "Discard this")
+                child.selectOther(ask.askId, "colors")
+                assertEquals(AcpAskUserDraftAnswer(setOf("Red", "Blue")), draft("colors"))
+                child.selectOther(ask.askId, "colors")
+
                 child.selectOption(ask.askId, "single", "Red")
+                child.selectOther(ask.askId, "single")
+                assertEquals(AcpAskUserDraftAnswer(otherText = ""), draft("single"))
+                child.setOtherText(ask.askId, "single", "Discard this")
                 child.selectOption(ask.askId, "single", "Blue")
+                assertEquals(AcpAskUserDraftAnswer(setOf("Blue")), draft("single"))
+                child.selectOther(ask.askId, "single")
+                child.setOtherText(ask.askId, "single", "  Purple  ")
                 child.setOtherText(ask.askId, "secret", "private")
                 assertFalse(assertIs<AcpAskUserState.Pending>(child.state.value).canSubmit)
                 child.setOtherText(ask.askId, "colors", "Green")
@@ -255,7 +270,7 @@ val acpSessionTabViewModelTest by testSuite {
                 runCurrent()
                 val expected = AcpAskUserAnswer(mapOf(
                     "colors" to AcpAskUserQuestionAnswer(listOf("Blue", "Red", "Green")),
-                    "single" to AcpAskUserQuestionAnswer(listOf("Blue")),
+                    "single" to AcpAskUserQuestionAnswer(listOf("  Purple  ")),
                     "secret" to AcpAskUserQuestionAnswer(listOf("private")),
                 ))
                 assertEquals(listOf(1 to expected, 1 to expected), business.answers)

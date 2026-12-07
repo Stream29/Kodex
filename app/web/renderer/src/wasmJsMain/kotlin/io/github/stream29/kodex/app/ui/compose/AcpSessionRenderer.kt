@@ -67,7 +67,7 @@ internal fun ComposeAcpSession(
             onScrollToLatest = viewModel.history::requestScrollToLatest,
         )
         AcpComposer(viewModel.composer, state.session?.online == true, newLineKey, editorLines)
-        AcpStatusBar(state, viewModel, onOpenSettings)
+        AcpStatusBar(state, viewModel, pendingAsk != null, onOpenSettings)
     }
 }
 
@@ -109,7 +109,9 @@ private fun AcpComposer(model: AcpComposerViewModel, online: Boolean, newLineKey
                 }
             },
         )
-        if (state.awaitingAnswer) UiText("Answer the questionnaire above to resume. New prompts will queue.", UiTextRole.Supporting)
+        if (online && state.awaitingAnswer) {
+            UiText("Answer the questionnaire above to resume. New prompts will queue.", UiTextRole.Supporting)
+        }
         if (submitting) UiText("Sending…", UiTextRole.Supporting)
         else if (state.submitStopsCurrentTurn) UiText("Submit to stop and continue", UiTextRole.Supporting)
         state.handoffNotice?.let { UiText(it, UiTextRole.Supporting) }
@@ -118,7 +120,12 @@ private fun AcpComposer(model: AcpComposerViewModel, online: Boolean, newLineKey
 }
 
 @Composable
-private fun AcpStatusBar(state: AcpSessionTabState, model: AcpSessionTabViewModel, onOpenSettings: () -> Unit) {
+private fun AcpStatusBar(
+    state: AcpSessionTabState,
+    model: AcpSessionTabViewModel,
+    hasPendingAsk: Boolean,
+    onOpenSettings: () -> Unit,
+) {
     val status = rememberComposeAgentStatusRenderer()
     val session = state.session
     val running = session?.state as? AcpSessionStateValue.Running
@@ -133,6 +140,7 @@ private fun AcpStatusBar(state: AcpSessionTabState, model: AcpSessionTabViewMode
             ) {
                 status.Text(when {
                     session == null -> "Loading session…"
+                    !session.online && hasPendingAsk -> "Environment offline · you can still answer"
                     !session.online -> "Environment offline · read only"
                     state.streamStatus == AcpStreamStatus.Reconnecting -> "Reconnecting…"
                     state.streamStatus == AcpStreamStatus.Connecting || session.state == AcpSessionStateValue.Attaching -> "Connecting…"

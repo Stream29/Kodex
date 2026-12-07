@@ -20,7 +20,7 @@ internal fun MosaicAcpAskForm(
     online: Boolean,
 ) {
     key(model, state.askId) {
-        val enabled = online && state.submission != AcpAskUserSubmission.Submitting
+        val enabled = state.submission != AcpAskUserSubmission.Submitting
         val submitFocus = remember { FocusRequester() }
         Column(Modifier.fillMaxWidth().height(rows).verticalScroll(rememberScrollState())) {
             InteractionText("Ask User", columns, TextStyle.Bold)
@@ -80,6 +80,9 @@ internal fun MosaicAcpAskForm(
             }
             (state.submission as? AcpAskUserSubmission.Failed)?.let {
                 AcpHistoryMarkerText(it.message, failed = true)
+            }
+            if (!online) {
+                InteractionText("Submit to save your answers. The session resumes when the environment reconnects.", columns, TextStyle.Dim)
             }
             TuiButton(
                 if (state.submission == AcpAskUserSubmission.Submitting) "Submitting answer…" else "Submit answer",

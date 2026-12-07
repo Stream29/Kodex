@@ -393,12 +393,12 @@ val acpTuiTest by testSuite(compartment = { TestCompartment.RealTime }) {
         }
     }
 
-    test("structured Ask submits its own revision, masks secrets, and leaves queued prompts and composer independent") {
-        val model = RecordingAcpTab(acpSummary())
+    test("offline structured Ask focuses Other, masks secrets, and submits independently of the composer") {
+        val model = RecordingAcpTab(acpSummary(AcpSessionStateValue.Detached(), online = false))
         model.composer.update("Unsent composer draft")
         model.composer.pendingInputs.value = listOf(QueuedAcpPrompt("queued-1", listOf(AcpPromptPart.Text("Previously queued prompt")), 0))
         val questions = listOf(
-            AcpAskUserQuestion("color", "", "Choose colors", isOther = true, isMultiSelect = true, options = listOf(
+            AcpAskUserQuestion("color", "", "Choose colors", isOther = false, isMultiSelect = true, options = listOf(
                 AcpAskUserQuestionOption("Blue", ""), AcpAskUserQuestionOption("Green", ""),
             )),
             AcpAskUserQuestion("secret", "", "Enter a secret", isSecret = true),
@@ -418,10 +418,12 @@ val acpTuiTest by testSuite(compartment = { TestCompartment.RealTime }) {
                 WithMosaicComponentRenderers { MosaicAcpSession(model, history, 100, 42, NewLineKey.ShiftEnter) {} }
             }
             for (text in listOf("User", "Assistant", "Choose colors", "12/100 tokens", "Unsent composer draft",
-                "Queued (1)", "Previously queued prompt", "[Submit answer]", "[Submit]")) {
+                "Queued (1)", "Previously queued prompt", "[Submit answer]", "[Submit]",
+                "Environment offline · you can still answer", "The session resumes when the environment reconnects.")) {
                 assertTrue(text in snapshot, snapshot)
             }
             assertFalse("[Answer]" in snapshot, snapshot)
+            assertFalse("read only" in snapshot, snapshot)
             clickText(snapshot, "[○ Blue]")
             clickText(awaitRootText("[○ Green]"), "[○ Green]")
             clickText(awaitRootText("[○ Other]"), "[○ Other]")
@@ -446,6 +448,7 @@ val acpTuiTest by testSuite(compartment = { TestCompartment.RealTime }) {
 
             val running = AcpSessionStateValue.Running("turn", AcpRunningPhase.Streaming)
             model.state.value = model.state.value.copy(session = acpSummary(running))
+            model.composer.update("Unsent composer draft")
             model.history.activeTurnDuration.value = 11.seconds
             awaitRootText("Worked for 11s")
             clickText(awaitRootText("[Stop]"), "[Stop]")
@@ -459,8 +462,9 @@ val acpTuiTest by testSuite(compartment = { TestCompartment.RealTime }) {
             awaitRootText("[Model: Careful]")
             assertEquals(listOf("model" to "careful"), model.configs)
 
+            model.askUser.state.value = AcpAskUserState.Idle
             model.state.value = model.state.value.copy(session = acpSummary(AcpSessionStateValue.Detached(), online = false))
-            val offline = awaitRootText("Environment offline").lines()
+            val offline = awaitRootText("Environment offline · read only").lines()
             val row = offline.indexOfFirst { "[Submit]" in it }
             val col = offline[row].indexOf("[Submit]") + 1
             sendMouseEvent(MouseEvent(col, row, MouseEvent.Type.Press, MouseEvent.Button.Left))

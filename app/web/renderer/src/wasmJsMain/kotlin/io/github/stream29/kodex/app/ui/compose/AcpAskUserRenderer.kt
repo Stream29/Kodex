@@ -11,7 +11,9 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.key
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -27,6 +29,8 @@ import io.github.stream29.kodex.app.acp.allowsOtherAnswer
 import io.github.stream29.kodex.app.ui.UiText
 import io.github.stream29.kodex.app.ui.UiTextInput
 import io.github.stream29.kodex.app.ui.UiTextRole
+import io.github.stream29.kodex.app.ui.WithUiEditorFocus
+import io.github.stream29.kodex.app.ui.rememberUiEditorFocusHandle
 import io.github.stream29.kodex.cli.history.HistoryFormValueKind
 import io.github.stream29.kodex.cli.history.RequestUserInputHistoryRowModel
 import io.github.stream29.kodex.cli.history.RequestUserInputHistoryRowRole
@@ -39,7 +43,7 @@ internal fun AcpAskUserForm(
     online: Boolean,
 ) = key(state.askId) {
     val submitting = state.submission == AcpAskUserSubmission.Submitting
-    val enabled = online && !submitting
+    val enabled = !submitting
     val form = rememberComposeHistoryFormRenderer()
     Surface(
         modifier.fillMaxWidth(), shape = RoundedCornerShape(10.dp),
@@ -54,6 +58,7 @@ internal fun AcpAskUserForm(
                 key(question.id) {
                     val answer = state.answers[question.id]
                     val options = question.options.orEmpty()
+                    val otherSelected = answer?.otherText != null
                     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         if (question.header.isNotBlank() && question.header != question.question) {
                             form.Row(RequestUserInputHistoryRowModel(question.header, RequestUserInputHistoryRowRole.Header))
@@ -69,38 +74,53 @@ internal fun AcpAskUserForm(
                                 selected = option.label in answer?.selectedOptions.orEmpty(),
                                 enabled = enabled,
                                 onClick = { model.selectOption(state.askId, question.id, option.label) },
-                                modifier = if (index == 0 && optionIndex == 0) rememberInitialFocusModifier(true, enabled) else Modifier,
+                                modifier = if (index == 0 && optionIndex == 0)
+                                    rememberInitialFocusModifier(!otherSelected, enabled) else Modifier,
                                 multiSelect = question.isMultiSelect,
                             )
                         }
                         if (options.isNotEmpty() && question.allowsOtherAnswer) {
                             UserInputChoiceRow(
-                                label = "Other", description = "", selected = answer?.otherText != null, enabled = enabled,
+                                label = "Other", description = "", selected = otherSelected, enabled = enabled,
                                 onClick = { model.selectOther(state.askId, question.id) }, multiSelect = question.isMultiSelect,
                             )
                         }
-                        if (options.isEmpty() || answer?.otherText != null) {
+                        if (options.isEmpty() || otherSelected) {
                             val label = if (options.isEmpty()) "Answer for ${question.id}" else "Custom answer for ${question.id}"
                             val text = answer?.otherText.orEmpty()
-                            val focus = index == 0 && options.isEmpty()
+                            val initialFreeText = index == 0 && options.isEmpty()
                             val change: (String) -> Unit = { model.setOtherText(state.askId, question.id, it) }
                             if (question.isSecret) {
                                 OutlinedTextField(
                                     value = text, onValueChange = change,
                                     modifier = Modifier.fillMaxWidth().semantics { contentDescription = label }
-                                        .then(rememberInitialFocusModifier(focus, enabled)),
+                                        .then(rememberInitialFocusModifier(initialFreeText || otherSelected, enabled)),
                                     enabled = enabled, singleLine = true, label = { Text(label) },
                                     visualTransformation = PasswordVisualTransformation(),
                                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
                                 )
                             } else {
-                                UiTextInput(text, change, label = label, enabled = enabled, autoFocus = focus)
+                                val focus = rememberUiEditorFocusHandle()
+                                WithUiEditorFocus(focus) {
+                                    UiTextInput(text, change, label = label, enabled = enabled, autoFocus = initialFreeText)
+                                }
+                                // The editor is mounted when Other is selected, not on every draft revision.
+                                LaunchedEffect(focus) {
+                                    if (!enabled || options.isEmpty() || focus.requestFocus()) return@LaunchedEffect
+                                    repeat(3) {
+                                        withFrameNanos {}
+                                        if (focus.requestFocus()) return@LaunchedEffect
+                                    }
+                                }
                             }
                         }
                     }
                 }
             }
             (state.submission as? AcpAskUserSubmission.Failed)?.let { UiText(it.message, UiTextRole.Error) }
+            if (!online) {
+                UiText("Submit to save your answers. The session resumes when the environment reconnects.", UiTextRole.Supporting)
+            }
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
                 CompactSubmitAction(
                     when {

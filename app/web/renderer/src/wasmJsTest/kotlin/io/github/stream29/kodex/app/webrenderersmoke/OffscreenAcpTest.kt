@@ -345,10 +345,10 @@ val offscreenAcpTest by testSuite {
         } finally { scene.close() }
     } }
 
-    test("ACP questionnaire submits once by ask revision and preserves the independent prompt draft") { offscreenTest {
+    test("offline ACP questionnaire focuses Other, submits once, and preserves the independent prompt draft") { offscreenTest {
         val acp = AcpTabProbe()
         val options = listOf("Source", "Tests").map { AcpAskUserQuestionOption(it, "Inspect $it") }
-        val question = AcpAskUserQuestion("topics", "Scope", "What should be inspected?", isOther = true,
+        val question = AcpAskUserQuestion("topics", "Scope", "What should be inspected?", isOther = false,
             options = options, isMultiSelect = true)
         val freeForm = AcpAskUserQuestion("code", "Access", "Supply the confirmation code", isSecret = true)
         acp.askUser.state.value = AcpAskUserState.Pending(37, listOf(question, freeForm), emptyMap(), 4L,
@@ -366,18 +366,34 @@ val offscreenAcpTest by testSuite {
             assertFalse(scene.hasDescription("ACP answer"))
             assertTrue(scene.text("Queued follow-up").boundsInRoot.top <
                 scene.text("Answer the questionnaire above to resume. New prompts will queue.").boundsInRoot.top)
+            val session = assertNotNull(acp.state.value.session)
+            acp.state.value = acp.state.value.copy(session = session.copy(online = false, state = AcpSessionStateValue.Detached()))
+            scene.settle { scene.hasText("Environment offline · you can still answer") }
+            assertFalse(scene.hasText("Environment offline · read only"))
+            assertFalse(scene.hasText("Answer the questionnaire above to resume. New prompts will queue."))
+            assertTrue(scene.hasText("Submit to save your answers. The session resumes when the environment reconnects."))
             scene.click("Source")
             scene.settle { acp.askUser.pending().revision == 5L }
             scene.click("Tests")
             scene.settle { acp.askUser.pending().revision == 6L }
             assertEquals(setOf("Source", "Tests"), acp.askUser.pending().answers.getValue("topics").selectedOptions)
             scene.click("Other")
-            scene.settle { scene.hasDescription("Custom answer for topics") }
+            scene.settle("custom answer takes focus after selecting Other") { scene.acpFieldFocused("Custom answer for topics") }
             scene.editAcpField("Custom answer for topics", "Docs")
             scene.settle { acp.askUser.pending().answers.getValue("topics").otherText == "Docs" }
 
             // The exact revision belongs to the questionnaire, never the text editor's draft.
+            scene.scene.sendPointerEvent(
+                PointerEventType.Scroll, scene.text("Other").boundsInWindow.center, scrollDelta = Offset(0f, 200f),
+            )
+            scene.settle { scene.nodes().any {
+                it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains("Answer for code") == true &&
+                    it.boundsInWindow.height > 0
+            } }
+            scene.clickDescription("Answer for code")
+            scene.settle("secret answer takes focus before editing") { scene.acpFieldFocused("Answer for code") }
             scene.editAcpField("Answer for code", "not displayed")
+            scene.settle { acp.askUser.pending().answers.getValue("code").otherText == "not displayed" }
             val expected = acp.askUser.pending().revision
             scene.settle { scene.hasText("Submit answers") }
             val submit = scene.nodes().single { node -> node.config.getOrNull(SemanticsActions.OnClick) != null &&
@@ -388,6 +404,25 @@ val offscreenAcpTest by testSuite {
             assertEquals("Unsent prompt", acp.composer.state.value.text)
             assertEquals(5, acp.composer.state.value.cursorOffset)
             assertTrue(acp.composer.submissions.isEmpty())
+        } finally { scene.close() }
+    } }
+
+    test("ACP secret Other field takes focus when selected") { offscreenTest {
+        val acp = AcpTabProbe()
+        val question = AcpAskUserQuestion("code", "", "Supply the confirmation code", isSecret = true,
+            options = listOf(AcpAskUserQuestionOption("Use default", "")))
+        acp.askUser.state.value = AcpAskUserState.Pending(38, listOf(question), emptyMap(), 1L,
+            AcpAskUserSubmission.Editing, canSubmit = false)
+        val scene = OffscreenScene.create {
+            WithUiRenderer(AcpEditorProbe) {
+                ComposeAcpSession(acp, remember { ComposeAcpSessionState() }, NewLineKey.Enter) {}
+            }
+        }
+        try {
+            scene.settle { scene.hasText("Other") }
+            assertFalse(scene.hasDescription("Custom answer for code"))
+            scene.click("Other")
+            scene.settle("secret Other field takes focus") { scene.acpFieldFocused("Custom answer for code") }
         } finally { scene.close() }
     } }
 
@@ -982,6 +1017,12 @@ private suspend fun OffscreenScene.selectAcpMenu(field: String, from: String, to
 }
 
 private suspend fun OffscreenScene.awaitAcp(until: () -> Boolean) = settle(waitForIdle = false, until = until)
+
+private fun OffscreenScene.acpFieldFocused(label: String): Boolean {
+    fun isFocused(node: SemanticsNode): Boolean =
+        node.config.getOrNull(SemanticsProperties.Focused) == true || node.children.any(::isFocused)
+    return nodes().any { it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains(label) == true && isFocused(it) }
+}
 
 private fun OffscreenScene.editAcpField(label: String, text: String) {
     val root = nodes().first { it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains(label) == true }
