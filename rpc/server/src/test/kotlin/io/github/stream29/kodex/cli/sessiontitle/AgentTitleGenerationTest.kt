@@ -154,7 +154,7 @@ val agentTitleGenerationTest by testSuite(compartment = { TestCompartment.RealTi
                 listOf(StableUserMessage(listOf(ContentItem.InputText("Plan the agent title handoff.")))),
             )
             assertEquals(
-                Triple("Plan the agent title handoff.", DefaultSessionTitleModel, ReasoningEffort.Low),
+                Triple("Plan the agent title handoff.", OpenAiModelId("gpt-6-luna"), ReasoningEffort.Low),
                 withTimeout(5.seconds) { capturedRequest.await() },
             )
             val titleIndex = withTimeout(5.seconds) {

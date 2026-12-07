@@ -18,7 +18,7 @@ val sessionTitleSettingsTest by testSuite {
         assertEquals(true, defaults.enabled)
         assertEquals(null, defaults.model)
         assertEquals(ReasoningEffort.Low, defaults.reasoningEffort)
-        assertEquals(OpenAiModelId("gpt-5.3-codex-spark"), DefaultSessionTitleModel)
+        assertEquals(OpenAiModelId("gpt-6-luna"), DefaultSessionTitleModel)
         assertEquals("io.github.stream29.kodex.cli.settings.SessionTitleSettings", serializer.descriptor.serialName)
         val golden = """{"enabled":true,"model":null,"reasoningEffort":"low"}"""
         assertEquals(golden, json.encodeToString(serializer, defaults))
