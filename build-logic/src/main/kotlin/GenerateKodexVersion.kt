@@ -9,6 +9,13 @@ abstract class GenerateKodexVersion : DefaultTask() {
     @get:Input
     abstract val applicationVersion: Property<String>
 
+    @get:Input
+    abstract val packageName: Property<String>
+
+    init {
+        packageName.convention("io.github.stream29.kodex.app.migration")
+    }
+
     @get:OutputFile
     abstract val outputFile: RegularFileProperty
 
@@ -19,7 +26,7 @@ abstract class GenerateKodexVersion : DefaultTask() {
             parentFile.mkdirs()
             writeText(
                 """
-                package io.github.stream29.kodex.app.migration
+                package ${packageName.get()}
 
                 internal const val GeneratedKodexApplicationVersion: String = "$version"
                 """.trimIndent() + "\n",

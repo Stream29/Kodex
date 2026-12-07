@@ -31,12 +31,14 @@ internal suspend fun runDesktopFrontendWithLogin(
     installDesktopSignals()
     if (config != null) {
         try {
-            return withCloudDesktopFrontendHost(
-                backendUrl = config.backendUrl,
-                token = config.token,
-                backendLabel = cloudBackendDisplayLabel(config.backendUrl),
-                newSecret = ::newDesktopSecret,
-            ) { openFrontend(it) }
+            return withLauncherPreflight(config.backendUrl) {
+                withCloudDesktopFrontendHost(
+                    backendUrl = config.backendUrl,
+                    token = config.token,
+                    backendLabel = cloudBackendDisplayLabel(config.backendUrl),
+                    newSecret = ::newDesktopSecret,
+                ) { openFrontend(it) }
+            }
         } catch (_: DesktopFrontendAuthenticationRequiredException) {
             // Only an authentication rejection from the existing host's startup preflight
             // switches to sign-in; network, forbidden and protocol failures keep their diagnosis.

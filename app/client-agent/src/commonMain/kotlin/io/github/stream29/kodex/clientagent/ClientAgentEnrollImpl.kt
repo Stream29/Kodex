@@ -9,6 +9,7 @@ import io.github.stream29.kodex.env.protocol.parseNormalizedBackendEndpoint
 import io.github.stream29.kodex.env.protocol.validateRemoteBackendUrl
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.CoroutineFileSystem
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSystem
+import io.github.stream29.kodex.utils.osenvironment.currentNativeExecutablePath
 import io.github.stream29.kodex.utils.osenvironment.environmentVariable
 import io.github.stream29.kodex.utils.osenvironment.requireUserHomeDirectory
 import io.github.stream29.kodex.utils.shellclient.Shell
@@ -175,6 +176,8 @@ private fun resolveKodexBinaryPath(
     env: (String) -> String?,
 ): Path {
     explicit?.trim()?.takeIf { it.isNotEmpty() }?.let { return Path(it) }
+    env("KODEX_LAUNCHER_BIN")?.takeIf { it.isNotBlank() }?.let { return Path(it) }
+    currentNativeExecutablePath()?.let { return Path(it) }
     val home = homeDirectory(env)
     return when (osPlatform) {
         OsPlatform.Windows -> {

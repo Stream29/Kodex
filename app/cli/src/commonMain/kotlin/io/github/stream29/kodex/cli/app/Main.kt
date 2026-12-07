@@ -11,7 +11,7 @@ import kotlin.system.exitProcess
 
 public actual fun main(args: Array<String>) {
     initializeCliLogging()
-    val result = runBlocking(CliCoroutineExceptionLogger) {
+    val result = runBlocking(CliCoroutineExceptionLogger + CliLauncherRecovery(args.asList())) {
         val home = KodexHome
         dispatchCliWithToolRpc(
             arguments = args.asList(),
@@ -53,7 +53,6 @@ private suspend fun runLeafCommand(
                 if (SystemCoroutineFileSystem.exists(home)) {
                     initializeTuiLogging(resolveCliLoggingHome(home)) { it == processId() }
                 }
-                preflightCloudBackendSession(config.backendUrl, config.token)
                 withCloudNativeBusinessClient(config.backendUrl, config.token, multiplexSubscriptions = true) { http ->
                     withFrontendApplication(httpFrontendServices(http), backendUrl = config.backendUrl) { application ->
                         runTuiApplication(application)

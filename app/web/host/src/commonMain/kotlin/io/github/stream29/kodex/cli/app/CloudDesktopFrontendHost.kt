@@ -2,6 +2,7 @@ package io.github.stream29.kodex.cli.app
 
 import io.github.stream29.kodex.backend.BackendBusinessProtocol
 import io.github.stream29.kodex.env.protocol.HttpUpgradeRejection
+import io.github.stream29.kodex.env.protocol.BackendPreflightProtocolMismatch
 import io.github.stream29.kodex.env.protocol.classifyHttpUpgradeStatus
 import io.github.stream29.kodex.env.protocol.parseNormalizedBackendEndpoint
 import io.github.stream29.kodex.utils.ktorclientext.createPlatformHttpClient
@@ -126,8 +127,10 @@ private fun validatePreflightSession(root: JsonObject): String {
     )
     check(authenticated == true) { "Cloud backend rejected host authentication." }
     val protocol = (root["business_protocol"] as? JsonPrimitive)?.takeIf { it.isString }?.content?.trim()
-    check(protocol == BackendBusinessProtocol) {
-        "Cloud backend business protocol (${protocol ?: "missing"}) is incompatible with this client ($BackendBusinessProtocol)."
+    if (protocol != BackendBusinessProtocol) {
+        throw BackendPreflightProtocolMismatch(
+            "Cloud backend business protocol (${protocol ?: "missing"}) is incompatible with this client ($BackendBusinessProtocol).",
+        )
     }
     return protocol
 }
@@ -148,6 +151,7 @@ private suspend fun preflightRelayBackend(http: HttpClient, backend: RelayBacken
     classifyHttpUpgradeStatus(response.status.value)?.let { rejection ->
         val message = sanitizeUpstreamRejection(rejection).message
         if (rejection == HttpUpgradeRejection.Unauthorized) throw DesktopFrontendAuthenticationRequiredException(message)
+        if (rejection == HttpUpgradeRejection.UpgradeRequired) throw BackendPreflightProtocolMismatch(message)
         throw IllegalStateException(message)
     }
     check(response.status.value in 200..299) {

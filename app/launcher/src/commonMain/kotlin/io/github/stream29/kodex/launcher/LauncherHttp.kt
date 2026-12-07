@@ -1,0 +1,98 @@
+package io.github.stream29.kodex.launcher
+
+import io.github.stream29.kodex.env.protocol.EnvironmentCliCore
+import io.github.stream29.kodex.env.protocol.EnvironmentCliManifest
+import io.github.stream29.kodex.env.protocol.EnvironmentCliManifestPath
+import io.github.stream29.kodex.utils.ktorclientext.createPlatformHttpClient
+import io.ktor.client.plugins.HttpTimeout
+import io.ktor.client.plugins.timeout
+import io.ktor.client.request.header
+import io.ktor.client.request.prepareGet
+import io.ktor.client.statement.bodyAsChannel
+import io.ktor.http.HttpHeaders
+import io.ktor.http.HttpStatusCode
+import io.ktor.utils.io.ByteReadChannel
+import io.ktor.utils.io.readRemaining
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.io.IOException
+import kotlinx.io.readByteArray
+
+internal const val MaxCoreBytes = 256L * 1024 * 1024
+private const val ManifestTimeoutMs = 2_000L
+private const val DownloadTimeoutMs = 120_000L
+private const val MaxManifestBytes = 64L * 1024
+private val StrongTag = Regex("\"[!#-~]*\"")
+
+internal class ManifestUnavailable(message: String, val silentWithCache: Boolean) : IllegalStateException(message)
+
+internal class LauncherHttp : AutoCloseable {
+    private val http = createPlatformHttpClient {
+        followRedirects = false
+        install(HttpTimeout) {
+            connectTimeoutMillis = 1_500
+        }
+    }
+
+    internal data class ManifestReply(val manifest: EnvironmentCliManifest?, val etag: String?)
+
+    suspend fun manifest(backend: String, etag: String?): ManifestReply {
+        return try {
+            withTimeoutOrNull(ManifestTimeoutMs) {
+                http.prepareGet("$backend$EnvironmentCliManifestPath") {
+                    timeout { requestTimeoutMillis = ManifestTimeoutMs }
+                    header(HttpHeaders.Accept, "application/json")
+                    header(HttpHeaders.AcceptEncoding, "identity")
+                    etag?.takeIf { StrongTag.matches(it) }?.let { header(HttpHeaders.IfNoneMatch, it) }
+                }.execute { response ->
+                    when (response.status) {
+                        HttpStatusCode.NotModified -> ManifestReply(null, etag)
+                        HttpStatusCode.OK -> {
+                            val bytes = response.bodyAsChannel().readRemaining(MaxManifestBytes + 1).readByteArray()
+                            check(bytes.size <= MaxManifestBytes) { "CLI manifest is too large." }
+                            val model = try {
+                                LauncherJson.decodeFromString<EnvironmentCliManifest>(bytes.decodeToString())
+                            } catch (_: IllegalArgumentException) {
+                                error("Invalid CLI manifest.")
+                            }
+                            ManifestReply(model, response.headers[HttpHeaders.ETag]?.takeIf { StrongTag.matches(it) })
+                        }
+                        HttpStatusCode.NotFound ->
+                            throw ManifestUnavailable("This backend does not serve a CLI manifest (HTTP 404).", false)
+                        else -> throw ManifestUnavailable(
+                            "Could not fetch the CLI manifest (HTTP ${response.status.value}).",
+                            response.status.value in 500..599,
+                        )
+                    }
+                }
+            } ?: throw ManifestUnavailable("Timed out fetching the CLI manifest.", true)
+        } catch (failure: ManifestUnavailable) {
+            throw failure
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: IOException) {
+            throw ManifestUnavailable("Could not reach the backend to fetch the CLI manifest.", true)
+        }
+    }
+
+    suspend fun download(backend: String, core: EnvironmentCliCore, consume: (ByteArray, Int) -> Unit) {
+        withTimeoutOrNull(DownloadTimeoutMs) {
+            http.prepareGet("$backend${core.path}") {
+                timeout {
+                    requestTimeoutMillis = DownloadTimeoutMs
+                    socketTimeoutMillis = DownloadTimeoutMs
+                }
+                header(HttpHeaders.AcceptEncoding, if (core.gzipAvailable) "gzip" else "identity")
+            }.execute { response ->
+                check(response.status == HttpStatusCode.OK) {
+                    "Core download failed (HTTP ${response.status.value})."
+                }
+                streamCoreBytes(response.bodyAsChannel(), consume)
+            }
+        } ?: error("Timed out downloading Kodex core.")
+    }
+
+    override fun close() = http.close()
+}
+
+internal expect suspend fun streamCoreBytes(channel: ByteReadChannel, consume: (ByteArray, Int) -> Unit)

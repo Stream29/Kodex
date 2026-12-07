@@ -78,10 +78,9 @@ val clientAgentEnrollTest by testSuite(compartment = { TestCompartment.RealTime 
                         enrollmentToken = "enr_single_use_tok",
                         displayName = "Lab Box",
                         hostname = "lab-linux",
-                        kodexBin = binPath.toString(),
                     ),
                     output = { msg, err -> outputs += msg to err },
-                    env = { key -> if (key == "HOME") homeDir.toString() else null },
+                    env = mapOf("HOME" to homeDir.toString(), "KODEX_LAUNCHER_BIN" to binPath.toString()).let { it::get },
                     httpClient = client,
                     osPlatform = OsPlatform.Linux,
                     shellRunner = { _, cmd ->
@@ -118,7 +117,7 @@ val clientAgentEnrollTest by testSuite(compartment = { TestCompartment.RealTime 
                         kodexBin = binPath.toString(),
                     ),
                     output = { _, _ -> },
-                    env = { key -> if (key == "HOME") fallbackHome.toString() else null },
+                    env = mapOf("HOME" to fallbackHome.toString(), "KODEX_LAUNCHER_BIN" to "/not-the-explicit-kodex").let { it::get },
                     httpClient = client,
                     osPlatform = OsPlatform.Linux,
                     shellRunner = { _, cmd ->
@@ -128,7 +127,8 @@ val clientAgentEnrollTest by testSuite(compartment = { TestCompartment.RealTime 
                 )
                 assertEquals(0, exit)
             }
-            assertTrue(fallbackCommands.any { "nohup" in it && "daemon run" in it })
+            assertTrue(fallbackCommands.any { "nohup" in it && "daemon run" in it && binPath.toString() in it })
+            assertFalse(fallbackCommands.any { "/not-the-explicit-kodex" in it })
             assertTrue(SystemCoroutineFileSystem.exists(Path(fallbackHome, ".kodex/log")))
         } finally {
             deleteRecursively(tempRoot)
@@ -139,6 +139,7 @@ val clientAgentEnrollTest by testSuite(compartment = { TestCompartment.RealTime 
         val tempRoot = createTempTestDirectory("kodex-enroll-cross")
         try {
             val macHome = Path(tempRoot, "mac-home")
+            val macLauncher = Path(macHome, ".local", "bin", "kodex").toString()
             val macCommands = mutableListOf<String>()
             mockRedeemClient(OsPlatform.Macos, expectedDisplayName = null).use { client ->
                 val exit = executeClientAgentEnrollInternal(
@@ -148,7 +149,7 @@ val clientAgentEnrollTest by testSuite(compartment = { TestCompartment.RealTime 
                         hostname = "mac-mini",
                     ),
                     output = { _, _ -> },
-                    env = { key -> if (key == "HOME") macHome.toString() else null },
+                    env = mapOf("HOME" to macHome.toString(), "KODEX_LAUNCHER_BIN" to macLauncher).let { it::get },
                     httpClient = client,
                     osPlatform = OsPlatform.Macos,
                     shellRunner = { _, cmd ->
@@ -159,6 +160,7 @@ val clientAgentEnrollTest by testSuite(compartment = { TestCompartment.RealTime 
                 assertEquals(0, exit)
             }
             val plist = SystemCoroutineFileSystem.readString(Path(macHome, "Library/LaunchAgents/io.github.stream29.kodex.daemon.plist"))
+            assertTrue("<string>$macLauncher</string>" in plist)
             assertTrue("<string>daemon</string>" in plist)
             assertTrue("<string>run</string>" in plist)
             assertTrue(macCommands.any { "launchctl bootstrap" in it })

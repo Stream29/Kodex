@@ -1,0 +1,72 @@
+package = io.github.stream29.kodex.launcher.cacheinterop
+---
+#include <stdint.h>
+
+#ifdef _WIN32
+#include <windows.h>
+#include <stdlib.h>
+
+static inline intptr_t kodex_launcher_cache_lock(const char *path) {
+    int count = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, NULL, 0);
+    if (count == 0) return -1;
+    wchar_t *wide = (wchar_t *)malloc(count * sizeof(wchar_t));
+    if (!wide) return -1;
+    int converted = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, wide, count);
+    HANDLE file = converted == 0 ? INVALID_HANDLE_VALUE
+        : CreateFileW(wide, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+        NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    free(wide);
+    if (file == INVALID_HANDLE_VALUE) return -1;
+    OVERLAPPED offset = {0};
+    if (LockFileEx(file, LOCKFILE_EXCLUSIVE_LOCK, 0, 1, 0, &offset)) return (intptr_t)file;
+    CloseHandle(file);
+    return -1;
+}
+
+static inline void kodex_launcher_cache_unlock(intptr_t handle) {
+    CloseHandle((HANDLE)handle);
+}
+
+static inline int kodex_launcher_make_executable(const char *path) {
+    (void)path;
+    return 0;
+}
+
+static inline int kodex_launcher_process_exists(int pid) {
+    HANDLE process = OpenProcess(SYNCHRONIZE, FALSE, (DWORD)pid);
+    if (!process) return GetLastError() != ERROR_INVALID_PARAMETER;
+    DWORD state = WaitForSingleObject(process, 0);
+    CloseHandle(process);
+    return state != WAIT_OBJECT_0;
+}
+
+#else
+#include <errno.h>
+#include <fcntl.h>
+#include <sys/file.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <signal.h>
+
+static inline intptr_t kodex_launcher_cache_lock(const char *path) {
+    int fd = open(path, O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+    if (fd < 0) return -1;
+    int result;
+    do { result = flock(fd, LOCK_EX); } while (result < 0 && errno == EINTR);
+    if (result == 0) return fd;
+    close(fd);
+    return -1;
+}
+
+static inline void kodex_launcher_cache_unlock(intptr_t handle) {
+    close((int)handle);
+}
+
+static inline int kodex_launcher_make_executable(const char *path) {
+    return chmod(path, 0755);
+}
+
+static inline int kodex_launcher_process_exists(int pid) {
+    return kill(pid, 0) == 0 || errno != ESRCH;
+}
+#endif

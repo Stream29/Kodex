@@ -78,6 +78,9 @@ public enum class HttpUpgradeRejection(public val statusCode: Int) {
     UpgradeRequired(426),
 }
 
+/** A read-only compatibility probe rejected the client's protocol before business dispatch. */
+public class BackendPreflightProtocolMismatch(message: String) : IllegalStateException(message)
+
 /** Classifies HTTP `401`, `403`, and `426` status codes into [HttpUpgradeRejection]. */
 public expect fun classifyHttpUpgradeStatus(statusCode: Int): HttpUpgradeRejection?
 

@@ -142,7 +142,7 @@ internal suspend fun resolveTuiCloudBackendConfig(
     }
     if (configured != null) {
         try {
-            preflight(configured.backendUrl, configured.token)
+            withLauncherPreflight(configured.backendUrl) { preflight(configured.backendUrl, configured.token) }
             return configured
         } catch (rejected: CloudBackendAuthenticationRequiredException) {
             if (target?.token != null) throw rejected

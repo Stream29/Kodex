@@ -135,7 +135,12 @@ internal suspend fun executeCliConfigCommand(
                 command.login,
             )
             if (!command.noVerify) {
-                verifyConnection(normalizedUrl, validatedToken)
+                if (command.token != null) {
+                    withLauncherPreflight(normalizedUrl) { verifyConnection(normalizedUrl, validatedToken) }
+                } else {
+                    // Do not replay device/password sign-in or re-read password stdin.
+                    verifyConnection(normalizedUrl, validatedToken)
+                }
             }
             ClientConfigStore.save(configPath, normalizedUrl, validatedToken, fileSystem)
             writeStdout(

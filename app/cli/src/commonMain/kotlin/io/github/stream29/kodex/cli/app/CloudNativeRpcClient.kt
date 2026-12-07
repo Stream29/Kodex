@@ -1,6 +1,7 @@
 package io.github.stream29.kodex.cli.app
 
 import io.github.stream29.kodex.backend.BackendBusinessProtocol
+import io.github.stream29.kodex.env.protocol.BackendPreflightProtocolMismatch
 import io.github.stream29.kodex.env.protocol.HttpUpgradeRejection
 import io.github.stream29.kodex.env.protocol.classifyHttpUpgradeStatus
 import io.github.stream29.kodex.env.protocol.parseNormalizedBackendEndpoint
@@ -178,6 +179,7 @@ internal suspend fun checkCloudBackendSessionResponse(statusCode: Int, readBody:
     if (statusCode == 401) {
         throw CloudBackendAuthenticationRequiredException("Cloud backend rejected authentication (HTTP 401). Check your device token.")
     }
+    if (statusCode == 426) throw BackendPreflightProtocolMismatch(checkNotNull(terminalRejectionMessageForStatus(statusCode)))
     terminalRejectionMessageForStatus(statusCode)?.let { throw CloudTerminalRejection(it) }
     check(statusCode in 200..299) { "Cloud backend session preflight failed (HTTP $statusCode)." }
     val body = readBody()
@@ -189,7 +191,9 @@ internal suspend fun checkCloudBackendSessionResponse(statusCode: Int, readBody:
         throw CloudBackendAuthenticationRequiredException("Cloud backend rejected authentication. Check your device token.")
     }
     val protocol = (root["business_protocol"] as? JsonPrimitive)?.takeIf { it.isString }?.content?.trim()
-    check(protocol == BackendBusinessProtocol) {
-        "Cloud backend business protocol is missing or incompatible with this client ($BackendBusinessProtocol)."
+    if (protocol != BackendBusinessProtocol) {
+        throw BackendPreflightProtocolMismatch(
+            "Cloud backend business protocol is missing or incompatible with this client ($BackendBusinessProtocol).",
+        )
     }
 }
